@@ -59,6 +59,10 @@ impl Identity {
     pub(super) fn same_device(&self, other: &Self) -> bool {
         self.device == other.device
     }
+
+    pub(super) fn device(&self) -> &DeviceId {
+        &self.device
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

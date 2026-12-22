@@ -365,9 +365,12 @@ internal class FollowUps(
         return checked
     }
 
+    /** `false` when the message is already on its way. */
     fun edit(slot: ChatFileSlot, id: String, text: String): Boolean {
         val key = loadedKey(slot) ?: return false
-        return changeQueue(key) { it.edit(id, text) }
+        if (text.isBlank() || !has(key, id, FollowUpState.Waiting) && !has(key, id, FollowUpState.Paused)) return false
+        changeQueue(key) { it.edit(id, text) }
+        return true
     }
 
     fun remove(slot: ChatFileSlot, id: String): Boolean {
@@ -543,7 +546,8 @@ internal class FollowUps(
         val view = views.value[key] ?: return
         // A chat that is not open has no snapshot, so the queue keeps it attached.
         val wanted = view.queue.items.any { it.state == FollowUpState.Waiting || it.state == FollowUpState.Sending }
-        if (wanted && key !in retained) {
+        // Another epoch means the connection has dropped its observers.
+        if (wanted && retained[key] != state.sessionResetEpoch) {
             retained[key] = state.sessionResetEpoch
             port.retain(key.sessionId, state.sessionResetEpoch)
         } else if (!wanted) {

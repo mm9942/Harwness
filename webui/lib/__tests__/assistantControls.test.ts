@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readManagement, deviceRequired } from "../assistantManagement";
-import { extendsQuietHours, permittedControl, type Outreach, type Scheduling } from "../assistantControls";
+import {
+  extendsQuietHours, permittedAutomation, permittedControl,
+  type Automation, type AutomationEntry, type Outreach, type Scheduling,
+} from "../assistantControls";
 
 const source = { handle: "1".repeat(64), id: "original", revision: "9007199254740997" };
 const handle = "2".repeat(64);
@@ -82,5 +85,105 @@ describe("authorized schedules and existing contacts", () => {
     expect(permittedControl(paused, { kind: "pause_outreach", until: "2026-04-04T09:59:00Z" })).toBe(false);
     expect(permittedControl(paused, { kind: "pause_outreach", until: "2026-04-05T08:46:00Z" })).toBe(false);
     expect(permittedControl(paused, { kind: "pause_outreach", until: "2026-04-04T13:00:00Z" })).toBe(true);
+  });
+});
+
+const timing = {
+  kind: "once", due_at: "2026-04-04T10:00:00Z", time_zone: "Europe/Berlin", expires_at: "2026-04-05T08:00:00Z",
+} as const;
+const hourly = {
+  kind: "interval", first_due: "2026-04-04T10:00:00Z", time_zone: "Europe/Berlin", seconds: 3600, max_runs: 5,
+  expires_at: "2026-04-05T08:00:00Z",
+} as const;
+const origin = { note: source.id, revision: source.revision };
+const reminder = {
+  id: "reminder", revision: "34", kind: "reminder", status: "scheduled", timing, next_due: timing.due_at, runs: 0,
+  source: origin, busy: false, can_edit: true, can_resume: false,
+} satisfies AutomationEntry;
+const watch = {
+  id: "watch", revision: "7", kind: "research", status: "scheduled", timing: hourly, next_due: hourly.first_due, runs: 0,
+  source: origin, url: "https://example.org/news", term: "strike", notify_changes: true, busy: false, can_edit: true, can_resume: false,
+} satisfies AutomationEntry;
+const automations = {
+  ...base, status: "automation", expires_at: "2026-04-07T08:00:00Z", rights: { reminders: true, research: true, save_results: false },
+  rows: [{ ...reminder, handle }, { ...watch, handle: "5".repeat(64) }], more: null, note: { id: source.id, revision: source.revision },
+} satisfies Automation & typeof base;
+const opened = () => readManagement(automations, { op: "automation" },
+  readManagement(schedules, { op: "scheduling", note: source.handle }, undefined, source));
+const remind = { kind: "create_reminder", id: "new", timing } as const;
+const research = {
+  kind: "create_research", id: "new", url: watch.url, term: watch.term, timing: hourly, notify_changes: true,
+} as const;
+const network = {
+  url: watch.url, method: "get", interval_seconds: 3600, daily_requests: 5, daily_limit: 24, ends_at: hourly.expires_at,
+};
+const details = { next: [hourly.first_due, "2026-04-04T11:00:00Z"], research: network };
+
+describe("reminders and page checks with their own rights", () => {
+  it("continues only with the opened note and keeps both rights apart", () => {
+    const inspect = { op: "automation" } as const;
+    expect(() => readManagement(automations, inspect)).toThrow();
+    expect(opened()).toMatchObject({ status: "automation" });
+    expect(() => readManagement({ ...automations, note: { ...automations.note, id: "foreign" } }, inspect, opened())).toThrow();
+    const reminders = { ...automations, rights: { ...automations.rights, research: false } };
+    expect(() => readManagement(reminders, inspect, opened())).toThrow();
+    expect(permittedAutomation(reminders, research)).toBe(false);
+    expect(permittedAutomation(reminders, remind)).toBe(true);
+    const checks = { ...automations, rights: { ...automations.rights, reminders: false } };
+    expect(permittedAutomation(checks, research)).toBe(true);
+    expect(permittedAutomation(checks, remind)).toBe(false);
+  });
+
+  it("resumes an expired schedule only with a new end within the grant", () => {
+    const expired = {
+      ...automations,
+      rows: [{ ...reminder, handle, status: "expired" as const, next_due: undefined, can_edit: false, can_resume: true }],
+    };
+    for (const expires_at of [null, "2026-04-04T08:45:00Z", "2026-04-08T08:00:00Z"]) {
+      expect(permittedAutomation(expired, { kind: "resume_automation", handle, expires_at })).toBe(false);
+    }
+    expect(permittedAutomation(expired, { kind: "resume_automation", handle, expires_at: "2026-04-06T08:00:00Z" })).toBe(true);
+  });
+
+  it("shows the complete network use of a page check and accepts only that result", () => {
+    const prepare = { op: "preview", change: research } as const;
+    for (const answer of [
+      {}, { details: { ...details, research: null } }, { details, message: "Text" },
+      { details: { ...details, research: { ...network, url: "https://example.org/other" } } },
+    ]) {
+      expect(() => readManagement({ ...review, ...answer }, prepare, opened())).toThrow();
+    }
+    const ready = readManagement({ ...review, details }, prepare, opened());
+    expect(ready).toMatchObject({ review: { details } });
+    const apply = { op: "apply", change: research, review: review.review } as const;
+    const created = { ...watch, id: "new", revision: "1" };
+    const saved = { status: "applied", revision: "1", automation: created };
+    expect(readManagement(saved, apply, ready)).toMatchObject(saved);
+    for (const automation of [
+      undefined, { ...created, revision: "2" }, { ...created, url: "https://example.org/other" },
+      { ...created, timing: { ...hourly, seconds: 7200 } },
+    ]) {
+      expect(() => readManagement({ ...saved, automation }, apply, ready)).toThrow();
+    }
+  });
+
+  it("shows the exact message of a reminder and no network use", () => {
+    const prepare = { op: "preview", change: remind } as const;
+    const local = { next: [timing.due_at], research: null };
+    expect(() => readManagement({ ...review, details: local }, prepare, opened())).toThrow();
+    expect(() => readManagement({ ...review, message: "Text", details: { ...local, research: network } }, prepare, opened())).toThrow();
+    expect(readManagement({ ...review, message: "Text", details: local }, prepare, opened()))
+      .toMatchObject({ review: { message: "Text", details: local } });
+  });
+
+  it("always requires the device", () => {
+    for (const change of [
+      remind, research,
+      { kind: "edit_automation", handle, timing: null, note: false, url: null, term: "other", notify_changes: null },
+      { kind: "resume_automation", handle, expires_at: null },
+    ] as const) {
+      expect(deviceRequired(change)).toBe(true);
+    }
+    expect(() => readManagement({ ...review, device: false, details }, { op: "preview", change: research }, opened())).toThrow();
   });
 });

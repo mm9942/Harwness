@@ -80,7 +80,7 @@ harw --home "$STAGE_HOME" gateway
 
 Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Settings → Personal UIA → Cloud** (**Einstellungen → Persönliche UIA → Cloud**). Before granting access, verify that the newly provisioned instance is absent from the live list there.
 
-Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. On an Owner device a grant without `--expires-at` lasts until it is revoked, for every permission. A device that is not an Owner device needs an absolute expiry within 24 hours. The command below assumes that A is an Owner device. Otherwise add `--expires-at "$SEND_EXPIRES"` with `SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)`. Keep A's original grant unchanged until the work finishes.
+Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. On an Owner device a grant without `--expires-at` lasts until it is revoked, for every permission. For a device that is not an Owner device, `--expires-at` sets an absolute end, at most 366 days ahead. The command below assumes that A is an Owner device, for which `--expires-at` is refused. Otherwise add `--expires-at "$SEND_EXPIRES"` with `SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)`. Keep A's original grant unchanged until the work finishes.
 
 Exercise [Owner chat until revocation](../../cli.md#manage-personal-instances-on-the-gateway) in a separate trial. Review one exact instance, device and chat permission set. Check the duration and revision after restarting the gateway. Require search, history and sending to work, with no activity, persona revision or delegation access. Try substituting a timed preview, changing the Owner role before confirmation and replaying the old review after revocation. A fresh chat grant requires a new review. A prior send proof must fail and a separately enrolled observer must keep its own scope.
 
@@ -102,7 +102,7 @@ jq -e --arg mode "$START_MODE" '
 
 For `phone`, the grant preview must include `delegation_scope` limiting the start to previously approved read-only Intent Cycles. The four ordinary permissions together still confer no start right. Check the [instance details](../../setup/personal-uia-inspection.md) even when the summary says `messages`. The inventory describes local policy. Verify access on both devices independently.
 
-Reopen **Settings → Personal UIA → Cloud** on both devices. Only A should see the new instance. Next review the independent grant for B. As a read-only observer it keeps an expiry of its own.
+Reopen **Settings → Personal UIA → Cloud** on both devices. Only A should see the new instance. Next review the independent grant for B. As a read-only observer it keeps an expiry of its own. This assumes that B is not an Owner device. For an Owner device leave out `--expires-at`, because it is refused; that grant lasts until you revoke it.
 
 ```bash
 OBSERVE_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)

@@ -628,6 +628,71 @@ impl From<dod::AssignedIncident> for MobileDodAssignedIncident {
     }
 }
 
+/// A loss between two source positions. A present `closed_unix` makes it
+/// historic. The positions themselves are not carried.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodDispatcherGap {
+    pub at_unix: Option<i64>,
+    pub reason: String,
+    pub skipped_lines: u64,
+    pub missing_rows: Option<u64>,
+    pub closed_unix: Option<i64>,
+}
+
+/// What the dispatcher behind the snapshot does now and its newest gap. None
+/// in any field is unknown, never zero. State, stop and gap reason are stable
+/// keys, not UI text.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodDispatcher {
+    pub state: String,
+    /// When it stopped, or the last complete read while it waits.
+    pub since_unix: Option<i64>,
+    pub stop: Option<String>,
+    pub gap: Option<MobileDodDispatcherGap>,
+    pub gaps_total: u64,
+    pub skipped_lines_total: u64,
+}
+
+impl From<dod::DispatcherView> for MobileDodDispatcher {
+    fn from(view: dod::DispatcherView) -> Self {
+        Self {
+            state: match view.state {
+                dod::DispatcherState::Following => "following",
+                dod::DispatcherState::WaitingForSource => "waiting_for_source",
+                dod::DispatcherState::Stopped => "stopped",
+                dod::DispatcherState::Unknown => "unknown",
+            }
+            .into(),
+            since_unix: view.since_unix,
+            stop: view.stop.map(|stop| {
+                match stop {
+                    dod::DispatcherStop::StateNotDurable => "state_not_durable",
+                    dod::DispatcherStop::RunUnsettled => "run_unsettled",
+                    dod::DispatcherStop::SourceRefused => "source_refused",
+                    dod::DispatcherStop::Unknown => "unknown",
+                }
+                .into()
+            }),
+            gap: view.gap.map(|gap| MobileDodDispatcherGap {
+                at_unix: gap.at_unix,
+                reason: match gap.reason {
+                    dod::DispatcherGapReason::MissingRows => "missing_rows",
+                    dod::DispatcherGapReason::UnreadableLine => "unreadable_line",
+                    dod::DispatcherGapReason::LegacyCoverage => "legacy_coverage",
+                    dod::DispatcherGapReason::Unrecorded => "unrecorded",
+                    dod::DispatcherGapReason::Unknown => "unknown",
+                }
+                .into(),
+                skipped_lines: gap.skipped_lines,
+                missing_rows: gap.missing_rows,
+                closed_unix: gap.closed_unix,
+            }),
+            gaps_total: view.gaps_total,
+            skipped_lines_total: view.skipped_lines_total,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
@@ -661,6 +726,10 @@ pub struct MobileDodSnapshot {
     pub assignments: Option<Vec<MobileDodAssignedIncident>>,
     #[uniffi(default = None)]
     pub findings_retained_severity: Option<MobileDodSeverityCounts>,
+    /// None when the connected host does not report it. It can be present
+    /// without an inbox, because a stopped owner shows none.
+    #[uniffi(default = None)]
+    pub dispatcher: Option<MobileDodDispatcher>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -793,6 +862,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             findings_complete: value.findings_complete,
             verified_empty: value.verified_empty,
             owner_status: value.owner_status,
+            dispatcher: value.dispatcher.map(Into::into),
             findings_retained_total: value.findings_retained_total,
             findings_retained_severity: value.findings_retained_severity.map(Into::into),
             expected_sensors: value.expected_sensors,
@@ -1005,6 +1075,9 @@ impl MobileCore {
                         }),
                     // Only the separately negotiated action socket can resolve a receipt.
                     receipt_request_id: None,
+                    // Needs DOD_HISTORY_V1, which this client does not request.
+                    include_origin: false,
+                    history: None,
                 };
                 let mut snapshot = MobileDodSnapshot::from(port.dod_snapshot(request).await?);
                 if !include_inbox
@@ -1196,11 +1269,94 @@ mod tests {
     /// arrive as stable keys. A newer state still reads as unknown.
     #[test]
     fn missing_hardware_reaches_the_app_as_its_own_state() {
-        let state = |value: &str| {
-            sensor_state(serde_json::from_value(serde_json::json!(value)).unwrap())
-        };
+        let state =
+            |value: &str| sensor_state(serde_json::from_value(serde_json::json!(value)).unwrap());
         assert_eq!(state("not_present"), "not_present");
         assert_eq!(state("hibernating"), "unknown");
+    }
+
+    #[test]
+    fn dispatcher_state_keeps_unknown_apart_from_zero_and_needs_no_inbox() {
+        let view = |dispatcher: Option<serde_json::Value>| {
+            let mut wire = serde_json::to_value(dod::Snapshot::no_assignments()).unwrap();
+            if let Some(dispatcher) = dispatcher {
+                wire["dispatcher"] = dispatcher;
+            }
+            MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire).unwrap())
+        };
+        assert_eq!(view(None).dispatcher, None);
+
+        let stopped = view(Some(serde_json::json!({
+            "state": "stopped", "since_unix": 40, "stop": "state_not_durable",
+            "gap": {"at_unix": 20, "reason": "unreadable_line", "skipped_lines": 1,
+                    "missing_rows": 0, "closed_unix": 30},
+            "gaps_total": 2, "skipped_lines_total": 5,
+        })));
+        assert!(stopped.inbox.is_none());
+        assert_eq!(
+            stopped.dispatcher,
+            Some(MobileDodDispatcher {
+                state: "stopped".into(),
+                since_unix: Some(40),
+                stop: Some("state_not_durable".into()),
+                gap: Some(MobileDodDispatcherGap {
+                    at_unix: Some(20),
+                    reason: "unreadable_line".into(),
+                    skipped_lines: 1,
+                    missing_rows: Some(0),
+                    closed_unix: Some(30),
+                }),
+                gaps_total: 2,
+                skipped_lines_total: 5,
+            })
+        );
+
+        let newer = view(Some(serde_json::json!({
+            "state": "resting", "stop": "moon_phase",
+            "gap": {"reason": "cosmic_ray", "skipped_lines": 3},
+            "gaps_total": 1, "skipped_lines_total": 3,
+        })))
+        .dispatcher
+        .unwrap();
+        assert_eq!(newer.state, "unknown");
+        assert_eq!(newer.stop.as_deref(), Some("unknown"));
+        assert_eq!(newer.since_unix, None);
+        let gap = newer.gap.unwrap();
+        assert_eq!(gap.reason, "unknown");
+        assert_eq!(
+            (gap.at_unix, gap.missing_rows, gap.closed_unix),
+            (None, None, None)
+        );
+    }
+
+    /// Every state, stop and gap reason the server knows keeps its wire name.
+    #[test]
+    fn dispatcher_keys_match_the_wire_names() {
+        let project = |state: &str, stop: Option<&str>, reason: &str| {
+            let view: dod::DispatcherView = serde_json::from_value(serde_json::json!({
+                "state": state, "stop": stop,
+                "gap": {"reason": reason, "skipped_lines": 0},
+                "gaps_total": 1, "skipped_lines_total": 0,
+            }))
+            .unwrap();
+            MobileDodDispatcher::from(view)
+        };
+        for state in ["following", "waiting_for_source", "stopped"] {
+            assert_eq!(project(state, None, "missing_rows").state, state);
+        }
+        for stop in ["state_not_durable", "run_unsettled", "source_refused"] {
+            let view = project("stopped", Some(stop), "missing_rows");
+            assert_eq!(view.stop.as_deref(), Some(stop));
+        }
+        for reason in [
+            "missing_rows",
+            "unreadable_line",
+            "legacy_coverage",
+            "unrecorded",
+        ] {
+            let gap = project("following", None, reason).gap.unwrap();
+            assert_eq!((gap.reason.as_str(), gap.missing_rows), (reason, None));
+        }
     }
 
     #[test]

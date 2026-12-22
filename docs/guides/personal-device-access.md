@@ -18,8 +18,9 @@ harw uia grant-personal --device "$DEVICE" --instance "$INSTANCE" \
 ```
 
 On an Owner device the grant lasts until you revoke it. For any other device,
-add `--expires-at "$END"` with an RFC 3339 timestamp within 24 hours. You can
-also use it to limit an Owner device. To end access early, review and confirm
+add `--expires-at "$END"` with an RFC 3339 timestamp. Choose any end up to
+366 days ahead. For an Owner device this option is refused. To end access early, review
+and confirm
 `harw uia revoke-personal --device "$DEVICE" --instance "$INSTANCE"`.
 
 The example allows reading and sending. Omit `--send-messages` for a reader.
@@ -32,9 +33,10 @@ The other flags require separate review in the same grant.
 | `--delegate-tasks` | Start a previously approved read-only cycle with send, read and observation access |
 | `--configure` | Review and select a locally approved model and effort with read and send access |
 | `--manage-lifecycle` | Pause or resume this exact instance |
+| `--allow-manage-devices` | List the devices with access and withdraw the access of another one, with read and send access |
 
-A model change, a lifecycle change and delegation require the appropriate
-Owner device and approval policy. The UI displays only the approved model
+A model change, a lifecycle change, device management and delegation require the
+appropriate Owner device and approval policy. The UI displays only the approved model
 menu. Provider credentials remain on the coordinator. Changes are checked
 against the reviewed revision. Reopen the selection if the revision changed.
 
@@ -323,4 +325,66 @@ harw diagnose --host "$ALIAS" stop --device "$TARGET" --capture "$ID"
 
 The server-only session probe takes the exact approved session identifier
 with `harw diagnose --host "$ALIAS" session --device "$TARGET" --session "$SESSION"`.
-The probe returns session state without transcript text.
+The probe shows state, stage, attachment, the pending approval as ID and
+kind, agent and job counts, and the last model request milestone. Unknown,
+incomplete and outdated values are marked. It never shows text or arguments
+and cannot answer an approval.
+`harw diagnose --host "$ALIAS" tui --device "$TARGET" --session "$SESSION"`
+shows the same view with the I key.
+
+## Use your own phone as a test device
+
+A standing grant lets one of your computers read the phone's diagnosis until
+you end it. You do not need a new invitation each time.
+
+1. Check the requirements. The phone and the viewing computer are both owner
+   devices of the same owner. The server and the app both support standing
+   grants.
+2. On the phone, connect to the server and open the device diagnosis. In its
+   section for permanent access, choose the computer and the category, and
+   decide whether recordings are allowed. Confirm with the app PIN or the
+   device lock.
+3. On the computer, list the grants. Note the device value and the number of
+   the standing grant. The device value stays the same when the phone
+   reconnects.
+
+   ```sh
+   harw diagnose --host "$ALIAS" list
+   ```
+
+4. Read the phone or record a slow response. `trace` asks for confirmation in
+   the terminal. One action lasts at most ten minutes, and slightly less with
+   a standing grant.
+
+   ```sh
+   harw diagnose --host "$ALIAS" status --device "$TARGET"
+   harw diagnose --host "$ALIAS" logs --device "$TARGET" --follow --seconds 60
+   harw diagnose --host "$ALIAS" tui --device "$TARGET"
+   harw diagnose --host "$ALIAS" trace --device "$TARGET" --purpose slow --seconds 60
+   ```
+
+5. After you install a new beta, open the app and repeat step 4 with the same
+   device value.
+6. End the grant with one tap in the same section on the phone, or from the
+   computer. If the phone has not confirmed the end, repeat the command while
+   the phone is connected.
+
+   ```sh
+   harw diagnose --host "$ALIAS" withdraw --grant "$GRANT"
+   ```
+
+If the phone cannot be read, the command says why:
+
+| Message | Meaning |
+|---|---|
+| Offline | The phone has lost its connection. Open the app there. |
+| Asleep | The phone does not answer. A sleeping app is not woken, so open it. |
+| Not connected | The phone is offline or the app is asleep. Open the app there. |
+| Connecting | Try again in a few seconds. |
+| Reconnected | The interrupted action was not repeated. Run the command again. |
+| Ended | The grant was withdrawn, or the device no longer has access. |
+| Missing | The grant was withdrawn, or the phone has not connected since the server was restarted. |
+
+The diagnosis never contains chat text, prompts, file names, keys or
+addresses. One phone shares one category at a time. While a standing grant
+exists, the phone does not offer the ten-minute share.

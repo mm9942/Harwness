@@ -9,8 +9,9 @@ use harw_agent_dsl::persona::{
 };
 use harw_protocol::uia::{
     AssistantPersonaAge, AssistantPersonaAnniversary, AssistantPersonaDocument as Origin,
-    AssistantPersonaEdit, AssistantPersonaFieldEdit, AssistantPersonaInitiative, AssistantPersonaLeapDay, AssistantPersonaMonthDay,
-    AssistantPersonaUnmapped, AssistantPersonaValue,
+    AssistantPersonaEdit, AssistantPersonaFieldEdit, AssistantPersonaInitiative,
+    AssistantPersonaLeapDay, AssistantPersonaMonthDay, AssistantPersonaUnmapped,
+    AssistantPersonaValue,
 };
 use jiff::civil::Date;
 use serde::Serialize;
@@ -65,14 +66,33 @@ pub(super) fn document(
             .and_then(|fields| base.at(&fields, PreferenceScope::Converse, now))
             .map_err(|_| Refusal::from(Reason::TooLarge))
     };
-    let language = effective(stored.owner().clone())?.fields().language.clone();
+    let owner = stored.owner();
+    let effective_view = effective(owner.clone())?;
+    let fields = effective_view.fields();
     // A concrete reply language folds the entries of all others away. An open
-    // one keeps the general values and every language apart.
+    // one keeps the general values and every language apart. Short stand-ins
+    // for all other fields leave the size limit to the installed entries.
+    let short = || Some("x".to_owned());
     let open = effective(PersonaFields {
+        name: short(),
+        self_description: short(),
+        communication_style: short(),
+        gender: short(),
+        traits: Some(Vec::new()),
+        interests: Some(Vec::new()),
+        humor: short(),
+        relationship_style: short(),
         language: Some("auto".to_owned()),
-        ..stored.owner().clone()
-    })?;
-    let fields = open.fields();
+        working_style: short(),
+        by_language: BTreeMap::new(),
+        ..owner.clone()
+    });
+    let (address, installed) = match &open {
+        Ok(open) => (open.fields(), by_language(open)?),
+        // The installed entries alone exceed the limit. The definition's own
+        // forms of address are then missing here, and only the owner's remain.
+        Err(_) => (owner, BTreeMap::new()),
+    };
     let mut omitted = Vec::new();
     let mut list = |field, values: &Option<Vec<String>>| {
         let values = values.clone();
@@ -84,10 +104,10 @@ pub(super) fn document(
     let persona = PersonaSections {
         identity: stated_table(PersonaIdentity {
             gender: fields.gender.clone(),
-            pronouns: list(AssistantPersonaField::Pronouns, &fields.pronouns),
-            form_of_address: fields.form_of_address.clone(),
+            pronouns: list(AssistantPersonaField::Pronouns, &address.pronouns),
+            form_of_address: address.form_of_address.clone(),
             self_description: fields.self_description.clone(),
-            age: open.age_anchor().cloned(),
+            age: effective_view.age_anchor().cloned(),
         }),
         personality: stated_table(PersonaPersonality {
             traits: list(AssistantPersonaField::Traits, &fields.traits),
@@ -97,11 +117,11 @@ pub(super) fn document(
         }),
         interaction: stated_table(PersonaInteraction {
             relationship_style: fields.relationship_style.clone(),
-            language,
+            language: fields.language.clone(),
             initiative: fields.initiative,
-            user_form_of_address: fields.user_form_of_address.clone(),
+            user_form_of_address: address.user_form_of_address.clone(),
         }),
-        by_language: by_language(&open)?,
+        by_language: with_owner_entries(installed, &owner.by_language),
         ..Default::default()
     };
     let document = PersonaDocument {
@@ -130,6 +150,25 @@ fn by_language(
     }
 }
 
+/// Put the owner's entries over the installed ones, in the same order of
+/// preference as the projection.
+fn with_owner_entries(
+    mut entries: BTreeMap<String, LocalizedAddress>,
+    owner: &BTreeMap<String, LocalizedAddress>,
+) -> BTreeMap<String, LocalizedAddress> {
+    for (tag, entry) in &mut entries {
+        let mut own = LocalizedAddress::select(owner, tag);
+        own.fill_from(entry);
+        *entry = own;
+    }
+    for (tag, own) in owner {
+        if !entries.keys().any(|known| known.eq_ignore_ascii_case(tag)) {
+            entries.insert(tag.clone(), own.clone());
+        }
+    }
+    entries
+}
+
 fn refused(error: PersonaDocumentError) -> Refusal {
     match error {
         PersonaDocumentError::TooLarge => Reason::TooLarge.into(),
@@ -137,17 +176,19 @@ fn refused(error: PersonaDocumentError) -> Refusal {
         PersonaDocumentError::Invalid(error) => Refusal {
             reason: Reason::InvalidValue,
             field: match error {
-                PersonaError::Text(path) | PersonaError::List(path) => match path.rsplit_once('.') {
-                    Some(("by_language", _)) => None,
-                    Some((_, name)) => field_named(name),
-                    None => field_named(path),
-                },
+                PersonaError::Text(path) | PersonaError::List(path) => {
+                    match path.rsplit_once('.') {
+                        Some(("by_language", _)) => None,
+                        Some((_, name)) => field_named(name),
+                        None => field_named(path),
+                    }
+                }
                 PersonaError::Date | PersonaError::Age | PersonaError::Timezone => {
                     Some(AssistantPersonaField::Age)
                 }
-                PersonaError::Evolution
-                | PersonaError::Language
-                | PersonaError::Reflection(..) => None,
+                PersonaError::Evolution | PersonaError::Language | PersonaError::Reflection(..) => {
+                    None
+                }
             },
         },
     }
@@ -524,9 +565,7 @@ pub(super) fn anniversary_to_wire(wish: AnniversaryPreference) -> AssistantPerso
 
 /// The wire cannot name a value for one reply language, so those stay as they
 /// are. The caller has validated the request.
-pub(super) fn changes_from_wire(
-    edits: Vec<AssistantPersonaFieldEdit>,
-) -> Result<Changes, Refusal> {
+pub(super) fn changes_from_wire(edits: Vec<AssistantPersonaFieldEdit>) -> Result<Changes, Refusal> {
     use AssistantPersonaField as F;
     let mut changes = Changes::default();
     for AssistantPersonaFieldEdit { field, edit } in edits {
@@ -671,12 +710,7 @@ mod markdown {
         Ok((changes(document, own), unmapped))
     }
 
-    fn scan(
-        document: Origin,
-        text: &str,
-        found: &mut Vec<Found>,
-        unmapped: &mut Vec<Unmapped>,
-    ) {
+    fn scan(document: Origin, text: &str, found: &mut Vec<Found>, unmapped: &mut Vec<Unmapped>) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut section = Section::default();
         let mut lines = text.lines();
@@ -819,10 +853,7 @@ mod markdown {
         use AssistantPersonaField as F;
         Some(match name {
             "name" | "nombre" | "nom" => F::Name,
-            "self-description"
-            | "self description"
-            | "selbstbeschreibung"
-            | "autodescripción"
+            "self-description" | "self description" | "selbstbeschreibung" | "autodescripción"
             | "autodescription" => F::SelfDescription,
             "gender" | "geschlecht" | "género" | "genre" => F::Gender,
             "pronouns" | "pronomen" | "pronombres" | "pronoms" => F::Pronouns,
@@ -856,9 +887,11 @@ mod markdown {
             "working style" | "arbeitsstil" | "estilo de trabajo" | "style de travail" => {
                 F::WorkingStyle
             }
-            "interests" | "interessen" | "intereses" | "centres d'intérêt" | "centres d’intérêt" => {
-                F::Interests
-            }
+            "interests"
+            | "interessen"
+            | "intereses"
+            | "centres d'intérêt"
+            | "centres d’intérêt" => F::Interests,
             "relationship style"
             | "beziehungsstil"
             | "estilo de relación"
@@ -1042,11 +1075,7 @@ mod tests {
             .map_err(|refusal| format!("{refusal:?}").into())
     }
 
-    fn markdown(
-        identity: Option<&str>,
-        personality: Option<&str>,
-        user: Option<&str>,
-    ) -> Import {
+    fn markdown(identity: Option<&str>, personality: Option<&str>, user: Option<&str>) -> Import {
         Import::Markdown {
             identity: identity.map(str::to_owned),
             personality: personality.map(str::to_owned),
@@ -1126,6 +1155,56 @@ enabled = true"#;
     }
 
     #[test]
+    fn many_languages_never_block_the_export_of_a_stored_persona() -> TestResult {
+        let long = "ä".repeat(96);
+        let tags: Vec<String> = ('a'..='l').map(|ch| format!("a{ch}")).collect();
+        let refused = |refusal: Refusal| format!("{refusal:?}");
+
+        let entries: serde_json::Map<String, Value> = tags
+            .iter()
+            .map(|tag| (tag.clone(), json!({"form_of_address": long})))
+            .collect();
+        let owner = overrides(
+            &json!({"self_description": "ä".repeat(1024), "by_language": entries}).to_string(),
+        )?;
+        let installed = base(INSTALLED)?;
+        // The stored view replies in German and holds none of the entries.
+        installed.at(&owner, PreferenceScope::Converse, now()?)?;
+        let exported = export(&installed, &owner, None, now()?).map_err(refused)?;
+        let document = PersonaDocument::parse(&exported.toml)?;
+        assert_eq!(document.persona.by_language.len(), tags.len() + 1);
+        assert_eq!(
+            document.persona.by_language["de"]
+                .form_of_address
+                .as_deref(),
+            Some("Salbei")
+        );
+        let identity = document.persona.identity.ok_or("identity")?;
+        assert_eq!(identity.form_of_address.as_deref(), Some("Sage"));
+        assert_eq!(identity.self_description, Some("ä".repeat(1024)));
+        let (own, _) = super::document(&installed, &owner, None, now()?).map_err(refused)?;
+        let (changes, _) = resolve(Import::Toml(exported.toml), &own)?;
+        assert!(changes.apply(&owner).map_err(refused)? == owner);
+
+        // Installed entries above the limit leave only the owner's addresses.
+        let mut large = INSTALLED.to_owned();
+        for tag in &tags {
+            large.push_str(&format!(
+                "\n[persona.by_language.{tag}]\nform_of_address = \"{long}\"\n\
+                 user_form_of_address = \"{long}\""
+            ));
+        }
+        let owner = overrides(r#"{"by_language":{"fr":{"form_of_address":"amie"}}}"#)?;
+        let (document, _) =
+            super::document(&base(&large)?, &owner, None, now()?).map_err(refused)?;
+        assert_eq!(document.persona.by_language, owner.owner().by_language);
+        let identity = document.persona.identity.ok_or("identity")?;
+        assert_eq!(identity.form_of_address, None);
+        assert_eq!(identity.gender.as_deref(), Some("female"));
+        Ok(())
+    }
+
+    #[test]
     fn policy_tables_are_shown_and_never_stored() -> TestResult {
         let text = "name = \"Mira\"\n[persona.learning]\nenabled = true\n\
                     [persona.evolution]\nmode = \"proposals\"\n";
@@ -1175,10 +1254,7 @@ enabled = true"#;
         let texts: Vec<&str> = unmapped.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(
             texts,
-            [
-                "<!-- Keine Geheimnisse\neintragen. -->",
-                "- Kontext: Rust",
-            ]
+            ["<!-- Keine Geheimnisse\neintragen. -->", "- Kontext: Rust",]
         );
         assert!(unmapped.iter().all(|row| row.document == Origin::User));
         Ok(())

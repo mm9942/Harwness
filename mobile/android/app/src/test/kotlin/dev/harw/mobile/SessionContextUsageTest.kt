@@ -11,6 +11,7 @@ import uniffi.harw_mobile_ffi.MobileApproval
 import uniffi.harw_mobile_ffi.MobileApprovalQuestion
 import uniffi.harw_mobile_ffi.MobileApprovalQuestionOption
 import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.MobileContextCompaction
 import uniffi.harw_mobile_ffi.MobileContextRound
 import uniffi.harw_mobile_ffi.MobileTurnContext
 import uniffi.harw_mobile_ffi.MobileRequestRole
@@ -284,6 +285,55 @@ class SessionContextUsageTest {
         assertNull(review.confirm("attachment-1", draft.answersFor(form)))
         assertEquals(answers, review.confirm("attachment-1", answers))
         assertNull(review.confirm("attachment-1", answers))
+    }
+
+    @Test
+    fun fillPercentUsesTheLastRequestAndALaterCompaction() {
+        val round = requireNotNull(context.round)
+        fun fill(
+            used: ULong?, next: ULong? = null, size: ULong? = 100_000uL,
+            compaction: MobileContextCompaction? = null, fallback: Long? = null,
+        ) = contextFillPercent(
+            context.copy(
+                round = round.copy(usedTokens = used, estimatedNextTokens = next, windowTokens = size),
+                compaction = compaction,
+            ),
+            fallback,
+        )
+        fun compacted(before: ULong?, after: ULong?, latest: Boolean = true) = MobileContextCompaction(
+            itemsBefore = 9u, itemsAfter = 3u, tokensBefore = before, tokensAfter = after,
+            summarized = true, elidedResults = 0u, latest = latest,
+        )
+        assertEquals(62, fill(62_000uL))
+        assertEquals(0, fill(0uL))
+        assertEquals(40, fill(null, next = 40_000uL))
+        assertEquals(100, fill(ULong.MAX_VALUE))
+        assertEquals(31, fill(62_000uL, size = null, fallback = 200_000L))
+        // 62,000 used, of which 50,000 were history that shrank to 10,000.
+        assertEquals(22, fill(62_000uL, compaction = compacted(50_000uL, 10_000uL)))
+        assertEquals(10, fill(40_000uL, compaction = compacted(50_000uL, 10_000uL)))
+        assertEquals(62, fill(62_000uL, compaction = compacted(50_000uL, 10_000uL, latest = false)))
+        assertEquals(62, fill(62_000uL, compaction = compacted(null, null, latest = false)))
+        assertEquals(100, fill(ULong.MAX_VALUE, compaction = compacted(0uL, ULong.MAX_VALUE)))
+
+        assertNull(fill(null))
+        assertNull(fill(62_000uL, size = null))
+        assertNull(fill(62_000uL, size = 0uL))
+        assertNull(fill(62_000uL, size = null, fallback = 0L))
+        assertNull(fill(62_000uL, compaction = compacted(null, 10_000uL)))
+        assertNull(fill(62_000uL, compaction = compacted(50_000uL, null)))
+        assertNull(contextFillPercent(null, 100_000L))
+        assertNull(contextFillPercent(context.copy(round = null), 100_000L))
+    }
+
+    @Test
+    fun aCompactionWithoutAKnownTurnIsShownOnlyWhileIdle() {
+        val manual = context.copy(turnId = "")
+        fun shown(running: String?) = currentTurnContext(
+            withWindow(window.copy(snapshot = snapshot.copy(turnContext = manual, runningTurnId = running))), "session-a",
+        )
+        assertEquals(manual, shown(null))
+        assertNull(shown("turn-a"))
     }
 
     @Test

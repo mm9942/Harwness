@@ -62,10 +62,10 @@ The shared Recall and Persona processor check includes the exact configured endp
 Discovery exposes the effective name. Even a change to an undisclosed field can advance the revision counter, so the counter requires its own grant. An Owner can preview the following grant on the coordinator.
 
 ```sh
-harw uia grant-personal --device DEVICE --instance UIA --expires-at RFC3339 --read-persona-revision
+harw uia grant-personal --device DEVICE --instance UIA --read-persona-revision
 ```
 
-Check the exact device, instance, expiry and complete capability list. Repeat the same arguments with `--confirm TOKEN` using the preview token. This command replaces the device grant. Include any other access that should continue in both calls. The example grants only Discover and ReadPersonaRevision. Older grant records keep their prior fields and permissions. Granting access to a model for `/persona` is a separate decision.
+On an Owner device this grant lasts until it is revoked. For any other device, add `--expires-at RFC3339` with an end of the owner's choice. Check the exact device, instance, expiry and complete capability list. Repeat the same arguments with `--confirm TOKEN` using the preview token. This command replaces the device grant. Include any other access that should continue in both calls. The example grants only Discover and ReadPersonaRevision. Older grant records keep their prior fields and permissions. Granting access to a model for `/persona` is a separate decision.
 
 The SDK's `AssistantPresentationClient::persona_revision` uses one negotiated `assistant.persona-revision.v1` visit for the selected presentation. The result binds the display name and numeric revision to the exact instance, compiled definition and configuration revision. A changed name or coordinator epoch requires fresh selection. A refused or unsupported read must not be interpreted as revision zero. Private fields, revision history and edit authority remain outside this projection.
 

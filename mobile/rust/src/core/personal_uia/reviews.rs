@@ -92,6 +92,10 @@ pub enum MobilePersonalUiaOwnerCommand {
         due_at: String,
     },
     ConfirmSchedule,
+    /// One step of the schedule editor. Only `Confirm` writes.
+    Automation {
+        step: MobileAutomationStep,
+    },
     SharedMemory,
     OpenShared {
         space: u32,
@@ -170,6 +174,227 @@ pub enum MobileScheduleChange {
     Snooze {
         row: super::MobilePersonalUiaSchedule,
         due_at: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileWeekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAutomationRule {
+    Daily,
+    Weekdays {
+        days: Vec<MobileWeekday>,
+    },
+    /// A shorter month uses its last day.
+    MonthDay {
+        day: u8,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAutomationEnd {
+    /// Last local date, inclusive.
+    Until {
+        date: String,
+    },
+    Count {
+        runs: u16,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAutomationTiming {
+    Once {
+        due_at: String,
+        time_zone: String,
+        expires_at: String,
+    },
+    Interval {
+        first_due: String,
+        time_zone: String,
+        seconds: u32,
+        max_runs: u16,
+        expires_at: String,
+    },
+    Calendar {
+        time_zone: String,
+        rule: MobileAutomationRule,
+        wall_minute: u16,
+        end: MobileAutomationEnd,
+        jitter_seconds: u32,
+        starts_at: String,
+        expires_at: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAutomationKind {
+    Reminder,
+    Research,
+    SetupHealth,
+    PersonaAnniversary,
+    Briefing,
+    Reflect,
+    GoalRevisit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAutomationStatus {
+    Scheduled,
+    Paused,
+    Cancelled,
+    Finished,
+    Expired,
+    SourceChanged,
+    SourceForgotten,
+    Revoked,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAutomationSource {
+    pub note: String,
+    pub revision: u64,
+}
+
+/// None means that the host did not report a value. It is never zero or no.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileAutomationRow {
+    pub id: String,
+    pub revision: u64,
+    pub kind: MobileAutomationKind,
+    pub status: MobileAutomationStatus,
+    pub timing: MobileAutomationTiming,
+    pub next_due: Option<String>,
+    pub runs: u16,
+    pub last_run_at: Option<String>,
+    pub last_change: Option<bool>,
+    pub skipped: Option<u32>,
+    pub source: Option<MobileAutomationSource>,
+    pub url: Option<String>,
+    pub term: Option<String>,
+    pub notify_changes: Option<bool>,
+    pub busy: bool,
+    pub can_edit: bool,
+    pub can_resume: bool,
+}
+
+/// Exact network use that the owner approves with a research change.
+#[derive(Clone, uniffi::Record)]
+pub struct MobileAutomationResearch {
+    pub url: String,
+    /// None for calendar times.
+    pub interval_seconds: Option<u32>,
+    pub daily_requests: u16,
+    pub daily_limit: u16,
+    pub ends_at: String,
+}
+
+/// Rows are named only by their position on the current page.
+#[derive(uniffi::Enum)]
+pub enum MobileAutomationStep {
+    Open,
+    /// Without a row the note is for a new schedule.
+    Notes {
+        query: String,
+        row: Option<u32>,
+    },
+    CreateReminder {
+        index: u32,
+        id: String,
+        timing: MobileAutomationTiming,
+    },
+    CreateResearch {
+        index: u32,
+        id: String,
+        url: String,
+        term: String,
+        timing: MobileAutomationTiming,
+        notify_changes: bool,
+    },
+    UseNote {
+        index: u32,
+    },
+    /// None leaves a part unchanged.
+    Edit {
+        index: u32,
+        timing: Option<MobileAutomationTiming>,
+        url: Option<String>,
+        term: Option<String>,
+        notify_changes: Option<bool>,
+    },
+    Resume {
+        index: u32,
+        expires_at: Option<String>,
+    },
+    Confirm,
+}
+
+#[derive(uniffi::Enum)]
+pub enum MobileAutomationChange {
+    CreateReminder {
+        id: String,
+        source: MobileAutomationSource,
+        timing: MobileAutomationTiming,
+    },
+    CreateResearch {
+        id: String,
+        source: MobileAutomationSource,
+        url: String,
+        term: String,
+        timing: MobileAutomationTiming,
+        notify_changes: bool,
+    },
+    Edit {
+        row: Box<MobileAutomationRow>,
+        timing: Option<MobileAutomationTiming>,
+        source: Option<MobileAutomationSource>,
+        url: Option<String>,
+        term: Option<String>,
+        notify_changes: Option<bool>,
+    },
+    Resume {
+        row: Box<MobileAutomationRow>,
+        expires_at: Option<String>,
+    },
+}
+
+#[derive(uniffi::Enum)]
+pub enum MobileAutomationView {
+    Schedules {
+        rows: Vec<MobileAutomationRow>,
+        more: bool,
+        reminders: bool,
+        research: bool,
+        checked_at: String,
+        expires_at: String,
+    },
+    Notes {
+        notes: Vec<super::MobilePersonalUiaNote>,
+        more: bool,
+        target: Option<Box<MobileAutomationRow>>,
+        reminders: bool,
+        research: bool,
+        checked_at: String,
+        expires_at: String,
+    },
+    Review {
+        change: Box<MobileAutomationChange>,
+        next: Vec<String>,
+        message: Option<String>,
+        research: Option<MobileAutomationResearch>,
+    },
+    Applied {
+        row: Box<MobileAutomationRow>,
+        replay: bool,
     },
 }
 
@@ -360,6 +585,9 @@ pub enum MobilePersonalUiaOwnerResult {
         writable: bool,
         checked_at: String,
         expires_at: String,
+        /// Why the schedule editor did not open. None if it was not tried.
+        #[uniffi(default = None)]
+        editor: Option<Status>,
     },
     ReminderNotes {
         notes: Vec<super::MobilePersonalUiaNote>,
@@ -373,6 +601,9 @@ pub enum MobilePersonalUiaOwnerResult {
     },
     Scheduled {
         row: super::MobilePersonalUiaSchedule,
+    },
+    Automation {
+        view: Box<MobileAutomationView>,
     },
     Proposals {
         persona_revision: u64,

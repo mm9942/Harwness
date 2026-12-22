@@ -438,6 +438,7 @@ When changing Harwness, prefer this source-of-truth order:
 - [docs/setup/install.md](docs/setup/install.md) — installation
 - [docs/setup/local-models.md](docs/setup/local-models.md) — local models
 - [docs/setup/dod.md](docs/setup/dod.md) — Detect · Orient · Defend
+- [docs/setup/logs.md](docs/setup/logs.md) — logs and disk limits
 - [docs/philosophy/philosophy.md](docs/philosophy/philosophy.md) — project principles
 - [docs/philosophy/coding-philosophy.md](docs/philosophy/coding-philosophy.md) — coding principles
 

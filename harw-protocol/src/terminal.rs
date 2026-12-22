@@ -12,10 +12,12 @@ pub const TERMINAL_WS_SUBPROTOCOL: &str = "harw.terminal.v1";
 /// Single upgrade offer, ordered by the client's supported versions.
 pub const TERMINAL_WS_OFFER: &str = "harw.terminal.v2, harw.terminal.v1";
 
+/// The variant order is the contract behind [`TerminalVersion::at_least`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalVersion {
     V1,
     V2,
+    V3,
 }
 
 impl TerminalVersion {
@@ -23,6 +25,7 @@ impl TerminalVersion {
         match self {
             Self::V1 => TERMINAL_WS_SUBPROTOCOL,
             Self::V2 => "harw.terminal.v2",
+            Self::V3 => "harw.terminal.v3",
         }
     }
 
@@ -30,7 +33,13 @@ impl TerminalVersion {
         match self {
             Self::V1 => TERMINAL_FEATURE,
             Self::V2 => "terminal_v2",
+            Self::V3 => "terminal_v3",
         }
+    }
+
+    /// Whether this version includes everything that `minimum` introduced.
+    pub const fn at_least(self, minimum: Self) -> bool {
+        self as u8 >= minimum as u8
     }
 }
 /// Text control envelope bound, applied before JSON decoding.
@@ -41,6 +50,8 @@ pub const MAX_TERMINAL_BINARY_BYTES: usize = MAX_TERMINAL_BLOCK_BYTES + 8;
 pub const MAX_TERMINAL_BLOCK_BYTES: usize = 16 * 1024;
 /// Maximum rows or columns of the virtual terminal.
 pub const MAX_TERMINAL_DIMENSION: u16 = 512;
+/// Maximum UTF-8 bytes in a requested start folder.
+pub const MAX_TERMINAL_DIRECTORY_BYTES: usize = 1024;
 
 /// Untrusted requested terminal dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +69,7 @@ pub enum TerminalFrameError {
     InvalidBlock,
     UnexpectedOffset,
     OffsetOverflow,
+    InvalidDirectory,
 }
 
 impl std::fmt::Display for TerminalFrameError {
@@ -68,6 +80,7 @@ impl std::fmt::Display for TerminalFrameError {
             Self::InvalidBlock => "invalid terminal block",
             Self::UnexpectedOffset => "unexpected terminal offset",
             Self::OffsetOverflow => "terminal offset overflow",
+            Self::InvalidDirectory => "invalid terminal directory",
         })
     }
 }
@@ -89,6 +102,23 @@ impl TerminalSize {
         }
         Ok(self)
     }
+}
+
+/// Validate the spelling of a requested start folder. This checks the raw
+/// string, because `Path::components` silently drops `.` parts. It neither
+/// proves that the folder exists nor grants access to it.
+///
+/// # Errors
+/// Rejects relative and oversized paths, control characters and `.` or `..` parts.
+pub fn validate_directory(directory: &str) -> Result<&str, TerminalFrameError> {
+    if !directory.starts_with('/')
+        || directory.len() > MAX_TERMINAL_DIRECTORY_BYTES
+        || directory.chars().any(char::is_control)
+        || directory.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(TerminalFrameError::InvalidDirectory);
+    }
+    Ok(directory)
 }
 
 /// Validate a decoded binary block against the receiver's expected offset.
@@ -187,6 +217,12 @@ pub enum TerminalErrorCode {
     Stale,
     NotFound,
     Backpressure,
+    /// v3 only, in reply to `OpenIn`: the start folder is missing or refused.
+    /// Nothing was started.
+    DirectoryUnavailable,
+    /// v3 only, in reply to `OpenIn`: the launcher predates start folders.
+    /// Nothing was started.
+    UpdateRequired,
 }
 
 impl std::fmt::Display for TerminalErrorCode {
@@ -199,6 +235,8 @@ impl std::fmt::Display for TerminalErrorCode {
             Self::Stale => "stale terminal generation",
             Self::NotFound => "terminal not found",
             Self::Backpressure => "terminal input backpressure",
+            Self::DirectoryUnavailable => "terminal start folder unavailable",
+            Self::UpdateRequired => "terminal service needs an update",
         })
     }
 }
@@ -216,6 +254,13 @@ pub enum TerminalClientControl {
         request_id: String,
         profile: String,
         size: TerminalSize,
+    },
+    /// v3 only. `Open` with an absolute start folder on the host.
+    OpenIn {
+        request_id: String,
+        profile: String,
+        size: TerminalSize,
+        directory: String,
     },
     Attach {
         handle: TerminalHandle,
@@ -437,5 +482,93 @@ mod terminal_contract_tests {
         assert!(
             TerminalClientControl::decode(&vec![b' '; MAX_TERMINAL_CONTROL_BYTES + 1]).is_err()
         );
+    }
+
+    #[test]
+    fn versions_are_ordered_and_the_client_offer_stays_unchanged() {
+        use TerminalVersion::{V1, V2, V3};
+
+        assert_eq!(V3.subprotocol(), "harw.terminal.v3");
+        assert_eq!(V3.feature(), "terminal_v3");
+        for (version, includes) in [
+            (V1, [true, false, false]),
+            (V2, [true, true, false]),
+            (V3, [true, true, true]),
+        ] {
+            assert_eq!(
+                [V1, V2, V3].map(|minimum| version.at_least(minimum)),
+                includes
+            );
+        }
+        assert_eq!(
+            TERMINAL_WS_OFFER,
+            format!("{}, {}", V2.subprotocol(), V1.subprotocol())
+        );
+    }
+
+    #[test]
+    fn a_start_folder_has_its_own_exact_control() -> Result<(), Box<dyn std::error::Error>> {
+        let control = TerminalClientControl::OpenIn {
+            request_id: "0123456789abcdef0123456789abcdef".into(),
+            profile: "ops".into(),
+            size: TerminalSize { rows: 24, cols: 80 },
+            directory: "/srv/project".into(),
+        };
+        let mut wire = serde_json::to_value(&control)?;
+        assert_eq!(wire["type"], "open_in");
+        assert_eq!(wire["directory"], "/srv/project");
+        let decode = |wire: &serde_json::Value| -> serde_json::Result<_> {
+            Ok(TerminalClientControl::decode(&serde_json::to_vec(wire)?))
+        };
+        assert_eq!(decode(&wire)?, Ok(control));
+        wire["uid"] = 0.into();
+        assert_eq!(decode(&wire)?, Err(TerminalFrameError::InvalidControl));
+
+        // An older control never carries a folder that its peer would ignore.
+        let open = br#"{"type":"open","request_id":"0123456789abcdef0123456789abcdef","profile":"ops","size":{"rows":24,"cols":80},"directory":"/srv"}"#;
+        assert!(TerminalClientControl::decode(open).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn start_folders_are_absolute_bounded_and_free_of_relative_parts() {
+        let longest = format!("/{}", "a".repeat(MAX_TERMINAL_DIRECTORY_BYTES - 1));
+        let multibyte = format!(
+            "/a{}",
+            "\u{e4}".repeat(MAX_TERMINAL_DIRECTORY_BYTES / 2 - 1)
+        );
+        assert_eq!(multibyte.len(), MAX_TERMINAL_DIRECTORY_BYTES);
+        for valid in [
+            "/",
+            "/srv/project",
+            "/srv/..x/x..",
+            "/srv/...",
+            longest.as_str(),
+            multibyte.as_str(),
+        ] {
+            assert_eq!(validate_directory(valid), Ok(valid));
+        }
+        let too_long = format!("{longest}a");
+        let too_many_bytes = format!("{multibyte}\u{e4}");
+        assert!(too_many_bytes.chars().count() < MAX_TERMINAL_DIRECTORY_BYTES);
+        for invalid in [
+            "",
+            "srv/project",
+            "~/project",
+            "/a/../b",
+            "/a/..",
+            "/a/.",
+            "/./a",
+            "/a\nb",
+            "/a\u{7f}",
+            "/a\0",
+            too_long.as_str(),
+            too_many_bytes.as_str(),
+        ] {
+            assert_eq!(
+                validate_directory(invalid),
+                Err(TerminalFrameError::InvalidDirectory)
+            );
+        }
     }
 }

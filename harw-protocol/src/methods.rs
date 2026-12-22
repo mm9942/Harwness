@@ -147,6 +147,7 @@ pub const METHOD_JOBS_CANCEL: &str = "jobs.cancel";
 pub const METHOD_JOBS_RETRY: &str = "jobs.retry";
 pub const METHOD_AGENTS_LIST: &str = "agents.list";
 pub const METHOD_AGENTS_STOP: &str = "agents.stop";
+pub const METHOD_AGENTS_SELECT: &str = "agents.select";
 
 pub const NOTIF_SESSION_EVENT: &str = "event.session";
 pub const NOTIF_TURN_EVENT: &str = "event.turn";
@@ -242,6 +243,7 @@ pub const OVERVIEW_METHODS: &[&str] = &[
     METHOD_JOBS_RETRY,
     METHOD_AGENTS_LIST,
     METHOD_AGENTS_STOP,
+    METHOD_AGENTS_SELECT,
 ];
 
 /// R18 D-A: the closed `tool.*` method table.
@@ -278,6 +280,8 @@ pub const METHOD_DOD_ASK_ANSWER: &str = "dod.ask.answer";
 /// Read a retained receipt for one exact triage answer under its original grant.
 pub const METHOD_DOD_ASK_RECEIPT: &str = "dod.ask.receipt";
 pub const METHOD_CLOUD_FILE_CHUNK: &str = "cloud.files.chunk";
+/// Name under which one binary sealed Files frame is admitted (feature cloud_files.v2). Never a JSON request.
+pub const METHOD_CLOUD_FILES_FRAME: &str = "cloud.files.frame";
 /// Device/profile-scoped encrypted library, separately negotiated at minor 5.
 pub const METHOD_CLOUD_LIBRARY: &str = "cloud.library";
 /// Independent manual work create/receipt path, not exposed as a model tool.

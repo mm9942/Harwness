@@ -34,6 +34,7 @@ fn snapshot() -> Snapshot {
         defense_audit_unreadable: false,
         verified_empty: false,
         owner_status: None,
+        dispatcher: None,
         findings: Vec::new(),
         verdicts: None,
         feed_head: None,
@@ -58,6 +59,7 @@ fn snapshot() -> Snapshot {
             terminal_committed: None,
             terminal: Vec::new(),
         }),
+        history: None,
     }
 }
 
@@ -80,6 +82,7 @@ fn finding(sequence: u64, severity: &str) -> FindingRow {
         record_digest: Some(format!("{sequence:064x}")),
         containment: None,
         attribution: None,
+        origin: None,
     }
 }
 

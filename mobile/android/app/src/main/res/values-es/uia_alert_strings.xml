@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="uia_alert_channel">Mensajes del asistente personal</string>
+    <string name="uia_alert_channel">Mensajes y avisos del asistente personal</string>
     <string name="uia_alert_title">Mensaje nuevo</string>
     <string name="uia_alert_text">Desbloquea Harw para comprobar el mensaje.</string>
     <string name="uia_alert_stop">Detener avisos de esta conexión</string>
     <string name="uia_alert_disabled">Las notificaciones de Android están desactivadas. Los mensajes no leídos siguen disponibles aquí.</string>
     <string name="uia_alert_android">Notificaciones de Android</string>
-    <string name="uia_alert_enable">Avisarme de mensajes nuevos</string>
-    <string name="uia_alert_confirm">Comprobar por Onion los mensajes nuevos de %1$s en %2$s aproximadamente cada minuto, incluso en segundo plano. Los avisos ocultan nombres y texto. Las comprobaciones terminan al desconectar o cambiar de asistente. Abrir un aviso no marca el mensaje como leído.</string>
+    <string name="uia_alert_enable">Avisarme de mensajes y avisos nuevos</string>
+    <string name="uia_alert_confirm">Comprobar por Onion los mensajes, recordatorios y resultados nuevos de %1$s en %2$s aproximadamente cada minuto, incluso en segundo plano. Los avisos ocultan nombres y texto. Las comprobaciones terminan al desconectar o cambiar de asistente. Abrir un aviso no marca el mensaje como leído.</string>
     <string name="uia_alert_stale">Este aviso ya no está disponible. Revisa la conversación actual.</string>
     <string name="uia_alert_linked">Mensaje del aviso</string>
 </resources>

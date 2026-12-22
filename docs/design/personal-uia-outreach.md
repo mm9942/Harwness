@@ -35,16 +35,27 @@ Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --inst
 
 | Aktion | Wirkung |
 | --- | --- |
+| `mode` | Kontaktart, eigene Recherche, Abstand, Wochenlimit und dauerhafte Ruhezeiten anzeigen |
+| `mode off`, `mode follow-ups` oder `mode personal` | Kein Kontakt ohne Anfrage, nur einzeln freigegebene Anlässe oder zusätzlich Anlässe, die die UIA unter den erlaubten Themen selbst wählt |
+| `mode --research on` oder `off` | Erlauben oder verbieten, Ergebnisse eigener Recherche ohne Anfrage zu teilen. Bisher erzeugt die UIA aus dieser Erlaubnis noch keinen Kontakt |
+| `mode --interval-hours 48 --weekly-limit 2` | Mindestabstand von 24 bis 720 Stunden und Wochenlimit von 1 bis 7 festlegen |
+| `mode --time-zone Europe/Berlin --quiet-from 22:00 --quiet-until 08:00` | Dauerhafte Ruhezeiten festlegen. Alle drei Angaben gehören zusammen |
+| `allow --space ideas --fact sketch --low-risk --allow-canonical-readership` | Ein Thema für `mode personal` erlauben. Der Befehl startet keinen Kontakt und braucht dieselben Quellfreigaben wie `enable` |
+| `disallow --space ideas --fact sketch` | Diese Erlaubnis entziehen und daraus entstandene offene Anlässe zurückziehen. Eine einzelne Freigabe desselben Themens bleibt |
 | `status` | Freigabestatus, Pause, offene Anlässe und jüngste Ergebnisse ohne Nachrichtentext |
 | `pause --until "$RESUME"` | Noch nicht begonnene Anlässe zurückstellen und einen laufenden Entwurf verwerfen |
 | `mute --space ideas --fact sketch` | Das Thema für die Instanz sperren und offene Anlässe verwerfen |
 | `unmute --space ideas --fact sketch` | Die Sperre aufheben. Verworfene Anlässe bleiben beendet |
 | `withdraw --occurrence "$ID"` | Einen noch offenen Anlass zurückziehen |
-| `off` | Optionale Gespräche abschalten und offene Anlässe verwerfen |
+| `off` | Optionale Gespräche abschalten, wartende Nachrichten zurückziehen sowie `personal` und eigene Recherche ausschalten. Ein späteres `enable` schaltet nur einzeln freigegebene Anlässe wieder ein. Bestellte Erinnerungen laufen weiter |
 | `inbox --kind openings` | Die im persönlichen Chat veröffentlichten Fragen abrufen |
 | `inbox --kind reminders` | Getrennt bestellte Erinnerungen auf dem berechtigten Gerät abrufen, einschließlich gespeicherter Recherche- und Einrichtungsergebnisse |
 | `ack --kind openings --event "$EVENT" --read` | Den Empfang auf diesem Gerät und das Lesen für den Nutzer bestätigen |
 | `why --event "$EVENT"` | Anlass und Revisionen anzeigen. Der Themenname erfordert weiter die ursprüngliche Berechtigung |
+
+Bei `mode` gilt weniger Kontakt sofort. Mehr Kontakt zeigt zuerst eine Vorschau und gilt erst nach demselben Befehl mit `--confirm "$CONFIRMATION"`. `personal` und eigene Recherche erfordern dauerhafte Ruhezeiten. Eigene Recherche setzt außerdem eingeschalteten Kontakt voraus. `allow` zeigt immer zuerst eine Vorschau.
+
+Im lokalen Chat zeigt `/proactive show` die Kontaktregel der Assistenz, die in diesem Profil betrieben wird. `/proactive set REVISION POLICY-JSON` ersetzt sie auf Grundlage der gezeigten Revision, `/proactive off` schaltet den Kontakt ab. Themen erscheinen nur als Prüfsumme. Neue Themen lassen sich hier nicht erlauben. Erlaubt die Änderung mehr Kontakt, wird zunächst nichts gespeichert. Die Vorschau nennt dann den Befehl mit `--confirm`.
 
 Die Zustellung erfolgt beim Abruf. Das Gateway versendet keine Push-Nachricht. Der persönliche Chat enthält genau einen normalen Assistentenbeitrag mit stabiler ID. Berechtigte Geräte sehen denselben Beitrag. Im Terminal ist die Initiative der UIA gekennzeichnet. Die Inbox kann mit `--after "$CURSOR" --limit 8` fortgesetzt werden. Für die Inbox sind Lese- und Senderecht nötig. Bereits an das Modell übermittelte Daten lassen sich durch eine Pause oder Sperre nicht zurückholen. Bereits veröffentlichte Chatbeiträge und schon abgerufene Kopien bleiben bestehen. Erinnerungen folgen den eigenen Regeln der Werkbank und funktionieren auch bei ausgeschaltetem Kontakt.
 
@@ -55,14 +66,29 @@ Die Freigabe gilt für ein einzelnes registriertes Owner-Gerät mit Freigabe- un
 ```sh
 harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access read
 harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access restrict --allow-watch
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access manage
 harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access off
 ```
 
-`read` gibt den Schalter, die Pause, die Ruhezeiten, Zeitzonen und Ablaufzeiten offener Anlässe frei. Die Fernansicht zeigt einen Ablauf höchstens 24 Stunden im Voraus, auch bei einer Regel ohne Enddatum. Die gespeicherte Regel bleibt davon unberührt. Jedes Gerät sieht eigene zufällig abgeleitete Kennungen. Thema, Gedächtnisquelle und Nachrichteninhalt bleiben außerhalb der Ansicht. `restrict` erlaubt zusätzlich, eine vorhandene Ruhezeit zu verlängern, einen Anlass zurückzuziehen, bis zu 24 Stunden zu pausieren oder Gespräche abzuschalten. Eine Zeitänderung während eines Entwurfs verwirft dessen Ergebnis. Nur der lokale Owner kann Gespräche wieder aktivieren oder weitere Quellen zulassen.
+`read` gibt den Schalter, die Pause, die Ruhezeiten, Zeitzonen und Ablaufzeiten offener Anlässe frei. Dazu kommen Kontaktart, eigene Recherche, Mindestabstand, Limits, dauerhafte Ruhezeiten sowie Anzahl und Stummschaltung der Themen, jeweils ohne Themennamen. Die Fernansicht zeigt einen Ablauf höchstens 24 Stunden im Voraus, auch bei einer Regel ohne Enddatum. Die gespeicherte Regel bleibt davon unberührt. Jedes Gerät sieht eigene zufällig abgeleitete Kennungen. Thema, Gedächtnisquelle und Nachrichteninhalt bleiben außerhalb der Ansicht. `restrict` erlaubt zusätzlich, eine vorhandene Ruhezeit zu verlängern, einen Anlass zurückzuziehen, bis zu 24 Stunden zu pausieren, den Kontakt zu verringern oder Gespräche abzuschalten. Eine Zeitänderung während eines Entwurfs verwirft dessen Ergebnis.
+
+`manage` umfasst `restrict` und erlaubt dem Gerät zusätzlich, die Kontaktart anzuheben, eigene Recherche einzuschalten und den Mindestabstand zu verkürzen. Jede solche Änderung braucht auf dem Gerät eine eigene Vorschau, die höchstens 90 Sekunden gilt. Die Freigabe setzt dauerhafte Ruhezeiten voraus. Neue Themen und Quellen erlaubt nur der lokale Owner. Freigaben aus der Zeit vor dieser Version zeigen keine Kontaktregeln und müssen dafür neu erteilt werden.
 
 Mit `--allow-watch` kann das Gerät im Vordergrund die Zahl ungelesener Beiträge des ausgewählten persönlichen Chats einblenden. Die Anzeige benötigt eine aktuelle Freigabe und einen separaten berechtigten Abruf des Posteingangs derselben Instanz. Die Wahl gilt nur auf diesem Gerät und lässt sich wieder ausschalten. Sie setzt keine Lesemarkierung und startet weder einen Hintergrunddienst noch einen Modellaufruf. Eine neue Gerätefreigabe setzt die Wahl zurück.
 
-Auf dem Client zeigt `harw uia chat --host "$HOST" --instance "$INSTANCE" outreach inspect` den Stand. Eine Änderung benötigt die aktuelle Revision, eine Vorschau und eine ausdrückliche Bestätigung innerhalb von höchstens 90 Sekunden. Nach einem Konflikt, Verbindungsabbruch oder abgelaufenen Bestätigungscode zuerst den aktuellen Stand erneut abrufen. Eine neue Koordinatorepoche oder geänderte Geräteberechtigung macht die Freigabe ungültig. `share --access off` entzieht die Fernsteuerung. Der eigenständige Befehl `off` schaltet die Gespräche ab.
+Auf dem Client zeigt `harw uia chat --host "$HOST" --instance "$INSTANCE" outreach inspect` den Stand. Eine Änderung benötigt die aktuelle Revision, eine Vorschau und eine ausdrückliche Bestätigung innerhalb von höchstens 90 Sekunden. Nach einem Konflikt, Verbindungsabbruch oder abgelaufenen Bestätigungscode zuerst den aktuellen Stand erneut abrufen. Eine Kontaktfreigabe bis zum Widerruf übersteht einen Neustart des Gateways. Eine Freigabe mit Enddatum und eine vor dieser Version gespeicherte enden mit dem nächsten Neustart. Ein geändertes Gerät, eine andere Assistenz, eine geänderte Konfiguration oder eine neue Geräteberechtigung beenden die Freigabe immer. `share --access off` entzieht die Fernsteuerung. Der eigenständige Befehl `off` schaltet die Gespräche ab.
+
+Die Kontaktregeln selbst zeigt und ändert `contact`. Jeder Aufruf ändert höchstens eine Einstellung. `$REVIEW` stammt aus `data.review` der letzten Anzeige.
+
+```sh
+harw --json uia chat --host "$HOST" --instance "$INSTANCE" contact
+harw --json uia chat --host "$HOST" --instance "$INSTANCE" contact --contact-mode off --review "$REVIEW"
+harw --json uia chat --host "$HOST" --instance "$INSTANCE" contact --research on --review "$REVIEW"
+harw --json uia chat --host "$HOST" --instance "$INSTANCE" contact --interval-hours 72 --review "$REVIEW"
+harw --json uia chat --host "$HOST" --instance "$INSTANCE" contact --after "$CURSOR" --review "$REVIEW"
+```
+
+`--contact-mode` nimmt `off`, `follow-ups` oder `personal`. Weniger Kontakt gilt sofort. Für mehr Kontakt liefert der erste Aufruf nur eine Vorschau. Zum Bestätigen dieselbe Änderung mit dem neuen Wert aus `data.review` wiederholen. `--after` lädt weitere Themen mit dem Wert aus `data.view.next`.
 
 ## Hinweise auf allen eigenen Geräten
 

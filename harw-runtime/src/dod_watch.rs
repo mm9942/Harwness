@@ -18,10 +18,11 @@ pub use incident::{
     hand_over, read_incident, record_incident,
 };
 pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
+pub use progress::{DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason};
 pub use source::DodSystemSource;
 pub use triage::DodTriageSpawner;
 
-use self::progress::{Attempt, Disposition, MAX_PENDING, Progress};
+use self::progress::{Attempt, Disposition, Gaps, Loss, MAX_PENDING, Progress};
 use self::source::SourceIdentity;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 use harw_core_bridge::security_verdict::{
     ObservedVerdictSink, VerdictAcceptError, VerdictBinding, accept_security_verdict,
 };
+use harw_dod_client::findings::VerifiedExportTail;
 use harw_dod_client::{FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail};
 use harw_dod_dispatch::{
     AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding, DispatchState,
@@ -198,6 +200,7 @@ struct Header {
     sentinel_uid: u32,
     initialized: bool,
     ingest: Option<FindingsCursor>,
+    /// A recorded gap is open. Historic gaps stay in `gaps`.
     coverage_gap: bool,
     skipped_unattributed: u64,
     dispatcher_digest: String,
@@ -212,6 +215,9 @@ struct Header {
     progress: Progress,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     overrides: Overrides,
+    /// Empty together with a set `coverage_gap` only in an older state.
+    #[serde(default, skip_serializing_if = "Gaps::is_empty")]
+    gaps: Gaps,
 }
 
 struct JournalEvent<'a> {
@@ -255,6 +261,7 @@ impl Header {
             source: None,
             progress: Progress::default(),
             overrides: Overrides::default(),
+            gaps: Gaps::default(),
         }
     }
 
@@ -269,6 +276,8 @@ impl Header {
             || self.dispatcher_digest != ContentDigest::of(dispatcher).to_string()
             || !self.progress.valid()
             || !self.overrides.valid()
+            || !self.gaps.valid()
+            || (!self.gaps.is_empty() && self.coverage_gap != self.gaps.open())
             || self.source.as_ref().is_some_and(|source| {
                 source.uid != uid || !self.progress.matches_host(&source.host)
             })
@@ -439,23 +448,56 @@ impl Header {
         }
     }
 
-    fn mark_gap(&mut self, now: i64, reason: &str) -> bool {
-        let changed = !self.coverage_gap
-            || self.journal.last().is_none_or(|last| {
-                last.kind != wire::DispatchEventKind::SourceGap
-                    || last.detail.as_deref() != Some(reason)
-            });
-        self.coverage_gap = true;
-        if changed {
+    /// Record a loss after the current position. One gap writes one journal row,
+    /// however often the same evidence is read.
+    fn note_gap(&mut self, now: i64, loss: &Loss<'_>) -> bool {
+        let (changed, new) = self.gaps.note(now, self.ingest.as_ref(), loss);
+        self.coverage_gap = self.gaps.open();
+        if new {
             self.record(
                 now,
                 JournalEvent {
-                    detail: Some(reason),
+                    detail: Some(loss.reason.as_str()),
                     ..JournalEvent::new(wire::DispatchEventKind::SourceGap)
                 },
             );
         }
         changed
+    }
+
+    fn settle_gaps(&mut self, now: i64, caught_up: bool) -> bool {
+        let changed = self.gaps.settle(now, caught_up, &mut self.progress);
+        self.coverage_gap = self.gaps.open();
+        changed
+    }
+
+    /// Read the lasting gap mark of an older state as the gaps it stood for.
+    ///
+    /// The first baseline lost nothing, and an unstable export held the cursor.
+    /// Every other journal row was a loss. A mark whose cause is no longer
+    /// retained stays an open gap of unknown time and reason.
+    fn adopt_old_gap(&mut self) {
+        if !self.coverage_gap || !self.gaps.is_empty() {
+            return;
+        }
+        for row in &self.journal {
+            if row.kind != wire::DispatchEventKind::SourceGap {
+                continue;
+            }
+            let reason = match row.detail.as_deref() {
+                Some("initial-baseline" | "unstable-export") => continue,
+                Some("cursor-gap") => GapReason::MissingRows,
+                Some("legacy-terminal-coverage") => GapReason::LegacyCoverage,
+                _ => GapReason::Unrecorded,
+            };
+            self.gaps.restore(Some(row.at_unix), reason);
+        }
+        if self.gaps.is_empty()
+            && (self.journal_head > self.journal.len() as u64 || self.progress.fenced())
+        {
+            self.gaps.restore(None, GapReason::Unrecorded);
+        }
+        self.coverage_gap = self.gaps.open();
     }
 
     /// The latest model verdict on the activity of an open question.
@@ -716,9 +758,10 @@ impl Namespace {
         if split > MAX_HEADER {
             return Err(invalid());
         }
-        let header: Header = serde_json::from_slice(&bytes[..split]).map_err(|_| invalid())?;
+        let mut header: Header = serde_json::from_slice(&bytes[..split]).map_err(|_| invalid())?;
         let state = &bytes[split + 1..];
         header.validate(uid, state)?;
+        header.adopt_old_gap();
         let dispatch = DispatchState::from_json_bounded(state).map_err(|_| invalid())?;
         let dispatch = Dispatcher::restore(config, dispatch).map_err(|_| invalid())?;
         Ok((header, dispatch))
@@ -855,7 +898,7 @@ fn fail_restored(
 /// unstable export, and a cursor or question that the export cannot confirm. An
 /// attempt in flight ends as failed and is never run again: no verdict was
 /// accepted here, which does not mean that none was written. Only a new
-/// occurrence can be triaged. The coverage gap is always marked.
+/// occurrence can be triaged. A legacy coverage gap is always recorded.
 fn adopt(
     mut header: Header,
     mut dispatcher: Dispatcher,
@@ -930,7 +973,16 @@ fn adopt(
             },
         );
     }
-    header.mark_gap(now_unix, "legacy-terminal-coverage");
+    header.note_gap(
+        now_unix,
+        &Loss {
+            reason: GapReason::LegacyCoverage,
+            lines: 0,
+            before: None,
+            missing: None,
+            lost: true,
+        },
+    );
     header.source = Some(source.identity.clone());
     Ok((header, dispatcher))
 }
@@ -994,9 +1046,22 @@ struct Live {
     last_poll: Option<Instant>,
     egress_ready: bool,
     poisoned: bool,
+    /// When a complete current capture was last processed.
+    followed_unix: Option<i64>,
+    /// Why and since when the owner does not follow the source.
+    stop: Option<(DispatcherStop, i64)>,
 }
 
 impl Live {
+    /// Stop until a reload. The first cause and its time stay.
+    fn halt(&mut self, reason: DispatcherStop) {
+        if !self.poisoned {
+            self.stop = Some((reason, OffsetDateTime::now_utc().unix_timestamp()));
+        }
+        self.poisoned = true;
+        self.last_poll = None;
+    }
+
     fn reconcile(&mut self) {
         self.header.progress.link_retained(&self.dispatcher);
         self.header.progress.complete_prefix();
@@ -1140,6 +1205,8 @@ impl DodWatch {
                 last_poll: None,
                 egress_ready,
                 poisoned: false,
+                followed_unix: None,
+                stop: None,
             }),
         };
         owner.recover()?;
@@ -1178,6 +1245,8 @@ impl DodWatch {
                 last_poll: None,
                 egress_ready: true,
                 poisoned: false,
+                followed_unix: None,
+                stop: None,
             }),
         })
     }
@@ -1206,6 +1275,46 @@ impl DodWatch {
         self.live.lock().is_ok_and(|live| Self::current(&live))
     }
 
+    /// What the dispatcher does now, apart from the newest recorded gap.
+    #[must_use]
+    pub fn follow(&self) -> DispatcherFollow {
+        let Ok(live) = self.live.lock() else {
+            return DispatcherFollow {
+                state: DispatcherState::Stopped {
+                    reason: DispatcherStop::StateNotDurable,
+                    since_unix: None,
+                },
+                gap: None,
+                gaps_total: 0,
+                skipped_lines_total: 0,
+            };
+        };
+        let state = match live.stop {
+            // A refused source is not why a poisoned owner stopped.
+            Some((reason, since)) if !live.poisoned || reason != DispatcherStop::SourceRefused => {
+                DispatcherState::Stopped {
+                    reason,
+                    since_unix: Some(since),
+                }
+            }
+            _ if live.poisoned => DispatcherState::Stopped {
+                reason: DispatcherStop::StateNotDurable,
+                since_unix: live.followed_unix,
+            },
+            _ if Self::current(&live) => DispatcherState::Following,
+            _ => DispatcherState::WaitingForSource {
+                since_unix: live.followed_unix,
+            },
+        };
+        let gaps = &live.header.gaps;
+        DispatcherFollow {
+            state,
+            gap: gaps.latest().cloned(),
+            gaps_total: gaps.recorded(),
+            skipped_lines_total: gaps.skipped_lines(),
+        }
+    }
+
     fn poll(&self) -> io::Result<Vec<Work>> {
         {
             // An answer committed just before a stop is still uncounted.
@@ -1216,13 +1325,30 @@ impl DodWatch {
         }
         let source = self.source.as_ref().ok_or_else(invalid)?;
         let now = OffsetDateTime::now_utc();
-        let health = source.health(now)?;
-        let capture = source.tail(now)?;
+        let read = source
+            .health(now)
+            .and_then(|health| Ok((health, source.tail(now)?)));
+        let (health, capture) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                let mut live = self.live.lock().map_err(|_| invalid())?;
+                if !live.poisoned && live.stop.is_none() {
+                    live.stop = Some((DispatcherStop::SourceRefused, now.unix_timestamp()));
+                }
+                return Err(error);
+            }
+        };
         let fresh = capture.as_ref().is_some_and(|capture| !capture.unstable) && health.is_some();
         let capture = capture.unwrap_or_default();
         let snapshot = fresh.then(|| source.snapshot(capture.tail.clone(), health, now));
         let egress_ready = self.route.admitted();
-        self.live.lock().map_err(|_| invalid())?.egress_ready = egress_ready;
+        {
+            let mut live = self.live.lock().map_err(|_| invalid())?;
+            live.egress_ready = egress_ready;
+            if !live.poisoned {
+                live.stop = None;
+            }
+        }
         self.ingest_capture(capture, now.unix_timestamp(), fresh)?;
         match snapshot {
             Some(snapshot) => self.prepare(snapshot, now.unix_timestamp()),
@@ -1230,33 +1356,40 @@ impl DodWatch {
         }
     }
 
+    /// Process a capture. An unstable one says nothing about its rows, so the
+    /// cursor is held and the next poll reads them again. This loses nothing.
     fn ingest_capture(
         &self,
-        capture: harw_dod_client::findings::VerifiedExportTail,
+        capture: VerifiedExportTail,
         now: i64,
         current: bool,
     ) -> io::Result<()> {
         if !capture.unstable {
-            return self.ingest_with_source(capture.tail, now, current);
+            return self.ingest_with_source(capture, now, current);
         }
         let mut live = self.live.lock().map_err(|_| invalid())?;
         live.last_poll = None;
         if live.poisoned {
             return Err(invalid());
         }
-        self.ns.confirm()?;
-        if live.header.mark_gap(now, "unstable-export") {
-            self.persist(&mut live)?;
-        }
-        Ok(())
+        self.ns.confirm()
     }
 
     #[cfg(test)]
     fn ingest(&self, tail: FindingsTail, now: i64) -> io::Result<()> {
-        self.ingest_with_source(tail, now, true)
+        let capture = VerifiedExportTail {
+            tail,
+            ..Default::default()
+        };
+        self.ingest_with_source(capture, now, true)
     }
 
-    fn ingest_with_source(&self, tail: FindingsTail, now: i64, current: bool) -> io::Result<()> {
+    fn ingest_with_source(
+        &self,
+        capture: VerifiedExportTail,
+        now: i64,
+        current: bool,
+    ) -> io::Result<()> {
         let mut live = self.live.lock().map_err(|_| invalid())?;
         if live.poisoned {
             return Err(invalid());
@@ -1264,20 +1397,19 @@ impl DodWatch {
         self.ns.confirm()?;
         let before = live.dispatcher.counters().breaker_trips;
         let mut changed = false;
+        let mut caught_up = false;
         if !live.header.initialized {
-            // Baseline previously retained history and explain its absent triage coverage.
-            if tail.truncated || !tail.lines.is_empty() {
-                live.header.mark_gap(now, "initial-baseline");
-            }
-            for position in tail.lines.iter().filter_map(FindingsCursor::of) {
+            // Baseline previously retained history. It was never due for triage,
+            // so its absence is not a gap.
+            for position in capture.tail.lines.iter().filter_map(FindingsCursor::of) {
                 if live.header.progress.observe(&position) {
                     live.header.ingest = Some(position);
                 }
             }
             live.header.initialized = true;
             changed = true;
-        } else if current || !tail.lines.is_empty() {
-            changed = self.ingest_page(&mut live, tail, now, current);
+        } else if current || !capture.tail.lines.is_empty() {
+            (changed, caught_up) = self.ingest_page(&mut live, capture, now, current);
         }
         let expired = live.dispatcher.expire_questions(now);
         if !expired.is_empty() {
@@ -1286,6 +1418,9 @@ impl DodWatch {
         }
         if changed {
             live.reconcile();
+        }
+        changed |= live.header.settle_gaps(now, caught_up);
+        if changed {
             self.persist(&mut live)?;
             if let Some(metrics) = &self.metrics {
                 let episodes = live
@@ -1299,45 +1434,91 @@ impl DodWatch {
             }
         }
         live.last_poll = current.then(Instant::now);
+        if current {
+            live.followed_unix = Some(now);
+        }
         Ok(())
     }
 
-    fn ingest_page(&self, live: &mut Live, tail: FindingsTail, now: i64, current: bool) -> bool {
+    /// Admit the next rows after the cursor in one walk over the capture.
+    /// Returns whether the state changed and whether the walk reached the end.
+    ///
+    /// A line that cannot be read is counted in the gap between the rows around
+    /// it. The cursor before it identifies this gap, so nothing about the line
+    /// itself is kept and the next poll finds the same gap again.
+    fn ingest_page(
+        &self,
+        live: &mut Live,
+        capture: VerifiedExportTail,
+        now: i64,
+        current: bool,
+    ) -> (bool, bool) {
+        let VerifiedExportTail {
+            tail,
+            unsealed,
+            damaged,
+            ..
+        } = capture;
         let room = MAX_PENDING.saturating_sub(live.header.progress.pending.len());
         if room == 0 {
-            return false;
+            return (false, false);
         }
-        let gap =
-            harw_dod_client::cursor::replay_page(tail.clone(), live.header.ingest.as_ref(), room)
-                .gap;
+        let limit = room.min(64);
+        let cut = tail.truncated && !unsealed && damaged.is_empty();
+        let total = tail.lines.len();
         let since = harw_dod_client::lines_after(tail, live.header.ingest.as_ref());
-        let mut changed = gap && live.header.mark_gap(now, "cursor-gap");
-        let unprocessed = since
-            .lines
-            .into_iter()
-            .filter(|line| {
-                FindingsCursor::of(line).is_some_and(|position| {
-                    !live.header.progress.seen(&position)
-                        && !live
-                            .header
-                            .progress
-                            .retired_instance(&position, live.header.ingest.as_ref())
-                })
-            })
-            .take(room.min(64))
-            .collect::<Vec<_>>();
-        for line in unprocessed {
+        // The rows after the cursor are always the end of the capture.
+        let start = total.saturating_sub(since.lines.len());
+        let regressed = live
+            .header
+            .ingest
+            .as_ref()
+            .zip(since.cursor.as_ref())
+            .is_some_and(|(old, head)| old.instance == head.instance && head.seq < old.seq);
+        let mut changed = false;
+        if since.gap || regressed || (live.header.ingest.is_none() && cut) {
+            changed = live.header.note_gap(
+                now,
+                &Loss {
+                    reason: GapReason::MissingRows,
+                    lines: 0,
+                    before: None,
+                    missing: None,
+                    lost: true,
+                },
+            );
+        }
+        let mut damage = damaged.into_iter().filter(|at| *at >= start).peekable();
+        let mut skipped = 0_u64;
+        let mut taken = 0_usize;
+        for (index, line) in (start..).zip(since.lines) {
+            while damage.next_if(|at| *at <= index).is_some() {
+                skipped = skipped.saturating_add(1);
+            }
             let Some(position) = FindingsCursor::of(&line) else {
+                skipped = skipped.saturating_add(1);
                 continue;
             };
-            if live
-                .header
-                .progress
-                .retired_instance(&position, live.header.ingest.as_ref())
-                || !live.header.progress.observe(&position)
+            if live.header.progress.seen(&position)
+                || live
+                    .header
+                    .progress
+                    .retired_instance(&position, live.header.ingest.as_ref())
             {
+                if since.gap {
+                    // The whole tail came back. What lies before a processed
+                    // row was handled together with that row.
+                    skipped = 0;
+                }
                 continue;
             }
+            if taken == limit {
+                return (changed, false);
+            }
+            if !live.header.progress.observe(&position) {
+                continue;
+            }
+            taken += 1;
             // Preserve a durable position even for notice-only and policy drops.
             let duplicate_id = live
                 .header
@@ -1367,15 +1548,37 @@ impl DodWatch {
                 .canonical_rule_id(&line.rule_id)
                 .unwrap_or(harw_dod_dispatch::UNKNOWN_RULE);
             let unattributed = line.dispatch.is_none();
+            let missing = live
+                .header
+                .ingest
+                .as_ref()
+                .filter(|old| old.instance == position.instance)
+                .and_then(|old| position.seq.checked_sub(old.seq)?.checked_sub(1));
             let gap_before = match &live.header.ingest {
-                Some(old) if old.instance == position.instance => {
-                    old.seq.checked_add(1) != Some(position.seq)
-                }
+                Some(old) if old.instance == position.instance => missing != Some(0),
                 _ => position.seq != 1,
             };
-            if gap_before {
-                live.header.mark_gap(now, "cursor-gap");
+            if gap_before || skipped != 0 {
+                live.header.note_gap(
+                    now,
+                    &Loss {
+                        reason: if skipped == 0 {
+                            GapReason::MissingRows
+                        } else {
+                            GapReason::UnreadableLine
+                        },
+                        lines: skipped,
+                        before: Some(&position),
+                        missing,
+                        lost: gap_before,
+                    },
+                );
+            } else {
+                live.header
+                    .gaps
+                    .reach(live.header.ingest.as_ref(), &position, missing);
             }
+            skipped = 0;
             live.header
                 .progress
                 .enqueue(position.clone(), line, gap_before);
@@ -1414,13 +1617,25 @@ impl DodWatch {
             live.header.ingest = Some(position);
             changed = true;
         }
-        changed
+        skipped = skipped.saturating_add(damage.count() as u64);
+        if skipped != 0 {
+            changed |= live.header.note_gap(
+                now,
+                &Loss {
+                    reason: GapReason::UnreadableLine,
+                    lines: skipped,
+                    before: None,
+                    missing: None,
+                    lost: false,
+                },
+            );
+        }
+        (changed, true)
     }
 
     fn persist(&self, live: &mut Live) -> io::Result<()> {
         if let Err(error) = self.ns.save(&live.header, &live.dispatcher) {
-            live.poisoned = true;
-            live.last_poll = None;
+            live.halt(DispatcherStop::StateNotDurable);
             return Err(error);
         }
         if let Some(metrics) = &self.metrics {
@@ -1874,14 +2089,15 @@ impl DodWatch {
             live.last_poll = None;
         }
         self.recover()?;
-        self.live.lock().map_err(|_| invalid())?.poisoned = false;
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        live.poisoned = false;
+        live.stop = None;
         Ok(())
     }
 
     fn invalidate(&self) {
         if let Ok(mut live) = self.live.lock() {
-            live.poisoned = true;
-            live.last_poll = None;
+            live.halt(DispatcherStop::RunUnsettled);
         }
     }
 
@@ -2221,8 +2437,7 @@ impl DodWatch {
             return Err(denied());
         }
         if self.ns.save(&header, &candidate).is_err() {
-            live.poisoned = true;
-            live.last_poll = None;
+            live.halt(DispatcherStop::StateNotDurable);
             return Err(unavailable());
         }
         self.publish_answer(live, header, candidate);
@@ -2581,18 +2796,22 @@ mod tests {
         Ok(())
     }
 
+    /// A notice-only row with an identity of its own.
+    fn notice(seq: u64) -> io::Result<FindingLine> {
+        let mut row = line(seq, 4)?;
+        row.finding_id = FindingId::new();
+        row.dispatch = None;
+        Ok(row)
+    }
+
     #[test]
-    fn terminal_prefix_never_crosses_a_missing_sequence_across_restart()
+    fn terminal_prefix_crosses_a_missing_sequence_only_after_the_rows_behind_it_ended()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let owner = fixture(temp.path())?;
-        let notice = |number| -> io::Result<FindingLine> {
-            let mut row = line(number, 4)?;
-            row.dispatch = None;
-            Ok(row)
-        };
+        let rows = vec![notice(1)?, line(3, 4)?, notice(4)?];
         owner.ingest(tail(Vec::new()), 100)?;
-        owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
+        owner.ingest(tail(rows.clone()), 101)?;
         let query = wire::SnapshotRequest {
             include_inbox: true,
             ..Default::default()
@@ -2603,32 +2822,380 @@ mod tests {
             page.terminal_committed.map(|cursor| cursor.sequence),
             Some(1)
         );
-        assert_eq!(
-            page.terminal.last().map(|row| row.position.sequence),
-            Some(3)
-        );
+        let expires = page.questions.first().ok_or_else(invalid)?.expires_unix;
         drop(owner);
 
         let owner = fixture(temp.path())?;
-        owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
         let page = owner.inbox_query(102, &query, true, None, true)?;
+        assert!(page.coverage_gap);
         assert_eq!(
             page.terminal_committed.map(|cursor| cursor.sequence),
             Some(1)
         );
+
+        // The question behind the gap ends without an answer.
+        let later = expires + 1;
+        owner.ingest(tail(rows.clone()), later)?;
+        let page = owner.inbox_query(later, &query, true, None, true)?;
+        assert!(!page.coverage_gap);
         assert_eq!(
-            page.terminal.last().map(|row| row.position.sequence),
+            page.terminal_committed.map(|cursor| cursor.sequence),
             Some(4)
         );
+        let gap = owner.follow().gap.ok_or_else(invalid)?;
+        assert_eq!(gap.reason, GapReason::MissingRows);
+        assert_eq!(gap.at_unix, Some(101));
+        assert_eq!(gap.missing_rows, Some(1));
+        assert_eq!(gap.closed_unix, Some(later));
 
         let mut restarted = notice(1)?;
         restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
-        owner.ingest(tail(vec![notice(4)?, restarted]), 103)?;
-        let page = owner.inbox_query(103, &query, true, None, true)?;
+        owner.ingest(tail(vec![rows[2].clone(), restarted]), later + 1)?;
+        let page = owner.inbox_query(later + 1, &query, true, None, true)?;
         let cursor = page.terminal_committed.ok_or_else(invalid)?;
         assert_eq!(cursor.instance, "b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291");
         assert_eq!(cursor.sequence, 1);
-        assert!(page.coverage_gap);
+        assert!(!page.coverage_gap);
+        Ok(())
+    }
+
+    /// A real export directory next to an owner that reads it like `poll`.
+    struct Export {
+        dir: tempfile::TempDir,
+        source: DodSystemSource,
+        now: OffsetDateTime,
+    }
+
+    impl Export {
+        fn new() -> io::Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let host = harw_types::HostId::try_from_str("host-a").map_err(|_| invalid())?;
+            let uid = dir.path().metadata()?.uid();
+            let source = DodSystemSource::open_verified(dir.path(), uid, host)?;
+            let now = line(1, 4)?
+                .observed_at
+                .checked_add(time::Duration::days(1))
+                .ok_or_else(invalid)?;
+            Ok(Self { dir, source, now })
+        }
+
+        fn write(&self, bytes: &[u8]) -> io::Result<()> {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.dir.path().join("findings.jsonl");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        }
+
+        fn poll(&self, owner: &DodWatch) -> io::Result<()> {
+            let capture = self.source.tail(self.now)?.ok_or_else(invalid)?;
+            assert!(!capture.unstable);
+            owner.ingest_capture(capture, self.unix(), true)
+        }
+
+        fn unix(&self) -> i64 {
+            self.now.unix_timestamp()
+        }
+    }
+
+    fn sealed(rows: &[FindingLine]) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, row)?;
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
+
+    /// The start of one record glued to another whole record in one line.
+    fn glued(first: u64, second: u64) -> io::Result<Vec<u8>> {
+        let first = sealed(&[notice(first)?])?;
+        let mut bytes = first.get(..200).ok_or_else(invalid)?.to_vec();
+        bytes.extend(sealed(&[notice(second)?])?);
+        Ok(bytes)
+    }
+
+    fn notices(seqs: std::ops::RangeInclusive<u64>) -> io::Result<Vec<FindingLine>> {
+        seqs.map(notice).collect()
+    }
+
+    fn header(owner: &DodWatch) -> io::Result<Header> {
+        Ok(owner.live.lock().map_err(|_| invalid())?.header.clone())
+    }
+
+    fn source_gaps(header: &Header) -> Vec<Option<&str>> {
+        header
+            .journal
+            .iter()
+            .filter(|row| row.kind == wire::DispatchEventKind::SourceGap)
+            .map(|row| row.detail.as_deref())
+            .collect()
+    }
+
+    fn ingested(header: &Header) -> Option<u64> {
+        header.ingest.as_ref().map(|cursor| cursor.seq)
+    }
+
+    #[test]
+    fn a_damaged_line_is_skipped_once_and_later_rows_are_processed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let good = notices(1..=58)?;
+        let owner = fixture(home.path())?;
+        export.write(&sealed(&good[..55])?)?;
+        export.poll(&owner)?;
+        // The first baseline is not a loss.
+        assert_eq!(owner.follow().gap, None);
+        assert!(!header(&owner)?.coverage_gap);
+        assert!(header(&owner)?.journal.is_empty());
+
+        let mut bytes = sealed(&good)?;
+        bytes.extend(glued(59, 104)?);
+        bytes.extend(sealed(&notices(105..=120)?)?);
+        export.write(&bytes)?;
+        export.poll(&owner)?;
+        assert!(owner.ready());
+        let follow = owner.follow();
+        assert_eq!(follow.state, DispatcherState::Following);
+        assert_eq!((follow.gaps_total, follow.skipped_lines_total), (1, 1));
+        let gap = follow.gap.clone().ok_or_else(invalid)?;
+        assert_eq!(gap.reason, GapReason::UnreadableLine);
+        assert_eq!(gap.at_unix, Some(export.unix()));
+        assert_eq!(gap.after.as_ref().map(|at| at.seq), Some(58));
+        assert_eq!(gap.before.as_ref().map(|at| at.seq), Some(105));
+        assert_eq!((gap.skipped_lines, gap.missing_rows), (1, Some(46)));
+        assert_eq!(gap.closed_unix, Some(export.unix()));
+        let before = header(&owner)?;
+        assert!(!before.coverage_gap);
+        assert_eq!(ingested(&before), Some(120));
+        assert_eq!(before.progress.recent_terminal.len(), 19);
+        assert_eq!(source_gaps(&before), [Some("unreadable-line")]);
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            ..Default::default()
+        };
+        let page = owner.inbox_query(export.unix(), &query, true, None, true)?;
+        assert_eq!(
+            page.terminal_committed.map(|cursor| cursor.sequence),
+            Some(120)
+        );
+
+        // The same bytes add nothing, neither at the next poll nor after a restart.
+        export.poll(&owner)?;
+        assert_eq!(owner.follow(), follow);
+        drop(owner);
+        let owner = fixture(home.path())?;
+        export.poll(&owner)?;
+        assert_eq!(owner.follow(), follow);
+        let after = header(&owner)?;
+        assert_eq!(after.journal_head, before.journal_head);
+        assert_eq!(ingested(&after), Some(120));
+        assert_eq!(after.progress.recent_terminal.len(), 19);
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_last_line_is_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let rows = notices(1..=4)?;
+        let owner = fixture(home.path())?;
+        export.write(&sealed(&rows[..3])?)?;
+        export.poll(&owner)?;
+
+        let whole = sealed(&rows)?;
+        let torn = whole.len() - sealed(&rows[3..])?.len() / 2;
+        export.write(&whole[..torn])?;
+        export.poll(&owner)?;
+        let follow = owner.follow();
+        assert_eq!(follow.state, DispatcherState::Following);
+        assert_eq!((follow.gap, follow.gaps_total), (None, 0));
+        assert_eq!(ingested(&header(&owner)?), Some(3));
+
+        export.write(&whole)?;
+        for _ in 0..2 {
+            export.poll(&owner)?;
+            let header = header(&owner)?;
+            assert_eq!(ingested(&header), Some(4));
+            assert_eq!(header.progress.recent_terminal.len(), 1);
+            assert!(!header.coverage_gap && source_gaps(&header).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_last_line_keeps_one_gap_when_the_next_row_arrives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let rows = notices(1..=3)?;
+        let owner = fixture(home.path())?;
+        export.write(&sealed(&rows)?)?;
+        export.poll(&owner)?;
+
+        let mut bytes = sealed(&rows)?;
+        bytes.extend(glued(4, 5)?);
+        export.write(&bytes)?;
+        for _ in 0..2 {
+            export.poll(&owner)?;
+            let gap = owner.follow().gap.ok_or_else(invalid)?;
+            assert_eq!(gap.after.as_ref().map(|at| at.seq), Some(3));
+            assert_eq!((gap.before, gap.missing_rows), (None, None));
+            assert_eq!(gap.skipped_lines, 1);
+        }
+
+        bytes.extend(sealed(&notices(4..=4)?)?);
+        export.write(&bytes)?;
+        export.poll(&owner)?;
+        let follow = owner.follow();
+        assert_eq!((follow.gaps_total, follow.skipped_lines_total), (1, 1));
+        let gap = follow.gap.ok_or_else(invalid)?;
+        assert_eq!(gap.before.as_ref().map(|at| at.seq), Some(4));
+        assert_eq!(gap.missing_rows, Some(0));
+        assert!(gap.closed_unix.is_some());
+        let header = header(&owner)?;
+        assert!(!header.coverage_gap);
+        assert_eq!(source_gaps(&header), [Some("unreadable-line")]);
+        Ok(())
+    }
+
+    #[test]
+    fn more_than_one_page_after_a_gap_keeps_it_open_until_caught_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let mut rows = vec![notice(1)?];
+        owner.ingest(tail(rows.clone()), 100)?;
+        rows.extend(notices(3..=72)?);
+
+        owner.ingest(tail(rows.clone()), 101)?;
+        let gap = owner.follow().gap.ok_or_else(invalid)?;
+        assert_eq!((gap.missing_rows, gap.closed_unix), (Some(1), None));
+        assert_eq!(ingested(&header(&owner)?), Some(66));
+        assert!(owner.inbox(101)?.coverage_gap);
+
+        owner.ingest(tail(rows), 102)?;
+        let gap = owner.follow().gap.ok_or_else(invalid)?;
+        assert_eq!((gap.at_unix, gap.closed_unix), (Some(101), Some(102)));
+        let header = header(&owner)?;
+        assert_eq!(ingested(&header), Some(72));
+        assert_eq!(header.progress.committed, header.ingest);
+        assert_eq!(source_gaps(&header), [Some("cursor-gap")]);
+        assert!(!owner.inbox(102)?.coverage_gap);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_baseline_flag_is_not_a_gap() -> Result<(), Box<dyn std::error::Error>> {
+        for (detail, lost) in [("initial-baseline", false), ("cursor-gap", true)] {
+            let temp = tempfile::tempdir()?;
+            let owner = fixture(temp.path())?;
+            {
+                let mut live = owner.live.lock().map_err(|_| invalid())?;
+                live.header.initialized = true;
+                live.header.coverage_gap = true;
+                live.header.record(
+                    77,
+                    JournalEvent {
+                        detail: Some(detail),
+                        ..JournalEvent::new(wire::DispatchEventKind::SourceGap)
+                    },
+                );
+                owner.ns.save(&live.header, &live.dispatcher)?;
+            }
+            let state = fs::read(owner.ns.root_path().join(STATE))?;
+            assert!(!String::from_utf8(state)?.contains("\"gaps\""));
+            drop(owner);
+
+            let owner = fixture(temp.path())?;
+            let loaded = header(&owner)?;
+            assert_eq!(loaded.coverage_gap, lost, "{detail}");
+            assert_eq!(loaded.journal.len(), 1);
+            let gap = owner.follow().gap;
+            assert_eq!(gap.is_some(), lost, "{detail}");
+            if let Some(gap) = gap {
+                assert_eq!(gap.reason, GapReason::MissingRows);
+                assert_eq!((gap.at_unix, gap.closed_unix), (Some(77), None));
+                assert_eq!(gap.missing_rows, None);
+            }
+            owner.ingest(tail(Vec::new()), 100)?;
+            assert!(!header(&owner)?.coverage_gap, "{detail}");
+            assert_eq!(
+                owner.follow().gap.and_then(|gap| gap.closed_unix),
+                lost.then_some(100)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn follow_names_a_held_source_and_a_failed_save() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        assert_eq!(
+            owner.follow().state,
+            DispatcherState::WaitingForSource { since_unix: None }
+        );
+        owner.ingest(tail(vec![notice(1)?]), 100)?;
+        assert_eq!(owner.follow().state, DispatcherState::Following);
+        let unstable = VerifiedExportTail {
+            unstable: true,
+            ..Default::default()
+        };
+        owner.ingest_capture(unstable, 101, false)?;
+        assert_eq!(
+            owner.follow().state,
+            DispatcherState::WaitingForSource {
+                since_unix: Some(100)
+            }
+        );
+
+        let state = owner.ns.root_path().join(STATE);
+        fs::remove_file(&state)?;
+        fs::create_dir(&state)?;
+        assert!(owner.ingest(tail(vec![notice(2)?]), 102).is_err());
+        assert!(matches!(
+            owner.follow().state,
+            DispatcherState::Stopped {
+                reason: DispatcherStop::StateNotDurable,
+                since_unix: Some(_),
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_source_is_named_until_it_can_be_read_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let export = Export::new()?;
+        let mut foreign = notice(1)?;
+        foreign.host = harw_types::HostId::try_from_str("host-b").map_err(|_| invalid())?;
+        export.write(&sealed(&[foreign])?)?;
+        let mut owner = fixture(home.path())?;
+        let uid = export.dir.path().metadata()?.uid();
+        let host = export.source.identity.host.clone();
+        owner.source = Some(DodSystemSource::open_verified(
+            export.dir.path(),
+            uid,
+            host,
+        )?);
+        assert!(owner.poll().is_err());
+        assert!(matches!(
+            owner.follow().state,
+            DispatcherState::Stopped {
+                reason: DispatcherStop::SourceRefused,
+                since_unix: Some(_),
+            }
+        ));
+
+        // Readable again, but without a health report it is not current.
+        export.write(&sealed(&notices(1..=1)?)?)?;
+        owner.poll()?;
+        assert_eq!(
+            owner.follow().state,
+            DispatcherState::WaitingForSource { since_unix: None }
+        );
         Ok(())
     }
 
@@ -2637,7 +3204,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let owner = fixture(temp.path())?;
-        owner.ingest_with_source(tail(Vec::new()), 100, false)?;
+        owner.ingest_with_source(VerifiedExportTail::default(), 100, false)?;
         assert!(!owner.inbox(100)?.source_current);
         owner.ingest(tail(vec![line(1, 4)?]), 101)?;
         let inbox = owner.inbox(101)?;
@@ -2662,16 +3229,17 @@ mod tests {
             .clone();
         let recovered = tail(vec![line(4, 4)?, line(5, 4)?]);
         owner.ingest_capture(
-            harw_dod_client::findings::VerifiedExportTail {
+            VerifiedExportTail {
                 tail: recovered.clone(),
                 unstable: true,
+                ..Default::default()
             },
             101,
             false,
         )?;
         let state = owner.live.lock().map_err(|_| invalid())?;
         assert_eq!(state.header.ingest, before);
-        assert!(state.header.coverage_gap);
+        assert!(!state.header.coverage_gap);
         drop(state);
         assert!(!owner.ready());
         owner.ingest(recovered, 102)?;

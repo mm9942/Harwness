@@ -149,6 +149,13 @@ impl LocalGgufProvider {
         !self.private_text && self.engine.supports_vision()
     }
 
+    /// Tokens the loaded engine really uses as its context window. It may be
+    /// less than configured, and is 0 in a build without the engine.
+    #[must_use]
+    pub fn context_window(&self) -> u32 {
+        self.engine.n_ctx()
+    }
+
     /// Why the configured projector could not be loaded, if it could not.
     #[must_use]
     pub fn vision_error(&self) -> Option<&str> {

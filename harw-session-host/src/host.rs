@@ -45,22 +45,22 @@ use harw_protocol::session_wire::{
     ArchiveCheckpointRowsV1, ArchiveRetainedRevisionV1, ForkInclusiveV1,
 };
 use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams, ArchiveParams,
-    AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandEffect, CommandRunParams,
-    CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams, ConfigGetResult,
-    ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams, DEFAULT_PAGE_LIMIT,
-    GatewayConnectionInfo, GatewayConnectionsResult, GatewayDrainParams, GatewayListenerInfo,
-    GatewayListenerSetParams, GatewayListenersResult, GatewayRevokeParams, GatewayRevokeResult,
-    GatewayStatus, GatewayToolRights, GatewayToolRightsParams, GatewayToolsResult, HelloAck,
-    HelloParams, HistoryParams, HolderInfo, InterruptParams, JobDetail, JobTargetParams,
-    JobsListParams, JobsListResult, MANAGE_WIRE_MINOR, MAX_PAGE_LIMIT, MediaGetParams,
-    MediaGetResult, NO_PROJECT_KEY, PROJECTS_WIRE_MINOR, PageParams, PageResult, PrincipalSummary,
-    ProjectsParams, ProjectsResult, ReadOnlyReason, RenameParams, RespondResult, RowOrigin,
-    SESSION_WIRE_MINOR, SecretPutParams, SecretPutResult, SessionRow, SessionRowPurpose,
+    AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams,
+    ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandEffect,
+    CommandRunParams, CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams,
+    ConfigGetResult, ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams,
+    DEFAULT_PAGE_LIMIT, GatewayConnectionInfo, GatewayConnectionsResult, GatewayDrainParams,
+    GatewayListenerInfo, GatewayListenerSetParams, GatewayListenersResult, GatewayRevokeParams,
+    GatewayRevokeResult, GatewayStatus, GatewayToolRights, GatewayToolRightsParams,
+    GatewayToolsResult, HelloAck, HelloParams, HistoryParams, HolderInfo, InterruptParams,
+    JobDetail, JobTargetParams, JobsListParams, JobsListResult, MANAGE_WIRE_MINOR, MAX_PAGE_LIMIT,
+    MediaGetParams, MediaGetResult, NO_PROJECT_KEY, PROJECTS_WIRE_MINOR, PageParams, PageResult,
+    PrincipalSummary, ProjectsParams, ProjectsResult, ReadOnlyReason, RenameParams, RespondResult,
+    RowOrigin, SESSION_WIRE_MINOR, SecretPutParams, SecretPutResult, SessionRow, SessionRowPurpose,
     SessionSummary, SetEffortParams, SetModeParams, SetModelParams, SetProjectParams, ShareInfo,
     StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult, TOOL_GATEWAY_WIRE_MINOR,
-    ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult,
-    features, refusal_codes,
+    ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult, features,
+    refusal_codes,
 };
 use harw_protocol::{
     ApprovalRequest, ClientCaps, Cursor, FrameEnvelope, FrameSource, GatewayPort, HostedState,
@@ -233,6 +233,7 @@ const HOST_FEATURES: &[&str] = &[
     features::SESSION_FILES_V1,
     features::STAGED_IMAGES_V1,
     features::OVERVIEW,
+    features::AGENT_SELECT_V1,
     features::PLAN_STATUS_V1,
     features::ARCHIVE_CHECKPOINT_V1,
     features::ARCHIVE_RETAINED_REWRITE_V1,
@@ -367,6 +368,16 @@ struct SlotState {
     /// still know them, so it gets the defaults with every turn, as it would
     /// get stored limits.
     limits_reset: bool,
+    /// Results of child agents may wait for a background turn.
+    background_ready: bool,
+    /// A task will try the waiting background turn again.
+    background_retry: bool,
+    /// Durable head when the current background turn began: a client that has
+    /// not seen the turn yet still submits against it.
+    background_base: Option<u64>,
+    /// Open approvals of child agents, and closed ones until their timeout is
+    /// recorded. They never park the root turn.
+    child_approvals: Vec<agent_sessions::ChildApproval>,
 }
 
 impl SlotState {
@@ -390,6 +401,10 @@ impl SlotState {
             seen_holder: None,
             last_compact: None,
             limits_reset: false,
+            background_ready: false,
+            background_retry: false,
+            background_base: None,
+            child_approvals: Vec::new(),
         }
     }
 }
@@ -930,6 +945,7 @@ impl SessionHost {
             overview: AtomicBool::new(false),
             plan_status: AtomicBool::new(false),
             device_access: AtomicBool::new(false),
+            agent_select: AtomicBool::new(false),
             local_plan_bind: Mutex::new(None),
             plan_status_carrier: std::sync::OnceLock::new(),
             cloud_assistant: AtomicBool::new(false),
@@ -1461,11 +1477,17 @@ impl HostInner {
     }
 
     async fn prepare_execution(&self, slot: &Slot) -> Result<(), HostError> {
-        let admission = self.execution_admission(&slot.lock()?.record)?;
+        let (admission, agent) = {
+            let state = slot.lock()?;
+            (
+                self.execution_admission(&state.record)?,
+                state.record.agent.clone(),
+            )
+        };
         if let Some(admission) = admission {
             self.driver.prepare_execution(&slot.id, admission).await?;
         }
-        Ok(())
+        self.apply_agent(&slot.id, agent.as_deref())
     }
 
     fn is_draining(&self) -> bool {
@@ -1544,10 +1566,12 @@ impl HostInner {
             move |_| SessionFrame::HostDraining { retry_after_ms },
         );
         for slot in self.all_slots() {
-            if let Ok(state) = slot.lock()
-                && let Some(cancel) = &state.cancel
-            {
-                let _ = cancel.send(true);
+            if let Ok(mut state) = slot.lock() {
+                state.background_ready = false;
+                self.driver.stop_all_agents(&slot.id);
+                if let Some(cancel) = &state.cancel {
+                    let _ = cancel.send(true);
+                }
             }
         }
     }
@@ -1590,12 +1614,16 @@ impl HostInner {
             state.broadcast_presence(&slot.id);
             // Revocation also invalidates a detached creator's authority.
             // Cancellation does not depend on that creator still having an
-            // attachment or on who submitted the current turn.
+            // attachment or on who submitted the current turn. Child agents
+            // stop also when no turn runs.
             if state.record.creator_execution.is_some()
                 && self.execution_admission(&state.record).is_err()
-                && let Some(cancel) = &state.cancel
             {
-                let _ = cancel.send(true);
+                state.background_ready = false;
+                self.driver.stop_all_agents(&slot.id);
+                if let Some(cancel) = &state.cancel {
+                    let _ = cancel.send(true);
+                }
             }
         }
     }
@@ -1728,6 +1756,7 @@ impl HostInner {
             generation: 0,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         };
         let slot = Arc::new(Slot {
             id: id.clone(),
@@ -2258,14 +2287,45 @@ impl EventSink for SlotSink {
             DriverEvent::ApprovalRequested(request) => {
                 state.driver_approval = Some(request);
             }
+            DriverEvent::ChildApprovalRequested(request) => {
+                agent_sessions::child_requested(id, &mut state, request);
+            }
+            DriverEvent::ChildApprovalClosed { request } => {
+                agent_sessions::child_closed(&self.host, &self.slot, &mut state, &request);
+            }
+            DriverEvent::BackgroundResultsReady => {
+                if state.ephemeral || state.record.state.is_terminal() {
+                    return;
+                }
+                state.background_ready = true;
+                drop(state);
+                // A pump that runs already checks the flag after its turn.
+                if let Some(host) = self.host.upgrade()
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
+                    pump(host, Arc::clone(&self.slot));
+                }
+            }
         }
     }
 }
 
-/// Run queued turns of one session until its queue is empty or a turn parks.
+/// Run queued turns of one session until its queue is empty or a turn parks,
+/// then a background turn when results of child agents wait.
 fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
     tokio::spawn(async move {
         loop {
+            let background = {
+                let Ok(mut state) = slot.lock() else { return };
+                agent_sessions::begin_background(&host, &slot, &mut state)
+            };
+            if let Some(turn) = background {
+                let outcome = agent_sessions::run_background(&host, &slot, turn).await;
+                if !settle(&host, &slot, &outcome) {
+                    return;
+                }
+                continue;
+            }
             let next = {
                 let Ok(mut state) = slot.lock() else { return };
                 if state.parked || state.record.state.is_terminal() {
@@ -2436,6 +2496,7 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
             }
             state.parked = false;
             state.driver_approval = None;
+            state.background_base = None;
             state.arbiter.finish();
             state.ring.end_turn();
             let closed = state.record.state.is_terminal();
@@ -2607,7 +2668,9 @@ fn resume_parked(
             // Held since the turn parked; re-taken only if it was lost.
             if let Err(error) = host.ensure_lease(&slot.id, &mut state) {
                 drop(state);
-                settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
+                if settle(&host, &slot, &TurnOutcome::Failed(error.to_string())) {
+                    pump(Arc::clone(&host), Arc::clone(&slot));
+                }
                 return None;
             }
             Some(cancel_rx)
@@ -2622,11 +2685,13 @@ fn resume_parked(
             rewrite_receipt: None,
         });
         if let Err(error) = host.prepare_execution(&slot).await {
-            let _ = in_resume_epoch(&host, &slot, || {
-                settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
-                Some(())
-            })
-            .await;
+            // Input and results that arrived during the pause still run.
+            let failed = TurnOutcome::Failed(error.to_string());
+            if in_resume_epoch(&host, &slot, || Some(settle(&host, &slot, &failed))).await
+                == Some(true)
+            {
+                pump(host, slot);
+            }
             return;
         }
         let Some(resume) = in_resume_epoch(&host, &slot, || {
@@ -2710,6 +2775,8 @@ pub struct HostConnection {
     plan_status: AtomicBool,
     /// Feature `device_access_v1` was granted at hello.
     device_access: AtomicBool,
+    /// Feature `agent_select_v1` was granted at hello.
+    agent_select: AtomicBool,
     local_plan_bind: Mutex<Option<Box<harw_protocol::plan_status::PlanStatusReply>>>,
     plan_status_carrier: std::sync::OnceLock<plan_status::PlanStatusGate>,
     cloud_assistant: AtomicBool,
@@ -3656,6 +3723,11 @@ impl HostConnection {
                         && self.host.cloud_library.get().is_some()
                 }
                 harw_protocol::device_access::FEATURE => self.device_access_available(caps),
+                features::AGENT_SELECT_V1 => {
+                    caps.steer
+                        && self.identity.agent.is_none()
+                        && self.host.driver.supports_agent_selection()
+                }
                 _ => true,
             })
             .filter(|feature| {
@@ -3698,6 +3770,12 @@ impl HostConnection {
         if self.host.overview.get().is_none() {
             granted_features.retain(|feature| feature.as_str() != features::OVERVIEW);
         }
+        if !granted_features
+            .iter()
+            .any(|feature| feature.as_str() == features::OVERVIEW)
+        {
+            granted_features.retain(|feature| feature.as_str() != features::AGENT_SELECT_V1);
+        }
         if self.client_domain.as_ref().is_some_and(|visit| {
             !visit
                 .channel
@@ -3720,6 +3798,12 @@ impl HostConnection {
             granted_features
                 .iter()
                 .any(|name| name == harw_protocol::device_access::FEATURE),
+            Ordering::Release,
+        );
+        self.agent_select.store(
+            granted_features
+                .iter()
+                .any(|name| name == features::AGENT_SELECT_V1),
             Ordering::Release,
         );
         self.existing_project_assignment.store(
@@ -4154,6 +4238,7 @@ impl HostConnection {
                 let active_turn = state.parked || state.arbiter.is_running();
                 for id in unbound {
                     if state.driver_approval.as_ref().map_or(active_turn, |active| active.id == id)
+                        || self.host.driver.child_approval_waiting(&slot.id, &id)
                         || self.host.tools.is_approval_waiting(&id)?
                     {
                         replay.incomplete = true;
@@ -4168,6 +4253,16 @@ impl HostConnection {
                         .as_ref()
                         .is_some_and(|active| active.id == request.id);
                     if driver_request && state.record.state.is_terminal() {
+                        continue;
+                    }
+                    let child_waiting = !driver_request
+                        && self.host.driver.child_approval_waiting(&slot.id, &request.id);
+                    if child_waiting && !state.record.state.is_terminal() {
+                        pending.push(control(SessionFrame::ApprovalRequested(request)));
+                        continue;
+                    }
+                    if child_waiting || agent_sessions::is_child_approval(&state, &request.id) {
+                        // Nobody waits for this answer any more.
                         continue;
                     }
                     if (state.parked && driver_request)
@@ -4458,6 +4553,7 @@ impl HostConnection {
             // calls; its delegates inherit access, other agents do not.
             owner_agent: self.identity.agent.as_ref().map(|agent| agent.id.clone()),
             tool_agents: Vec::new(),
+            agent: None,
         }
     }
 
@@ -4620,7 +4716,12 @@ impl HostConnection {
         }
         let head = Cursor {
             generation: state.record.generation,
-            durable: state.durable_head,
+            // A background turn moves the head without any action of the
+            // client: a message written before it is queued, not stale.
+            durable: state
+                .background_base
+                .filter(|_| state.arbiter.is_background() && input.rewind_before.is_none())
+                .unwrap_or(state.durable_head),
             live: 0,
         };
         let SlotState {
@@ -4746,7 +4847,8 @@ impl HostConnection {
             state.set_state(HostedState::Idle);
             self.host.save(&mut state);
         }
-        let run = state.arbiter.depth() > 0 && !state.arbiter.is_running();
+        let run = (state.arbiter.depth() > 0 || state.background_ready)
+            && !state.arbiter.is_running();
         drop(state);
         Ok(run.then_some(slot))
     }
@@ -4769,6 +4871,8 @@ impl HostConnection {
         if let Some(cancel) = &state.cancel {
             let _ = cancel.send(true);
         }
+        state.background_ready = false;
+        self.host.driver.stop_all_agents(id);
         state.set_state(HostedState::Closed);
         self.host.save(&mut state);
         // A running leg gives the lease back when it settles. Without one
@@ -4836,7 +4940,21 @@ impl HostConnection {
                 "The turn is still preparing the request".into(),
             ));
         }
+        // An approval of a child agent is answerable while the child waits,
+        // whatever the root turn does.
+        let child_request = !driver_request
+            && self
+                .host
+                .driver
+                .child_approval_waiting(&session, &params.request_id);
+        let ended_child = !driver_request
+            && !child_request
+            && agent_sessions::is_child_approval(&state, &params.request_id);
+        if ended_child || (child_request && state.record.state.is_terminal()) {
+            return Ok((RespondResult::Expired, None));
+        }
         if !driver_request
+            && !child_request
             && self
                 .host
                 .approvals
@@ -4864,6 +4982,37 @@ impl HostConnection {
             )
         })?;
         let result = match outcome {
+            ResolveOutcome::Resolved if child_request => {
+                // Wakes only the waiting child, never a parked root turn. The
+                // entry goes, so that a second answer is `AlreadyResolved`.
+                state
+                    .child_approvals
+                    .retain(|child| child.request.id != params.request_id);
+                let taken = self.host.driver.resolve_child_approval(
+                    &session,
+                    &params.request_id,
+                    params.decision,
+                    params.reason.as_deref(),
+                );
+                let (decision, by) = if taken {
+                    (params.decision, self.identity.actor_label())
+                } else {
+                    (ReviewDecision::Rejected, agent_sessions::ENDED.to_owned())
+                };
+                state.publish(
+                    &slot.id,
+                    SessionFrame::ApprovalResolved {
+                        request_id: params.request_id.clone(),
+                        decision,
+                        by,
+                    },
+                );
+                if taken {
+                    RespondResult::Resolved
+                } else {
+                    RespondResult::Expired
+                }
+            }
             ResolveOutcome::Resolved => {
                 // A gateway tool approval wakes its waiting call, never a
                 // parked driver turn.
@@ -5541,7 +5690,7 @@ impl HostConnection {
             std::path::PathBuf,
         )>,
     ) -> Result<SessionSummary, HostError> {
-        let record = self.create_sync(&params, destination)?;
+        let mut record = self.create_sync(&params, destination)?;
         #[cfg(feature = "owner-creation-receipts")]
         let creation_authority = self.host.owner_creation.get().filter(|_| {
             displayed.is_none()
@@ -5634,6 +5783,13 @@ impl HostConnection {
             })?;
         }
         self.granted()?;
+        // A fork keeps the agent of its source. The core is built with it.
+        if let Some(fork) = &params.fork_from {
+            let source = self.observed_slot(&fork.session_id)?;
+            record.agent = source.lock()?.record.agent.clone();
+        }
+        self.host
+            .apply_agent(&record.session_id, record.agent.as_deref())?;
         // The embedded phone host already has everything needed to publish an
         // empty chat and keep its upload scope. The turn pump will assemble the
         // same core after rechecking the creator and acquiring the turn lease.
@@ -5796,6 +5952,8 @@ impl HostConnection {
             meta.project_key = Some(project.project_key.clone());
             meta.last_origin = Some(LastOrigin::Gateway);
         })?;
+        self.host
+            .apply_agent(&record.session_id, record.agent.as_deref())?;
         self.host
             .driver
             .create_session(&record.session_id, record.title.as_deref())
@@ -6669,9 +6827,13 @@ impl HostConnection {
                 can_stop,
             });
         }
+        let library = overview.library();
+        let (startable, selected) = self.agent_choices(&library)?;
         Ok(AgentsListResult {
             running,
-            library: overview.library(),
+            library,
+            startable,
+            selected,
         })
     }
 
@@ -7757,6 +7919,10 @@ impl SessionPort for HostConnection {
     fn agents_stop(&self, params: AgentStopParams) -> PortFuture<'_, CommandRunResult> {
         Box::pin(self.agents_stop_inner(params).map_err_port())
     }
+
+    fn agents_select(&self, params: AgentSelectParams) -> PortFuture<'_, CommandRunResult> {
+        Box::pin(self.agents_select_inner(params).map_err_port())
+    }
 }
 
 impl ToolPort for HostConnection {
@@ -7842,6 +8008,7 @@ where
     }
 }
 
+mod agent_sessions;
 mod client_domains;
 pub mod device_access;
 mod dod_overview;

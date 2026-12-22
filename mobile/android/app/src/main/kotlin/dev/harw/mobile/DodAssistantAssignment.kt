@@ -283,6 +283,14 @@ private class DutiesDraft(val row: Assignment) {
     }
 }
 
+/** Device grant and sharing behind one page. Only compared, never shown. */
+private data class DefenseBasis(val grant: ULong, val sharing: ULong)
+
+/** Null if the answer does not name both. Such a page can never carry a change. */
+private fun defenseBasis(page: Response?): DefenseBasis? {
+    return DefenseBasis(page?.grantRevision ?: return null, page?.sharingRevision ?: return null)
+}
+
 /** One preview with its own end. */
 private class DefensePreview(val change: Change, val row: Assignment?, private val response: Response, private val started: Long) {
     val review: MobileDefenseReview? get() = response.review
@@ -307,6 +315,8 @@ private class DefenseSession {
         private set
     var view by mutableStateOf<Outcome.View?>(null)
         private set
+    /** What [view] and every draft made from it were read under. */
+    private var basis: DefenseBasis? = null
     var terms by mutableStateOf<TermsDraft?>(null)
     var duties by mutableStateOf<DutiesDraft?>(null)
     var preview by mutableStateOf<DefensePreview?>(null)
@@ -344,6 +354,7 @@ private class DefenseSession {
         closePreview()
         closeForms()
         view = null
+        basis = null
         outcome = null
         assigned = null
         val closing = visit
@@ -460,12 +471,14 @@ private class DefenseSession {
         closePreview()
         closeForms()
         view = null
+        basis = null
         outcome = null
         assigned = null
         val reply = call(owner, Command.Inspect, null)
         reply?.review?.close()
         val shown = reply?.result as? Outcome.View
         if (reply?.status == Status.READY && shown != null) {
+            basis = defenseBasis(reply)
             view = shown
             return
         }
@@ -474,7 +487,7 @@ private class DefenseSession {
         notice = defenseNotice(status, false)
     }
 
-    /** Fresh read, then the preview of exactly one change against the unchanged row. */
+    /** Fresh read, then the preview of exactly one change against the unchanged row, grant and sharing. */
     suspend fun check(row: Assignment?, command: (Outcome.View, UInt?) -> Command?) {
         val owner = visit ?: return
         closePreview()
@@ -486,6 +499,12 @@ private class DefenseSession {
             if (fresh?.status != Status.READY || shown == null) {
                 val status = fresh?.status?.takeIf { it != Status.READY } ?: Status.UNAVAILABLE
                 notice = defenseNotice(status, false)
+                return
+            }
+            // A grant or sharing replaced since the form was opened is never adopted silently.
+            val read = defenseBasis(fresh)
+            if (read == null || read != basis) {
+                notice = R.string.uia_defense_conflict
                 return
             }
             val matches = shown.assignments.withIndex().filter { it.value.reference == row?.reference }
@@ -529,6 +548,7 @@ private class DefenseSession {
         preview = null
         closeForms()
         view = null
+        basis = null
         outcome = null
         assigned = null
         try {

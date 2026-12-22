@@ -50,6 +50,7 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
         in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
+        rollover_fetch: false,
     })
     .map_err(|error| escape(&error))?;
     if direct_owner_status && !matches!(&target, crate::attach_cmd::Target::Node { .. }) {

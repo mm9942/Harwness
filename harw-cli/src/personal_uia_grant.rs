@@ -15,23 +15,29 @@ use harw_fsutil::{
     read_dir_names, same_file_at,
 };
 use harw_node_listener::DeviceRegistry;
-use harw_protocol::uia::{
-    AssistantCapability, AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef,
+use harw_protocol::{
+    device_access::{End, MAX_TERM_SECS, MIN_TERM_SECS, Term},
+    uia::{
+        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
+        AssistantScope, CoordinatorRef,
+    },
 };
 use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
-    AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore, UNTIL_REVOKED,
+    AssistantMembershipGate, MAX_TIMED_GRANT, PersonalUiaGrantState, PersonalUiaGrantStore,
+    UNTIL_REVOKED, review_scopes,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
-use harw_types::{ContentDigest, DeviceId, PermissionTier};
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::membership::Registry,
     cli::GlobalArgs,
+    device_access::{self, permanent_access_current},
     output::Printer,
     personal_uia_lifecycle::retirement::MAX_NAMES,
     personal_uia_provision::{
@@ -41,6 +47,8 @@ use crate::{
     session_serve::STATE_DIR_NAME,
     session_serve_remote::personal_uia::{StoreSlot, load_profile},
 };
+
+const OWNER_WITHOUT_END: &str = "Owner-Geräte behalten ihre Freigabe bis zum Widerruf. Lass --expires-at oder --for weg.";
 
 const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
 const READ_CONVERSATION: &[AssistantCapability] = &[
@@ -60,6 +68,9 @@ const DELEGATE_TASKS: &[AssistantCapability] = &[
     AssistantCapability::ObserveActivity,
     AssistantCapability::DelegateTasks,
 ];
+/// A relative end moves between preview and confirmation, so only the absolute
+/// one can be confirmed.
+const CONFIRM_ABSOLUTE: &str = "Ohne Ablaufzeitpunkt lässt sich diese Freigabe nicht bestätigen. Erstelle die Vorschau erneut ohne --confirm und verwende den dort genannten vollständigen Befehl.";
 const DELEGATION_SCOPE: &str =
     "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
 
@@ -72,13 +83,21 @@ enum Action<'a> {
     OwnerUntilRevoked {
         capabilities: &'a [AssistantCapability],
     },
+    /// An explicit choice for a device that is not an Owner device. It holds
+    /// only together with the stored permanent approval for exactly this role.
+    DeviceUntilRevoked {
+        capabilities: &'a [AssistantCapability],
+        role: PermissionTier,
+    },
     Revoke,
 }
 
 impl<'a> Action<'a> {
     fn label(self) -> &'static str {
         match self {
-            Self::Grant { .. } | Self::OwnerUntilRevoked { .. } => "grant",
+            Self::Grant { .. }
+            | Self::OwnerUntilRevoked { .. }
+            | Self::DeviceUntilRevoked { .. } => "grant",
             Self::Revoke => "revoke",
         }
     }
@@ -86,16 +105,18 @@ impl<'a> Action<'a> {
     fn expiry(self) -> Option<Timestamp> {
         match self {
             Self::Grant { expires_at, .. } => Some(expires_at),
-            Self::OwnerUntilRevoked { .. } => Some(UNTIL_REVOKED),
+            Self::OwnerUntilRevoked { .. } | Self::DeviceUntilRevoked { .. } => {
+                Some(UNTIL_REVOKED)
+            }
             Self::Revoke => None,
         }
     }
 
     fn capabilities(self) -> &'a [AssistantCapability] {
         match self {
-            Self::Grant { capabilities, .. } | Self::OwnerUntilRevoked { capabilities } => {
-                capabilities
-            }
+            Self::Grant { capabilities, .. }
+            | Self::OwnerUntilRevoked { capabilities }
+            | Self::DeviceUntilRevoked { capabilities, .. } => capabilities,
             Self::Revoke => &[],
         }
     }
@@ -113,9 +134,69 @@ impl<'a> Action<'a> {
     fn check_lifetime(self, now: Timestamp) -> Result<(), HostError> {
         match self {
             Self::Grant { expires_at, .. } => check_expiry(now, expires_at),
-            Self::OwnerUntilRevoked { .. } | Self::Revoke => Ok(()),
+            Self::OwnerUntilRevoked { .. } | Self::DeviceUntilRevoked { .. } | Self::Revoke => {
+                Ok(())
+            }
         }
     }
+
+    /// The role a permanent approval is bound to.
+    fn bound_role(self) -> Option<PermissionTier> {
+        match self {
+            Self::DeviceUntilRevoked { role, .. } => Some(role),
+            Self::Grant { .. } | Self::OwnerUntilRevoked { .. } | Self::Revoke => None,
+        }
+    }
+}
+
+/// The end the operator asked for. At most one field is set. Without any an
+/// Owner device keeps its rights until revoked, and every other device gets
+/// the default duration of its role.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestedTerm<'a> {
+    pub(crate) expires_at: Option<&'a str>,
+    /// Whole seconds.
+    pub(crate) duration: Option<u32>,
+    pub(crate) until_revoked: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ChosenTerm {
+    At(Timestamp),
+    For(u32),
+    UntilRevoked,
+    RoleDefault,
+}
+
+impl RequestedTerm<'_> {
+    fn choose(self) -> Result<ChosenTerm, String> {
+        match (self.expires_at, self.duration, self.until_revoked) {
+            (Some(value), None, false) => value
+                .parse::<Timestamp>()
+                .map(ChosenTerm::At)
+                .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into()),
+            (None, Some(seconds), false) => {
+                if !(MIN_TERM_SECS..=MAX_TERM_SECS).contains(&seconds) {
+                    return Err("Die Dauer muss zwischen 1 Stunde und 366 Tagen liegen.".into());
+                }
+                Ok(ChosenTerm::For(seconds))
+            }
+            (None, None, true) => Ok(ChosenTerm::UntilRevoked),
+            (None, None, false) => Ok(ChosenTerm::RoleDefault),
+            _ => Err("Wähle entweder --expires-at, --for oder --until-revoked.".into()),
+        }
+    }
+}
+
+/// What the operator asked for, before the role of the device is known.
+#[derive(Clone, Copy)]
+enum Request<'a> {
+    Grant {
+        capabilities: &'a [AssistantCapability],
+        permissions: GrantPermissions,
+        term: ChosenTerm,
+    },
+    Revoke,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -131,6 +212,23 @@ pub(crate) struct GrantPermissions {
 }
 
 impl GrantPermissions {
+    /// The command line options of exactly these rights.
+    fn flags(self) -> Vec<&'static str> {
+        [
+            (self.read_conversation, "--read-conversation"),
+            (self.send_messages, "--send-messages"),
+            (self.observe_activity, "--observe-activity"),
+            (self.delegate_tasks, "--delegate-tasks"),
+            (self.read_persona_revision, "--read-persona-revision"),
+            (self.configure, "--configure"),
+            (self.manage_lifecycle, "--manage-lifecycle"),
+            (self.manage_devices, "--allow-manage-devices"),
+        ]
+        .into_iter()
+        .filter_map(|(chosen, flag)| chosen.then_some(flag))
+        .collect()
+    }
+
     fn capabilities(self) -> Result<Vec<AssistantCapability>, String> {
         // Keep the existing order in the confirmation digest. The new read is
         // independent and appears last only when explicitly requested.
@@ -195,39 +293,33 @@ impl GrantPermissions {
     }
 }
 
-/// Preview or confirm a timed grant, or a grant until revocation for an Owner
-/// device. Without an expiry the latter applies and needs the exact instance.
+/// Preview or confirm a grant. An Owner device keeps it until revoked. Any
+/// other device gets the chosen end or the default duration of its role. A
+/// grant without an absolute end or duration needs the exact instance.
 pub(crate) fn grant(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    expires_at: Option<&str>,
-    until_revoked: bool,
+    term: RequestedTerm<'_>,
     permissions: GrantPermissions,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let capabilities = permissions.capabilities()?;
-    let action = match expires_at {
-        Some(_) if until_revoked => {
-            return Err("Wähle entweder --expires-at oder --until-revoked.".into());
-        }
-        Some(value) => Action::Grant {
-            expires_at: value
-                .parse::<Timestamp>()
-                .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?,
-            capabilities: &capabilities,
-        },
-        None if instance.is_some() => Action::OwnerUntilRevoked {
-            capabilities: &capabilities,
-        },
-        None => {
-            return Err(
-                "Eine Freigabe bis zum Widerruf erfordert die genaue Instanz mit --instance."
-                    .into(),
-            );
-        }
+    let term = term.choose()?;
+    if matches!(term, ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault) && instance.is_none() {
+        return Err(
+            "Eine Freigabe bis zum Widerruf erfordert die genaue Instanz mit --instance.".into(),
+        );
+    }
+    if matches!(term, ChosenTerm::For(_)) && confirm.is_some() {
+        return Err(CONFIRM_ABSOLUTE.into());
+    }
+    let request = Request::Grant {
+        capabilities: &capabilities,
+        permissions,
+        term,
     };
-    run(global, device, instance, action, confirm)
+    run(global, device, instance, request, confirm)
 }
 
 /// Preview or confirm a revocation against the current exact device binding.
@@ -237,7 +329,7 @@ pub(crate) fn revoke(
     instance: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<(), String> {
-    run(global, device, instance, Action::Revoke, confirm)
+    run(global, device, instance, Request::Revoke, confirm)
 }
 
 /// Export the current durable reference for one already granted device. The
@@ -266,8 +358,14 @@ pub(crate) fn export_reference(
                 && state.key_fingerprint == target.member.key_fingerprint
                 && state.membership_revision == target.member.issued_revision
                 && state.capabilities.contains(&AssistantCapability::Discover)
-                && require_permanent_owner(&target.remote_dir, &target.member, state.expires_at)
-                    .is_ok()
+                && permanent_access_current(
+                    &target.remote_dir,
+                    &target.member,
+                    &target.record.instance,
+                    state.revision,
+                    state.expires_at,
+                )
+                .is_ok()
         })
         .ok_or("Für dieses Gerät ist keine aktuelle UIA-Ansicht freigegeben.")?;
     let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
@@ -309,7 +407,7 @@ fn run(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    action: Action<'_>,
+    request: Request<'_>,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     if confirm.is_some_and(|token| {
@@ -320,9 +418,13 @@ fn run(
     }) {
         return Err(INVALID_CONFIRMATION.into());
     }
-    action
-        .check_lifetime(Timestamp::now())
-        .map_err(|error| error.to_string())?;
+    if let Request::Grant {
+        term: ChosenTerm::At(expires_at),
+        ..
+    } = request
+    {
+        check_expiry(Timestamp::now(), expires_at).map_err(|error| error.to_string())?;
+    }
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(device)
         .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
@@ -332,25 +434,12 @@ fn run(
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     // Tombstones retain their grants for audit and owner revocation. A
     // pending transfer cannot be used to mint or refresh any authority.
-    let target = if matches!(action, Action::Revoke) {
+    let target = if matches!(request, Request::Revoke) {
         runtime.block_on(Target::open_for_lifecycle(&home, &device, instance))?
     } else {
         runtime.block_on(Target::open(&home, &device, instance))?
     };
-    if matches!(action, Action::Grant { .. }) {
-        // The rights of an Owner device have no end other than a revocation.
-        let tier = target
-            .with_current_catalog(|_, _| {
-                active_device(&target.remote_dir, &target.member).map(|row| row.tier)
-            })
-            .map_err(|error| error.to_string())?;
-        if tier == PermissionTier::Owner {
-            return Err(
-                "Owner-Geräte behalten ihre Freigabe bis zum Widerruf. Lass --expires-at weg."
-                    .into(),
-            );
-        }
-    }
+    let action = target.choose_action(request, confirm.is_some())?;
     let current = target
         .store
         .administrative_state(&device)
@@ -363,7 +452,7 @@ fn run(
     let applied = match confirm {
         Some(confirmed) if confirmed == token.as_str() => Some(
             target
-                .apply(action, expected)
+                .publish(action, expected, true)
                 .map_err(|error| error.to_string())?,
         ),
         Some(_) => return Err(INVALID_CONFIRMATION.into()),
@@ -391,10 +480,199 @@ fn run(
         capabilities: action.capabilities(),
         delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
+        role: action.bound_role(),
+        confirm_command: match request {
+            Request::Grant { permissions, .. } if confirm.is_none() => {
+                confirm_command(global, &device, instance, permissions, action, token.as_str())
+            }
+            Request::Grant { .. } | Request::Revoke => None,
+        },
     };
     let json = serde_json::to_value(&report)
         .map_err(|_| "Die Gerätefreigabe konnte nicht ausgegeben werden.")?;
     Printer::new(global.output()).value(&report.text(), json)
+}
+
+/// One word for a POSIX shell.
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        value.to_owned()
+    } else {
+        shell_quoted(value)
+    }
+}
+
+fn shell_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The complete command that confirms exactly this preview, with its absolute
+/// end. `None` when a value cannot be shown on one line, never a wrong command.
+fn confirm_command(
+    global: &GlobalArgs,
+    device: &DeviceId,
+    instance: Option<&str>,
+    permissions: GrantPermissions,
+    action: Action<'_>,
+    token: &str,
+) -> Option<String> {
+    let mut words = vec!["harw".to_owned()];
+    if let Some(home) = &global.home {
+        words.extend(["--home".to_owned(), shell_quoted(home.to_str()?)]);
+    }
+    if let Some(profile) = &global.profile {
+        words.extend(["--profile".to_owned(), shell_quoted(profile)]);
+    }
+    words.extend(["uia", "grant-personal", "--device"].map(str::to_owned));
+    words.push(shell_word(device.as_str()));
+    if let Some(instance) = instance {
+        words.extend(["--instance".to_owned(), shell_word(instance)]);
+    }
+    words.extend(permissions.flags().into_iter().map(str::to_owned));
+    match action {
+        Action::Grant { expires_at, .. } => {
+            words.extend(["--expires-at".to_owned(), expires_at.to_string()]);
+        }
+        Action::OwnerUntilRevoked { .. } | Action::DeviceUntilRevoked { .. } => {
+            words.push("--until-revoked".to_owned());
+        }
+        Action::Revoke => return None,
+    }
+    words.extend(["--confirm".to_owned(), token.to_owned()]);
+    let command = words.join(" ");
+    (!command.chars().any(char::is_control)).then_some(command)
+}
+
+/// Exactly what a review of an assistant access saw. Compared field by field
+/// before the effect. It is never evidence of a right.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewedGrant {
+    pub(crate) instance: AssistantInstanceKey,
+    pub(crate) coordinator: NodeId,
+    pub(crate) coordinator_key: [u8; 32],
+    pub(crate) device: DeviceId,
+    pub(crate) node: NodeId,
+    pub(crate) key_fingerprint: [u8; 32],
+    /// Absent for a device without a membership.
+    pub(crate) membership_revision: Option<u64>,
+    /// Absent before the first grant.
+    pub(crate) grant_revision: Option<NonZeroU64>,
+    pub(crate) revoked: bool,
+    pub(crate) expires_at: Option<Timestamp>,
+    /// The rights of the stored grant, also of an ended or revoked one.
+    pub(crate) permissions: Vec<AssistantCapability>,
+    pub(crate) settings_scope: Option<ContentDigest>,
+    pub(crate) lifecycle_scope: Option<ContentDigest>,
+}
+
+impl ReviewedGrant {
+    pub(crate) fn new(
+        record: &PersonalUiaRecord,
+        device: &DeviceId,
+        node: &NodeId,
+        key_fingerprint: [u8; 32],
+        membership_revision: Option<u64>,
+        state: Option<&PersonalUiaGrantState>,
+    ) -> Result<Self, HostError> {
+        let permissions = state.map_or_else(Vec::new, |state| state.capabilities.clone());
+        let (settings_scope, lifecycle_scope) = review_scopes(record, &permissions)?;
+        Ok(Self {
+            instance: record.instance.clone(),
+            coordinator: record.coordinator_node.clone(),
+            coordinator_key: record.coordinator_key,
+            device: device.clone(),
+            node: node.clone(),
+            key_fingerprint,
+            membership_revision,
+            grant_revision: state.map(|state| state.revision),
+            revoked: state.is_some_and(|state| state.revoked),
+            expires_at: state.map(|state| state.expires_at),
+            permissions,
+            settings_scope,
+            lifecycle_scope,
+        })
+    }
+}
+
+/// Read what an approval for this device and assistant would replace.
+pub(crate) async fn reviewed_grant(
+    home: &Path,
+    device: &DeviceId,
+    instance: &AssistantInstanceId,
+) -> Result<ReviewedGrant, String> {
+    Target::open(home, device, Some(instance.as_str()))
+        .await?
+        .reviewed()
+        .map_err(|error| error.to_string())
+}
+
+/// Write one approved access while everything the review saw is unchanged. It
+/// takes the same path as the local command, but waits for no grant lock.
+///
+/// # Errors
+/// `Busy` after any change since the review. Other refusals follow the local
+/// command. No error proves on its own that nothing was written.
+pub(crate) async fn apply_reviewed(
+    home: &Path,
+    reviewed: &ReviewedGrant,
+    permissions: &[AssistantCapability],
+    end: End,
+) -> Result<NonZeroU64, HostError> {
+    let capabilities = normalized_permissions(permissions)?;
+    let instance = Some(reviewed.instance.instance_id.as_str());
+    let target = Target::open(home, &reviewed.device, instance)
+        .await
+        .map_err(HostError::Busy)?;
+    if target.reviewed()? != *reviewed {
+        return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+    }
+    let capabilities = capabilities.as_slice();
+    let action = match (target.current_tier()?, end) {
+        (PermissionTier::Owner, End::At(_)) => {
+            return Err(HostError::Denied(OWNER_WITHOUT_END.into()));
+        }
+        (PermissionTier::Owner, End::UntilRevoked) => Action::OwnerUntilRevoked { capabilities },
+        (_, End::At(unix)) => Action::Grant {
+            expires_at: Timestamp::from_second(unix)
+                .map_err(|_| HostError::Denied("Der Ablaufzeitpunkt ist ungültig.".into()))?,
+            capabilities,
+        },
+        (role, End::UntilRevoked) => Action::DeviceUntilRevoked { capabilities, role },
+    };
+    target.publish(action, reviewed.grant_revision, false)
+}
+
+/// The rights in the order the grant store keeps them. Refuses a combination
+/// the local command cannot express, and the management of devices, which is
+/// granted only on the gateway's own machine.
+pub(crate) fn normalized_permissions(
+    permissions: &[AssistantCapability],
+) -> Result<Vec<AssistantCapability>, HostError> {
+    let has = |capability| permissions.contains(&capability);
+    let capabilities = GrantPermissions {
+        read_conversation: has(AssistantCapability::ReadConversation),
+        send_messages: has(AssistantCapability::SendMessage),
+        observe_activity: has(AssistantCapability::ObserveActivity),
+        delegate_tasks: has(AssistantCapability::DelegateTasks),
+        read_persona_revision: has(AssistantCapability::ReadPersonaRevision),
+        configure: has(AssistantCapability::Configure),
+        manage_lifecycle: has(AssistantCapability::ManageLifecycle),
+        manage_devices: false,
+    }
+    .capabilities()
+    .map_err(HostError::Denied)?;
+    if capabilities.len() != permissions.len() || !capabilities.iter().all(|cap| has(*cap)) {
+        return Err(HostError::Denied(
+            "Diese Kombination von Rechten kann hier nicht freigegeben werden.".into(),
+        ));
+    }
+    Ok(capabilities)
 }
 
 pub(crate) struct Target {
@@ -683,6 +961,22 @@ impl Target {
         })
     }
 
+    /// A grant until revocation needs an Owner device or the stored permanent
+    /// approval of this exact revision. Timed grants pass.
+    fn require_permanent_access(
+        &self,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+    ) -> Result<(), HostError> {
+        permanent_access_current(
+            &self.remote_dir,
+            &self.member,
+            &self.record.instance,
+            revision,
+            expires_at,
+        )
+    }
+
     /// Sample the exact device's current send grant while the caller holds
     /// the enrollment and membership policy from an ordered Target callback.
     pub(crate) fn current_send_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
@@ -705,7 +999,7 @@ impl Target {
                         .contains(&AssistantCapability::SendMessage)
             })
             .ok_or(HostError::Revoked)?;
-        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
+        self.require_permanent_access(grant.revision, grant.expires_at)?;
         Ok(grant)
     }
 
@@ -729,7 +1023,7 @@ impl Target {
         grant: &PersonalUiaGrantState,
         publish: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
+        self.require_permanent_access(grant.revision, grant.expires_at)?;
         self.store.with_current_maintenance_recall_grant(
             &self.member,
             grant.revision,
@@ -807,7 +1101,7 @@ impl Target {
         capability: AssistantCapability,
         effect: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        require_permanent_owner(&self.remote_dir, &self.member, expires_at)?;
+        self.require_permanent_access(revision, expires_at)?;
         self.record.require_active()?;
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut effect = Some(effect);
@@ -855,7 +1149,7 @@ impl Target {
             .store
             .administrative_state(&self.member.device)?
             .ok_or(HostError::Revoked)?;
-        require_permanent_owner(&self.remote_dir, &self.member, grant.expires_at)?;
+        self.require_permanent_access(grant.revision, grant.expires_at)?;
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut read = Some(read);
         let mut output = None;
@@ -892,6 +1186,115 @@ impl Target {
         )
     }
 
+    fn current_tier(&self) -> Result<PermissionTier, HostError> {
+        self.with_current_catalog(|_, _| {
+            active_device(&self.remote_dir, &self.member).map(|row| row.tier)
+        })
+    }
+
+    /// The stored state as a review compares it.
+    fn reviewed(&self) -> Result<ReviewedGrant, HostError> {
+        let state = self.store.administrative_state(&self.member.device)?;
+        ReviewedGrant::new(
+            &self.record,
+            &self.member.device,
+            &self.member.node,
+            self.member.key_fingerprint,
+            Some(self.member.issued_revision),
+            state.as_ref(),
+        )
+    }
+
+    /// Turn the request into one exact change once the role of the device is
+    /// known. The rights of an Owner device have no end but a revocation.
+    fn choose_action<'a>(
+        &self,
+        request: Request<'a>,
+        confirmed: bool,
+    ) -> Result<Action<'a>, String> {
+        let Request::Grant {
+            capabilities, term, ..
+        } = request
+        else {
+            return Ok(Action::Revoke);
+        };
+        let tier = self.current_tier().map_err(|error| error.to_string())?;
+        let default = match (term, tier) {
+            (ChosenTerm::RoleDefault, role) if role != PermissionTier::Owner => {
+                Some(device_access::default_term(&self.remote_dir, role).map_err(|_| {
+                    "Die Standarddauer dieser Rolle ist nicht lesbar. Gib --expires-at, --for oder --until-revoked an."
+                })?)
+            }
+            _ => None,
+        };
+        chosen_action(
+            Timestamp::now(),
+            capabilities,
+            term,
+            tier,
+            default,
+            confirmed,
+        )
+    }
+
+    /// Publish one reviewed change together with its permanent approval.
+    ///
+    /// For a device without the Owner role the approval of the next revision
+    /// is stored first, so that a crash leaves at most an approval without a
+    /// grant. That one is harmless, because it names a revision and a role. An
+    /// Owner grant removes older approvals before it is written. Otherwise it
+    /// could wake up with its wider rights after a downgrade.
+    ///
+    /// The list is never written under the policy or grant locks of
+    /// [`Self::apply_with`]. Without `wait` a busy grant slot is refused.
+    fn publish(
+        &self,
+        action: Action<'_>,
+        expected: Option<NonZeroU64>,
+        wait: bool,
+    ) -> Result<NonZeroU64, HostError> {
+        let instance = &self.record.instance;
+        let forget = |keep| {
+            device_access::forget_permanent(&self.remote_dir, &self.member.device, instance, keep)
+        };
+        match action {
+            Action::DeviceUntilRevoked { role, .. } => {
+                device_access::approve_permanent(
+                    &self.remote_dir,
+                    self.permanent_approval(role, expected)?,
+                )?;
+            }
+            Action::OwnerUntilRevoked { .. } => forget(None)?,
+            Action::Grant { .. } | Action::Revoke => {}
+        }
+        let revision = self.apply_with(action, expected, wait)?;
+        // The new revision already ends every other approval.
+        if forget(action.bound_role().map(|_| revision)).is_err() {
+            tracing::warn!("an outdated permanent device approval could not be removed");
+        }
+        Ok(revision)
+    }
+
+    fn permanent_approval(
+        &self,
+        role: PermissionTier,
+        expected: Option<NonZeroU64>,
+    ) -> Result<device_access::Permanent, HostError> {
+        let grant_revision = match expected {
+            Some(revision) => revision
+                .checked_add(1)
+                .ok_or_else(|| HostError::Busy(INVALID_CONFIRMATION.into()))?,
+            None => NonZeroU64::MIN,
+        };
+        Ok(device_access::Permanent {
+            device: self.member.device.clone(),
+            key_fingerprint: self.member.key_fingerprint,
+            instance: self.record.instance.clone(),
+            role,
+            grant_revision,
+        })
+    }
+
     // Called with the remote device policy locked for both preview and commit.
     fn check_owner_policy(&self, action: Action<'_>) -> Result<(), HostError> {
         let lifecycle_only = action.capabilities()
@@ -908,7 +1311,20 @@ impl Target {
             }
             if active_device(&self.remote_dir, &self.member)?.tier != PermissionTier::Owner {
                 return Err(HostError::Denied(
-                    "Ohne Ablaufzeitpunkt erfordert die Freigabe ein aktives Owner-Gerät. Gib für andere Geräte --expires-at an."
+                    "Diese Freigabe bis zum Widerruf erfordert ein aktives Owner-Gerät. Seine Rolle hat sich geändert. Erstelle eine neue Vorschau."
+                        .into(),
+                ));
+            }
+        }
+        if let Action::DeviceUntilRevoked { role, .. } = action {
+            if !self.explicit_instance {
+                return Err(HostError::Revoked);
+            }
+            if role == PermissionTier::Owner
+                || active_device(&self.remote_dir, &self.member)?.tier != role
+            {
+                return Err(HostError::Denied(
+                    "Die Rolle des Geräts hat sich seit der Prüfung geändert. Erstelle eine neue Vorschau."
                         .into(),
                 ));
             }
@@ -1045,24 +1461,54 @@ impl Target {
         Ok(catalog)
     }
 
+    #[cfg(test)]
     fn apply(
         &self,
         action: Action<'_>,
         expected: Option<NonZeroU64>,
     ) -> Result<NonZeroU64, HostError> {
+        self.apply_with(action, expected, true)
+    }
+
+    /// Write one change under the policy, epoch, catalog and grant locks. Only
+    /// a revocation and a selection grant can wait for the grant lock, the
+    /// latter not without `wait`.
+    fn apply_with(
+        &self,
+        action: Action<'_>,
+        expected: Option<NonZeroU64>,
+        wait: bool,
+    ) -> Result<NonZeroU64, HostError> {
         let _policy =
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         let catalog = self.verify_layout()?;
         match action {
-            Action::Grant { .. } | Action::OwnerUntilRevoked { .. } => {
+            Action::Grant { .. }
+            | Action::OwnerUntilRevoked { .. }
+            | Action::DeviceUntilRevoked { .. } => {
                 let capabilities = action.capabilities();
                 let expires_at = action.expiry().ok_or(HostError::Revoked)?;
                 action.check_lifetime(Timestamp::now())?;
                 self.check_owner_policy(action)?;
+                if let Some(role) = action.bound_role()
+                    && !device_access::permanent_approved(
+                        &self.remote_dir,
+                        &self.permanent_approval(role, expected)?,
+                    )?
+                {
+                    return Err(HostError::Denied(
+                        "Die Freigabe bis zum Widerruf ist für dieses Gerät nicht vermerkt.".into(),
+                    ));
+                }
                 if !action.requires_catalog_review() {
                     return catalog.with_exact_records(&[&self.record], || {
-                        self.store
-                            .grant(&self.member, expected, expires_at, capabilities)
+                        if wait {
+                            self.store
+                                .grant(&self.member, expected, expires_at, capabilities)
+                        } else {
+                            self.store
+                                .try_grant(&self.member, expected, expires_at, capabilities)
+                        }
                     });
                 }
                 crate::personal_uia_cycle::require_local_writer(self)?;
@@ -1149,8 +1595,10 @@ pub(crate) fn active_device(
     Ok(row)
 }
 
-/// A grant until revocation belongs to an Owner device. It gives no access
-/// while the device has another tier. Timed grants keep their own checks.
+/// Whether an Owner device may use a grant until revocation. Timed grants keep
+/// their own checks. For the access of any device use
+/// [`crate::device_access::permanent_access_current`], which asks this first
+/// and also knows the permanent approvals of other devices.
 pub(crate) fn require_permanent_owner(
     remote: &Path,
     member: &VerifiedUserMembership,
@@ -1175,7 +1623,78 @@ pub(crate) fn require_delegate_owner(
     Ok(())
 }
 
+/// The one change for a device with this role. `default` is the stored default
+/// of the role, needed only when the operator gave no end.
+fn chosen_action<'a>(
+    now: Timestamp,
+    capabilities: &'a [AssistantCapability],
+    term: ChosenTerm,
+    tier: PermissionTier,
+    default: Option<Term>,
+    confirmed: bool,
+) -> Result<Action<'a>, String> {
+    if tier == PermissionTier::Owner {
+        return match term {
+            ChosenTerm::At(_) | ChosenTerm::For(_) => Err(OWNER_WITHOUT_END.into()),
+            ChosenTerm::UntilRevoked | ChosenTerm::RoleDefault => {
+                Ok(Action::OwnerUntilRevoked { capabilities })
+            }
+        };
+    }
+    let permanent = Action::DeviceUntilRevoked {
+        capabilities,
+        role: tier,
+    };
+    let seconds = match term {
+        ChosenTerm::At(expires_at) => {
+            return Ok(Action::Grant {
+                expires_at,
+                capabilities,
+            });
+        }
+        ChosenTerm::UntilRevoked => return Ok(permanent),
+        ChosenTerm::For(seconds) => seconds,
+        ChosenTerm::RoleDefault => match default {
+            Some(Term::UntilRevoked) => return Ok(permanent),
+            Some(Term::Seconds(seconds)) => seconds,
+            None => return Err("Für diese Rolle ist keine Standarddauer hinterlegt.".into()),
+        },
+    };
+    if confirmed {
+        return Err(CONFIRM_ABSOLUTE.into());
+    }
+    // Whole seconds, so that the printed end is exactly the confirmed one.
+    let expires_at = now
+        .as_second()
+        .checked_add(i64::from(seconds))
+        .and_then(|unix| Timestamp::from_second(unix).ok())
+        .ok_or("Der Ablaufzeitpunkt ist ungültig.")?;
+    Ok(Action::Grant {
+        expires_at,
+        capabilities,
+    })
+}
+
 fn review_token(
+    payload: &[u8],
+    action: Action<'_>,
+    catalog: &PersonalUiaRecord,
+) -> Result<ContentDigest, String> {
+    let review = change_token(payload, action, catalog)?;
+    let Some(role) = action.bound_role() else {
+        return Ok(review);
+    };
+    // The same rights until revocation mean something else for another role.
+    let bound = serde_json::to_vec(&(
+        "harw.personal-uia.device-permanent-review/v1",
+        review,
+        role,
+    ))
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    Ok(ContentDigest::of(&bound))
+}
+
+fn change_token(
     payload: &[u8],
     action: Action<'_>,
     catalog: &PersonalUiaRecord,
@@ -1202,20 +1721,28 @@ fn review_token(
     Ok(ContentDigest::of(&bound))
 }
 
-/// Timed grants only. The owner chooses their end. Grant rows, proofs and the
-/// installed gateway share the v1 timestamp representation and reserve its
-/// upper bound `UNTIL_REVOKED` for a reviewed Owner device. The --expires-at
-/// path must never accept that value.
+/// Timed grants only. The owner chooses their end, at most `MAX_TIMED_GRANT`
+/// ahead. Grant rows, proofs and the installed gateway share the v1 timestamp
+/// representation and reserve its upper bound `UNTIL_REVOKED` for a separately
+/// reviewed permanent grant. The --expires-at path must never accept that value.
 fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
     if expires_at == UNTIL_REVOKED || expires_at <= now {
         return Err(HostError::Denied(
             "Die Freigabe muss in der Zukunft ablaufen.".into(),
         ));
     }
+    if now
+        .checked_add(MAX_TIMED_GRANT)
+        .is_ok_and(|latest| expires_at > latest)
+    {
+        return Err(HostError::Denied(
+            "Eine zeitlich begrenzte Freigabe darf höchstens 366 Tage dauern.".into(),
+        ));
+    }
     Ok(())
 }
 
-fn open_child(parent: &File, name: &str) -> io::Result<File> {
+pub(crate) fn open_child(parent: &File, name: &str) -> io::Result<File> {
     let child = open_dir_at(parent.as_fd(), Path::new(name))?;
     ensure_owned_directory(&child)?;
     if child.metadata()?.mode() & 0o077 != 0 {
@@ -1375,6 +1902,12 @@ struct Report<'a> {
     previous_capabilities: Option<&'a [AssistantCapability]>,
     #[serde(skip)]
     reviewed_catalog: Option<&'a PersonalUiaRecord>,
+    /// The role a permanent grant of a device that is no Owner device needs.
+    #[serde(skip)]
+    role: Option<PermissionTier>,
+    /// Only shown as text. Tools build their own call from the fields.
+    #[serde(skip)]
+    confirm_command: Option<String>,
 }
 
 pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String {
@@ -1424,7 +1957,15 @@ impl Report<'_> {
                     "Bestätigte Änderung gespeichert.".to_owned()
                 }
             },
-            |token| format!("Bestätigung für --confirm: {token}"),
+            |token| {
+                let command = self
+                    .confirm_command
+                    .as_ref()
+                    .map_or_else(String::new, |command| {
+                        format!("\nVollständiger Befehl zum Bestätigen:\n{command}")
+                    });
+                format!("Bestätigung für --confirm: {token}{command}")
+            },
         );
         let previous = self
             .previous_capabilities
@@ -1488,8 +2029,13 @@ impl Report<'_> {
             } else {
                 "\nEine geänderte Modellauswahl am Server beendet nur das Recht zur Modellwahl. Dafür ist dann eine neue Freigabe nötig."
             };
+            let rest = if self.role.is_some() {
+                "sich die Rolle dieses Geräts ändert"
+            } else {
+                "das Gerät kein Owner-Gerät mehr ist"
+            };
             format!(
-                "\nAlle genannten Rechte bleiben gültig, bis du sie widerrufst. Sie ruhen, sobald das Gerät kein Owner-Gerät mehr ist, und enden mit seiner Mitgliedschaft.\nWiderruf: harw uia revoke-personal --device {} --instance {}, danach mit --confirm TOKEN bestätigen.{model}",
+                "\nAlle genannten Rechte bleiben gültig, bis du sie widerrufst. Sie ruhen, sobald {rest}, und enden mit seiner Mitgliedschaft.\nWiderruf: harw uia revoke-personal --device {} --instance {}, danach mit --confirm TOKEN bestätigen.{model}",
                 self.device.escape_default(),
                 self.instance_id.escape_default(),
             )
@@ -1543,6 +2089,8 @@ mod tests {
                 confirmation: Some("review-token"),
                 previous_capabilities: None,
                 reviewed_catalog: None,
+                role: None,
+                confirm_command: None,
             }
             .text()
         };
@@ -2008,6 +2556,231 @@ mod tests {
     }
 
     #[test]
+    fn the_end_follows_the_role_and_a_duration_becomes_one_absolute_time() -> TestResult {
+        const HOUR: u32 = 3600;
+        let now = Timestamp::from_second(1_000_000)
+            .and_then(|now| now.checked_add(SignedDuration::from_millis(750)))
+            .map_err(ctx("fixture time"))?;
+        let choose = |term, tier, default, confirmed| {
+            chosen_action(now, SEND_MESSAGES, term, tier, default, confirmed)
+        };
+        let (owner, device) = (PermissionTier::Owner, PermissionTier::Operator);
+
+        for term in [ChosenTerm::At(now), ChosenTerm::For(HOUR)] {
+            assert!(
+                choose(term, owner, None, false)
+                    .is_err_and(|error| error.contains("bis zum Widerruf")
+                        && error.contains("--for"))
+            );
+        }
+        for term in [ChosenTerm::UntilRevoked, ChosenTerm::RoleDefault] {
+            assert!(matches!(
+                choose(term, owner, None, true),
+                Ok(Action::OwnerUntilRevoked { .. })
+            ));
+        }
+
+        let end = Timestamp::from_second(1_000_000 + i64::from(HOUR)).map_err(ctx("end"))?;
+        for (term, default) in [
+            (ChosenTerm::For(HOUR), None),
+            (ChosenTerm::RoleDefault, Some(Term::Seconds(HOUR))),
+        ] {
+            assert!(matches!(
+                choose(term, device, default, false),
+                Ok(Action::Grant { expires_at, .. }) if expires_at == end
+            ));
+            // A moving end can never be confirmed.
+            assert!(
+                choose(term, device, default, true)
+                    .is_err_and(|error| error.contains("Ohne Ablaufzeitpunkt"))
+            );
+        }
+        for (term, default) in [
+            (ChosenTerm::UntilRevoked, None),
+            (ChosenTerm::RoleDefault, Some(Term::UntilRevoked)),
+        ] {
+            assert!(matches!(
+                choose(term, device, default, true),
+                Ok(Action::DeviceUntilRevoked {
+                    role: PermissionTier::Operator,
+                    ..
+                })
+            ));
+        }
+        assert!(choose(ChosenTerm::RoleDefault, device, None, false).is_err());
+
+        let both = RequestedTerm {
+            duration: Some(HOUR),
+            until_revoked: true,
+            ..RequestedTerm::default()
+        };
+        assert!(both.choose().is_err());
+        for duration in [HOUR - 1, MAX_TERM_SECS + 1] {
+            let term = RequestedTerm {
+                duration: Some(duration),
+                ..RequestedTerm::default()
+            };
+            assert!(term.choose().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_permanent_device_grant_is_reviewed_for_its_exact_role() -> TestResult {
+        let catalog = review_catalog()?;
+        let payload = b"exact device-grant preview";
+        let owner = Action::OwnerUntilRevoked {
+            capabilities: SEND_MESSAGES,
+        };
+        let role = |role| Action::DeviceUntilRevoked {
+            capabilities: SEND_MESSAGES,
+            role,
+        };
+        let token = |action| review_token(payload, action, &catalog).map_err(ctx("review token"));
+        let operator = role(PermissionTier::Operator);
+        assert_eq!(operator.label(), "grant");
+        assert_eq!(operator.expiry(), Some(UNTIL_REVOKED));
+        operator
+            .check_lifetime(Timestamp::now())
+            .map_err(ctx("permanent device grant"))?;
+
+        // The confirmation of an Owner grant keeps its earlier format.
+        let legacy = serde_json::to_vec(&(
+            "harw.personal-uia.coordinator-grant-review/v1",
+            ContentDigest::of(payload),
+            &catalog,
+        ))
+        .map_err(ctx("owner grant format"))?;
+        assert_eq!(token(owner)?, ContentDigest::of(&legacy));
+        assert_ne!(token(operator)?, token(owner)?);
+        assert_ne!(token(operator)?, token(role(PermissionTier::Observer))?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_confirm_command_names_exactly_the_previewed_grant() -> TestResult {
+        use clap::Parser as _;
+
+        let device = DeviceId::try_from_str("phone").map_err(ctx("device"))?;
+        let expires_at = Timestamp::from_second(1_900_000_000).map_err(ctx("end"))?;
+        let token = ContentDigest::of(b"token").to_string();
+        let permissions = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            read_persona_revision: true,
+            ..GrantPermissions::default()
+        };
+        let capabilities = permissions.capabilities().map_err(ctx("rights"))?;
+        let timed = Action::Grant {
+            expires_at,
+            capabilities: &capabilities,
+        };
+        let command = |global: &GlobalArgs, action| {
+            confirm_command(
+                global,
+                &device,
+                Some("assistant"),
+                permissions,
+                action,
+                &token,
+            )
+            .ok_or(crate::test_support::TestError::Missing("confirm command"))
+        };
+        let shown = command(&GlobalArgs::default(), timed)?;
+        assert_eq!(
+            shown,
+            format!(
+                "harw uia grant-personal --device phone --instance assistant --read-conversation \
+                 --send-messages --read-persona-revision --expires-at {expires_at} --confirm {token}"
+            )
+        );
+        crate::cli::Cli::try_parse_from(shown.split(' ')).map_err(ctx("shown command"))?;
+
+        let permanent = Action::DeviceUntilRevoked {
+            capabilities: &capabilities,
+            role: PermissionTier::Operator,
+        };
+        let quoted = GlobalArgs {
+            home: Some("/tmp/it's here".into()),
+            profile: Some("work".into()),
+            ..GlobalArgs::default()
+        };
+        let shown = command(&quoted, permanent)?;
+        assert!(shown.starts_with("harw --home '/tmp/it'\\''s here' --profile 'work' uia "));
+        assert!(shown.contains(" --until-revoked --confirm "));
+        assert!(!shown.contains("--expires-at"));
+        let broken = GlobalArgs {
+            profile: Some("two\nlines".into()),
+            ..GlobalArgs::default()
+        };
+        assert!(command(&broken, timed).is_err());
+
+        let all = GrantPermissions {
+            read_conversation: true,
+            send_messages: true,
+            observe_activity: true,
+            delegate_tasks: true,
+            read_persona_revision: true,
+            configure: true,
+            manage_lifecycle: true,
+            manage_devices: true,
+        };
+        assert_eq!(all.flags().len(), 8);
+        assert!(GrantPermissions::default().flags().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_rights_are_complete_sets_the_local_command_can_express() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ManageDevices, ManageMemory, ObserveActivity,
+            ReadConversation, ReadPersonaRevision, SendMessage,
+        };
+
+        for (rights, stored) in [
+            (&[Discover][..], &[Discover][..]),
+            (
+                &[Discover, ReadConversation, SendMessage, Configure][..],
+                &[Discover, ReadConversation, SendMessage, Configure][..],
+            ),
+            // The stored order differs from the wire order.
+            (
+                &[
+                    Configure,
+                    SendMessage,
+                    ReadPersonaRevision,
+                    ReadConversation,
+                    Discover,
+                ][..],
+                &[
+                    Discover,
+                    ReadConversation,
+                    SendMessage,
+                    ReadPersonaRevision,
+                    Configure,
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                normalized_permissions(rights).map_err(ctx("complete rights"))?,
+                stored
+            );
+        }
+        for refused in [
+            &[][..],
+            &[ReadConversation],
+            &[Discover, SendMessage],
+            &[Discover, Discover],
+            &[Discover, ObserveActivity, DelegateTasks],
+            &[Discover, ManageMemory],
+            &[Discover, ReadConversation, SendMessage, ManageDevices],
+        ] {
+            assert!(normalized_permissions(refused).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn permanent_preview_names_its_lifetime_and_the_exact_revocation() -> TestResult {
         use harw_protocol::uia::AssistantModelChoice;
         use harw_session_host::uia_catalog::{PersonalUiaDeviceChoices, PersonalUiaProfilePolicy};
@@ -2057,6 +2830,8 @@ mod tests {
                 confirmation: Some("review-token"),
                 previous_capabilities: None,
                 reviewed_catalog,
+                role: None,
+                confirm_command: None,
             }
             .text()
         };
@@ -2079,6 +2854,7 @@ mod tests {
         assert!(chat.contains(revocation));
         assert!(!chat.contains(menu));
         assert!(!chat.contains(view_only));
+        assert!(chat.contains("kein Owner-Gerät mehr ist"));
         let settings = text("grant", Some(UNTIL_REVOKED), &configure, Some(&selectable));
         assert!(settings.contains(revocation));
         assert!(settings.contains(menu));
@@ -2187,6 +2963,8 @@ mod tests {
             confirmation: Some("review-token"),
             previous_capabilities: Some(SEND_MESSAGES),
             reviewed_catalog: Some(&catalog),
+            role: None,
+            confirm_command: None,
         };
         let review = report.text();
         assert_eq!(
@@ -2245,12 +3023,19 @@ mod tests {
         let now = "2026-12-13T10:00:00Z"
             .parse::<Timestamp>()
             .map_err(ctx("fixture timestamp"))?;
-        for hours in [1, 30 * 24] {
+        for hours in [1, 30 * 24, 366 * 24] {
             let later = now
                 .checked_add(SignedDuration::from_hours(hours))
                 .map_err(ctx("fixture expiry"))?;
             assert!(check_expiry(now, later).is_ok());
         }
+        let too_long = now
+            .checked_add(MAX_TIMED_GRANT)
+            .and_then(|latest| latest.checked_add(SignedDuration::from_secs(1)))
+            .map_err(ctx("fixture limit"))?;
+        assert!(
+            check_expiry(now, too_long).is_err_and(|error| error.to_string().contains("366 Tage"))
+        );
         assert!(check_expiry(now, now).is_err());
         assert!(check_expiry(now, UNTIL_REVOKED).is_err());
         assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());

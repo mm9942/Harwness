@@ -562,7 +562,10 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
             };
             Outcome::new(
                 code,
-                ops::sensors_text(&snapshot),
+                ops::sensors_text_for(
+                    &snapshot,
+                    crate::onboarding::setup_language(&env.client.harw_home).unwrap_or_default(),
+                ),
                 ops::sensors_view(&snapshot),
             )
         }
@@ -3004,6 +3007,49 @@ mod tests {
                 assert_eq!(findings.json["matched"], json!(1), "{what}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dod_sensors_names_missing_hardware_in_the_configured_language() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let env = env_for(dir.path(), ExportSource::Override)?;
+        fs::create_dir_all(&env.client.harw_home).map_err(ctx("home"))?;
+        fs::write(
+            env.client.harw_home.join("config.toml"),
+            "[tui]\nlanguage = \"de\"\n",
+        )
+        .map_err(ctx("config"))?;
+        let at = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(ctx("timestamp"))?;
+        fs::write(
+            dir.path().join("export").join("health.json"),
+            json!({
+                "schema_version": 1,
+                "written_at": at,
+                "sensors": [{
+                    "id": "thermal-0",
+                    "health": "not_present",
+                    "degrade_reason": "virtual_machine",
+                    "readings_total": 0,
+                    "errors_total": 0,
+                    "detail": {"family": "thermal"},
+                }],
+            })
+            .to_string(),
+        )
+        .map_err(ctx("health"))?;
+        let sensors = execute(DodAction::Sensors, &env, &mut FakeSystem::new(1000));
+        assert_eq!(sensors.code, EXIT_OK, "{}", sensors.text);
+        assert!(
+            sensors
+                .text
+                .contains("Temperatur: auf diesem Gerät nicht vorhanden (virtuelle Maschine)"),
+            "{}",
+            sensors.text
+        );
+        assert_eq!(sensors.json["sensors"][0]["health"], json!("not_present"));
         Ok(())
     }
 

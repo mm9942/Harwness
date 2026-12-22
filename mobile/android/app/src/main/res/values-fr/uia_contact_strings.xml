@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_contact_title">Règles de contact</string>
+    <string name="uia_contact_mode">Contact : %1$s</string>
+    <string name="uia_contact_mode_off">Sur demande uniquement</string>
+    <string name="uia_contact_mode_follow_ups">Questions approuvées</string>
+    <string name="uia_contact_mode_personal">Initiative propre</string>
+    <string name="uia_contact_research_on">Recherches sans demande : autorisées</string>
+    <string name="uia_contact_research_off">Recherches sans demande : désactivées</string>
+    <string name="uia_contact_interval">Au moins %1$s heures entre deux messages</string>
+    <string name="uia_contact_daily_limit">Messages par jour : %1$s</string>
+    <string name="uia_contact_weekly_limit">Messages par semaine : %1$s</string>
+    <string name="uia_contact_no_limit">non défini</string>
+    <string name="uia_contact_quiet">Heures calmes : %1$s – %2$s · %3$s</string>
+    <string name="uia_contact_quiet_missing">Aucune heure calme permanente. Définissez-les sur le serveur.</string>
+    <string name="uia_contact_paused">En pause jusqu’au %1$s</string>
+    <string name="uia_contact_topics">Sujets : %1$s, en sourdine : %2$s</string>
+    <string name="uia_contact_topics_partial">Au moins %1$s sujets, dont en sourdine : %2$s</string>
+    <string name="uia_contact_no_topics">Aucun sujet. Les sujets s’autorisent sur le serveur.</string>
+    <string name="uia_contact_reminders_independent">Les rappels que vous avez demandés arrivent indépendamment de ces règles.</string>
+    <string name="uia_contact_read_only">Cet appareil peut seulement lire les règles.</string>
+    <string name="uia_contact_set_mode">Contact : %1$s</string>
+    <string name="uia_contact_set_research_on">Autoriser les recherches sans demande</string>
+    <string name="uia_contact_set_research_off">Désactiver les recherches sans demande</string>
+    <string name="uia_contact_set_interval">Attendre au moins %1$s heures</string>
+    <string name="uia_contact_review_title">Autoriser plus de contact ?</string>
+    <string name="uia_contact_confirm">Autoriser</string>
+    <string name="uia_contact_confirm_off">L’assistant n’écrit que sur demande.</string>
+    <string name="uia_contact_confirm_personal">L’assistant pourra engager une conversation sur les sujets que vous avez autorisés. Les heures calmes et les limites restent valables.</string>
+    <string name="uia_contact_confirm_follow_ups">L’assistant pourra poser des questions sur les sujets approuvés un par un. Les heures calmes et les limites restent valables.</string>
+    <string name="uia_contact_confirm_research">L’assistant pourra partager ses recherches sans demande. Cela ne lui donne aucun nouvel accès.</string>
+    <string name="uia_contact_confirm_research_off">L’assistant ne partage ses recherches que sur demande.</string>
+    <string name="uia_contact_confirm_interval">L’assistant pourra vous recontacter après %1$s heures. C’est plus tôt qu’avant.</string>
+    <string name="uia_contact_applied">Les règles de contact ont été modifiées.</string>
+    <string name="uia_contact_withdrawn">Messages en attente retirés : %1$s</string>
+    <string name="uia_contact_unchanged">C’est déjà le cas.</string>
+    <string name="uia_contact_conflict">Les règles de contact ont changé entre-temps. Ouvrez-les de nouveau.</string>
+    <string name="uia_contact_protected">Non autorisé pour cet appareil, ou il manque une étape. Définissez d’abord les heures calmes et autorisez cet appareil sur le serveur.</string>
+    <string name="uia_contact_unsupported">Les règles de contact ne sont pas autorisées pour cet appareil, ou le coordinateur ne les prend pas en charge.</string>
+    <string name="uia_contact_expired">Cette vue n’est plus à jour. Rechargez-la.</string>
+    <string name="uia_contact_refresh">Actualiser</string>
+    <string name="uia_contact_enable_hint">Dans Règles de contact, vous pouvez choisir un mode si cet appareil est autorisé à les modifier.</string>
+</resources>

@@ -1871,6 +1871,30 @@ pub fn work_driver_plan_only_node_supported(node: &PlanNode) -> bool {
         && node_write_scope(node).is_some()
 }
 
+/// Selects the steps that a member of a team can work on without tools. Unlike
+/// [`work_driver_plan_only_ready_nodes`] it admits no step that writes, and it
+/// starts nothing.
+#[must_use]
+pub fn work_driver_team_ready_nodes(plan: &Plan) -> Vec<&PlanNode> {
+    harw_plan::graph::ready_nodes(plan)
+        .into_iter()
+        .filter(|node| work_driver_team_node_supported(node))
+        .collect()
+}
+
+/// Checks whether a node is a free, read-only step for a team member. The
+/// caller checks dependencies and every grant independently.
+#[must_use]
+pub fn work_driver_team_node_supported(node: &PlanNode) -> bool {
+    node.status == PlanNodeStatus::Ready
+        && node.assignment.is_none()
+        && matches!(
+            node.kind,
+            PlanNodeKind::Analysis | PlanNodeKind::Verification
+        )
+        && node.write_scope.is_empty()
+}
+
 fn node_write_scope(node: &PlanNode) -> Option<FileWriteScope> {
     FileWriteScope::exact_files(node.write_scope.iter().map(PathOrSymbol::as_str)).ok()
 }
@@ -5644,5 +5668,51 @@ judge_role = "critic"
             "{widened:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn team_steps_are_ready_unassigned_and_read_only() {
+        use harw_plan::testing::{base_node, base_plan, task_ids};
+
+        let step = |id: &str, kind| PlanNode {
+            kind,
+            status: PlanNodeStatus::Ready,
+            write_scope: Vec::new(),
+            ..base_node(id)
+        };
+        let mut done = step("done", PlanNodeKind::Coding);
+        done.status = PlanNodeStatus::Completed;
+        let mut analysis = step("analysis", PlanNodeKind::Analysis);
+        analysis.dependencies = task_ids(["done"]);
+        let verification = step("verification", PlanNodeKind::Verification);
+        let mut draft = step("draft", PlanNodeKind::Analysis);
+        draft.status = PlanNodeStatus::Draft;
+        let mut waiting = step("waiting", PlanNodeKind::Analysis);
+        waiting.dependencies = task_ids(["analysis"]);
+        let mut assigned = step("assigned", PlanNodeKind::Analysis);
+        assigned.assignment = Some(harw_plan::Assignment {
+            worker: "worker".to_owned(),
+            attempt: 1,
+            job: None,
+        });
+        let mut writing = step("writing", PlanNodeKind::Analysis);
+        writing.write_scope = harw_plan::testing::scopes(["src/lib.rs"]);
+        let mut plan = base_plan();
+        plan.nodes = vec![
+            done,
+            analysis,
+            verification,
+            draft,
+            waiting,
+            assigned,
+            writing,
+            step("coding", PlanNodeKind::Coding),
+        ];
+        let ready: Vec<_> = work_driver_team_ready_nodes(&plan)
+            .into_iter()
+            .map(|node| node.id.clone())
+            .collect();
+        assert_eq!(ready, task_ids(["analysis", "verification"]));
+        assert!(work_driver_plan_only_ready_nodes(&plan).is_empty());
     }
 }

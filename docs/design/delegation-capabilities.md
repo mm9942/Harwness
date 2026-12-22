@@ -1,6 +1,6 @@
 # Delegation capabilities and the local organization graph
 
-> Status: implemented · Last reviewed: 2026-09-24
+> Status: implemented · Last reviewed: 2026-12-22
 
 ## Purpose
 
@@ -30,31 +30,63 @@ This contract prevents two distinct classes of error:
 
 ## Visibility
 
-The visible delegation set of an agent is:
+A target is **granted** if it is in every one of these sets:
 
 ```text
-DefinitionDeclaredTargets
-∩ RoleMatrixTargets
-∩ ParentGrantedTargets
-∩ RemainingDepth
-∩ RemainingBudget
-∩ AuthorityCeiling
-∩ ContextCeiling
-∩ ReadWriteScopeCeiling
+  workers the caller's own definition declares
+∩ role matrix
+∩ child-orchestrator grants (exact names; `*` is expanded to exact names)
+∩ child-orchestrator grants of the parent
+− targets the root denies with `transfer_to_<name>`
 ```
 
-Only this intersected set is exposed as a tool parameter and as local
-organizational knowledge. If it is empty, there is no spawn/delegation
-surface and no agent catalog.
+The first line concerns workers, the grants concern child orchestrators. A UIA
+that declares no targets is limited by the role matrix alone. The list a model
+sees, every start path and the admission ask the same check, so they cannot
+drift apart.
+
+A granted target can still be unable to start right now: remaining depth,
+orchestration limits, plan mode, a tool the caller cannot pass on, or a
+permission it does not hold. Budget and the number of running children are
+checked only when an agent starts.
+
+| Target | What the caller sees |
+| --- | --- |
+| Granted and startable | the target |
+| Granted, but an orchestration limit is reached or a tool or permission is missing | the target as unsuitable, with the reason |
+| Granted, but held back by plan mode | a refusal that says so |
+| Not granted | nothing; a start gets one neutral refusal that names no agent |
+
+With no remaining depth there is no delegation surface at all.
 
 The intersection is monotone: no child may hold more authority, context, network
 or filesystem access, tool rights, budget, or remaining depth than its parent.
+
+## Passing on tools
+
+An orchestrator often starts agents that need a tool it must not call itself.
+`pass_on_tools` states these tools. What an agent may hand on is its
+**delegable set**:
+
+```text
+child tools      = child definition ∩ role ceiling ∩ delegable set of the parent
+delegable set    = (own tools ∪ pass_on_tools) ∩ delegable set of the parent
+child's grants   = its own child-orchestrator grants ∩ those of the parent
+```
+
+Passing a tool on never makes it callable for the agent that passes it on. The
+sandbox stays the hard limit: permissions are cut on their own, and a tool
+without its permission does not help.
+
+A definition can state tools it cannot work without (`requires`). If one of
+them does not reach the child, the child does not start. Other lost tools are
+only reported in the detail of the admission event.
 
 ## Role projections
 
 | Role | May know via delegation |
 | --- | --- |
-| UIA | Only explicitly issued entry capabilities, normally `activate-root`. No worker or sub-orchestrator names. |
+| UIA | UIA workers, the root orchestrator, the child orchestrators it is granted, and the agent steward. No workers. |
 | Root orchestrator | Its own concrete worker and subtree capabilities, plus responsibility for goal, budget, and synthesis. |
 | Sub-orchestrator | Only its delegated subtree, local workers, and explicitly passed-down subtree capabilities. No siblings or root-exclusive targets. |
 | Worker | No persistent delegation and no agent catalog. |
@@ -76,24 +108,59 @@ disclose names, roles, or other properties of further registered agents.
 
 ## UIA routing
 
-The UIA is a local, interactive entry point. It never creates a worker
-directly. Delegable work is handed as a work intent to a visible root
-capability:
+The UIA is a local, interactive entry point. It hands work to one of three
+places:
 
 ```text
-UIA → root orchestrator → worker or bounded sub-orchestrator subtree
+UIA → UIA worker                       small, clearly bounded help
+UIA → specialised child orchestrator   a task in one field
+UIA → root orchestrator                mixed or unclear work
 ```
 
-A rejected UIA→worker admission is therefore not a normal runtime path, but a
-state that must never be exposed.
+The root orchestrator is the generic choice: it starts specialised
+orchestrators and workers itself. If a model names it for a task that a
+specialist fits, it gets the specialist named instead of a start, unless the
+user asked for the root orchestrator.
 
-## Migration state
+`UIA → Worker` stays forbidden. The only exception is the fixed list of
+read-only seats the runtime itself starts for `/matrix`; no model sees them.
 
-The existing role matrix and the exact `allowed_child_orchestrators` check
-remain, as a fail-closed admission boundary, in place during migration.
-Follow-up work replaces free role-based model input with
-capability-identified requests and projects the visible set into tool schemas
-and context programs.
+Which child orchestrators the UIA may start:
+
+- `child_orchestrators` missing in its definition: all of them, as with `["*"]`
+- `child_orchestrators = []`: none
+- a list: exactly these
+
+The grants are cut on the way down. What the UIA may not start, a root
+orchestrator below it cannot start either. The same holds for a single target
+the UIA denies with `forbidden = ["transfer_to_<name>"]`. Of the UIA's tool
+table only these denials apply to the root session.
+
+Other roots:
+
+- **Personal UIA turn**: delegates nothing.
+- **Hosted session without a definition**: acts as a root orchestrator and may
+  start every child orchestrator.
+- **Root chosen with `--agent`**: the definition runs in the form the agent
+  roster admitted, clamped to its base role, as it would as a child. The full
+  id and a unique short name both work. An ambiguous name is refused with the
+  ids it could mean, and a definition the roster did not admit does not start.
+
+## Selection and its record
+
+The runtime ranks the granted targets that can start; it never invents one.
+The keys a definition states for this, and their rules, are in
+[`agent-definition-dsl.md`](agent-definition-dsl.md) §8.4 "Selection, pass-on
+tools and child-orchestrator grants".
+
+Each choice leaves one record: agent, origin of its definition, reason, task
+kind, matched words, the next best agent, and the targets that could not have
+started. It holds no task text. The runtime writes it to three places:
+
+- the result of the delegation tool, also when a surface such as the TUI
+  starts the child and resumes the parent later
+- the log event `agent.selection`
+- the detail of the child's admission event, which the agent view shows
 
 ## Root vs. sub-orchestrator: positional, not categorical
 
@@ -111,7 +178,7 @@ is categorically denied).
 
 ### Current deviations from the target architecture
 
-The current code treats the two roles as categorically distinct in three
+The current code treats the two roles as categorically distinct in two
 places. These are not bugs and not a justification for the distinction — only
 the documented current state against the target above:
 
@@ -122,28 +189,15 @@ the documented current state against the target above:
    through to `(ChildOrchestrator, _) => false`. A `ChildOrchestrator` cannot
    spawn `AgentSteward`, even when it positionally acts as the root of its
    own subtree.
-2. **Different default reasoning-effort weights.**
-   `harw-core/src/child_controller.rs`, `struct RoleEffortWeights` with
-   `impl Default for RoleEffortWeights`: `root_orchestrator: High`,
-   `root_orchestrator_with_subs: Medium`, `sub_orchestrator: Medium`.
-   `RoleEffortWeights::for_child` always reads `self.sub_orchestrator` (fixed
-   `Medium`) for `ChildOrchestrator`, while `RootOrchestrator` only drops to
-   `Medium` when it itself carries sub-orchestrator grants
-   (`has_child_orchestrator_grants`). A `ChildOrchestrator` with no
-   sub-orchestrator grants of its own therefore gets the same weight as a
-   `RootOrchestrator` WITH such grants — not the same as a `RootOrchestrator`
-   without them.
-3. **`ChildOrchestrator` has no built-in instance.** Under
-   `harw-registry-defaults/agents/`, no agent currently carries
-   `role = "child-orchestrator"` as an actual role assignment. The string
-   only appears in two justification comments —
-   `harw-registry-defaults/agents/families/security/security.toml` and
-   `harw-registry-defaults/agents/organization/default.toml` — both
-   explaining why the leader role described there (`analyst` and
-   `context-steward` respectively) carries `role = "worker"` instead of
-   `role = "child-orchestrator"`. The role therefore exists only in the type
-   system (`AgentRoleId::ChildOrchestrator`) and in the spawn matrix, not in
-   any configuration actually in use.
+2. **Weight and model follow only the first level.**
+   `RoleEffortWeights::for_child_below` in `harw-core/src/child_controller.rs`
+   gives a `ChildOrchestrator` directly below the UIA the root weights: it
+   leads the whole task there. Everywhere else it gets `sub_orchestrator`. The
+   configured model point follows the same rule
+   (`RuntimeChildRegistryFactory::internal_point_for_request` in
+   `harw-runtime/src/children.rs`). A `ChildOrchestrator` that is itself the
+   root of a session, chosen with `--agent`, has no UIA above it and is not
+   covered by this rule.
 
 ### No rework in this pass
 

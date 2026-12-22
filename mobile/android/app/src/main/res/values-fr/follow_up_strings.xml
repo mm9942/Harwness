@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="follow_up_title">Messages en attente (%1$d)</string>
+    <string name="follow_up_waiting">Sera envoyé après la réponse</string>
+    <string name="follow_up_paused">En pause</string>
+    <string name="follow_up_sending">Envoi en cours</string>
+    <string name="follow_up_uncertain">Remise incertaine</string>
+    <string name="follow_up_images">Images : %1$d</string>
+    <string name="follow_up_continue">Reprendre l’envoi</string>
+    <string name="follow_up_edit">Modifier le message</string>
+    <string name="follow_up_save">Enregistrer</string>
+    <string name="follow_up_remove">Retirer</string>
+    <string name="follow_up_check">Vérifier la remise</string>
+    <string name="follow_up_check_hint">Interroge encore une fois le serveur. S’il n’a jamais reçu le message et que la discussion n’a pas avancé, il est remis maintenant.</string>
+    <string name="follow_up_discard">Abandonner</string>
+    <string name="follow_up_dismiss">Masquer</string>
+    <string name="follow_up_edit_too_late">Ce message est déjà parti ou n’existe plus. La modification n’a pas été enregistrée.</string>
+    <string name="follow_up_not_saved">Le téléphone n’a pas pu enregistrer ce message. Il n’a pas été envoyé.</string>
+    <string name="follow_up_queue_not_saved">Les messages en attente n’ont pas pu être enregistrés. Ils seront perdus à la fermeture de l’application.</string>
+    <string name="follow_up_unreadable">Les messages en attente enregistrés n’ont pas pu être lus. Ils n’ont pas été envoyés.</string>
+    <string name="follow_up_previous_rejected">Le message précédent a été refusé avec ses images. Les messages en attente sont en pause.</string>
+    <string name="follow_up_check_stale">Le serveur n’a aucune confirmation de ce message et la discussion a avancé. Vérifiez l’historique avant de le réécrire.</string>
+    <string name="follow_up_check_open">La remise n’est toujours pas confirmée.</string>
+    <string name="follow_up_needs_text">Ajoutez un texte aux images. Des images seules peuvent être envoyées après la réponse.</string>
+    <string name="follow_up_full">Aucun autre message ou image ne peut attendre ici. Envoyez celui-ci après la réponse.</string>
+    <string name="follow_up_files_wait">Les fichiers peuvent être envoyés quand la réponse est terminée et qu’aucun message n’attend.</string>
+    <string name="follow_up_library_wait">Les images de la bibliothèque peuvent être envoyées quand la réponse est terminée et qu’aucun message n’attend.</string>
+    <string name="follow_up_rewrite_wait">Vous pourrez modifier ce message quand la réponse sera terminée et qu’aucun message n’attendra.</string>
+    <string name="follow_up_stopping">Arrêt de la réponse</string>
+    <string name="follow_up_stop_not_active">Le serveur n’exécute pas cette réponse. La discussion est en cours d’actualisation.</string>
+    <string name="follow_up_stop_refused">Le serveur a refusé d’arrêter cette réponse.</string>
+    <string name="follow_up_stop_unconfirmed">L’arrêt n’est pas confirmé. La réponse est peut-être encore en cours.</string>
+</resources>

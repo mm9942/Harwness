@@ -249,6 +249,17 @@ impl Federation {
         });
     }
 
+    /// Releases of own records to other hosts.
+    pub(super) fn releases(&self) -> impl Iterator<Item = (&String, NonZeroU64, Timestamp)> {
+        self.issued
+            .iter()
+            .map(|(id, row)| (id, row.ticket.grant_revision, row.ticket.expires_at))
+    }
+
+    pub(super) fn end_releases(&mut self) {
+        self.issued.clear();
+    }
+
     pub(super) fn status(&self, context: &Context<'_>) -> Value {
         let issued = self
             .issued

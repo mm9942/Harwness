@@ -11,9 +11,7 @@ use std::{
 
 use harw_node_transport::{NodeBody, OwnerProcessChannelBinding, owner_process_channel_binding_of};
 use harw_onion::OnionPublication;
-use harw_protocol::internal_probe::peer_work::{
-    CAPABILITY, CAPABILITY_HEADER, Command, MAX_FRAME, MEDIA_TYPE, Receipt,
-};
+use harw_protocol::internal_probe::peer_work::{CAPABILITY_HEADER, Command, Receipt, Wire};
 use harw_types::NodeId;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
@@ -102,7 +100,7 @@ pub(super) struct Connection {
     handler: Arc<dyn InternalPeerWorkHandler>,
     local_node: NodeId,
     local_key: [u8; 32],
-    negotiated: Arc<OnceLock<(NodeId, [u8; 32])>>,
+    negotiated: Arc<OnceLock<(NodeId, [u8; 32], Wire)>>,
     used: Arc<AtomicBool>,
 }
 
@@ -135,22 +133,26 @@ impl Connection {
         request: &Request<Incoming>,
         response: &mut Response<NodeBody>,
     ) -> bool {
-        if !exact_header(request, CAPABILITY_HEADER, CAPABILITY) {
+        let Some(wire) = [Wire::TextReview, Wire::AssistantWork]
+            .into_iter()
+            .find(|wire| exact_header(request, CAPABILITY_HEADER, wire.capability()))
+        else {
             return false;
-        }
+        };
         let Some(admission) = self.authenticate(probe, request) else {
             return false;
         };
         if self
             .negotiated
-            .set((admission.node_id().clone(), admission.peer_key))
+            .set((admission.node_id().clone(), admission.peer_key, wire))
             .is_err()
         {
             return false;
         }
-        response
-            .headers_mut()
-            .insert(CAPABILITY_HEADER, HeaderValue::from_static(CAPABILITY));
+        response.headers_mut().insert(
+            CAPABILITY_HEADER,
+            HeaderValue::from_static(wire.capability()),
+        );
         true
     }
 
@@ -162,20 +164,27 @@ impl Connection {
         let Some(admission) = self.authenticate(probe, &request) else {
             return reply(StatusCode::FORBIDDEN);
         };
-        if self.negotiated.get() != Some(&(admission.node_id().clone(), admission.peer_key))
+        let Some((node, key, wire)) = self.negotiated.get() else {
+            return reply(StatusCode::FORBIDDEN);
+        };
+        if node != admission.node_id()
+            || *key != admission.peer_key
             || self.used.swap(true, Ordering::AcqRel)
         {
             return reply(StatusCode::FORBIDDEN);
         }
         if request.method() != Method::POST
             || request.uri().query().is_some()
-            || !exact_header(&request, "content-type", MEDIA_TYPE)
+            || !exact_header(&request, "content-type", wire.media_type())
             || request.headers().contains_key(header::UPGRADE)
             || request.headers().contains_key(header::CONTENT_ENCODING)
         {
             return reply(StatusCode::BAD_REQUEST);
         }
-        let Ok(body) = Limited::new(request.into_body(), MAX_FRAME).collect().await else {
+        let Ok(body) = Limited::new(request.into_body(), wire.max_command())
+            .collect()
+            .await
+        else {
             return reply(StatusCode::BAD_REQUEST);
         };
         if body.trailers().is_some() || !admission.is_live() {
@@ -184,6 +193,9 @@ impl Connection {
         let Ok(command) = serde_json::from_slice::<Command>(&body.to_bytes()) else {
             return reply(StatusCode::BAD_REQUEST);
         };
+        if command.wire() != *wire || !command.valid() {
+            return reply(StatusCode::BAD_REQUEST);
+        }
         let Some(receipt) = self
             .handler
             .handle(admission.clone(), command.clone())
@@ -197,13 +209,14 @@ impl Connection {
         let Ok(bytes) = serde_json::to_vec(&receipt) else {
             return reply(StatusCode::SERVICE_UNAVAILABLE);
         };
-        if bytes.len() > MAX_FRAME {
+        if bytes.len() > wire.max_receipt() {
             return reply(StatusCode::SERVICE_UNAVAILABLE);
         }
         let mut response = reply(StatusCode::OK);
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(wire.media_type()),
+        );
         *response.body_mut() = harw_node_transport::full_body(bytes::Bytes::from(bytes));
         response
     }

@@ -39,6 +39,14 @@ mod client_domains;
 /// `Revoked` close (attached streams) before the listener closes it.
 pub const REVOKE_GRACE: Duration = Duration::from_millis(250);
 
+/// Client connections of one device over all channels.
+const CONNECTIONS_PER_DEVICE: usize = 24;
+/// Four attached windows, the directory and their planned renewals. This table
+/// also exists in builds without the optional broker that shares the limit.
+const TERMINAL_CONNECTIONS: usize = 8;
+#[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+const _: () = assert!(TERMINAL_CONNECTIONS == harw_terminal::TerminalService::SOCKETS_PER_DEVICE);
+
 /// What one revocation did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevocationReport {
@@ -152,6 +160,7 @@ impl LiveConnections {
             ClientChannel::DodAction => 2,
             ClientChannel::Files => 4,
             ClientChannel::Session => 8,
+            ClientChannel::Terminal => TERMINAL_CONNECTIONS,
             _ => 2,
         };
         // Account for this new visit before reserving any missing interactive
@@ -160,7 +169,7 @@ impl LiveConnections {
             .saturating_sub(sessions + usize::from(channel == ClientChannel::Session))
             + usize::from(!job_control && channel != ClientChannel::JobControl)
             + usize::from(!decision && channel != ClientChannel::DodAction);
-        if total + 1 + remaining > 12
+        if total + 1 + remaining > CONNECTIONS_PER_DEVICE
             || selected >= channel_limit
             || table.contains_key(&connection)
         {

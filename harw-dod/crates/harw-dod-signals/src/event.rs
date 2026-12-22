@@ -2,7 +2,7 @@
 //!
 //! # Verantwortungsbereich
 //! Trägt [`Actor`] (samt optionalem [`ProcessContext`]), [`AuthOutcome`],
-//! [`EventKind`] und [`SecurityEvent`] —
+//! [`ListenerEndpoint`], [`EventKind`] und [`SecurityEvent`] —
 //! den zweiten, seltenen und wichtigen Beobachtungsstrom neben
 //! [`crate::sample::HostSample`] (siehe dortige Moduldoku für die Begründung
 //! der Trennung).
@@ -33,6 +33,10 @@
 //! nicht nur ein Implementierungsdetail von `serde` — jede Variante hat einen
 //! Golden-Test auf die exakte JSON-Zeichenkette (siehe Tests unten), nicht
 //! nur einen Roundtrip.
+//!
+//! Ausnahme: [`ListenerEndpoint`] an `ListenerOpened` lebt nur im Speicher
+//! (`serde(skip)`) und ändert keine serialisierten Bytes. Ein Ereignis mit
+//! Endpunkt ist deshalb nicht gleich seiner dekodierten Form.
 //!
 //! # Examples
 //! ```rust
@@ -342,6 +346,74 @@ pub enum AuthOutcome {
     Failure,
 }
 
+/// Transportprotokoll eines lauschenden Sockets.
+///
+/// # Description
+/// Nur im Speicher: ohne Serde-Ableitungen, damit der Typ nie auf das
+/// Wire-Format gerät (siehe [`ListenerEndpoint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerTransport {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+/// Was der Sensor über den besitzenden Prozess eines Listeners weiß.
+///
+/// # Description
+/// Trennt „der Zugriff wurde verweigert" von „nicht gefunden". Nur im
+/// Speicher, ohne Serde-Ableitungen (siehe [`ListenerEndpoint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerOwner {
+    /// Der Prozess ist bekannt; er steht in [`SecurityEvent::actor`].
+    Resolved,
+    /// Kein Prozess gefunden, und mindestens ein Prozess ließ sich in diesem
+    /// Durchlauf mangels Berechtigung nicht prüfen.
+    NoPermission,
+    /// Kein Prozess gefunden, oder er endete während der Prüfung.
+    NotFound,
+}
+
+/// Lokaler Endpunkt eines Listeners: Protokoll, Adresse und Socket-Besitzer.
+///
+/// # Description
+/// Reist nur im Speicher vom Sensor zu den Regeln. Keiner der drei Typen
+/// trägt Serde-Ableitungen: Belege, Record-Digests und das Sondenprotokoll
+/// bleiben byte-gleich, und ältere Leser lehnen kein Ereignis ab. Trägt nie
+/// eine entfernte Adresse.
+///
+/// # Examples
+/// ```rust
+/// use std::net::{IpAddr, Ipv4Addr};
+/// use harw_dod_signals::{EventKind, ListenerEndpoint, ListenerOwner, ListenerTransport};
+///
+/// let kind = EventKind::ListenerOpened {
+///     port: 8080,
+///     endpoint: Some(ListenerEndpoint {
+///         protocol: ListenerTransport::Tcp,
+///         address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+///         socket_uid: 1000,
+///         owner: ListenerOwner::NotFound,
+///     }),
+/// };
+/// assert!(matches!(kind, EventKind::ListenerOpened { port: 8080, .. }));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerEndpoint {
+    /// Transportprotokoll.
+    pub protocol: ListenerTransport,
+    /// Gebundene lokale Adresse; eine IPv4-gemappte IPv6-Adresse steht hier
+    /// als IPv4.
+    pub address: std::net::IpAddr,
+    /// UID, der der Socket gehört. **Kein Beleg**, welches Programm ihn
+    /// geöffnet hat: der Socket kann vererbt oder übergeben sein. Den Prozess
+    /// nennt nur [`SecurityEvent::actor`].
+    pub socket_uid: u32,
+    /// Ob der besitzende Prozess bestimmt werden konnte.
+    pub owner: ListenerOwner,
+}
+
 /// Art eines Sicherheitsereignisses. Geschlossen.
 ///
 /// # Description
@@ -396,6 +468,11 @@ pub enum EventKind {
     ListenerOpened {
         /// Der geöffnete Port.
         port: u16,
+        /// Protokoll, lokale Adresse und Socket-Besitzer. Lebt nur im
+        /// Speicher: nie serialisiert und nach dem Dekodieren immer `None`.
+        /// `None` heißt „nicht gemeldet", nicht „ohne Adresse".
+        #[serde(skip)]
+        endpoint: Option<ListenerEndpoint>,
     },
     /// Ein Anmeldeversuch wurde beobachtet.
     ///
@@ -464,7 +541,7 @@ pub enum EventKind {
 ///     sensor: SensorId::from_str("fsmon-0"),
 ///     observed_at: jiff::Timestamp::UNIX_EPOCH,
 ///     actor: None,
-///     kind: EventKind::ListenerOpened { port: 8080 },
+///     kind: EventKind::ListenerOpened { port: 8080, endpoint: None },
 /// };
 /// assert_eq!(event.actor, None);
 /// ```
@@ -536,11 +613,65 @@ mod tests {
 
     #[test]
     fn test_event_kind_listener_opened_json_is_stable() -> TestResult {
-        let kind = EventKind::ListenerOpened { port: 8080 };
+        for endpoint in [None, Some(endpoint())] {
+            let kind = EventKind::ListenerOpened {
+                port: 8080,
+                endpoint,
+            };
+            assert_eq!(
+                serde_json::to_string(&kind).map_err(ctx("EventKind serializes"))?,
+                r#"{"kind":"listener-opened","port":8080}"#
+            );
+        }
+        Ok(())
+    }
+
+    fn endpoint() -> ListenerEndpoint {
+        ListenerEndpoint {
+            protocol: ListenerTransport::Tcp,
+            address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            socket_uid: 1000,
+            owner: ListenerOwner::Resolved,
+        }
+    }
+
+    /// Bestands-JSON bleibt lesbar (ohne Endpunkt); ein `endpoint`-Feld auf
+    /// dem Wire bleibt ein unbekanntes Feld.
+    #[test]
+    fn test_event_kind_listener_opened_endpoint_never_comes_from_the_wire() -> TestResult {
+        let kind: EventKind = serde_json::from_str(r#"{"kind":"listener-opened","port":8080}"#)
+            .map_err(ctx("EventKind deserializes"))?;
         assert_eq!(
-            serde_json::to_string(&kind).map_err(ctx("EventKind serializes"))?,
-            r#"{"kind":"listener-opened","port":8080}"#
+            kind,
+            EventKind::ListenerOpened {
+                port: 8080,
+                endpoint: None,
+            }
         );
+        for json in [
+            r#"{"kind":"listener-opened","port":8080,"endpoint":null}"#,
+            r#"{"kind":"listener-opened","port":8080,"endpoint":{"protocol":"tcp"}}"#,
+        ] {
+            assert!(serde_json::from_str::<EventKind>(json).is_err(), "{json}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_evidence_digest_is_the_same_with_and_without_listener_endpoint() -> TestResult {
+        let digest_with = |endpoint| {
+            let event = SecurityEvent {
+                kind: EventKind::ListenerOpened {
+                    port: 8080,
+                    endpoint,
+                },
+                ..event()
+            };
+            crate::SecurityEvidence::capture(vec![], vec![event], Timestamp::UNIX_EPOCH)
+                .map(|evidence| evidence.digest)
+                .map_err(ctx("capture succeeds"))
+        };
+        assert_eq!(digest_with(Some(endpoint()))?, digest_with(None)?);
         Ok(())
     }
 

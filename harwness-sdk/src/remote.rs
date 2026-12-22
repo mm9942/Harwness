@@ -51,8 +51,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachParams, CreateParams, Cursor, DEFAULT_TAIL_ITEMS, FrameEnvelope,
-    InterruptParams, SessionFrame, StreamProfile, SubmitImage, SubmitParams,
+    ApprovalRespondParams, AttachParams, CreateParams, Cursor, DEFAULT_TAIL_ITEMS, ForkFrom,
+    FrameEnvelope, InterruptParams, SessionFrame, StreamProfile, SubmitImage, SubmitParams,
 };
 use harw_protocol::{FrameSource, PortError, SessionPort};
 use harw_session_client::{
@@ -501,12 +501,60 @@ impl RemoteHarwness {
     /// enthält die Referenz, wenn der Host das Anlegen bestätigt hat und
     /// das anschließende Anhängen fehlgeschlagen ist.
     pub async fn create_session(&self, title: Option<&str>) -> Result<RemoteSession> {
+        self.create(title, None).await
+    }
+
+    /// Creates a session that starts with the conversation of `source` before
+    /// the user message `before_item` (that message is not included), and
+    /// attaches to it. The source session is not changed.
+    ///
+    /// Sends one request and never retries it: after a transport failure the
+    /// outcome is unknown. A host refuses without a shared profile, and when
+    /// it has not run a turn of the source since its start.
+    ///
+    /// # Errors
+    /// [`SdkError::ForeignSessionSource`] for another client's reference and
+    /// [`SdkError::InvalidInput`] for a `before_item` that is not 1 to 128
+    /// printable ASCII characters without spaces; both are checked before any
+    /// request. [`SdkError::Session`] or [`SdkError::RemoteCall`] when the
+    /// request fails. [`SdkError::RemoteAttachAfterCreate`] carries the new
+    /// reference when the host confirmed the fork but attaching failed.
+    pub async fn fork_session(
+        &self,
+        source: &RemoteSessionRef,
+        before_item: &str,
+        title: Option<&str>,
+    ) -> Result<RemoteSession> {
+        if self.source() != source.source() {
+            return Err(SdkError::ForeignSessionSource);
+        }
+        if !(1..=MAX_ITEM_ID_BYTES).contains(&before_item.len())
+            || !before_item.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(SdkError::invalid(
+                "before_item",
+                "must be 1 to 128 printable ASCII characters without spaces",
+            ));
+        }
+        let fork = ForkFrom {
+            session_id: source.id().to_core()?,
+            before_item: before_item.to_owned(),
+            displayed: None,
+        };
+        self.create(title, Some(fork)).await
+    }
+
+    async fn create(
+        &self,
+        title: Option<&str>,
+        fork_from: Option<ForkFrom>,
+    ) -> Result<RemoteSession> {
         let created = self
             .port()
             .create(CreateParams {
                 workspace: None,
                 title: title.map(str::to_owned),
-                fork_from: None,
+                fork_from,
             })
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
@@ -609,6 +657,9 @@ async fn within<T>(limit: Option<Duration>, work: impl Future<Output = Result<T>
         None => work.await,
     }
 }
+
+/// Longest item ID a host accepts as a fork boundary.
+const MAX_ITEM_ID_BYTES: usize = 128;
 
 /// Obergrenze für das Anhängen am Nachfolger einer erneuerten Verbindung.
 const RENEWAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1412,6 +1463,7 @@ mod tests {
         /// vorbereitet.
         attach_epoch: Option<u64>,
         files: Arc<HostFiles>,
+        creates: Arc<Mutex<Vec<CreateParams>>>,
     }
 
     /// Was der Host an Dateien hält und gesendet bekam; es überdauert eine
@@ -1550,8 +1602,22 @@ mod tests {
         fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
             unsupported()
         }
-        fn create(&self, _: CreateParams) -> PortFuture<'_, SessionSummary> {
-            unsupported()
+        fn create(&self, params: CreateParams) -> PortFuture<'_, SessionSummary> {
+            Box::pin(async move {
+                self.creates
+                    .lock()
+                    .map_err(|_| PortError::NotFound)?
+                    .push(params);
+                Ok(SessionSummary {
+                    session_id: harw_types::SessionId::from_str("created"),
+                    title: None,
+                    tenant: None,
+                    state: HostedState::Idle,
+                    attached: 0,
+                    updated_at: jiff::Timestamp::UNIX_EPOCH,
+                    model: None,
+                })
+            })
         }
         fn attach(
             &self,
@@ -1716,6 +1782,7 @@ mod tests {
             detached: Arc::clone(&detached),
             attach_epoch: None,
             files: Arc::default(),
+            creates: Arc::default(),
         });
         let session = RemoteSession {
             id: SessionId::from_core(&harw_types::SessionId::from_str("s1")),
@@ -2006,6 +2073,7 @@ mod tests {
             detached: Arc::default(),
             attach_epoch: Some(epoch),
             files: Arc::default(),
+            creates: Arc::default(),
         })
     }
 
@@ -2091,6 +2159,113 @@ mod tests {
         let (session, detached) = scripted_at(Vec::new(), Vec::new(), Cursor::default(), 0);
         session.detach().await?;
         assert!(detached.load(std::sync::atomic::Ordering::SeqCst));
+        Ok(())
+    }
+
+    /// A connected client over a port that records what it creates.
+    fn creating(attach_epoch: Option<u64>) -> (RemoteHarwness, Arc<Mutex<Vec<CreateParams>>>) {
+        let creates = Arc::<Mutex<Vec<CreateParams>>>::default();
+        let port: Arc<dyn SessionPort> = Arc::new(ScriptPort {
+            attach_epoch,
+            creates: Arc::clone(&creates),
+            ..ScriptPort::default()
+        });
+        let hello = HelloAck {
+            wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+            features: Vec::new(),
+            host_epoch: 0,
+            granted: ClientCaps::ALL,
+        };
+        let client = RemoteHarwness {
+            views: views::ViewGrants::negotiated(false, &hello),
+            manage: control::ManageGrants::negotiated(false, &hello),
+            attachment_rights: attachments::AttachmentRights::default(),
+            link: renewal::fixed(port),
+            origin: RemoteSource::local(),
+            approvals: default_handler(),
+            label: "test".to_owned(),
+            compact: false,
+            turn_timeout: None,
+        };
+        (client, creates)
+    }
+
+    fn sent(
+        creates: &Mutex<Vec<CreateParams>>,
+    ) -> std::result::Result<Vec<CreateParams>, &'static str> {
+        Ok(creates.lock().map_err(|_| "creates poisoned")?.clone())
+    }
+
+    #[tokio::test]
+    async fn a_fork_names_the_source_and_its_exclusive_boundary_once() -> TestResult {
+        let (client, creates) = creating(Some(0));
+        let source = client.session_ref(&harw_types::SessionId::from_str("s1"));
+        let fork = client.fork_session(&source, "m-2", Some("Fork")).await?;
+        assert_eq!(fork.id().as_str(), "created");
+        assert_eq!(
+            sent(&creates)?,
+            [CreateParams {
+                workspace: None,
+                title: Some("Fork".to_owned()),
+                fork_from: Some(ForkFrom {
+                    session_id: harw_types::SessionId::from_str("s1"),
+                    before_item: "m-2".to_owned(),
+                    displayed: None,
+                }),
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_foreign_source_or_an_invalid_boundary_sends_nothing() -> TestResult {
+        let (client, creates) = creating(Some(0));
+        let foreign = RemoteSessionRef::new(SessionId::new("s1")?, RemoteSource::local());
+        assert!(matches!(
+            client.fork_session(&foreign, "m-2", None).await,
+            Err(SdkError::ForeignSessionSource)
+        ));
+        let source = client.session_ref(&harw_types::SessionId::from_str("s1"));
+        let long = "m".repeat(129);
+        for before_item in ["", "m 2", "m\n2", "\u{e4}", long.as_str()] {
+            assert!(matches!(
+                client.fork_session(&source, before_item, None).await,
+                Err(SdkError::InvalidInput {
+                    field: "before_item",
+                    ..
+                })
+            ));
+        }
+        assert!(sent(&creates)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_attach_after_a_fork_returns_the_new_reference() -> TestResult {
+        let (client, creates) = creating(None);
+        let source = client.session_ref(&harw_types::SessionId::from_str("s1"));
+        match client.fork_session(&source, "m-2", None).await {
+            Err(SdkError::RemoteAttachAfterCreate { session, .. }) => {
+                assert_eq!(session.id().as_str(), "created");
+            }
+            _ => return Err("the attach failure must carry the reference".into()),
+        }
+        assert_eq!(sent(&creates)?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_create_carries_no_fork() -> TestResult {
+        let (client, creates) = creating(Some(0));
+        client.create_session(Some("New")).await?;
+        assert_eq!(
+            sent(&creates)?,
+            [CreateParams {
+                workspace: None,
+                title: Some("New".to_owned()),
+                fork_from: None,
+            }]
+        );
         Ok(())
     }
 }

@@ -22,6 +22,7 @@ fn resolve_terminal_alias(alias: &str) -> Result<crate::attach_cmd::Target, Stri
         in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
+        rollover_fetch: false,
     })
 }
 

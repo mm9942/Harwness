@@ -10,6 +10,7 @@ pub mod agent_tree;
 pub mod approvals;
 pub mod channel;
 pub mod cloud_files;
+pub mod cloud_files_v2;
 pub mod cloud_library;
 pub mod device_access;
 pub mod dod;

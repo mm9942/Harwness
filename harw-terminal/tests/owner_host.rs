@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{CommandSpec, CommandState, ProfileInfo, Receipt, Refusal};
-use harw_protocol::terminal::{TerminalBlock, TerminalSize, TerminalState};
+use harw_protocol::terminal::{TerminalBlock, TerminalErrorCode, TerminalSize, TerminalState};
 use harw_terminal::operator_command::{OperatorCommandIdentity, OperatorCommandService};
 use harw_terminal::{
-    OwnerExecutionGate, TerminalGrant, TerminalIdentity, TerminalOutput, TerminalService,
+    OwnerExecutionGate, TerminalAttachment, TerminalGrant, TerminalIdentity, TerminalOutput,
+    TerminalService,
 };
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde_json::{Value, json};
@@ -174,6 +175,34 @@ impl Drop for Sandbox {
     }
 }
 
+/// Type one command line that ends the shell and return everything it printed.
+fn run_to_exit(pty: &TerminalAttachment, command: &str) -> TestResult<String> {
+    assert_eq!(
+        pty.input(&TerminalBlock {
+            offset: 0,
+            bytes: command.as_bytes().to_vec()
+        })?,
+        command.len() as u64
+    );
+    let mut output = Vec::new();
+    eventually(|| match pty.output(output.len() as u64)? {
+        TerminalOutput::Pending => Ok(None),
+        TerminalOutput::Block(block) => {
+            output.extend(block.bytes);
+            Ok(None)
+        }
+        TerminalOutput::State(status) => {
+            assert_eq!(status.state, TerminalState::Exited);
+            assert_eq!(status.exit_code, Some(0));
+            Ok(Some(()))
+        }
+        TerminalOutput::Gap { .. } => {
+            Err(io::Error::other("unexpected gap in short PTY output").into())
+        }
+    })?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
 struct Supervisor(Child);
 
 impl Supervisor {
@@ -248,30 +277,7 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
         target.display(),
         target.display(),
     );
-    assert_eq!(
-        pty.input(&TerminalBlock {
-            offset: 0,
-            bytes: command.as_bytes().to_vec()
-        })?,
-        command.len() as u64
-    );
-    let mut output = Vec::new();
-    eventually(|| match pty.output(output.len() as u64)? {
-        TerminalOutput::Pending => Ok(None),
-        TerminalOutput::Block(block) => {
-            output.extend(block.bytes);
-            Ok(None)
-        }
-        TerminalOutput::State(status) => {
-            assert_eq!(status.state, TerminalState::Exited);
-            assert_eq!(status.exit_code, Some(0));
-            Ok(Some(()))
-        }
-        TerminalOutput::Gap { .. } => {
-            Err(io::Error::other("unexpected gap in short PTY output").into())
-        }
-    })?;
-    assert!(String::from_utf8_lossy(&output).contains("OWNER=0:/root"));
+    assert!(run_to_exit(&pty, &command)?.contains("OWNER=0:/root"));
     assert_eq!(std::fs::read_to_string(&target)?, "roundtrip");
     let replay = terminal.open(request, PROFILE, size)?;
     assert!(replay.0.is_none());
@@ -283,8 +289,46 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
         .detach()?;
     let (attached, reattached) = terminal.attach(&detached.handle, 0)?;
     assert!(reattached.handle.epoch > detached.handle.epoch);
+
+    let project = root.join("project");
+    let other = root.join("other");
+    let gone = root.join("gone");
+    let link = root.join("link");
+    for folder in [&project, &other, &gone] {
+        std::fs::create_dir(folder)?;
+    }
+    std::os::unix::fs::symlink(&project, &link)?;
+    let folder_request = "00112233445566778899aabbccddeeff";
+    let open_in = |request: &str, folder: &Path| {
+        terminal.open_in(request, PROFILE, size, &folder.to_string_lossy())
+    };
+    let (pty, _) = open_in(folder_request, &project)?;
+    let pty = pty.ok_or_else(|| io::Error::other("fresh folder open did not return a PTY"))?;
+    let printed = run_to_exit(
+        &pty,
+        "printf 'START=%s HOME=%s\\n' \"$(pwd)\" \"$HOME\"; exit\n",
+    )?;
+    assert!(printed.contains(&format!("START={} HOME=/root", project.display())));
+    assert!(open_in(folder_request, &project)?.0.is_none());
+    assert_eq!(
+        open_in(folder_request, &other).err(),
+        Some(TerminalErrorCode::Invalid)
+    );
+    std::fs::remove_dir(&gone)?;
+    for refused in [&root.join("missing"), &link, &gone] {
+        // A refused folder leaves no receipt, so the request ID stays free.
+        assert_eq!(
+            open_in("ffeeddccbbaa99887766554433221100", refused).err(),
+            Some(TerminalErrorCode::DirectoryUnavailable)
+        );
+    }
+
     current.store(false, Ordering::Release);
     assert!(attached.resize(size).is_err());
+    assert_eq!(
+        open_in("ffeeddccbbaa99887766554433221100", &project).err(),
+        Some(TerminalErrorCode::Denied)
+    );
     let leaf = sandbox
         .cgroups
         .join(format!("terminal-{}", reattached.handle.id));
@@ -309,10 +353,7 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
         renewed.open_on_ingress("fedcbafedcbafedcbafedcbafedcbafe", PROFILE, size, &|| {
             gates.fetch_add(1, Ordering::AcqRel) == 0
         });
-    assert!(matches!(
-        refused,
-        Err(harw_protocol::terminal::TerminalErrorCode::Denied)
-    ));
+    assert!(matches!(refused, Err(TerminalErrorCode::Denied)));
     assert_eq!(gates.load(Ordering::Acquire), 2);
     assert_eq!(renewed.status(&opened.handle)?.state, TerminalState::Exited);
     Ok(())

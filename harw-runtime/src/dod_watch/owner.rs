@@ -996,8 +996,10 @@ fn serve(
             continue;
         }
         watch.ns.confirm()?;
-        if watch.live.lock().map_err(|_| invalid())?.poisoned {
-            continue;
+        // A stopped owner still tells readers why it stopped. It decides
+        // nothing: `serve_answer` refuses before it stages an answer.
+        if watch.live.is_poisoned() {
+            return Err(invalid());
         }
         let ready = Ready {
             version: VERSION,

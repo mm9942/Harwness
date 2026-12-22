@@ -276,3 +276,100 @@ complete rollback of all independently held state, or later disclosure of
 a retained recipient key. The approved recipient processes plaintext before
 recording the result under its own transcript policy. No interactive relay
 tunnel or general encrypted file-transfer format is introduced here.
+
+### Replace only the recipient key
+
+This is a normal replacement, without a revocation, of the recipient
+encryption key for the same work and attempt. It works on the broker route
+only, in a build with `onion-child-info-broker`, and is configured in the file
+of the receiving host (`HARW_SEALED_CHILD_INFO_CONFIG`).
+
+These stay the same: issuer and issuer version, policy revision, work and
+attempt, the sessions, nodes and transport keys of sender and recipient, and
+the recipient signing key and its version. The owner epoch and the grant
+revision must not go back. Under the same grant revision, the owner epoch and
+the sender credential must also be identical and the validity must not be
+longer.
+
+These must be new: the recipient encryption key with a higher
+`recipient_version`, the recipient credential with a higher enrollment revision
+and a serial never used before, `context_id`, journal, `checkpoint_floor` and
+broker mailbox. The path of the host configuration stays the same.
+
+**Limit:** harw has no command yet that issues such a credential.
+`harw admin endpoint-credentials pair` always creates new signing and
+encryption keys for both sides. A set from `pair` is therefore not a
+recipient-key replacement, and the old key gets no grace. The issuer has to sign
+the new recipient credential for the retained signing key outside this command.
+
+**Limit:** every start of the receiving gateway raises its owner epoch, and the
+grant is mounted only at a start. A replacement that keeps the grant revision
+and the owner epoch is therefore accepted by the approval history but refused by
+the restarted gateway, whose session listener then does not start. With the
+current program a replacement can only be mounted together with a new lease of
+the same attempt:
+
+- `owner_epoch` in the grant and in both credentials is the epoch that the
+  receiving gateway will have after the restart in step 6, one higher than its
+  current one.
+- The issuer also signs a new sender credential, with a higher enrollment
+  revision and a serial never used before, outside this command.
+- `grant_revision` is the lease epoch of the new lease and `lease_commitment`
+  belongs to that lease, in both configurations.
+
+A lease keeps the attempt number only if the job was paused or blocked and then
+claimed again. A reclaim or a retry counts a new attempt, which is not a
+replacement for the same attempt.
+
+1. Before you overwrite them, copy the old `sender.credential`,
+   `recipient.credential` and `recipient-encryption.seed` into a new private
+   0700 directory with files of mode 0600. It must not be the directory of the
+   configuration.
+2. Put the new credentials and key in place. Update `[grant]`, including the
+   new `owner_epoch` and `grant_revision`, `lease_commitment` and
+   `broker.mailbox`, and add the previous grant:
+
+   ```toml
+   [replaced]
+   directory = "/absolute/private/previous"
+   mailbox = "<64 hex digits of the old mailbox>"
+
+   [replaced.grant]
+   # every field of the previous [grant], including
+   # [replaced.grant.sender] and [replaced.grant.recipient]
+   ```
+
+   `[replaced]` requires `[broker]`, an absolute directory of its own and a
+   mailbox that differs from `broker.mailbox`. A violation refuses the whole
+   grant.
+3. In the sender configuration, use the same new `sender.credential` and
+   `recipient.credential` files, `context_id`, `[sender]` and `[recipient]`
+   values, `owner_epoch`, `grant_revision`, `lease_commitment` and validity. Set
+   `route.mailbox` to the new mailbox and choose a new `outbox` and
+   `checkpoint_floor` of the sender's own. The sender has no `[replaced]`.
+4. Provision and confirm at both ends with `child-info-journal ... provision`
+   as above. The window starts when the receiving host confirms, so continue
+   without delay.
+5. At the broker, add a `[[mailboxes]]` entry for the new mailbox, with the
+   `endpoints.context` value of the `provision` preview as `context`, both new
+   credential digests and the new end time. Give it its own directory with
+   `storage.key` and the two public signing keys, like the old one. Keep the old
+   entry and its directory until the window has ended.
+6. Restart the broker gateway and the receiving gateway. A changed
+   configuration file is not picked up while they run. This start raises the
+   receiving gateway's owner epoch to the one named in the grant. Do not restart
+   it with a grant for the old epoch. A further start raises the epoch again and
+   refuses this grant too.
+
+Leave the previous journal and checkpoint directory of the receiving host where
+they are until the window has ended. The old key is mounted with them.
+
+The signing key is always the current one. The old key opens only frames sealed
+before the approved replacement, for at most ten minutes after it and never past
+`valid_until_ms` of the old grant, and never after a revoke. Only the directly
+preceding pair qualifies. If the old key cannot be loaded or mounted, the log
+says `replaced ChildInfo recipient key not retained` and the current key still
+works. harw never deletes the old seed; remove it yourself afterwards. An older
+harw binary refuses a history that contains a recorded replacement, so after a
+downgrade nothing at that path is admitted. The broker itself does not yet
+refuse late deposits to the old mailbox.

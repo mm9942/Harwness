@@ -5,7 +5,9 @@
 //! `/proc`-Wurzel und liefert für jede Zeile im jeweils passenden
 //! "lauschend"-Zustand (siehe [`TCP_LISTEN_STATE`]/[`UDP_UNCONNECTED_STATE`]
 //! und [`parse_listener_line`] für das Spaltenformat) einen
-//! [`ListenerRecord`]: Port und Socket-Inode. Diese Datei kennt **keine**
+//! [`ListenerRecord`]: Port und Socket-Inode. Für den Sensor kommen aus
+//! derselben Zeile Protokoll, lokale Adresse und Socket-UID dazu
+//! (`local_socket`); sie reisen nur im Ereignis. Diese Datei kennt **keine**
 //! cgroup, keine PID und keine Verbindungsziele — das ist Aufgabe von
 //! [`crate::owner`] bzw. bewusst nirgends in dieser Crate, siehe
 //! Crate-Dokumentation für die Berechtigungsgrenze.
@@ -84,9 +86,11 @@
 //! ```
 
 use std::io::{BufRead, BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use harw_dod_cap::{ReadScope, SensorError};
+use harw_dod_signals::ListenerTransport;
 use harw_types::ContentDigest;
 
 /// Obergrenze für die **Gesamtzahl an Bytes**, die aus einer einzelnen
@@ -332,7 +336,8 @@ pub fn collect_listeners(
     scope: &ReadScope,
     root: &Path,
 ) -> Result<Vec<ListenerRecord>, SensorError> {
-    collect_inventory(scope, root).map(|(records, _)| records)
+    collect_inventory(scope, root)
+        .map(|(rows, _)| rows.into_iter().map(|(record, _)| record).collect())
 }
 
 // Bound the extra inventory work independently of the sensor's table caps.
@@ -361,10 +366,81 @@ fn endpoint(table: &str, line: &str, record: ListenerRecord) -> Option<ContentDi
     Some(ContentDigest::of(row.as_bytes()))
 }
 
-pub(crate) fn collect_inventory(
-    scope: &ReadScope,
-    root: &Path,
-) -> Result<(Vec<ListenerRecord>, Option<ContentDigest>), SensorError> {
+/// Protokoll, lokale Adresse und Besitzer-UID eines Listener-Sockets.
+///
+/// Die UID gehört dem Socket; sie belegt nicht, welches Programm ihn
+/// geöffnet hat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalSocket {
+    /// Transportprotokoll der Quelltabelle.
+    pub(crate) protocol: ListenerTransport,
+    /// Lokale Adresse, IPv4-gemapptes IPv6 als IPv4.
+    pub(crate) address: IpAddr,
+    /// UID-Spalte der Zeile.
+    pub(crate) uid: u32,
+}
+
+/// Liest [`LocalSocket`] aus einer bereits geprüften Listener-Zeile.
+///
+/// Bindet nur die lokale Spalte und die UID, nie die entfernte Adresse.
+/// `None` bei jedem Zweifel an der Form; der Listener selbst wird dann
+/// trotzdem gemeldet, ohne diese Angaben.
+fn local_socket(table: &str, line: &str) -> Option<LocalSocket> {
+    let mut fields = line.split_whitespace();
+    let local = fields.nth(1)?;
+    let uid = fields.nth(5)?.parse::<u32>().ok()?;
+    let (address, _port) = local.split_once(':')?;
+    Some(LocalSocket {
+        protocol: if table.starts_with("net/udp") {
+            ListenerTransport::Udp
+        } else {
+            ListenerTransport::Tcp
+        },
+        address: local_address(address, table.ends_with('6'))?,
+        uid,
+    })
+}
+
+/// Dekodiert eine Hexadresse aus `/proc/net`: je 32-Bit-Wort in nativer
+/// Bytereihenfolge, ein Wort für IPv4, vier für IPv6.
+fn local_address(hex: &str, ipv6: bool) -> Option<IpAddr> {
+    // `from_str_radix` nähme auch ein führendes `+` an.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if !ipv6 {
+        return address_word(hex).map(|octets| IpAddr::V4(Ipv4Addr::from(octets)));
+    }
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut octets = [0_u8; 16];
+    for (target, word) in octets
+        .chunks_exact_mut(4)
+        .zip(hex.as_bytes().chunks_exact(8))
+    {
+        target.copy_from_slice(&address_word(std::str::from_utf8(word).ok()?)?);
+    }
+    // `to_canonical` wandelt nur IPv4-gemappte Adressen um; `::1` bleibt.
+    Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical())
+}
+
+/// Die vier Bytes eines achtstelligen Adressworts.
+fn address_word(hex: &str) -> Option<[u8; 4]> {
+    if hex.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(u32::to_ne_bytes)
+}
+
+/// Je Listener-Zeile der Datensatz und, falls lesbar, sein lokaler Socket;
+/// dazu der Digest des vollständigen Inventars.
+pub(crate) type Inventory = (
+    Vec<(ListenerRecord, Option<LocalSocket>)>,
+    Option<ContentDigest>,
+);
+
+pub(crate) fn collect_inventory(scope: &ReadScope, root: &Path) -> Result<Inventory, SensorError> {
     let mut records = Vec::new();
     let mut keys = Vec::new();
     let mut complete = true;
@@ -391,7 +467,7 @@ pub(crate) fn collect_inventory(
                         complete = false;
                     }
                 }
-                records.push(record);
+                records.push((record, local_socket(relative, line)));
             }
         }
     }
@@ -525,6 +601,120 @@ mod tests {
             None,
             "der TCP-Zustandscode darf für eine UDP-Tabelle nichts treffen"
         );
+        Ok(())
+    }
+
+    // --- Lokale Adresse, Protokoll und Socket-UID --------------------------
+
+    /// Adressspalte, wie der Kernel sie auf diesem Host schreibt: je
+    /// 32-Bit-Wort in nativer Bytereihenfolge.
+    fn kernel_hex(address: IpAddr) -> String {
+        let octets = match address {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        octets
+            .chunks_exact(4)
+            .map(|word| {
+                let mut bytes = [0_u8; 4];
+                bytes.copy_from_slice(word);
+                format!("{:08X}", u32::from_ne_bytes(bytes))
+            })
+            .collect()
+    }
+
+    fn local_line(address_hex: &str) -> String {
+        format!(
+            "   0: {address_hex}:01BB 0A0A0A01:0050 0A 00000000:00000000 \
+             00:00000000 00000000  1000        0 7 1 0000000000000000 100 0 0 10 0"
+        )
+    }
+
+    #[test]
+    fn test_local_socket_decodes_address_protocol_and_uid() -> TestResult {
+        let cases = [
+            ("net/tcp", "192.0.2.7", "192.0.2.7", ListenerTransport::Tcp),
+            ("net/tcp", "127.0.0.1", "127.0.0.1", ListenerTransport::Tcp),
+            ("net/tcp", "0.0.0.0", "0.0.0.0", ListenerTransport::Tcp),
+            ("net/tcp6", "::1", "::1", ListenerTransport::Tcp),
+            ("net/tcp6", "::", "::", ListenerTransport::Tcp),
+            (
+                "net/tcp6",
+                "2001:db8:1:2:3:4:5:6",
+                "2001:db8:1:2:3:4:5:6",
+                ListenerTransport::Tcp,
+            ),
+            (
+                "net/tcp6",
+                "::ffff:127.0.0.1",
+                "127.0.0.1",
+                ListenerTransport::Tcp,
+            ),
+            ("net/udp", "192.0.2.7", "192.0.2.7", ListenerTransport::Udp),
+            ("net/udp6", "::1", "::1", ListenerTransport::Udp),
+        ];
+        for (table, bound, expected, protocol) in cases {
+            let bound: IpAddr = bound.parse().map_err(ctx("gebundene Adresse"))?;
+            let address: IpAddr = expected.parse().map_err(ctx("erwartete Adresse"))?;
+            assert_eq!(
+                local_socket(table, &local_line(&kernel_hex(bound))),
+                Some(LocalSocket {
+                    protocol,
+                    address,
+                    uid: 1000,
+                }),
+                "{table} {bound}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_socket_is_none_for_a_malformed_address() {
+        for (table, address) in [
+            ("net/tcp", ""),
+            ("net/tcp", "0100007"),
+            ("net/tcp", "+100007F"),
+            ("net/tcp", "0100007G"),
+            ("net/tcp", "00000000000000000000000001000000"),
+            ("net/tcp6", "0100007F"),
+            ("net/tcp6", "0000000000000000000000000100000"),
+            ("net/tcp6", "+0000000000000000000000001000000"),
+        ] {
+            assert_eq!(
+                local_socket(table, &local_line(address)),
+                None,
+                "{table} {address}"
+            );
+        }
+        assert_eq!(local_socket("net/tcp", "0: 0100007F:01BB"), None);
+    }
+
+    /// Der Inventardigest ist vom Betreiber freigegeben: Zeilenformat und
+    /// Präfix dürfen sich nicht ändern.
+    #[test]
+    fn test_inventory_digest_keeps_its_approved_format() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let net_dir = dir.path().join("net");
+        std::fs::create_dir_all(&net_dir).map_err(ctx("net-Verzeichnis anlegen"))?;
+        let address = kernel_hex(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        for table in ["tcp", "tcp6", "udp", "udp6"] {
+            let mut content = format!("{HEADER}\n");
+            if table == "tcp" {
+                content.push_str(&local_line(&address));
+                content.push('\n');
+            }
+            std::fs::write(net_dir.join(table), content).map_err(ctx("Tabelle schreiben"))?;
+        }
+        let scope = ReadScope::from_roots([dir.path().to_path_buf()]);
+        let (rows, digest) =
+            collect_inventory(&scope, dir.path()).map_err(ctx("Inventar lesbar"))?;
+        assert_eq!(rows.len(), 1);
+
+        let row = ContentDigest::of(format!("net/tcp {address} 443 1000").as_bytes());
+        let mut bytes = b"harw:local-listeners:v1\0".to_vec();
+        bytes.extend_from_slice(row.as_bytes());
+        assert_eq!(digest, Some(ContentDigest::of(&bytes)));
         Ok(())
     }
 

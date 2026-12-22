@@ -124,6 +124,7 @@ fn alias_target(alias: &str) -> Result<(String, String, String), String> {
         in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
+        rollover_fetch: false,
         host: Some(alias.into()),
         socket: None,
         session: None,

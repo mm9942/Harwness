@@ -10,6 +10,11 @@
 //!   envelope to the writer, and await a oneshot. The reader resolves it when
 //!   the response with that id arrives, so any number of requests can be in
 //!   flight and answered in any order.
+//! - A sealed file frame (`cloud_files.v2`, Files connections only) is a
+//!   binary request with an id of the same counter and gets a binary answer.
+//!   At most [`MAX_FILE_FRAMES_IN_FLIGHT`] are open. The writer takes one only
+//!   when no JSON request waits. An open frame fails with a retryable error
+//!   when the connection ends; it is never sent again here.
 //! - `event.frame` notifications are routed by session id to the
 //!   [`RemoteFrames`] of that attachment. A response id the client never
 //!   issued, a request from the host, or an undecodable message is a protocol
@@ -51,7 +56,12 @@ use harw_protocol::channel::{
     ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
 };
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
-use harw_protocol::methods::{METHOD_DOD_WAKE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
+use harw_protocol::cloud_files_v2::{
+    CLOUD_FILES_V2_FEATURE, MAX_FILE_FRAMES_IN_FLIGHT, SealedFileFrame,
+};
+use harw_protocol::methods::{
+    METHOD_CLOUD_FILES_FRAME, METHOD_DOD_WAKE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
+};
 use harw_protocol::session_wire::{
     HelloAck, HelloParams, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
     SESSION_WIRE_MINOR, features,
@@ -172,10 +182,12 @@ impl ConnectOptions {
 enum WireReply {
     Json(Value),
     FileChunk(FileChunk),
+    FileFrame(SealedFileFrame),
 }
 
 pub(crate) enum Effect {
     FilePull(u64),
+    FileFrame,
     None,
     Subscribe(SessionId, Arc<Subscription>),
     Unsubscribe(SessionId),
@@ -187,9 +199,24 @@ struct Pending {
     effect: Effect,
 }
 
+/// Whether the caller of a queued file frame still waits. If it left, its
+/// unsent request is forgotten, which also frees its slot.
+fn file_frame_wanted(pending: &mut HashMap<String, Pending>, id: &str) -> bool {
+    let wanted = pending
+        .get(id)
+        .is_some_and(|waiting| !waiting.reply.is_closed());
+    if !wanted {
+        pending.remove(id);
+    }
+    wanted
+}
+
 #[derive(Default)]
 struct State {
     pending: HashMap<String, Pending>,
+    /// Encoded file frames the writer has not taken yet. Each one also has a
+    /// pending entry, so their number is bounded.
+    queued_files: VecDeque<(String, harw_session_ws::Message)>,
     subs: HashMap<SessionId, Arc<Subscription>>,
     /// Newest seen frame cursor per session (h19: attach/resume path). The
     /// client presents it as `AttachParams::from` on a re-attach.
@@ -203,6 +230,8 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    /// A file frame was queued for the writer.
+    file_ready: Notify,
     last_inbound: Mutex<tokio::time::Instant>,
     next_id: AtomicU64,
     peer_revoked: CancellationToken,
@@ -220,6 +249,7 @@ impl Shared {
     fn new(renewal: Option<Renewal>) -> Self {
         Self {
             state: Mutex::new(State::default()),
+            file_ready: Notify::new(),
             last_inbound: Mutex::new(tokio::time::Instant::now()),
             next_id: AtomicU64::new(1),
             peer_revoked: CancellationToken::new(),
@@ -276,7 +306,7 @@ impl Shared {
                         replaced = state.subs.remove(session);
                         state.resume_cursors.remove(session);
                     }
-                    Effect::FilePull(_) => {
+                    Effect::FilePull(_) | Effect::FileFrame => {
                         return Err(PortError::Protocol("expected binary file chunk".into()));
                     }
                     Effect::None => {}
@@ -307,6 +337,92 @@ impl Shared {
         }
         if let Some(pending) = state.pending.remove(&id) {
             let _ = pending.reply.send(Ok(WireReply::FileChunk(chunk)));
+        }
+        Ok(())
+    }
+
+    /// Register one encoded file frame and hand it to the writer. A caller
+    /// that leaves before the frame is written frees its slot and nothing is
+    /// sent. After that the slot stays taken until the answer arrives, because
+    /// the host still counts the frame and closes on one too many.
+    fn queue_file_frame(
+        &self,
+        id: String,
+        message: harw_session_ws::Message,
+        lifetime: Option<&ChannelLiveness>,
+    ) -> Result<oneshot::Receiver<Result<WireReply, PortError>>, PortError> {
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut state = lock(&self.state);
+            if let Some(error) = &state.end {
+                return Err(error.clone());
+            }
+            ChannelLiveness::require(lifetime)?;
+            let State {
+                pending,
+                queued_files,
+                ..
+            } = &mut *state;
+            queued_files.retain(|(id, _)| file_frame_wanted(pending, id));
+            let open = pending
+                .values()
+                .filter(|waiting| matches!(waiting.effect, Effect::FileFrame))
+                .count();
+            if open >= MAX_FILE_FRAMES_IN_FLIGHT {
+                return Err(PortError::Busy("too many file frames in flight".into()));
+            }
+            pending.insert(
+                id.clone(),
+                Pending {
+                    method: METHOD_CLOUD_FILES_FRAME,
+                    reply,
+                    effect: Effect::FileFrame,
+                },
+            );
+            queued_files.push_back((id, message));
+        }
+        self.file_ready.notify_one();
+        Ok(answer)
+    }
+
+    /// The next queued file frame whose caller still waits.
+    fn take_file_frame(&self) -> Option<harw_session_ws::Message> {
+        let mut state = lock(&self.state);
+        while let Some((id, message)) = state.queued_files.pop_front() {
+            if file_frame_wanted(&mut state.pending, &id) {
+                return Some(message);
+            }
+        }
+        None
+    }
+
+    /// Wait for a file frame to write. A frame leaves the queue only when this
+    /// returns it, so the writer may drop the wait at any time.
+    async fn next_file_frame(&self) -> harw_session_ws::Message {
+        loop {
+            if let Some(message) = self.take_file_frame() {
+                return message;
+            }
+            self.file_ready.notified().await;
+        }
+    }
+
+    /// Resolve the file frame a sealed answer belongs to. An answer to an
+    /// unknown frame or to one that was never sent is a protocol violation.
+    fn on_file_frame(&self, data: &[u8]) -> Result<(), PortError> {
+        let (id, frame) = harw_session_ws::file_chunk::decode_sealed(data)
+            .map_err(|_| PortError::Protocol("malformed sealed file frame".into()))?;
+        let mut state = lock(&self.state);
+        if !matches!(
+            state.pending.get(&id).map(|waiting| &waiting.effect),
+            Some(Effect::FileFrame)
+        ) || state.queued_files.iter().any(|(queued, _)| *queued == id)
+        {
+            return Err(PortError::Protocol("unexpected sealed file frame".into()));
+        }
+        if let Some(pending) = state.pending.remove(&id) {
+            // The caller may have gone away; that is not an error here.
+            let _ = pending.reply.send(Ok(WireReply::FileFrame(frame)));
         }
         Ok(())
     }
@@ -358,6 +474,7 @@ impl Shared {
                 return;
             }
             state.end = Some(error.clone());
+            state.queued_files.clear();
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.subs),
@@ -939,7 +1056,58 @@ impl RemoteConnection {
             .await?
         {
             WireReply::FileChunk(chunk) => Ok(chunk),
-            WireReply::Json(_) => Err(PortError::Protocol("expected file chunk".into())),
+            _ => Err(PortError::Protocol("expected file chunk".into())),
+        }
+    }
+
+    /// Whether this Files connection negotiated sealed file frames
+    /// (`cloud_files.v2`) with its authenticated node. This states what was
+    /// agreed at hello and does not check that the connection is still alive.
+    #[must_use]
+    pub fn cloud_files_v2(&self) -> bool {
+        self.authenticated_node.is_some()
+            && self
+                .hello
+                .features
+                .iter()
+                .any(|name| name == CLOUD_FILES_V2_FEATURE)
+    }
+
+    /// Send one opaque sealed file frame and await its answer. There is no
+    /// timeout and no second attempt: after a lost connection the outcome is
+    /// open, and only the transfer engine knows what may be repeated.
+    pub(crate) async fn file_frame(
+        &self,
+        frame: SealedFileFrame,
+    ) -> Result<SealedFileFrame, PortError> {
+        if !self.cloud_files_v2() {
+            return Err(PortError::Denied(
+                "sealed Cloud Files not negotiated".into(),
+            ));
+        }
+        self.require_live()?;
+        let id = format!("c{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
+        let message = harw_session_ws::file_chunk::encode_sealed(&id, &frame)
+            .map_err(|error| PortError::Protocol(error.to_string()))?;
+        drop(frame);
+        if message.len() > self.max_message_bytes {
+            return Err(PortError::Denied(format!(
+                "file frame of {} bytes exceeds the {} byte message limit; nothing was sent",
+                message.len(),
+                self.max_message_bytes
+            )));
+        }
+        let answer = self
+            .shared
+            .queue_file_frame(id, message, self.lifetime.as_ref())?;
+        // A dropped sender means that the connection broke on this answer.
+        let outcome = answer.await.map_err(|_| {
+            PortError::Transport("connection ended before the file frame was answered".into())
+        })?;
+        ChannelLiveness::require(self.lifetime.as_ref())?;
+        match outcome? {
+            WireReply::FileFrame(frame) => Ok(frame),
+            _ => Err(PortError::Protocol("expected a sealed file frame".into())),
         }
     }
 
@@ -1170,13 +1338,32 @@ fn node_renewal(options: &ConnectOptions, pinned_onion: bool) -> RenewalLimits {
             && options
                 .features
                 .iter()
-                .any(|name| name == features::CLOUD_FILES_V1)
+                .any(|name| name == features::CLOUD_FILES_V1 || name == CLOUD_FILES_V2_FEATURE)
         {
             RenewalLimits::FILE_TRANSFERS
         } else {
             RenewalLimits::DEFAULT
         }
     })
+}
+
+/// Offer sealed file frames beside v1 on a Files visit that carries nothing
+/// else, and on no other connection. An older host ignores the unknown name
+/// and keeps serving v1.
+pub(crate) fn settle_files_offer(options: &mut ConnectOptions, channel: ClientChannel) {
+    options
+        .features
+        .retain(|name| name != CLOUD_FILES_V2_FEATURE);
+    if channel == ClientChannel::Files
+        && options.requested_caps == Some(ClientCaps::NONE)
+        && !options.features.is_empty()
+        && options
+            .features
+            .iter()
+            .all(|name| name == features::CLOUD_FILES_V1)
+    {
+        options.features.push(CLOUD_FILES_V2_FEATURE.to_owned());
+    }
 }
 
 /// Shared body of [`start`] and [`start_with_liveness`]. `renewal` applies
@@ -1206,6 +1393,8 @@ where
             .features
             .iter()
             .any(|f| f == features::CLOUD_FILES_V1);
+    let offered_sealed_files =
+        offered_onion_files && options.features.iter().any(|f| f == CLOUD_FILES_V2_FEATURE);
     let task_shared = Arc::clone(&shared);
     let task_lifetime = lifetime.clone();
     let supervisor = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -1235,7 +1424,12 @@ where
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
                 {
-                    if let Err(error) = task_shared.on_file_chunk(bytes) {
+                    let handled = if harw_session_ws::file_chunk::is_sealed(bytes) {
+                        task_shared.on_file_frame(bytes)
+                    } else {
+                        task_shared.on_file_chunk(bytes)
+                    };
+                    if let Err(error) = handled {
                         break error;
                     }
                     continue;
@@ -1273,34 +1467,44 @@ where
         };
         let writer = async {
             loop {
-                let Some(request) = out_rx.recv().await else {
-                    let _ = tokio::time::timeout(limits.idle_timeout, sink.close()).await;
-                    break PortError::Transport("connection closed locally".to_owned());
-                };
-                match encode_request(&request.0) {
-                    Ok(message) => {
-                        drop(request);
-                        task_shared.record_traffic(&message);
-                        let mut send = std::pin::pin!(sink.send(message));
-                        let write = poll_fn(|cx| {
-                            if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
-                                return Poll::Ready(Err(error));
-                            }
-                            send.as_mut()
-                                .poll(cx)
-                                .map(|result| result.map_err(websocket_port_error))
-                        });
-                        match tokio::time::timeout(limits.idle_timeout, write).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => break error,
-                            Err(_) => {
-                                break PortError::Transport("connection write timed out".into());
+                // JSON first: a request waits behind at most the file part
+                // that is being written.
+                let message = tokio::select! {
+                    biased;
+                    request = out_rx.recv() => {
+                        let Some(request) = request else {
+                            let _ = tokio::time::timeout(limits.idle_timeout, sink.close()).await;
+                            break PortError::Transport("connection closed locally".to_owned());
+                        };
+                        match encode_request(&request.0) {
+                            // Leaving this branch drops the request before the write.
+                            Ok(message) => message,
+                            Err(error) => {
+                                task_shared.fail_request(
+                                    &request.0.id,
+                                    PortError::Protocol(error.to_string()),
+                                );
+                                continue;
                             }
                         }
                     }
-                    Err(error) => {
-                        task_shared
-                            .fail_request(&request.0.id, PortError::Protocol(error.to_string()));
+                    message = task_shared.next_file_frame() => message,
+                };
+                task_shared.record_traffic(&message);
+                let mut send = std::pin::pin!(sink.send(message));
+                let write = poll_fn(|cx| {
+                    if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
+                        return Poll::Ready(Err(error));
+                    }
+                    send.as_mut()
+                        .poll(cx)
+                        .map(|result| result.map_err(websocket_port_error))
+                });
+                match tokio::time::timeout(limits.idle_timeout, write).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => break error,
+                    Err(_) => {
+                        break PortError::Transport("connection write timed out".into());
                     }
                 }
             }
@@ -1363,7 +1567,11 @@ where
         features: options
             .features
             .iter()
-            .filter(|f| *f != features::CLOUD_FILES_V1 || offered_onion_files)
+            .filter(|name| match name.as_str() {
+                features::CLOUD_FILES_V1 => offered_onion_files,
+                CLOUD_FILES_V2_FEATURE => offered_sealed_files,
+                _ => true,
+            })
             .cloned()
             .collect(),
         requested_caps: options.requested_caps,
@@ -1418,18 +1626,21 @@ where
     {
         return Err(PortError::Protocol("unsolicited DoD wake feature".into()));
     }
-    if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR
+    // A file feature counts only where this side offered it over a pinned route.
+    let files_minor = connection.hello.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR;
+    #[cfg(feature = "onion-files")]
+    let received = connection.hello.features.len();
+    connection
+        .hello
+        .features
+        .retain(|name| match name.as_str() {
+            features::CLOUD_FILES_V1 => offered_onion_files && files_minor,
+            CLOUD_FILES_V2_FEATURE => offered_sealed_files && files_minor,
+            _ => true,
+        });
+    #[cfg(feature = "onion-files")]
     {
-        #[cfg(feature = "onion-files")]
-        let received = connection.hello.features.len();
-        connection
-            .hello
-            .features
-            .retain(|f| f != features::CLOUD_FILES_V1);
-        #[cfg(feature = "onion-files")]
-        {
-            connection.hello_features_filtered = received != connection.hello.features.len();
-        }
+        connection.hello_features_filtered = received != connection.hello.features.len();
     }
     // Before hello, the RAII supervisor aborts a canceled or failed attempt.
     // After hello, retain an explicit abort handle for bounded optional-stream retirement.
@@ -1727,6 +1938,7 @@ async fn upgrade_authenticated_node(
     #[cfg(feature = "onion-files")]
     let authenticated_key = verified_node_key(&client, &client.peer().node_id);
     let mut options = options.clone();
+    settle_files_offer(&mut options, channel);
     options.limits.renewal = Some(node_renewal(&options, pinned_onion));
     let (ws, node) = open_node_socket_for(
         client,

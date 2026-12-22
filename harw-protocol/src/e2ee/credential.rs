@@ -43,9 +43,11 @@ impl EndpointPurposes {
     pub const DIRECT: u8 = 1;
     pub const INNER_STREAM: u8 = 2;
     pub const SEALED_CONTROL: u8 = 4;
+    /// Forwarded agent files. Older binaries refuse a credential that has it.
+    pub const SEALED_OBJECT: u8 = 8;
 
     pub fn from_bits(bits: u8) -> Result<Self, EndpointCredentialShapeError> {
-        let known = Self::DIRECT | Self::INNER_STREAM | Self::SEALED_CONTROL;
+        let known = Self::DIRECT | Self::INNER_STREAM | Self::SEALED_CONTROL | Self::SEALED_OBJECT;
         if bits == 0 || bits & !known != 0 {
             return Err(EndpointCredentialShapeError::Binding);
         }
@@ -541,6 +543,20 @@ mod tests {
             fields.remove("version");
         }
         assert!(!parses(missing));
+    }
+
+    #[test]
+    fn the_object_purpose_is_a_separate_known_bit() -> Result<(), EndpointCredentialShapeError> {
+        let object = EndpointPurposes::from_bits(EndpointPurposes::SEALED_OBJECT)?;
+        assert_eq!(object.bits(), 8);
+        let earlier = EndpointPurposes::DIRECT
+            | EndpointPurposes::INNER_STREAM
+            | EndpointPurposes::SEALED_CONTROL;
+        assert_eq!(earlier & EndpointPurposes::SEALED_OBJECT, 0);
+        for unknown in [0, 16, 32, 64, 128, 0xff] {
+            assert!(EndpointPurposes::from_bits(unknown).is_err());
+        }
+        Ok(())
     }
 
     fn credential() -> Result<EndpointCredential, EndpointCredentialShapeError> {

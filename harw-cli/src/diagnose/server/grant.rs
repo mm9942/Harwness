@@ -12,7 +12,9 @@ use std::{
 
 use harw_config::UiLanguage;
 use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, same_file_at};
-use harw_protocol::endpoint::{CaptureBudget, DiagnosticViewer, GrantTerms, MAX_LEASE_SECS};
+use harw_protocol::endpoint::{
+    CaptureBudget, DiagnosticOperation, DiagnosticViewer, GrantTerms, MAX_LEASE_SECS,
+};
 use harw_session_host::{membership::VerifiedUserMembership as Member, record::RecordStore};
 use harw_tui::i18n::tr_for;
 use harw_types::{DeviceId, NodeId, SessionId, TenantId};
@@ -107,6 +109,16 @@ impl Grant {
             .as_ref()
             .map(|terms| CaptureBudget::new(terms.max_events, terms.max_bytes))
             .unwrap_or_default()
+    }
+
+    /// An inspection names its session, which must be the shared one. Every
+    /// other operation names none and always means the shared session.
+    pub(super) fn covers(&self, operation: &DiagnosticOperation) -> bool {
+        match operation {
+            DiagnosticOperation::Inspect { session }
+            | DiagnosticOperation::InspectV2 { session } => *session == self.session,
+            _ => true,
+        }
     }
 
     pub(super) fn read(dir: &File, member: &Member) -> Option<Self> {
@@ -354,7 +366,7 @@ pub(crate) async fn allow(
     let mut details = String::new();
     if let Some(terms) = &terms {
         details.push('\n');
-        details.push_str(&terms_text(language, terms));
+        details.push_str(&terms_text(language, terms, true));
         if !terms.rights.subscribe {
             details.push('\n');
             details.push_str(no_subscribe(language));
@@ -502,6 +514,23 @@ mod tests {
         // Simulate process exit without the destructor truncating the bytes.
         assert!(held.0.metadata()?.len() > 0);
         assert!(Grant::read(&directory, &member).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_inspection_of_another_session_is_not_covered() -> TestResult {
+        let (_, grant) = fixture()?;
+        for (session, covered) in [(grant.session.clone(), true), (SessionId::new(), false)] {
+            let short = DiagnosticOperation::Inspect {
+                session: session.clone(),
+            };
+            assert_eq!(grant.covers(&short), covered);
+            assert_eq!(
+                grant.covers(&DiagnosticOperation::InspectV2 { session }),
+                covered
+            );
+        }
+        assert!(grant.covers(&DiagnosticOperation::Status));
         Ok(())
     }
 

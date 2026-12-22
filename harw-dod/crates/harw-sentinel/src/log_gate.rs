@@ -16,7 +16,7 @@
 //! always answers [`LogStep::First`].
 //!
 //! # Shared source
-//! `harw-warden` and `harw-probe-bpf` include this file with `#[path]`, so it
+//! Other DoD crates and the three hubs include this file with `#[path]`, so it
 //! uses `std` only and names no item of a surrounding crate.
 //!
 //! # Concurrency

@@ -441,6 +441,7 @@ fn archive_import_restart_gate_requires_the_whole_exact_seed() -> TestResult {
         generation: 0,
         owner_agent: None,
         tool_agents: vec![],
+        agent: None,
     };
     assert_eq!(staged.create_if_absent(&record)?, CreateOutcome::Created);
     drop(staged);

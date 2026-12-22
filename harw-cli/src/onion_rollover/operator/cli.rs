@@ -250,13 +250,10 @@ impl Arguments {
         if self.operation == Action::Commit {
             // The controller still waits for the signed proof of everyone. Only
             // the membership that the operator reviewed must stay the same.
-            token = match (&observed, plane) {
-                (Some(observed), _) => observed.bind(&token)?,
-                (None, RolloverPlane::Client) => {
-                    return Err("the required recipients are not known yet; repeat the preview");
-                }
-                (None, RolloverPlane::Internal) => token,
-            };
+            token = observed
+                .as_ref()
+                .ok_or("the required recipients are not known yet; repeat the preview")?
+                .bind(&token)?;
         }
         match self.confirm {
             Some(provided) if provided == token => {
@@ -417,6 +414,35 @@ mod tests {
     }
 
     #[test]
+    fn an_internal_commit_needs_known_peers_but_a_pause_does_not() -> TestResult {
+        use super::roster::tests::{install, observed};
+
+        let (root, directory) = private_directory()?;
+        let _lease = directory.acquire()?;
+        let mut offered = state();
+        offered.plane = RolloverPlane::Internal;
+        offered.service = "agent-internal".into();
+        offered.phase = Phase::Offered;
+        offered.offer_expires_ms = Some(u64::MAX);
+        directory.initialize(offered.clone())?;
+        let internal = |operation| Arguments {
+            plane: Plane::Internal,
+            service: offered.service.clone(),
+            ..arguments(root.path(), operation)
+        };
+        assert_eq!(
+            internal(Action::Commit).execute().err(),
+            Some("the required recipients are not known yet; repeat the preview")
+        );
+        for operation in [Action::Pause, Action::Abort, Action::EmergencyStop] {
+            assert!(internal(operation).execute()?["review"].is_string());
+        }
+        install(&directory, &observed(&offered, "first"))?;
+        assert!(internal(Action::Commit).execute()?["review"].is_string());
+        Ok(())
+    }
+
+    #[test]
     fn removing_a_recipient_needs_a_stopped_client_and_its_own_options() -> TestResult {
         let (root, directory) = private_directory()?;
         let lease = directory.acquire()?;
@@ -465,8 +491,7 @@ mod tests {
             confirmed.confirm = Some("token".into());
             assert!(confirmed.run().is_err());
         }
-        let options =
-            "recovery-qr takes only --recipient, recovery-endpoint and recovery-serve only --config";
+        let options = "recovery-qr takes only --recipient, recovery-endpoint and recovery-serve only --config";
         assert_eq!(
             arguments(root.path(), Action::RecoveryServe).run().err(),
             Some(options)

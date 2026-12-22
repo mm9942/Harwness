@@ -60,6 +60,9 @@ mod channels;
 mod enrollment;
 #[path = "child_info_sender/maintenance.rs"]
 mod maintenance;
+#[allow(dead_code, reason = "no reviewed transport carries sealed objects yet")]
+#[path = "child_info_sender/object.rs"]
+mod object;
 pub(crate) use maintenance::sender_journal;
 
 const CONFIG_ENV: &str = "HARW_WORKER_CHILD_INFO_CONFIG";
@@ -378,8 +381,7 @@ impl Pin {
 }
 
 fn is_absent(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn private_directory(path: &Path) -> Option<(u64, u64)> {
@@ -1276,13 +1278,18 @@ fingerprint = "{digest}"
         };
         assert!(grant("").is_some_and(|grant| grant.signing_key.is_none()));
         let admits = |grant: Option<Grant>| {
-            grant.and_then(|grant| grant.signing_key).is_some_and(|key| {
-                key.admits(EndpointKeyPurpose::SealedMessageSigning, NonZeroU32::MIN)
-            })
+            grant
+                .and_then(|grant| grant.signing_key)
+                .is_some_and(|key| {
+                    key.admits(EndpointKeyPurpose::SealedMessageSigning, NonZeroU32::MIN)
+                })
         };
         assert!(admits(reference("sealed-message-signing", "version = 1,")));
         assert!(!admits(reference("sealed-message-signing", "version = 2,")));
-        assert!(!admits(reference("sealed-message-recipient", "version = 1,")));
+        assert!(!admits(reference(
+            "sealed-message-recipient",
+            "version = 1,"
+        )));
         for (purpose, version) in [
             ("sealed-message-signing", ""),
             ("sealed-message-signing", "version = 0,"),

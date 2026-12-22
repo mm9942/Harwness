@@ -110,8 +110,11 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
         Err(error) => {
             let reason = Failure::from(error);
             // A withdrawn grant still ends the view here.
-            if matches!(reason, Failure::Denied | Failure::Unsupported) {
-                session.refresh_permissions().await?;
+            if matches!(reason, Failure::Denied | Failure::Unsupported)
+                && let Err(lost) = session.refresh_permissions().await
+                && (!writes || matches!(lost, Failure::Denied | Failure::Changed))
+            {
+                return Err(lost);
             }
             return failed(writes, continues, reason).map(|status| json!({"status":status}));
         }

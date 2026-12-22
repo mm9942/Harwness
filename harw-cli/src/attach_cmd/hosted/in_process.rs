@@ -26,6 +26,7 @@ pub(in crate::attach_cmd) fn run(args: &AttachArgs, home: Option<PathBuf>) -> Re
         || args.socket.is_some()
         || args.rollover_preflight
         || args.rollover_recover.is_some()
+        || args.rollover_fetch
     {
         return Err("Für die lokale Sitzung ist kein externes Ziel zulässig.".into());
     }

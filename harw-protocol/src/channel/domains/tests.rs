@@ -109,6 +109,7 @@ fn overview_is_closed_to_actions_and_rejects_mixed_or_partial_negotiation() {
         DOD_ANSWER_V1,
         DOD_FEED_V1,
         DOD_VERDICTS_V1,
+        DOD_HISTORY_V1,
     ] {
         ack.features.push(extra.into());
         assert!(!Dod.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
@@ -168,6 +169,7 @@ fn wake_is_an_exclusive_dod_visit_even_on_legacy_sessions() {
         DOD_INBOX_V1,
         DOD_ANSWER_V1,
         DOD_ANSWER_RECEIPT_V1,
+        DOD_HISTORY_V1,
         CLOUD_FILES_V1,
         "unknown",
     ] {
@@ -186,6 +188,23 @@ fn wake_is_an_exclusive_dod_visit_even_on_legacy_sessions() {
     ack.host_epoch = 1;
     ack.features = vec![DOD_READ_V1.into(), DOD_OVERVIEW_V1.into()];
     assert!(!Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+}
+
+/// Origin and older incidents belong to the ordinary read visit only.
+#[test]
+fn closed_visits_never_carry_the_history_feature() {
+    use features::*;
+    assert_eq!(DOD_HISTORY_V1, "dod_history_v1");
+    for channel in CLIENT_DOMAINS {
+        assert!(!channel.domain_features().contains(&DOD_HISTORY_V1));
+    }
+    let action = ClientChannel::DodAction;
+    let mut names = [DOD_READ_V1, DOD_INBOX_V1, DOD_ANSWER_V1]
+        .map(str::to_owned)
+        .to_vec();
+    assert!(action.domain_hello(DOMAIN_WIRE_MINOR, ClientCaps::OBSERVE, &names));
+    names.push(DOD_HISTORY_V1.into());
+    assert!(!action.domain_hello(DOMAIN_WIRE_MINOR, ClientCaps::OBSERVE, &names));
 }
 
 #[test]

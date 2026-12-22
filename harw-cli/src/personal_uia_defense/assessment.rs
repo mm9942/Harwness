@@ -4,7 +4,8 @@
 use harw_ops::dod_assignment::DodIncidentObservation;
 use harw_protocol::dod::{
     AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment,
-    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorState, TerminalDisposition, TriageAnswer,
+    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorRow, SensorState, TerminalDisposition,
+    TriageAnswer,
     incident::{
         CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
         FindingOccurrence, HypothesisKind, IncidentHypothesis, MAX_CANDIDATE_EVIDENCE,
@@ -148,6 +149,20 @@ pub(super) fn current_sample(sample: &LiveContainment, at: i64) -> Option<LiveCo
     Some(live)
 }
 
+/// Whether every configured sensor reports. Hardware which this machine does
+/// not have is no gap. A missing row or any other state is one.
+fn inventory_complete(expected: Option<&[String]>, sensors: &[SensorRow]) -> bool {
+    expected.is_some_and(|names| {
+        names.len() == sensors.len()
+            && names.iter().all(|name| {
+                sensors.iter().any(|sensor| {
+                    sensor.id == *name
+                        && matches!(sensor.state, SensorState::Bound | SensorState::NotPresent)
+                })
+            })
+    })
+}
+
 impl Evidence {
     pub fn project(frame: &Frame, observed: DodIncidentObservation) -> Result<Self> {
         let snapshot = &frame.snapshot;
@@ -234,15 +249,8 @@ impl Evidence {
             && snapshot
                 .defense_audit_state(std::time::Duration::from_secs(MAX_CONTAINMENT_AGE_SECS))
                 == DefenseAuditState::Verified;
-        let inventory_incomplete = snapshot.expected_sensors.as_ref().is_none_or(|names| {
-            names.len() != snapshot.sensors.len()
-                || names.iter().any(|name| {
-                    !snapshot
-                        .sensors
-                        .iter()
-                        .any(|sensor| sensor.id == *name && sensor.state == SensorState::Bound)
-                })
-        });
+        let inventory_incomplete =
+            !inventory_complete(snapshot.expected_sensors.as_deref(), &snapshot.sensors);
         let counters_uncertain = snapshot.probes.as_ref().is_none_or(|probes| {
             probes
                 .reported
@@ -918,6 +926,41 @@ mod tests {
             }
         );
         assert_eq!(evidence.uncertainty(), [Uncertainty::ReceiptUnresolved]);
+    }
+
+    #[test]
+    fn missing_hardware_is_no_gap_but_every_other_state_is() {
+        let row = |id: &str, state| SensorRow {
+            id: id.into(),
+            state,
+            last_ok_unix: None,
+            readings: 0,
+            errors: 0,
+            readings_reported: false,
+            errors_reported: false,
+            reason: None,
+            detail: None,
+        };
+        let expected = vec!["exec".to_owned(), "thermal-0".to_owned()];
+        for (state, complete) in [
+            (SensorState::Bound, true),
+            (SensorState::NotPresent, true),
+            (SensorState::Retrying, false),
+            (SensorState::Degraded, false),
+            (SensorState::Unknown, false),
+        ] {
+            let sensors = [row("exec", SensorState::Bound), row("thermal-0", state)];
+            assert_eq!(
+                inventory_complete(Some(&expected), &sensors),
+                complete,
+                "{state:?}"
+            );
+            assert!(!inventory_complete(None, &sensors));
+        }
+        let mut sensors = vec![row("exec", SensorState::Bound)];
+        assert!(!inventory_complete(Some(&expected), &sensors));
+        sensors.push(row("gpu-0", SensorState::NotPresent));
+        assert!(!inventory_complete(Some(&expected), &sensors));
     }
 
     #[test]

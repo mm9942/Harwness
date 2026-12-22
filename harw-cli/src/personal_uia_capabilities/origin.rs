@@ -11,20 +11,35 @@ use std::{
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
-    read_dir_names, write_atomic_at_with_outcome,
+    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, read_dir_names,
+    write_atomic_at_with_outcome,
 };
 use harw_protocol::uia::{AssistantInstanceKey, DefinitionRef};
+use harw_runtime::{EntryKind, RuntimeSpec};
 use harw_session_host::{
     HostError,
     uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
 };
-use harw_types::{ContentDigest, SessionId, WorkId};
+use harw_types::{ContentDigest, IngressSurface, SessionId, WorkId};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+
+use super::{
+    DetachedOrigin, approved_endpoint, local_principal, owner_fingerprint, route_is_current,
+    runtime_spec,
+};
+use crate::{
+    personal_uia_grant::Target,
+    personal_uia_tasks::{RequestContent, WorkRequest},
+};
 
 const DIRECTORY: &str = "work-origins";
 const LATEST: &str = "latest.json";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
+/// Requests of chat messages. Retirement refuses unknown names among the work
+/// origins, so these records have their own directory.
+const REQUESTS: &str = "work-requests";
+const REQUEST_VERSION: u8 = 1;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,7 +150,7 @@ pub(super) fn publish(
     if !work.exact_record(record) {
         return Err(HostError::Revoked);
     }
-    let store = open_store(directory, true)?.ok_or(HostError::Revoked)?;
+    let store = open_store(directory, DIRECTORY, true)?.ok_or(HostError::Revoked)?;
     persist_once(&store, &work.file_name(), work)?;
     let bytes = serde_json::to_vec(work).map_err(invalid)?;
     match write_atomic_at_with_outcome(
@@ -153,7 +168,7 @@ pub(super) fn latest(
     directory: &File,
     record: &PersonalUiaRecord,
 ) -> Result<Option<WorkOrigin>, HostError> {
-    let Some(store) = open_store(directory, false)? else {
+    let Some(store) = open_store(directory, DIRECTORY, false)? else {
         return Ok(None);
     };
     let Some(work): Option<WorkOrigin> = read(&store, LATEST)? else {
@@ -172,7 +187,7 @@ pub(super) fn require_current(
     record: &PersonalUiaRecord,
     work: &WorkOrigin,
 ) -> Result<(), HostError> {
-    let store = open_store(directory, false)?.ok_or(HostError::Revoked)?;
+    let store = open_store(directory, DIRECTORY, false)?.ok_or(HostError::Revoked)?;
     if !work.exact_record(record)
         || read::<WorkOrigin>(&store, &work.file_name())?.as_ref() != Some(work)
     {
@@ -195,7 +210,7 @@ impl JobLink {
 }
 
 pub(super) fn link_job(directory: &File, work: &WorkOrigin, job: &WorkId) -> Result<(), HostError> {
-    let store = open_store(directory, false)?.ok_or(HostError::Revoked)?;
+    let store = open_store(directory, DIRECTORY, false)?.ok_or(HostError::Revoked)?;
     let name = JobLink::file_name(job);
     persist_once(
         &store,
@@ -213,7 +228,7 @@ pub(super) fn require_job(
     work: &WorkOrigin,
     job: &WorkId,
 ) -> Result<(), HostError> {
-    let store = open_store(directory, false)?.ok_or(HostError::Revoked)?;
+    let store = open_store(directory, DIRECTORY, false)?.ok_or(HostError::Revoked)?;
     let name = JobLink::file_name(job);
     let link = JobLink {
         work: work.clone(),
@@ -246,7 +261,7 @@ pub(super) fn linked_jobs(
         truncated: false,
         damaged: false,
     };
-    let Some(store) = open_store(directory, false)? else {
+    let Some(store) = open_store(directory, DIRECTORY, false)? else {
         return Ok(linked);
     };
     let names = read_dir_names(store.as_fd())?;
@@ -283,8 +298,208 @@ fn read_link(
     Ok(Some(link))
 }
 
-fn open_store(parent: &File, create: bool) -> io::Result<Option<File>> {
-    let path = Path::new(DIRECTORY);
+/// Work of one chat message uses the same origin, link and launch checks as a
+/// local work session. It never replaces the last local work session.
+impl DetachedOrigin {
+    /// Bind the current model endpoint and workspace. This loads configuration
+    /// and takes target locks itself, so it must run before any target lock.
+    pub(crate) fn for_message(
+        home: &Path,
+        workspace: &Path,
+        target: &Target,
+        session: SessionId,
+    ) -> Result<Self, String> {
+        let spec = runtime_spec(
+            EntryKind::Tui,
+            home,
+            workspace,
+            local_principal(IngressSurface::Tui),
+        );
+        let record = target.record();
+        let loaded = if record.profile_policy.is_some() {
+            harw_runtime::load_config_for_profile(&spec, target.profile_name())
+        } else {
+            harw_runtime::load_config(&spec)
+        };
+        let (config, _) = loaded.map_err(|error| error.to_string())?;
+        let route = record
+            .model_route
+            .as_ref()
+            .ok_or("Personal UIA work route is unavailable.")?;
+        Ok(Self {
+            device: target.member().device.clone(),
+            owner: Self::owner_of(target)?,
+            work: WorkOrigin::new(record, session, home, workspace)?,
+            endpoint: approved_endpoint(home, target, &config, route)?,
+        })
+    }
+
+    pub(crate) fn owner_of(target: &Target) -> Result<ContentDigest, String> {
+        owner_fingerprint(target.member())
+    }
+
+    /// Link the job without publishing the origin as the last work session.
+    pub(crate) fn record_message(
+        &self,
+        directory: &File,
+        record: &PersonalUiaRecord,
+        job: &WorkId,
+    ) -> Result<(), HostError> {
+        if !self.work.exact_record(record) {
+            return Err(HostError::Revoked);
+        }
+        let store = open_store(directory, DIRECTORY, true)?.ok_or(HostError::Revoked)?;
+        persist_once(&store, &self.work.file_name(), &self.work)?;
+        link_job(directory, &self.work, job)
+    }
+
+    /// Whether this link may still start its job. This loads configuration and
+    /// takes target locks itself, so no caller may hold one.
+    pub(crate) fn message_link_current(
+        &self,
+        spec: &RuntimeSpec,
+        target: &Target,
+        job: &WorkId,
+    ) -> bool {
+        self.current_link(spec, target, job)
+            && target
+                .record()
+                .model_route
+                .as_ref()
+                .is_some_and(|route| route_is_current(spec, target, route, self.endpoint))
+    }
+}
+
+/// Written once the job of a request is known to exist. Without the job it
+/// proves that the request must not be admitted again.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmittedRequest {
+    version: u8,
+    work: WorkId,
+}
+
+/// Recorded requests of one instance. Those of other instances are skipped.
+pub(crate) struct Requests {
+    pub(crate) requests: Vec<WorkRequest>,
+    pub(crate) truncated: bool,
+    /// At least one record was unreadable or did not match its name.
+    pub(crate) damaged: bool,
+}
+
+impl WorkRequest {
+    pub(crate) fn new(
+        request_id: &str,
+        content: RequestContent,
+        workspace: ContentDigest,
+        work: WorkId,
+        recorded_at: Timestamp,
+    ) -> Self {
+        Self {
+            version: REQUEST_VERSION,
+            request: ContentDigest::of(request_id.as_bytes()),
+            content,
+            workspace,
+            work,
+            recorded_at,
+        }
+    }
+
+    fn file_name(request: &ContentDigest) -> String {
+        format!("request-{request}.json")
+    }
+
+    fn marker_name(&self) -> String {
+        format!("admitted-{}.json", self.request)
+    }
+
+    pub(crate) fn read(directory: &File, request_id: &str) -> Result<Option<Self>, HostError> {
+        let Some(store) = open_store(directory, REQUESTS, false)? else {
+            return Ok(None);
+        };
+        let request = ContentDigest::of(request_id.as_bytes());
+        Self::read_named(&store, &Self::file_name(&request))
+    }
+
+    fn read_named(store: &File, name: &str) -> Result<Option<Self>, HostError> {
+        let Some(found) = read::<Self>(store, name)? else {
+            return Ok(None);
+        };
+        if found.version != REQUEST_VERSION || name != Self::file_name(&found.request) {
+            return Err(HostError::Storage(
+                "work request does not match its name".into(),
+            ));
+        }
+        Ok(Some(found))
+    }
+
+    /// Immutable: a second record under the same request ID is refused.
+    pub(crate) fn persist(&self, directory: &File) -> Result<(), HostError> {
+        let store = open_store(directory, REQUESTS, true)?.ok_or(HostError::Revoked)?;
+        Ok(persist_once(&store, &Self::file_name(&self.request), self)?)
+    }
+
+    pub(crate) fn mark_admitted(&self, directory: &File) -> Result<(), HostError> {
+        let store = open_store(directory, REQUESTS, false)?.ok_or(HostError::Revoked)?;
+        Ok(persist_once(
+            &store,
+            &self.marker_name(),
+            &AdmittedRequest {
+                version: REQUEST_VERSION,
+                work: self.work.clone(),
+            },
+        )?)
+    }
+
+    /// An unreadable or foreign marker is an error, never "not admitted".
+    pub(crate) fn is_admitted(&self, directory: &File) -> Result<bool, HostError> {
+        let store = open_store(directory, REQUESTS, false)?.ok_or(HostError::Revoked)?;
+        match read::<AdmittedRequest>(&store, &self.marker_name())? {
+            None => Ok(false),
+            Some(marker) if marker.version == REQUEST_VERSION && marker.work == self.work => {
+                Ok(true)
+            }
+            Some(_) => Err(HostError::Storage(
+                "work request marker names another job".into(),
+            )),
+        }
+    }
+
+    /// List at most `limit` requests in name order.
+    pub(crate) fn list(
+        directory: &File,
+        record: &PersonalUiaRecord,
+        limit: usize,
+    ) -> Result<Requests, HostError> {
+        let mut found = Requests {
+            requests: Vec::new(),
+            truncated: false,
+            damaged: false,
+        };
+        let Some(store) = open_store(directory, REQUESTS, false)? else {
+            return Ok(found);
+        };
+        let names = read_dir_names(store.as_fd())?;
+        let mut requests = names
+            .iter()
+            .filter_map(|name| name.to_str())
+            .filter(|name| name.starts_with("request-") && name.ends_with(".json"));
+        for name in requests.by_ref().take(limit) {
+            match Self::read_named(&store, name) {
+                Ok(Some(request)) if request.content.same_instance(record) => {
+                    found.requests.push(request);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => found.damaged = true,
+            }
+        }
+        found.truncated = requests.next().is_some();
+        Ok(found)
+    }
+}
+
+fn open_store(parent: &File, name: &str, create: bool) -> io::Result<Option<File>> {
+    let path = Path::new(name);
     if create {
         mkdir_at(parent.as_fd(), path, 0o700)?;
         parent.sync_all()?;
@@ -494,6 +709,104 @@ mod tests {
         let moved = linked_jobs(&directory, &own, 8)?;
         assert_eq!(listed(&moved), expected[1..]);
         assert!(moved.damaged);
+        Ok(())
+    }
+
+    #[test]
+    fn message_work_is_listed_and_keeps_the_last_work_session() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let home = temp.path().join("home");
+        harw_home::trust::trust_project(&home, &workspace)?;
+        let (own, other) = (record("own")?, record("other")?);
+        let origin = DetachedOrigin {
+            device: harw_types::DeviceId::try_from_str("fixture-device")?,
+            owner: ContentDigest::of(b"owner"),
+            work: WorkOrigin::new(&own, SessionId::new(), &home, &workspace)?,
+            endpoint: ContentDigest::of(b"endpoint"),
+        };
+        let job = WorkId::new();
+        assert!(origin.record_message(&directory, &other, &job).is_err());
+        assert!(!temp.path().join(DIRECTORY).exists());
+
+        origin.record_message(&directory, &own, &job)?;
+        origin.record_message(&directory, &own, &job)?;
+        assert!(latest(&directory, &own)?.is_none());
+        let terminal = WorkOrigin::new(&own, SessionId::new(), &home, &workspace)?;
+        publish(&directory, &own, &terminal)?;
+        origin.record_message(&directory, &own, &job)?;
+        assert!(latest(&directory, &own)?.as_ref() == Some(&terminal));
+
+        let linked = linked_jobs(&directory, &own, 8)?;
+        assert!(!linked.truncated && !linked.damaged);
+        assert_eq!(linked.jobs.len(), 1);
+        assert!(linked.jobs[0].job == job && linked.jobs[0].work == origin.work);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_is_immutable_and_its_marker_names_one_job() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let directory = File::open(temp.path())?;
+        let (own, other) = (record("own")?, record("other")?);
+        let request = |id: &str, record: &PersonalUiaRecord, work: WorkId| {
+            WorkRequest::new(
+                id,
+                RequestContent {
+                    instance: record.instance.clone(),
+                    canonical_session: record.canonical_session.clone(),
+                    owner: ContentDigest::of(b"owner"),
+                    thread: None,
+                    source: harw_types::ItemId::from_str("message"),
+                    source_digest: ContentDigest::of(b"text"),
+                    objective: ContentDigest::of(b"objective"),
+                    workspace: "/fixture".into(),
+                },
+                ContentDigest::of(b"workspace"),
+                work,
+                Timestamp::UNIX_EPOCH,
+            )
+        };
+        assert!(WorkRequest::read(&directory, "one")?.is_none());
+        assert!(WorkRequest::list(&directory, &own, 8)?.requests.is_empty());
+        assert!(!temp.path().join(REQUESTS).exists());
+
+        let first = request("one", &own, WorkId::new());
+        first.persist(&directory)?;
+        first.persist(&directory)?;
+        assert!(
+            request("one", &own, WorkId::new())
+                .persist(&directory)
+                .is_err()
+        );
+        assert!(WorkRequest::read(&directory, "one")?.as_ref() == Some(&first));
+        assert!(!first.is_admitted(&directory)?);
+        first.mark_admitted(&directory)?;
+        first.mark_admitted(&directory)?;
+        assert!(first.is_admitted(&directory)?);
+        let foreign = request("one", &own, WorkId::new());
+        assert!(foreign.is_admitted(&directory).is_err());
+        assert!(foreign.mark_admitted(&directory).is_err());
+
+        request("two", &other, WorkId::new()).persist(&directory)?;
+        let listed = WorkRequest::list(&directory, &own, 8)?;
+        assert!(listed.requests == [first]);
+        assert!(!listed.truncated && !listed.damaged);
+        assert!(WorkRequest::list(&directory, &own, 1)?.truncated);
+
+        // A record under a foreign name is damage, not another request.
+        let store = temp.path().join(REQUESTS);
+        std::fs::rename(
+            store.join(WorkRequest::file_name(&ContentDigest::of(b"one"))),
+            store.join(WorkRequest::file_name(&ContentDigest::of(b"three"))),
+        )?;
+        assert!(WorkRequest::read(&directory, "three").is_err());
+        let moved = WorkRequest::list(&directory, &own, 8)?;
+        assert!(moved.requests.is_empty() && moved.damaged);
+        // The work origins, which retirement reads strictly, were not touched.
+        assert!(!temp.path().join(DIRECTORY).exists());
         Ok(())
     }
 }

@@ -30,7 +30,9 @@ pub struct IntentCycleJobInput {
     /// Canonical workspace root resolved by the trusted admission boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
-    /// Resolved project memory directory when the admission allows learning.
+    /// Memory directory the cycle may learn into, when the admission allows
+    /// learning. The worker checks it again against the project memory of the
+    /// job's ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learning_root: Option<PathBuf>,
     /// Immutable commitment to a separately verified Personal UIA execution

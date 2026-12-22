@@ -8,7 +8,9 @@
 //! ([`crate::listener_history::ListenerKey`]: Besitzer, Protokoll, Port,
 //! Bind-Klasse), der dort fehlt, ergibt einen Befund. Der Schlüssel wird mit
 //! der [`crate::rule::RuleContext::rule_config`] abgeleitet (flüchtiger
-//! Portbereich); der Aufrufer lernt mit derselben Konfiguration.
+//! Portbereich); der Aufrufer lernt mit derselben Konfiguration. Ein Listener
+//! gilt auch dann als bekannt, wenn eine frühere Datei ihn ohne Protokoll und
+//! Bind-Klasse führt (siehe [`crate::listener_history`], „Alte Schlüssel").
 //!
 //! # Lernen liegt beim Aufrufer
 //! Die Regel ist rein und verändert die Historie nie. Gelernt wird nach dem
@@ -20,24 +22,25 @@
 //!
 //! Der Listener-Sensor meldet bei jedem Abruf **alle** offenen Listener; ein
 //! Schlüssel, der in einem Zyklus mehrfach vorkommt (etwa `tcp` und `tcp6`
-//! auf demselben Port, solange das Protokoll unbekannt ist), ergibt nur
-//! einen Befund.
+//! auf demselben Port, beide auf allen Adressen), ergibt nur einen Befund.
+//! Bekanntes wird vor den Dubletten ausgeschlossen: ein bekannter flüchtiger
+//! UDP-Port darf einen neuen mit demselben groben Schlüssel nicht verdecken.
 //!
 //! # Schwere, Art und Härte
 //! - Genauer Port außerhalb des flüchtigen Bereichs, oder ein als TCP
-//!   bekannter Listener: wie `egress-flow` (Routing-Tabelle README §3.3) ist
-//!   ein nur auf Loopback gebundener Listener [`Severity::Low`], jeder andere
-//!   [`Severity::High`] — auch eine unbekannte Bind-Klasse (fail-closed,
-//!   solange der Sensor die Adresse nicht liefert); `FindingKind::RuleTriggered`.
-//! - Genauer Port **im** flüchtigen Bereich mit nicht als TCP bekanntem
-//!   Protokoll (heute: jeder solche Listener), und der grobe UDP-Schlüssel
-//!   ([`crate::listener_history::ListenerPort::Ephemeral`]):
-//!   [`Severity::Low`] und `FindingKind::Anomaly`. Zufällige Ports nicht
-//!   verbundener UDP-Clients und Testserver sind Alltag und dürfen nicht in
-//!   jedem Zyklus `High` melden (B2). Gemeldet wird trotzdem **jeder** neue
-//!   Port — auch eine TCP-Hintertür auf Port 50050 bleibt sichtbar (B19),
-//!   nur eben als `Low`, bis der Sensor das Protokoll liefert und ein
-//!   TCP-Listener wieder `RuleTriggered` wird.
+//!   bekannter Listener auf **jedem** Port: wie `egress-flow`
+//!   (Routing-Tabelle README §3.3) ist ein nur auf Loopback gebundener
+//!   Listener [`Severity::Low`] — ihn erreicht nur dieser Host. Jeder andere
+//!   (alle Adressen, eine bestimmte, unbekannt) ist [`Severity::High`]
+//!   (fail-closed); `FindingKind::RuleTriggered`. Eine TCP-Hintertür auf Port
+//!   50050 ist damit `High` (B19).
+//! - Als UDP bekannter Listener im flüchtigen Bereich (grober Schlüssel
+//!   [`crate::listener_history::ListenerPort::Ephemeral`]):
+//!   [`Severity::Low`] und `FindingKind::Anomaly`, einmal je Besitzer und
+//!   Bind-Klasse. Zufällige Ports nicht verbundener UDP-Clients sind Alltag
+//!   und dürfen nicht in jedem Zyklus `High` melden (B2).
+//! - Genauer Port im flüchtigen Bereich mit unbekanntem Protokoll: ebenfalls
+//!   `Low`/`Anomaly`, aber für jeden neuen Port einzeln.
 //!
 //! Härte [`Hardness::Observed`]: der Sensor liest die Listener-Tabellen des
 //! Kernels direkt.
@@ -59,8 +62,10 @@
 //! # Zeitstempel und Zusammenfassung
 //! Der Befund trägt das `observed_at` des Ereignisses, nie
 //! [`crate::rule::RuleContext::now`]. Die Zusammenfassung besteht nur aus
-//! dem Schlüssel (Zahlen und feste Kennungen, kein angreiferkontrollierter
-//! Text) und ist für denselben Schlüssel immer gleich; der Sammelbefund
+//! dem Schlüssel (Zahlen und feste Texte, kein angreiferkontrollierter
+//! Text) und ist für denselben Schlüssel immer gleich, für verschiedene
+//! Schlüssel verschieden. Sie nennt nie die Adresse: IPv4 und IPv6 auf allen
+//! Adressen ergeben denselben Text; der Sammelbefund
 //! nennt nur den Besitzer, keine Anzahl.
 //!
 //! # Nebenläufigkeit
@@ -82,7 +87,7 @@
 //!     sensor: SensorId::from_str("listener-0"),
 //!     observed_at: jiff::Timestamp::UNIX_EPOCH,
 //!     actor: None,
-//!     kind: EventKind::ListenerOpened { port },
+//!     kind: EventKind::ListenerOpened { port, endpoint: None },
 //! };
 //! let scope = NetworkScope::empty();
 //! let mut history = ListenerHistory::new();
@@ -120,7 +125,7 @@ use crate::rule::{Rule, RuleConfig, RuleContext};
 /// # Description
 /// Siehe Moduldoku. Genauer Port außerhalb des flüchtigen Bereichs (oder
 /// TCP): `FindingKind::RuleTriggered`, Schwere nach Bind-Klasse; flüchtiger
-/// Port ohne bekanntes TCP: `Anomaly`/`Low`. Härte `Observed`, Ereigniszeit.
+/// Port mit UDP oder unbekanntem Protokoll: `Anomaly`/`Low`. Härte `Observed`, Ereigniszeit.
 /// Höchstens [`Self::MAX_FINDINGS_PER_OWNER`] Einzelbefunde je Besitzer und
 /// Auswertung, darüber ein Sammelbefund.
 ///
@@ -137,6 +142,35 @@ impl ListenerNewRule {
     /// neue Listener desselben Besitzers geht in einen Sammelbefund ein
     /// (siehe Moduldoku, „Burst-Grenze je Besitzer").
     pub const MAX_FINDINGS_PER_OWNER: usize = 32;
+
+    /// Zusammenfassung des Sammelbefunds eines Besitzers: nur der Besitzer,
+    /// keine Anzahl (siehe Moduldoku).
+    ///
+    /// # Arguments
+    /// - `owner` (`ListenerOwner`): der Besitzer der zusammengefassten
+    ///   Listener.
+    ///
+    /// # Returns
+    /// Für denselben Besitzer immer denselben Text; der Aufrufer erkennt
+    /// daran den Sammelbefund.
+    ///
+    /// # Examples
+    /// ```rust
+    /// use harw_dod_rules::{ListenerNewRule, ListenerOwner};
+    ///
+    /// assert_eq!(
+    ///     ListenerNewRule::collective_summary(ListenerOwner::Uid(1000)),
+    ///     "more than 32 new listeners in one cycle (owner uid 1000)"
+    /// );
+    /// ```
+    #[must_use]
+    pub fn collective_summary(owner: ListenerOwner) -> String {
+        format!(
+            "more than {} new listeners in one cycle (owner {})",
+            Self::MAX_FINDINGS_PER_OWNER,
+            owner_label(owner),
+        )
+    }
 }
 
 impl Rule for ListenerNewRule {
@@ -171,8 +205,9 @@ impl Rule for ListenerNewRule {
             let Some(key) = ListenerKey::from_event(event, ctx.rule_config) else {
                 continue;
             };
-            // Zuerst die billige Dublettenprüfung dieses Zyklus.
-            if !reported.insert(key) || history.contains(&key) {
+            // Bekanntes zuerst: ein bekannter Listener darf den groben
+            // Schlüssel eines neuen nicht belegen (siehe Moduldoku).
+            if history.knows(event, ctx.rule_config) || !reported.insert(key) {
                 continue;
             }
             let classification = classification_for(&key, ctx.rule_config);
@@ -213,7 +248,7 @@ impl Rule for ListenerNewRule {
                 overflow.classification.kind,
                 overflow.classification.severity,
                 Hardness::Observed,
-                burst_summary_for(owner),
+                Self::collective_summary(owner),
                 // Zeit des ersten zusammengefassten Ereignisses.
                 overflow.first_at,
             ));
@@ -303,26 +338,27 @@ fn owner_label(owner: ListenerOwner) -> String {
     }
 }
 
-// Stabile Zusammenfassung allein aus dem Schlüssel.
+// Stabile Zusammenfassung allein aus dem Schlüssel, nie mit der Adresse: sie
+// ist Teil der Befundsignatur (siehe Moduldoku).
 fn summary_for(key: &ListenerKey) -> String {
+    let what = match key.protocol {
+        ListenerProtocol::Tcp => "TCP listener",
+        ListenerProtocol::Udp => "UDP listener",
+        ListenerProtocol::Unknown => "listener (protocol unknown)",
+    };
     let port = match key.port {
         ListenerPort::Exact(port) => format!("port {port}"),
-        ListenerPort::Ephemeral => "an ephemeral port".to_owned(),
+        ListenerPort::Ephemeral => "a random port".to_owned(),
+    };
+    let reach = match key.bind {
+        BindClass::Loopback => "reachable only from this server",
+        BindClass::Any => "reachable on every network address of this server",
+        BindClass::Specific => "bound to one specific address",
+        BindClass::Unknown => "bind address unknown",
     };
     format!(
-        "new listener on {port} (protocol {}, bind {}, owner {})",
-        key.protocol.as_str(),
-        key.bind.as_str(),
-        owner_label(key.owner),
-    )
-}
-
-// Stabile Zusammenfassung des Sammelbefunds: nur der Besitzer, keine Anzahl.
-fn burst_summary_for(owner: ListenerOwner) -> String {
-    format!(
-        "more than {} new listeners in one cycle (owner {})",
-        ListenerNewRule::MAX_FINDINGS_PER_OWNER,
-        owner_label(owner),
+        "new {what} on {port}, {reach} (owner {})",
+        owner_label(key.owner)
     )
 }
 
@@ -332,7 +368,7 @@ mod tests {
     use crate::listener_history::ListenerHistory;
     use crate::test_support::{TestResult, ctx, missing};
     use harw_authority::NetworkScope;
-    use harw_dod_signals::{Actor, EventKind, SecurityEvent};
+    use harw_dod_signals::{Actor, EventKind, ListenerEndpoint, ListenerTransport, SecurityEvent};
     use harw_types::SensorId;
 
     fn at(second: i64) -> TestResult<Timestamp> {
@@ -344,12 +380,30 @@ mod tests {
             sensor: SensorId::from_str("listener-0"),
             observed_at,
             actor,
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
     fn listener(port: u16) -> SecurityEvent {
         listener_at(port, None, Timestamp::UNIX_EPOCH)
+    }
+
+    // Ein Listener des Besitzers 1000 mit bekanntem Endpunkt.
+    fn bound(port: u16, protocol: ListenerTransport, address: &str) -> TestResult<SecurityEvent> {
+        let mut event = listener_at(port, uid_actor(1000), Timestamp::UNIX_EPOCH);
+        event.kind = EventKind::ListenerOpened {
+            port,
+            endpoint: Some(ListenerEndpoint {
+                protocol,
+                address: address.parse().map_err(ctx("Testadresse"))?,
+                socket_uid: 1000,
+                owner: harw_dod_signals::ListenerOwner::Resolved,
+            }),
+        };
+        Ok(event)
     }
 
     fn uid_actor(uid: u32) -> Option<Actor> {
@@ -401,7 +455,7 @@ mod tests {
         assert_eq!(finding.hardness(), Hardness::Observed);
         assert_eq!(
             finding.summary(),
-            "new listener on port 4444 (protocol unknown, bind unknown, owner unknown)"
+            "new listener (protocol unknown) on port 4444, bind address unknown (owner unknown)"
         );
         Ok(())
     }
@@ -553,7 +607,7 @@ mod tests {
         });
         assert_eq!(
             summary,
-            "new listener on port 53 (protocol udp, bind loopback, owner cgroup-kid 42)"
+            "new UDP listener on port 53, reachable only from this server (owner cgroup-kid 42)"
         );
         let ephemeral = summary_for(&ListenerKey {
             owner: ListenerOwner::Uid(1000),
@@ -563,8 +617,167 @@ mod tests {
         });
         assert_eq!(
             ephemeral,
-            "new listener on an ephemeral port (protocol unknown, bind unknown, owner uid 1000)"
+            "new listener (protocol unknown) on a random port, bind address unknown (owner uid 1000)"
         );
+    }
+
+    /// Die Zusammenfassung ist Teil der Befundsignatur: verschiedene
+    /// Schlüssel eines Besitzers müssen verschiedene Texte ergeben.
+    #[test]
+    fn test_different_keys_have_different_summaries() {
+        let mut summaries = HashSet::new();
+        let mut keys = 0_usize;
+        for protocol in [
+            ListenerProtocol::Tcp,
+            ListenerProtocol::Udp,
+            ListenerProtocol::Unknown,
+        ] {
+            for port in [ListenerPort::Exact(53), ListenerPort::Ephemeral] {
+                for bind in [
+                    BindClass::Loopback,
+                    BindClass::Any,
+                    BindClass::Specific,
+                    BindClass::Unknown,
+                ] {
+                    keys = keys.saturating_add(1);
+                    summaries.insert(summary_for(&ListenerKey {
+                        owner: ListenerOwner::Uid(1000),
+                        protocol,
+                        port,
+                        bind,
+                    }));
+                }
+            }
+        }
+        assert_eq!(summaries.len(), keys);
+    }
+
+    #[test]
+    fn test_ipv4_and_ipv6_on_every_address_are_one_finding() -> TestResult {
+        let scope = NetworkScope::empty();
+        let history = primed(&[]);
+        let events = [
+            bound(8080, ListenerTransport::Tcp, "0.0.0.0")?,
+            bound(8080, ListenerTransport::Tcp, "::")?,
+        ];
+        let findings = ListenerNewRule.evaluate(&ctx_with(&events, &scope, Some(&history)));
+        assert_eq!(findings.len(), 1);
+        let finding = findings.first().ok_or_else(missing("Befund"))?;
+        assert_eq!(
+            finding.summary(),
+            "new TCP listener on port 8080, reachable on every network address of this server \
+             (owner uid 1000)"
+        );
+        assert_eq!(finding.severity(), Severity::High);
+        Ok(())
+    }
+
+    /// Eine frühere Datei kennt nur den genauen Port. Beide UDP-Ports teilen
+    /// sich heute den groben Schlüssel; der bekannte darf den neuen im ersten
+    /// Zyklus nicht verdecken, gleich in welcher Reihenfolge.
+    #[test]
+    fn test_known_random_udp_port_does_not_hide_a_new_one_while_migrating() -> TestResult {
+        let scope = NetworkScope::empty();
+        let known = bound(41_234, ListenerTransport::Udp, "0.0.0.0")?;
+        let new = bound(50_050, ListenerTransport::Udp, "0.0.0.0")?;
+        for events in [[known.clone(), new.clone()], [new.clone(), known.clone()]] {
+            let mut history =
+                primed(&[listener_at(41_234, uid_actor(1000), Timestamp::UNIX_EPOCH)]);
+            let findings = ListenerNewRule.evaluate(&ctx_with(&events, &scope, Some(&history)));
+            let found: Vec<(FindingKind, Severity, &str)> = findings
+                .iter()
+                .map(|finding| (finding.kind(), finding.severity(), finding.summary()))
+                .collect();
+            assert_eq!(
+                found,
+                vec![(
+                    FindingKind::Anomaly,
+                    Severity::Low,
+                    "new UDP listener on a random port, reachable on every network address of \
+                     this server (owner uid 1000)"
+                )]
+            );
+            history.observe(&events, Timestamp::UNIX_EPOCH);
+            assert!(
+                ListenerNewRule
+                    .evaluate(&ctx_with(&events, &scope, Some(&history)))
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    /// Bekannte Ports einer früheren Datei bleiben still; nach dem ersten
+    /// Zyklus ist der Wechsel von Loopback auf alle Adressen ein Befund.
+    #[test]
+    fn test_known_port_is_quiet_after_the_upgrade_and_a_wider_bind_is_reported() -> TestResult {
+        let scope = NetworkScope::empty();
+        let mut history = primed(&[listener_at(8080, uid_actor(1000), Timestamp::UNIX_EPOCH)]);
+        let local = [
+            bound(8080, ListenerTransport::Tcp, "127.0.0.1")?,
+            bound(8080, ListenerTransport::Udp, "::1")?,
+        ];
+        for _ in 0..2 {
+            assert!(
+                ListenerNewRule
+                    .evaluate(&ctx_with(&local, &scope, Some(&history)))
+                    .is_empty()
+            );
+            history.observe(&local, Timestamp::UNIX_EPOCH);
+        }
+
+        let wider = [bound(8080, ListenerTransport::Tcp, "0.0.0.0")?];
+        let severities: Vec<Severity> = ListenerNewRule
+            .evaluate(&ctx_with(&wider, &scope, Some(&history)))
+            .iter()
+            .map(Finding::severity)
+            .collect();
+        assert_eq!(severities, vec![Severity::High]);
+        Ok(())
+    }
+
+    /// Art und Schwere über Protokoll, Portbereich und Bind-Klasse, vom
+    /// Ereignis bis zum Befund.
+    #[test]
+    fn test_severity_table_over_protocol_port_range_and_bind() -> TestResult {
+        let scope = NetworkScope::empty();
+        let history = primed(&[]);
+        let high = (FindingKind::RuleTriggered, Severity::High);
+        let local = (FindingKind::RuleTriggered, Severity::Low);
+        let quiet = (FindingKind::Anomaly, Severity::Low);
+        let tcp = ListenerTransport::Tcp;
+        let udp = ListenerTransport::Udp;
+        let cases = [
+            (bound(8080, tcp, "127.0.0.1")?, local),
+            (bound(8080, tcp, "::")?, high),
+            (bound(8080, tcp, "192.0.2.7")?, high),
+            (bound(8080, udp, "::1")?, local),
+            (bound(8080, udp, "0.0.0.0")?, high),
+            (bound(8080, udp, "192.0.2.7")?, high),
+            // Flüchtiger Bereich: TCP zählt wie überall, UDP bleibt leise.
+            (bound(50_050, tcp, "127.0.0.1")?, local),
+            (bound(50_050, tcp, "0.0.0.0")?, high),
+            (bound(50_050, tcp, "192.0.2.7")?, high),
+            (bound(50_050, udp, "127.0.0.1")?, quiet),
+            (bound(50_050, udp, "0.0.0.0")?, quiet),
+            (bound(50_050, udp, "192.0.2.7")?, quiet),
+            // Ohne Endpunkt.
+            (listener(8080), high),
+            (listener(50_050), quiet),
+        ];
+        for (event, expected) in cases {
+            let found: Vec<(FindingKind, Severity)> = ListenerNewRule
+                .evaluate(&ctx_with(
+                    std::slice::from_ref(&event),
+                    &scope,
+                    Some(&history),
+                ))
+                .iter()
+                .map(|finding| (finding.kind(), finding.severity()))
+                .collect();
+            assert_eq!(found, vec![expected], "{:?}", event.kind);
+        }
+        Ok(())
     }
 
     /// Review-Befund (Runde 2, hoch): solange das Protokoll unbekannt ist,
@@ -601,7 +814,7 @@ mod tests {
                 FindingKind::Anomaly,
                 Severity::Low,
                 format!(
-                    "new listener on port {port} (protocol unknown, bind unknown, owner uid 1000)"
+                    "new listener (protocol unknown) on port {port}, bind address unknown (owner uid 1000)"
                 ),
             )
         })
@@ -641,7 +854,8 @@ mod tests {
         let expected = vec![(
             FindingKind::Anomaly,
             Severity::Low,
-            "new listener on port 50050 (protocol unknown, bind unknown, owner unknown)".to_owned(),
+            "new listener (protocol unknown) on port 50050, bind address unknown (owner unknown)"
+                .to_owned(),
         )];
         let shapes = |history: &ListenerHistory| -> Vec<(FindingKind, Severity, String)> {
             let events = vec![listener(41_234), listener(50_050)];
@@ -779,15 +993,15 @@ mod tests {
             ListenerNewRule::MAX_FINDINGS_PER_OWNER.saturating_add(1)
         );
         let (aggregate, individual) = findings.split_last().ok_or_else(missing("Sammelbefund"))?;
-        assert!(
-            individual
-                .iter()
-                .all(|finding| finding.summary().starts_with("new listener on port"))
-        );
+        assert!(individual.iter().all(|finding| {
+            finding
+                .summary()
+                .starts_with("new listener (protocol unknown) on port")
+        }));
         let last_individual = individual.last().ok_or_else(missing("Einzelbefund"))?;
         assert_eq!(
             last_individual.summary(),
-            "new listener on port 2031 (protocol unknown, bind unknown, owner unknown)"
+            "new listener (protocol unknown) on port 2031, bind address unknown (owner unknown)"
         );
         assert_eq!(
             aggregate.summary(),
@@ -891,12 +1105,12 @@ mod tests {
             vec![
                 (
                     Severity::Low,
-                    "new listener on port 19999 (protocol unknown, bind unknown, owner unknown)"
+                    "new listener (protocol unknown) on port 19999, bind address unknown (owner unknown)"
                         .to_owned()
                 ),
                 (
                     Severity::High,
-                    "new listener on port 41234 (protocol unknown, bind unknown, owner unknown)"
+                    "new listener (protocol unknown) on port 41234, bind address unknown (owner unknown)"
                         .to_owned()
                 ),
             ]

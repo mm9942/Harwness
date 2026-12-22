@@ -66,7 +66,9 @@ use super::{
     durable_session_id, effective_prompt_budget, execute_turn, job_state_store,
     last_assistant_text,
 };
-use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_principal, job_sandbox};
+use crate::runtime_jobs::{
+    JobAssemblyInputs, JobEntry, job_principal, job_sandbox, withhold_part, withhold_part_at,
+};
 
 /// Höchstzahl der Kommentare, die der Auftrag an den Agenten mitnimmt.
 const PROMPT_COMMENTS: usize = 10;
@@ -109,6 +111,7 @@ pub(super) fn gate(
         }
         Ok(_) => None,
         Err(error) => {
+            let error = withhold_part(store, error);
             tracing::warn!(
                 work_id = %record.job.id.as_str(),
                 error = %error,
@@ -190,6 +193,8 @@ fn annotate(
         },
     );
     if let Err(error) = written {
+        let root = store.root();
+        let error = withhold_part_at(root.parent().unwrap_or(root), error);
         tracing::warn!(
             card = %card.record.id,
             board = %card.board_id,
@@ -217,6 +222,7 @@ pub(super) async fn execute_kanban_claim(
     let card = match bound_card(store, &work_id) {
         Ok(card) => card,
         Err(reason) => {
+            let reason = withhold_part(&job_store, reason);
             tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "kanban job has no usable card");
             return JobOutcome::Failed { reason };
         }

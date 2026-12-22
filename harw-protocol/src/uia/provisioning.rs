@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AssistantCapability, AssistantInstanceRef, AssistantModelChoice, CoordinatorRef, DefinitionRef,
-    MAX_ASSISTANT_MODEL_CHOICES, UiaProtocolError, activity_work_id,
+    MAX_ASSISTANT_MODEL_CHOICES, MAX_PROFILE_ASSISTANTS, UiaProtocolError, activity_work_id,
     capabilities::tool_name,
     is_safe_display_name,
     persona_editor::{AssistantPersonaDifference, differences_valid, fresh, page, token},
@@ -38,6 +38,18 @@ pub struct AssistantProvisioningSubject {
     pub instance: AssistantInstanceRef,
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
+}
+
+/// Another assistant of the same owner that a change can name. Only a paused
+/// one can retire.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantProvisioningTarget {
+    pub subject: AssistantProvisioningSubject,
+    /// None means that the host has no name to show, which is not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub paused: bool,
 }
 
 /// An installed definition by its content, without a revision of an instance.
@@ -94,7 +106,8 @@ pub enum AssistantProvisioningChange {
     Create {
         definition: AssistantDefinitionChoice,
         name: String,
-        /// None means the model route of the definition.
+        /// None means that no model route is set. The owner approves it later
+        /// on the host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<AssistantModelChoice>,
         coordinator: CoordinatorRef,
@@ -133,12 +146,17 @@ pub enum AssistantProvisioningAction {
     Status {
         request_id: String,
     },
+    /// Continue exactly the stored, already confirmed change. Never starts a
+    /// new one.
+    Resume {
+        request_id: String,
+    },
 }
 
 impl AssistantProvisioningAction {
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Apply { .. })
+        matches!(self, Self::Apply { .. } | Self::Resume { .. })
     }
 }
 
@@ -175,6 +193,7 @@ impl AssistantProvisioningRequest {
                 bound && self.change_valid(change) && token(review) && valid_request_id(request_id)
             }
             A::Status { request_id } => valid_request_id(request_id),
+            A::Resume { request_id } => bound && valid_request_id(request_id),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -277,6 +296,18 @@ pub enum AssistantOpenWorkState {
 pub struct AssistantOpenWorkRow {
     pub work: String,
     pub state: AssistantOpenWorkState,
+    /// This host cannot end the work, so the owner can only leave it open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_only: bool,
+}
+
+impl AssistantOpenWorkRow {
+    /// Whether a decision can name this work. A host leaves other work out and
+    /// reports the real total, which keeps the inventory incomplete.
+    #[must_use]
+    pub fn representable(&self) -> bool {
+        activity_work_id(&self.work)
+    }
 }
 
 /// An incomplete inventory blocks a retirement.
@@ -306,7 +337,7 @@ impl AssistantRetirementInventory {
     fn valid(&self) -> bool {
         self.open_work.len() <= ASSISTANT_RETIREMENT_WORK
             && self.open_work.iter().enumerate().all(|(i, row)| {
-                activity_work_id(&row.work)
+                row.representable()
                     && !self.open_work[..i]
                         .iter()
                         .any(|other| other.work == row.work)
@@ -364,7 +395,8 @@ pub enum AssistantProvisioningPreview {
     Create {
         definition: AssistantDefinitionChoice,
         name: String,
-        /// None means the model route of the definition.
+        /// None means that no model route is set. The owner approves it later
+        /// on the host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<AssistantModelChoice>,
         storage: AssistantProvisioningStorage,
@@ -419,10 +451,11 @@ impl AssistantProvisioningPreview {
                 inventory.valid()
                     && inventory.complete()
                     && inventory.open_work.len() == open_work.len()
-                    && inventory
-                        .open_work
-                        .iter()
-                        .all(|row| open_work.iter().any(|decision| decision.work == row.work))
+                    && inventory.open_work.iter().all(|row| {
+                        open_work.iter().any(|decision| {
+                            decision.work == row.work && (decision.keep || !row.keep_only)
+                        })
+                    })
             }
             (
                 C::Migrate { subject, target },
@@ -482,6 +515,14 @@ pub enum AssistantProvisioningResult {
         models: Vec<AssistantModelChoice>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_offset: Option<u16>,
+        /// Only on the first page. The speaking assistant is not listed,
+        /// because it is active and cannot retire itself.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assistants: Vec<AssistantProvisioningTarget>,
+        /// The stored request of this device to check first: the newest
+        /// unfinished one, otherwise the newest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_request: Option<String>,
     },
     Inventory {
         inventory: AssistantRetirementInventory,
@@ -502,7 +543,12 @@ pub enum AssistantProvisioningResult {
         replayed: bool,
     },
     /// Not finished. This is never reported as complete.
-    InProgress {},
+    InProgress {
+        /// Nothing works on it now, for example after a restart of the host.
+        /// Only `Resume` continues it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
+    },
     /// The host has no such request. This says nothing about a later arrival.
     Unknown {},
     Refused {
@@ -553,6 +599,8 @@ impl AssistantProvisioningReply {
                     definitions,
                     models,
                     next_offset,
+                    assistants,
+                    last_request,
                 },
             ) => {
                 page(
@@ -570,6 +618,9 @@ impl AssistantProvisioningReply {
                     && models.iter().enumerate().all(|(i, choice)| {
                         choice.validate().is_ok() && !models[..i].contains(choice)
                     })
+                    && (*offset == 0 || (assistants.is_empty() && last_request.is_none()))
+                    && targets_valid(request, assistants)
+                    && last_request.as_deref().is_none_or(valid_request_id)
             }
             (A::Inventory { .. }, R::Inventory { inventory }) => inventory.valid(),
             (
@@ -606,7 +657,7 @@ impl AssistantProvisioningReply {
                     && (*replayed || fresh(self.checked_at, *review_until))
             }
             (
-                A::Status { .. },
+                A::Status { .. } | A::Resume { .. },
                 R::Applied {
                     instance,
                     definition,
@@ -614,14 +665,36 @@ impl AssistantProvisioningReply {
                     ..
                 },
             ) => *replayed && request.same_owner(instance) && definition.validate().is_ok(),
-            (A::Apply { .. } | A::Status { .. }, R::InProgress {})
-            | (A::Status { .. }, R::Unknown {})
-            | (A::Preview { .. } | A::Apply { .. } | A::Inventory { .. }, R::Conflict {})
-            | (A::Preview { .. } | A::Apply { .. }, R::Refused { .. } | R::Protected {}) => true,
+            // A stored change can also have ended without an effect.
+            (
+                A::Apply { .. } | A::Status { .. } | A::Resume { .. },
+                R::InProgress { .. } | R::Refused { .. } | R::Conflict {},
+            )
+            | (A::Status { .. } | A::Resume { .. }, R::Unknown {})
+            | (A::Preview { .. } | A::Inventory { .. }, R::Conflict {})
+            | (A::Preview { .. }, R::Refused { .. })
+            | (A::Preview { .. } | A::Apply { .. } | A::Resume { .. }, R::Protected {}) => true,
             _ => false,
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
+}
+
+/// Other assistants of the same owner, each once.
+fn targets_valid(
+    request: &AssistantProvisioningRequest,
+    targets: &[AssistantProvisioningTarget],
+) -> bool {
+    targets.len() <= MAX_PROFILE_ASSISTANTS
+        && targets.iter().enumerate().all(|(i, row)| {
+            let key = &row.subject.instance.key;
+            request.reaches(&row.subject)
+                && *key != request.instance.key
+                && row.name.as_deref().is_none_or(is_safe_display_name)
+                && !targets[..i]
+                    .iter()
+                    .any(|other| other.subject.instance.key == *key)
+        })
 }
 
 /// Whether the reported state is the outcome of exactly this change.
@@ -769,6 +842,10 @@ mod tests {
         request(json!({"kind":"status","request_id":"request-1"}))
     }
 
+    fn resume() -> Value {
+        request(json!({"kind":"resume","request_id":"request-1"}))
+    }
+
     fn valid(request: Value) -> TestResult<bool> {
         let request: AssistantProvisioningRequest =
             serde_json::from_value(request).map_err(ctx("request"))?;
@@ -813,7 +890,22 @@ mod tests {
                 apply(migrate()),
                 applied("assistant-2", definition(5, "ef"), 9, false),
             ),
+            (
+                request(json!({"kind":"inspect","offset":0})),
+                reply(json!({
+                    "kind":"view","definitions":[],"models":[],
+                    "assistants":[{"subject":subject(),"name":"Mira","paused":true},
+                                  {"subject":{"instance":instance("assistant-3"),
+                                              "definition":definition(1, "ab"),
+                                              "config_revision":1},"paused":false}],
+                    "last_request":"request-1"
+                })),
+            ),
             (status(), reply(json!({"kind":"in_progress"}))),
+            (
+                resume(),
+                reply(json!({"kind":"in_progress","interrupted":true})),
+            ),
             (status(), reply(json!({"kind":"unknown"}))),
             (
                 apply(retire()),
@@ -1051,7 +1143,83 @@ mod tests {
             reply(json!({"kind":"in_progress"}))
         )?);
         assert!(!accepts(apply(create()), reply(json!({"kind":"unknown"})))?);
-        assert!(!accepts(status(), reply(json!({"kind":"conflict"})))?);
+        for ended in [
+            json!({"kind":"conflict"}),
+            json!({"kind":"refused","reason":"too_many_instances"}),
+            json!({"kind":"in_progress","interrupted":true}),
+        ] {
+            assert!(accepts(status(), reply(ended.clone()))?);
+            assert!(accepts(resume(), reply(ended))?);
+        }
+        assert!(!accepts(status(), reply(json!({"kind":"protected"})))?);
+        assert!(accepts(resume(), reply(json!({"kind":"protected"})))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_resume_needs_the_local_right_and_reports_only_a_stored_outcome() -> TestResult {
+        assert!(valid(resume())?);
+        let mut unbound = resume();
+        if let Some(fields) = unbound.as_object_mut() {
+            fields.remove("provisioning_revision");
+        }
+        assert!(!valid(unbound)?);
+        let mut unnamed = resume();
+        unnamed["action"]["request_id"] = json!("");
+        assert!(!valid(unnamed)?);
+        let typed: AssistantProvisioningRequest =
+            serde_json::from_value(resume()).map_err(ctx("request"))?;
+        assert!(typed.action.writes());
+        let stored = |replayed| applied("assistant-2", definition(4, "cd"), 9, replayed);
+        assert!(accepts(resume(), stored(true))?);
+        assert!(!accepts(resume(), stored(false))?);
+        assert!(accepts(resume(), reply(json!({"kind":"unknown"})))?);
+        Ok(())
+    }
+
+    #[test]
+    fn work_that_the_host_cannot_end_can_only_stay_open() -> TestResult {
+        let mut bound = inventory();
+        bound["open_work"][1]["keep_only"] = json!(true);
+        let shown = review(json!({"kind":"retire","inventory":bound}));
+        // The fixture decides to end exactly this work.
+        assert!(!accepts(preview(retire()), shown.clone())?);
+        let mut kept = retire();
+        kept["open_work"][1]["keep"] = json!(true);
+        assert!(accepts(preview(kept), shown)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_lists_only_other_assistants_of_this_owner_once() -> TestResult {
+        let view = |rows: Value| {
+            reply(json!({
+                "kind":"view","definitions":[],"models":[],
+                "assistants":rows,"last_request":"request-1"
+            }))
+        };
+        let row = || json!({"subject":subject(),"name":"Mira","paused":true});
+        let inspect = || request(json!({"kind":"inspect","offset":0}));
+        assert!(accepts(inspect(), view(json!([row()])))?);
+        assert!(!accepts(inspect(), view(json!([row(), row()])))?);
+        let mut foreign = row();
+        foreign["subject"]["instance"]["key"]["scope"]["user_id"] = json!("other");
+        assert!(!accepts(inspect(), view(json!([foreign])))?);
+        let mut speaking = row();
+        speaking["subject"]["instance"] = instance("assistant-1");
+        assert!(!accepts(inspect(), view(json!([speaking])))?);
+        let mut unsafe_name = row();
+        unsafe_name["name"] = json!("Bad\u{202e}");
+        assert!(!accepts(inspect(), view(json!([unsafe_name])))?);
+        assert!(!accepts(
+            request(json!({"kind":"inspect","offset":16})),
+            view(json!([row()]))
+        )?);
+        // A view without the later fields still decodes.
+        assert!(accepts(
+            inspect(),
+            reply(json!({"kind":"view","definitions":[],"models":[]}))
+        )?);
         Ok(())
     }
 

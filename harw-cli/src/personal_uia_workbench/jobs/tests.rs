@@ -184,6 +184,7 @@ fn reserved_entry(now: Timestamp) -> TestResult<Entry> {
         }),
         runs: Vec::new(),
         anchor: None,
+        detached: None,
     })
 }
 

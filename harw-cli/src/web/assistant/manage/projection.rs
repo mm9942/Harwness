@@ -39,6 +39,7 @@ pub(super) fn outcome(answer: Answer) -> Result<Value> {
             ScheduleResult::Protected => Ok(json!({"status":"protected"})),
             _ => Err(Failure::Unknown),
         },
+        Answer::Automation(reply) => recurring::automation_outcome(reply),
         Answer::Plan(reply) => match reply.result {
             Goals::Applied { revision } => {
                 Ok(json!({"status":"applied", "revision":revision.to_string()}))
@@ -95,6 +96,7 @@ impl Visit {
         self.handles.clear();
         self.memory_revision = None;
         self.write_space = None;
+        self.automation = None;
         self.shared_at = None;
         self.offer = None;
         self.preview = None;
@@ -131,6 +133,7 @@ impl Visit {
                 Ok(value)
             }
             (Read::Scheduling(_), Answer::Schedule(reply)) => self.schedules(reply),
+            (Read::Automation(_), Answer::Automation(reply)) => self.automations(reply),
             (Read::Outreach, Answer::Reach(reply)) => self.restrictions(reply),
             (Read::Plan(offset), Answer::Plan(reply)) => {
                 self.planning_projection(offset, reply.result)

@@ -11,6 +11,7 @@ use std::{
 };
 
 use harw_local_host::build_personal_uia_composer;
+use harw_ops::proactive::{ContactCandidate, ContactDecision, ContactKind};
 use harw_protocol::uia::AssistantInstanceRef;
 use harw_runtime::{ModelSource, SecretResolver, personal_persona::PersonalPersonaOverrides};
 use harw_session_host::{
@@ -31,7 +32,7 @@ use crate::{
 use super::{
     authority::{self, Evidence},
     owner,
-    policy::{Authorization, CONVERSATION_GAP, Outbox, State, Suppression},
+    policy::{AllowedTopic, Authorization, CONVERSATION_GAP, Outbox, State, Suppression},
     storage::{self, Transaction},
 };
 
@@ -82,7 +83,7 @@ fn advance(
         .iter()
         .any(|e| e.in_flight() || e.state.cancellable())
     {
-        return Ok(());
+        return consider(home, host, remote, instance, dir, &preview);
     }
     let _worker = storage::exclusive(dir, ".outreach-driver.lock")?;
     let Some((occurrence, authorized, publishing)) = select(host, instance, dir)? else {
@@ -154,6 +155,93 @@ fn advance(
     outcome
 }
 
+/// Look for one occasion among the standing topics. This only queues it. A
+/// later wake delivers it on the same path as a single approval.
+fn consider(
+    home: &Path,
+    host: &SessionHost,
+    remote: &Path,
+    instance: &AssistantInstanceRef,
+    dir: &File,
+    preview: &Outbox,
+) -> Result<(), HostError> {
+    if !preview.may_open(Timestamp::now())? {
+        return Ok(());
+    }
+    let _worker = storage::exclusive(dir, ".outreach-driver.lock")?;
+    let preview = storage::read::<Outbox>(dir, &instance.key)?;
+    if !preview.may_open(Timestamp::now())? {
+        return Ok(());
+    }
+    let topics = preview
+        .standing
+        .as_ref()
+        .map_or(&[][..], |standing| &standing.topics);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pinned = dir.metadata()?;
+    let mut failure = None;
+    for (index, first) in topics.iter().enumerate() {
+        if topics[..index].iter().any(|row| row.device == first.device) {
+            continue;
+        }
+        let opened = runtime.block_on(Target::open(
+            home,
+            &first.device,
+            Some(instance.key.instance_id.as_str()),
+        ));
+        // A device that is gone supplies no evidence. No other one replaces it.
+        let Ok(target) = opened else { continue };
+        if target.remote_dir() != remote || target.record().instance != instance.key {
+            continue;
+        }
+        let mount = Mount {
+            home,
+            host,
+            instance,
+            target: &target,
+            directory: (pinned.dev(), pinned.ino()),
+        };
+        for row in topics.iter().filter(|row| row.device == first.device) {
+            match mount.offer(row) {
+                Ok(ContactDecision::Eligible) => return Ok(()),
+                Ok(_) | Err(HostError::Revoked | HostError::NotFound | HostError::Denied(_)) => {}
+                Err(error @ HostError::Busy(_)) => return Err(error),
+                Err(error) => failure = Some(error),
+            }
+        }
+    }
+    let mut store = Transaction::<Outbox>::begin(dir, &instance.key)?;
+    // A changed choice deserves a new search at the next wake.
+    if store.data.revision == preview.revision {
+        store.data.considered(Timestamp::now());
+        host.with_live_catalog_epoch(instance.coordinator.epoch, || store.save())
+            .ok_or(HostError::Revoked)??;
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// The only entry for a contact that no single approval covers. It queues an
+/// eligible one, never sends and never raises the contact mode. The caller
+/// holds the evidence guard and the outbox lock.
+pub(super) fn propose(
+    store: &mut Transaction<'_, Outbox>,
+    candidate: &ContactCandidate,
+    evidence: &Evidence<'_>,
+    horizon: &AssistantInteractionHorizon,
+    now: Timestamp,
+) -> Result<ContactDecision, HostError> {
+    let decision =
+        store
+            .data
+            .propose(candidate, &evidence.authorization, horizon.available(), now)?;
+    if decision == ContactDecision::Eligible {
+        store.save()?;
+    }
+    Ok(decision)
+}
+
 fn select(
     host: &SessionHost,
     instance: &AssistantInstanceRef,
@@ -199,6 +287,70 @@ fn suppress(
     Ok(())
 }
 
+/// One open target together with the exact instance mounted here.
+struct Mount<'a> {
+    home: &'a Path,
+    host: &'a SessionHost,
+    instance: &'a AssistantInstanceRef,
+    target: &'a Target,
+    directory: (u64, u64),
+}
+
+impl Mount<'_> {
+    /// Returns the digest of the current owner device for this instance.
+    fn require(
+        &self,
+        dir: &File,
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+    ) -> Result<ContentDigest, HostError> {
+        let metadata = dir.metadata()?;
+        if self.directory != (metadata.dev(), metadata.ino())
+            || epoch != self.instance.coordinator.epoch
+            || !self.host.admits_owner_epoch(epoch)
+            || !record.is_active()
+            || !record.lifecycle.visible_at(epoch)
+            || !crate::personal_uia_lifecycle::hosted_here(self.home, record)
+            || record.instance != self.instance.key
+            || record.coordinator_node != self.instance.coordinator.node
+            || record.coordinator_key != self.instance.coordinator.key_fingerprint
+            || harw_home::active_profile_name(self.home) != self.target.profile_name()
+        {
+            return Err(HostError::Revoked);
+        }
+        owner(record, self.target.member())
+    }
+
+    fn offer(&self, row: &AllowedTopic) -> Result<ContactDecision, HostError> {
+        self.target
+            .with_current_work_directory_at_live_epoch(|dir, _, record, epoch| {
+                if self.require(dir, record, epoch)? != row.owner {
+                    return Err(HostError::Revoked);
+                }
+                authority::with_evidence(self.home, self.target, dir, record, &row.topic, |input| {
+                    let mut store = Transaction::<Outbox>::begin(dir, &self.instance.key)?;
+                    let horizon = self.host.inspect_persistent_uia_interaction(
+                        &AssistantInteractionCheck {
+                            instance: self.instance,
+                            record: self.target.record(),
+                            member: self.target.member(),
+                            grant_revision: input.authorization.send_revision,
+                            grant_expiry: input.authorization.send_expires_at,
+                            occurrence: input.authorization.occurrence()?,
+                        },
+                    )?;
+                    let now = Timestamp::now();
+                    let candidate = store.data.candidate(
+                        &input.authorization,
+                        ContactKind::PersonalConversation,
+                        now,
+                    )?;
+                    propose(&mut store, &candidate, &input, &horizon, now)
+                })
+            })
+    }
+}
+
 struct Attempt {
     home: PathBuf,
     host: SessionHost,
@@ -233,19 +385,14 @@ impl Attempt {
         record: &PersonalUiaRecord,
         epoch: NonZeroU64,
     ) -> Result<(), HostError> {
-        let metadata = dir.metadata()?;
-        if self.directory != (metadata.dev(), metadata.ino())
-            || epoch != self.instance.coordinator.epoch
-            || !self.host.admits_owner_epoch(epoch)
-            || !record.is_active()
-            || !record.lifecycle.visible_at(epoch)
-            || !crate::personal_uia_lifecycle::hosted_here(&self.home, record)
-            || record.instance != self.instance.key
-            || record.coordinator_node != self.instance.coordinator.node
-            || record.coordinator_key != self.instance.coordinator.key_fingerprint
-            || owner(record, self.target.member())? != self.authorized.owner
-            || harw_home::active_profile_name(&self.home) != self.target.profile_name()
-        {
+        let mount = Mount {
+            home: &self.home,
+            host: &self.host,
+            instance: &self.instance,
+            target: &self.target,
+            directory: self.directory,
+        };
+        if mount.require(dir, record, epoch)? != self.authorized.owner {
             return Err(HostError::Revoked);
         }
         Ok(())
@@ -296,36 +443,50 @@ impl Attempt {
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
             let now = Timestamp::now();
-            let event = &mut store.data.events[index];
-            if horizon.receipt.is_some() {
+            let event = &store.data.events[index];
+            let refused = if horizon.receipt.is_some() {
                 // This earlier canonical item forbids another attempt. Only a
                 // durable Publishing intent proves the exact processor, grant
                 // and body digest needed to associate a receipt with a row.
-                event.suppress(Suppression::AlreadyPublished);
+                Some(Suppression::AlreadyPublished)
             } else if !horizon.available() {
-                event.suppress(Suppression::Unanswered);
+                Some(Suppression::Unanswered)
             } else if horizon
                 .last_activity
                 .is_some_and(|last| last > event.created_at)
             {
-                event.suppress(Suppression::ConversationChanged);
+                Some(Suppression::ConversationChanged)
             } else if horizon
                 .last_activity
                 .is_some_and(|last| now.duration_since(last) < CONVERSATION_GAP)
             {
                 return Ok(None);
             } else {
-                event.attempted_at = Some(now);
-                event.state = self.composing();
+                match store.data.assess(event, true, now)? {
+                    ContactDecision::Eligible => None,
+                    ContactDecision::Paused
+                    | ContactDecision::TooEarly
+                    | ContactDecision::QuietHours
+                    | ContactDecision::Cooldown => return Ok(None),
+                    ContactDecision::Unanswered => Some(Suppression::Unanswered),
+                    ContactDecision::Expired => Some(Suppression::Expired),
+                    _ => Some(Suppression::AuthorizationChanged),
+                }
+            };
+            let event = &mut store.data.events[index];
+            if let Some(reason) = refused {
+                event.suppress(reason);
                 store.save()?;
-                return Ok(Some(Prepared {
-                    horizon,
-                    persona: input.persona.clone(),
-                    text: Zeroizing::new(input.text.to_owned()),
-                }));
+                return Ok(None);
             }
+            event.attempted_at = Some(now);
+            event.state = self.composing();
             store.save()?;
-            Ok(None)
+            Ok(Some(Prepared {
+                horizon,
+                persona: input.persona.clone(),
+                text: Zeroizing::new(input.text.to_owned()),
+            }))
         })
     }
 
@@ -385,9 +546,19 @@ impl Attempt {
 
     fn publish(&self, expected: &AssistantInteractionHorizon, text: &str) -> Result<(), HostError> {
         self.guarded(self.composing(), |_, store, index| {
-            let deadline = store.data.events[index]
-                .timing
-                .write_deadline(Timestamp::now())?;
+            // The policy decides again after the model call, directly before
+            // the durable intent. An answer or another opening ends it here.
+            let current = self
+                .host
+                .inspect_persistent_uia_interaction(&self.check())?;
+            let now = Timestamp::now();
+            let event = &store.data.events[index];
+            if &current != expected
+                || store.data.assess(event, current.available(), now)? != ContactDecision::Eligible
+            {
+                return Err(HostError::Revoked);
+            }
+            let deadline = store.data.write_deadline(index, now)?;
             store.data.events[index].state = State::Publishing {
                 epoch: self.instance.coordinator.epoch,
                 text_digest: ContentDigest::of(text.as_bytes()),

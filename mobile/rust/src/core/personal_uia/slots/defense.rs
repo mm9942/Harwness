@@ -246,6 +246,12 @@ pub struct MobileDefensePage {
     pub result: Option<MobileDefenseResult>,
     /// Absent if nothing can follow, for example on a read-only page.
     pub review: Option<Arc<MobileDefenseReview>>,
+    /// Device grant behind this answer. For comparison only, never for display.
+    #[uniffi(default = None)]
+    pub grant_revision: Option<u64>,
+    /// Sharing behind this answer. A draft ends if either revision changed.
+    #[uniffi(default = None)]
+    pub sharing_revision: Option<u64>,
 }
 
 #[uniffi::export]
@@ -272,6 +278,8 @@ impl MobilePersonalUiaVisit {
             valid_for_millis: 0,
             result: None,
             review: None,
+            grant_revision: None,
+            sharing_revision: None,
         }
     }
 }
@@ -395,11 +403,7 @@ impl Shown {
                 .all(|row| offered.contains(row) || kept.is_some_and(|kept| kept.contains(row)))
         };
         scope.valid()
-            && known(
-                &scope.rules,
-                &self.choices.rules,
-                old.map(|old| &old.rules),
-            )
+            && known(&scope.rules, &self.choices.rules, old.map(|old| &old.rules))
             && known(
                 &scope.classes,
                 &self.choices.classes,
@@ -681,11 +685,12 @@ impl MobilePersonalUiaVisit {
             .exchange_defense(request, (writing, Some(until)))
             .await
             .map_err(|status| {
-                // The host can still answer this after it stored the change.
-                if writing && status == Status::Revoked {
-                    Status::Unconfirmed
-                } else {
-                    status
+                // The host can still answer these after it stored the change.
+                match status {
+                    Status::Revoked | Status::Denied | Status::Busy if writing => {
+                        Status::Unconfirmed
+                    }
+                    status => status,
                 }
             })?;
         let (result, next, expires) = project(result, checked_at, expires_at, writable, preview)?;
@@ -714,6 +719,8 @@ impl MobilePersonalUiaVisit {
             valid_for_millis,
             result: Some(result),
             review,
+            grant_revision: Some(grant_revision.get()),
+            sharing_revision: Some(sharing_revision.get()),
         })
     }
 }
@@ -799,15 +806,11 @@ impl From<&AssistantDefensePolicy> for MobileDefenseLimits {
             max_runs: item.max_runs,
             max_tokens: item.max_tokens,
             concurrency: item.concurrency,
-            quiet: item
-                .contact
-                .quiet
-                .as_ref()
-                .map(|quiet| MobileDefenseQuiet {
-                    time_zone: quiet.time_zone.clone(),
-                    from_minute: quiet.from_minute,
-                    until_minute: quiet.until_minute,
-                }),
+            quiet: item.contact.quiet.as_ref().map(|quiet| MobileDefenseQuiet {
+                time_zone: quiet.time_zone.clone(),
+                from_minute: quiet.from_minute,
+                until_minute: quiet.until_minute,
+            }),
             min_interval_secs: item.contact.min_interval_secs,
             severity_floor: item.contact.severity_floor.into(),
             retain_secs: item.retain_secs,
@@ -1012,8 +1015,7 @@ mod tests {
     #[test]
     fn a_processor_needs_a_token_budget_and_a_shown_position() -> TestResult {
         let shown = shown(Vec::new())?;
-        for (tokens, processor, accepted) in
-            [(0, 0, false), (20_000, 0, true), (20_000, 1, false)]
+        for (tokens, processor, accepted) in [(0, 0, false), (20_000, 0, true), (20_000, 1, false)]
         {
             let mut terms = terms(&["rule.0"]);
             terms.limits.max_tokens = tokens;

@@ -19,7 +19,9 @@ use harw_fsutil::{
     ensure_owned_directory, ensure_private_regular, open_beneath, open_nofollow,
 };
 use harw_job_store::StoreError;
-use harw_plan::{FilePlanStore, Plan, PlanId, PlanNodeKind, PlanNodeStatus, RevisionId, TaskId};
+use harw_plan::{
+    FilePlanStore, Plan, PlanId, PlanNodeKind, PlanNodeStatus, PlanToolConfig, RevisionId, TaskId,
+};
 use harw_plan_bridge::team_contribution::{
     ApprovedArtifact, ApprovedArtifactReader, ArtifactRead, ContributionReceipt,
     ContributionRequest, ContributionStatus, MAX_ARTIFACT_BYTES, PeerReadGrant, TeamAuthority,
@@ -47,6 +49,7 @@ pub(crate) mod contribution;
 pub(crate) mod groups;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod peer;
+mod planning;
 
 #[derive(Args, Debug)]
 pub struct UiaTeamArgs {
@@ -66,6 +69,8 @@ enum TeamCommand {
     Group(groups::GroupArgs),
     /// Release team management to this enrolled device, or withdraw it.
     Share(groups::ShareArgs),
+    /// Suggest, approve and prove the steps of a team's shared plan.
+    Plan(planning::PlanArgs),
     /// Authorize, revise or revoke one exact read-only contribution.
     ///
     /// With `work` terms the recipient's own model may analyse or review the
@@ -197,7 +202,7 @@ impl TeamOperation {
             TeamCommand::Receipt { spec } => Self::Receipt(read_spec(&spec)?),
             #[cfg(feature = "onion-internal-probe")]
             TeamCommand::Peer(_) => return Err("Peer work requires its own admission.".into()),
-            TeamCommand::Group(_) | TeamCommand::Share(_) => {
+            TeamCommand::Group(_) | TeamCommand::Share(_) | TeamCommand::Plan(_) => {
                 return Err("Team management is not a contribution.".into());
             }
             TeamCommand::Work { .. } => {
@@ -239,7 +244,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
     }
     let device =
         DeviceId::try_from_str(&args.device).map_err(|_| "Invalid enrolled owner device.")?;
-    let command = match args.command {
+    let (mut operation, worker_spec) = match args.command {
         #[cfg(feature = "onion-internal-probe")]
         TeamCommand::Peer(command) => {
             return peer::execute(global, &home, &profile, &device, command);
@@ -249,6 +254,13 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
         }
         TeamCommand::Share(command) => {
             return groups::share(global, &home, &profile, &device, command);
+        }
+        // An approved step continues below exactly like `contribute`.
+        TeamCommand::Plan(command) => {
+            match planning::execute(global, &home, &profile, &device, command)? {
+                Some(request) => (TeamOperation::Contribute(request, None), None),
+                None => return Ok(()),
+            }
         }
         TeamCommand::Work {
             instance,
@@ -264,13 +276,14 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
             };
             return contribution::execute(&home, &profile, &device, &selected);
         }
-        command => command,
+        command => {
+            let worker_spec = match &command {
+                TeamCommand::Contribute { spec } => Some(spec.clone()),
+                _ => None,
+            };
+            (TeamOperation::from_args(command)?, worker_spec)
+        }
     };
-    let worker_spec = match &command {
-        TeamCommand::Contribute { spec } => Some(spec.clone()),
-        _ => None,
-    };
-    let mut operation = TeamOperation::from_args(command)?;
     let selection = operation.selection();
     let plans = open_team_plan(&home, &profile, &selection.project)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -300,7 +313,8 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
         if recipient.record().model_route.is_none() {
             return Err("The recipient has no model of its own for this work.".into());
         }
-        *limit = groups::team_limit(&issuer, &request.team_id).map_err(|error| error.to_string())?;
+        *limit =
+            groups::team_limit(&issuer, &request.team_id).map_err(|error| error.to_string())?;
     }
     let records = RecordStore::new(&issuer.remote_dir().join("host"));
     let authority = LocalOwner {
@@ -416,6 +430,17 @@ fn open_plan_at(
     root: &Path,
     required_project: &str,
 ) -> Result<FilePlanStore, String> {
+    let (path, config) = plan_location(home, profile, root, required_project)?;
+    FilePlanStore::with_config(&path, config).map_err(|error| error.to_string())
+}
+
+/// Where [`open_plan_at`] finds the plans. It opens and locks nothing.
+fn plan_location(
+    home: &Path,
+    profile: &str,
+    root: &Path,
+    required_project: &str,
+) -> Result<(PathBuf, PlanToolConfig), String> {
     let project =
         harw_home::project::discover_project(root, &[]).map_err(|error| error.to_string())?;
     let project_key = harw_home::project::project_key(&project.root);
@@ -437,7 +462,7 @@ fn open_plan_at(
     if !plan_config.persist || !plan_path.is_dir() {
         return Err("The current project has no durable team plan store.".into());
     }
-    FilePlanStore::with_config(&plan_path, plan_config).map_err(|error| error.to_string())
+    Ok((plan_path, plan_config))
 }
 
 struct LocalOwner<'a> {
@@ -1225,8 +1250,8 @@ mod tests {
             assert!(storage.store.work_id(&request)?.is_none());
             let source = temp.path().join("note");
             fs::write(&source, note)?;
-            let published = perform(&TeamOperation::Publish(grant.clone(), source))?
-                .ok_or("published note")?;
+            let published =
+                perform(&TeamOperation::Publish(grant.clone(), source))?.ok_or("published note")?;
             assert_eq!(
                 published["digest"],
                 json!(ContentDigest::of(note.as_bytes()))
@@ -1242,7 +1267,10 @@ mod tests {
         open.set(true);
         let admitted = perform(&contribute)?.ok_or("admitted review")?;
         assert_eq!(admitted["status"]["state"], "admitted");
-        assert_eq!((&admitted["result"], &admitted["tokens"]), (&Value::Null, &json!(0)));
+        assert_eq!(
+            (&admitted["result"], &admitted["tokens"]),
+            (&Value::Null, &json!(0))
+        );
         assert!(matches!(
             perform(&TeamOperation::Run(request)),
             Err(TeamError::Denied)
@@ -1377,7 +1405,10 @@ mod tests {
         else {
             return Err("wrong team action".into());
         };
-        assert_eq!((instance.as_str(), team.as_str()), ("first-assistant", "review"));
+        assert_eq!(
+            (instance.as_str(), team.as_str()),
+            ("first-assistant", "review")
+        );
         assert_eq!(contribution, request.handle()?.to_string());
         assert!(
             TeamOperation::from_args(TeamCommand::Work {

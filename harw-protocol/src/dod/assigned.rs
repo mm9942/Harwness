@@ -183,11 +183,13 @@ impl Snapshot {
             defense_audit_unreadable: false,
             verified_empty: false,
             owner_status: None,
+            dispatcher: None,
             findings: Vec::new(),
             verdicts: None,
             feed_head: None,
             feed: None,
             inbox: None,
+            history: None,
         }
     }
 
@@ -238,6 +240,7 @@ impl Snapshot {
                     record_digest: row.record_digest,
                     containment: None,
                     attribution: None,
+                    origin: None,
                 })
             })
             .collect();

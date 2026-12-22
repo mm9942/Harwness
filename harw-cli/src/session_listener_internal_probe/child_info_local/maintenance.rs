@@ -53,6 +53,27 @@ pub(super) fn pin_pair(
         .map_err(|_| DENIED.into())
 }
 
+/// `path` is the current grant file, because it selects the approval history.
+/// Returns the retained time at which the current pair replaced the previous.
+#[cfg(feature = "onion-child-info-broker")]
+pub(super) fn pin_replaced(
+    path: &Path,
+    current: (&Grant, &RecipientKeys),
+    previous: (&Grant, &RecipientKeys),
+) -> Result<(EndpointApprovalPin, std::num::NonZeroU64), String> {
+    let pair = |(grant, keys): (&Grant, &RecipientKeys)| {
+        verified(
+            grant,
+            &keys.issuer,
+            &keys.sender_credential,
+            &keys.recipient_credential,
+        )
+    };
+    ChildInfoJournal::Recipient
+        .pin_replaced(path, &pair(current)?, &pair(previous)?)
+        .map_err(|_| DENIED.into())
+}
+
 pub(crate) fn recipient_journal(path: &Path, operation: &Operation) -> Result<Value, String> {
     let directory = path.parent().ok_or(DENIED)?;
     let owner = directory_identity(directory)?;

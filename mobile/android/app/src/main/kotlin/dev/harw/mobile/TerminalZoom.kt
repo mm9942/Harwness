@@ -82,7 +82,7 @@ internal class TerminalPinch(private val initialPercent: Int) {
 
     fun update(factor: Float): Int {
         if (factor.isFinite() && factor > 0f) {
-            scale = (scale / factor).coerceIn(TerminalMinZoom.toFloat(), TerminalMaxZoom.toFloat())
+            scale = (scale * factor).coerceIn(TerminalMinZoom.toFloat(), TerminalMaxZoom.toFloat())
         }
         return percent
     }
@@ -192,6 +192,7 @@ internal class TerminalScrollDrag(initialViewport: TerminalScrollViewport?) {
     private var horizontalDisplacement = 0f
     private var vertical: Boolean? = null
     val dragging: Boolean get() = vertical != null
+    val verticalDrag: Boolean get() = vertical == true
 
     fun move(current: TerminalScrollViewport?, delta: Float, touchSlop: Float, horizontalDelta: Float = 0f): Int {
         if (current != viewport || current == null) {
@@ -253,6 +254,13 @@ internal fun terminalZoomBadge(preview: Int, displayed: Int, pinching: Boolean, 
         refused -> TerminalZoomBadge(displayed, TerminalZoomBadge.Phase.Retained)
         else -> TerminalZoomBadge(preview, TerminalZoomBadge.Phase.Requested)
     }
+
+/** Local scale of the current text until the host confirms the grid for a new zoom. */
+internal fun terminalPreviewScale(badge: TerminalZoomBadge?, displayed: Int): Float = when (badge?.phase) {
+    TerminalZoomBadge.Phase.Preview, TerminalZoomBadge.Phase.Requested ->
+        if (displayed > 0) badge.percent.toFloat() / displayed else 1f
+    TerminalZoomBadge.Phase.Displayed, TerminalZoomBadge.Phase.Retained, null -> 1f
+}
 
 internal data class PendingTerminalResize(val request: ULong, val intent: TerminalResize) {
     fun completion(request: ULong, grid: TerminalGrid, accepted: Boolean?): TerminalResizeCompletion? {

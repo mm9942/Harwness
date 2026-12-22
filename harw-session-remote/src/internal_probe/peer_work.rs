@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use harw_node_transport::{LocalNode, full_body, node_key_fingerprint};
 use harw_onion::IsolationScope;
-use harw_protocol::internal_probe::peer_work::{Command, MAX_FRAME, MEDIA_TYPE, PATH, Receipt};
+use harw_protocol::internal_probe::peer_work::{CAPABILITY_HEADER, Command, PATH, Receipt};
 use http::{HeaderValue, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
 
@@ -27,17 +27,19 @@ pub async fn deliver_peer_work(
     current: impl Fn() -> bool,
 ) -> Result<Receipt, InternalProbeError> {
     use InternalProbeError::{Authentication, Cancelled, Configuration, Response, Timeout};
+    let wire = command.wire();
     let key = node_key_fingerprint(&local.identity.public_key).ok_or(Configuration)?;
     if local.node_id() == &target.node
         || key == target.fingerprint
         || timeout.is_zero()
         || timeout > Duration::from_secs(120)
         || !current()
+        || !command.valid()
     {
         return Err(Configuration);
     }
     let frame = serde_json::to_vec(command).map_err(|_| Configuration)?;
-    if frame.len() > MAX_FRAME {
+    if frame.len() > wire.max_command() {
         return Err(Configuration);
     }
     let mut label = Vec::from(b"harw.agent-internal.peer-work/v1\0".as_slice());
@@ -49,7 +51,7 @@ pub async fn deliver_peer_work(
     let scope = IsolationScope::from_label(&label).map_err(|_| Configuration)?;
     let request = Request::post(PATH)
         .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, MEDIA_TYPE)
+        .header(header::CONTENT_TYPE, wire.media_type())
         .body(full_body(frame))
         .map_err(|_| Configuration)?;
     tokio::select! {
@@ -58,8 +60,7 @@ pub async fn deliver_peer_work(
         result = tokio::time::timeout(timeout, async {
             let io = dialer.dial(target.locator.locator(), scope, timeout).await?;
             let mut transport = authenticate_transport(io, target, local).await?;
-            use harw_protocol::internal_probe::peer_work::{CAPABILITY, CAPABILITY_HEADER};
-            negotiate_probe(&mut transport, target, Some((CAPABILITY_HEADER, CAPABILITY))).await?;
+            negotiate_probe(&mut transport, target, Some((CAPABILITY_HEADER, wire.capability()))).await?;
             if crate::conn::verified_node_key(&transport, &target.node) != Some(target.fingerprint)
                 || !current() || cancellation.is_cancelled()
             {
@@ -67,13 +68,13 @@ pub async fn deliver_peer_work(
             }
             let response = transport.send_request(request).await.map_err(|_| Response)?;
             if response.status() != StatusCode::OK
-                || response.headers().get(header::CONTENT_TYPE) != Some(&HeaderValue::from_static(MEDIA_TYPE))
+                || response.headers().get(header::CONTENT_TYPE) != Some(&HeaderValue::from_static(wire.media_type()))
                 || response.headers().get_all(header::CONTENT_TYPE).iter().count() != 1
                 || response.headers().contains_key(header::CONTENT_ENCODING)
             {
                 return Err(Response);
             }
-            let body = Limited::new(response.into_body(), MAX_FRAME).collect().await.map_err(|_| Response)?;
+            let body = Limited::new(response.into_body(), wire.max_receipt()).collect().await.map_err(|_| Response)?;
             if body.trailers().is_some() || !current() {
                 return Err(Response);
             }

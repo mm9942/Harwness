@@ -38,9 +38,45 @@ import uniffi.harw_mobile_ffi.ServerProfile
 
 private const val TerminalInputNoticeMillis = 3_000L
 private const val TerminalResizeAdmissionMillis = 2_000L
+private const val TerminalTextPageRows = 64u
 
 internal fun terminalResumeRetryDelay(attempt: Int): Long? =
     if (attempt in 0 until 4) 250L shl attempt else null
+
+/**
+ * Unique identities for the next screen: typing updates a row in place, scrolling moves rows.
+ * Each step runs over all rows before the next one, so an unchanged row never loses its identity.
+ */
+internal fun terminalRowIds(
+    rows: List<MobileTerminalRow>,
+    previousRows: List<MobileTerminalRow>,
+    previousIds: List<Int>,
+): List<Int> {
+    val ids = arrayOfNulls<Int>(rows.size)
+    val unused = BooleanArray(previousIds.size) { true }
+    val shared = minOf(rows.size, previousIds.size)
+    fun take(index: Int, previous: Int) {
+        ids[index] = previousIds[previous]
+        unused[previous] = false
+    }
+    for (index in 0 until shared) if (rows[index] == previousRows[index]) take(index, index)
+    val moved = HashMap<MobileTerminalRow, ArrayDeque<Int>>()
+    for (previous in unused.indices) {
+        if (unused[previous]) moved.getOrPut(previousRows[previous]) { ArrayDeque() }.addLast(previous)
+    }
+    for (index in rows.indices) {
+        if (ids[index] == null) moved[rows[index]]?.removeFirstOrNull()?.let { take(index, it) }
+    }
+    for (index in 0 until shared) if (ids[index] == null && unused[index]) take(index, index)
+    var spare = 0
+    var next = (previousIds.maxOrNull() ?: -1) + 1
+    return List(rows.size) { index ->
+        ids[index] ?: run {
+            while (spare < unused.size && !unused[spare]) spare++
+            if (spare < unused.size) previousIds[spare++] else next++
+        }
+    }
+}
 
 private fun MobileTerminalStatus.terminalTarget() = RemoteTerminalVisit.TerminalTarget(
     nodeId, account, profile, terminalId, requestId, writerEpoch,
@@ -153,23 +189,38 @@ internal class RemoteTerminalVisit(
         val grid = TerminalGrid(receipt.rows, receipt.cols)
     }
     class Choice internal constructor(internal val source: Source, internal val native: MobileTerminalChoice, val status: MobileTerminalStatus)
-    class Screen(
+    class Screen private constructor(
         val rows: List<MobileTerminalRow>,
         val scrollback: UShort,
         val displayEpoch: ULong,
+        /** Presentation identity of each row. A row keeps it when output scrolls it to another index. */
+        val rowIds: List<Int>,
     ) {
+        constructor(rows: List<MobileTerminalRow>, scrollback: UShort, displayEpoch: ULong) :
+            this(rows, scrollback, displayEpoch, List(rows.size) { it })
+
         companion object {
             fun applyUpdate(update: MobileTerminalScreenUpdate, previous: Screen?): Screen {
+                // A scrolled screen repeats rows that are already laid out. Keep their instances.
+                val known = previous?.takeIf { update.changed.size > 1 }?.rows?.associateBy { it }.orEmpty()
+                fun kept(row: MobileTerminalRow) = known[row] ?: row
                 val rows = when {
-                    update.replace -> update.changed.map { it.row }
+                    update.replace -> update.changed.map { kept(it.row) }
                     update.changed.isEmpty() -> checkNotNull(previous).rows
                     else -> checkNotNull(previous).rows.toMutableList().apply {
-                        for (change in update.changed) this[change.index.toInt()] = change.row
+                        for (change in update.changed) this[change.index.toInt()] = kept(change.row)
                     }
                 }
                 return if (previous != null && previous.rows === rows && previous.scrollback == update.scrollback &&
                     previous.displayEpoch == update.displayEpoch
-                ) previous else Screen(rows, update.scrollback, update.displayEpoch)
+                ) previous else Screen(
+                    rows, update.scrollback, update.displayEpoch,
+                    when {
+                        previous == null -> List(rows.size) { it }
+                        previous.rows === rows -> previous.rowIds
+                        else -> terminalRowIds(rows, previous.rows, previous.rowIds)
+                    },
+                )
             }
         }
     }
@@ -1082,9 +1133,42 @@ internal class RemoteTerminalVisit(
     fun canRead(tab: Tab): Boolean =
         visible() && active === tab && live(tab.source) && tab.window?.canReadScreen() == true
 
-    fun canReadSelection(ticket: RemoteTerminalInputGate.Ticket<Tab>?, screen: Screen): Boolean =
-        ticket != null && permits(ticket) &&
-            ticket.window.window?.canReadSelection(screen.displayEpoch) == true
+    fun canSelectText(ticket: RemoteTerminalInputGate.Ticket<Tab>?): Boolean =
+        ticket != null && permits(ticket) && ticket.window.window?.canReadScreen() == true
+
+    /** Copies the retained text once. Null if the terminal closed or its text changed owner meanwhile. */
+    suspend fun readText(ticket: RemoteTerminalInputGate.Ticket<Tab>): TerminalFrozenText? {
+        val tab = ticket.window
+        val window = tab.window ?: return null
+        if (!canSelectText(ticket)) return null
+        val text = withContext(Dispatchers.Default) {
+            var frozen: ULong? = null
+            try {
+                readTerminalText { from, snapshot ->
+                    window.terminalText(from, TerminalTextPageRows, snapshot)?.also {
+                        if (snapshot == null) frozen = it.epoch
+                    }
+                }
+            } catch (error: CancellationException) {
+                // A subclass of the exception below.
+                throw error
+            } catch (_: IllegalStateException) {
+                // The native window was closed in parallel.
+                null
+            } finally {
+                try {
+                    frozen?.let(window::releaseTerminalText)
+                } catch (_: IllegalStateException) {
+                    // Closing the window already dropped the frozen text.
+                }
+            }
+        }
+        return text?.takeIf { tab.window === window && canSelectText(ticket) }
+    }
+
+    fun reportSelectionUnavailable(ticket: RemoteTerminalInputGate.Ticket<Tab>) {
+        reportInputRejection(ticket, R.string.terminal_selection_unavailable)
+    }
 
     fun copyText(tab: Tab): String? {
         val screen = tab.screen ?: return null

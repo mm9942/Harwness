@@ -1,16 +1,23 @@
-//! Canonical, owner-scoped assistant notes.
+//! Canonical, owner-scoped assistant notes and the research topics beside them.
 //!
 //! The authenticated host supplies the scope and the encrypted atomic
 //! transaction. In particular there is no string-to-assistant conversion in
 //! the legacy Markdown scope parser. The global knowledge index, Dream and
 //! session pruning therefore never see these items. IDs are data, never paths.
-//! A note cannot authorize a trigger, memory promotion or a tool call.
+//! Neither a note nor a topic can authorize a trigger, memory promotion or a
+//! tool call.
 
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{KnowledgeError, KnowledgeResult, MAX_NOTE_BYTES, invalid_input};
+use super::{
+    KnowledgeError, KnowledgeResult, MAX_NOTE_BYTES, invalid_input,
+    topic::{
+        Availability, HypothesisUpdate, ResearchTopic, TopicChange, TopicReceipt, TopicRefusal,
+        TopicState, Topics,
+    },
+};
 
 const MAX_NOTES: usize = 512;
 const MAX_REVISIONS: usize = 128;
@@ -135,11 +142,16 @@ pub struct NoteReceipt {
     pub deleted: bool,
 }
 
+/// Everything the owner keeps for one assistant, bound to its scope and
+/// committed together.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Notebook {
     scope: AssistantScope,
     notes: Vec<Note>,
+    /// Omitted while empty, so that older notebooks load unchanged.
+    #[serde(default, skip_serializing_if = "Topics::is_empty")]
+    topics: Topics,
 }
 
 impl Notebook {
@@ -148,6 +160,7 @@ impl Notebook {
         Self {
             scope,
             notes: Vec::new(),
+            topics: Topics::default(),
         }
     }
 
@@ -322,6 +335,54 @@ impl Notebook {
             current_revision: revision,
             deleted: note.current.content.is_none(),
         })
+    }
+
+    #[must_use]
+    pub fn topics(&self) -> &Topics {
+        &self.topics
+    }
+
+    /// Apply one owner change to a research topic. A replay has no effect.
+    pub fn change_topic(
+        &mut self,
+        id: &WorkId,
+        expected: u64,
+        change: TopicChange,
+        now: Timestamp,
+    ) -> Result<TopicReceipt, TopicRefusal> {
+        self.topics.apply(self.scope, id, expected, change, now)
+    }
+
+    /// The topic for a run that was approved on its own. A paused or closed
+    /// topic supplies nothing, and a topic never starts or permits a run.
+    #[must_use]
+    pub fn topic_for_run(&self, id: &WorkId) -> Option<&ResearchTopic> {
+        self.topics
+            .get(id)
+            .filter(|topic| topic.state == TopicState::Active)
+    }
+
+    /// Record a status change suggested by the assistant. The status itself
+    /// changes only by an owner review.
+    pub fn propose_update(
+        &mut self,
+        topic: &WorkId,
+        expected: u64,
+        update: HypothesisUpdate,
+        now: Timestamp,
+    ) -> Result<TopicReceipt, TopicRefusal> {
+        self.topics
+            .propose(self.scope, topic, expected, update, now)
+    }
+
+    /// Follow withdrawn and removed runs, given by schedule and run ID. The
+    /// host calls this before every commit.
+    pub fn settle_topic_evidence(
+        &mut self,
+        now: Timestamp,
+        state: impl Fn(&WorkId, &WorkId) -> Availability,
+    ) {
+        self.topics.settle(now, state);
     }
 }
 

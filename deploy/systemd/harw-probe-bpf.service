@@ -6,9 +6,10 @@
 # Capability decision (H10): CAP_BPF alone is not enough. The real loader
 # (harw-dod/crates/harw-dod-bpf/src/real.rs, has_attach_capabilities) refuses to
 # attach unless BOTH CAP_BPF and CAP_PERFMON are effective: the programs are
-# attached as sched tracepoints (perf_event_open) and FEntry/KProbe hooks,
-# which the kernel gates on CAP_PERFMON since 5.8. No CAP_SYS_ADMIN fallback,
-# no file capabilities.
+# BTF tracepoints and FEntry hooks, both attached through bpf(2)
+# (BPF_RAW_TRACEPOINT_OPEN), which the kernel gates on CAP_PERFMON since 5.8.
+# No trace directory is needed. No CAP_SYS_ADMIN fallback, no file
+# capabilities.
 #
 # Landlock: hard start failure without full enforcement
 # (harw-probe-bpf/src/landlock.rs). The binary connects to the sentinel
@@ -30,6 +31,12 @@
 # restarts it. The development-only flag --dev-allow-missing-bpf (degrade
 # instead of refusing; it requires --bpf-manifest and still verifies every
 # object that resolves) is never set here.
+#
+# Status 69 (EX_UNAVAILABLE) is the other start failure that is not retried: a
+# verified object cannot be loaded or attached on this kernel for a reason that
+# does not change on its own. The selected sensors are reported as
+# SensorDegraded first. A passing reason (for example out of memory) exits with
+# status 1 and is retried.
 #
 # Rollout: manifests written before PL-100 Phase 4 are not valid TOML (the BTF
 # digest line contained a newline), so this unit refuses to start with them.
@@ -59,6 +66,9 @@ Restart=on-failure
 RestartSec=5
 # 78 = EX_CONFIG: BPF object manifest refusal (see header), never retried.
 RestartPreventExitStatus=78
+# 69 = EX_UNAVAILABLE: a verified BPF object cannot be loaded or attached on
+# this kernel, never retried. systemd merges both lines.
+RestartPreventExitStatus=69
 # At most 300 journal lines per 10 minutes: five full starts stay readable.
 LogRateLimitIntervalSec=600
 LogRateLimitBurst=300
@@ -66,14 +76,14 @@ LogRateLimitBurst=300
 # -- Hardening --
 NoNewPrivileges=yes
 ProtectSystem=strict
-# Reads only the config, the BPF objects and their manifest, BTF and tracefs
+# Reads only the config, the BPF objects and their manifest, and BTF
 # -- no writes. A connect() to the sentinel socket needs no writable mount.
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-# /sys/kernel/tracing and /sys/kernel/btf stay readable (read-only).
+# /sys/kernel/btf stays readable (read-only).
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 # The profile resolves cgroup ids under /sys/fs/cgroup read-only.
@@ -81,8 +91,8 @@ ProtectClock=yes
 ProtectHostname=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX
-# Push-only over one SOCK_SEQPACKET socket. Tracepoint/FEntry attachment
-# uses bpf(2)/perf_event_open(2), not netlink.
+# Push-only over one SOCK_SEQPACKET socket. BTF tracepoint and FEntry
+# attachment uses bpf(2), not netlink.
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes

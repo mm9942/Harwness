@@ -105,7 +105,7 @@ fn log_step(condition: &'static str) -> LogStep {
 /// new kind of failure is not hidden by an old one.
 fn internal_cause(error: &NetsecError) -> &'static str {
     match error {
-        NetsecError::Io { context, .. } => *context,
+        NetsecError::Io { context, .. } => context,
         NetsecError::StoreCorrupt { .. } => "store_corrupt",
         NetsecError::StoreTooLarge { .. } => "store_too_large",
         NetsecError::StoreLocked { .. } => "store_locked",

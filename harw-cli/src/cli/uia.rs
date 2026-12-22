@@ -9,6 +9,24 @@ fn context_session_id(id: &str) -> Result<String, String> {
         .ok_or_else(|| "Ungültige Sitzungskennung.".to_owned())
 }
 
+/// Liest eine Freigabedauer wie `12h` oder `30d` als Sekunden.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn parse_grant_duration(value: &str) -> Result<u32, String> {
+    use harw_protocol::device_access::{MAX_TERM_SECS, MIN_TERM_SECS};
+
+    let (count, unit) = match (value.strip_suffix('h'), value.strip_suffix('d')) {
+        (Some(count), _) => (count, 3600),
+        (_, Some(count)) => (count, 86_400),
+        _ => ("", 0),
+    };
+    Some(count)
+        .filter(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|count| count.parse::<u32>().ok())
+        .and_then(|count| count.checked_mul(unit))
+        .filter(|seconds| (MIN_TERM_SECS..=MAX_TERM_SECS).contains(seconds))
+        .ok_or_else(|| "Gib eine Dauer von 1h bis 366d an, zum Beispiel 12h oder 30d.".to_owned())
+}
+
 /// Aktionen des `harw uia`-Subcommands.
 #[derive(Debug, Subcommand)]
 pub enum UiaAction {
@@ -129,6 +147,9 @@ pub enum UiaAction {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Erlaubt einem Owner-Gerät das Anlegen und Stilllegen eigener UIAs oder widerruft es.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Provisioning(crate::personal_uia_provision::access::Args),
     /// Erteilt einem ausgewählten Gerät eine widerrufbare Personal-UIA-Freigabe.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     GrantPersonal {
@@ -137,17 +158,28 @@ pub enum UiaAction {
         /// Exakte Personal-UIA-Instanz-ID bei mehreren Instanzen.
         #[arg(long)]
         instance: Option<String>,
-        /// Ende der Freigabe als RFC-3339-Zeitstempel für Geräte, die keine
-        /// Owner-Geräte sind. Die Dauer legt der Owner fest. Für ein Owner-Gerät gilt
-        /// die Freigabe ohne diese Angabe bis zum Widerruf.
+        /// Ende der Freigabe als RFC-3339-Zeitstempel, höchstens 366 Tage voraus. Nur
+        /// für Geräte, die keine Owner-Geräte sind. Ohne Angabe gilt für sie die
+        /// Standarddauer ihrer Rolle, für ein Owner-Gerät immer bis zum Widerruf.
         #[arg(
             long,
-            required_unless_present_any = ["until_revoked", "instance"],
+            required_unless_present_any = ["until_revoked", "instance", "duration"],
             conflicts_with = "until_revoked"
         )]
         expires_at: Option<String>,
-        /// Erteilt einem Owner-Gerät alle gewählten Rechte bis zum Widerruf. Das ist
-        /// die Vorgabe ohne --expires-at.
+        /// Dauer der Freigabe von 1h bis 366d, zum Beispiel 12h, 7d oder 30d. Nur für
+        /// Geräte, die keine Owner-Geräte sind. Die Vorschau nennt den genauen
+        /// Zeitpunkt und den Befehl zum Bestätigen.
+        #[arg(
+            long = "for",
+            value_name = "DAUER",
+            value_parser = parse_grant_duration,
+            conflicts_with_all = ["expires_at", "until_revoked", "allow_manage_devices"]
+        )]
+        duration: Option<u32>,
+        /// Erteilt alle gewählten Rechte bis zum Widerruf. Für ein Owner-Gerät ist das
+        /// die Vorgabe. Für ein anderes Gerät ist es eine ausdrückliche Entscheidung,
+        /// und die Freigabe ruht, sobald sich seine Rolle ändert.
         #[arg(long, requires = "instance")]
         until_revoked: bool,
         /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
@@ -233,6 +265,7 @@ impl UiaAction {
             | Self::Avatar(_)
             | Self::WebLogin { .. }
             | Self::ProvisionPersonal { .. }
+            | Self::Provisioning(_)
             | Self::Capabilities { .. }
             | Self::Work { .. }
             | Self::Workbench { .. }
@@ -460,6 +493,68 @@ mod tests {
                 let args = exact.clone().chain(lifetime.iter().copied());
                 assert!(Cli::try_parse_from(args.chain(incomplete.iter().copied())).is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_duration_is_bounded_and_replaces_every_other_end() -> TestResult {
+        let base = ["harw", "uia", "grant-personal", "--device", "phone"];
+        let day = 86_400;
+        for (text, seconds) in [
+            ("1h", 3600),
+            ("12h", 12 * 3600),
+            ("7d", 7 * day),
+            ("30d", 30 * day),
+            ("366d", 366 * day),
+        ] {
+            // Like an absolute end, a duration needs no exact instance.
+            let cli = Cli::try_parse_from(base.into_iter().chain(["--for", text]))
+                .map_err(ctx("grant duration"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::GrantPersonal {
+                        expires_at: None,
+                        duration: Some(parsed),
+                        until_revoked: false,
+                        ..
+                    }
+                }) if parsed == seconds
+            ));
+        }
+        for invalid in [
+            "0h",
+            "59m",
+            "367d",
+            "8785h",
+            "99999999999d",
+            "4294967295d",
+            "+5h",
+            "-1d",
+            "h",
+            "",
+            "30",
+        ] {
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(["--for", invalid])).is_err(),
+                "{invalid}"
+            );
+        }
+        let exact = base
+            .into_iter()
+            .chain(["--instance", "studio", "--for", "7d"]);
+        Cli::try_parse_from(exact.clone()).map_err(ctx("duration with an instance"))?;
+        for conflict in [
+            &["--until-revoked"][..],
+            &["--expires-at", "2027-01-01T10:00:00Z"],
+            &[
+                "--allow-manage-devices",
+                "--read-conversation",
+                "--send-messages",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(exact.clone().chain(conflict.iter().copied())).is_err());
         }
         Ok(())
     }

@@ -137,6 +137,8 @@ class Fixture:
                         trampoline=BIN / "harw-job-exec")
         if self.terminal:
             profile.update(id=self.profile, account="pr180work")
+            # Below the default, so this also proves that an explicit value wins.
+            self.gateway.update(limits=dict(sessions_per_device=2))
             launcher.update(account="pr180work", program="/usr/bin/bash",
                             args=["-c", TERMINAL], probe_args=["-c", "exit 0"])
         else:

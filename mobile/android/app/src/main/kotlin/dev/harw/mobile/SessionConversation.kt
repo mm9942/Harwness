@@ -27,6 +27,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -271,10 +273,18 @@ internal fun SessionConversation(
     val approvalPending = SessionAction(sessionId, SessionActionKind.Decide) in state.pendingActions
     val interruptPending = SessionAction(sessionId, SessionActionKind.Interrupt) in state.pendingActions
     val sendPending = SessionAction(sessionId, SessionActionKind.Send) in state.pendingActions
-    // Ein veralteter Gateway-Halter bei ruhender Session zaehlt nicht (Holder-Frame kam nicht an).
-    val holder = view?.holder?.takeUnless {
-        it.kind == MobileHolderKind.GATEWAY && turnId == null && session?.state == MobileSessionState.IDLE
+    val holder = blockingHolder(view?.holder, turnRunning = turnId != null)
+    val followUpViews by connection.followUps.views.collectAsState()
+    val followUpKey = FollowUpKey.of(fileSlot)
+    val followUp = followUpKey?.let { followUpViews[it] }
+    // A reset drops the view, so the queue is read again when the chat comes back.
+    LaunchedEffect(connection, fileSlot, active, followUp?.loaded) {
+        if (active && followUp?.loaded != true) connection.followUps.open(fileSlot)
     }
+    val queueReady = followUpKey == null || followUp?.loaded == true
+    val replyPending = turnId != null || sendPending || followUp?.awaiting != null ||
+        followUp?.queue?.items?.isNotEmpty() == true
+    val stopping = turnId != null && (view?.stoppingTurnId == turnId || interruptPending)
     val access = conversationAccess(
         active = active,
         canSubmit = snapshot?.canSubmit == true,
@@ -877,7 +887,9 @@ internal fun SessionConversation(
                 val at = all.withIndex().singleOrNull { it.value.id == entryId }
                     ?.takeIf { it.value.kind == TranscriptKind.USER }?.index
                 val currentHead = snapshot?.head
-                if (!rewindAvailable || !isDurableRewriteItemId(entryId) || at == null) {
+                if (replyRunning || replyPending) {
+                    forkError(ctx.getString(R.string.follow_up_rewrite_wait))
+                } else if (!rewindAvailable || !isDurableRewriteItemId(entryId) || at == null) {
                     forkError(ctx.getString(R.string.chat_fork_identify))
                 } else if (generation != null && currentHead != null) {
                     val anchor = ChatVersions.anchorOf(all, at)
@@ -1049,7 +1061,10 @@ internal fun SessionConversation(
                     onChooseModel = if (chooseModel) pickers::openModel else null,
                 )
             }
-            val sentImages = window.sentImages[fileSlot]
+            // Messages from the queue were sent by the connection, not by this window.
+            val sentLedger = if (connection.followUps.sentImages[fileSlot] != null) connection.followUps.sentImages
+                else window.sentImages
+            val sentImages = sentLedger[fileSlot]
             val sentOutcome = remember(sentImages, snapshot?.transcript, snapshot?.head) {
                 sentImages?.let { sentImageOutcome(it, snapshot?.transcript.orEmpty(), snapshot?.head) }
             }
@@ -1060,9 +1075,9 @@ internal fun SessionConversation(
             LaunchedEffect(sentImages, sentOutcome, sentSettled) {
                 if (sentImages == null || !sentSettled || window.sessionId != sessionId) return@LaunchedEffect
                 when (sentOutcome) {
-                    SentImageOutcome.Answered -> window.sentImages.forget(fileSlot)
+                    SentImageOutcome.Answered -> sentLedger.forget(fileSlot)
                     SentImageOutcome.Rejected ->
-                        window.restoreSentImages(fileSlot, sentImages, refusalText, asked = false)
+                        window.restoreSentImages(fileSlot, sentImages, refusalText, asked = false, ledger = sentLedger)
                     SentImageOutcome.Waiting, null -> Unit
                 }
             }
@@ -1073,7 +1088,9 @@ internal fun SessionConversation(
             ) {
                 TextButton(
                     enabled = !composerDraft.sending && !composerDraft.uncertain,
-                    onClick = { window.restoreSentImages(fileSlot, sentImages, refusalText, asked = true) },
+                    onClick = {
+                        window.restoreSentImages(fileSlot, sentImages, refusalText, asked = true, ledger = sentLedger)
+                    },
                     modifier = Modifier.padding(horizontal = 10.dp),
                 ) { Text(stringResource(R.string.chat_image_send_restore)) }
             }
@@ -1264,7 +1281,7 @@ internal fun SessionConversation(
                 liveText = snapshot?.liveText?.takeUnless { it.isEmpty() },
                 liveReasoning = snapshot?.liveReasoning?.takeIf { !it.isBlank() },
                 showReasoning = readShowReasoningPref(ctx),
-                replyStatus = replyStatus?.let { stringResource(it) },
+                replyStatus = (if (stopping) R.string.follow_up_stopping else replyStatus)?.let { stringResource(it) },
                 jumpToLatest = transcriptJump,
                 emptyMessage = when {
                     snapshot == null && state.online -> stringResource(R.string.live_chat_opening)
@@ -1276,8 +1293,9 @@ internal fun SessionConversation(
             val head = snapshot?.head
             // Tippen und Bilder anhaengen gehen immer (ausser echt nur lesend); nur Senden wartet.
             val composerEnabled = access != ConversationAccess.Offline && access != ConversationAccess.ReadOnly
+            // Only for the first message of a new chat, which never waits in the queue.
             val sendHead = head?.takeIf {
-                access == ConversationAccess.Writable && turnId == null && !sendPending && !interruptPending
+                access == ConversationAccess.Writable && turnId == null && !sendPending && queueReady
             }
             val sendEnabled = sendHead != null
             val queuedFirst = window.firstMessage(fileSlot)
@@ -1291,6 +1309,9 @@ internal fun SessionConversation(
                 value = state.online && connection.supportsImages()
             }
             val draft = window.draft(fileSlot)
+            // A running reply does not block: the message then waits in the queue.
+            val canSendNow = head != null && access == ConversationAccess.Writable && queueReady &&
+                queuedFirst == null && !draft.sending
             val libraryProfile = state.profile
             val lifecycle = LocalLifecycleOwner.current.lifecycle
             var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState == Lifecycle.State.RESUMED) }
@@ -1403,7 +1424,7 @@ internal fun SessionConversation(
             }
 
             val interrupt = if (active && generation != null && turnId != null &&
-                snapshotCanInterrupt && !interruptPending
+                snapshotCanInterrupt && !stopping
             ) {
                 val action: () -> Unit = {
                     val latest = connection.state.value
@@ -1447,8 +1468,29 @@ internal fun SessionConversation(
             var imageWarning by remember(attachmentIdentity) { mutableStateOf<ChatImageTarget?>(null) }
             var checkingImages by remember(attachmentIdentity) { mutableStateOf(false) }
 
+            /** Decides on the state at this moment; `true` when the message must not be sent directly. */
+            fun queueDraft(): Boolean {
+                val now = connection.state.value
+                val waiting = followUpKey?.let { connection.followUps.views.value[it] }
+                val pending = now.windows[sessionId]?.snapshot?.runningTurnId != null ||
+                    SessionAction(sessionId, SessionActionKind.Send) in now.pendingActions ||
+                    waiting?.awaiting != null || waiting?.queue?.items?.isNotEmpty() == true
+                val refusal = when (composerSend(pending, fileComposer.files.isNotEmpty(), cloudLibraryItem != null)) {
+                    ComposerSend.Direct -> return false
+                    ComposerSend.FilesWait -> R.string.follow_up_files_wait
+                    ComposerSend.LibraryWait -> R.string.follow_up_library_wait
+                    ComposerSend.Queue -> when (window.queueFollowUp(connection, fileSlot)) {
+                        FollowUpAdd.NoText -> R.string.follow_up_needs_text
+                        FollowUpAdd.Full -> R.string.follow_up_full
+                        FollowUpAdd.Added, FollowUpAdd.NotReady -> null
+                    }
+                }
+                if (refusal != null) window.failImage(fileSlot, ctx.getString(refusal))
+                return true
+            }
+
             fun sendDraft(at: SessionCursor) {
-                if (generation != null && currentChatVisible()) {
+                if (generation != null && currentChatVisible() && !queueDraft()) {
                     val picked = cloudLibraryItem
                     if (picked == null) {
                         if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, at)
@@ -1540,9 +1582,27 @@ internal fun SessionConversation(
                     }) else null,
                     onSendAnyway = if (target.canSendAnyway) ({
                         imageWarning = null
-                        if (head != null && sendEnabled && !viewingHistory) sendDraft(head)
+                        if (head != null && canSendNow && !viewingHistory) sendDraft(head)
                     }) else null,
                     onCancel = { imageWarning = null },
+                )
+            }
+            if (followUp != null && (followUp.queue.items.isNotEmpty() || followUp.notice != null)) {
+                FollowUpList(
+                    view = followUp,
+                    active = active,
+                    onEdit = { id, text -> connection.followUps.edit(fileSlot, id, text) },
+                    onRemove = { connection.followUps.remove(fileSlot, it) },
+                    onCheck = { connection.followUps.recheck(fileSlot, it) },
+                    onContinue = {
+                        // The next answer would hide the refusal, so the refused message comes back first.
+                        val refused = sentImages?.takeIf { sentOutcome == SentImageOutcome.Rejected }
+                        if (refused == null || window.restoreSentImages(
+                                fileSlot, refused, refusalText, asked = true, ledger = sentLedger,
+                            )
+                        ) connection.followUps.resume(fileSlot)
+                    },
+                    onDismiss = { connection.followUps.dismissNotice(fileSlot) },
                 )
             }
             PromptComposer(
@@ -1556,11 +1616,15 @@ internal fun SessionConversation(
                         }
                     }
                     if (imageTarget != null) ChatImageTargetLine(imageTarget)
-                    ChatImageUploadProgress(draft.attempt?.id.takeIf { draft.sending && draft.images.isNotEmpty() }) {
+                    val uploading = draft.attempt?.id?.takeIf { draft.sending && draft.images.isNotEmpty() }
+                        ?: followUp?.queue?.items
+                            ?.firstOrNull { it.state == FollowUpState.Sending && it.images.isNotEmpty() }?.id
+                    ChatImageUploadProgress(uploading) {
                         connection.promptImageProgress(it)
                     }
                 },
-                showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
+                showStop = active && turnId != null,
+                stopping = stopping,
                 onInterrupt = interrupt,
                 onAttachImage = if (imagesSupported) ({ image ->
                     if (galleryCurrent()) window.attachImage(fileSlot, image) else DraftImageAdd.Refused
@@ -1571,9 +1635,9 @@ internal fun SessionConversation(
                 onDetachImage = { index -> window.detachImage(fileSlot, index) },
                 onImageError = { message -> window.failImage(fileSlot, message) },
                 enabled = composerEnabled,
-                canSend = sendEnabled && !viewingHistory && !resolvingLibrarySend && !checkingImages &&
+                canSend = canSendNow && !viewingHistory && !resolvingLibrarySend && !checkingImages &&
                     (selectedCloudImage == null || selectedCloudImage.target == cloudLibraryReady),
-                busy = sendPending || resolvingLibrarySend || checkingImages,
+                busy = draft.sending || resolvingLibrarySend || checkingImages,
                 hasDeferredAttachment = selectedCloudImage != null,
                 onEdit = { window.edit(fileSlot, it) },
                 onReview = showCurrentChat,
@@ -2033,9 +2097,13 @@ private fun MessageBlock(
                         Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
                     }
                 }
+                // A reply that starts meanwhile takes the actions away, but never the edited text.
+                var editing by remember(text) { mutableStateOf(false) }
+                var draftText by remember(text) { mutableStateOf(text) }
+                if (user && editing && onEdit == null) {
+                    Text(stringResource(R.string.follow_up_rewrite_wait), style = MaterialTheme.typography.labelSmall)
+                }
                 if (user && (onRegenerate != null || onFork != null || onEdit != null || nav != null)) {
-                    var editing by remember(text) { mutableStateOf(false) }
-                    var draftText by remember(text) { mutableStateOf(text) }
                     if (editing && onEdit != null) {
                         androidx.compose.material3.OutlinedTextField(
                             value = draftText, onValueChange = { draftText = it }, modifier = Modifier.fillMaxWidth(),
@@ -2109,6 +2177,20 @@ internal fun forkText(entries: List<TranscriptEntry>, selected: TranscriptEntry,
     if (context.isEmpty()) return selectedText
     return "[Fortsetzung eines früheren Chats. Der folgende Verlauf ist nur Kontext, beantworte ihn nicht noch einmal.]\n\n" +
         context + "\n\n---\n\n" + selectedText
+}
+
+/** A gateway holder without a running turn is a lost release; terminals, jobs and unknown holders block. */
+internal fun blockingHolder(holder: MobileHolder?, turnRunning: Boolean): MobileHolder? =
+    holder?.takeUnless { it.kind == MobileHolderKind.GATEWAY && !turnRunning }
+
+/** Where a tap on Send leads. Files and Library images can only be sent directly. */
+internal enum class ComposerSend { Direct, Queue, FilesWait, LibraryWait }
+
+internal fun composerSend(replyPending: Boolean, hasFiles: Boolean, hasLibraryImage: Boolean): ComposerSend = when {
+    !replyPending -> ComposerSend.Direct
+    hasFiles -> ComposerSend.FilesWait
+    hasLibraryImage -> ComposerSend.LibraryWait
+    else -> ComposerSend.Queue
 }
 
 /** Was der Nutzer in dieser Unterhaltung gerade darf. */
@@ -2222,6 +2304,7 @@ internal fun PromptComposer(
     hasDeferredAttachment: Boolean = false,
     files: ChatFileComposer? = null,
     showStop: Boolean = false,
+    stopping: Boolean = false,
     onInterrupt: (() -> Unit)? = null,
     onExportTranscript: (() -> Unit)? = null,
     onManagedSlash: ((String) -> Unit)? = null,
@@ -2392,13 +2475,25 @@ internal fun PromptComposer(
                 disabledContainerColor = actionPalette.harwAccentButtonContainer(false),
                 disabledContentColor = actionPalette.harwAccentButtonContent(false),
             )
-            if (showStop) {
-                FilledIconButton(onClick = { onInterrupt?.invoke() }, enabled = onInterrupt != null, colors = actionColors) {
-                    Icon(Icons.Filled.Stop, stringResource(
-                        if (onInterrupt == null) R.string.chat_reply_waiting_stop else R.string.chat_reply_stop,
-                    ))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (showStop) {
+                    FilledIconButton(
+                        onClick = { onInterrupt?.invoke() },
+                        enabled = onInterrupt != null && !stopping,
+                        colors = actionColors,
+                    ) {
+                        if (stopping) {
+                            val label = stringResource(R.string.follow_up_stopping)
+                            CircularProgressIndicator(
+                                Modifier.size(19.dp).semantics { contentDescription = label }, strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(Icons.Filled.Stop, stringResource(
+                                if (onInterrupt == null) R.string.chat_reply_waiting_stop else R.string.chat_reply_stop,
+                            ))
+                        }
+                    }
                 }
-            } else {
                 FilledIconButton(
                     colors = actionColors,
                     onClick = {
@@ -2422,6 +2517,129 @@ internal fun PromptComposer(
                         CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.AutoMirrored.Outlined.Send, stringResource(R.string.personal_uia_submit_send))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Messages that wait for the end of the reply, in their fixed order. */
+@Composable
+private fun FollowUpList(
+    view: FollowUpView,
+    active: Boolean,
+    onEdit: (String, String) -> Boolean,
+    onRemove: (String) -> Unit,
+    onCheck: (String) -> Unit,
+    onContinue: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val items = view.queue.items
+    var editing by remember { mutableStateOf<FollowUp?>(null) }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        view.notice?.let { notice ->
+            StatusMessage(
+                stringResource(when (notice) {
+                    FollowUpNotice.Unreadable -> R.string.follow_up_unreadable
+                    FollowUpNotice.NotSaved -> R.string.follow_up_queue_not_saved
+                    FollowUpNotice.PreviousRejected -> R.string.follow_up_previous_rejected
+                }),
+                error = true,
+            )
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Text(stringResource(R.string.follow_up_dismiss))
+            }
+        }
+        if (items.isNotEmpty()) {
+            Text(stringResource(R.string.follow_up_title, items.size), style = MaterialTheme.typography.labelMedium)
+        }
+        if (items.any { it.state == FollowUpState.Paused }) {
+            Button(onClick = onContinue) { Text(stringResource(R.string.follow_up_continue)) }
+        }
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for (item in items) key(item.id) {
+                FollowUpRow(
+                    item, active, checking = view.checking,
+                    onEdit = { editing = item }, onRemove = { onRemove(item.id) }, onCheck = { onCheck(item.id) },
+                )
+            }
+        }
+    }
+    editing?.let { item ->
+        var text by remember(item.id) { mutableStateOf(item.text) }
+        var late by remember(item.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(stringResource(R.string.follow_up_edit)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = text, onValueChange = { text = it }, maxLines = 8)
+                    // The text stays here, so it can still be copied.
+                    if (late) Text(stringResource(R.string.follow_up_edit_too_late), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = text.isNotBlank(),
+                    onClick = { if (onEdit(item.id, text)) editing = null else late = true },
+                ) { Text(stringResource(R.string.follow_up_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editing = null }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun FollowUpRow(
+    item: FollowUp,
+    active: Boolean,
+    checking: String?,
+    onEdit: () -> Unit,
+    onRemove: () -> Unit,
+    onCheck: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainer) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text(item.text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            if (item.images.isNotEmpty()) {
+                Text(stringResource(R.string.follow_up_images, item.images.size), style = MaterialTheme.typography.labelSmall)
+            }
+            Text(
+                stringResource(when (item.state) {
+                    FollowUpState.Waiting -> R.string.follow_up_waiting
+                    FollowUpState.Paused -> R.string.follow_up_paused
+                    FollowUpState.Sending -> R.string.follow_up_sending
+                    FollowUpState.Uncertain -> R.string.follow_up_uncertain
+                }),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+            )
+            item.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
+            when (item.state) {
+                FollowUpState.Waiting, FollowUpState.Paused -> Row {
+                    TextButton(onClick = onEdit) { Text(stringResource(R.string.follow_up_edit)) }
+                    TextButton(onClick = onRemove) { Text(stringResource(R.string.follow_up_remove)) }
+                }
+                FollowUpState.Sending -> Unit
+                FollowUpState.Uncertain -> {
+                    Text(stringResource(R.string.follow_up_check_hint), style = MaterialTheme.typography.bodySmall)
+                    FlowRow {
+                        TextButton(onClick = onCheck, enabled = active && checking == null) {
+                            Text(stringResource(R.string.follow_up_check))
+                        }
+                        TextButton(onClick = onRemove, enabled = checking != item.id) {
+                            Text(stringResource(R.string.follow_up_discard))
+                        }
                     }
                 }
             }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_modifier_off">Desactivada</string>
+    <string name="terminal_modifier_once">Activa para la próxima tecla</string>
+    <string name="terminal_modifier_locked">Bloqueada hasta que la toques de nuevo</string>
+    <string name="terminal_modifier_lock">Bloquear tecla</string>
+    <string name="terminal_selection_copy">Copiar</string>
+    <string name="terminal_selection_all">Seleccionar todo</string>
+    <string name="terminal_selection_close">Terminar selección</string>
+    <string name="terminal_selection_alternate">Programa a pantalla completa: solo está disponible la pantalla visible.</string>
+    <string name="terminal_selection_truncated">La salida anterior ya no está disponible.</string>
+    <string name="terminal_selection_unavailable">No se pudo leer el texto del terminal. Inténtalo de nuevo.</string>
+</resources>

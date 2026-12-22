@@ -1,6 +1,11 @@
-//! Explicit bilateral read-only reviews on the authenticated Internal plane.
+//! Explicit bilateral read-only work on the authenticated Internal plane.
 //! Each coordinator independently approves the same one-shot grant and holds
-//! its own private, digest-checked artifact. No model or peer bus is exposed.
+//! its own private, digest-checked artifacts. No peer bus is exposed.
+//!
+//! A text review only counts lines and never calls a model. For an analysis or
+//! review the recipient's own model reads the approved brief and artifacts in
+//! one call without tools. The recipient may also decline it or let it wait.
+//! Its result is untrusted text for the owner and starts nothing.
 
 use std::{
     path::{Path, PathBuf},
@@ -9,13 +14,17 @@ use std::{
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_onion::OnionClient;
-use harw_plan_bridge::team_contribution::{TeamError, TeamResult};
-use harw_protocol::internal_probe::peer_work::{Action, Command, Receipt, State};
+use harw_plan_bridge::team_contribution::{ContributionResult, TeamError, TeamResult};
+use harw_protocol::{
+    internal_probe::peer_work::{Action, Command, Receipt, State},
+    uia::AssistantInstanceId,
+};
+use harw_session_host::uia_grants::UNTIL_REVOKED;
 use harw_session_remote::{
     ConnectCancellation,
     internal_probe::{InternalProbeDialer, deliver_peer_work},
 };
-use harw_types::{ApprovalActor, DeviceId};
+use harw_types::{ApprovalActor, DeviceId, WorkId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,6 +32,7 @@ use super::{
     GlobalArgs, Printer, Target, TeamSelection, check_plan_step, open_team_plan, read_spec,
 };
 
+mod accept;
 mod authority;
 mod grant;
 mod jobs;
@@ -30,8 +40,11 @@ mod journal;
 mod receiver;
 #[cfg(test)]
 mod tests;
+mod work;
 mod workbench;
+mod worker;
 
+pub(crate) use accept::Accept;
 #[cfg(test)]
 pub(crate) use grant::{Destination, Endpoint};
 pub(crate) use receiver::Receiver;
@@ -52,21 +65,26 @@ enum Side {
 
 #[derive(Args, Debug)]
 pub(super) struct PeerArgs {
-    /// Exact joint text-review grant JSON. Use the same file for recovery.
+    /// Exact joint grant JSON. Use the same file for recovery.
     #[arg(long)]
-    spec: PathBuf,
+    spec: Option<PathBuf>,
     #[command(subcommand)]
     command: Operation,
 }
 
 #[derive(Debug, Subcommand)]
 enum Operation {
-    /// Approve exactly this request and stage this local artifact on one side.
+    /// Approve exactly this request and stage its local artifacts on one side.
+    ///
+    /// A grant for an analysis or review without `expires_at` lasts until it
+    /// is revoked, also across restarts.
     Authorize {
         #[arg(long, value_enum)]
         side: Side,
-        #[arg(long)]
-        from: PathBuf,
+        /// One file for each artifact. Repeat it in the order of the request,
+        /// with the primary artifact first.
+        #[arg(long, required = true)]
+        from: Vec<PathBuf>,
     },
     /// Permanently withdraw the local grant. No refunds or implicit replays.
     Revoke {
@@ -78,10 +96,15 @@ enum Operation {
         #[arg(long, value_enum)]
         side: Side,
     },
-    /// Obtain the actual recipient WorkId and lease. Does not read the file.
+    /// Ask the recipient to admit the work. Does not read any file here.
     /// Refused while new work is paused for the local assistant.
+    ///
+    /// The recipient of an analysis or review answers that it is reserved,
+    /// declined or waiting, and starts reserved work itself. Repeat the request
+    /// while it waits. A text review is placed and then needs `execute`.
     Request,
-    /// Perform the one approved review on the already placed attempt.
+    /// Perform the one approved text review on the already placed attempt.
+    /// An analysis or review has no such step.
     Execute,
     /// Read the original recipient receipt without admitting or starting work.
     Reconcile,
@@ -99,6 +122,14 @@ enum Operation {
         #[arg(long, value_enum)]
         side: Side,
     },
+    /// Perform one admitted analysis or review. Started by the gateway.
+    #[command(hide = true)]
+    Work {
+        #[arg(long)]
+        instance: String,
+        #[arg(long)]
+        work_id: String,
+    },
 }
 
 impl Operation {
@@ -109,7 +140,7 @@ impl Operation {
             | Self::Recover { side }
             | Self::Accounting { side }
             | Self::Receipt { side } => *side,
-            Self::Stop => Side::Recipient,
+            Self::Stop | Self::Work { .. } => Side::Recipient,
             _ => Side::Origin,
         }
     }
@@ -126,12 +157,21 @@ impl Operation {
     }
 }
 
+/// The use of an analysis or review. Null as a whole or in `tokens` means that
+/// it is not known, which is distinct from zero.
+fn use_value(row: &Entry) -> Value {
+    row.used().map_or(
+        Value::Null,
+        |used| json!({"tokens": used.tokens, "wall_secs": used.wall_secs}),
+    )
+}
+
 fn accounting(row: &Entry, binding: &journal::Binding) -> TeamResult<Value> {
     if binding != &row.owner {
         return Err(TeamError::Denied);
     }
     let terminal = row.status().terminal();
-    Ok(json!({
+    let mut value = json!({
         "side": row.side,
         "terminal": terminal,
         "held_bytes": if terminal { 0 } else { row.charged() },
@@ -139,7 +179,12 @@ fn accounting(row: &Entry, binding: &journal::Binding) -> TeamResult<Value> {
         "cancel_requested": row.cancel_requested,
         "awaiting_receipt": row.awaiting_receipt.is_some(),
         "revoked": row.revoked,
-    }))
+    });
+    if row.grant.work().is_some() {
+        value["reserved_tokens"] = json!(row.reserved_tokens());
+        value["used"] = use_value(row);
+    }
+    Ok(value)
 }
 
 struct Local<'a> {
@@ -209,48 +254,88 @@ impl Local<'_> {
         let ticket = self.grant.ticket()?;
         match self.command {
             Operation::Authorize { from, .. } => self.with_plan(true, || {
-                with_owner(self.home, self.target, None, true, false, |owner, journal| {
-                    let current = || owner.permits(self.grant, side, true);
-                    if !current() { return Err(TeamError::Denied); }
-                    journal.authorize(self.grant.clone(), side, owner.binding.clone(), from, &current)?;
-                    Ok(json!({ "authorized": side, "ticket": ticket, "expires_at": self.grant.expires_at }))
-                })
+                with_owner(
+                    self.home,
+                    self.target,
+                    None,
+                    true,
+                    false,
+                    |owner, journal| {
+                        let current = || owner.permits(self.grant, side, true);
+                        if !current() {
+                            return Err(TeamError::Denied);
+                        }
+                        journal.authorize(
+                            self.grant.clone(),
+                            side,
+                            owner.binding.clone(),
+                            from,
+                            &current,
+                        )?;
+                        let until_revoked = self.grant.expires_at == UNTIL_REVOKED;
+                        Ok(json!({
+                            "authorized": side, "ticket": ticket,
+                            "expires_at": (!until_revoked).then_some(self.grant.expires_at),
+                            "until_revoked": until_revoked,
+                        }))
+                    },
+                )
             }),
             Operation::Revoke { .. } | Operation::Stop | Operation::Accounting { .. } => {
-                with_owner(self.home, self.target, None, false, true, |owner, journal| {
-                    let index = journal.index(&ticket, side)?;
-                    let row = journal.entry(index)?;
-                    if row.grant != *self.grant
-                        || self.target.record().instance != self.grant.party(side).instance.key
-                        || owner.epoch < row.authorized_epoch
-                    {
-                        return Err(TeamError::Denied);
-                    }
-                    if matches!(self.command, Operation::Accounting { .. }) {
-                        return accounting(row, &owner.binding);
-                    }
-                    if matches!(self.command, Operation::Revoke { .. }) {
-                        journal.entry_mut(index)?.revoked = true;
-                        journal.save(&|| owner.live())?;
-                        return Ok(json!({ "revoked": side, "ticket": ticket }));
-                    }
-                    let actor = ApprovalActor::Operator { id: self.target.member().device.as_str().to_owned() };
-                    let receipt = jobs::handle(journal, index, Action::Cancel, Some(actor), &|| owner.live())?;
-                    // Local stop is safe after withdrawal, but grants no access
-                    // to a result which may have won the race with cancellation.
-                    Ok(json!({
-                        "ticket": ticket,
-                        "cancelled": matches!(receipt.status, State::CancelledBeforeAdmission | State::Cancelled { .. }),
-                        "terminal": receipt.status.terminal(),
-                    }))
-                })
+                with_owner(
+                    self.home,
+                    self.target,
+                    None,
+                    false,
+                    true,
+                    |owner, journal| {
+                        let index = journal.index(&ticket, side)?;
+                        let row = journal.entry(index)?;
+                        if row.grant != *self.grant
+                            || self.target.record().instance != self.grant.party(side).instance.key
+                            || owner.epoch < row.authorized_epoch
+                        {
+                            return Err(TeamError::Denied);
+                        }
+                        if matches!(self.command, Operation::Accounting { .. }) {
+                            return accounting(row, &owner.binding);
+                        }
+                        if matches!(self.command, Operation::Revoke { .. }) {
+                            journal.entry_mut(index)?.revoked = true;
+                            journal.save(&|| owner.live())?;
+                            return Ok(json!({ "revoked": side, "ticket": ticket }));
+                        }
+                        let actor = ApprovalActor::Operator {
+                            id: self.target.member().device.as_str().to_owned(),
+                        };
+                        let receipt =
+                            jobs::handle(journal, index, Action::Cancel, Some(actor), &|| {
+                                owner.live()
+                            })?;
+                        // Local stop is safe after withdrawal, but grants no access
+                        // to a result which may have won the race with cancellation.
+                        Ok(json!({
+                            "ticket": ticket,
+                            "cancelled": matches!(receipt.status, State::CancelledBeforeAdmission | State::Cancelled { .. }),
+                            "terminal": receipt.status.terminal(),
+                        }))
+                    },
+                )
             }
-            Operation::Recover { .. } => {
-                with_owner(self.home, self.target, None, false, false, |owner, journal| {
+            Operation::Recover { .. } => with_owner(
+                self.home,
+                self.target,
+                None,
+                false,
+                false,
+                |owner, journal| {
                     let index = journal.index(&ticket, side)?;
                     let row = journal.entry_mut(index)?;
                     let current = || owner.permits(self.grant, side, false);
-                    if !current() || row.revoked || row.owner != owner.binding || row.grant != *self.grant
+                    if !current()
+                        || row.revoked
+                        || row.owner != owner.binding
+                        || row.grant != *self.grant
                         || owner.epoch < row.authorized_epoch
                         || owner.epoch == self.grant.party(side).instance.coordinator.epoch
                     {
@@ -258,32 +343,58 @@ impl Local<'_> {
                     }
                     row.authorized_epoch = owner.epoch;
                     journal.save(&current)?;
-                    Ok(json!({ "recovery_epoch": owner.epoch, "ticket": ticket, "execution": false }))
-                })
-            }
+                    Ok(
+                        json!({ "recovery_epoch": owner.epoch, "ticket": ticket, "execution": false }),
+                    )
+                },
+            ),
             Operation::Receipt { .. } => self.authorized(|owner, journal, index| {
-                if side == Side::Recipient {
-                    jobs::handle(journal, index, Action::Inspect, None, &|| owner.permits(self.grant, side, false))?;
-                }
-                self.view(journal.entry(index)?)
+                let output = if side == Side::Recipient {
+                    jobs::handle(journal, index, Action::Inspect, None, &|| {
+                        owner.permits(self.grant, side, false)
+                    })?
+                    .output
+                } else {
+                    None
+                };
+                self.view(journal, index, output)
             }),
             _ => Err(TeamError::Denied),
         }
     }
 
-    fn view(&self, row: &Entry) -> TeamResult<Value> {
+    /// `output` is the result in the recipient's own job. The origin reads the
+    /// one that it stored.
+    fn view(
+        &self,
+        journal: &Journal,
+        index: usize,
+        output: Option<Box<ContributionResult>>,
+    ) -> TeamResult<Value> {
+        let row = journal.entry(index)?;
+        let output = match row.side {
+            Side::Origin => journal.result(index)?.map(Box::new),
+            Side::Recipient => output,
+        };
         let render = || {
-            Ok(json!({
+            let mut value = json!({
                 "side": row.side,
                 "ticket": row.ticket,
                 "authorized_epoch": row.authorized_epoch,
-                "reserved_bytes": if row.reserved && !row.status().terminal() { row.grant.request.artifact.max_bytes.get() } else { 0 },
+                "reserved_bytes": if row.reserved && !row.status().terminal() { row.grant.allowance() } else { 0 },
                 "charged_bytes": row.charged(),
                 "cancel_requested": row.cancel_requested,
                 "awaiting_receipt": row.awaiting_receipt,
                 "receipt": row.receipt,
                 "stale": false,
-            }))
+            });
+            if row.grant.work().is_some() {
+                value["used"] = use_value(row);
+                if let Some(output) = &output {
+                    value["untrusted_result"] = json!(output);
+                }
+            }
+            Ok(value)
         };
         if self.command.fresh() || row.side == Side::Recipient {
             return render();
@@ -307,7 +418,7 @@ impl Local<'_> {
             let operation = match self.command {
                 Operation::Request => Action::Admit,
                 Operation::Execute => {
-                    if row.cancel_requested || !row.reserved {
+                    if row.cancel_requested || !row.reserved || self.grant.work().is_some() {
                         return Err(TeamError::Denied);
                     }
                     Action::Execute {
@@ -320,10 +431,7 @@ impl Local<'_> {
             };
             owner.check_new_work(row, operation)?;
             journal.prepare(index, operation, &current)?;
-            Ok(Command {
-                ticket: self.grant.ticket()?,
-                operation,
-            })
+            self.grant.command(operation)
         })
     }
 
@@ -361,7 +469,7 @@ impl Local<'_> {
             journal.record(index, receipt, &|| {
                 owner.permits(self.grant, Side::Origin, self.command.fresh())
             })?;
-            self.view(journal.entry(index)?)
+            self.view(journal, index, None)
         })
     }
 
@@ -405,7 +513,17 @@ pub(super) fn execute(
     device: &DeviceId,
     args: PeerArgs,
 ) -> Result<(), String> {
-    let grant: Grant = read_spec(&args.spec)?;
+    if let Operation::Work { instance, work_id } = &args.command {
+        let instance =
+            AssistantInstanceId::parse(instance).map_err(|_| "Invalid assistant instance.")?;
+        let work = WorkId::try_from_str(work_id).map_err(|_| "Invalid work ID.")?;
+        return worker::run(home, profile, device, &instance, &work);
+    }
+    let spec = args
+        .spec
+        .as_deref()
+        .ok_or("Peer commands require the grant as --spec.")?;
+    let grant: Grant = read_spec(spec)?;
     grant.validate().map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

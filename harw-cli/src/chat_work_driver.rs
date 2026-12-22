@@ -31,6 +31,8 @@ use crate::job_worker::{
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
 const OWNER_CHECK: Duration = Duration::from_millis(250);
 const WORKER_OWNER: &str = harw_job_runtime::lanes::profile::COMPATIBILITY_LOCK;
+/// Directory beside the job records with one private goal store per message.
+pub(crate) const MESSAGE_GOALS: &str = "personal-goals";
 
 pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::WorkDriverLauncher {
     let recover_home = home.to_path_buf();
@@ -79,6 +81,17 @@ fn profile_ledger(home: &Path, profile: &str, cwd: &Path) -> Result<JobStore, St
     crate::runtime_entry::refuse_isolated(home, cwd, "Der lokale Work-Driver")?;
     let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
     Ok(JobStore::new(&root))
+}
+
+/// The private goal store of work from one chat message. A goal store holds one
+/// current goal, so such work never uses the goal space of its project. `None`
+/// for every other goal ID. Creates nothing.
+pub(crate) fn message_goal_root(jobs: &JobStore, goal_id: &str) -> Option<PathBuf> {
+    let digest = goal_id.strip_prefix("message-")?;
+    digest
+        .parse::<ContentDigest>()
+        .is_ok_and(|parsed| parsed.to_string() == digest)
+        .then(|| jobs.root().join(MESSAGE_GOALS).join(goal_id))
 }
 
 fn scoped_launcher(
@@ -172,6 +185,10 @@ pub(crate) fn recover_personal_ready(
     eligible: impl Fn(&WorkId, &[u8]) -> bool,
 ) -> Result<(), String> {
     let jobs = profile_ledger(home, profile, cwd)?;
+    // This path starts workers without the capped launcher.
+    if let Err(error) = crate::lifecycle::cap_home_logs(home) {
+        tracing::warn!(error = ?error.kind(), "work_driver.log_cap_failed");
+    }
     recover_ready_matching(
         &jobs,
         cwd,
@@ -987,6 +1004,50 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_recovery_shortens_an_oversized_log() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        let logs = harw_home::paths::logs_dir(&world.home);
+        std::fs::create_dir_all(&logs).map_err(ctx("create logs"))?;
+        let log = logs.join("work-driver.log");
+        let oversized = 8 * 1024 * 1024 + 1;
+        std::fs::File::create(&log)
+            .and_then(|file| file.set_len(oversized))
+            .map_err(ctx("write log"))?;
+        super::recover_personal_ready(&world.home, "default", &shop, |_, _| false)
+            .map_err(TestError::Unexpected)?;
+        let size = std::fs::metadata(&log).map_err(ctx("log size"))?.len();
+        assert!(size < oversized);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_exact_message_goal_has_a_private_store() {
+        let jobs = JobStore::new(Path::new("/fixture-profile"));
+        let digest = ContentDigest::of(b"message request").to_string();
+        let goal = format!("message-{digest}");
+        assert_eq!(
+            super::message_goal_root(&jobs, &goal),
+            Some(jobs.root().join("personal-goals").join(&goal))
+        );
+        for other in [
+            "default".to_owned(),
+            digest.clone(),
+            "message-".to_owned(),
+            "message-../x".to_owned(),
+            format!("message-{}", "A".repeat(64)),
+            format!("message-{}", &digest[1..]),
+            format!("message-{digest}0"),
+            format!("message-{digest}/x"),
+        ] {
+            assert_eq!(super::message_goal_root(&jobs, &other), None, "{other}");
+        }
     }
 
     #[test]

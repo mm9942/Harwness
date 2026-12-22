@@ -262,3 +262,92 @@ fn kernel_commit_releases_only_a_successful_exec() -> Result<(), Box<dyn std::er
     assert_eq!(std::fs::read(marker)?, b"started");
     Ok(())
 }
+
+#[test]
+fn a_chosen_start_folder_must_still_be_the_pinned_link_free_directory() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    // Only opened descriptors are passed in, because the working directory of
+    // the test process is shared by all its threads.
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let parent = base.join("parent");
+    let project = parent.join("project");
+    let other = base.join("other");
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir(&other)?;
+    let cwd = File::open(&project)?;
+    let pinned = TerminalDirectoryIdentity::from_fd(&cwd)?;
+    let check = |path: &Path| verify_start_directory(path, pinned, &cwd, path);
+    check(&project)?;
+    assert!(verify_start_directory(&project, pinned, File::open(&other)?, &project).is_err());
+    assert!(verify_start_directory(&project, pinned, &cwd, &other).is_err());
+
+    symlink(&parent, base.join("linked"))?;
+    let refused = check(&base.join("linked/project")).expect_err("linked parent accepted");
+    assert!(!refused.to_string().contains("project"));
+
+    let moved = parent.join("moved");
+    std::fs::rename(&project, &moved)?;
+    symlink(&moved, &project)?;
+    assert!(check(&project).is_err());
+    std::fs::remove_file(&project)?;
+    std::fs::create_dir(&project)?;
+    let refused = check(&project).expect_err("replaced folder accepted");
+    assert_eq!(refused.to_string(), "owner host start folder changed");
+    std::fs::remove_dir(&project)?;
+    assert!(check(&project).is_err());
+    std::fs::rename(&moved, &project)?;
+    check(&project)
+}
+
+fn owner_host_setup(stdio: OwnerHostStdio) -> OwnerHostSetup {
+    let identity = TerminalDirectoryIdentity {
+        device: 1,
+        inode: 2,
+    };
+    OwnerHostSetup {
+        supervisor_pid: 1,
+        cgroup: TerminalCgroup {
+            root: identity,
+            leaf: identity,
+            proc_path: "/test-only/lease".into(),
+        },
+        cwd_identity: identity,
+        stdio,
+        directory: None,
+    }
+}
+
+#[test]
+fn only_an_owner_terminal_plan_may_name_a_start_folder() {
+    let plan = ExecPlanV1::new("/usr/bin/bash").with_cgroup(CgroupJoin {
+        root: "/sys/fs/cgroup/test-only".into(),
+        relative: "lease".into(),
+        limits: None,
+    });
+    let with_folder = |stdio, path: &str, inode| {
+        let mut setup = owner_host_setup(stdio);
+        setup.directory = Some((path.into(), TerminalDirectoryIdentity { device: 1, inode }));
+        setup.validate(&plan)
+    };
+    for stdio in [OwnerHostStdio::Pty, OwnerHostStdio::Pipes] {
+        assert!(owner_host_setup(stdio).validate(&plan).is_ok());
+    }
+    assert!(with_folder(OwnerHostStdio::Pty, "/srv/project", 3).is_ok());
+    assert!(with_folder(OwnerHostStdio::Pipes, "/srv/project", 3).is_err());
+    assert!(with_folder(OwnerHostStdio::Pty, "srv/project", 3).is_err());
+    assert!(with_folder(OwnerHostStdio::Pty, "/srv/project", 0).is_err());
+}
+
+#[test]
+fn an_ordinary_owner_plan_keeps_its_earlier_json() -> serde_json::Result<()> {
+    let mut setup = owner_host_setup(OwnerHostStdio::Pty);
+    let ordinary = serde_json::to_value(&setup)?;
+    assert!(ordinary.get("directory").is_none());
+    assert_eq!(serde_json::from_value::<OwnerHostSetup>(ordinary)?, setup);
+    setup.directory = Some(("/srv/project".into(), setup.cwd_identity));
+    let chosen = serde_json::to_value(&setup)?;
+    assert_eq!(serde_json::from_value::<OwnerHostSetup>(chosen)?, setup);
+    Ok(())
+}

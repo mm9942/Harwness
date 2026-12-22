@@ -127,6 +127,7 @@ internal fun DiagnosticsPanel(connection: HarwConnection, local: Boolean, onClos
                         Text(stringResource(R.string.harw_diagnostics_clear))
                     }
                 }
+                if (!local) EndpointAccessList(connection.endpointAccess.standing)
             }
         },
         confirmButton = {

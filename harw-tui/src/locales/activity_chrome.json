@@ -191,6 +191,42 @@
     "vi": "GPU",
     "hi": "GPU"
   },
+  "activity_chrome.dod_sensor_not_present": {
+    "en": "{sensor}: not present on this machine",
+    "de": "{sensor}: auf diesem Gerät nicht vorhanden",
+    "es": "{sensor}: no existe en este equipo",
+    "fr": "{sensor} : absent de cet appareil",
+    "pt": "{sensor}: não existe neste equipamento",
+    "ja": "{sensor}: このマシンには存在しません",
+    "zh-CN": "{sensor}: 此设备上不存在",
+    "ko": "{sensor}: 이 장치에 없음",
+    "vi": "{sensor}: không có trên máy này",
+    "hi": "{sensor}: इस मशीन पर मौजूद नहीं"
+  },
+  "activity_chrome.dod_sensor_not_present_virtual": {
+    "en": "{sensor}: not present on this machine (virtual machine)",
+    "de": "{sensor}: auf diesem Gerät nicht vorhanden (virtuelle Maschine)",
+    "es": "{sensor}: no existe en este equipo (máquina virtual)",
+    "fr": "{sensor} : absent de cet appareil (machine virtuelle)",
+    "pt": "{sensor}: não existe neste equipamento (máquina virtual)",
+    "ja": "{sensor}: このマシンには存在しません (仮想マシン)",
+    "zh-CN": "{sensor}: 此设备上不存在 (虚拟机)",
+    "ko": "{sensor}: 이 장치에 없음 (가상 머신)",
+    "vi": "{sensor}: không có trên máy này (máy ảo)",
+    "hi": "{sensor}: इस मशीन पर मौजूद नहीं (वर्चुअल मशीन)"
+  },
+  "activity_chrome.dod_findings_export": {
+    "en": "findings file: {written} rows written, {lost} lost, {failed} failed attempts",
+    "de": "Befunddatei: {written} Zeilen geschrieben, {lost} verloren, {failed} Fehlversuche",
+    "es": "archivo de hallazgos: {written} filas escritas, {lost} perdidas, {failed} intentos fallidos",
+    "fr": "fichier des constats : {written} lignes écrites, {lost} perdues, {failed} tentatives échouées",
+    "pt": "arquivo de achados: {written} linhas gravadas, {lost} perdidas, {failed} tentativas com falha",
+    "ja": "検出結果ファイル: 書き込み済み {written} 行、消失 {lost} 行、失敗した試行 {failed} 回",
+    "zh-CN": "发现文件：已写入 {written} 行，丢失 {lost} 行，失败尝试 {failed} 次",
+    "ko": "탐지 결과 파일: 기록된 행 {written}개, 손실 {lost}개, 실패한 시도 {failed}회",
+    "vi": "tệp phát hiện: đã ghi {written} dòng, mất {lost} dòng, {failed} lần thử thất bại",
+    "hi": "निष्कर्ष फ़ाइल: {written} पंक्तियाँ लिखी गईं, {lost} खो गईं, {failed} असफल प्रयास"
+  },
   "activity_chrome.dod_family_block_io": {
     "en": "Block I/O",
     "de": "Block-E/A",

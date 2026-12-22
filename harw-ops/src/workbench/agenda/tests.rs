@@ -246,6 +246,55 @@ fn missed_anchors_coalesce_and_only_material_comparisons_notify() -> TestResult 
     Ok(())
 }
 
+/// A reviewed edit of the URL or term renews `approved_at`.
+#[test]
+fn a_renewed_research_source_starts_a_new_baseline() -> TestResult {
+    let (notes, mut agenda, id) = fixture(action())?;
+    for (time, term, expected, compared) in [
+        (10, "version", Delta::Baseline, None),
+        (310, "release", Delta::Baseline, None),
+        (610, "release", Delta::Changed, Some("run-310")),
+    ] {
+        if time == 310 {
+            let row = agenda.find_mut(&id).ok_or(TestError::Missing("research"))?;
+            let Action::Research { term: stored, .. } = &mut row.plan.action else {
+                return Err(TestError::Missing("research action"));
+            };
+            term.clone_into(stored);
+            row.approved_at = at(200);
+        }
+        let reservation = agenda
+            .reserve(&id, &binding(), &notes, at(time))
+            .map_err(ctx("current"))?
+            .ok_or(TestError::Missing("reservation"))?;
+        let body = format!("{term} {time}");
+        let measured = measure(
+            SOURCE,
+            term,
+            at(time),
+            "text/plain",
+            None,
+            ContentDigest::of(body.as_bytes()),
+            &body,
+        )
+        .map_err(|gap| TestError::Unexpected(format!("{gap:?}")))?;
+        let row = agenda.find_mut(&id).ok_or(TestError::Missing("research"))?;
+        let run = row
+            .finish(
+                reservation,
+                WorkId::from_str(format!("run-{time}")),
+                at(time),
+                Observation::Measured(measured),
+                at(time),
+            )
+            .map_err(ctx("verified result"))?;
+        assert_eq!(run.delta, Some(expected));
+        assert_eq!(run.compared_with, compared.map(WorkId::from_str));
+        assert_eq!(run.inbox == Notification::Pending, expected.material());
+    }
+    Ok(())
+}
+
 #[test]
 fn explicit_reminder_controls_are_revision_fenced() -> TestResult {
     let (notes, mut agenda, id) = fixture(Action::Reminder)?;

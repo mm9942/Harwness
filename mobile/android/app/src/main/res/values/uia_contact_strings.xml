@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_contact_title">Contact rules</string>
+    <string name="uia_contact_mode">Contact: %1$s</string>
+    <string name="uia_contact_mode_off">Only on request</string>
+    <string name="uia_contact_mode_follow_ups">Approved questions</string>
+    <string name="uia_contact_mode_personal">Own initiative</string>
+    <string name="uia_contact_research_on">Research without a request: allowed</string>
+    <string name="uia_contact_research_off">Research without a request: off</string>
+    <string name="uia_contact_interval">At least %1$s hours between two messages</string>
+    <string name="uia_contact_daily_limit">Messages per day: %1$s</string>
+    <string name="uia_contact_weekly_limit">Messages per week: %1$s</string>
+    <string name="uia_contact_no_limit">not set</string>
+    <string name="uia_contact_quiet">Quiet hours: %1$s – %2$s · %3$s</string>
+    <string name="uia_contact_quiet_missing">No standing quiet hours. Set them on the server.</string>
+    <string name="uia_contact_paused">Paused until %1$s</string>
+    <string name="uia_contact_topics">Topics: %1$s, muted: %2$s</string>
+    <string name="uia_contact_topics_partial">At least %1$s topics, muted among them: %2$s</string>
+    <string name="uia_contact_no_topics">No topics. You allow topics on the server.</string>
+    <string name="uia_contact_reminders_independent">Reminders you asked for arrive independently of these rules.</string>
+    <string name="uia_contact_read_only">This device may only read the rules.</string>
+    <string name="uia_contact_set_mode">Contact: %1$s</string>
+    <string name="uia_contact_set_research_on">Allow research without a request</string>
+    <string name="uia_contact_set_research_off">Turn off research without a request</string>
+    <string name="uia_contact_set_interval">Wait at least %1$s hours</string>
+    <string name="uia_contact_review_title">Allow more contact?</string>
+    <string name="uia_contact_confirm">Allow this</string>
+    <string name="uia_contact_confirm_off">The assistant only reaches out on request.</string>
+    <string name="uia_contact_confirm_personal">The assistant may start a conversation about the topics you allowed. Quiet hours and limits still apply.</string>
+    <string name="uia_contact_confirm_follow_ups">The assistant may ask about topics you approved one by one. Quiet hours and limits still apply.</string>
+    <string name="uia_contact_confirm_research">The assistant may share its research without a request. This gives it no new access.</string>
+    <string name="uia_contact_confirm_research_off">The assistant shares its research only on request.</string>
+    <string name="uia_contact_confirm_interval">The assistant may reach out again after %1$s hours. That is sooner than before.</string>
+    <string name="uia_contact_applied">The contact rules were changed.</string>
+    <string name="uia_contact_withdrawn">Withdrawn waiting messages: %1$s</string>
+    <string name="uia_contact_unchanged">This already applies.</string>
+    <string name="uia_contact_conflict">The contact rules changed in the meantime. Open them again.</string>
+    <string name="uia_contact_protected">Not allowed for this device, or a step is missing. Set quiet hours and release this device on the server first.</string>
+    <string name="uia_contact_unsupported">The contact rules are not released for this device, or the coordinator does not support them.</string>
+    <string name="uia_contact_expired">This view is no longer current. Load it again.</string>
+    <string name="uia_contact_refresh">Refresh</string>
+    <string name="uia_contact_enable_hint">You can choose a mode under Contact rules if this device was allowed to change them.</string>
+</resources>

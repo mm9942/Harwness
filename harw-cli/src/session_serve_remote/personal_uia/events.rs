@@ -1,5 +1,6 @@
-//! Wake only the in-memory roster of this ingress. The two consumers own
-//! separate durable cursors and recheck policy before each individual effect.
+//! Wake only the in-memory roster of this ingress. The consumers own separate
+//! durable cursors and recheck policy before each individual effect. For
+//! finished and blocked work the stored inbox entry itself is that receipt.
 //! Timers are hints: a delayed tick must never create a second occurrence.
 
 use std::{
@@ -36,11 +37,13 @@ pub(in crate::session_serve_remote) struct EventMount {
 enum Consumer {
     Notebook,
     Outreach,
+    Work,
 }
 
 pub(in crate::session_serve_remote) struct EventDrivers {
     notebook: JoinHandle<()>,
     outreach: JoinHandle<()>,
+    work: JoinHandle<()>,
 }
 
 impl EventMount {
@@ -78,6 +81,7 @@ impl EventMount {
         EventDrivers {
             notebook: start(Consumer::Notebook),
             outreach: start(Consumer::Outreach),
+            work: start(Consumer::Work),
         }
     }
 
@@ -204,6 +208,21 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Work => {
+                let mount = Arc::clone(self);
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || {
+                    crate::personal_uia_outreach::notices::report_work(
+                        &mount.home,
+                        &host,
+                        &mount.remote,
+                        &mount.catalog,
+                        &instances,
+                    )
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
         }
     }
 }
@@ -213,6 +232,7 @@ impl Consumer {
         match self {
             Self::Notebook => "notebook",
             Self::Outreach => "outreach",
+            Self::Work => "work",
         }
     }
 }
@@ -220,8 +240,8 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach) = tokio::join!(self.notebook, self.outreach);
-        if notebook.is_err() || outreach.is_err() {
+        let (notebook, outreach, work) = tokio::join!(self.notebook, self.outreach, self.work);
+        if notebook.is_err() || outreach.is_err() || work.is_err() {
             tracing::warn!("Personal UIA event task stopped unexpectedly");
         }
     }

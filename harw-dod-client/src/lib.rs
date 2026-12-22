@@ -20,6 +20,14 @@
 //! - [`read_findings_since`] / [`lines_after`] — the lines after a
 //!   [`FindingsCursor`] (`instance` + `seq`), with [`FindingsSince::gap`]
 //!   when lines in between were rotated away.
+//!   [`findings::VerifiedFindingsExport`] skips a damaged line, counts it and
+//!   reports it as a gap.
+//! - [`read_retained`] — every retained row of a verified export, oldest
+//!   first, across all rotated generations, within a byte and a line limit;
+//!   [`RetainedHistory::complete`] tells whether older or newer rows are
+//!   missing.
+//! - [`ExportOrigin`] — the optional origin of a line (sensor, listener
+//!   endpoint, process); display evidence, never an identity or a grant.
 //! - [`summarize`] / [`FindingsTail::summarize`] — per-rule/per-severity
 //!   counts inside a window ending at an injected `now`;
 //!   [`FindingsSummary::complete`] is `false` when the counts are lower
@@ -61,6 +69,8 @@ pub mod evidence;
 pub mod findings;
 mod fsio;
 pub mod health;
+pub mod history;
+pub mod origin;
 pub mod paths;
 pub mod services;
 pub mod status;
@@ -87,6 +97,8 @@ pub use health::{
     CoverageState, HealthReport, IpcCounters, LandlockHealth, LandlockOutcome, SensorHealthEntry,
     SensorHealthState, SourceCoverage, read_health,
 };
+pub use history::{HistoryLimits, RetainedHistory, read_retained};
+pub use origin::{ExportOrigin, ListenerOwner, ListenerProtocol, OriginListener, OriginProcess};
 pub use paths::{
     ExportPaths, ExportSource, FINDINGS_FILE, HEALTH_FILE, SYSTEM_EXPORT_DIR, resolve_export_paths,
     resolve_export_paths_with,

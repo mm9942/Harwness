@@ -19,6 +19,8 @@ pub const MAX_CAPTURE_EVENTS: u16 = 512;
 pub const MAX_EVENT_BYTES: u32 = 128;
 pub const MAX_CAPTURE_BYTES: u32 = 64 * 1024;
 pub const INVITATION_SECS: u64 = 120;
+/// Rows of one standing answer. Keeps it below the 8 KiB message limit.
+pub const MAX_STANDING_ROWS: usize = 6;
 
 /// The verified directory with presence. Released hosts refuse a second
 /// feature name in hello, so this name appears only in an acknowledgement.
@@ -304,6 +306,86 @@ impl GrantTerms {
                 | DiagnosticOperation::InspectV2 { .. }
                 | DiagnosticOperation::Capabilities => self.rights.read,
             }
+    }
+}
+
+/// Whether terms may stay until they are withdrawn. Export and action rights
+/// never do.
+fn valid_standing_terms(terms: &GrantTerms) -> bool {
+    terms.valid()
+        && !terms.rights.export
+        && !terms.rights.action
+        && terms.destinations == [DiagnosticDestination::Viewer]
+}
+
+/// A grant until withdrawal, chosen on the phone for one exact owner device.
+/// The phone keeps it. Leases of at most [`MAX_LEASE_SECS`] stay underneath.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandingGrant {
+    pub id: u64,
+    /// Compared as a whole. A device enrolled again never matches.
+    pub viewer: DiagnosticViewer,
+    pub domain: DiagnosticDomain,
+    pub terms: GrantTerms,
+    /// Unix milliseconds on the phone's clock.
+    pub since: u64,
+}
+
+impl StandingGrant {
+    /// The only terms which may stay until they are withdrawn.
+    #[must_use]
+    pub fn terms(allow_capture: bool, allow_subscribe: bool) -> GrantTerms {
+        let mut terms = GrantTerms::legacy(allow_capture);
+        terms.rights.subscribe = allow_subscribe;
+        terms
+    }
+
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.id != 0 && self.since != 0 && self.viewer.valid() && valid_standing_terms(&self.terms)
+    }
+}
+
+/// Definite ends only. Anything undetermined is an error and ends nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandingEnd {
+    /// Withdrawn on the viewing device.
+    Withdrawn,
+    /// The exact membership of the viewing device no longer exists.
+    DeviceRevoked,
+    /// It is no longer an owner device of the same owner.
+    NotOwnerDevice,
+}
+
+/// What the viewing device sees of a standing grant it holds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandingRow {
+    pub id: u64,
+    pub node: NodeId,
+    pub device: DeviceId,
+    pub domain: DiagnosticDomain,
+    pub terms: GrantTerms,
+    /// Unix milliseconds on the phone's clock.
+    pub since: u64,
+    /// `None` while the phone is not connected.
+    pub target: Option<EndpointRef>,
+}
+
+impl StandingRow {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.id != 0
+            && self.since != 0
+            && visible_identifier(self.node.as_str())
+            && visible_identifier(self.device.as_str())
+            && valid_standing_terms(&self.terms)
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|target| target.valid() && target.node == self.node)
     }
 }
 
@@ -895,6 +977,29 @@ pub enum EndpointRequest {
         terms: GrantTerms,
         duration_secs: u16,
     },
+    /// Asked by a phone. Which other owner devices of the same owner exist?
+    /// An older host refuses this and the next three requests as unknown.
+    StandingPeers,
+    /// Sent by a phone for a grant it has already stored. The host verifies
+    /// the viewer again. It is answered like [`Self::Offer`], with a lease of
+    /// at most [`MAX_LEASE_SECS`] which every poll renews.
+    ///
+    /// [`EndpointResponse::StandingEnded`] is a direct answer only if the
+    /// registry proves the end again each time: the viewer is revoked or no
+    /// longer an owner device. A grant which its viewer gave up is answered
+    /// with a share that no viewer can see or query, and the end follows at
+    /// its first poll. Only then has the phone a target to acknowledge.
+    OfferStanding {
+        runtime_epoch: u64,
+        grant_revision: u64,
+        grant: StandingGrant,
+    },
+    /// Asked by a viewing device. Which standing grants does it hold?
+    StandingGrants,
+    /// Sent by the viewing device to give up a grant it holds.
+    WithdrawStanding {
+        id: u64,
+    },
 }
 
 #[must_use]
@@ -920,7 +1025,7 @@ impl EndpointRequest {
     #[must_use]
     pub fn valid(&self) -> bool {
         match self {
-            Self::Discover | Self::DiscoverV2 => true,
+            Self::Discover | Self::DiscoverV2 | Self::StandingPeers | Self::StandingGrants => true,
             Self::Invite { code } | Self::Review { code } => valid_code(*code),
             Self::Offer {
                 code,
@@ -966,6 +1071,12 @@ impl EndpointRequest {
                     )
             }
             Self::Withdraw { target } => target.valid(),
+            Self::OfferStanding {
+                runtime_epoch,
+                grant_revision,
+                grant,
+            } => *runtime_epoch != 0 && *grant_revision != 0 && grant.valid(),
+            Self::WithdrawStanding { id } => *id != 0,
         }
     }
 
@@ -979,6 +1090,10 @@ impl EndpointRequest {
                 | Self::Announce { .. }
                 | Self::Withdraw { .. }
                 | Self::OfferV2 { .. }
+                | Self::StandingPeers
+                | Self::OfferStanding { .. }
+                | Self::StandingGrants
+                | Self::WithdrawStanding { .. }
                 | Self::Query {
                     operation: DiagnosticOperation::Capabilities
                         | DiagnosticOperation::StartCaptureV2 { .. }
@@ -1028,6 +1143,32 @@ pub enum EndpointResponse {
     },
     Withdrawn {
         target: EndpointRef,
+    },
+    StandingPeers {
+        /// The asking phone itself.
+        phone: DiagnosticViewer,
+        peers: Vec<DiagnosticViewer>,
+        truncated: bool,
+    },
+    /// Answers a standing offer or a poll under it. The grant is over and the
+    /// phone removes it.
+    StandingEnded {
+        id: u64,
+        reason: StandingEnd,
+    },
+    StandingGrants {
+        viewer: DiagnosticViewer,
+        grants: Vec<StandingRow>,
+        truncated: bool,
+    },
+    /// Access has ended here. Without `confirmed` the phone has not stored
+    /// that yet, so repeat the request while it is connected. The phone
+    /// confirms with [`EndpointRequest::Withdraw`] after a polled end. The
+    /// host refuses the id until then, because an unconfirmed phone can offer
+    /// it again. An offer of another grant by that phone also confirms.
+    StandingWithdrawn {
+        id: u64,
+        confirmed: bool,
     },
 }
 
@@ -1146,6 +1287,49 @@ impl EndpointResponse {
                 terms.rights.capture,
                 *duration_secs,
             ),
+            (
+                Self::Offered { endpoint },
+                Req::OfferStanding {
+                    runtime_epoch,
+                    grant_revision,
+                    grant,
+                },
+            ) => offered(
+                endpoint,
+                *runtime_epoch,
+                *grant_revision,
+                grant.domain,
+                grant.terms.rights.capture,
+                MAX_LEASE_SECS,
+            ),
+            (Self::StandingEnded { id, .. }, Req::OfferStanding { grant, .. }) => *id == grant.id,
+            // A poll does not name its grant. The phone compares the id.
+            (Self::StandingEnded { id, .. }, Req::Poll { .. }) => *id != 0,
+            (Self::StandingPeers { phone, peers, .. }, Req::StandingPeers) => {
+                phone.valid()
+                    && peers.len() <= MAX_STANDING_ROWS
+                    && peers.iter().enumerate().all(|(index, peer)| {
+                        peer.valid()
+                            && peer.tenant == phone.tenant
+                            && peer.device != phone.device
+                            && peer.node != phone.node
+                            && peer.key_fingerprint != phone.key_fingerprint
+                            && !peers[..index].contains(peer)
+                    })
+            }
+            (Self::StandingGrants { viewer, grants, .. }, Req::StandingGrants) => {
+                viewer.valid()
+                    && grants.len() <= MAX_STANDING_ROWS
+                    && grants.iter().enumerate().all(|(index, row)| {
+                        row.valid()
+                            && row.node != viewer.node
+                            && row.device != viewer.device
+                            && !grants[..index].iter().any(|other| other.id == row.id)
+                    })
+            }
+            (Self::StandingWithdrawn { id, .. }, Req::WithdrawStanding { id: exact }) => {
+                id == exact
+            }
             (Self::Idle { target }, Req::Poll { target: exact, .. }) => target == exact,
             (
                 Self::Command {
@@ -1951,6 +2135,277 @@ mod tests {
             return Err("directory".into());
         };
         assert!(!truncated);
+        Ok(())
+    }
+
+    fn standing(allow_capture: bool) -> Result<StandingGrant, Box<dyn std::error::Error>> {
+        Ok(StandingGrant {
+            id: 11,
+            viewer: viewer()?,
+            domain: DiagnosticDomain::Stream,
+            terms: StandingGrant::terms(allow_capture, true),
+            since: 1_700_000_000_000,
+        })
+    }
+
+    fn offer_standing(grant: StandingGrant) -> EndpointRequest {
+        EndpointRequest::OfferStanding {
+            runtime_epoch: 3,
+            grant_revision: 4,
+            grant,
+        }
+    }
+
+    #[test]
+    fn standing_requests_round_trip_and_need_v2() -> Result<(), Box<dyn std::error::Error>> {
+        for (request, name) in [
+            (EndpointRequest::StandingPeers, "standing_peers"),
+            (offer_standing(standing(true)?), "offer_standing"),
+            (EndpointRequest::StandingGrants, "standing_grants"),
+            (
+                EndpointRequest::WithdrawStanding { id: 11 },
+                "withdraw_standing",
+            ),
+        ] {
+            assert!(request.valid() && request.requires_v2());
+            let encoded = serde_json::to_string(&request)?;
+            assert!(encoded.starts_with(&format!(r#"{{"request":"{name}""#)));
+            assert_eq!(serde_json::from_str::<EndpointRequest>(&encoded)?, request);
+        }
+        assert!(!EndpointRequest::WithdrawStanding { id: 0 }.valid());
+        for (runtime_epoch, grant_revision) in [(0, 4), (3, 0)] {
+            assert!(
+                !EndpointRequest::OfferStanding {
+                    runtime_epoch,
+                    grant_revision,
+                    grant: standing(false)?,
+                }
+                .valid()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_standing_grant_never_includes_export_or_action() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let grant = standing(true)?;
+        assert!(grant.valid() && grant.terms == GrantTerms::legacy(true));
+        assert!(!StandingGrant::terms(false, false).rights.subscribe);
+        let changes: [fn(&mut StandingGrant); 6] = [
+            |grant| grant.id = 0,
+            |grant| grant.since = 0,
+            |grant| grant.viewer.membership_revision = 0,
+            |grant| grant.terms.rights.action = true,
+            |grant| grant.terms.rights.export = true,
+            // Consistent terms, which an invitation may still grant.
+            |grant| {
+                grant.terms.rights.export = true;
+                grant.terms.destinations.push(DiagnosticDestination::File);
+            },
+        ];
+        for change in changes {
+            let mut wrong = grant.clone();
+            change(&mut wrong);
+            assert!(!wrong.valid() && !offer_standing(wrong).valid());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_standing_offer_gets_a_short_lease_or_its_own_end() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let request = offer_standing(standing(false)?);
+        let answer = |change: fn(&mut EndpointDescriptor)| {
+            let mut endpoint = phone("phone")?.to_v1();
+            change(&mut endpoint);
+            Ok::<_, Box<dyn std::error::Error>>(EndpointResponse::Offered { endpoint })
+        };
+        assert!(answer(|_| {})?.valid_for(&request));
+        assert!(answer(|endpoint| endpoint.remaining_secs = MAX_LEASE_SECS)?.valid_for(&request));
+        let changes: [fn(&mut EndpointDescriptor); 4] = [
+            |endpoint| endpoint.remaining_secs = MAX_LEASE_SECS + 1,
+            |endpoint| endpoint.allow_capture = true,
+            |endpoint| endpoint.domain = DiagnosticDomain::Chat,
+            |endpoint| endpoint.target.grant_revision = 5,
+        ];
+        for change in changes {
+            assert!(!answer(change)?.valid_for(&request));
+        }
+        let ended = |id| EndpointResponse::StandingEnded {
+            id,
+            reason: StandingEnd::Withdrawn,
+        };
+        let poll = EndpointRequest::Poll {
+            target: target("phone")?,
+            completed: None,
+        };
+        assert!(ended(11).valid_for(&request) && !ended(12).valid_for(&request));
+        assert!(ended(11).valid_for(&poll) && !ended(0).valid_for(&poll));
+        assert!(!ended(11).valid_for(&EndpointRequest::Withdraw {
+            target: target("phone")?,
+        }));
+        let encoded = serde_json::to_string(&ended(11))?;
+        assert_eq!(
+            encoded,
+            r#"{"response":"standing_ended","id":11,"reason":"withdrawn"}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_other_devices_of_the_same_tenant_are_peers() -> Result<(), Box<dyn std::error::Error>> {
+        let phone = DiagnosticViewer {
+            device: DeviceId::try_from_str("phone-device")?,
+            node: NodeId::try_from_str("phone")?,
+            key_fingerprint: [2; 32],
+            ..viewer()?
+        };
+        let valid = |peers: Vec<DiagnosticViewer>| {
+            EndpointResponse::StandingPeers {
+                phone: phone.clone(),
+                peers,
+                truncated: false,
+            }
+            .valid_for(&EndpointRequest::StandingPeers)
+        };
+        let peer = viewer()?;
+        assert!(valid(Vec::new()) && valid(vec![peer.clone()]));
+        assert!(!valid(vec![peer.clone(), peer.clone()]));
+        for foreign in [
+            DiagnosticViewer {
+                tenant: TenantId::try_from_str("other")?,
+                ..peer.clone()
+            },
+            DiagnosticViewer {
+                device: phone.device.clone(),
+                ..peer.clone()
+            },
+            DiagnosticViewer {
+                node: phone.node.clone(),
+                ..peer.clone()
+            },
+            DiagnosticViewer {
+                key_fingerprint: phone.key_fingerprint,
+                ..peer.clone()
+            },
+        ] {
+            assert!(!valid(vec![foreign]));
+        }
+        let many = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    Ok::<_, Box<dyn std::error::Error>>(DiagnosticViewer {
+                        node: NodeId::try_from_str(format!("node-{index}"))?,
+                        ..peer.clone()
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        assert!(valid(many(MAX_STANDING_ROWS)?));
+        assert!(!valid(many(MAX_STANDING_ROWS + 1)?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_sees_and_ends_only_its_own_standing_grants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let row = StandingRow {
+            id: 11,
+            node: NodeId::try_from_str("phone")?,
+            device: DeviceId::try_from_str("phone-device")?,
+            domain: DiagnosticDomain::Stream,
+            terms: StandingGrant::terms(true, true),
+            since: 1_700_000_000_000,
+            target: None,
+        };
+        let holder = viewer()?;
+        let valid = |grants: Vec<StandingRow>| {
+            EndpointResponse::StandingGrants {
+                viewer: holder.clone(),
+                grants,
+                truncated: false,
+            }
+            .valid_for(&EndpointRequest::StandingGrants)
+        };
+        assert!(valid(vec![row.clone()]));
+        assert!(valid(vec![StandingRow {
+            target: Some(target("phone")?),
+            ..row.clone()
+        }]));
+        assert!(!valid(vec![row.clone(), row.clone()]));
+        for wrong in [
+            StandingRow {
+                target: Some(target("other")?),
+                ..row.clone()
+            },
+            StandingRow {
+                device: holder.device.clone(),
+                ..row.clone()
+            },
+            StandingRow {
+                since: 0,
+                ..row.clone()
+            },
+        ] {
+            assert!(!valid(vec![wrong]));
+        }
+        let withdrawn = EndpointResponse::StandingWithdrawn {
+            id: 11,
+            confirmed: false,
+        };
+        assert!(withdrawn.valid_for(&EndpointRequest::WithdrawStanding { id: 11 }));
+        assert!(!withdrawn.valid_for(&EndpointRequest::WithdrawStanding { id: 12 }));
+        Ok(())
+    }
+
+    #[test]
+    fn full_standing_answers_fit_one_message() -> Result<(), Box<dyn std::error::Error>> {
+        let wide = |index: usize| format!("{index}{}", "w".repeat(127));
+        let member = |index: usize| {
+            Ok::<_, Box<dyn std::error::Error>>(DiagnosticViewer {
+                tenant: TenantId::try_from_str(wide(0))?,
+                device: DeviceId::try_from_str(wide(index))?,
+                node: NodeId::try_from_str(wide(index))?,
+                key_fingerprint: [200 + u8::try_from(index)?; 32],
+                membership_revision: u64::MAX,
+            })
+        };
+        let peers = EndpointResponse::StandingPeers {
+            phone: member(0)?,
+            peers: (1..=MAX_STANDING_ROWS)
+                .map(member)
+                .collect::<Result<_, _>>()?,
+            truncated: true,
+        };
+        let grants = EndpointResponse::StandingGrants {
+            viewer: member(0)?,
+            grants: (1..=MAX_STANDING_ROWS)
+                .map(|index| {
+                    let peer = member(index)?;
+                    Ok::<_, Box<dyn std::error::Error>>(StandingRow {
+                        id: u64::MAX - u64::try_from(index)?,
+                        target: Some(EndpointRef {
+                            node: peer.node.clone(),
+                            runtime_epoch: u64::MAX,
+                            grant_revision: u64::MAX,
+                            route_epoch: u64::MAX,
+                        }),
+                        node: peer.node,
+                        device: peer.device,
+                        domain: DiagnosticDomain::Stream,
+                        terms: StandingGrant::terms(true, true),
+                        since: u64::MAX,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            truncated: true,
+        };
+        assert!(peers.valid_for(&EndpointRequest::StandingPeers));
+        assert!(grants.valid_for(&EndpointRequest::StandingGrants));
+        for answer in [peers, grants] {
+            assert!(serde_json::to_vec(&answer)?.len() <= MAX_DIRECTORY_BYTES);
+        }
         Ok(())
     }
 }

@@ -97,7 +97,7 @@ use harw_dod_client::evidence::{
     MAX_EVENT_KIND_CHARS, MAX_EVENT_KINDS, MAX_EVIDENCE_COMM_CHARS, MAX_EVIDENCE_PATH_CHARS,
 };
 use harw_dod_client::findings::{DEDUP_KEY_HEX_LEN, MAX_ID_BYTES, is_lower_hex};
-use harw_dod_client::health::SensorFamily;
+use harw_dod_client::health::{FindingsExportCounters, SensorFamily};
 use harw_dod_client::{
     ActiveProfile, ConfigReport, DodClientContext, DodStatus, EvidenceCard, ExportSource,
     ExportState, FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsSummary,
@@ -2399,6 +2399,13 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
                 "decode_errors_total": ipc.decode_errors_total,
             })
         }),
+        "findings_export": report.findings_export.map(|export| {
+            json!({
+                "written_total": export.written_total,
+                "lost_total": export.lost_total,
+                "failures_total": export.failures_total,
+            })
+        }),
     })
 }
 
@@ -2477,8 +2484,8 @@ pub fn sensors_text(snapshot: &DodSnapshot) -> String {
 }
 
 /// Human-readable sensor health (`/dod sensors`). The line of a sensor whose
-/// hardware does not exist here is written in `language`; the table keeps its
-/// stable English tokens.
+/// hardware does not exist here and the line about the findings file are
+/// written in `language`; the table keeps its stable English tokens.
 #[must_use]
 pub fn sensors_text_for(snapshot: &DodSnapshot, language: UiLanguage) -> String {
     let body = sensors_body_text(snapshot, language);
@@ -2537,6 +2544,47 @@ fn not_present_line(sensor: &SensorHealthEntry, language: UiLanguage) -> String 
     };
     let machine = if virtual_machine { machine } else { "" };
     format!("{family}{absent}{machine}")
+}
+
+/// The one quiet line about the sentinel's findings file; `?` stands for a
+/// count the sentinel did not report.
+fn findings_export_line(export: &FindingsExportCounters, language: UiLanguage) -> String {
+    let count = |value: Option<u64>| value.map_or_else(|| "?".to_owned(), |n| n.to_string());
+    let written = count(export.written_total);
+    let lost = count(export.lost_total);
+    let failed = count(export.failures_total);
+    match language {
+        UiLanguage::English => {
+            format!("findings file: {written} rows written, {lost} lost, {failed} failed attempts")
+        }
+        UiLanguage::German => format!(
+            "Befunddatei: {written} Zeilen geschrieben, {lost} verloren, {failed} Fehlversuche"
+        ),
+        UiLanguage::Spanish => format!(
+            "archivo de hallazgos: {written} filas escritas, {lost} perdidas, {failed} intentos fallidos"
+        ),
+        UiLanguage::French => format!(
+            "fichier des constats : {written} lignes écrites, {lost} perdues, {failed} tentatives échouées"
+        ),
+        UiLanguage::Portuguese => format!(
+            "arquivo de achados: {written} linhas gravadas, {lost} perdidas, {failed} tentativas com falha"
+        ),
+        UiLanguage::Japanese => format!(
+            "検出結果ファイル: 書き込み済み {written} 行、消失 {lost} 行、失敗した試行 {failed} 回"
+        ),
+        UiLanguage::ChineseSimplified => {
+            format!("发现文件：已写入 {written} 行，丢失 {lost} 行，失败尝试 {failed} 次")
+        }
+        UiLanguage::Korean => {
+            format!("탐지 결과 파일: 기록된 행 {written}개, 손실 {lost}개, 실패한 시도 {failed}회")
+        }
+        UiLanguage::Vietnamese => format!(
+            "tệp phát hiện: đã ghi {written} dòng, mất {lost} dòng, {failed} lần thử thất bại"
+        ),
+        UiLanguage::Hindi => {
+            format!("निष्कर्ष फ़ाइल: {written} पंक्तियाँ लिखी गईं, {lost} खो गईं, {failed} असफल प्रयास")
+        }
+    }
 }
 
 fn sensors_body_text(snapshot: &DodSnapshot, language: UiLanguage) -> String {
@@ -2610,6 +2658,9 @@ fn sensors_body_text(snapshot: &DodSnapshot, language: UiLanguage) -> String {
             count(ipc.events_total),
             count(ipc.dropped_total)
         ));
+    }
+    if let Some(export) = &report.findings_export {
+        lines.push(findings_export_line(export, language));
     }
     lines.join("\n")
 }
@@ -2774,18 +2825,6 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
         path_check(env, "cgroup-v2", "/sys/fs/cgroup/cgroup.controllers", false),
         path_check(env, "kernel-btf", "/sys/kernel/btf/vmlinux", false),
     ];
-    let tracefs = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-        .iter()
-        .any(|dir| std::fs::metadata(env.path(dir)).is_ok_and(|meta| meta.is_dir()));
-    checks.push(if tracefs {
-        check("tracefs", CheckLevel::Ok, "tracefs directory")
-    } else {
-        check(
-            "tracefs",
-            CheckLevel::Miss,
-            "/sys/kernel/tracing or /sys/kernel/debug/tracing not found",
-        )
-    });
     checks.push(landlock_check(env));
     for tool in ["systemctl", "systemd-sysusers", "systemd-tmpfiles"] {
         checks.push(tool_check(env, tool));
@@ -4069,6 +4108,7 @@ mod tests {
                 }),
                 landlock: None,
                 coverage: None,
+                findings_export: None,
             }),
             health_export: ExportState::Readable,
             findings: summarize(lines, Duration::from_secs(24 * 3600), now()),
@@ -4700,6 +4740,85 @@ mod tests {
         Ok(())
     }
 
+    /// Lost finding rows are one quiet line in every language, never a
+    /// warning; an unreported count is `?`, and without an export there is no
+    /// line at all.
+    #[test]
+    fn dod_sensors_show_the_findings_file_counters_as_one_quiet_line() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        assert!(!sensors_text(&snapshot).contains("findings file"));
+        assert_eq!(sensors_view(&snapshot)["findings_export"], Value::Null);
+
+        snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?
+            .findings_export = Some(FindingsExportCounters {
+            written_total: Some(12),
+            lost_total: Some(2),
+            failures_total: None,
+        });
+        let cases = [
+            (
+                UiLanguage::English,
+                "findings file: 12 rows written, 2 lost, ? failed attempts",
+            ),
+            (
+                UiLanguage::German,
+                "Befunddatei: 12 Zeilen geschrieben, 2 verloren, ? Fehlversuche",
+            ),
+            (
+                UiLanguage::Spanish,
+                "archivo de hallazgos: 12 filas escritas, 2 perdidas, ? intentos fallidos",
+            ),
+            (
+                UiLanguage::French,
+                "fichier des constats : 12 lignes écrites, 2 perdues, ? tentatives échouées",
+            ),
+            (
+                UiLanguage::Portuguese,
+                "arquivo de achados: 12 linhas gravadas, 2 perdidas, ? tentativas com falha",
+            ),
+            (
+                UiLanguage::Japanese,
+                "検出結果ファイル: 書き込み済み 12 行、消失 2 行、失敗した試行 ? 回",
+            ),
+            (
+                UiLanguage::ChineseSimplified,
+                "发现文件：已写入 12 行，丢失 2 行，失败尝试 ? 次",
+            ),
+            (
+                UiLanguage::Korean,
+                "탐지 결과 파일: 기록된 행 12개, 손실 2개, 실패한 시도 ?회",
+            ),
+            (
+                UiLanguage::Vietnamese,
+                "tệp phát hiện: đã ghi 12 dòng, mất 2 dòng, ? lần thử thất bại",
+            ),
+            (
+                UiLanguage::Hindi,
+                "निष्कर्ष फ़ाइल: 12 पंक्तियाँ लिखी गईं, 2 खो गईं, ? असफल प्रयास",
+            ),
+        ];
+        assert_eq!(cases.map(|(language, _)| language), UiLanguage::ALL);
+        for (language, expected) in cases {
+            let text = sensors_text_for(&snapshot, language);
+            assert_eq!(
+                text.lines().filter(|line| *line == expected).count(),
+                1,
+                "{text}"
+            );
+        }
+
+        let view = sensors_view(&snapshot);
+        assert_eq!(view["findings_export"]["written_total"], json!(12));
+        assert_eq!(view["findings_export"]["lost_total"], json!(2));
+        assert_eq!(view["findings_export"]["failures_total"], Value::Null);
+        assert_eq!(view["warnings"], json!([]));
+        Ok(())
+    }
+
     #[test]
     fn sentinel_degradation_reaches_sensors_status_and_doctor() -> TestResult {
         let mut snapshot = fixture_snapshot()?;
@@ -4935,7 +5054,6 @@ mod tests {
         for dir in [
             "sys/fs/cgroup",
             "sys/kernel/btf",
-            "sys/kernel/tracing",
             "sys/kernel/security",
             "bin",
         ] {
@@ -4972,7 +5090,6 @@ mod tests {
         };
         assert_eq!(level("cgroup-v2"), Some(CheckLevel::Ok));
         assert_eq!(level("kernel-btf"), Some(CheckLevel::Miss), "no vmlinux");
-        assert_eq!(level("tracefs"), Some(CheckLevel::Ok));
         assert_eq!(level("landlock"), Some(CheckLevel::Ok));
         assert_eq!(level("systemctl"), Some(CheckLevel::Ok));
         assert_eq!(level("systemd-sysusers"), Some(CheckLevel::Miss));
@@ -4986,7 +5103,7 @@ mod tests {
         let text = doctor_text(&report);
         assert!(text.contains("MISS kernel-btf"), "{text}");
         assert!(
-            text.contains("summary: 9 ok, 0 warnings, 3 missing"),
+            text.contains("summary: 8 ok, 0 warnings, 3 missing"),
             "{text}"
         );
         Ok(())

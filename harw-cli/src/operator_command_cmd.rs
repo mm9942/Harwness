@@ -307,6 +307,7 @@ fn resolve_alias(alias: &str) -> Result<Target, String> {
         in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
+        rollover_fetch: false,
         host: Some(alias.into()),
         socket: None,
         session: None,

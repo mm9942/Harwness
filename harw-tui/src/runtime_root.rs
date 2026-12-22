@@ -1507,9 +1507,14 @@ async fn resume_session(
         .selector
         .resolve_session(raw_selector)
         .map_err(|error| format!("Could not resolve session: {error}"))?;
-    // Schritt 7: `last_opened_at` beim Fortsetzen aktualisieren. Ein Fehler
-    // hier darf das Fortsetzen selbst nicht verhindern (best effort, nur
-    // gemeldet) — die Sitzung bleibt auch ohne aktualisierten Sidecar nutzbar.
+    let (assembly, wiring) = resume
+        .factory
+        .assemble(Some(selected.clone()))
+        .map_err(|error| format!("Could not assemble session: {error}"))?;
+    // Schritt 7: `last_opened_at` beim Fortsetzen aktualisieren, erst nach der
+    // Montage: eine abgelehnte Sitzung bleibt unverändert. Ein Fehler hier darf
+    // das Fortsetzen selbst nicht verhindern (best effort, nur gemeldet) — die
+    // Sitzung bleibt auch ohne aktualisierten Sidecar nutzbar.
     if let Err(error) = meta::touch_opened(&resume.session_store_root, &selected, SystemClock.now())
     {
         tracing::warn!(
@@ -1518,10 +1523,6 @@ async fn resume_session(
             "tui.resume.touch_opened_failed"
         );
     }
-    let (assembly, wiring) = resume
-        .factory
-        .assemble(Some(selected))
-        .map_err(|error| format!("Could not assemble session: {error}"))?;
     let mut runtime = build_root_runtime(
         &assembly,
         wiring,
@@ -2156,6 +2157,59 @@ pub(crate) mod tests {
             last_origin: None,
             last_activity_at: None,
         }
+    }
+
+    /// Wählt immer dieselbe Sitzung.
+    struct FixedSelector(SessionId);
+
+    impl ResumeSessionSelector for FixedSelector {
+        fn available_sessions(&self) -> Result<Vec<SessionId>, String> {
+            Ok(vec![self.0.clone()])
+        }
+
+        fn resolve_session(&self, _selector: &str) -> Result<SessionId, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Lehnt jede Montage ab.
+    struct RefusingFactory;
+
+    impl TuiAssemblyFactory for RefusingFactory {
+        fn assemble(
+            &self,
+            _root_session_id: Option<SessionId>,
+        ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+            Err("refused".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_resume_leaves_the_session_unchanged() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let stored = meta_with("session-a", Some("Alpha"), 1, None, None);
+        meta::save(temp.path(), &stored).map_err(ctx("save meta"))?;
+        let opened = || {
+            meta::peek(temp.path(), &stored.session_id)
+                .map(|meta| meta.last_opened_at)
+                .map_err(ctx("peek meta"))
+        };
+        let before = opened()?;
+        let resume = TuiResume {
+            selector: Box::new(FixedSelector(stored.session_id.clone())),
+            factory: Box::new(RefusingFactory),
+            session_store_root: temp.path().to_path_buf(),
+            open_picker_at_start: false,
+        };
+
+        let error = resume_session(&resume, "session-a", false)
+            .await
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+
+        assert!(error.contains("refused"), "{error}");
+        assert_eq!(opened()?, before);
+        Ok(())
     }
 
     /// [`session_entry_from_meta`] übernimmt Titel und `last_opened_at`,

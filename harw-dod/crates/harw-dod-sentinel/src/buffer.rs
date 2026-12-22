@@ -332,7 +332,7 @@ impl EvidenceBuffer {
     ///     sensor: SensorId::from_str("netmon-0"),
     ///     observed_at: jiff::Timestamp::UNIX_EPOCH,
     ///     actor: None,
-    ///     kind: EventKind::ListenerOpened { port },
+    ///     kind: EventKind::ListenerOpened { port, endpoint: None },
     /// };
     /// buffer.push_event(event(8080));
     /// buffer.push_event(event(9090));
@@ -437,7 +437,7 @@ impl EvidenceBuffer {
     ///     sensor: SensorId::from_str("netmon-0"),
     ///     observed_at: jiff::Timestamp::UNIX_EPOCH,
     ///     actor: None,
-    ///     kind: EventKind::ListenerOpened { port },
+    ///     kind: EventKind::ListenerOpened { port, endpoint: None },
     /// };
     /// buffer.push_event(event(80));
     /// let mark = buffer.mark();
@@ -528,7 +528,7 @@ impl EvidenceBuffer {
     ///     sensor: SensorId::from_str("netmon-0"),
     ///     observed_at: jiff::Timestamp::UNIX_EPOCH,
     ///     actor: None,
-    ///     kind: EventKind::ListenerOpened { port: 8080 },
+    ///     kind: EventKind::ListenerOpened { port: 8080, endpoint: None },
     /// });
     /// let first = buffer.freeze_since(BufferMark::START, jiff::Timestamp::UNIX_EPOCH)?;
     /// assert_eq!(first.evidence.events.len(), 1);
@@ -658,7 +658,10 @@ mod tests {
             sensor: SensorId::from_str("netmon-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -689,7 +692,7 @@ mod tests {
         let ports: Vec<u16> = buffer
             .events()
             .map(|e| match e.kind {
-                EventKind::ListenerOpened { port } => Ok(port),
+                EventKind::ListenerOpened { port, .. } => Ok(port),
                 _ => Err(TestError::Unexpected(
                     "test fixture only produces ListenerOpened".into(),
                 )),
@@ -768,7 +771,7 @@ mod tests {
     fn ports_of<'a>(events: impl Iterator<Item = &'a SecurityEvent>) -> TestResult<Vec<u16>> {
         events
             .map(|e| match e.kind {
-                EventKind::ListenerOpened { port } => Ok(port),
+                EventKind::ListenerOpened { port, .. } => Ok(port),
                 _ => Err(TestError::Unexpected(
                     "test fixture only produces ListenerOpened".into(),
                 )),

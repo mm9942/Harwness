@@ -41,6 +41,10 @@ internal class PersonalUiaEntry(
     // entry or clearing the foreground presentation drops this badge.
     var inbox by mutableStateOf<PersonalUiaBadge?>(null)
 
+    // Unread notices, counted apart from the unread chat above and dropped
+    // with the same presentation.
+    var notices by mutableStateOf<PersonalUiaNoticeBadge?>(null)
+
     fun nameFor(current: PersonalUiaSource?): String? = verifiedName.takeIf { current != null && current == source }
 
     fun withoutPresentation() = PersonalUiaEntry(

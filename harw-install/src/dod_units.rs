@@ -24,8 +24,8 @@
 //! früheren Quellen, am Code begründet):
 //! - `harw-probe-bpf`: `CAP_PERFMON` ist nötig, nicht optional —
 //!   `harw-dod-bpf/src/real.rs::has_attach_capabilities` verweigert das
-//!   Anheften ohne `CAP_BPF` **und** `CAP_PERFMON` (Tracepoint-/FEntry-
-//!   Anheftung über `perf_event_open`).
+//!   Anheften ohne `CAP_BPF` **und** `CAP_PERFMON` (BTF-Tracepoint-/
+//!   FEntry-Anheftung über `bpf(2)`).
 //! - `harw-warden`: eigener Systemnutzer statt `root`. Er schreibt
 //!   `cgroup.freeze`/`cgroup.kill` (root-eigen, 0644; cgroup v2 prüft dort
 //!   die Dateirechte → `CAP_DAC_OVERRIDE`, nicht `CAP_SYS_ADMIN`) und ruft

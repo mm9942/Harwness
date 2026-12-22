@@ -122,6 +122,8 @@ pub enum CoreEvent {
     Turn(TurnEvent),
     /// A session lifecycle event.
     Session(SessionEvent),
+    /// The model call of the leg starts.
+    ProviderRequest(Option<harw_protocol::endpoint::ProviderClass>),
 }
 
 /// Channel a [`CoreRuntime`] pushes its events into during one leg.
@@ -723,10 +725,11 @@ fn require_same_wire_request(
 }
 
 fn forward(sink: &Arc<dyn EventSink>, event: CoreEvent) {
-    sink.emit(match event {
-        CoreEvent::Turn(event) => DriverEvent::Turn(event),
-        CoreEvent::Session(event) => DriverEvent::Session(event),
-    });
+    match event {
+        CoreEvent::Turn(event) => sink.emit(DriverEvent::Turn(event)),
+        CoreEvent::Session(event) => sink.emit(DriverEvent::Session(event)),
+        CoreEvent::ProviderRequest(class) => sink.provider_requested(class),
+    }
 }
 
 /// Shared cell holding the sink of the most recent leg of one session.
@@ -1087,9 +1090,7 @@ impl TurnDriver for CoreTurnDriver {
             let token = CancelToken::new();
             let (tx, rx) = mpsc::unbounded_channel();
             self.runtime.bind_live_sink(&session_id, Arc::clone(&sink));
-            let leg = self
-                .runtime
-                .compact_session(&session_id, token.clone(), tx);
+            let leg = self.runtime.compact_session(&session_id, token.clone(), tx);
             let retry = ModelRetryProgress::default();
             Self::pump(leg, rx, &mut cancel, &token, retry, &sink)
                 .await
@@ -1305,7 +1306,9 @@ impl LimitsSnapshot {
     }
 
     fn view(self, agents_tokens: Option<u64>) -> SessionLimitsView {
-        let policy = self.policy.filter(|policy| policy.context_window_tokens() > 0);
+        let policy = self
+            .policy
+            .filter(|policy| policy.context_window_tokens() > 0);
         // The largest value of a type means "no limit".
         let ceiling = self.ceiling;
         let (used_rounds, used_tokens, used_seconds) = match self.usage.ended() {
@@ -1886,15 +1889,13 @@ impl HarwCoreRuntime {
             ));
         }
         Ok(Arc::clone(
-            self.slots()?
-                .entry(session_id.clone())
-                .or_insert_with(|| {
-                    self.publish_limits(session_id, policy, ceiling, delegation);
-                    if let Some(limits) = selected.limits {
-                        self.note_limits(session_id, |view| view.narrow(&limits));
-                    }
-                    slot
-                }),
+            self.slots()?.entry(session_id.clone()).or_insert_with(|| {
+                self.publish_limits(session_id, policy, ceiling, delegation);
+                if let Some(limits) = selected.limits {
+                    self.note_limits(session_id, |view| view.narrow(&limits));
+                }
+                slot
+            }),
         ))
     }
 
@@ -1903,6 +1904,41 @@ impl HarwCoreRuntime {
         session_id: &SessionId,
     ) -> Result<Arc<tokio::sync::Mutex<Slot>>, DriverBridgeError> {
         self.slot(session_id, None).await
+    }
+}
+
+/// Reports the start of each model call of one leg.
+struct ObservedModel<'a> {
+    inner: &'a dyn ModelProvider,
+    events: &'a CoreEvents,
+}
+
+impl ModelProvider for ObservedModel<'_> {
+    fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            // `drive` first forwards the turn events that are already queued.
+            tokio::task::yield_now().await;
+            // Sending the kind of provider needs a core method that does not
+            // exist yet.
+            let _ = self.events.send(CoreEvent::ProviderRequest(None));
+            self.inner.respond(request).await
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(&self, session: &SessionId) -> Option<harw_core::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
     }
 }
 
@@ -2192,9 +2228,13 @@ impl CoreRuntime for HarwCoreRuntime {
                 turn_events,
                 ..
             } = &mut *guard;
+            let model = ObservedModel {
+                inner: core.model.as_ref(),
+                events: &events,
+            };
             let leg = run_turn_durable(
                 &mut core.session,
-                core.model.as_ref(),
+                &model,
                 core.store.as_ref(),
                 &self.approvals,
                 input,
@@ -2222,11 +2262,15 @@ impl CoreRuntime for HarwCoreRuntime {
                 turn_events,
                 ..
             } = &mut *guard;
+            let model = ObservedModel {
+                inner: core.model.as_ref(),
+                events: &events,
+            };
             // Non-consuming entry point: the host's backend already resolved
             // the durable request (see the module docs).
             let leg = resume_after_resolved_approval(
                 &mut core.session,
-                core.model.as_ref(),
+                &model,
                 core.store.as_ref(),
                 &self.approvals,
                 actor,
@@ -2256,9 +2300,13 @@ impl CoreRuntime for HarwCoreRuntime {
                 turn_events,
                 ..
             } = &mut *guard;
+            let model = ObservedModel {
+                inner: core.model.as_ref(),
+                events: &events,
+            };
             let leg = resume_after_resolved_question(
                 &mut core.session,
-                core.model.as_ref(),
+                &model,
                 core.store.as_ref(),
                 &self.approvals,
                 actor,
@@ -3595,6 +3643,85 @@ mod live_events {
         }
     }
 
+    /// The start and end of a turn and its model calls, in their order.
+    #[derive(Default)]
+    struct OrderSink(Mutex<Vec<&'static str>>);
+
+    impl OrderSink {
+        fn note(&self, name: &'static str) {
+            if let Ok(mut names) = self.0.lock() {
+                names.push(name);
+            }
+        }
+    }
+
+    impl EventSink for OrderSink {
+        fn provider_requested(&self, class: Option<harw_protocol::endpoint::ProviderClass>) {
+            self.note(if class.is_none() { "request" } else { "class" });
+        }
+
+        fn emit(&self, event: DriverEvent) {
+            match event {
+                DriverEvent::Session(SessionEvent::TurnStarted { .. }) => self.note("started"),
+                DriverEvent::Turn(TurnEvent::TurnCompleted { .. }) => self.note("completed"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_call_is_reported_once_within_its_turn() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let driver = CoreTurnDriver::with_factory(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::new(CappedFactory {
+                store: Arc::new(harw_core::InMemoryStateStore::new()),
+                model: Arc::new(echo()),
+                spawner: false,
+            }),
+        )?;
+        let sink = Arc::new(OrderSink::default());
+        let cancel = tokio::sync::watch::channel(false).1;
+        let input = leg_input(&SessionId::new());
+        let outcome = TurnDriver::run_turn(&driver, input, cancel, Arc::clone(&sink) as _).await?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let names = sink.0.lock().map_err(|_| "poisoned")?;
+        assert_eq!(*names, ["started", "request", "completed"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_observed_model_keeps_the_answers_of_its_provider() {
+        struct Pinned;
+
+        impl ModelProvider for Pinned {
+            fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+                Box::pin(async { Ok(harw_core::ModelResponse::text("ok")) })
+            }
+
+            fn pinned_model_id(&self) -> Option<String> {
+                Some("model".to_owned())
+            }
+
+            fn pinned_provider_id(&self) -> Option<String> {
+                Some("provider".to_owned())
+            }
+
+            fn pacing_wait(&self) -> Option<Duration> {
+                Some(Duration::from_secs(3))
+            }
+        }
+
+        let (events, _received) = mpsc::unbounded_channel();
+        let model = ObservedModel {
+            inner: &Pinned,
+            events: &events,
+        };
+        assert_eq!(model.pinned_model_id().as_deref(), Some("model"));
+        assert_eq!(model.pinned_provider_id().as_deref(), Some("provider"));
+        assert_eq!(model.pacing_wait(), Some(Duration::from_secs(3)));
+    }
+
     fn capped_runtime(
         model: impl ModelProvider + 'static,
         spawner: bool,
@@ -3670,9 +3797,7 @@ mod live_events {
             compact_percent: Some(40),
             ..SessionLimits::default()
         };
-        runtime
-            .apply_setting(&sid, Setting::Limits(limits))
-            .await?;
+        runtime.apply_setting(&sid, Setting::Limits(limits)).await?;
         assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
         let view = runtime.session_limits(&sid)?.ok_or("no view")?;
         assert_eq!(view.threshold_tokens, Some(40_000));
@@ -3698,9 +3823,7 @@ mod live_events {
             turn_rounds: Some(100),
             ..SessionLimits::default()
         };
-        runtime
-            .apply_setting(&sid, Setting::Limits(raised))
-            .await?;
+        runtime.apply_setting(&sid, Setting::Limits(raised)).await?;
         turn(&runtime, &sid).await?;
         assert_eq!(turn_limits(&runtime, &sid).await?, Some(CEILING));
         runtime
@@ -3754,9 +3877,7 @@ mod live_events {
             turn_rounds: Some(1),
             ..SessionLimits::default()
         };
-        runtime
-            .apply_setting(&sid, Setting::Limits(limits))
-            .await?;
+        runtime.apply_setting(&sid, Setting::Limits(limits)).await?;
         assert!(matches!(
             turn(&runtime, &sid).await?,
             CoreOutcome::Cancelled {
@@ -3799,9 +3920,7 @@ mod live_events {
             agents_tokens: Some(30_000),
             ..SessionLimits::default()
         };
-        runtime
-            .apply_setting(&sid, Setting::Limits(limits))
-            .await?;
+        runtime.apply_setting(&sid, Setting::Limits(limits)).await?;
         // Loaded, but no turn yet: unknown, not zero.
         let view = runtime.session_limits(&sid)?.ok_or("no view")?;
         assert_eq!(

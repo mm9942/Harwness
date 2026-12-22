@@ -43,6 +43,8 @@ pub(super) struct Mount<'a> {
     pub(super) catalog: &'a Arc<PersonalUiaCatalog>,
     pub(super) membership: &'a Arc<Registry>,
     pub(super) instances: &'a [MountedInstance],
+    /// Mounted owner of the server protection, if any.
+    pub(super) dod_watch: Option<&'a harw_runtime::dod_watch::DodOwnerHandle>,
 }
 
 impl Mount<'_> {

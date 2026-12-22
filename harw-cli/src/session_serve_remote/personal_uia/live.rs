@@ -915,10 +915,18 @@ const fn applied_purpose(purpose: PersonalTurnPurpose) -> AssistantTurnPurpose {
     }
 }
 
-/// A purpose written in the message wins over the requested ones, and an
-/// invalid one is refused as in the first version.
+/// A message that opens with a disclosure directive carries its purpose
+/// itself. The approval of that disclosure is bound to it, so a requested
+/// purpose would refuse the whole message. An invalid one is refused as in
+/// the first version.
 fn selected_purpose(text: &str, requested: &[AssistantTurnPurpose]) -> Option<PersonalTurnPurpose> {
-    if text.starts_with("/persona --purpose=") {
+    let directive = text
+        .split_once(char::is_whitespace)
+        .map_or(text, |(directive, _)| directive);
+    if matches!(
+        directive,
+        "/persona" | "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona"
+    ) {
         return crate::personal_uia_persona::checked_purpose(text);
     }
     Some(
@@ -1520,10 +1528,9 @@ mod tests {
 
         let cancel = CancelToken::new();
         let ticket = tickets.remove(0);
-        let (left, ()) = tokio::join!(
-            ticket.wait_while(&cancel, || async { Ok(()) }),
-            async { cancel.cancel(CancelReason::User) }
-        );
+        let (left, ()) = tokio::join!(ticket.wait_while(&cancel, || async { Ok(()) }), async {
+            cancel.cancel(CancelReason::User)
+        });
         assert!(matches!(left, Ok(None)));
         assert_eq!(conversation.lock().waiting.len(), 6);
         drop(tickets);
@@ -1629,6 +1636,16 @@ mod tests {
             Some(PersonalTurnPurpose::Plan)
         );
         assert_eq!(choose("/persona --purpose=execute it", &[Wire::Plan]), None);
+        for directed in ["/persona hi", "/recall tea hi", "/recall+persona tea hi"] {
+            assert_eq!(
+                choose(directed, &[Wire::Plan]),
+                Some(PersonalTurnPurpose::Converse)
+            );
+        }
+        assert_eq!(
+            choose("please /recall tea", &[Wire::Plan]),
+            Some(PersonalTurnPurpose::Plan)
+        );
         for purpose in [Wire::Converse, Wire::Explain, Wire::ExploreIdea] {
             assert_eq!(
                 supported_purpose(purpose).map(applied_purpose),

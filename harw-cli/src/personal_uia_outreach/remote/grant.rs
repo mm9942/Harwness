@@ -1,5 +1,6 @@
 //! Local disclosure is opt-in for each device and never enables a background
-//! interaction. Re-enrollment drops watch consent and rotates every handle.
+//! interaction by itself. `manage` lets the device raise the contact mode after
+//! its own review. Re-enrollment drops watch consent and rotates every handle.
 use super::*;
 use crate::{personal_uia_grant::Target, personal_uia_provision::INVALID_CONFIRMATION};
 use harw_protocol::uia::{AssistantCapability, CoordinatorRef};
@@ -12,7 +13,8 @@ const DEVICES: usize = 32;
 
 #[derive(Debug, clap::Args)]
 pub(in crate::personal_uia_outreach) struct Args {
-    /// Read timing metadata, allow stricter limits, or revoke remote controls.
+    /// Read timing metadata, allow stricter limits, also allow raising the
+    /// contact mode, or revoke remote controls.
     #[arg(long, value_enum)]
     pub(super) access: Access,
     /// Share the notice inbox instead of the contact controls. Off by default.
@@ -31,7 +33,17 @@ pub(in crate::personal_uia_outreach) struct Args {
 pub(super) enum Access {
     Read,
     Restrict,
+    /// Also raise the mode, the research switch and the frequency.
+    Manage,
     Off,
+}
+
+/// Access to the contact policy. A share from before it existed has none.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ContactAccess {
+    View,
+    Raise,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +57,8 @@ pub(in crate::personal_uia_outreach) struct Share {
     pub(super) can_watch: bool,
     pub(super) watching: bool,
     pub(super) key: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) contact: Option<ContactAccess>,
 }
 
 impl Drop for Share {
@@ -60,6 +74,7 @@ pub(in crate::personal_uia_outreach) fn valid_shares(rows: &[Share], revision: u
                 && row.key != [0; 32]
                 && (!row.watching || row.can_watch)
                 && (!row.can_watch || row.writable)
+                && (row.contact != Some(ContactAccess::Raise) || row.writable)
                 && !rows[..i]
                     .iter()
                     .any(|other| other.device == row.device || other.revision == row.revision)
@@ -98,11 +113,12 @@ pub(in crate::personal_uia_outreach) fn manage(
     if args.notices {
         return notices::manage_notices(home, target, args);
     }
-    if args.allow_watch && args.access != Access::Restrict {
+    if args.allow_watch && !matches!(args.access, Access::Restrict | Access::Manage) {
         return Err(HostError::Protocol(
-            "--allow-watch erfordert --access restrict.".into(),
+            "--allow-watch erfordert --access restrict oder manage.".into(),
         ));
     }
+    let manages = args.access == Access::Manage;
     if args.access == Access::Off {
         // Withdrawal remains possible when the sender grant is gone.
         return target.with_current_work_directory(|dir, record| {
@@ -139,11 +155,17 @@ pub(in crate::personal_uia_outreach) fn manage(
         target.with_current_work_grant(epoch, grant.revision, grant.expires_at, || {
             visit.current()?;
             let mut store = Transaction::<Outbox>::begin(dir, &record.instance)?;
+            if manages && store.data.standing.as_ref().is_none_or(|row| row.quiet.is_none()) {
+                return Err(HostError::Denied(
+                    "Lege zuerst Ruhezeiten mit „outreach mode --time-zone … --quiet-from … --quiet-until …“ fest.".into(),
+                ));
+            }
             let revision = store.data.revision.checked_add(1).and_then(NonZeroU64::new).ok_or_else(invalid)?;
             let binding = visit.binding(RELEASE)?;
             let review = digest(&(
-                "harw.personal-uia.outreach.grant/v1", binding, revision, args.access,
-                args.allow_watch, "timing_only", "no_egress", "no_activation",
+                "harw.personal-uia.outreach.grant/v2", binding, revision, args.access,
+                args.allow_watch, "timing_and_contact_policy", "no_egress",
+                if manages { "may_activate_contact" } else { "no_activation" },
             ))?;
             let applied = confirmed(args, review)?;
             if applied {
@@ -156,8 +178,9 @@ pub(in crate::personal_uia_outreach) fn manage(
                 getrandom::fill(&mut key[..]).map_err(|_| invalid())?;
                 store.data.sharing.push(Share {
                     device: visit.member.device.clone(), binding, expires_at: grant.expires_at, revision,
-                    writable: args.access == Access::Restrict,
+                    writable: args.access != Access::Read,
                     can_watch: args.allow_watch, watching: false, key: *key,
+                    contact: Some(if manages { ContactAccess::Raise } else { ContactAccess::View }),
                 });
                 store.data.advance()?;
                 store.save_guarded(now, grant.expires_at, || visit.current().is_ok())?;
@@ -167,10 +190,11 @@ pub(in crate::personal_uia_outreach) fn manage(
                 "device": visit.member.device, "instance":record.instance.instance_id,
                 "access": args.access, "sharing_revision": revision,
                 "grant_revision":grant.revision, "expires_at":grant.expires_at, "coordinator_epoch":epoch,
-                "disclosure": ["enabled","paused_until","active_contact_time_zones","quiet_hours","contact_expiry"],
-                "restrictions":args.access == Access::Restrict, "watch_allowed": args.allow_watch,
+                "disclosure": ["enabled","paused_until","active_contact_time_zones","quiet_hours","contact_expiry",
+                    "contact_mode","research_initiative","interval","limits","topic_count_and_mute_state"],
+                "restrictions":args.access != Access::Read, "watch_allowed": args.allow_watch,
                 "watch_source": "this_device_foreground_unread", "watching":false,
-                "start_contact": false, "new_recipients":false, "push":false, "model_access":false,
+                "start_contact": manages, "new_recipients":false, "push":false, "model_access":false,
                 "confirmation": (!applied).then_some(review),
             });
             Ok(super::super::readable_term(report, grant.expires_at))

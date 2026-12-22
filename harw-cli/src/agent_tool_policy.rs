@@ -416,6 +416,7 @@ mod tests {
             generation: 1,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         })?;
         let node = NodeId::try_from_str("dedicated-agent")?;
         let make_row = |scope: TenantId| -> Result<AgentRow, Box<dyn std::error::Error>> {

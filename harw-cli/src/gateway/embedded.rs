@@ -10,7 +10,7 @@ use harw_runtime::{
 
 use super::{
     GatewayEntry, channel_principal, gateway_assembly, open_gateway_secret_resolver,
-    shutdown_signal,
+    refuse_isolated_workspace, shutdown_signal,
 };
 use crate::{
     embedded_uia::{EmbeddedUia, profiled},
@@ -80,6 +80,7 @@ pub(crate) fn run(
         harw_agent_artifact::Bundle::from_artifact(&embedded.artifact).map_err(|_| REFUSED)?;
     let agent = EmbeddedAgent::from_bundle(bundle, &embedded.artifact).map_err(|_| REFUSED)?;
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    refuse_isolated_workspace(&home, &cwd)?;
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))
         .map_err(|error| error.to_string())?;
     let sessions_root = crate::runtime_entry::profile_sessions_root(&home)?;

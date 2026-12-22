@@ -80,6 +80,10 @@ impl Visit {
             | Change::Snooze { .. }
             | Change::PauseSchedule { .. }
             | Change::CancelSchedule { .. } => self.schedule_action(change, grant, approval)?,
+            Change::CreateReminder { .. }
+            | Change::CreateResearch { .. }
+            | Change::EditAutomation { .. }
+            | Change::ResumeAutomation { .. } => self.automation_action(change, grant, approval)?,
             Change::WatchInbox { .. }
             | Change::QuietHours { .. }
             | Change::WithdrawContact { .. }

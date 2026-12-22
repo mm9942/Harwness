@@ -29,7 +29,9 @@ type Detail = {
   evidence: { label: string; digest?: string; recorded_at?: string }[];
   result?: { digest: string; revision: string; requires_owner_acceptance: boolean };
   open?: Open;
-  attribution?: { executor?: Party; initiator?: Party; purpose?: string; budget?: Usage; usage?: Usage };
+  attribution?: {
+    executor?: Party; initiator?: Party; purpose?: string; budget?: Usage; usage?: Usage; parent_work?: string;
+  };
   gaps: string[];
 };
 type Page = { kind: "page"; state: Filter | null; older: boolean; rows: Row[]; next: string | null; gaps: string[] };
@@ -59,6 +61,9 @@ const states: Record<string, string> = {
 const causes: Record<string, string> = {
   owner: "Eigentümer", message: "Nachricht", schedule: "Zeitplan", watch: "Beobachtung",
   assistant: "Assistent", peer: "Andere UIA",
+};
+const purposes: Record<string, string> = {
+  analysis: "Analyse", review: "Prüfung", verify_artifact: "Prüfsumme prüfen", text_review: "Textprüfung",
 };
 const waits: Record<string, string> = {
   question: "Antwort auf eine Frage", approval: "Freigabe", budget: "Budget",
@@ -209,6 +214,7 @@ function readDetail(value: unknown): Detail {
       return {
         executor: maybe(found.executor, readParty), initiator: maybe(found.initiator, readParty),
         purpose: maybe(found.purpose, text), budget: maybe(found.budget, readUsage), usage: maybe(found.usage, readUsage),
+        parent_work: maybe(found.parent_work, filled),
       };
     }),
     gaps: list(detail.gaps, 16, text),
@@ -394,8 +400,15 @@ function Target({ value }: { value: Open }) {
   }
 }
 
-function DetailView({ value }: { value: Detail }) {
+/** A word that this page does not know is shown as it is. */
+function Purpose({ value }: { value?: string }) {
+  if (value === undefined) return <>{unrecorded}</>;
+  return Object.hasOwn(purposes, value) ? <>{purposes[value]}</> : <bdi>{value}</bdi>;
+}
+
+function DetailView({ value, busy, run }: { value: Detail; busy: boolean; run: SlotProps["run"] }) {
   const { plan, result, attribution } = value;
+  const parent = attribution?.parent_work;
   return <article>
     <Facts row={value.row} />
     <Gaps gaps={value.gaps} />
@@ -430,10 +443,16 @@ function DetailView({ value }: { value: Detail }) {
     {attribution ? <dl className="assistant-facts">
       <div><dt>Ausgeführt von</dt><dd><PartyName value={attribution.executor} /></dd></div>
       <div><dt>Veranlasst von</dt><dd><PartyName value={attribution.initiator} /></dd></div>
-      <div><dt>Zweck</dt><dd>{attribution.purpose === undefined ? unrecorded : <bdi>{attribution.purpose}</bdi>}</dd></div>
+      <div><dt>Zweck</dt><dd><Purpose value={attribution.purpose} /></dd></div>
       <UsageFacts label="Budget" value={attribution.budget} />
       <UsageFacts label="Verbrauch" value={attribution.usage} />
     </dl> : <p>{unrecorded}</p>}
+    {parent !== undefined && <>
+      <p>Teil einer anderen Arbeit</p>
+      <button disabled={busy} onClick={() => void run({
+        action: "domain", domain: "work_list", operation: { op: "detail", work: parent },
+      })}>Übergeordnete Arbeit öffnen</button>
+    </>}
   </article>;
 }
 
@@ -501,7 +520,7 @@ function ActivityView({ state, busy, run }: SlotProps): JSX.Element {
         if (listed) setClosed(data);
         else choose(filter);
       }}>Zurück</button>
-      {fresh && <DetailView value={opened} />}
+      {fresh && <DetailView value={opened} busy={busy} run={run} />}
     </> : listed && <PageView page={listed} busy={busy} run={run} />}
   </section>;
 }

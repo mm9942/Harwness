@@ -21,7 +21,7 @@ pub enum DodAction {
     /// Zeigt den Zustand der Suite: Installation, Konfiguration, Units,
     /// Warden, Sensoren und Befunde (funktioniert auch ohne installierte Suite).
     Status,
-    /// Prüft lesend die Voraussetzungen (cgroup v2, BTF, tracefs, Landlock,
+    /// Prüft lesend die Voraussetzungen (cgroup v2, BTF, Landlock,
     /// systemd, Daemons, Units, Konfiguration, Exporte); ändert nichts.
     Doctor,
     /// Listet die jüngsten Befunde aus dem Export, neueste zuerst.

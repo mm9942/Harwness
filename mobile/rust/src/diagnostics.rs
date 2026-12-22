@@ -11,6 +11,8 @@ use harw_types::TurnId;
 
 #[cfg(feature = "onion")]
 mod remote;
+#[cfg(feature = "onion")]
+pub(crate) mod standing;
 
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_EXPORT_BYTES: usize = 64 * 1024;
@@ -639,6 +641,9 @@ pub struct DiagnosticSnapshot {
 #[derive(Default)]
 struct DiagnosticState {
     ring: DiagnosticRing,
+    /// Who read what over a remote window. Never part of an export.
+    #[cfg(feature = "onion")]
+    journal: standing::Journal,
     last_scope: u64,
     summary_barrier: u64,
 }
@@ -647,6 +652,8 @@ struct DiagnosticState {
 pub(crate) struct DiagnosticLog {
     origin: Instant,
     state: Mutex<DiagnosticState>,
+    #[cfg(feature = "onion")]
+    standing: standing::Signals,
 }
 
 impl Default for DiagnosticLog {
@@ -654,6 +661,8 @@ impl Default for DiagnosticLog {
         Self {
             origin: Instant::now(),
             state: Mutex::default(),
+            #[cfg(feature = "onion")]
+            standing: standing::Signals::default(),
         }
     }
 }

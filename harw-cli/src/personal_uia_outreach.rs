@@ -1,6 +1,8 @@
 //! Opt-in spontaneous personal conversation. A local owner authorizes a
 //! topic, a bounded reflection may choose silence, and only the mounted
-//! gateway can publish an opening. Explicit reminders use a separate inbox.
+//! gateway can publish an opening. The standing contact mode decides whether
+//! the assistant may also choose an occasion itself. Its quiet hours and
+//! limits bind single approvals too. Explicit reminders use a separate inbox.
 
 mod authority;
 mod calendar;
@@ -8,6 +10,7 @@ mod driver;
 mod feedback;
 mod inbox;
 mod kinds;
+mod local;
 pub(crate) mod notices;
 mod policy;
 mod reflection;
@@ -24,7 +27,8 @@ pub(crate) use tests::simulate_receipt_loss;
 
 use std::{fs::File, path::Path};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+use harw_ops::proactive::ContactMode;
 use harw_session_host::{
     HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
 };
@@ -42,8 +46,9 @@ pub(crate) use calendar::CalendarContact;
 pub(crate) use driver::tick;
 use inbox::Kind;
 pub(crate) use inbox::{enqueue_reminder, withdraw_reminder};
-use policy::{Outbox, State, Suppression, Timing, Topic};
-pub(crate) use remote::install;
+pub(crate) use local::install_proactive;
+use policy::{AllowedTopic, Outbox, Quiet, Rule, State, Suppression, Timing, Topic, Update};
+pub(crate) use remote::{install, install_contact};
 use storage::{Transaction, invalid};
 
 #[derive(Args, Debug)]
@@ -64,10 +69,19 @@ enum Command {
     Status,
     /// Review or authorize a low-risk remembered topic. No message is sent by this command.
     Enable(Enable),
+    /// Show or change the standing contact mode and its limits. Less contact applies
+    /// at once. More contact needs a preview and its confirmation.
+    Mode(ModeArgs),
+    /// Review or allow a remembered topic for the personal mode. This neither turns
+    /// contact on nor sends a message.
+    Allow(Allow),
+    /// Withdraw a standing topic and what was queued because of it.
+    Disallow(Topic),
     /// Review or revoke remote contact controls, or the notice inbox with --notices,
     /// for this exact owner device. Neither includes the other.
     Share(remote::Args),
-    /// Stop new openings and cancel queued or composing ones. Reminders are independent.
+    /// Stop new openings and cancel queued or composing ones. A later approval turns on
+    /// follow-ups only. Reminders are independent.
     Off,
     /// Defer optional conversations through this absolute RFC-3339 instant.
     Pause {
@@ -109,6 +123,114 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Mode {
+    /// No contact without a request.
+    Off,
+    /// Only openings that the owner approved one by one.
+    FollowUps,
+    /// Also occasions the assistant chooses among the allowed topics.
+    Personal,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Args, Debug)]
+struct ModeArgs {
+    #[arg(value_enum)]
+    mode: Option<Mode>,
+    /// Let the assistant share research without a request.
+    #[arg(long, value_enum)]
+    research: Option<Switch>,
+    /// Minimum hours between optional attempts, 24–720.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(24..=720))]
+    interval_hours: Option<u16>,
+    /// Maximum attempts in any rolling week, 1–7.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=7))]
+    weekly_limit: Option<u8>,
+    /// IANA time zone for the standing quiet hours, e.g. Europe/Berlin.
+    #[arg(long, requires_all = ["quiet_from", "quiet_until"])]
+    time_zone: Option<String>,
+    #[arg(long, requires = "time_zone")]
+    quiet_from: Option<String>,
+    #[arg(long, requires = "time_zone")]
+    quiet_until: Option<String>,
+    /// Confirmation returned for exactly this preview and current policy revision.
+    #[arg(long)]
+    confirm: Option<String>,
+}
+
+impl ModeArgs {
+    /// Quiet hours come first, because the wider contact choices require them.
+    fn updates(&self) -> Result<Vec<Update>, HostError> {
+        let mut updates = Vec::new();
+        if let (Some(zone), Some(from), Some(until)) =
+            (&self.time_zone, &self.quiet_from, &self.quiet_until)
+        {
+            updates.push(Update::Quiet(Some(Quiet {
+                zone: zone.clone(),
+                from: from.parse().map_err(time_error)?,
+                until: until.parse().map_err(time_error)?,
+            })));
+        }
+        updates.extend(self.interval_hours.map(Update::Interval));
+        updates.extend(self.weekly_limit.map(|limit| Update::Weekly(Some(limit))));
+        updates.extend(self.mode.map(|mode| {
+            Update::Mode(match mode {
+                Mode::Off => ContactMode::Off,
+                Mode::FollowUps => ContactMode::FollowUps,
+                Mode::Personal => ContactMode::Personal,
+            })
+        }));
+        updates.extend(
+            self.research
+                .map(|value| Update::Research(matches!(value, Switch::On))),
+        );
+        Ok(updates)
+    }
+}
+
+#[derive(Args, Debug)]
+struct Allow {
+    #[command(flatten)]
+    topic: Topic,
+    /// I reviewed the topic as non-sensitive and suitable for spontaneous contact.
+    #[arg(long)]
+    low_risk: bool,
+    /// Allow the approved processor and all authorized readers of the canonical conversation.
+    #[arg(long)]
+    allow_canonical_readership: bool,
+    /// Confirmation returned for exactly this preview and current policy revision.
+    #[arg(long)]
+    confirm: Option<String>,
+}
+
+fn reviewed(low_risk: bool, readership: bool) -> Result<(), HostError> {
+    if !low_risk || !readership {
+        return Err(HostError::Denied(
+            "Bestätige die Eignung des Themas und die Leserschaft mit --low-risk und --allow-canonical-readership.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn time_error(_: jiff::Error) -> HostError {
+    HostError::Protocol("Ruhezeiten als HH:MM angeben.".into())
+}
+
+/// Accept exactly the confirmation of this preview.
+fn accepted(confirm: Option<&str>, token: &str) -> Result<bool, HostError> {
+    match confirm {
+        None => Ok(false),
+        Some(value) if value == token => Ok(true),
+        Some(_) => Err(HostError::Denied(INVALID_CONFIRMATION.into())),
+    }
+}
+
 #[derive(Args, Debug)]
 struct Enable {
     #[command(flatten)]
@@ -146,12 +268,12 @@ struct Enable {
 
 impl Enable {
     fn timing(&self) -> Result<Timing, HostError> {
-        if !self.low_risk || !self.allow_canonical_readership {
-            return Err(HostError::Denied(
-                "Bestätige die Eignung des Themas und die Leserschaft mit --low-risk und --allow-canonical-readership.".into(),
+        reviewed(self.low_risk, self.allow_canonical_readership)?;
+        if !(24..=168).contains(&self.interval_hours) {
+            return Err(HostError::Protocol(
+                "Der Mindestabstand einer Einzelfreigabe beträgt 24 bis 168 Stunden.".into(),
             ));
         }
-        let time_error = |_| HostError::Protocol("Ruhezeiten als HH:MM angeben.".into());
         Ok(Timing {
             zone: self.time_zone.clone(),
             quiet_from: self.quiet_from.parse().map_err(time_error)?,
@@ -257,21 +379,20 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                     if request.expires_at.is_none() {
                         timing.expires_at = auth.expires_at;
                     }
+                    // An approval turns contact on. The owner sees that here.
+                    let activates = store.data.mode() == ContactMode::Off;
+                    let mode = if activates { ContactMode::FollowUps } else { store.data.mode() };
                     let token = digest(&(
                         "harw.personal-uia.review-opening/v1", target.profile_name(),
                         target.directory_identity()?, epoch, store.data.revision, &auth, &timing,
-                        "one_optional_question", "low_risk", "canonical_readers", "no_push",
+                        "one_optional_question", "low_risk", "canonical_readers", "no_push", mode,
                     ))?.to_string();
-                    let applied = match &request.confirm {
-                        None => false,
-                        Some(value) if value == &token => true,
-                        Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
-                    };
+                    let applied = accepted(request.confirm.as_deref(), &token)?;
                     let event = store.data.issue(auth.clone(), timing.clone(), Timestamp::now())?;
                     if applied {
                         store.save()?;
                     }
-                    Ok(json!({
+                    let mut report = json!({
                         "state": if applied { "enabled" } else { "preview" },
                         "instance": record.instance.instance_id, "device": target.member().device,
                         "occurrence": event, "topic": auth.topic,
@@ -281,6 +402,74 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                         "processor": auth.processor, "audience": "authorized_canonical_readers",
                         "timing": readable(&timing), "policy_revision": store.data.revision,
                         "max_attempts": 1, "push": false, "confirmation": (!applied).then_some(token),
+                    });
+                    if activates {
+                        report["contact_mode"] = json!(mode);
+                    }
+                    Ok(report)
+                })
+            },
+        ),
+        Command::Mode(request) => target.with_current_work_directory(|dir, record| {
+            authority::require_owner(target)?;
+            let updates = request.updates()?;
+            if updates.is_empty() {
+                let store = storage::read::<Outbox>(dir, &record.instance)?;
+                return Ok(status(&store, record));
+            }
+            let mut store = Transaction::<Outbox>::begin(dir, &record.instance)?;
+            let expected = store.data.revision;
+            let change = store.data.revise(updates)?;
+            let token = policy_review(
+                target.profile_name(), target.directory_identity()?, record, expected, &store.data,
+            )?;
+            let confirmed = accepted(request.confirm.as_deref(), &token)?;
+            let applied = change.changed && (!change.raises || confirmed);
+            if change.changed {
+                store.data.advance()?;
+            }
+            if applied {
+                store.save()?;
+            }
+            let mut report = status(&store.data, record);
+            report["state"] = json!(match (change.changed, applied) {
+                (false, _) => "unchanged",
+                (true, true) => "applied",
+                (true, false) => "preview",
+            });
+            report["withdrawn"] = json!(change.withdrawn);
+            report["confirmation"] = json!((change.changed && !applied).then_some(token));
+            Ok(report)
+        }),
+        Command::Allow(request) => target.with_current_work_directory_at_live_epoch(
+            |dir, _, record, epoch| {
+                reviewed(request.low_risk, request.allow_canonical_readership)?;
+                authority::with_evidence(home, target, dir, record, &request.topic, |input| {
+                    let mut store = Transaction::<Outbox>::begin(dir, &record.instance)?;
+                    let auth = input.authorization;
+                    let token = digest(&(
+                        "harw.personal-uia.contact-topic/v1", target.profile_name(),
+                        target.directory_identity()?, epoch, store.data.revision, &auth,
+                        "standing_topic", "low_risk", "canonical_readers", "no_push",
+                    ))?.to_string();
+                    let applied = accepted(request.confirm.as_deref(), &token)?;
+                    store.data.allow(AllowedTopic {
+                        topic: auth.topic.clone(),
+                        device: auth.device.clone(),
+                        owner: auth.owner,
+                    })?;
+                    store.data.advance()?;
+                    if applied {
+                        store.save()?;
+                    }
+                    Ok(json!({
+                        "state": if applied { "applied" } else { "preview" },
+                        "instance": record.instance.instance_id, "device": auth.device,
+                        "topic": auth.topic, "fact_revision": auth.fact_revision,
+                        "processor": auth.processor, "audience": "authorized_canonical_readers",
+                        "contact_mode": store.data.mode(), "policy_revision": store.data.revision,
+                        "starts_contact": false, "push": false,
+                        "confirmation": (!applied).then_some(token),
                     }))
                 })
             },
@@ -299,7 +488,11 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                 })?;
                 let auth = &row.authorization;
                 let report = |reveal: bool| json!({
-                    "event": event, "reason": "owner_approved_remembered_topic",
+                    "event": event, "reason": match row.rule {
+                        None => "owner_approved_remembered_topic",
+                        Some(Rule::Personal) => "owner_allowed_standing_topic",
+                        Some(Rule::ResearchInitiative) => "owner_allowed_research_initiative",
+                    },
                     "policy_revision": row.policy_revision, "attempted_at": row.attempted_at,
                     "topic": reveal.then_some(&auth.topic), "fact_revision": reveal.then_some(auth.fact_revision),
                     "persona_revision": auth.persona_revision, "definition_revision": auth.definition_revision,
@@ -363,6 +556,10 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                 }
                 Command::Mute(topic) => store.data.mute(topic)?,
                 Command::Unmute(topic) => { store.data.muted.remove(&topic.key()?); }
+                Command::Disallow(topic) => {
+                    topic.key()?;
+                    store.data.disallow(topic);
+                }
                 Command::Withdraw { occurrence } => {
                     let id = occurrence.parse().map_err(|_| HostError::NotFound)?;
                     let index = store.data.index(id)?;
@@ -381,6 +578,29 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
             Ok(status(&store.data, record))
         }),
     }
+}
+
+/// Binds a wider contact choice to the exact policy it leads to. The caller
+/// has applied the change to `store`, but not yet advanced its revision.
+fn policy_review(
+    profile: &str,
+    directory: (u64, u64),
+    record: &PersonalUiaRecord,
+    expected: u64,
+    store: &Outbox,
+) -> Result<String, HostError> {
+    digest(&(
+        "harw.personal-uia.contact-mode/v1",
+        profile,
+        directory,
+        record,
+        expected,
+        store.mode(),
+        &store.standing,
+        store.paused_until,
+        &store.muted,
+    ))
+    .map(|review| review.to_string())
 }
 
 fn readable(timing: &Timing) -> Value {
@@ -422,7 +642,11 @@ fn status(store: &Outbox, record: &PersonalUiaRecord) -> Value {
             "policy_revision": row.policy_revision, "attempted_at": row.attempted_at,
         }));
     }
+    let standing = store.standing.clone().unwrap_or_default();
     json!({
+        "mode": store.mode(), "research_initiative": standing.research_initiative,
+        "interval_hours": standing.interval_hours, "weekly_limit": standing.weekly_limit,
+        "quiet": standing.quiet, "allowed_topics": standing.topics.len(),
         "instance": record.instance.instance_id, "enabled": store.enabled,
         "policy_revision": store.revision, "paused_until": store.paused_until,
         "remote_device_policies": store.sharing.len(),

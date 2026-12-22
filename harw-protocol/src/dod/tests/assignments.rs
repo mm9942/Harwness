@@ -39,6 +39,16 @@ fn example() -> Snapshot {
             process: None,
             cgroup: None,
         }),
+        origin: Some(FindingOrigin {
+            facts: vec![OriginFact {
+                kind: OriginKind::Service,
+                value: Some("unit.service".into()),
+                certainty: OriginCertainty::Derived,
+                reason: None,
+            }],
+            first_seen_unix: Some(25),
+            occurrences: Some(1),
+        }),
     });
     snapshot.inbox = Some(InboxPage {
         owner_epoch: ticket.owner_epoch.clone(),
@@ -142,11 +152,31 @@ fn assignment_only_queries_are_closed_and_never_expose_unrelated_state()
     foreign.rule = "foreign".into();
     source.findings.push(foreign);
     source.owner_status = Some("private status".into());
+    source.dispatcher = Some(DispatcherView {
+        state: DispatcherState::Following,
+        since_unix: None,
+        stop: None,
+        gap: None,
+        gaps_total: 2,
+        skipped_lines_total: 1,
+    });
+    source.history = Some(HistoryPage {
+        rows: Vec::new(),
+        next_before: None,
+        cursor_lost: false,
+        total: 0,
+        oldest_unix: None,
+        unreadable_lines: 0,
+        complete: true,
+    });
     let only = source.clone().into_assignment_view()?;
+    assert!(only.dispatcher.is_none());
+    assert!(only.history.is_none());
     assert_eq!(only.assignments, source.assignments);
     assert_eq!(only.findings.len(), 1);
     assert!(only.findings[0].summary.is_empty());
     assert_eq!(only.findings[0].attribution, None);
+    assert_eq!(only.findings[0].origin, None);
     assert_eq!(only.warden, WardenState::Unknown);
     let inbox = only.inbox.as_ref().unwrap();
     assert!(inbox.answer_scope.is_none());
@@ -156,7 +186,7 @@ fn assignment_only_queries_are_closed_and_never_expose_unrelated_state()
     assert_eq!(inbox.questions[0].cgroup_kid, None);
     assert_eq!(only, only.clone().into_assignment_view()?);
     let encoded = serde_json::to_string(&only)?;
-    for marker in ["untrusted", "foreign", "private status"] {
+    for marker in ["untrusted", "foreign", "private status", "unit.service"] {
         assert!(!encoded.contains(marker));
     }
     source.assignments.clear();

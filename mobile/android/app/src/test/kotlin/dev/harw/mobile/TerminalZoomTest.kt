@@ -1,26 +1,29 @@
 package dev.harw.mobile
 
 import junit.framework.TestCase
+import uniffi.harw_mobile_ffi.MobileTerminalRow
+import uniffi.harw_mobile_ffi.MobileTerminalRowChange
+import uniffi.harw_mobile_ffi.MobileTerminalScreenUpdate
 
 class TerminalZoomTest : TestCase() {
     fun testSpreadAndPinchMoveInOppositeDirectionsFromBaseline() {
         assertEquals(100, TerminalDefaultZoom)
         assertEquals(12f, terminalFontSize(TerminalDefaultZoom), 0.001f)
         val spread = TerminalPinch(TerminalDefaultZoom)
-        assertEquals(80, spread.update(1.25f))
+        assertEquals(125, spread.update(1.25f))
         assertEquals(100, spread.update(0.8f))
-        assertEquals(125, TerminalPinch(TerminalDefaultZoom).update(0.8f))
+        assertEquals(80, TerminalPinch(TerminalDefaultZoom).update(0.8f))
     }
 
     fun testSmallDeltasAccumulateAndTheGestureReversesAtEachLimit() {
         val pinch = TerminalPinch(100)
         assertEquals(100, pinch.update(1.01f))
         assertEquals(100, pinch.update(1.01f))
-        assertEquals(95, pinch.update(1.01f))
-        assertEquals(TerminalMaxZoom, pinch.update(0.01f))
-        assertEquals(180, pinch.update(1.1f))
-        assertEquals(TerminalMinZoom, pinch.update(100f))
-        assertEquals(70, pinch.update(0.92f))
+        assertEquals(105, pinch.update(1.01f))
+        assertEquals(TerminalMaxZoom, pinch.update(100f))
+        assertEquals(180, pinch.update(0.9f))
+        assertEquals(TerminalMinZoom, pinch.update(0.01f))
+        assertEquals(70, pinch.update(1.08f))
         assertEquals(70, pinch.update(Float.NaN))
         assertEquals(70, pinch.update(0f))
     }
@@ -28,8 +31,8 @@ class TerminalZoomTest : TestCase() {
     fun testNewPinchReturnsOnlyAChangeFromItsDisplayedStartingZoom() {
         val pinch = TerminalPinch(100)
         assertNull(pinch.changedPercent)
-        assertEquals(80, pinch.update(1.25f))
-        assertEquals(80, pinch.changedPercent)
+        assertEquals(125, pinch.update(1.25f))
+        assertEquals(125, pinch.changedPercent)
         assertEquals(100, pinch.update(0.8f))
         assertNull(pinch.changedPercent)
     }
@@ -44,14 +47,14 @@ class TerminalZoomTest : TestCase() {
         assertNull(gesture.currentPinch(resized, resizePending = false))
 
         val nextGesture = TerminalPinchGesture()
-        assertEquals(100, nextGesture.update(1.25f, 125, resized, resizePending = false))
+        assertEquals(155, nextGesture.update(1.25f, 125, resized, resizePending = false))
     }
 
     fun testDisplayChangeCancelsActivePinchBeforeCommit() {
         val gesture = TerminalPinchGesture()
         val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
         val resized = initial.copy(displayEpoch = 8uL)
-        assertEquals(80, gesture.update(1.25f, 100, initial, resizePending = false))
+        assertEquals(125, gesture.update(1.25f, 100, initial, resizePending = false))
         assertNull(gesture.currentPinch(resized, resizePending = false))
         assertTrue(gesture.sawMultiplePointers)
         assertNull(gesture.update(1.25f, 100, resized, resizePending = false))
@@ -61,7 +64,7 @@ class TerminalZoomTest : TestCase() {
         val viewport = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
         for ((factor, count) in listOf(1.3f to 3, 0f to 2, Float.POSITIVE_INFINITY to 2, Float.NaN to 2)) {
             val gesture = TerminalPinchGesture()
-            assertEquals(80, gesture.update(1.25f, 100, viewport, resizePending = false))
+            assertEquals(125, gesture.update(1.25f, 100, viewport, resizePending = false))
             assertNull(gesture.update(factor, 100, viewport, resizePending = false, pointerCount = count))
             assertTrue(gesture.sawMultiplePointers)
             assertNull(gesture.update(1.25f, 100, viewport, resizePending = false))
@@ -78,7 +81,7 @@ class TerminalZoomTest : TestCase() {
     fun testChangingLocalViewportCancelsPinchEvenBeforeTheRemoteGridChanges() {
         val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
         val gesture = TerminalPinchGesture()
-        assertEquals(80, gesture.update(1.25f, 100, initial, resizePending = false))
+        assertEquals(125, gesture.update(1.25f, 100, initial, resizePending = false))
         assertNull(gesture.currentPinch(initial.copy(height = 800), resizePending = false))
         assertNull(gesture.currentPinch(initial, resizePending = false))
     }
@@ -391,5 +394,64 @@ class TerminalZoomTest : TestCase() {
         assertEquals(750L, requested.dismissAfterMillis(waitingForResize = false))
         assertEquals(750L, applied.dismissAfterMillis(waitingForResize = false))
         assertEquals(750L, retained.dismissAfterMillis(waitingForResize = false))
+    }
+
+    fun testPreviewScalesTheTextOnlyUntilTheZoomIsDecided() {
+        fun badge(phase: TerminalZoomBadge.Phase) = TerminalZoomBadge(125, phase)
+        assertEquals(1.25f, terminalPreviewScale(badge(TerminalZoomBadge.Phase.Preview), 100), 0.001f)
+        assertEquals(1.25f, terminalPreviewScale(badge(TerminalZoomBadge.Phase.Requested), 100), 0.001f)
+        assertEquals(1f, terminalPreviewScale(badge(TerminalZoomBadge.Phase.Displayed), 100), 0f)
+        assertEquals(1f, terminalPreviewScale(badge(TerminalZoomBadge.Phase.Retained), 100), 0f)
+        assertEquals(1f, terminalPreviewScale(null, 100), 0f)
+        assertEquals(1f, terminalPreviewScale(badge(TerminalZoomBadge.Phase.Preview), 0), 0f)
+    }
+
+    fun testOnlyAVerticalDragCanCarryOnAsAFling() {
+        val viewport = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val vertical = TerminalScrollDrag(viewport)
+        assertFalse(vertical.verticalDrag)
+        vertical.move(viewport, 18f, touchSlop = 8f)
+        assertTrue(vertical.verticalDrag)
+        val horizontal = TerminalScrollDrag(viewport)
+        horizontal.move(viewport, 2f, touchSlop = 8f, horizontalDelta = 18f)
+        assertTrue(horizontal.dragging)
+        assertFalse(horizontal.verticalDrag)
+    }
+
+    private fun rows(vararg text: String) = text.map { MobileTerminalRow(it, emptyList()) }
+
+    fun testScrollingByOneRowMovesTheRowIdentities() {
+        val before = rows("a", "b", "c", "d")
+        assertEquals(listOf(1, 2, 3, 0), terminalRowIds(rows("b", "c", "d", "e"), before, listOf(0, 1, 2, 3)))
+        assertEquals(listOf(8, 5, 6, 7), terminalRowIds(rows("z", "a", "b", "c"), before, listOf(5, 6, 7, 8)))
+    }
+
+    fun testTypingUpdatesTheRowInPlace() {
+        val before = rows("$ l", "", "")
+        assertEquals(listOf(4, 2, 9), terminalRowIds(rows("$ ls", "", ""), before, listOf(4, 2, 9)))
+    }
+
+    fun testEqualBlankRowsKeepUniqueIdentities() {
+        val ids = terminalRowIds(rows("b", "", "", "", "new"), rows("a", "b", "", "", ""), listOf(0, 1, 2, 3, 4))
+        assertEquals(1, ids[0])
+        assertEquals(listOf(2, 3), ids.subList(2, 4))
+        assertEquals(5, ids.distinct().size)
+    }
+
+    fun testRowIdentitiesFollowAGrowingAndShrinkingScreen() {
+        assertEquals(listOf(3, 7, 8, 9), terminalRowIds(rows("a", "b", "c", "d"), rows("a", "b"), listOf(3, 7)))
+        assertEquals(listOf(7, 8), terminalRowIds(rows("b", "c"), rows("a", "b", "c"), listOf(3, 7, 8)))
+        assertEquals(listOf(0, 1), terminalRowIds(rows("a", "b"), emptyList(), emptyList()))
+    }
+
+    fun testScrolledScreenReusesTheRowsThatAreAlreadyLaidOut() {
+        val previous = RemoteTerminalVisit.Screen(rows("a", "b", "c"), 0u, 4uL)
+        val changed = rows("b", "c", "d").mapIndexed { index, row -> MobileTerminalRowChange(index.toUShort(), row) }
+        val update = MobileTerminalScreenUpdate(false, emptyList(), 0u, false, 4uL).copy(changed = changed)
+        val next = RemoteTerminalVisit.Screen.applyUpdate(update, previous)
+        assertSame(previous.rows[1], next.rows[0])
+        assertSame(previous.rows[2], next.rows[1])
+        assertEquals(listOf(0, 1, 2), previous.rowIds)
+        assertEquals(listOf(1, 2, 0), next.rowIds)
     }
 }

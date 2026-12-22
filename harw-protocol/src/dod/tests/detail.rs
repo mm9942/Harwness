@@ -55,6 +55,7 @@ fn finding(attribution: Option<FindingAttribution>) -> FindingRow {
         record_digest: None,
         containment: None,
         attribution,
+        origin: None,
     }
 }
 

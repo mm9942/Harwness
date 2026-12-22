@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
@@ -21,6 +22,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -62,14 +64,19 @@ internal class PersonalUiaRetainedDraft(private val slot: Any, private val text:
     }
 }
 
-internal enum class PersonalUiaSubmitState { Sending, Confirmed, RefreshRequired }
+internal enum class PersonalUiaSubmitState { Sending, Confirmed, RefreshRequired, Stopped }
 
-internal enum class PersonalUiaWriting { Hidden, Ready, ReadOnly, Reading, Older }
+internal enum class PersonalUiaWriting { Hidden, Ready, ReadOnly, Reading, Older, Queue }
 
-/** What the writing area shows for the loaded page. An open message outcome is settled first. */
+/**
+ * What the writing area shows for the loaded page. An open message outcome is settled first.
+ * While a reply is still running ([replying]) new text only joins the next messages.
+ */
 internal fun personalUiaWriting(
     loaded: Boolean, outcomeOpen: Boolean, permitted: Boolean, interactive: Boolean, older: Boolean,
+    replying: Boolean = false,
 ): PersonalUiaWriting = when {
+    replying -> PersonalUiaWriting.Queue
     !loaded || outcomeOpen -> PersonalUiaWriting.Hidden
     permitted -> PersonalUiaWriting.Ready
     older -> PersonalUiaWriting.Older
@@ -161,17 +168,68 @@ internal fun PersonalUiaComposer(
     }
 }
 
+/** Two unsent texts as one, or null if they are too long together. */
+internal fun joinPersonalUiaDrafts(first: String, second: String): String? = when {
+    first.isBlank() -> second
+    second.isBlank() -> first
+    else -> "$first\n\n$second".takeIf(::validPersonalUiaMessage)
+}
+
+/** Writing while a reply is running. Nothing is sent from here. */
+@Composable
+internal fun PersonalUiaFollowUpComposer(
+    draft: String,
+    onDraft: (String) -> Unit,
+    label: String,
+    addLabel: String,
+    limitLabel: String,
+    canAdd: Boolean,
+    onAdd: (String) -> Unit,
+    stop: AssistantStop?,
+    stopSupported: Boolean,
+    onStop: () -> Unit,
+) {
+    val valid = validPersonalUiaMessage(draft)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { if (it.length <= MaxPersonalUiaMessageBytes) onDraft(it) },
+            label = { Text(label) },
+            supportingText = { Text(limitLabel) },
+            isError = draft.isNotBlank() && !valid,
+            minLines = 1,
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = canAdd && valid,
+                modifier = Modifier.weight(1f, fill = false),
+                onClick = { if (validPersonalUiaMessage(draft)) onAdd(draft) },
+            ) { Text(addLabel) }
+            // The host answers once whether this message can still be stopped.
+            if (stop != null) AssistantStopButton(stop, stopSupported, again = false, onStop = onStop)
+        }
+        if (stop != null) AssistantStopNote(stop, stopSupported)
+        if (stop != null && stopSupported) {
+            Text(stringResource(R.string.uia_live_stop_scope), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
 @Composable
 internal fun PersonalUiaSubmitNotice(
     state: PersonalUiaSubmitState,
     sending: String,
     confirmed: String,
     refreshRequired: String,
+    stopped: String,
 ) {
     val message = when (state) {
         PersonalUiaSubmitState.Sending -> sending
         PersonalUiaSubmitState.Confirmed -> confirmed
         PersonalUiaSubmitState.RefreshRequired -> refreshRequired
+        PersonalUiaSubmitState.Stopped -> stopped
     }
     Text(
         text = message,

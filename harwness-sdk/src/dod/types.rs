@@ -430,7 +430,7 @@ impl DodSnapshot {
                 .into_iter()
                 .map(|row| DodSensor {
                     id: row.id,
-                    state: status(row.state),
+                    state: sensor_state(row.state),
                     last_ok_unix: row.last_ok_unix,
                     readings: row.readings_reported.then_some(row.readings),
                     errors: row.errors_reported.then_some(row.errors),
@@ -508,6 +508,14 @@ impl DodSnapshot {
 
 fn status(value: impl std::fmt::Debug) -> String {
     format!("{value:?}").to_ascii_lowercase()
+}
+
+/// Like [`status`], but with the stable wire label for a two-word state.
+fn sensor_state(value: wire::SensorState) -> String {
+    match value {
+        wire::SensorState::NotPresent => "not_present".to_owned(),
+        other => status(other),
+    }
 }
 
 /// Opaque cursor bound to this authenticated DoD visit.
@@ -800,6 +808,24 @@ impl DodReceipt {
             wire::AnswerDisposition::SkippedCurrentTriage => DodDisposition::SkippedCurrentTriage,
             wire::AnswerDisposition::TriageQueued => DodDisposition::TriageQueued,
             wire::AnswerDisposition::TriageNotQueued => DodDisposition::TriageNotQueued,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sensor_state, wire};
+
+    #[test]
+    fn sensor_states_keep_their_wire_labels() {
+        for (state, label) in [
+            (wire::SensorState::Bound, "bound"),
+            (wire::SensorState::Retrying, "retrying"),
+            (wire::SensorState::Degraded, "degraded"),
+            (wire::SensorState::NotPresent, "not_present"),
+            (wire::SensorState::Unknown, "unknown"),
+        ] {
+            assert_eq!(sensor_state(state), label);
         }
     }
 }

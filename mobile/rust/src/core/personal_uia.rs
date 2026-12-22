@@ -65,6 +65,9 @@ mod settings;
 mod setup;
 mod slots;
 pub use reviews::{
+    MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
+    MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
+    MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileWeekday,
     MobileLearningProposal, MobileLearningScope, MobileLearningValue, MobileMemoryAccess,
     MobileMemoryRight, MobileMemoryRow, MobileMemorySource, MobileOutreachChange,
     MobileOutreachContact, MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage,
@@ -77,8 +80,43 @@ mod workbench;
 pub use setup::{
     MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal,
 };
-pub use slots::MobilePersonalUiaFunction;
+pub use slots::{
+    MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
+    MobileDefenseGrant, MobileDefenseHumanAction, MobileDefenseLimits, MobileDefensePage,
+    MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult, MobileDefenseReview,
+    MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
+    MobileBlockedReason, MobileCheckOutcome, MobileContactChange, MobileContactCommand,
+    MobileContactMode, MobileContactPage, MobileContactQuiet, MobileContactResult,
+    MobileContactReview, MobileContribution, MobileContributionCheck, MobileContributionDraft,
+    MobileContributionKind, MobileContributionOutput, MobileContributionReceipt,
+    MobileContributionSpec, MobileContributionState, MobileEvidenceStance, MobileEvidenceState,
+    MobileHypothesis, MobileHypothesisActor, MobileHypothesisProposal, MobileHypothesisStatus,
+    MobileHypothesisStep, MobileOpenWork, MobileOpenWorkState, MobilePersonaAge,
+    MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference, MobilePersonaDocument,
+    MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative, MobilePersonaLeapDay,
+    MobilePersonaLearnedDifference, MobilePersonaLearnedValue, MobilePersonaMonthDay,
+    MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal, MobilePersonaResult,
+    MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow, MobilePersonaSource,
+    MobilePersonaUnmapped, MobilePersonaValue, MobilePersonalUiaLive, MobilePersonalUiaLiveEvent,
+    MobilePersonalUiaLiveStatus, MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate,
+    MobileProvisioningAssistant, MobileProvisioningCommand, MobileProvisioningDefinition,
+    MobileProvisioningPage, MobileProvisioningRefusal, MobileProvisioningResult,
+    MobileProvisioningReview, MobileResultDecisionCheck, MobileResultDecisionCommand,
+    MobileResultDecisionContent, MobileResultDecisionKind, MobileResultDecisionOutcome,
+    MobileResultDecisionOutput, MobileResultDecisionPage, MobileResultDecisionRecord,
+    MobileResultDecisionResult, MobileResultDecisionReview, MobileResultDecisionRow,
+    MobileRetirementArea, MobileRetirementCount, MobileRetirementInventory, MobileTeam,
+    MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
+    MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
+    MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
+    MobileTeamsSection, MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
+    MobileTopicEvidence, MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun,
+    MobileTopicState, MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
+    MobileTopicsReview,
+    MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview, MobilePersonalUiaFunction, MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource, MobilePersonalUiaNotices, MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting,
+};
 pub use workbench::{
+    MobilePersonalUiaChecklistItem, MobilePersonalUiaFullNote, MobilePersonalUiaNoteChange, MobilePersonalUiaNoteContent, MobilePersonalUiaNoteSchedule, MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind, MobilePersonalUiaNoteScheduleStatus,
     MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
     MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
     MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,

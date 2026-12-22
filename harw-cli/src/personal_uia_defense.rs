@@ -5,14 +5,10 @@
 
 mod analysis;
 mod assessment;
-// The retirement of an assistant calls this separately.
-#[allow(dead_code)]
 pub(crate) mod ending;
 mod preferences;
 mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
-// The session host mounts the provider of this review separately.
-#[allow(dead_code)]
 pub(crate) mod remote;
 mod state;
 

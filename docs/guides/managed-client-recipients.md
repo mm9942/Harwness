@@ -121,3 +121,11 @@ use `harw attach --host "$ALIAS" --rollover-recover "$BUNDLE"`.
 The consumer checks the original role, retained history, signed lineage
 and live successor. Keep the existing logical identity across ordinary
 rotation.
+
+A recipient can also fetch missed steps from a recovery service. Run
+`recovery-endpoint` on the serving host and compare the printed document over
+a trusted channel. Save it with mode 0600 as
+`onion-rollover-clients/<alias-digest>.recovery.json` in the profile
+directory, then use `harw attach --host "$ALIAS" --rollover-fetch`. The
+service only delivers signed history. The checks are the same as for a file,
+and the role file stays unchanged.

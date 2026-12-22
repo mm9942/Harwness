@@ -427,13 +427,14 @@ you can restore it from the phone.
 For an already provisioned test UIA, the Owner can preview the following
 commands in the corresponding server profile. Replace the placeholders.
 Review each preview before repeating that command with its own `--confirm TOKEN`.
-Leave out `--expires-at` for an Owner device to keep the grant until it is
-revoked. Other devices need a future RFC 3339 expiry. Review all intended capabilities
-together when replacing a device grant.
+The device here is an Owner device, so the grant takes no `--expires-at` and
+lasts until you revoke it. A date is refused for it. For any other device,
+`--expires-at` sets an absolute end, at most 366 days ahead. Review all intended
+capabilities together when replacing a device grant.
 
 ```sh
 harw uia configure-personal-model --device DEVICE --instance UIA --follow-profile
-harw uia grant-personal --device DEVICE --instance UIA --expires-at EXPIRY \
+harw uia grant-personal --device DEVICE --instance UIA \
   --read-conversation --send-messages --observe-activity
 ```
 

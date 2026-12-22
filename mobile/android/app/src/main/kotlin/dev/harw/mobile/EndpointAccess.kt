@@ -65,6 +65,7 @@ internal class EndpointAccess(
     private val mutableDisclosure = MutableStateFlow<EndpointDisclosure?>(null)
     val disclosure = mutableDisclosure.asStateFlow()
     val captures = EndpointCaptureReceipts()
+    val standing = StandingDiagnosis(scope)
     private var generation = Any()
     private val visits = mutableSetOf<MobileEndpointVisit>()
     private var sharing: MobileEndpointVisit? = null

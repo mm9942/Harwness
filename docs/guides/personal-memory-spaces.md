@@ -199,6 +199,10 @@ author. Only the author can correct an entry. You can forget any entry.
 Without `--expires-at`, a grant lasts until you revoke it. A paused assistant
 has no access until it is resumed.
 
+Retiring an assistant ends its own rights on shared spaces. The spaces, their
+records and the rights of other assistants stay. See
+[Retire an assistant](../setup/personal-uia-lifecycle.md#retire-an-assistant).
+
 To use an entry, name it in a message to an assistant with read access, for
 example `/recall-spaces team:plan What is next?`. The message still needs a
 live send grant for the device. If the assistant has an own space called

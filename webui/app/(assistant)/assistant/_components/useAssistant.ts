@@ -53,6 +53,18 @@ function readable(session: Session) {
   return !!session.view?.capabilities.includes("read_conversation");
 }
 
+// Operations which only read. Any other one of a function may have taken
+// effect before its answer was lost.
+const domainReads: Record<string, readonly string[]> = {
+  defense: ["open", "preview"],
+  work_list: ["detail", "page"],
+};
+
+function mayHaveEffect(domain: string, operation: unknown) {
+  const op = (operation as { op?: unknown } | null)?.op;
+  return typeof op !== "string" || !domainReads[domain]?.includes(op);
+}
+
 // No credentials, presentation, transcript or review are saved in browser
 // storage. Only the server can resume a short-lived HttpOnly session.
 export function useAssistant() {
@@ -123,7 +135,7 @@ export function useAssistant() {
     setBusy(action.action);
     // Never present a previous independent observation during reauthorization.
     dismissEvidence();
-    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion"].includes(action.operation.op);
+    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion", "apply_full"].includes(action.operation.op);
     const opened = current.current.notebook;
     const source = action.action === "manage" && action.operation.op === "scheduling" && action.operation.note
       && opened?.status === "note" && !opened.review && !opened.note.protected && opened.note.author === "owner"
@@ -353,7 +365,8 @@ export function useAssistant() {
     } catch {
       if (!controller.signal.aborted) {
         window.clearTimeout(notebookLimit.current);
-        const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read", "domain"].includes(action.action)
+        const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read"].includes(action.action)
+          || (action.action === "domain" && mayHaveEffect(action.domain, action.operation))
           || (action.action === "endpoint" && ["start_capture", "stop_capture"].includes(action.operation.op));
         update({ notice: effect || changingManagement.current ? "unknown" : "offline" });
       }

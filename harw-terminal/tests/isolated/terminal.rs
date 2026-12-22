@@ -10,6 +10,7 @@ const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
 const RESIZED: TerminalSize = TerminalSize { rows: 37, cols: 98 };
 const RACE: &str = "00000000000000000000000000000001";
 const REVOKE: &str = "00000000000000000000000000000002";
+const OUTSIDE: &str = "00000000000000000000000000000008";
 const BROKER: [&str; 2] = [
     "00000000000000000000000000000003",
     "00000000000000000000000000000004",
@@ -82,6 +83,11 @@ fn grants(service: &Arc<TerminalService>, access: &TerminalAccess) -> TestResult
         access.open(RACE, "owner-root", SIZE),
         Err(Refusal::Denied)
     ));
+    // An existing folder outside the workspace. The refusal reserves no lease.
+    assert_eq!(
+        access.open_in(OUTSIDE, PROFILE, SIZE, "/etc").err(),
+        Some(Refusal::DirectoryUnavailable)
+    );
     assert!(service.access(identity()?, Arc::new(|| false)).is_err());
     let replaced = Cell::new(false);
     let refused = access.open_on_ingress(RACE, PROFILE, SIZE, &|| {

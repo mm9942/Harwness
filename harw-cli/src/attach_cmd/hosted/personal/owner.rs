@@ -15,6 +15,7 @@ use harwness_sdk::{
     AssistantOutreachAction as Contact, AssistantOutreachChange as Preference,
     AssistantScheduleChange as DateChange, AssistantSchedulingAction as Schedule,
 };
+pub(super) use scheduling::Automation;
 pub(super) use timing::{Outreach, Scheduling};
 
 use std::{num::NonZeroU64, time::Instant};

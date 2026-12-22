@@ -264,7 +264,7 @@ impl Core {
             || record.grant != grant
             || descriptor.target != *target
             || !descriptor.allows_under(terms, &operation)
-            || matches!(&operation, Op::Inspect { session } if session != &grant.session)
+            || !grant.covers(&operation)
         {
             return Err(PortError::NotFound);
         }
@@ -273,10 +273,19 @@ impl Core {
         }
         record.stop_captures(&self.dir, now);
         record.projection.active(now);
-        let sample = self
+        let mut sample = self
             .host
             .endpoint_session_sample(viewer, &grant.session, record.projection.tracing())
             .ok_or(PortError::NotFound)?;
+        // Reads the job store, so only for an actual inspection.
+        if matches!(&operation, Op::InspectV2 { .. }) {
+            let (workers, jobs) = self
+                .host
+                .endpoint_session_work(viewer, &grant.session)
+                .ok_or(PortError::NotFound)?;
+            sample.detail.workers = workers;
+            sample.detail.jobs = jobs;
+        }
         if !current() {
             return Err(PortError::Revoked);
         }

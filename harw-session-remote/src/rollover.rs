@@ -33,6 +33,10 @@ pub use managed::{
 };
 #[cfg(feature = "onion")]
 pub(crate) use managed::{RolloverMonitor, by_deadline};
+#[cfg(feature = "onion")]
+mod fleet_hub;
+#[cfg(feature = "onion")]
+pub use fleet_hub::{HubAddressController, HubAddressPins};
 
 const AUTHORITY_KEY_BYTES: usize = 2592;
 
@@ -216,8 +220,9 @@ impl RolloverEnrollment {
     /// direct enrollment link. Existing recipients keep their original roots.
     ///
     /// # Errors
-    /// Refuses a foreign transport or authority, an unsupported plane for a
-    /// later genesis, or a retained observation floor below the trusted root.
+    /// Refuses a foreign transport or authority, a service of the other plane
+    /// for a later genesis, or a retained observation floor below the trusted
+    /// root.
     pub fn from_trusted_profile_at(
         scope: RouteScope,
         profile: &ConnectionProfile,
@@ -241,7 +246,8 @@ impl RolloverEnrollment {
     /// reservation floor. Never derive either value from an untrusted offer.
     ///
     /// # Errors
-    /// Rejects a floor below the active generation or a foreign service.
+    /// Rejects a floor below the active generation, a foreign service or a
+    /// service of the other plane for a later genesis or floor.
     pub fn from_trusted_profile_at_floor(
         scope: RouteScope,
         profile: &ConnectionProfile,
@@ -255,8 +261,8 @@ impl RolloverEnrollment {
         if genesis_high_water < genesis_generation
             || minimum_observed < genesis_generation
             || genesis_generation != LocatorGeneration::FIRST
-                && (scope.plane != harw_protocol::onion_rollover::RolloverPlane::Client
-                    || scope.service != harw_protocol::channel::CLIENT_ONION_SERVICE)
+                && (scope.plane == harw_protocol::onion_rollover::RolloverPlane::Client)
+                    != (scope.service == harw_protocol::channel::CLIENT_ONION_SERVICE)
         {
             return Err(RolloverError::Scope);
         }
@@ -290,6 +296,70 @@ impl RolloverEnrollment {
             genesis_high_water,
             minimum_observed,
         })
+    }
+
+    /// Enroll the Fleet Hub itself at its paired genesis address. The Hub and
+    /// every peer of its Fleet build this same root from configured pins, so
+    /// one signed chain covers the whole Fleet. The paired address stays the
+    /// identity of the Hub; only its dial target may move.
+    ///
+    /// # Errors
+    /// Refuses another service or plane, a foreign Hub, an authority that is
+    /// not named after its own key, and the transport key as address key.
+    #[cfg(feature = "onion")]
+    pub fn for_fleet_hub(
+        scope: RouteScope,
+        hub: &harw_node_transport::NodeIdentity,
+        genesis: &OnionLocator,
+        authority: LocatorAuthority,
+    ) -> Result<Self> {
+        use harw_protocol::onion_rollover::{
+            FLEET_HUB_SERVICE, RolloverPlane, fleet_hub_authority_id,
+        };
+        scope.commitment()?;
+        let address_key: &[u8] = authority.public_key.as_ref();
+        if scope.plane != RolloverPlane::Internal
+            || scope.service != FLEET_HUB_SERVICE
+            || scope.node != hub.node_id.as_str()
+            || Some(scope.transport_fingerprint) != node_key_fingerprint(&hub.public_key)
+            || address_key == hub.public_key.as_slice()
+            || authority.id != fleet_hub_authority_id(address_key)
+            || authority.id != scope.authority_id
+            || authority.version != scope.authority_version
+        {
+            return Err(RolloverError::Scope);
+        }
+        let root = RouteVersion {
+            generation: LocatorGeneration::FIRST.get(),
+            locator: genesis.to_string(),
+        };
+        let root_digest = root.anchor(&scope, authority.fingerprint)?;
+        Ok(Self {
+            scope,
+            peer: hub.node_id.clone(),
+            remote_key: hub.public_key.clone(),
+            // The scope names the Fleet, not one recipient. An empty key
+            // matches no local node on any single-recipient carrier.
+            recipient_key: Vec::new(),
+            authority,
+            root,
+            root_digest,
+            genesis_high_water: LocatorGeneration::FIRST,
+            minimum_observed: LocatorGeneration::FIRST,
+        })
+    }
+
+    /// Only [`Self::for_fleet_hub`] leaves the recipient key empty.
+    #[cfg(feature = "onion")]
+    fn require_fleet_hub(&self) -> Result<()> {
+        use harw_protocol::onion_rollover::{FLEET_HUB_SERVICE, RolloverPlane};
+        if self.scope.service != FLEET_HUB_SERVICE
+            || self.scope.plane != RolloverPlane::Internal
+            || !self.recipient_key.is_empty()
+        {
+            return Err(RolloverError::Scope);
+        }
+        Ok(())
     }
 
     pub fn scope(&self) -> &RouteScope {

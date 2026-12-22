@@ -61,6 +61,23 @@ pub(in crate::attach_cmd) fn present(profile: &Path, alias: &str) -> Result<bool
     Ok(read_config(profile, &config_name(alias))?.is_some())
 }
 
+/// The independently pinned recovery service of this alias, if the owner
+/// stored one. It has its own file, because the role file is bound into
+/// pairings and local records that a later addition must not invalidate.
+pub(super) fn recovery_endpoint(
+    profile: &Path,
+    alias: &str,
+) -> Result<Option<ConnectionProfile>, String> {
+    let Some(bytes) = read_config(profile, &recovery_name(alias))? else {
+        return Ok(None);
+    };
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| ConnectionProfile::from_json(text).ok())
+        .map(Some)
+        .ok_or_else(|| "the pinned recovery service file is invalid".into())
+}
+
 impl TargetRole {
     pub(super) fn load(
         enrollment: &Enrollment,
@@ -195,11 +212,16 @@ fn profile(source: &PinnedSource, locator: &str) -> Result<ConnectionProfile, Ro
 }
 
 fn config_name(alias: &str) -> String {
-    // Alias validation is independent of this on-disk role filename.
-    format!(
-        "{}.json",
-        blake3::Hash::from_bytes(digest(alias.as_bytes()))
-    )
+    format!("{}.json", alias_digest(alias))
+}
+
+fn recovery_name(alias: &str) -> String {
+    format!("{}.recovery.json", alias_digest(alias))
+}
+
+/// Alias validation is independent of these on-disk filenames.
+fn alias_digest(alias: &str) -> blake3::Hash {
+    blake3::Hash::from_bytes(digest(alias.as_bytes()))
 }
 
 fn read_config(profile: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -272,4 +294,73 @@ fn bounded(file: &File, limit: u64) -> Result<Vec<u8>, RolloverError> {
         return Err(RolloverError::Capacity);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const ALIAS: &str = "cloud";
+    const ONION: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+
+    fn write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+        std::fs::write(path, bytes)?;
+        std::fs::set_permissions(path, Permissions::from_mode(mode))
+    }
+
+    #[test]
+    fn a_pinned_recovery_service_never_touches_the_role_file() -> TestResult {
+        let root = tempfile::tempdir()?;
+        // Private directories are opened without following links.
+        let profile = root.path().canonicalize()?;
+        std::fs::set_permissions(&profile, Permissions::from_mode(0o700))?;
+        assert!(recovery_endpoint(&profile, ALIAS)?.is_none());
+        let directory = profile.join(CONFIG_DIR);
+        std::fs::create_dir(&directory)?;
+        std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
+        assert!(recovery_endpoint(&profile, ALIAS)?.is_none());
+
+        let key = [1_u8; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let document = serde_json::json!({
+            "version": 1,
+            "label": "recovery",
+            "server_node_id": "recovery-node",
+            "server_public_key_hex": data_encoding::HEXLOWER.encode(&key),
+            "onion": ONION,
+        })
+        .to_string();
+        let pinned = directory.join(recovery_name(ALIAS));
+        write(&pinned, document.as_bytes(), 0o600)?;
+        let endpoint = recovery_endpoint(&profile, ALIAS)?.ok_or("no recovery service")?;
+        assert_eq!(endpoint.node_id().as_str(), "recovery-node");
+        assert_eq!(
+            endpoint.onion().map(ToString::to_string).as_deref(),
+            Some(ONION)
+        );
+        assert!(recovery_endpoint(&profile, "other")?.is_none());
+        // It is no role, and a role beside it keeps its exact bytes.
+        assert!(!present(&profile, ALIAS)?);
+        let role = directory.join(config_name(ALIAS));
+        write(&role, b"role bytes", 0o600)?;
+        assert!(recovery_endpoint(&profile, ALIAS)?.is_some());
+        assert_eq!(std::fs::read(&role)?, b"role bytes");
+
+        // A damaged or readable file fails only the fetch.
+        write(&pinned, document.as_bytes(), 0o644)?;
+        assert!(recovery_endpoint(&profile, ALIAS).is_err());
+        for damaged in [&b"{\"private\":"[..], &[0xff]] {
+            write(&pinned, damaged, 0o600)?;
+            assert_eq!(
+                recovery_endpoint(&profile, ALIAS).err().as_deref(),
+                Some("the pinned recovery service file is invalid")
+            );
+        }
+        assert!(present(&profile, ALIAS)?);
+        Ok(())
+    }
 }

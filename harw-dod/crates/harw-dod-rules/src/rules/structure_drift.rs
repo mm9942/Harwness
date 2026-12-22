@@ -472,7 +472,10 @@ mod tests {
             sensor: SensorId::from_str("net-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: EventKind::ListenerOpened { port: 22 },
+            kind: EventKind::ListenerOpened {
+                port: 22,
+                endpoint: None,
+            },
         }];
         let ctx = event_ctx(&events, &scope);
 

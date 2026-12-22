@@ -450,6 +450,67 @@ impl PinnedSource {
         self.verify_caller().await?;
         Ok(status)
     }
+
+    /// Fetch this device's signed history once from its pinned recovery
+    /// service. The import checks it exactly like a local bundle.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(super) async fn rollover_fetch(
+        &self,
+    ) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
+        use harw_session_remote::rollover::RolloverError;
+
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+        self.verify_caller().await?;
+        self.verify()?;
+        let endpoint = rollover::recovery_endpoint(&self.enrollment.profile_dir, &self.alias)
+            .map_err(PortError::Denied)?
+            .ok_or_else(|| {
+                PortError::Denied("this managed Onion target has no pinned recovery service".into())
+            })?;
+        let owner = self
+            .mount_rollover(rollover::Mount::Recovery)
+            .await?
+            .ok_or_else(|| {
+                PortError::Denied(
+                    "this exact target has no explicitly managed Onion enrollment".into(),
+                )
+            })?;
+        let connector = self.enrollment.onion().await?;
+        let cancellation = ConnectCancellation::new();
+        let bundle = owner
+            .fetch_recovery(
+                connector,
+                &self.enrollment.local,
+                &endpoint,
+                tokio::time::Instant::now() + BUDGET,
+                &cancellation,
+            )
+            .await
+            .map_err(|error| match error {
+                RolloverError::Unsupported => {
+                    PortError::Denied("the recovery service has no history for this device".into())
+                }
+                RolloverError::Probe => {
+                    PortError::Denied("the recovery service gave no valid answer".into())
+                }
+                error => rollover_failure(error),
+            })?;
+        // Nothing may be applied for an enrollment withdrawn during the fetch.
+        self.verify_caller().await?;
+        self.verify()?;
+        let status = owner
+            .recover_from_chain(
+                bundle.transitions(),
+                tokio::time::Instant::now() + BUDGET,
+                &cancellation,
+            )
+            .await
+            .map_err(rollover_failure)?;
+        self.verify_caller().await?;
+        Ok(status)
+    }
+
     #[cfg(all(target_os = "linux", feature = "onion"))]
     pub(super) async fn connect_managed_line_visit(
         &self,

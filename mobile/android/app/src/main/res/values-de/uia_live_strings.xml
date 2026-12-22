@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_live_writing">Schreibt… Dieser Text kann sich noch ändern.</string>
+    <string name="uia_live_finished">Fertig. Die gespeicherte Antwort steht in den neuesten Nachrichten.</string>
+    <string name="uia_live_interrupted">Die Live-Anzeige ist unterbrochen. Die Antwort läuft vielleicht weiter. Harw verbindet sich von selbst neu.</string>
+    <string name="uia_live_gap">Ein Teil des Live-Textes fehlt. Die gespeicherte Antwort ist vollständig.</string>
+    <string name="uia_live_other_device">Antwort auf eine Nachricht von einem anderen Gerät</string>
+    <string name="uia_live_failed">Der Assistent konnte diese Antwort nicht schreiben.</string>
+    <string name="uia_live_unclear">Es ist unklar, wie diese Antwort geendet hat. Lies die neuesten Nachrichten. Harw sendet nichts erneut.</string>
+    <string name="uia_live_stop_scope">Stoppt nur diese Antwort. Bereits laufende Aufträge laufen weiter.</string>
+</resources>

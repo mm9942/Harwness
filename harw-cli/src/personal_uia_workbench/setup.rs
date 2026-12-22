@@ -5,6 +5,7 @@ mod automation;
 mod notebook;
 mod planning;
 mod scheduling;
+mod work;
 #[cfg(test)]
 pub(crate) use automation::automation_fixture;
 #[cfg(test)]
@@ -13,6 +14,7 @@ pub(crate) use notebook::workbench_fixture;
 pub(crate) use planning::planning_fixture;
 #[cfg(test)]
 pub(crate) use scheduling::scheduling_fixture;
+pub(crate) use work::{ScheduledOutcome, ScheduledRun, ScheduledWork};
 
 use std::{
     collections::HashMap,

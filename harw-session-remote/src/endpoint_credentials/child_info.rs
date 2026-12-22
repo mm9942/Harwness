@@ -90,6 +90,14 @@ impl SealedMessageSigner {
             && self.public_key() == sender.credential().signing_public_key.as_slice()
     }
 
+    /// Object manifests are outside the key service's allowlist too.
+    pub(super) fn matches_object(&self, sender: &VerifiedEndpointCredential<'_>) -> bool {
+        matches!(self.key, SigningKey::Local(_))
+            && sender.purpose == EndpointUse::SealedObject
+            && sender.credential().signing_version == u64::from(self.version.get())
+            && self.public_key() == sender.credential().signing_public_key.as_slice()
+    }
+
     pub(super) fn sign(
         &self,
         transcript: &[u8],

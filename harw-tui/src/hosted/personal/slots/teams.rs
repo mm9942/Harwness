@@ -1,17 +1,1023 @@
-//! Teams that work with the assistant.
+//! Teams that work with the assistant. A draft is plain data that travels
+//! inside the offered commands. It carries no right, and only the driver turns
+//! it into a change that the host previews first.
 
-use crate::i18n::tr_for;
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    time::Instant,
+};
+
+use super::super::Command;
+use super::Domain;
+use crate::i18n::{tr, tr_for};
 use harw_config::UiLanguage;
+use harw_protocol::uia::{
+    ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
+    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, AssistantBlockedReason,
+    AssistantCheckOutcome, AssistantContributionKind, AssistantContributionSpec,
+    AssistantContributionState, AssistantCooperationAction, AssistantCooperationGrant,
+    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
+    AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
+};
+use harw_types::{ContentDigest, WorkId};
+use jiff::Timestamp;
+use zeroize::Zeroizing;
+
+const HOUR: u32 = 3_600;
+const DAY: u32 = 24 * HOUR;
+/// Offered durations of a team, counted from the check of the host.
+const TEAM_SPANS: [u32; 5] = [DAY, 7 * DAY, 30 * DAY, 90 * DAY, 365 * DAY];
+const REQUEST_SPANS: [u32; 5] = [HOUR, 6 * HOUR, DAY, 7 * DAY, 30 * DAY];
+const CRITERION_BYTES: usize = 256;
+const WORK_BYTES: usize = 192;
+const DIGEST_CHARS: usize = 64;
 
 /// Typed inputs of this function. The driver checks each one against its
 /// live selection.
 #[derive(Clone)]
 pub enum Action {
+    /// First page of the current teams.
     Open,
+    /// One host read, one preview or exactly one reviewed change.
+    Call {
+        action: Box<AssistantCooperationAction>,
+        /// Comes from the page before. Only a first page needs none.
+        review: Option<String>,
+        /// The shown entry that a preview or change refers to.
+        about: Option<String>,
+        /// End of the preview on this device.
+        until: Option<Instant>,
+    },
+    /// One team of the page before with everything that can be done with it.
+    Show {
+        team: Box<AssistantGroup>,
+        writable: bool,
+        /// Time of that page, on the clock of the host.
+        checked: Timestamp,
+        review: String,
+    },
+    /// One step of a local draft. With `check` the driver asks the host for a
+    /// preview. No step of a draft ever changes anything on the host.
+    Form {
+        form: Box<Form>,
+        review: String,
+        check: bool,
+    },
+}
+
+/// Plain draft values without any authority.
+#[derive(Clone)]
+pub enum Form {
+    Group(GroupForm),
+    Coordinator(CoordinatorForm),
+    Request(RequestForm),
+}
+
+#[derive(Clone)]
+pub struct GroupForm {
+    /// Exact revision of a stored team. None for a new one.
+    pub expected: Option<u64>,
+    /// Empty if the driver shall derive an ID for a new team.
+    pub id: String,
+    pub name: String,
+    pub members: Vec<AssistantGroupMember>,
+    pub coordinator: Option<AssistantInstanceId>,
+    pub goal: AssistantGroupGoal,
+    /// The other kind of goal keeps its entries here.
+    spare: AssistantGroupGoal,
+    pub tokens: Option<NonZeroU64>,
+    pub wall_secs: Option<NonZeroU32>,
+    /// None keeps the stored deadline.
+    pub lifetime: Option<u32>,
+    stored: Option<Timestamp>,
+    /// Time of the page that opened this draft, on the clock of the host.
+    checked: Timestamp,
+    /// The list of further members is open.
+    pub adding: bool,
+}
+
+/// Choice of another coordinator among the members of a stored team.
+#[derive(Clone)]
+pub struct CoordinatorForm {
+    pub id: String,
+    pub expected: u64,
+    pub name: String,
+    pub members: Vec<AssistantInstanceId>,
+    pub current: AssistantInstanceId,
+}
+
+#[derive(Clone)]
+pub struct RequestForm {
+    pub group: String,
+    pub grant: String,
+    pub grant_revision: NonZeroU64,
+    pub issuer: AssistantInstanceId,
+    pub recipient: AssistantInstanceId,
+    pub kind: AssistantContributionKind,
+    pub brief: String,
+    pub criteria: Vec<String>,
+    pub dependencies: Vec<WorkId>,
+    /// Typed by the owner, because the listed grant does not name them.
+    pub artifacts: Vec<ContentDigest>,
+    pub tokens: Option<NonZeroU64>,
+    pub wall_secs: Option<NonZeroU32>,
+    /// Limits of the grant. None if it states none.
+    pub token_limit: Option<u64>,
+    pub wall_limit: Option<u64>,
+    /// None is as long as the grant.
+    pub lifetime: Option<u32>,
+    grant_end: Timestamp,
+    checked: Timestamp,
+}
+
+/// Whole seconds after the check of the host. The local clock never counts.
+fn end(checked: Timestamp, lifetime: u32) -> Option<Timestamp> {
+    Timestamp::from_second(checked.as_second().checked_add(i64::from(lifetime))?).ok()
+}
+
+/// The next offered value. A value outside of them moves to the first.
+fn next<T: Copy + PartialEq>(value: T, offered: &[T]) -> T {
+    offered
+        .iter()
+        .position(|item| *item == value)
+        .and_then(|at| offered.get(at + 1))
+        .or_else(|| offered.first())
+        .copied()
+        .unwrap_or(value)
+}
+
+/// One entry per line. None if one is unreadable, too long or repeated, or if
+/// there are too many.
+fn lines<T: PartialEq>(
+    draft: &str,
+    most: usize,
+    bytes: usize,
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<Vec<T>> {
+    let mut rows = Vec::new();
+    for line in draft.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if rows.len() == most || line.len() > bytes || line.contains('\t') {
+            return None;
+        }
+        let row = read(line)?;
+        if rows.contains(&row) {
+            return None;
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
+fn joined<T: ToString>(rows: &[T]) -> String {
+    let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+    rows.join("\n")
+}
+
+/// Team and project names as the host stores them.
+fn name_valid(value: &str) -> bool {
+    (1..=96).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl GroupForm {
+    /// The selected assistant starts as the only member and coordinator.
+    #[must_use]
+    pub fn new(own: AssistantInstanceId, checked: Timestamp) -> Self {
+        Self {
+            expected: None,
+            id: String::new(),
+            name: String::new(),
+            members: vec![AssistantGroupMember {
+                instance: own.clone(),
+                role: AssistantGroupRole::Contributor,
+            }],
+            coordinator: Some(own),
+            goal: AssistantGroupGoal::Text {
+                text: String::new(),
+            },
+            spare: empty_plan(),
+            tokens: None,
+            wall_secs: None,
+            lifetime: Some(30 * DAY),
+            stored: None,
+            checked,
+            adding: false,
+        }
+    }
+
+    #[must_use]
+    pub fn edit(row: &AssistantGroup, checked: Timestamp) -> Self {
+        let content = &row.content;
+        Self {
+            expected: Some(row.revision.get()),
+            id: row.id.clone(),
+            name: content.name.clone(),
+            members: content.members.clone(),
+            coordinator: Some(content.coordinator.clone()),
+            goal: content.goal.clone(),
+            spare: match content.goal {
+                AssistantGroupGoal::Text { .. } => empty_plan(),
+                AssistantGroupGoal::Plan { .. } => AssistantGroupGoal::Text {
+                    text: String::new(),
+                },
+            },
+            tokens: Some(content.budget.max_tokens),
+            wall_secs: Some(content.budget.wall_secs),
+            lifetime: None,
+            stored: Some(content.deadline),
+            checked,
+            adding: false,
+        }
+    }
+
+    /// The host moves the coordination of a stored team only in a separate
+    /// change, so its coordinator has to stay a member.
+    #[must_use]
+    pub fn may_remove(&self, at: usize) -> bool {
+        self.members.len() > 1
+            && self.members.get(at).is_some_and(|member| {
+                self.expected.is_none() || self.coordinator.as_ref() != Some(&member.instance)
+            })
+    }
+
+    #[must_use]
+    pub fn may_add(&self) -> bool {
+        self.members.len() < ASSISTANT_GROUP_MEMBERS
+    }
+
+    #[must_use]
+    pub fn add(mut self, instance: AssistantInstanceId) -> Self {
+        self.adding = false;
+        if self.may_add()
+            && !self
+                .members
+                .iter()
+                .any(|member| member.instance == instance)
+        {
+            self.members.push(AssistantGroupMember {
+                instance,
+                role: AssistantGroupRole::Contributor,
+            });
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn remove(mut self, at: usize) -> Self {
+        if self.may_remove(at) {
+            let member = self.members.remove(at);
+            if self.coordinator.as_ref() == Some(&member.instance) {
+                self.coordinator = self.members.first().map(|member| member.instance.clone());
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn turn_role(mut self, at: usize) -> Self {
+        if let Some(member) = self.members.get_mut(at) {
+            member.role = match member.role {
+                AssistantGroupRole::Contributor => AssistantGroupRole::Reviewer,
+                AssistantGroupRole::Reviewer => AssistantGroupRole::Contributor,
+            };
+        }
+        self
+    }
+
+    /// Only for a new team.
+    #[must_use]
+    pub fn turn_coordinator(mut self) -> Self {
+        if self.expected.is_none() {
+            let at = self
+                .members
+                .iter()
+                .position(|member| Some(&member.instance) == self.coordinator.as_ref())
+                .map_or(0, |at| at + 1);
+            self.coordinator = self
+                .members
+                .get(at)
+                .or_else(|| self.members.first())
+                .map(|member| member.instance.clone());
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn turn_goal(mut self) -> Self {
+        std::mem::swap(&mut self.goal, &mut self.spare);
+        self
+    }
+
+    #[must_use]
+    pub fn turn_deadline(mut self) -> Self {
+        let mut offered: Vec<_> = TEAM_SPANS.map(Some).to_vec();
+        if self.stored.is_some() {
+            offered.insert(0, None);
+        }
+        self.lifetime = next(self.lifetime, &offered);
+        self
+    }
+
+    #[must_use]
+    pub fn deadline(&self) -> Option<Timestamp> {
+        match self.lifetime {
+            Some(lifetime) => end(self.checked, lifetime),
+            None => self.stored,
+        }
+    }
+
+    /// None while a required value is missing. The driver validates the rest.
+    #[must_use]
+    pub fn content(&self) -> Option<AssistantGroupContent> {
+        Some(AssistantGroupContent {
+            name: self.name.clone(),
+            members: self.members.clone(),
+            coordinator: self.coordinator.clone()?,
+            goal: self.goal.clone(),
+            budget: AssistantGroupBudget {
+                max_tokens: self.tokens?,
+                wall_secs: self.wall_secs?,
+            },
+            deadline: self.deadline()?,
+        })
+    }
+}
+
+fn empty_plan() -> AssistantGroupGoal {
+    AssistantGroupGoal::Plan {
+        project: String::new(),
+        plan: String::new(),
+        revision: 0,
+    }
+}
+
+impl RequestForm {
+    /// None if the grant belongs to no existing team.
+    #[must_use]
+    pub fn new(row: &AssistantCooperationGrant, checked: Timestamp) -> Option<Self> {
+        Some(Self {
+            group: row.group.clone()?,
+            grant: row.id.clone(),
+            grant_revision: row.revision,
+            issuer: row.issuer.clone(),
+            recipient: row.recipient.clone(),
+            kind: row.kind,
+            brief: String::new(),
+            criteria: Vec::new(),
+            dependencies: Vec::new(),
+            artifacts: Vec::new(),
+            tokens: row.max_tokens.and_then(NonZeroU64::new),
+            wall_secs: row
+                .wall_secs
+                .and_then(|secs| u32::try_from(secs).ok())
+                .and_then(NonZeroU32::new),
+            token_limit: row.max_tokens,
+            wall_limit: row.wall_secs,
+            lifetime: Some(DAY),
+            grant_end: row.expires_at,
+            checked,
+        })
+    }
+
+    #[must_use]
+    pub fn turn_deadline(mut self) -> Self {
+        let mut offered: Vec<_> = REQUEST_SPANS.map(Some).to_vec();
+        offered.push(None);
+        self.lifetime = next(self.lifetime, &offered);
+        self
+    }
+
+    /// Never later than the end of the grant.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Timestamp> {
+        match self.lifetime {
+            Some(lifetime) => Some(end(self.checked, lifetime)?.min(self.grant_end)),
+            None => Some(self.grant_end),
+        }
+    }
+
+    /// None while a required value is missing or above the limits of the
+    /// grant. The driver validates the rest.
+    #[must_use]
+    pub fn spec(&self) -> Option<AssistantContributionSpec> {
+        let max_tokens = self
+            .tokens
+            .filter(|tokens| self.token_limit.is_none_or(|limit| tokens.get() <= limit))?;
+        let wall_secs = self.wall_secs.filter(|secs| {
+            self.wall_limit
+                .is_none_or(|limit| u64::from(secs.get()) <= limit)
+        })?;
+        Some(AssistantContributionSpec {
+            brief: self.brief.clone(),
+            criteria: self.criteria.clone(),
+            dependencies: self.dependencies.clone(),
+            artifacts: self.artifacts.clone(),
+            max_tokens,
+            wall_secs,
+            deadline: self.deadline()?,
+        })
+    }
+}
+
+/// One typed value of a draft.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Field {
+    Id,
+    Name,
+    Goal,
+    /// Project, plan and revision on three lines.
+    Plan,
+    Tokens,
+    Time,
+    Brief,
+    Criteria,
+    Dependencies,
+    Artifacts,
+}
+
+impl Field {
+    const fn multiline(self) -> bool {
+        matches!(
+            self,
+            Self::Goal
+                | Self::Plan
+                | Self::Brief
+                | Self::Criteria
+                | Self::Dependencies
+                | Self::Artifacts
+        )
+    }
+}
+
+impl Form {
+    /// The present entry as it opens in the editor.
+    #[must_use]
+    pub fn value(&self, field: Field) -> String {
+        match (self, field) {
+            (Self::Group(form), Field::Id) => form.id.clone(),
+            (Self::Group(form), Field::Name) => form.name.clone(),
+            (Self::Group(form), Field::Goal | Field::Plan) => match &form.goal {
+                AssistantGroupGoal::Text { text } => text.clone(),
+                AssistantGroupGoal::Plan {
+                    project,
+                    plan,
+                    revision,
+                } if !project.is_empty() => format!("{project}\n{plan}\n{revision}"),
+                AssistantGroupGoal::Plan { .. } => String::new(),
+            },
+            (Self::Group(GroupForm { tokens, .. }), Field::Tokens)
+            | (Self::Request(RequestForm { tokens, .. }), Field::Tokens) => {
+                tokens.map_or_else(String::new, |tokens| tokens.to_string())
+            }
+            (Self::Group(GroupForm { wall_secs, .. }), Field::Time)
+            | (Self::Request(RequestForm { wall_secs, .. }), Field::Time) => {
+                wall_secs.map_or_else(String::new, |secs| secs.to_string())
+            }
+            (Self::Request(form), Field::Brief) => form.brief.clone(),
+            (Self::Request(form), Field::Criteria) => form.criteria.join("\n"),
+            (Self::Request(form), Field::Dependencies) => joined(&form.dependencies),
+            (Self::Request(form), Field::Artifacts) => joined(&form.artifacts),
+            _ => String::new(),
+        }
+    }
+
+    /// The draft with one changed entry. None if the entry does not fit.
+    #[must_use]
+    pub fn with(&self, field: Field, draft: &str) -> Option<Self> {
+        let line = draft.trim();
+        if !field.multiline() && line.chars().any(char::is_control) {
+            return None;
+        }
+        let mut form = self.clone();
+        match (&mut form, field) {
+            (Self::Group(form), Field::Id) => {
+                if form.expected.is_some() || !(line.is_empty() || name_valid(line)) {
+                    return None;
+                }
+                line.clone_into(&mut form.id);
+            }
+            (Self::Group(form), Field::Name) => {
+                if line.is_empty() || line.chars().count() > 80 {
+                    return None;
+                }
+                line.clone_into(&mut form.name);
+            }
+            (Self::Group(form), Field::Goal) => {
+                if line.is_empty() || !matches!(form.goal, AssistantGroupGoal::Text { .. }) {
+                    return None;
+                }
+                form.goal = AssistantGroupGoal::Text { text: line.into() };
+            }
+            (Self::Group(form), Field::Plan) => {
+                let mut rows = line.lines().map(str::trim);
+                let (project, plan) = (rows.next()?, rows.next()?);
+                let revision = rows.next()?.parse().ok()?;
+                if rows.next().is_some()
+                    || !name_valid(project)
+                    || plan.is_empty()
+                    || plan.contains('\t')
+                    || !matches!(form.goal, AssistantGroupGoal::Plan { .. })
+                {
+                    return None;
+                }
+                form.goal = AssistantGroupGoal::Plan {
+                    project: project.into(),
+                    plan: plan.into(),
+                    revision,
+                };
+            }
+            (Self::Group(GroupForm { tokens, .. }), Field::Tokens) => {
+                *tokens = Some(line.parse().ok()?);
+            }
+            (Self::Group(GroupForm { wall_secs, .. }), Field::Time) => {
+                *wall_secs = Some(line.parse().ok()?);
+            }
+            (Self::Request(form), Field::Tokens) => {
+                let tokens: NonZeroU64 = line.parse().ok()?;
+                if form.token_limit.is_some_and(|limit| tokens.get() > limit) {
+                    return None;
+                }
+                form.tokens = Some(tokens);
+            }
+            (Self::Request(form), Field::Time) => {
+                let secs: NonZeroU32 = line.parse().ok()?;
+                if form
+                    .wall_limit
+                    .is_some_and(|limit| u64::from(secs.get()) > limit)
+                {
+                    return None;
+                }
+                form.wall_secs = Some(secs);
+            }
+            (Self::Request(form), Field::Brief) => {
+                if line.is_empty() {
+                    return None;
+                }
+                line.clone_into(&mut form.brief);
+            }
+            (Self::Request(form), Field::Criteria) => {
+                form.criteria = lines(
+                    draft,
+                    ASSISTANT_CONTRIBUTION_CRITERIA,
+                    CRITERION_BYTES,
+                    |line| Some(line.to_owned()),
+                )?;
+            }
+            (Self::Request(form), Field::Dependencies) => {
+                form.dependencies = lines(
+                    draft,
+                    ASSISTANT_CONTRIBUTION_DEPENDENCIES,
+                    WORK_BYTES,
+                    |line| WorkId::try_from_str(line).ok(),
+                )?;
+            }
+            (Self::Request(form), Field::Artifacts) => {
+                form.artifacts = lines(
+                    draft,
+                    ASSISTANT_CONTRIBUTION_ARTIFACTS,
+                    DIGEST_CHARS,
+                    |line| line.parse().ok(),
+                )?;
+            }
+            _ => return None,
+        }
+        Some(form)
+    }
+}
+
+/// Local editor for one entry. It only ever returns to the draft.
+#[derive(Clone)]
+pub struct Input {
+    form: Box<Form>,
+    field: Field,
+    review: String,
+}
+
+impl Input {
+    #[must_use]
+    pub fn new(form: Form, field: Field, review: String) -> Self {
+        Self {
+            form: Box::new(form),
+            field,
+            review,
+        }
+    }
+
+    pub(in super::super) fn prompt(&self) -> &'static str {
+        if self.field.multiline() {
+            tr(
+                "uia_teams.input_lines",
+                "Enter Keep in the draft · Ctrl+J New line",
+            )
+        } else {
+            tr(
+                "uia_teams.input_line",
+                "Single line · Enter Keep in the draft",
+            )
+        }
+    }
+
+    pub(in super::super) const fn limit(&self) -> usize {
+        match self.field {
+            Field::Id => 96,
+            Field::Name => 320,
+            Field::Goal => 1_024,
+            Field::Plan => 96 + WORK_BYTES + 32,
+            Field::Tokens | Field::Time => 24,
+            Field::Brief => ASSISTANT_BRIEF_BYTES,
+            Field::Criteria => ASSISTANT_CONTRIBUTION_CRITERIA * (CRITERION_BYTES + 1),
+            Field::Dependencies => ASSISTANT_CONTRIBUTION_DEPENDENCIES * (WORK_BYTES + 1),
+            Field::Artifacts => ASSISTANT_CONTRIBUTION_ARTIFACTS * (DIGEST_CHARS + 1),
+        }
+    }
+
+    pub(in super::super) fn open(&mut self, draft: &mut Zeroizing<String>) -> String {
+        *draft = Zeroizing::new(self.form.value(self.field));
+        format!("{}\n{}", tr_field(self.field), hint(self.field))
+    }
+
+    pub(in super::super) fn finish(&self, draft: &str) -> Option<Command> {
+        let form = self.form.with(self.field, draft)?;
+        Some(Command::Domain(Domain::Teams(Action::Form {
+            form: Box::new(form),
+            review: self.review.clone(),
+            check: false,
+        })))
+    }
 }
 
 /// Name in the access menu.
 #[must_use]
 pub fn title(language: UiLanguage) -> &'static str {
     tr_for(language, "uia_teams.title", "Teams")
+}
+
+/// Name of an entry of a draft.
+#[must_use]
+pub fn field(language: UiLanguage, field: Field) -> &'static str {
+    let (key, english) = field_text(field);
+    tr_for(language, key, english)
+}
+
+fn tr_field(field: Field) -> &'static str {
+    let (key, english) = field_text(field);
+    tr(key, english)
+}
+
+const fn field_text(field: Field) -> (&'static str, &'static str) {
+    match field {
+        Field::Id => ("uia_teams.field_id", "Team ID"),
+        Field::Name => ("uia_teams.field_name", "Name"),
+        Field::Goal => ("uia_teams.field_goal", "Goal"),
+        Field::Plan => ("uia_teams.field_plan", "Plan as goal"),
+        Field::Tokens => ("uia_teams.field_tokens", "Token limit"),
+        Field::Time => ("uia_teams.field_time", "Working time limit in seconds"),
+        Field::Brief => ("uia_teams.field_brief", "Task"),
+        Field::Criteria => ("uia_teams.field_criteria", "Criteria"),
+        Field::Dependencies => (
+            "uia_teams.field_dependencies",
+            "Work that must finish first",
+        ),
+        Field::Artifacts => ("uia_teams.field_artifacts", "Shared content"),
+    }
+}
+
+fn hint(field: Field) -> &'static str {
+    let (key, english) = match field {
+        Field::Id => (
+            "uia_teams.hint_id",
+            "1–96 letters A–Z, digits, dots, - or _. Grants name the team by this ID. An empty entry creates an ID.",
+        ),
+        Field::Name => ("uia_teams.hint_name", "1–80 characters"),
+        Field::Goal => ("uia_teams.hint_goal", "Text of up to 1,024 bytes"),
+        Field::Plan => (
+            "uia_teams.hint_plan",
+            "Three lines: project, plan ID, plan revision",
+        ),
+        Field::Tokens => ("uia_teams.hint_tokens", "Whole number from 1"),
+        Field::Time => (
+            "uia_teams.hint_time",
+            "Whole seconds from 1. 3600 is one hour.",
+        ),
+        Field::Brief => (
+            "uia_teams.hint_brief",
+            "Describe the task. The recipient sees this text, the criteria and the shared content.",
+        ),
+        Field::Criteria => (
+            "uia_teams.hint_criteria",
+            "One criterion per line, up to 8, each with up to 256 bytes",
+        ),
+        Field::Dependencies => (
+            "uia_teams.hint_dependencies",
+            "One work ID per line, up to 8. Leave empty if nothing has to finish first.",
+        ),
+        Field::Artifacts => (
+            "uia_teams.hint_artifacts",
+            "One digest with 64 hex digits per line. List exactly the content that the grant approves. The server does not show the digests here.",
+        ),
+    };
+    tr(key, english)
+}
+
+/// The role describes intended work and gives no right.
+#[must_use]
+pub fn role(language: UiLanguage, role: AssistantGroupRole) -> &'static str {
+    let (key, english) = match role {
+        AssistantGroupRole::Contributor => ("uia_teams.role_contributor", "Contributes"),
+        AssistantGroupRole::Reviewer => ("uia_teams.role_reviewer", "Reviews"),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn kind(language: UiLanguage, kind: AssistantContributionKind) -> &'static str {
+    use AssistantContributionKind as Kind;
+    let (key, english) = match kind {
+        Kind::VerifyArtifact => ("uia_teams.kind_verify", "Compare a file"),
+        Kind::Analysis => ("uia_teams.kind_analysis", "Analyze"),
+        Kind::Review => ("uia_teams.kind_review", "Check a result"),
+    };
+    tr_for(language, key, english)
+}
+
+/// An unknown outcome is neither finished nor failed.
+#[must_use]
+pub fn state(language: UiLanguage, state: AssistantContributionState) -> &'static str {
+    use AssistantContributionState as State;
+    let (key, english) = match state {
+        State::Blocked => ("uia_teams.state_blocked", "Blocked"),
+        State::Admitted => ("uia_teams.state_admitted", "Accepted, not started"),
+        State::Running => ("uia_teams.state_running", "Running"),
+        State::OutcomeUnknown => (
+            "uia_teams.state_unknown",
+            "Outcome unknown, will not be repeated",
+        ),
+        State::Completed => ("uia_teams.state_completed", "Completed"),
+        State::Failed => ("uia_teams.state_failed", "Failed"),
+        State::Cancelled => ("uia_teams.state_cancelled", "Cancelled"),
+        State::CancelledBeforeStart => (
+            "uia_teams.state_cancelled_early",
+            "Cancelled before the start",
+        ),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn blocked(language: UiLanguage, reason: AssistantBlockedReason) -> &'static str {
+    use AssistantBlockedReason as Reason;
+    let (key, english) = match reason {
+        Reason::DependencyOpen => (
+            "uia_teams.blocked_dependency",
+            "Other work has to finish first",
+        ),
+        Reason::GrantMissing => ("uia_teams.blocked_grant_missing", "The grant is missing"),
+        Reason::GrantExpired => ("uia_teams.blocked_grant_expired", "The grant has expired"),
+        Reason::GrantRevoked => ("uia_teams.blocked_grant_revoked", "The grant was revoked"),
+        Reason::BudgetExhausted => ("uia_teams.blocked_budget", "The budget is used up"),
+        Reason::DeadlinePassed => ("uia_teams.blocked_deadline", "The deadline has passed"),
+        Reason::PlanChanged => ("uia_teams.blocked_plan", "The plan has changed"),
+        Reason::MemberUnavailable => ("uia_teams.blocked_member", "An assistant is not available"),
+        Reason::WorkPaused => ("uia_teams.blocked_paused", "New work is paused"),
+        Reason::AwaitingApproval => ("uia_teams.blocked_approval", "Waiting for an approval"),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn outcome(language: UiLanguage, outcome: AssistantCheckOutcome) -> &'static str {
+    let (key, english) = match outcome {
+        AssistantCheckOutcome::Met => ("uia_teams.check_met", "Met"),
+        AssistantCheckOutcome::NotMet => ("uia_teams.check_not_met", "Not met"),
+        AssistantCheckOutcome::Unresolved => ("uia_teams.check_unresolved", "Undecided"),
+    };
+    tr_for(language, key, english)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn grant() -> TestResult<AssistantCooperationGrant> {
+        Ok(AssistantCooperationGrant {
+            id: "ab".repeat(32),
+            revision: NonZeroU64::MIN,
+            team: "travel".into(),
+            group: Some("travel".into()),
+            issuer: AssistantInstanceId::parse("one")?,
+            recipient: AssistantInstanceId::parse("two")?,
+            kind: AssistantContributionKind::Analysis,
+            project: "p".into(),
+            plan: "plan".into(),
+            plan_revision: 1,
+            step: "step".into(),
+            max_bytes: None,
+            max_tokens: Some(500),
+            wall_secs: Some(60),
+            expires_at: Timestamp::from_second(10_000)?,
+            revoked: false,
+            can_revoke: true,
+        })
+    }
+
+    fn request() -> TestResult<Form> {
+        let form = RequestForm::new(&grant()?, Timestamp::from_second(100)?);
+        Ok(Form::Request(form.ok_or("no team")?))
+    }
+
+    fn group() -> TestResult<GroupForm> {
+        Ok(GroupForm::new(
+            AssistantInstanceId::parse("one")?,
+            Timestamp::from_millisecond(100_900)?,
+        ))
+    }
+
+    /// A key missing from the catalogs would silently stay English.
+    #[test]
+    fn every_word_of_the_host_is_translated() {
+        use AssistantBlockedReason as Reason;
+        use AssistantContributionKind as Kind;
+        use AssistantContributionState as State;
+        let words = |language| {
+            let mut words: Vec<&'static str> = Vec::new();
+            words.extend(
+                [
+                    State::Blocked,
+                    State::Admitted,
+                    State::Running,
+                    State::OutcomeUnknown,
+                    State::Completed,
+                    State::Failed,
+                    State::Cancelled,
+                    State::CancelledBeforeStart,
+                ]
+                .map(|item| state(language, item)),
+            );
+            words.extend(
+                [
+                    Reason::DependencyOpen,
+                    Reason::GrantMissing,
+                    Reason::GrantExpired,
+                    Reason::GrantRevoked,
+                    Reason::BudgetExhausted,
+                    Reason::DeadlinePassed,
+                    Reason::PlanChanged,
+                    Reason::MemberUnavailable,
+                    Reason::WorkPaused,
+                    Reason::AwaitingApproval,
+                ]
+                .map(|item| blocked(language, item)),
+            );
+            words.extend(
+                [Kind::VerifyArtifact, Kind::Analysis, Kind::Review]
+                    .map(|item| kind(language, item)),
+            );
+            words.extend(
+                [
+                    AssistantGroupRole::Contributor,
+                    AssistantGroupRole::Reviewer,
+                ]
+                .map(|item| role(language, item)),
+            );
+            words.extend(
+                [
+                    AssistantCheckOutcome::Met,
+                    AssistantCheckOutcome::NotMet,
+                    AssistantCheckOutcome::Unresolved,
+                ]
+                .map(|item| outcome(language, item)),
+            );
+            words
+        };
+        let english = words(UiLanguage::English);
+        for (index, word) in english.iter().enumerate() {
+            assert!(!english[..index].contains(word), "{word}");
+        }
+        for language in [UiLanguage::German, UiLanguage::Japanese] {
+            for (known, translated) in english.iter().zip(words(language)) {
+                assert_ne!(*known, translated);
+            }
+        }
+    }
+
+    #[test]
+    fn lists_refuse_too_many_repeated_and_unreadable_lines() -> TestResult {
+        let form = request()?;
+        let nine: Vec<_> = (0..9).map(|index| format!("criterion {index}")).collect();
+        assert!(form.with(Field::Criteria, &nine.join("\n")).is_none());
+        let eight = form
+            .with(Field::Criteria, &nine[..8].join("\n"))
+            .ok_or("eight")?;
+        assert_eq!(eight.value(Field::Criteria), nine[..8].join("\n"));
+        assert!(form.with(Field::Criteria, "same\nsame").is_none());
+        assert!(form.with(Field::Criteria, &"x".repeat(257)).is_none());
+        assert!(form.with(Field::Dependencies, "work:1\nwork:1").is_none());
+        let digest = ContentDigest::of(b"content").to_string();
+        assert!(form.with(Field::Artifacts, "not a digest").is_none());
+        assert!(
+            form.with(Field::Artifacts, &format!("{digest}\n{digest}"))
+                .is_none()
+        );
+        let shared = form
+            .with(Field::Artifacts, &format!("\n {digest} \n"))
+            .ok_or("digest")?;
+        assert_eq!(shared.value(Field::Artifacts), digest);
+        // An emptied list is allowed, so nothing stays shared by accident.
+        let emptied = shared.with(Field::Artifacts, "").ok_or("empty")?;
+        assert!(matches!(emptied, Form::Request(form) if form.artifacts.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn an_editor_only_returns_to_the_draft() -> TestResult {
+        let plan = Form::Group(group()?.turn_goal());
+        for (form, field, draft) in [
+            (request()?, Field::Brief, "Compare both routes"),
+            (request()?, Field::Tokens, "500"),
+            (Form::Group(group()?), Field::Name, "Travel"),
+            (plan, Field::Plan, "project\nplan\n3"),
+        ] {
+            let input = Input::new(form, field, "review".into());
+            assert!(draft.len() <= input.limit());
+            assert!(matches!(
+                input.finish(draft),
+                Some(Command::Domain(Domain::Teams(Action::Form {
+                    form,
+                    review,
+                    check: false,
+                }))) if review == "review" && form.value(field) == draft
+            ));
+        }
+        let limited = Input::new(request()?, Field::Tokens, "review".into());
+        for refused in ["501", "0", "-1", "", "many"] {
+            assert!(limited.finish(refused).is_none(), "{refused}");
+        }
+        let named = Input::new(Form::Group(group()?), Field::Name, "review".into());
+        assert!(named.finish("two\nlines").is_none());
+        // The wrong kind of draft has no such entry.
+        assert!(request()?.with(Field::Name, "Travel").is_none());
+        assert!(Form::Group(group()?).with(Field::Brief, "Text").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deadlines_follow_the_host_and_end_with_the_grant() -> TestResult {
+        let team = group()?;
+        assert_eq!(
+            team.deadline(),
+            Some(Timestamp::from_second(100 + i64::from(30 * DAY))?)
+        );
+        let Form::Request(mut asked) = request()? else {
+            return Err("request".into());
+        };
+        assert_eq!(asked.deadline(), Some(Timestamp::from_second(10_000)?));
+        asked.lifetime = Some(HOUR);
+        assert_eq!(asked.deadline(), Some(Timestamp::from_second(3_700)?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_team_keeps_its_deadline_and_coordinator() -> TestResult {
+        let deadline = Timestamp::from_second(9_000)?;
+        let mut form = group()?.add(AssistantInstanceId::parse("two")?);
+        form.name = "Travel".into();
+        form.goal = AssistantGroupGoal::Text {
+            text: "Plan".into(),
+        };
+        form.tokens = NonZeroU64::new(5);
+        form.wall_secs = NonZeroU32::new(5);
+        // A new team moves the coordination with its member.
+        let moved = form.clone().remove(0);
+        assert_eq!(moved.coordinator, Some(AssistantInstanceId::parse("two")?));
+        let mut content = form.content().ok_or("content")?;
+        content.deadline = deadline;
+        let stored = GroupForm::edit(
+            &AssistantGroup {
+                id: "travel".into(),
+                revision: NonZeroU64::new(4).ok_or("revision")?,
+                content,
+                archived: false,
+                used_tokens: None,
+                used_wall_secs: None,
+            },
+            Timestamp::from_second(100)?,
+        );
+        assert_eq!(stored.expected, Some(4));
+        assert_eq!(stored.deadline(), Some(deadline));
+        assert!(!stored.may_remove(0) && stored.may_remove(1));
+        let kept = stored.clone().remove(0).turn_coordinator();
+        assert_eq!(kept.members.len(), 2);
+        assert_eq!(kept.coordinator, stored.coordinator);
+        assert!(
+            Form::Group(stored.clone())
+                .with(Field::Id, "other")
+                .is_none()
+        );
+        assert_ne!(stored.turn_deadline().deadline(), Some(deadline));
+        Ok(())
+    }
 }

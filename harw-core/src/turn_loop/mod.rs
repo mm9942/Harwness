@@ -111,7 +111,10 @@
 //!   auf ihn; `task_kind = "mixed"` oder `user_named = true` lässt den
 //!   allgemeinen zu. Wie gewählt wurde, steht im `SelectionRecord`: er geht
 //!   vor dem Start an den Spawner und danach in den Spawn-Kontext und das
-//!   Werkzeugergebnis. Ein Feld `selection` des Modells wird verworfen.
+//!   Werkzeugergebnis. Ein Feld `selection` des Modells wird verworfen. Startet
+//!   der Host das Kind (`AwaitingChild`), überlebt der Satz die Pause in
+//!   [`crate::session::PendingHandoff`] und kommt beim Wiederaufnehmen ins
+//!   Werkzeugergebnis.
 //!
 //! # AW1-03: warum Schritt 1 noch der alte Pfad ist
 //!
@@ -2937,6 +2940,9 @@ async fn resume_after_child_with_approvals(
         .registry()
         .spawner()
         .is_some_and(|spawner| spawner.child_runs_in_background(&child));
+    // Vor allem Weiteren: Ereignis, Verlauf und Speicher tragen denselben Wert.
+    let selection = session.pending_handoff_selection(&child, &call_id).cloned();
+    let child_result = with_selection(child_result, selection.as_ref());
     let child_outcome = match &child_result {
         ToolCallResult::Success { .. } => "completed",
         _ => "failed",
@@ -3441,7 +3447,12 @@ async fn resume_after_approval_with_store(
                         detach_admitted_child(session, &spawner, &child, &role, question.as_deref())
                             .await
                     else {
-                        session.begin_handoff(child.clone(), pending.call.id.clone(), role.clone())?;
+                        session.begin_selected_handoff(
+                            child.clone(),
+                            pending.call.id.clone(),
+                            role.clone(),
+                            selection,
+                        )?;
                         return Ok(TurnOutcome::AwaitingChild {
                             child,
                             call_id: pending.call.id,
@@ -4921,7 +4932,12 @@ async fn drive_turn(
                     detach_admitted_child(session, &spawner, &child, &role, question.as_deref())
                         .await
                 else {
-                    session.begin_handoff(child.clone(), call.id.clone(), role.clone())?;
+                    session.begin_selected_handoff(
+                        child.clone(),
+                        call.id.clone(),
+                        role.clone(),
+                        selection,
+                    )?;
                     return Ok(TurnOutcome::AwaitingChild {
                         child,
                         call_id: call.id,

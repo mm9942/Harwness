@@ -185,6 +185,20 @@ pub enum NotebookCommand {
     PreviewDelete { note: String },
     Save { review: String, text: String },
     Delete { review: String },
+    PreviewFullCreate {
+        id: String,
+        content: serde_json::Value,
+    },
+    PreviewFull {
+        note: String,
+        edit: serde_json::Value,
+        #[serde(default)]
+        schedules: Option<String>,
+    },
+    ApplyFull {
+        review: String,
+        edit: serde_json::Value,
+    },
 }
 
 /// The bridge issues and owns all subscription/capture ids and cursors.

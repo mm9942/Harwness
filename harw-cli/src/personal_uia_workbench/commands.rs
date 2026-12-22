@@ -12,6 +12,7 @@ use harw_knowledge::{
     workbench::{
         MAX_NOTE_BYTES,
         assistant::{Author, NoteChange, NoteContent, NoteReceipt, valid_id, valid_text},
+        topic::TopicContent,
     },
 };
 use harw_memory::facts::redact;
@@ -153,6 +154,8 @@ enum Command {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Verwaltet Forschungsthemen mit Fragen, konkurrierenden Erklärungen und Belegen.
+    Topic(super::topics::Args),
     /// Einmalige, ausdrücklich geprüfte Diagnose eines freigegebenen Endpunkts.
     Diagnose(super::diagnosis::Args),
     /// Prüft oder erteilt dem ausgewählten Owner-Gerät Zugriff auf dieses Notizbuch.
@@ -471,9 +474,12 @@ fn local_command(
     command: Command,
     text: impl Read,
 ) -> Result<Value, HostError> {
-    let (input, turn) = match &command {
+    let (input, turn, topic) = match &command {
         Command::Create(edit) | Command::Edit { edit, .. } => {
-            (Some(read_content(text, edit.structured)?), None)
+            (Some(read_content(text, edit.structured)?), None, None)
+        }
+        Command::Topic(args) if args.reads() => {
+            (None, None, Some(super::topics::read_content(text)?))
         }
         Command::Research {
             source: Some(path), ..
@@ -491,12 +497,12 @@ fn local_command(
                     "Die Originalnachricht stimmt nicht mit dem Gesprächsbeleg überein.",
                 ));
             }
-            (None, Some(source))
+            (None, Some(source), None)
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     with_owner(home, target, None, |owner, session| {
-        dispatch(owner, session, command, input, turn)
+        dispatch(owner, session, command, input, turn, topic)
     })
 }
 
@@ -541,6 +547,7 @@ fn dispatch(
     command: Command,
     input: Option<NoteContent>,
     turn: Option<AssistantOwnerWorkReference>,
+    topic: Option<TopicContent>,
 ) -> Result<Value, HostError> {
     match command {
         Command::Enable { confirm } => return enrollment(owner, session, true, confirm.as_deref()),
@@ -553,6 +560,7 @@ fn dispatch(
     match command {
         Command::Planning(args) => super::planning::manage(owner, session, &binding, args),
         Command::Scheduling(args) => super::scheduling::manage(owner, session, &binding, args),
+        Command::Topic(args) => super::topics::manage(owner, session, &binding, args, topic),
         Command::Share { access, confirm } => {
             sharing(owner, session, &binding, access, confirm.as_deref())
         }
@@ -844,6 +852,7 @@ fn dispatch(
             withdraw_reminder(owner.dir, owner.record, owner.target.member(), &run.work_id)?;
             if run.inbox != Notification::Withdrawn {
                 run.inbox = Notification::Withdrawn;
+                entry.release_source();
                 session.save(owner.grant.expires_at)?;
             }
             Ok(json!({"withdrawn": work}))
@@ -1007,12 +1016,13 @@ fn sharing(
             "state":"preview", "current":current, "access":next, "confirmation":token,
             "device":binding.device, "expires_at":owner.grant.expires_at,
             "visible":if next == Access::Off { Vec::<&str>::new() } else {
-                vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries"]
+                vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries","research_topics_with_evidence_references"]
             },
             "can_edit_unscheduled_plain_owner_notes":next == Access::Edit,
             "can_edit_structured_owner_notes":next == Access::Edit,
             "can_check_pin_and_archive_owner_notes":next == Access::Edit,
             "can_delete_owner_notes":next == Access::Edit,
+            "can_edit_research_topics":next == Access::Edit,
             "can_stop_or_keep_schedules_of_this_enrollment_when_their_note_changes":next == Access::Edit,
             "revokes_schedule_controls_and_their_pending_reminders":session.state.scheduling.iter().any(|grant|&grant.binding==binding),
             "can_start_jobs":false, "can_read_diagnoses":false, "can_grant_access":false,

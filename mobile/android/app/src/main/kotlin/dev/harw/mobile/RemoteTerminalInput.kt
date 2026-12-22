@@ -166,6 +166,70 @@ internal data class TerminalModifiers(
     val shift: Boolean = false,
 )
 
+internal enum class TerminalModifier { Ctrl, Alt, Shift }
+
+internal enum class TerminalModifierState { Off, Once, Locked }
+
+internal const val TerminalModifierLockMillis = 500L
+
+/** Accessory modifiers: one tap arms the next key, a second quick tap locks until the next tap. */
+internal data class TerminalModifierLatch(
+    val ctrl: TerminalModifierState = TerminalModifierState.Off,
+    val alt: TerminalModifierState = TerminalModifierState.Off,
+    val shift: TerminalModifierState = TerminalModifierState.Off,
+    private val lastTap: TerminalModifier? = null,
+    private val lastTapAt: Long = 0L,
+) {
+    val keys: TerminalModifiers
+        get() = TerminalModifiers(
+            ctrl = ctrl != TerminalModifierState.Off,
+            alt = alt != TerminalModifierState.Off,
+            shift = shift != TerminalModifierState.Off,
+        )
+
+    fun state(modifier: TerminalModifier): TerminalModifierState = when (modifier) {
+        TerminalModifier.Ctrl -> ctrl
+        TerminalModifier.Alt -> alt
+        TerminalModifier.Shift -> shift
+    }
+
+    fun tapped(modifier: TerminalModifier, now: Long): TerminalModifierLatch {
+        val next = when (state(modifier)) {
+            TerminalModifierState.Off -> TerminalModifierState.Once
+            TerminalModifierState.Once ->
+                if (lastTap == modifier && now - lastTapAt in 0L..TerminalModifierLockMillis) {
+                    TerminalModifierState.Locked
+                } else TerminalModifierState.Off
+            TerminalModifierState.Locked -> TerminalModifierState.Off
+        }
+        return changed(modifier, next).copy(lastTap = modifier, lastTapAt = now)
+    }
+
+    fun locked(modifier: TerminalModifier): TerminalModifierLatch =
+        changed(modifier, TerminalModifierState.Locked).copy(lastTap = null)
+
+    /** After an accepted key: a pending modifier is used up, a locked one stays. */
+    fun consumed(): TerminalModifierLatch =
+        copy(ctrl = ctrl.consumed(), alt = alt.consumed(), shift = shift.consumed(), lastTap = null)
+
+    private fun changed(modifier: TerminalModifier, next: TerminalModifierState) = when (modifier) {
+        TerminalModifier.Ctrl -> copy(ctrl = next)
+        TerminalModifier.Alt -> copy(alt = next)
+        TerminalModifier.Shift -> copy(shift = next)
+    }
+
+    private fun TerminalModifierState.consumed() =
+        if (this == TerminalModifierState.Once) TerminalModifierState.Off else this
+}
+
+/** Accessory keys that repeat while held. */
+internal val TerminalKey.repeats: Boolean
+    get() = when (this) {
+        TerminalKey.Up, TerminalKey.Down, TerminalKey.Left, TerminalKey.Right,
+        TerminalKey.Backspace, TerminalKey.Delete, TerminalKey.PageUp, TerminalKey.PageDown -> true
+        TerminalKey.Escape, TerminalKey.Tab, TerminalKey.Enter, TerminalKey.Home, TerminalKey.End -> false
+    }
+
 internal fun terminalTypedText(text: String, keys: TerminalModifiers): ByteArray? {
     val shifted = if (keys.shift && text.length == 1 && text[0] in 'a'..'z') text.uppercase() else text
     return remoteTerminalInput(shifted, keys.ctrl, keys.alt)
@@ -198,13 +262,18 @@ internal fun terminalSpecialKey(key: TerminalKey, applicationCursor: Boolean, ke
     return remoteTerminalInput(code, alt = keys.alt && (navigation == null && numbered == null))
 }
 
-internal fun terminalImeEnter(composing: String, keys: TerminalModifiers): ByteArray? {
+internal fun terminalImeEnter(
+    composing: String,
+    keys: TerminalModifiers,
+    held: TerminalModifiers = TerminalModifiers(),
+): ByteArray? {
     if (composing.isEmpty()) return terminalSpecialKey(TerminalKey.Enter, applicationCursor = false, keys = keys)
     val text = terminalTypedText(composing, keys) ?: return null
     try {
-        if (text.size >= MaxTerminalInputBytes) return null
-        // Composition consumes the accessory modifiers before Return.
-        return text.copyOf(text.size + 1).also { it[text.size] = '\r'.code.toByte() }
+        // Composition consumes the accessory modifiers before Return. Only locked ones remain.
+        val enter = terminalSpecialKey(TerminalKey.Enter, applicationCursor = false, keys = held) ?: return null
+        if (text.size + enter.size > MaxTerminalInputBytes) return null
+        return text.copyOf(text.size + enter.size).also { enter.copyInto(it, text.size) }
     } finally {
         text.fill(0)
     }
@@ -213,17 +282,31 @@ internal fun terminalImeEnter(composing: String, keys: TerminalModifiers): ByteA
 private const val MaxImeDelete = 32
 
 /** One already received IME edit, in terminal key order. */
-internal fun terminalImeDeletion(before: Int, after: Int, keys: TerminalModifiers): ByteArray? {
+internal fun terminalImeDeletion(
+    before: Int,
+    after: Int,
+    keys: TerminalModifiers,
+    held: TerminalModifiers = TerminalModifiers(),
+): ByteArray? {
     val backspaces = before.coerceIn(0, MaxImeDelete)
     val deletes = after.coerceIn(0, MaxImeDelete)
     if (backspaces == 0 && deletes == 0) return null
     val first = if (backspaces > 0) TerminalKey.Backspace else TerminalKey.Delete
     val prefix = terminalSpecialKey(first, applicationCursor = false, keys = keys) ?: return null
     if (backspaces + deletes == 1) return prefix
-    // The accessory modifiers are consumed by the first key of the edit.
+    // The first key of the edit consumes the accessory modifiers. Only locked ones remain.
     val remainingBackspaces = if (backspaces > 0) backspaces - 1 else 0
     val remainingDeletes = if (backspaces > 0) deletes else deletes - 1
-    val suffix = remoteTerminalKey(TerminalKey.Backspace, false).repeat(remainingBackspaces) +
-        remoteTerminalKey(TerminalKey.Delete, false).repeat(remainingDeletes)
-    return prefix + suffix.toByteArray(Charsets.UTF_8)
+    val backspace = terminalSpecialKey(TerminalKey.Backspace, applicationCursor = false, keys = held) ?: return null
+    val delete = terminalSpecialKey(TerminalKey.Delete, applicationCursor = false, keys = held) ?: return null
+    val edit = prefix.copyOf(prefix.size + backspace.size * remainingBackspaces + delete.size * remainingDeletes)
+    var end = prefix.size
+    fun append(key: ByteArray) {
+        key.copyInto(edit, end)
+        end += key.size
+    }
+    repeat(remainingBackspaces) { append(backspace) }
+    repeat(remainingDeletes) { append(delete) }
+    prefix.fill(0)
+    return edit
 }

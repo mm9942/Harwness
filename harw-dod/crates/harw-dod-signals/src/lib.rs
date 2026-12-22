@@ -8,7 +8,7 @@
 //! - [`HostSample`] (Modul [`sample`]) — den langweiligen, häufigen
 //!   Messwertstrom.
 //! - [`Actor`], [`ProcessContext`], [`AuthOutcome`], [`EventKind`],
-//!   [`SecurityEvent`] (Modul [`event`]) — den seltenen, wichtigen
+//!   [`ListenerEndpoint`], [`SecurityEvent`] (Modul [`event`]) — den seltenen, wichtigen
 //!   Ereignisstrom.
 //! - [`Hardness`], [`Severity`], [`SecurityEvidence`] (Modul [`evidence`]) —
 //!   den zitierfähigen Beleg über eingefrorene Beobachtungen.
@@ -44,6 +44,7 @@
 //!
 //! # Exportierte Typen
 //! [`HostSample`], [`Actor`], [`ProcessContext`], [`AuthOutcome`], [`EventKind`],
+//! [`ListenerEndpoint`], [`ListenerTransport`], [`ListenerOwner`],
 //! [`SecurityEvent`], [`Hardness`], [`Severity`], [`SecurityEvidence`],
 //! [`SensorReading`], [`Sensor`], [`SecurityVerdict`],
 //! [`VerdictClassification`], [`SuggestedResponse`], [`parse_verdict`],
@@ -94,7 +95,10 @@ pub mod sensor;
 pub mod verdict;
 
 pub use error::{SignalsError, SignalsResult};
-pub use event::{Actor, AuthOutcome, DriftSeverity, EventKind, ProcessContext, SecurityEvent};
+pub use event::{
+    Actor, AuthOutcome, DriftSeverity, EventKind, ListenerEndpoint, ListenerOwner,
+    ListenerTransport, ProcessContext, SecurityEvent,
+};
 pub use evidence::{Hardness, SecurityEvidence, Severity};
 pub use probe::{
     BpfEventMetadata, BpfLossSnapshot, ProbeHeartbeat, ProbeMessage, ProbeStamp,

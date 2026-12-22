@@ -1237,7 +1237,7 @@ async fn script_reply(
         .await?
         .to_bytes();
     let value: Value = serde_json::from_slice(&body)?;
-    if value["model"] != PERSONAL_MODEL || value["stream"] == true {
+    if value["model"] != PERSONAL_MODEL {
         return Ok(Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Full::new(Bytes::new()))?);
@@ -1277,6 +1277,12 @@ async fn script_reply(
         script.foreground.arrived.notify_one();
         tokio::time::timeout(onion_overlap::BARRIER, script.foreground.release.notified()).await?;
         return model_reply(onion_overlap::REPLY.to_owned());
+    }
+    // Worker proposals never stream.
+    if value["stream"] == true {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Full::new(Bytes::new()))?);
     }
     let request_index = script.request_count.fetch_add(1, Ordering::AcqRel);
     let budget = if script.live.is_some() {

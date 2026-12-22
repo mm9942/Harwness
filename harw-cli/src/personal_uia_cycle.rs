@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use harw_authority::{WorkspaceBinding, WorkspaceRegistration, WorkspaceRegistry};
 use harw_fsutil::{OpenMode, open_nofollow};
 use harw_plan::PlanNodeKind;
@@ -21,7 +21,9 @@ use harw_plan_bridge::{
     },
 };
 use harw_protocol::uia::{
-    AssistantInstanceRef, AssistantJobStatusRequest, AssistantOwnerWorkReference, CoordinatorRef,
+    AssistantDecisionRecord, AssistantInstanceRef, AssistantJobStatusRequest,
+    AssistantOwnerWorkReference, AssistantResultDecision, AssistantResultDecisionChange,
+    AssistantResultReference, AssistantResultTarget, CoordinatorRef,
     MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
 };
 use harw_session_host::{
@@ -48,6 +50,7 @@ use crate::{
     output::Printer,
     personal_uia_grant::Target,
     personal_uia_provision::{INVALID_CONFIRMATION, open_private},
+    personal_uia_result::{Decidable, Decided, Decisions, decidable, decide},
     runtime_jobs::{JobEntry, job_sandbox},
 };
 
@@ -59,6 +62,9 @@ mod pending;
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
 const DEVICE_APPROVAL_PREFIX: &str = "cycle-device-";
 const WORK_PAUSED: &str = "Neue Arbeit ist für diese Personal UIA pausiert.";
+const INVALID_DECISION: &str =
+    "Eine Rückfrage braucht eine Notiz. Eine Notiz ist lesbarer Text mit höchstens 1024 Bytes.";
+const NO_RESULT: &str = "Für diese Arbeit gibt es kein verifiziertes Ergebnis.";
 
 #[derive(Args, Debug)]
 pub struct UiaCycleArgs {
@@ -116,6 +122,50 @@ enum CycleCommand {
         #[arg(long)]
         work: String,
     },
+    /// Show one verified result, its content and the Owner's decisions on it.
+    Result {
+        /// Trigger of a personal cycle. Without it, the work is a contribution
+        /// received from another assistant of the same Owner.
+        #[arg(long)]
+        trigger: Option<String>,
+        #[arg(long)]
+        work: String,
+    },
+    /// Preview or save a decision on one exact verified result. It starts,
+    /// merges, publishes and grants nothing, and it sends no message.
+    Decide {
+        /// Trigger of a personal cycle. Without it, the work is a contribution
+        /// received from another assistant of the same Owner.
+        #[arg(long)]
+        trigger: Option<String>,
+        #[arg(long)]
+        work: String,
+        #[arg(long, value_enum)]
+        decision: DecisionChoice,
+        /// Required for a clarification, at most 1024 bytes.
+        #[arg(long)]
+        note: Option<String>,
+        /// Confirmation returned by a preview of this command and these exact inputs.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DecisionChoice {
+    Accepted,
+    Rejected,
+    ClarificationRequested,
+}
+
+impl From<DecisionChoice> for AssistantResultDecision {
+    fn from(choice: DecisionChoice) -> Self {
+        match choice {
+            DecisionChoice::Accepted => Self::Accepted,
+            DecisionChoice::Rejected => Self::Rejected,
+            DecisionChoice::ClarificationRequested => Self::ClarificationRequested,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -404,6 +454,29 @@ fn run_json_with_launcher(
             observe_cycle(&home, &target, &records, &jobs, trigger, work, exporting)
                 .map_err(|error| error.to_string())?
         }
+        CycleCommand::Result { trigger, work } => {
+            let selected = result_target(trigger, work)?;
+            show_result(&target, &records, &jobs, &selected).map_err(|error| error.to_string())?
+        }
+        CycleCommand::Decide {
+            trigger,
+            work,
+            decision,
+            note,
+            confirm,
+        } => {
+            let selected = result_target(trigger, work)?;
+            let decision = (decision.into(), note);
+            decide_result(
+                &target,
+                &records,
+                &jobs,
+                selected,
+                decision,
+                confirm.as_deref(),
+            )
+            .map_err(|error| error.to_string())?
+        }
     };
     Ok(output)
 }
@@ -473,11 +546,200 @@ fn observe_cycle(
                         serde_json::to_value(selector).map_err(as_host_error)
                     } else {
                         let result = crate::personal_uia_result::verified(jobs, &owned)?;
-                        Ok(json!({"activity": selector, "status": owned, "result": result}))
+                        let mut output =
+                            json!({"activity": selector, "status": owned, "result": result});
+                        if result.is_some() {
+                            let selected = AssistantResultTarget::Cycle {
+                                trigger: selector.trigger_id.clone(),
+                                work: selector.work_id.clone(),
+                            };
+                            let (_, decision, _) = current_result(target, jobs, record, &selected)?;
+                            output["decision"] = json!(decision);
+                        }
+                        Ok(output)
                     }
                 })
             })
             .ok_or_else(unavailable)?
+    })
+}
+
+/// Without a trigger, the work is a contribution of another assistant.
+fn result_target(trigger: Option<String>, work: String) -> Result<AssistantResultTarget, String> {
+    let work = WorkId::try_from_str(work).map_err(|_| "Ungültige Work-ID.")?;
+    Ok(match trigger {
+        Some(trigger) => AssistantResultTarget::Cycle {
+            trigger: WorkId::try_from_str(trigger).map_err(|_| "Ungültige Trigger-ID.")?,
+            work,
+        },
+        None => AssistantResultTarget::Contribution { work },
+    })
+}
+
+/// The exact result with the decision on it and every other one.
+fn current_result(
+    target: &Target,
+    jobs: &JobStore,
+    record: &PersonalUiaRecord,
+    selected: &AssistantResultTarget,
+) -> Result<
+    (
+        Decidable,
+        Option<AssistantDecisionRecord>,
+        Vec<AssistantDecisionRecord>,
+    ),
+    HostError,
+> {
+    let found = decidable(
+        target.remote_dir(),
+        &target.instance_dir(),
+        jobs,
+        record,
+        selected,
+    )?
+    .ok_or_else(|| HostError::Denied(NO_RESULT.into()))?;
+    let (current, history) = Decisions::read(jobs, record, selected)?.view(&found.reference)?;
+    Ok((found, current, history))
+}
+
+/// The guards of `observe_cycle`. A decision admits no work, so a pause of
+/// new work does not prevent it.
+fn with_result_owner<T>(
+    target: &Target,
+    records: &RecordStore,
+    operation: impl FnOnce(&PersonalUiaRecord) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    target.with_current_catalog(|catalog, record| {
+        let epoch = records.durable_epoch()?;
+        records
+            .with_stable_epoch(epoch.get(), || {
+                catalog.with_exact_records(&[record], || {
+                    require_local_writer(target)?;
+                    operation(record)
+                })
+            })
+            .ok_or_else(unavailable)?
+    })
+}
+
+fn show_result(
+    target: &Target,
+    records: &RecordStore,
+    jobs: &JobStore,
+    selected: &AssistantResultTarget,
+) -> Result<Value, HostError> {
+    with_result_owner(target, records, |record| {
+        let (found, current, history) = current_result(target, jobs, record, selected)?;
+        Ok(json!({
+            "target": found.target,
+            "result": found.reference,
+            "content": found.content,
+            "requires_owner_acceptance": current.is_none(),
+            "decision": current,
+            "history": history,
+        }))
+    })
+}
+
+fn decision_confirmation(
+    record: &PersonalUiaRecord,
+    change: &AssistantResultDecisionChange,
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.result-decision-confirm/v1",
+        &record.instance,
+        change,
+    ))
+}
+
+fn decide_result(
+    target: &Target,
+    records: &RecordStore,
+    jobs: &JobStore,
+    selected: AssistantResultTarget,
+    (decision, note): (AssistantResultDecision, Option<String>),
+    confirmation: Option<&str>,
+) -> Result<Value, HostError> {
+    let change = |result: AssistantResultReference, expected| AssistantResultDecisionChange {
+        target: selected.clone(),
+        result,
+        expected,
+        decision,
+        note: note.clone(),
+    };
+    // The limits of the note hold before any result is read.
+    let sample = AssistantResultReference {
+        digest: ContentDigest::of(&[]),
+        revision: NonZeroU64::MIN,
+    };
+    change(sample, 0)
+        .validate()
+        .map_err(|_| HostError::Denied(INVALID_DECISION.into()))?;
+    with_result_owner(target, records, |record| {
+        let decisions = Decisions::read(jobs, record, &selected)?;
+        let confirmed = |change: &AssistantResultDecisionChange, given: &str| {
+            decision_confirmation(record, change).map(|token| given == token.to_string())
+        };
+        // A repeated confirmation returns the receipt that it created, even
+        // if the result has changed since.
+        let repeated = match (confirmation, decisions.latest()) {
+            (Some(given), Some(latest)) => {
+                let repeated = change(latest.result.clone(), latest.revision.get() - 1);
+                confirmed(&repeated, given)?.then_some(repeated)
+            }
+            _ => None,
+        };
+        let change = match repeated {
+            Some(repeated) => repeated,
+            None => {
+                let (found, ..) = current_result(target, jobs, record, &selected)?;
+                let change = change(found.reference, decisions.revision());
+                let Some(given) = confirmation else {
+                    return Ok(json!({
+                        "state": "preview",
+                        "target": found.target,
+                        "result": change.result,
+                        "content": found.content,
+                        "confirmation": decision_confirmation(record, &change)?,
+                        "change": change,
+                    }));
+                };
+                if !confirmed(&change, given)? {
+                    return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+                }
+                change
+            }
+        };
+        let decided = decide(
+            target.remote_dir(),
+            &target.instance_dir(),
+            jobs,
+            record,
+            &change,
+            &|| true,
+        )?;
+        let Decided::Applied {
+            record: decided,
+            current_revision,
+            replay,
+        } = decided
+        else {
+            return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+        };
+        let mut output = json!({
+            "state": "applied",
+            "record": decided,
+            "current_revision": current_revision,
+            "replay": replay,
+        });
+        if let (AssistantResultDecision::ClarificationRequested, Some(note)) =
+            (decided.decision, &decided.note)
+        {
+            // Only a draft. The Owner sends it in the chat, or does not.
+            output["message_draft"] =
+                json!(format!("Rückfrage zu einem deiner Ergebnisse:\n{note}"));
+        }
+        Ok(output)
     })
 }
 
@@ -1058,6 +1320,54 @@ mod tests {
         change("resume-work")?;
         assert_eq!(cycle(&launch)?["launch"], "not_requested");
         assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_decision_names_its_result_and_needs_a_note_for_a_clarification() -> TestResult {
+        let selected = [
+            "harw",
+            "uia",
+            "cycle-personal",
+            "--device",
+            "original-device",
+        ];
+        let parse = |action: &[&str]| Cli::try_parse_from(selected.iter().chain(action).copied());
+        assert!(parse(&["result", "--work", "received"]).is_ok());
+        assert!(parse(&["result", "--trigger", "daily", "--work", "run"]).is_ok());
+        assert!(parse(&["result", "--trigger", "daily"]).is_err());
+        let decide = ["decide", "--work", "run", "--decision"];
+        for decision in ["accepted", "rejected", "clarification-requested"] {
+            assert!(parse(&[&decide[..], &[decision]].concat()).is_ok());
+        }
+        assert!(parse(&[&decide[..], &["merged"]].concat()).is_err());
+        assert!(parse(&decide[..3]).is_err());
+
+        let root = tempfile::tempdir()?;
+        let owner = owner_fixture(root.path())?;
+        RecordStore::new(&owner.remote.join("host")).next_epoch()?;
+        let name = owner.record.instance.instance_id.as_str();
+        let run = |action: &[&str]| {
+            let selected = ["cycle-personal", "--device", ORIGIN, "--instance", name];
+            uia(&owner.home, &[&selected[..], action].concat())
+        };
+        let ask = [&decide[..], &["clarification-requested"]].concat();
+        let long = "a".repeat(1025);
+        for note in [None, Some(" "), Some(long.as_str())] {
+            let action = [&ask[..], &note.map_or(vec![], |note| vec!["--note", note])].concat();
+            assert!(run(&action).unwrap_err().contains(INVALID_DECISION));
+        }
+        // Without a verified result there is nothing to confirm.
+        let accept = [&decide[..], &["accepted"]].concat();
+        for action in [
+            vec!["result", "--work", "run"],
+            accept.clone(),
+            [&accept[..], &["--confirm", "wrong"]].concat(),
+            [&ask[..], &["--note", "Which line?"]].concat(),
+        ] {
+            assert!(run(&action).unwrap_err().contains(NO_RESULT));
+        }
+        assert!(!owner.profile.join("jobs").exists());
         Ok(())
     }
 

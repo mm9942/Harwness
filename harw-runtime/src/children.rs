@@ -406,6 +406,10 @@ pub struct RuntimeChildRegistryFactory {
     /// [`Self::with_knowledge`] nicht aufgerufen wurde — dann bekommt kein
     /// Kind `workbench.show`/`diary.read`/`palace.*`/`kanban.*`.
     knowledge: Option<ChildKnowledgeWiring>,
+    /// Das aufgelöste Projektgedächtnis der Sitzung, dieselbe Instanz wie in
+    /// den Werkzeugen der Wurzel ([`Self::with_project_memory`]). `None`:
+    /// kein Werkzeug eines Kindes prüft ein Projektgedächtnis.
+    tool_memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
     /// Runde 5, Teil C: automatische Diary-Einträge der Kinder (Verdichtung,
     /// Sitzungsende; Agent-Id = laufgebundene Id des Kindes, siehe
     /// [`Self::child_caller_identity`]). `None`, solange
@@ -608,6 +612,7 @@ impl RuntimeChildRegistryFactory {
             delegate_wave_store: None,
             home_context: None,
             knowledge: None,
+            tool_memory: None,
             diary: None,
             uia_worker_routing: None,
             live_models: None,
@@ -1474,6 +1479,8 @@ impl RuntimeChildRegistryFactory {
     /// (laufgebundene Agent-Id, nie der bloße Rollenname), `palace.*` auf
     /// `established`-Knoten,
     /// `kanban.*` (nur Root-Orchestrator, jeder Aufruf fragt) ohne Übergang.
+    /// Das Projektgedächtnis, das ihre Zugriffe prüft, kommt aus
+    /// [`Self::with_project_memory`].
     ///
     /// # Arguments
     /// - `store` (`Arc<KnowledgeStore>`): derselbe Speicher wie
@@ -1490,6 +1497,29 @@ impl RuntimeChildRegistryFactory {
             store,
             kanban_ledger,
         });
+        self
+    }
+
+    /// Hinterlegt das aufgelöste Projektgedächtnis der Sitzung für die
+    /// Werkzeuge der Kinder.
+    ///
+    /// # Beschreibung
+    /// Reiner Erbauer-Schritt. Gebunden werden die lesenden
+    /// Wissenswerkzeuge ([`Self::with_knowledge`]) und die Skill-Vorschläge
+    /// des `agent-steward`. In einem isolierten Projekt lehnen sie damit einen
+    /// fremden Wissensspeicher ab, prüfen die Rechte vor jedem Zugriff erneut
+    /// und legen Vorschläge im Anteil ab.
+    ///
+    /// # Arguments
+    /// - `memory`: ein Klon der Instanz, die auch die Provider der Wurzel
+    ///   tragen (die Grenzen je Turn gelten gemeinsam); `None` → keine
+    ///   Prüfung.
+    #[must_use]
+    pub fn with_project_memory(
+        mut self,
+        memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
+    ) -> Self {
+        self.tool_memory = memory;
         self
     }
 
@@ -1579,11 +1609,19 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::WorkbenchReadToolProvider::TOOL_NAMES,
             harw_registry_defaults::WorkbenchReadToolProvider::TOOL_PERMISSIONS,
         ) {
+            // Derselbe Scope wie `workbench.show` der Wurzel und `/workbench`.
+            let project_root = self
+                .home_context
+                .as_ref()
+                .map_or(self.project.project_root.as_path(), |context| {
+                    context.memory.project_root()
+                });
             builder = builder.tool_provider(Arc::new(
                 harw_registry_defaults::WorkbenchReadToolProvider::new(Arc::clone(store))
                     .with_project(harw_knowledge::workbench::WorkbenchScope::project_for_path(
-                        &self.project.project_root,
-                    )),
+                        project_root,
+                    ))
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1591,7 +1629,8 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::DiaryToolProvider::TOOL_PERMISSIONS,
         ) {
             builder = builder.tool_provider(Arc::new(
-                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), agent.clone()),
+                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), agent.clone())
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1599,7 +1638,8 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::PalaceToolProvider::TOOL_PERMISSIONS,
         ) {
             builder = builder.tool_provider(Arc::new(
-                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store)),
+                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store))
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1608,7 +1648,8 @@ impl RuntimeChildRegistryFactory {
         ) {
             builder = builder.tool_provider(Arc::new(
                 harw_registry_defaults::KanbanReadToolProvider::new(Arc::clone(store))
-                    .with_ledger(knowledge.kanban_ledger.clone()),
+                    .with_ledger(knowledge.kanban_ledger.clone())
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         builder
@@ -3135,6 +3176,8 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     ///   (`None`) lässt die Decke `None` und damit den Provider fail-closed
     ///   auf `agents.validate`/`agents.list_proposals` beschränkt, genau wie
     ///   Nachtrag K3 es fordert ("Fehlt sie → fail-closed").
+    /// - `memory` = das Projektgedächtnis aus [`Self::with_project_memory`]:
+    ///   ein isoliertes Projekt behält seine Skill-Vorschläge im Anteil.
     ///
     /// # Arguments
     /// - `role` (`&str`): der registrierte Rollenname.
@@ -3204,6 +3247,7 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
             profile_agents_dir: self.profile_agents_dir.clone(),
             mode: definition_write_mode_for_parent_role(parent.role),
             ceiling,
+            memory: self.tool_memory.clone(),
         };
 
         let assembled = assemble_registry_with_named_context(
@@ -3814,6 +3858,15 @@ impl AgentSpawner for DeferredManagedSpawner {
         if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
             spawner.note_selection(parent, handoff_call_id, record);
         }
+    }
+
+    // Auch unterhalb der Wurzel: sonst gälte der Trait-Default `false`, und
+    // ein im Hintergrund weiterlaufendes Kind würde als beendet gemeldet.
+    fn child_runs_in_background(&self, child: &harw_types::SessionId) -> bool {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|spawner| spawner.child_runs_in_background(child))
     }
 
     // Runde 9, E3: `agent.message` an ein eigenes, beendetes Kind wird auch
@@ -6994,6 +7047,41 @@ specialization = "web-scout"
         assert!(slot.get().is_none());
     }
 
+    /// Der Spawner-Adapter der Kind-Registries meldet ein abgekoppeltes Kind
+    /// als weiterlaufend; ohne verbundenen Spawner bleibt es beim `false` des
+    /// Trait-Defaults.
+    #[tokio::test]
+    async fn deferred_spawner_reports_a_child_that_runs_in_the_background() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager: _manager,
+            input,
+            sandbox,
+        } = explorer_spawner(dir.path(), &[])?;
+        let spawner = Arc::new(spawner);
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&spawner))
+            .map_err(|_| TestError::Unexpected("spawner slot already set".to_owned()))?;
+        let deferred = DeferredManagedSpawner { slot };
+        let child =
+            AgentSpawner::spawn_child(&deferred, role_names::EXPLORER, input, sandbox, None)
+                .await
+                .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(!deferred.child_runs_in_background(&child));
+
+        spawner
+            .detach_for_background(&child, None)
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(deferred.child_runs_in_background(&child));
+
+        let unconnected = DeferredManagedSpawner {
+            slot: Arc::new(OnceLock::new()),
+        };
+        assert!(!unconnected.child_runs_in_background(&child));
+        Ok(())
+    }
+
     /// PL-100 WP 1.5 (Review-Befund): Ende-zu-Ende über den echten
     /// Admissionsweg ([`spawned_explorer_injector`]) statt über die einzeln
     /// gerufenen Fabrik-Methoden. Die Kind-Sitzung trägt den Injektor der
@@ -7726,32 +7814,96 @@ specialization = "web-scout"
         Ok(())
     }
 
-    /// Die Werkzeugnamen, die [`RuntimeChildRegistryFactory::with_knowledge_readers`]
-    /// für `role` an einen leeren Builder hängt.
+    /// Eine Registry nur aus dem, was
+    /// [`RuntimeChildRegistryFactory::with_knowledge_readers`] für `role` an
+    /// einen leeren Builder hängt; `None` für eine Rolle ohne Profil.
+    fn knowledge_registry_for(
+        factory: &RuntimeChildRegistryFactory,
+        role: &str,
+    ) -> Option<ExtensionRegistry> {
+        let profile = profile_for_role(role)?;
+        let agent = factory.child_caller_identity(role).agent_id.clone();
+        Some(
+            factory
+                .with_knowledge_readers(
+                    role,
+                    &agent,
+                    profile,
+                    harw_extension_api::ExtensionRegistryBuilder::default(),
+                )
+                .build(),
+        )
+    }
+
+    /// Die sortierten Werkzeugnamen aus [`knowledge_registry_for`].
     fn knowledge_tools_mounted_for(
         factory: &RuntimeChildRegistryFactory,
         role: &str,
     ) -> Vec<String> {
-        let Some(profile) = profile_for_role(role) else {
-            return Vec::new();
-        };
-        let agent = factory.child_caller_identity(role).agent_id.clone();
-        let registry = factory
-            .with_knowledge_readers(
-                role,
-                &agent,
-                profile,
-                harw_extension_api::ExtensionRegistryBuilder::default(),
-            )
-            .build();
-        let mut names: Vec<String> = registry
-            .tool_providers()
-            .iter()
-            .flat_map(|provider| provider.tools())
-            .map(|spec| spec.name().to_owned())
-            .collect();
+        let mut names = knowledge_registry_for(factory, role)
+            .map(|registry| registry_tool_names(&registry))
+            .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// Ruft `tool` aus `registry` mit `arguments` in einer eigenen, rechtelosen
+    /// Sandbox auf.
+    async fn run_registry_tool(
+        registry: &ExtensionRegistry,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> TestResult<harw_tools::ToolOutput> {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).map_err(ctx("workspace dir"))?;
+        let tenant = harw_types::TenantId::from_str("t");
+        let workspace_id = harw_types::WorkspaceId::from_str("ws");
+        let binding = harw_authority::WorkspaceRegistry::build(
+            dir.path(),
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace_id.clone(),
+                root: workspace,
+            }],
+        )
+        .map_err(ctx("workspace registry"))?
+        .resolve(&tenant, &workspace_id)
+        .map_err(ctx("resolve"))?;
+        let execution = harw_extension_api::ToolExecutionContext::new(
+            harw_types::SessionId::new(),
+            harw_types::TurnId::new(),
+            harw_authority::SandboxSpec::from_resolved(
+                binding,
+                harw_authority::PermissionSet::from_policy(Vec::new()),
+            ),
+        );
+        let name = harw_tools::ToolName::new(tool);
+        let executor = registry
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&name))
+            .ok_or_else(|| TestError::Unexpected(format!("{tool} ohne Executor")))?;
+        let call = harw_extension_api::ToolCall {
+            id: harw_types::ToolCallId::new(),
+            name,
+            arguments,
+        };
+        executor
+            .execute(&execution, &call)
+            .await
+            .map_err(ctx("tool call"))
+    }
+
+    /// Das Projektgedächtnis von `context`, wie es die Montage bindet.
+    fn tool_memory_of(
+        context: &harw_home::ResolvedHomeContext,
+    ) -> harw_registry_defaults::memory_tools::ToolMemory {
+        harw_registry_defaults::memory_tools::ToolMemory::new(
+            context.memory.clone(),
+            &context.home,
+            &context.profile_dir,
+        )
     }
 
     /// Plan Teil D: eine Leserolle bekommt mit Wissensspeicher genau die
@@ -7809,6 +7961,104 @@ specialization = "web-scout"
                 "{role}"
             );
         }
+        Ok(())
+    }
+
+    /// In einem isolierten Projekt lehnt jedes lesende Wissenswerkzeug eines
+    /// Kindes einen fremden Wissensspeicher ab; über dem eigenen liest
+    /// `workbench.show` den Projekt-Scope des gebundenen Root-Space, nicht den
+    /// des erkannten Projektordners.
+    #[tokio::test]
+    async fn knowledge_readers_of_an_isolated_project_read_only_its_part() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let factory = |store: harw_knowledge::KnowledgeStore| {
+            RuntimeChildRegistryFactory::new(
+                test_project(),
+                Arc::new(harw_core::EchoModelProvider::new("echo")),
+                test_chain(&harw_config::ResolvedConfig::default()),
+            )
+            .map(|factory| {
+                factory
+                    .with_home_context(Arc::clone(&context))
+                    .with_project_memory(Some(tool_memory_of(&context)))
+                    .with_knowledge(Arc::new(store), None)
+            })
+            .map_err(ctx("factory builds"))
+        };
+
+        let foreign = factory(harw_knowledge::KnowledgeStore::new(
+            &harw_home::knowledge_dir(&context.profile_dir),
+        ))?;
+        let registry = knowledge_registry_for(&foreign, role_names::ROOT_ORCHESTRATOR)
+            .ok_or(TestError::Missing("profile of root-orchestrator"))?;
+        let tools = registry_tool_names(&registry);
+        assert!(tools.iter().any(|tool| tool == "kanban.list"), "{tools:?}");
+        for tool in &tools {
+            match run_registry_tool(&registry, tool, serde_json::json!({})).await? {
+                ToolOutput::Error { message } => assert!(
+                    message.contains("gehört nicht zu diesem isolierten Projekt"),
+                    "{tool}: {message}"
+                ),
+                other => {
+                    return Err(TestError::Unexpected(format!(
+                        "{tool} liest einen fremden Speicher: {other:?}"
+                    )));
+                }
+            }
+        }
+
+        let own = factory(
+            crate::project_memory::knowledge_store(&context)
+                .ok_or(TestError::Missing("knowledge store of the part"))?,
+        )?;
+        let registry = knowledge_registry_for(&own, role_names::EXPLORER)
+            .ok_or(TestError::Missing("profile of explorer"))?;
+        let scope = harw_knowledge::workbench::WorkbenchScope::project_for_path(
+            context.memory.project_root(),
+        )
+        .ok_or(TestError::Missing("workbench scope of the project"))?
+        .path_component();
+        let arguments = serde_json::json!({ "scope": "project" });
+        match run_registry_tool(&registry, "workbench.show", arguments).await? {
+            ToolOutput::Text { content } => assert!(content.contains(&scope), "{content}"),
+            other => return Err(TestError::Unexpected(format!("kein Text: {other:?}"))),
+        }
+        Ok(())
+    }
+
+    /// Auch die Skill-Vorschläge des Stewards tragen das Projektgedächtnis:
+    /// nach dem Löschen des isolierten Projekts liest er sie nicht mehr.
+    #[tokio::test]
+    async fn agent_steward_loses_the_skill_proposals_of_a_deleted_project() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (record, context) = world.isolated("garden", Reads::default())?;
+        let factory = factory_with_bundled_skills()?
+            .with_home_context(Arc::clone(&context))
+            .with_project_memory(Some(tool_memory_of(&context)))
+            .with_profile_agents_dir(Some(context.profile_dir.join("agents")));
+        let parent = parent_grant(harw_registry_defaults::tool_index::catalog_tool_names());
+        let registry = factory
+            .build_registry_from_capability_snapshot_for_parent(
+                role_names::AGENT_STEWARD,
+                &test_spawn_input(),
+                None,
+                &parent,
+            )
+            .map_err(|error| TestError::Unexpected(error.message))?;
+
+        let tool = "skills.list_proposals";
+        let before = run_registry_tool(&registry, tool, serde_json::json!({})).await?;
+        assert!(matches!(before, ToolOutput::Json { .. }), "{before:?}");
+        world.delete(&record)?;
+        let after = run_registry_tool(&registry, tool, serde_json::json!({})).await?;
+        assert!(matches!(after, ToolOutput::Error { .. }), "{after:?}");
         Ok(())
     }
 

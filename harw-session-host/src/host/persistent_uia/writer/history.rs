@@ -22,7 +22,9 @@ use super::{AssistantSubmitHorizon, WriterMount};
 use crate::{HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord};
 
 pub const MAX_ASSISTANT_HISTORY_MESSAGES: u16 = 32;
-pub(super) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+/// Bounds the transcript file, not the model context: older turns of a long
+/// conversation reach the model only as a summary.
+pub(super) const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES;
 
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);

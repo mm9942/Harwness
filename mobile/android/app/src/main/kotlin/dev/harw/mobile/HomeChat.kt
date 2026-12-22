@@ -157,12 +157,16 @@ private fun HomeShortcutStack(
             HomeAction.LocalAssistant -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
                 stringResource(R.string.unified_home_private_chats),
+                detail = shortcut.mode?.let { stringResource(it.label) },
                 onClick = onLocalAssistant,
             )
             HomeAction.PersonalUia -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
                 shortcut.displayName ?: stringResource(R.string.personal_uia_title),
-                detail = shortcut.badge?.let { stringResource(R.string.uia_inbox_unread, it.unread.toString()) },
+                detail = listOfNotNull(
+                    shortcut.mode?.let { stringResource(it.label) },
+                    shortcut.badge?.let { stringResource(R.string.uia_inbox_unread, it.unread.toString()) },
+                ).joinToString(" · ").ifEmpty { null },
                 badge = shortcut.badge,
                 onClick = onPersonalUia,
             )

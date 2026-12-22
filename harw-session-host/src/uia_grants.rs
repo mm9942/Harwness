@@ -27,8 +27,14 @@ use crate::{
 };
 
 /// The v1 row stores a grant without an end as this upper bound. The operator
-/// adapter issues it only to a reviewed Owner device.
+/// adapter issues it to a reviewed Owner device, or to another device after a
+/// separate permanent approval for its exact role.
 pub const UNTIL_REVOKED: Timestamp = Timestamp::MAX;
+
+/// The longest end an owner can choose for a timed grant. The operator adapter
+/// checks it before a new grant. The store does not, so longer rows from an
+/// older version stay valid until their end.
+pub const MAX_TIMED_GRANT: jiff::SignedDuration = jiff::SignedDuration::from_secs(366 * 86_400);
 
 const VERSION: u8 = 1;
 const MAX_RECORD_BYTES: u64 = 8 * 1024;
@@ -293,6 +299,27 @@ impl PersonalUiaGrantStore {
             capabilities,
             OwnerScopes::default(),
             true,
+        )
+    }
+
+    /// Like [`Self::grant`], but a busy grant slot is refused instead of awaited.
+    ///
+    /// # Errors
+    /// As [`Self::grant`], and `Busy` while another handle holds the slot.
+    pub fn try_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        self.publish_grant(
+            member,
+            expected,
+            expires_at,
+            capabilities,
+            OwnerScopes::default(),
+            false,
         )
     }
 
@@ -854,6 +881,27 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
             deliver()
         })
     }
+}
+
+/// The settings and lifecycle scopes that a grant with `capabilities` on this
+/// exact record is bound to. For comparing two reviews, never evidence of a
+/// right.
+///
+/// # Errors
+/// Reports a record that cannot be encoded.
+pub fn review_scopes(
+    record: &crate::uia_catalog::PersonalUiaRecord,
+    capabilities: &[AssistantCapability],
+) -> Result<(Option<ContentDigest>, Option<ContentDigest>), HostError> {
+    let settings = capabilities
+        .contains(&AssistantCapability::Configure)
+        .then(|| record.settings_scope())
+        .transpose()?;
+    let lifecycle = capabilities
+        .contains(&AssistantCapability::ManageLifecycle)
+        .then(|| record.lifecycle_scope())
+        .transpose()?;
+    Ok((settings, lifecycle))
 }
 
 fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
@@ -2032,6 +2080,104 @@ mod tests {
             Err(HostError::Revoked)
         ));
         assert!(!committed);
+        Ok(())
+    }
+
+    #[test]
+    fn try_grant_never_waits_for_another_handle() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let other = PersonalUiaGrantStore::open(directory.path(), instance, roster)?;
+        let expiry = Timestamp::now().checked_add(MAX_TIMED_GRANT)?;
+        let held = other.mutation_lock(true)?;
+        let chat = &MANAGER[..3];
+        assert!(matches!(
+            store.try_grant(&member, None, expiry, chat),
+            Err(HostError::Busy(_))
+        ));
+        drop(held);
+        let revision = store.try_grant(&member, None, expiry, chat)?;
+        assert!(matches!(
+            store.try_grant(&member, None, expiry, chat),
+            Err(HostError::Busy(_))
+        ));
+        assert!(store.try_grant(&member, Some(revision), expiry, chat)? > revision);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renewal_refuses_the_old_revision_and_runs_the_new_one_once() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let chat = &MANAGER[..3];
+        let first_end = Timestamp::now().checked_add(jiff::SignedDuration::from_secs(600))?;
+        let first = store.grant(&member, None, first_end, chat)?;
+        let next_end = Timestamp::now().checked_add(MAX_TIMED_GRANT)?;
+        let next = store.try_grant(&member, Some(first), next_end, chat)?;
+        assert!(store.current_grant(&instance, &member)?.is_some());
+
+        let (mut sent, mut delivered) = (0, 0);
+        // Neither an old revision nor an old end reaches the effect.
+        for (revision, end) in [(first, first_end), (first, next_end), (next, first_end)] {
+            assert!(matches!(
+                store.with_current_send(&instance, &member, revision, end, &mut || {
+                    sent += 1;
+                    Ok(())
+                }),
+                Err(HostError::Revoked)
+            ));
+            assert!(matches!(
+                store.with_current_delivery(
+                    &instance,
+                    &member,
+                    revision,
+                    end,
+                    AssistantCapability::ReadConversation,
+                    &mut || {
+                        delivered += 1;
+                        Ok(())
+                    },
+                ),
+                Err(HostError::Revoked)
+            ));
+        }
+        assert_eq!((sent, delivered), (0, 0));
+
+        store.with_current_send(&instance, &member, next, next_end, &mut || {
+            sent += 1;
+            Ok(())
+        })?;
+        store.with_current_delivery(
+            &instance,
+            &member,
+            next,
+            next_end,
+            AssistantCapability::ReadConversation,
+            &mut || {
+                delivered += 1;
+                Ok(())
+            },
+        )?;
+        assert_eq!((sent, delivered), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn review_scopes_name_only_the_scopes_of_included_rights() -> TestResult {
+        use AssistantCapability::{Configure, ManageLifecycle};
+
+        let (_directory, instance, _member, _roster) = fixture()?;
+        let record = active_record(&instance)?;
+        assert!(review_scopes(&record, &MANAGER)? == (None, None));
+        let mut all = MANAGER.to_vec();
+        all.extend([Configure, ManageLifecycle]);
+        assert!(
+            review_scopes(&record, &all)?
+                == (
+                    Some(record.settings_scope()?),
+                    Some(record.lifecycle_scope()?)
+                )
+        );
         Ok(())
     }
 }

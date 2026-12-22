@@ -296,6 +296,64 @@ impl AssistantPresentationClient {
         ))
     }
 
+    /// Open the live view of a reply that is being written, with stop and queue.
+    /// `None` means this server offers no live view to this device. The present
+    /// submit path keeps working then.
+    ///
+    /// # Errors
+    /// Refuses stale epochs, foreign selections and any other connection failure.
+    pub async fn open_live_turn<'selection>(
+        &self,
+        selection: &'selection PersonalUiaSelection,
+        thread: Option<&harw_types::ThreadId>,
+    ) -> crate::Result<Option<crate::LiveTurn<'selection>>> {
+        use harw_session_remote::{AssistantLiveConnection, rollover::RolloverError};
+
+        let selected = selection
+            .presentation()
+            .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
+        self.validate_target(&selected.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                match Box::pin(owner.connect_assistant_live(deadline, &cancellation)).await {
+                    Ok(channel) => channel,
+                    Err(RolloverError::Connect(failure))
+                        if AssistantLiveConnection::is_unavailable(&failure) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(failure) => return Err(SdkError::from_rollover(failure)),
+                }
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                match Box::pin(connector.connect_assistant_live(&self.profile.0, &cancellation))
+                    .await
+                {
+                    Ok(channel) => channel,
+                    Err(failure) if AssistantLiveConnection::is_unavailable(&failure) => {
+                        return Ok(None);
+                    }
+                    Err(failure) => return Err(RemoteConnectError::from_remote(failure).into()),
+                }
+            }
+        };
+        if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
+        }
+        Ok(Some(crate::LiveTurn::new(
+            channel,
+            selected,
+            thread.cloned(),
+            stop.disarm(),
+        )))
+    }
+
     /// Fetch one owner-reviewed cycle offer for an original completed receipt
     /// on the current selection. This opens a dedicated Assistant visit and
     /// requests a preview only. A server without this feature is unavailable.

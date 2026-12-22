@@ -546,6 +546,15 @@ impl DodView {
                 style::dim_style(theme),
             ));
         }
+        if let Some(export) = sensors
+            .get("findings_export")
+            .filter(|export| export.is_object())
+        {
+            lines.push(Line::styled(
+                format!("  {prefix}{}", findings_export_line(export)),
+                style::dim_style(theme),
+            ));
+        }
     }
 
     fn finding_lines(&self, theme: Theme, lines: &mut Vec<Line<'static>>) {
@@ -913,6 +922,23 @@ pub(crate) fn not_present_line(family: Option<&str>, id: &str, virtual_machine: 
     }
 }
 
+/// The quiet line about the sentinel's findings file; `?` stands for a count
+/// the sentinel did not report.
+fn findings_export_line(export: &Value) -> String {
+    let written = number(export, "written_total");
+    let lost = number(export, "lost_total");
+    let failed = number(export, "failures_total");
+    tr_args(
+        "activity_chrome.dod_findings_export",
+        "findings file: {written} rows written, {lost} lost, {failed} failed attempts",
+        &[
+            ("written", written.as_str()),
+            ("lost", lost.as_str()),
+            ("failed", failed.as_str()),
+        ],
+    )
+}
+
 fn severity_style(severity: &str, theme: Theme) -> Style {
     match severity {
         "critical" => style::error_style(theme).add_modifier(Modifier::BOLD),
@@ -1138,6 +1164,50 @@ pub(crate) mod tests {
             assert_eq!(
                 not_present_line(Some("gpu"), "gpu-0", false),
                 "GPU: auf diesem Gerät nicht vorhanden"
+            );
+        });
+    }
+
+    /// Lost finding rows are one dim line; without an export there is none.
+    #[test]
+    fn dod_findings_file_counters_are_one_quiet_line() {
+        let render = |export: Option<Value>| {
+            let mut sensors = sensors_fixture(false);
+            if let Some(export) = export {
+                sensors["findings_export"] = export;
+            }
+            let mut view = DodView::new();
+            view.apply_data(&sensors);
+            let mut lines = Vec::new();
+            view.sensor_lines(Theme::Dark, &mut lines);
+            lines
+                .into_iter()
+                .filter(|line| line.to_string().contains("findings file"))
+                .collect::<Vec<_>>()
+        };
+        let lines = render(Some(json!({"written_total": 12, "lost_total": 2})));
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["  UNVERIFIED findings file: 12 rows written, 2 lost, ? failed attempts"]
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.style == style::dim_style(Theme::Dark))
+        );
+        assert!(render(None).is_empty());
+        assert!(render(Some(Value::Null)).is_empty());
+    }
+
+    /// Needs the `activity_chrome.dod_findings_export` catalog entry.
+    #[test]
+    fn dod_findings_file_counters_are_named_in_german() {
+        with_language(UiLanguage::German, || {
+            assert_eq!(
+                findings_export_line(
+                    &json!({"written_total": 12, "lost_total": 0, "failures_total": 1})
+                ),
+                "Befunddatei: 12 Zeilen geschrieben, 0 verloren, 1 Fehlversuche"
             );
         });
     }

@@ -3,7 +3,6 @@ use std::{fs, os::unix::fs::PermissionsExt as _};
 use harw_protocol::uia::{AssistantInstanceId, AssistantScope, DefinitionRef};
 use harw_session_host::uia_catalog::PersonalUiaLifecycle;
 use harw_types::{NodeId, SessionId, TenantId};
-use jiff::Timestamp;
 
 use super::*;
 

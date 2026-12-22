@@ -1,6 +1,15 @@
-use super::super::tests::{approved, standing, timing};
+use super::super::{
+    policy::{AllowedTopic, Quiet, Update},
+    tests::{approved, standing, timing},
+};
+use super::grant::ContactAccess;
 use super::*;
 use crate::personal_uia_grant::Target;
+use harw_ops::proactive::ContactMode;
+use harw_protocol::uia::{
+    AssistantContactAction, AssistantContactChange, AssistantContactMode, AssistantContactReply,
+    AssistantContactRequest, AssistantContactResult, AssistantContactTarget, CoordinatorRef,
+};
 use harw_types::DeviceId;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -50,6 +59,7 @@ fn store(now: Timestamp) -> TestResult<Outbox> {
             can_watch: true,
             watching: false,
             key: [byte; 32],
+            contact: None,
         });
     }
     Ok(store)
@@ -246,5 +256,254 @@ fn pause_is_stricter_and_bounded_and_no_clock_shift_revives_an_expired_contact()
     assert!(store.recover(later(24)?));
     assert!(matches!(evaluate(&mut store,1,&Action::Inspect,now)?,
         Outcome::View{contacts,..} if contacts.is_empty()));
+    Ok(())
+}
+
+/// Two devices that may raise contact, and one that may only reduce it.
+fn released(now: Timestamp) -> TestResult<Outbox> {
+    let mut store = store(now)?;
+    let authorization = approved("example", now)?;
+    store.allow(AllowedTopic {
+        topic: authorization.topic,
+        device: authorization.device.clone(),
+        owner: authorization.owner,
+    })?;
+    store.change(Update::Quiet(Some(Quiet {
+        zone: "Europe/Berlin".into(),
+        from: "22:00".parse()?,
+        until: "08:00".parse()?,
+    })))?;
+    store.sharing[0].contact = Some(ContactAccess::Raise);
+    store.sharing[1].contact = Some(ContactAccess::Raise);
+    store.advance()?;
+    store.sharing.push(Share {
+        device: DeviceId::try_from_str("tablet")?,
+        binding: ContentDigest::of(b"tablet"),
+        expires_at: Timestamp::MAX,
+        revision: NonZeroU64::new(store.revision).ok_or("revision")?,
+        writable: true,
+        can_watch: false,
+        watching: false,
+        key: [9; 32],
+        contact: Some(ContactAccess::View),
+    });
+    Ok(store)
+}
+
+fn instance() -> TestResult<(
+    PersonalUiaRecord,
+    VerifiedUserMembership,
+    AssistantInstanceRef,
+)> {
+    let (record, member) = super::super::tests::fixture()?;
+    let instance = AssistantInstanceRef {
+        key: record.instance.clone(),
+        coordinator: CoordinatorRef {
+            epoch: NonZeroU64::MIN,
+            node: record.coordinator_node.clone(),
+            key_fingerprint: record.coordinator_key,
+        },
+    };
+    Ok((record, member, instance))
+}
+
+/// Every answer must also satisfy the wire rules for its request.
+fn ask(
+    store: &mut Outbox,
+    device: usize,
+    action: &AssistantContactAction,
+    now: Timestamp,
+) -> TestResult<AssistantContactResult> {
+    let mut until = now.checked_add(SignedDuration::from_secs(90))?;
+    let result = contact::evaluate(store, device, action, now, &mut until)?;
+    let (record, _, instance) = instance()?;
+    let share = &store.sharing[device];
+    let request = AssistantContactRequest {
+        instance: instance.clone(),
+        definition: record.definition.clone(),
+        config_revision: record.config_revision,
+        grant_revision: NonZeroU64::MIN,
+        sharing_revision: Some(share.revision),
+        action: action.clone(),
+    };
+    AssistantContactReply {
+        instance,
+        definition: record.definition,
+        config_revision: record.config_revision,
+        grant_revision: NonZeroU64::MIN,
+        sharing_revision: share.revision,
+        policy_revision: store.revision,
+        checked_at: now,
+        expires_at: until,
+        writable: share.writable,
+        result: result.clone(),
+    }
+    .validate_for(&request)?;
+    Ok(result)
+}
+
+const PERSONAL: AssistantContactChange = AssistantContactChange::SetMode {
+    mode: AssistantContactMode::Personal,
+};
+
+fn preview(
+    store: &mut Outbox,
+    device: usize,
+    change: AssistantContactChange,
+    now: Timestamp,
+) -> TestResult<AssistantContactAction> {
+    let expected = store.revision;
+    let action = AssistantContactAction::Preview {
+        expected,
+        change: change.clone(),
+    };
+    let AssistantContactResult::Review {
+        review,
+        review_until,
+        raises: true,
+    } = ask(store, device, &action, now)?
+    else {
+        return Err("missing contact review".into());
+    };
+    Ok(AssistantContactAction::Apply {
+        expected,
+        change,
+        review,
+        review_until,
+    })
+}
+
+#[test]
+fn a_release_from_before_the_contact_policy_neither_shows_nor_changes_it() -> TestResult {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut old = store(now)?;
+    let row = serde_json::to_value(&old.sharing[0])?;
+    assert!(row.get("contact").is_none());
+    let inspect = AssistantContactAction::Inspect { after: None };
+    assert!(ask(&mut old, 0, &inspect, now).is_err());
+
+    let (folder, directory) = super::super::tests::private_directory()?;
+    let (record, member, instance) = instance()?;
+    let source = Source {
+        home: folder.path().to_owned(),
+        remote: folder.path().to_owned(),
+        profile: "default".into(),
+        identity: identity(&directory)?,
+        instance,
+        directory: Arc::new(directory),
+    };
+    let visit = Visit {
+        source: &source,
+        record: &record,
+        member: &member,
+        revision: NonZeroU64::MIN,
+        expires_at: Timestamp::MAX,
+    };
+    assert!(visit.contact_access(&Outbox::default(), None).is_err());
+    old.sharing[0].binding = visit.binding(RELEASE)?;
+    assert_eq!(visit.access(&old, None)?, 0);
+    assert!(visit.contact_access(&old, None).is_err());
+    old.sharing[0].contact = Some(ContactAccess::View);
+    assert_eq!(visit.contact_access(&old, None)?, 0);
+    assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_restricted_device_reduces_at_once_and_never_raises() -> TestResult {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut store = released(now)?;
+    let AssistantContactResult::View { view } = ask(
+        &mut store,
+        2,
+        &AssistantContactAction::Inspect { after: None },
+        now,
+    )?
+    else {
+        return Err("missing contact view".into());
+    };
+    assert!(view.mode == AssistantContactMode::FollowUps && !view.research_initiative);
+    assert_eq!((view.interval_hours, view.weekly_limit), (24, None));
+    // The queued event and the standing topic are the same one.
+    assert_eq!(view.topics.len(), 1);
+    assert!(view.topics[0].label.is_none() && view.next.is_none());
+
+    let expected = store.revision;
+    let raise = AssistantContactAction::Preview {
+        expected,
+        change: PERSONAL,
+    };
+    assert!(ask(&mut store, 2, &raise, now)? == AssistantContactResult::Protected);
+    let same = AssistantContactAction::Reduce {
+        expected,
+        change: AssistantContactChange::SetInterval { hours: 24 },
+    };
+    assert!(ask(&mut store, 2, &same, now)? == AssistantContactResult::Unchanged);
+    let reserved = AssistantContactAction::Reduce {
+        expected,
+        change: AssistantContactChange::Mute {
+            target: AssistantContactTarget::Topic {
+                id: view.topics[0].id.clone(),
+            },
+        },
+    };
+    assert!(ask(&mut store, 2, &reserved, now)? == AssistantContactResult::Protected);
+    assert_eq!(store.revision, expected);
+
+    let off = AssistantContactAction::Reduce {
+        expected,
+        change: AssistantContactChange::SetMode {
+            mode: AssistantContactMode::Off,
+        },
+    };
+    let applied = AssistantContactResult::Applied {
+        revision: expected + 1,
+        withdrawn: Some(1),
+    };
+    assert!(ask(&mut store, 2, &off, now)? == applied);
+    assert!(ask(&mut store, 2, &off, now)? == AssistantContactResult::Conflict);
+    assert_eq!(store.mode(), ContactMode::Off);
+    Ok(())
+}
+
+#[test]
+fn a_raise_is_bound_to_its_device_change_and_review_time() -> TestResult {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut store = released(now)?;
+    let expected = store.revision;
+    let direct = AssistantContactAction::Reduce {
+        expected,
+        change: AssistantContactChange::SetMode {
+            mode: AssistantContactMode::FollowUps,
+        },
+    };
+    store.stop();
+    assert!(ask(&mut store, 0, &direct, now)? == AssistantContactResult::Protected);
+    store.enabled = true;
+
+    let action = preview(&mut store, 0, PERSONAL, now)?;
+    assert!(ask(&mut store, 1, &action, now)? == AssistantContactResult::Protected);
+    let mut changed = action.clone();
+    if let AssistantContactAction::Apply { change, .. } = &mut changed {
+        *change = AssistantContactChange::SetResearch { enabled: true };
+    }
+    assert!(ask(&mut store, 0, &changed, now)? == AssistantContactResult::Protected);
+    let late = now.checked_add(SignedDuration::from_secs(90))?;
+    assert!(ask(&mut store, 0, &action, late)? == AssistantContactResult::Protected);
+    assert_eq!(store.mode(), ContactMode::FollowUps);
+
+    let applied = AssistantContactResult::Applied {
+        revision: expected + 1,
+        withdrawn: Some(0),
+    };
+    assert!(ask(&mut store, 0, &action, now)? == applied);
+    assert_eq!(store.mode(), ContactMode::Personal);
+    assert!(ask(&mut store, 0, &action, now)? == AssistantContactResult::Conflict);
+    let research = AssistantContactChange::SetResearch { enabled: true };
+    let research = preview(&mut store, 0, research, now)?;
+    assert!(matches!(
+        ask(&mut store, 0, &research, now)?,
+        AssistantContactResult::Applied { .. }
+    ));
     Ok(())
 }

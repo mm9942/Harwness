@@ -185,3 +185,62 @@ fn committed_ack_readback_identifies_the_exact_current_decision()
     );
     Ok(())
 }
+
+#[test]
+fn a_floor_above_the_generation_is_bound_to_the_plane_of_its_service() -> Result<(), ShapeError> {
+    let scope = |plane: RolloverPlane, service: &str| RouteScope {
+        deployment: "deployment".into(),
+        service: service.into(),
+        plane,
+        node: "node".into(),
+        transport_fingerprint: [1; 32],
+        tenant: "tenant".into(),
+        recipient_node: "device".into(),
+        recipient_fingerprint: [2; 32],
+        enrollment_revision: 3,
+        policy_revision: 4,
+        authority_id: "authority".into(),
+        authority_version: 1,
+    };
+    let genesis = RouteVersion {
+        generation: 3,
+        locator: "genesis".into(),
+    };
+    let key = [5; 32];
+    let client = crate::channel::CLIENT_ONION_SERVICE;
+    let planes: [(RolloverPlane, &str, &[u8]); 2] = [
+        (
+            RolloverPlane::Client,
+            client,
+            b"harw:onion-rollover:client-anchor-floor:v1\0",
+        ),
+        (
+            RolloverPlane::Internal,
+            "agent-internal",
+            b"harw:onion-rollover:internal-anchor-floor:v1\0",
+        ),
+    ];
+    for (plane, service, domain) in planes {
+        let scope = scope(plane, service);
+        let anchor = genesis.anchor(&scope, key)?;
+        assert_eq!(genesis.anchor_at_floor(&scope, key, 3)?, anchor);
+        let mut bytes = domain.to_vec();
+        bytes.extend(anchor);
+        bytes.extend(5_u64.to_be_bytes());
+        assert_eq!(genesis.anchor_at_floor(&scope, key, 5)?, digest(&bytes));
+        assert_eq!(
+            genesis.anchor_at_floor(&scope, key, 2),
+            Err(ShapeError::Generation)
+        );
+    }
+    for (plane, service) in [
+        (RolloverPlane::Client, "agent-internal"),
+        (RolloverPlane::Internal, client),
+    ] {
+        assert_eq!(
+            genesis.anchor_at_floor(&scope(plane, service), key, 5),
+            Err(ShapeError::Generation)
+        );
+    }
+    Ok(())
+}

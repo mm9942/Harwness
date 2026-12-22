@@ -13,12 +13,17 @@ use harw_fsutil::{
 };
 use harw_onion::{OnionLocator, OnionServer, OnionServerConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
+use super::rotation::{self, MobileFleetHubAddressKey};
 use crate::{
     MobileFleetHubCustody, MobileFleetHubCustodyError, MobileFleetHubKeyPin,
     MobileFleetHubKeyPreparation, MobileFleetHubKeyRetirement, MobileFleetHubKeyState,
 };
 
+pub(super) const ROLE: &str = "fleet-hub-role-v1";
+/// The paired service. It is never moved or removed, also after a rotation.
+pub(super) const GENESIS: &str = "onion";
 const MAX_RECORD: u64 = 8192;
 const RESERVATION: &str = "onion-reservation-v1.json";
 const LOCATOR: &str = "onion-locator-v1.json";
@@ -28,6 +33,10 @@ const LOCK: &str = ".local-provision.lock";
 pub struct MobileFleetHubCandidate {
     pub keys: MobileFleetHubKeyPreparation,
     pub onion: String,
+    /// The separate address key, once the user has set it up. Every peer needs
+    /// it entered before this Hub can change its address.
+    #[uniffi(default = None)]
+    pub address_key: Option<MobileFleetHubAddressKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
@@ -56,14 +65,14 @@ type Result<T> = std::result::Result<T, MobileFleetLocalIdentityError>;
 use MobileFleetLocalIdentityError as Error;
 
 #[derive(Debug, PartialEq, Eq)]
-enum IdentityStep {
+pub(super) enum IdentityStep {
     Provision,
     Finish,
     Current,
     Unavailable,
 }
 
-fn identity_step(reserved: bool, ready: bool, has_key: bool) -> IdentityStep {
+pub(super) fn identity_step(reserved: bool, ready: bool, has_key: bool) -> IdentityStep {
     match (reserved, ready, has_key) {
         (false, false, false) => IdentityStep::Provision,
         (true, false, true) => IdentityStep::Finish,
@@ -85,18 +94,30 @@ impl MobileFleetHubCustody {
     /// Android supplies Context.noBackupFilesDir, never an externally chosen path.
     pub fn prepare_local_fleet_hub(&self, no_backup: String) -> Result<MobileFleetHubCandidate> {
         let keys = current_keys(self.prepare_keys()?)?;
-        let onion = resolve(Path::new(&no_backup), &keys.pin, true)?;
-        Ok(MobileFleetHubCandidate { keys, onion })
+        let root = Path::new(&no_backup);
+        let onion = resolve(root, &keys.pin, true)?;
+        let address_key = rotation::current_key(root, &keys.pin)?;
+        Ok(MobileFleetHubCandidate {
+            keys,
+            onion,
+            address_key,
+        })
     }
 
     pub fn current_local_fleet_hub(&self, no_backup: String) -> Result<MobileFleetHubCandidate> {
         let keys = current_keys(self.key_state()?)?;
-        let onion = resolve(Path::new(&no_backup), &keys.pin, false)?;
-        Ok(MobileFleetHubCandidate { keys, onion })
+        let root = Path::new(&no_backup);
+        let onion = resolve(root, &keys.pin, false)?;
+        let address_key = rotation::current_key(root, &keys.pin)?;
+        Ok(MobileFleetHubCandidate {
+            keys,
+            onion,
+            address_key,
+        })
     }
 }
 
-fn current_keys(state: MobileFleetHubKeyState) -> Result<MobileFleetHubKeyPreparation> {
+pub(super) fn current_keys(state: MobileFleetHubKeyState) -> Result<MobileFleetHubKeyPreparation> {
     match state {
         MobileFleetHubKeyState::KeysStored { preparation } => Ok(preparation),
         MobileFleetHubKeyState::Empty => Err(Error::Unprepared),
@@ -114,11 +135,27 @@ pub(super) fn service_config(onion: &Path) -> OnionServerConfig {
     config
 }
 
-fn resolve(no_backup: &Path, pin: &MobileFleetHubKeyPin, prepare: bool) -> Result<String> {
+pub(super) fn role_directory(no_backup: &Path, prepare: bool) -> Result<File> {
     let root = File::from(open_dir_nofollow(no_backup).map_err(|_| Error::Storage)?);
     ensure_owned_directory(&root).map_err(|_| Error::Storage)?;
-    let role = role_child(&root, "fleet-hub-role-v1", prepare)?;
-    let onion = role_child(&role, "onion", prepare)?;
+    role_child(&root, ROLE, prepare)
+}
+
+fn resolve(no_backup: &Path, pin: &MobileFleetHubKeyPin, prepare: bool) -> Result<String> {
+    resolve_service(no_backup, GENESIS, None, pin, prepare)
+}
+
+/// One isolated Onion identity of this role. A later generation takes the
+/// virtual port of the paired genesis service.
+pub(super) fn resolve_service(
+    no_backup: &Path,
+    name: &str,
+    port: Option<u16>,
+    pin: &MobileFleetHubKeyPin,
+    prepare: bool,
+) -> Result<String> {
+    let role = role_directory(no_backup, prepare)?;
+    let onion = role_child(&role, name, prepare)?;
     let _state = role_child(&onion, "state", prepare)?;
     let _cache = role_child(&onion, "cache", prepare)?;
     let _lock = locked_role(&onion, prepare)?;
@@ -129,8 +166,11 @@ fn resolve(no_backup: &Path, pin: &MobileFleetHubKeyPin, prepare: bool) -> Resul
     {
         return Err(Error::Invalid);
     }
-    let path: PathBuf = no_backup.join("fleet-hub-role-v1/onion");
-    let config = service_config(&path);
+    let path: PathBuf = no_backup.join(ROLE).join(name);
+    let mut config = service_config(&path);
+    if let Some(port) = port {
+        config.virtual_port = port;
+    }
     let stored = OnionServer::stored_identity(&config).map_err(|_| Error::Unavailable)?;
     let locator = match identity_step(reserved.is_some(), saved.is_some(), stored.is_some()) {
         IdentityStep::Current => {
@@ -160,7 +200,7 @@ fn finish(directory: &File, pin: &MobileFleetHubKeyPin, locator: OnionLocator) -
     Ok(record.locator)
 }
 
-fn role_child(parent: &File, name: &str, prepare: bool) -> Result<File> {
+pub(super) fn role_child(parent: &File, name: &str, prepare: bool) -> Result<File> {
     let name = Path::new(name);
     if prepare && mkdir_at(parent.as_fd(), name, 0o700).map_err(|_| Error::Storage)? {
         parent.sync_all().map_err(|_| Error::Storage)?;
@@ -173,7 +213,7 @@ fn role_child(parent: &File, name: &str, prepare: bool) -> Result<File> {
     Ok(child)
 }
 
-fn locked_role(directory: &File, prepare: bool) -> Result<File> {
+pub(super) fn locked_role(directory: &File, prepare: bool) -> Result<File> {
     let name = Path::new(LOCK);
     let mode = OpenMode {
         create: prepare,
@@ -189,22 +229,32 @@ fn locked_role(directory: &File, prepare: bool) -> Result<File> {
 }
 
 pub(super) fn read<T: DeserializeOwned>(directory: &File, name: &str) -> Result<Option<T>> {
+    read_bytes(directory, name, MAX_RECORD)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::Invalid))
+        .transpose()
+}
+
+pub(super) fn read_bytes(
+    directory: &File,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let file = match open_beneath(directory.as_fd(), Path::new(name), OpenMode::read_only()) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::Storage),
     };
     ensure_private_regular(&file).map_err(|_| Error::Storage)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_RECORD + 1)
+    // Reserved once, so that a key leaves no copy in a grown buffer.
+    let capacity = usize::try_from(limit + 1).map_err(|_| Error::Invalid)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Storage)?;
-    if bytes.len() as u64 > MAX_RECORD {
+    if bytes.len() as u64 > limit {
         return Err(Error::Invalid);
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| Error::Invalid)
+    Ok(Some(bytes))
 }
 
 pub(super) fn write_new<T: Serialize>(directory: &File, name: &str, record: &T) -> Result<()> {
@@ -212,13 +262,17 @@ pub(super) fn write_new<T: Serialize>(directory: &File, name: &str, record: &T) 
     if bytes.len() as u64 > MAX_RECORD {
         return Err(Error::Invalid);
     }
+    write_new_bytes(directory, name, &bytes)
+}
+
+pub(super) fn write_new_bytes(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = open_beneath(
         directory.as_fd(),
         Path::new(name),
         OpenMode::write_create_new(0o600),
     )
     .map_err(|_| Error::Storage)?;
-    file.write_all(&bytes).map_err(|_| Error::Storage)?;
+    file.write_all(bytes).map_err(|_| Error::Storage)?;
     file.sync_all().map_err(|_| Error::Storage)?;
     directory.sync_all().map_err(|_| Error::Storage)
 }

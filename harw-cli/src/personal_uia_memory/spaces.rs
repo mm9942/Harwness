@@ -5,6 +5,7 @@
 
 mod clients;
 pub(crate) use clients::install_memory;
+pub(crate) mod ending;
 mod inference;
 mod local;
 mod model;
@@ -650,11 +651,7 @@ fn execute(
     // Several assistants use one shared store. The same mutation of another
     // one is a different request and never a replay.
     let request = if matches!(args.action, Action::Shared(_)) {
-        digest(&(
-            "uia-shared-request/v1",
-            request,
-            &context.catalog.instance,
-        ))?
+        digest(&("uia-shared-request/v1", request, &context.catalog.instance))?
     } else {
         request
     };

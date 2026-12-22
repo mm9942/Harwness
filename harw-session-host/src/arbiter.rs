@@ -5,8 +5,8 @@
 //!
 //! - **Single runner** (SES-03): at most one turn runs; [`Arbiter::next`]
 //!   hands out nothing while a turn is running. Maintenance of the session
-//!   (a manual compaction) occupies the runner the same way, without a
-//!   message of its own.
+//!   (a manual compaction) and a background turn (results of child agents)
+//!   occupy the runner the same way, without a message of their own.
 //! - **FIFO queue** with a cap ([`ArbiterLimits::queue_cap`]); a full queue
 //!   answers `QueueFull` instead of growing.
 //! - **Compare-and-swap on the head** (SES-02): every submit carries the
@@ -50,6 +50,8 @@ pub struct Arbiter {
     /// `client_msg_id` of the running turn, if any.
     running: Option<String>,
     rewrite_running: bool,
+    /// A turn without a user message runs.
+    background: bool,
     /// The host itself works on the idle session; no turn may start.
     maintenance: bool,
     /// Recently accepted ids and payload identities, oldest first.
@@ -64,6 +66,7 @@ impl Arbiter {
             queue: VecDeque::new(),
             running: None,
             rewrite_running: false,
+            background: false,
             maintenance: false,
             seen: VecDeque::new(),
         }
@@ -164,6 +167,21 @@ impl Arbiter {
     pub fn finish(&mut self) {
         self.running = None;
         self.rewrite_running = false;
+        self.background = false;
+    }
+
+    /// Occupy the runner for a turn without a user message; [`Self::finish`]
+    /// ends it. `false`: the runner is taken or input waits; nothing changed.
+    pub(crate) fn begin_background(&mut self) -> bool {
+        if self.is_running() || !self.queue.is_empty() {
+            return false;
+        }
+        self.background = true;
+        true
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        self.background
     }
 
     /// Occupy the runner for maintenance. `false`: a turn runs, input waits
@@ -184,10 +202,10 @@ impl Arbiter {
         self.maintenance
     }
 
-    /// A turn runs or maintenance occupies the runner.
+    /// A turn (also a background turn) runs or maintenance occupies the runner.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.running.is_some() || self.maintenance
+        self.running.is_some() || self.background || self.maintenance
     }
 
     /// Queued (not running) inputs.
@@ -683,6 +701,39 @@ mod tests {
         );
         arbiter.finish();
         assert!(arbiter.next_input().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_background_turn_holds_input_back_until_it_finishes() -> TestResult {
+        let mut arbiter = Arbiter::default();
+        assert!(arbiter.begin_background());
+        assert!(!arbiter.begin_background());
+        assert!(!arbiter.begin_maintenance());
+        assert!(arbiter.is_running() && arbiter.is_background());
+        let mut edit = input("edit", ConnectionId(1))?;
+        edit.rewind_before = Some("target".into());
+        assert!(matches!(
+            arbiter.submit(edit, at(0), false, at(0)),
+            SubmitResult::Denied { .. }
+        ));
+        assert_eq!(
+            submit(&mut arbiter, "a")?,
+            SubmitResult::Accepted { position: 1 }
+        );
+        assert!(arbiter.next_input().is_none());
+
+        arbiter.finish();
+        assert!(!arbiter.is_running() && !arbiter.is_background());
+        // Input waits: it goes first.
+        assert!(!arbiter.begin_background());
+        assert_eq!(
+            arbiter.next_input().map(|i| i.client_msg_id),
+            Some("a".to_owned())
+        );
+        assert!(!arbiter.begin_background());
+        arbiter.finish();
+        assert!(arbiter.begin_background());
         Ok(())
     }
 

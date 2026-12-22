@@ -10,7 +10,13 @@
 //!    so a delta flood on one session cannot starve another session or an
 //!    RPC response — WS-06, WS-07),
 //! 5. keep-alive ping, idle timeout and the hard connection limit of
-//!    [`WsLimits::renewal`], which ends a long-lived connection as draining.
+//!    [`WsLimits::renewal`], which ends a long-lived connection as draining,
+//! 6. answers to sealed file frames, only when nothing above is ready, so a
+//!    control message waits behind at most the part being written.
+//!
+//! Sealed file frames (`cloud_files.v2`) are the only binary input. They are
+//! accepted after negotiation on a connection whose method table admits them,
+//! at most [`MAX_FILE_FRAMES_IN_FLIGHT`] at once, and answered in any order.
 //!
 //! Hello gate: until a `session.hello` succeeds, every other method gets
 //! `HELLO_REQUIRED` without reaching the port, and the connection closes
@@ -34,7 +40,12 @@ mod frames;
 mod plan_status;
 use arbitration::{Arbitration, Ready};
 use futures_util::SinkExt;
-use harw_protocol::methods::{METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST};
+use harw_protocol::cloud_files_v2::{
+    CLOUD_FILES_V2_FEATURE, MAX_FILE_FRAMES_IN_FLIGHT, SealedFileFrame,
+};
+use harw_protocol::methods::{
+    METHOD_CLOUD_FILES_FRAME, METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST,
+};
 use harw_protocol::session_wire::{HelloAck, error_codes};
 use harw_protocol::{ClientCaps, RequestEnvelope, SessionPort, ToolPort};
 use harw_types::SessionId;
@@ -46,12 +57,17 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::codec::{CloseReason, CodecError, Inbound, decode, encode_response, error_response};
-use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello, wake};
+use crate::dispatch::{
+    Dispatched, Ports, dispatch_ports_with_background_results, file_frame, is_hello, wake,
+};
 use crate::limits::{WsLimits, application_bytes};
 use crate::response_guard::PrivateResponseGuard;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time for one sealed part on a slow route. It stays below the idle timeout
+/// of 60 seconds, because the loop reads nothing while it writes.
+const SEALED_FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +103,12 @@ struct Finished {
     dispatched: Dispatched,
     // Retain the admission through queueing and the final socket write.
     _slot: OwnedSemaphorePermit,
+}
+
+/// The answer to one sealed file frame, ready to be written.
+struct AnsweredFrame {
+    id: String,
+    message: Result<Message, CodecError>,
 }
 
 /// Drive one upgraded WebSocket connection against `port` until it ends.
@@ -330,6 +352,10 @@ where
     let mut attachments: HashMap<SessionId, Attachment> = HashMap::new();
     let mut in_flight_ids: HashSet<String> = HashSet::new();
     let mut pending_file_pull = None;
+    // Room for every open frame. The driver keeps a sender, so this queue
+    // never ends before the connection does.
+    let (answered_tx, mut answered_rx) = mpsc::channel::<AnsweredFrame>(MAX_FILE_FRAMES_IN_FLIGHT);
+    let mut open_file_frames = 0_usize;
     let mut next_epoch: u64 = 0;
     let mut hello_done = false;
     let mut hello_pending: Option<PendingHello> = None;
@@ -352,6 +378,7 @@ where
     let mut negotiated = None;
     let mut granted = ClientCaps::NONE;
     let mut cloud_files = false;
+    let mut sealed_files = false;
     let mut background_results = false;
 
     let hello_deadline = Instant::now() + limits.hello_timeout;
@@ -399,6 +426,33 @@ where
             }
 
             event = arbitration.next(&mut ws, &mut done_rx, &mut frame_rx, &mut ping) => event,
+
+            // Last on purpose: input, replies, session frames and pings are
+            // served between two parts, so none of them waits behind more
+            // than the part being written.
+            Some(answered) = answered_rx.recv() => {
+                in_flight_ids.remove(&answered.id);
+                open_file_frames = open_file_frames.saturating_sub(1);
+                let Ok(message) = answered.message else {
+                    break close(&mut ws, CloseReason::Internal, &denial_tx).await;
+                };
+                if let Err(end) = send(
+                    &mut ws,
+                    metered(Ok(message)),
+                    limits.idle_timeout.min(SEALED_FILE_WRITE_TIMEOUT),
+                    admission.as_deref(),
+                    &denial_tx,
+                    shutdown.as_mut(),
+                )
+                .await
+                {
+                    break end;
+                }
+                // The peer took the whole part. Its pongs may be waiting
+                // unread, so the write must not count as silence.
+                last_inbound = Instant::now();
+                continue;
+            }
         };
         match ready {
             Ready::Inbound(inbound) => {
@@ -411,6 +465,48 @@ where
                 };
                 last_inbound = Instant::now();
                 traffic.fetch_add(application_bytes(&message), Ordering::Relaxed);
+                // Any other binary message falls through and is refused.
+                if let Message::Binary(data) = &message
+                    && sealed_files
+                    && method_allowed(METHOD_CLOUD_FILES_FRAME)
+                    && domain.is_none_or(|channel| {
+                        channel.session_method_allowed(METHOD_CLOUD_FILES_FRAME)
+                    })
+                    && admission
+                        .as_ref()
+                        .is_none_or(|scope| scope.method_allowed(METHOD_CLOUD_FILES_FRAME))
+                {
+                    if let Err(reason) = admit_carrier(&denial_tx, || {
+                        admission
+                            .as_ref()
+                            .map_or(Ok(()), |scope| scope.admit_request())
+                    }) {
+                        break close(&mut ws, reason, &denial_tx).await;
+                    }
+                    let (id, frame) = match crate::file_chunk::decode_sealed(data) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            break close(&mut ws, error.close_reason(), &denial_tx).await;
+                        }
+                    };
+                    // Ids are unique across JSON requests and frames. A client
+                    // that miscounts its own frames is not answered as busy.
+                    if open_file_frames >= MAX_FILE_FRAMES_IN_FLIGHT || in_flight_ids.contains(&id)
+                    {
+                        break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
+                    }
+                    in_flight_ids.insert(id.clone());
+                    open_file_frames += 1;
+                    spawn_file_frame(
+                        id,
+                        frame,
+                        Arc::clone(&ports.session),
+                        admission.clone(),
+                        denial_tx.clone(),
+                        answered_tx.clone(),
+                    );
+                    continue;
+                }
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
                         if let Err(reason) = admit_carrier(&denial_tx, || {
@@ -637,6 +733,8 @@ where
                             && ack.features.iter().any(|f| {
                                 f == harw_protocol::session_wire::features::CLOUD_FILES_V1
                             });
+                        sealed_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                            && ack.features.iter().any(|f| f == CLOUD_FILES_V2_FEATURE);
                         background_results = pending.background_results
                             && ack.granted.observe
                             && ack.features.iter().any(|f| {
@@ -987,6 +1085,43 @@ fn admit_request(
         });
     });
     None
+}
+
+/// Pass one admitted sealed frame to the port. Admission is checked again
+/// before the first effect and before the answer is queued, as for a request.
+/// The frame takes no permit of the JSON requests; the caller bounds the count.
+fn spawn_file_frame(
+    id: String,
+    frame: SealedFileFrame,
+    session: Arc<dyn SessionPort>,
+    admission: Option<Arc<dyn ConnectionAdmission>>,
+    denial_tx: watch::Sender<Option<CloseReason>>,
+    answered: mpsc::Sender<AnsweredFrame>,
+) {
+    tokio::spawn(async move {
+        if admit_carrier(&denial_tx, || {
+            admission
+                .as_ref()
+                .map_or(Ok(()), |scope| scope.admit_request())
+        })
+        .is_err()
+        {
+            return;
+        }
+        // An accepted operation belongs to the host, which also bounds its
+        // time. The end of the connection neither aborts nor repeats it.
+        let message = file_frame(session.as_ref(), &id, frame).await;
+        if admit_carrier(&denial_tx, || {
+            admission
+                .as_ref()
+                .map_or(Ok(()), |scope| scope.admit_reply())
+        })
+        .is_err()
+        {
+            return;
+        }
+        let _ = answered.send(AnsweredFrame { id, message }).await;
+    });
 }
 
 /// Records the first terminal decision before any yielding teardown. The

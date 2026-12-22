@@ -116,7 +116,7 @@ harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle
 harw uia grant-personal --device DEVICE --instance UIA --manage-lifecycle --confirm TOKEN
 ```
 
-Das Recht gilt bis zum Widerruf mit `harw uia revoke-personal`. Mit `--expires-at RFC3339_TIME` in beiden Aufrufen lässt es sich auf höchstens 24 Stunden begrenzen. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
+Das Recht erfordert ein Owner-Gerät und gilt deshalb bis zum Widerruf mit `harw uia revoke-personal`. `--expires-at` wird für Owner-Geräte abgelehnt. Bei einer aktiven Instanz weitere gewünschte Rechte ausdrücklich in beide Aufrufe aufnehmen. Während einer Pause bleiben bisherige Leserechte wirksam. Neue Nachrichten und Aufträge sind gesperrt. Die Wiederherstellung der Betriebsfreigabe für eine pausierte Instanz kann ohne weitere Zugriffe erfolgen. Übergabe, Übernahme und Stilllegung sind lokale Owner-Aktionen.
 
 ## Hintergrundarbeit und lokale Daten
 
@@ -124,10 +124,18 @@ Das Recht gilt bis zum Widerruf mit `harw uia revoke-personal`. Mit `--expires-a
 harw uia chat --host ALIAS --instance UIA watch --kind cycle --reference PATH
 harw uia chat --host ALIAS --instance UIA watch --kind work-driver --reference PATH
 harw uia chat --host ALIAS --instance UIA activity
+harw uia chat --host ALIAS --instance UIA activity --follow
+harw uia chat --host ALIAS --instance UIA tasks [--state running|waiting|finished] [--after CURSOR]
+harw uia chat --host ALIAS --instance UIA tasks --work HANDLE
+harw uia chat --host ALIAS --instance UIA results list
 harw uia chat --host ALIAS --instance UIA forget --confirm
 ```
 
 `watch` benötigt eine private Statusreferenz des Owners und die Aktivitätsfreigabe. Die zuletzt erfolgreich geöffnete Referenz bleibt für `activity` ausgewählt. Ein mit F10 geprüfter Leseauftrag erfordert ein gesondertes Delegationsrecht sowie eine konkrete Vorabgenehmigung. Bei unklarer Aufnahme zuerst F8 verwenden. Die Aufnahme bestätigt noch keine Ausführung oder fachliche Abnahme.
+
+`tasks` zeigt, woran die Assistenz arbeitet, was wartet und was beendet ist. `--work` öffnet einen Eintrag mit dem Wert aus der Liste. Meldet der Host eine Lücke, ist die Liste ausdrücklich unvollständig. `activity --follow` liest die laufende Arbeit alle 30 Sekunden, höchstens eine Stunde lang, und gibt nur Änderungen aus. Beide Befehle lesen nur und brauchen keine Statusreferenz. Sie erfordern auf einem Owner-Gerät die Rechte `ObserveActivity`, `Discover`, `ReadConversation` und `SendMessage`.
+
+`results list` und `results show` zeigen geprüfte Ergebnisse. `results decide` speichert nach einer Vorschau die Entscheidung `accepted`, `rejected` oder `clarification-requested`. Eine Entscheidung startet, veröffentlicht und genehmigt nichts. Die Ausgabe nennt jeweils den vollständigen nächsten Befehl.
 
 Das Gerät speichert die Auswahl, die zuletzt geladene Nachrichten-ID, einen gegebenenfalls offenen Versandbeleg und die aktuelle Statusreferenz verschlüsselt im Profil unter `personal-uia-chat`. Die Schlüssel liegen lokal im geschützten Profil. Ein vollständiger Zugriff auf Profil und Schlüssel kann diese Daten offenlegen. Ein lokales Gesprächsarchiv wird nicht angelegt. `forget --confirm` entfernt die lokalen Daten für die ausgewählte Instanz. Auf dem Koordinator bleiben Verlauf und freigegebene Aufträge erhalten.
 
@@ -199,7 +207,8 @@ F4 öffnet die Zugriffsübersicht. Jede Aktion prüft die Freigabe für diese In
 | Erinnerungen | `uia memory … spaces clients share --spaces NAME [--expires-at TIME]` mit einzeln gewählten Rechten | `memory overview` |
 | Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan` | `planning inspect` |
 | Terminverwaltung | `uia notebook … scheduling --access on` und Lese- oder Schreibfreigabe des Notizbuchs | `scheduling inspect` |
-| Kontaktregeln | `uia outreach … share --access read` oder `restrict`, gegebenenfalls `--allow-watch` | `outreach inspect` |
+| Erinnerungen und Seitenprüfungen mit Zeitplan | nach `scheduling --access on` zusätzlich `uia notebook … scheduling --enrollment automation-reminders --access on` oder `--enrollment automation-research --access on` | `automation inspect` |
+| Kontaktregeln | `uia outreach … share --access read`, `restrict` oder `manage`, gegebenenfalls `--allow-watch` | `outreach inspect` oder `contact` |
 
 Die Auslassung steht für `--device DEVICE --instance UIA` und gegebenenfalls die in der lokalen Hilfe benannten Felder. Nach einer Änderung der Freigabe die Ansicht neu öffnen. Prüfwerte gelten höchstens 90 Sekunden und enden spätestens mit der Freigabe. Bei unbekannter Zustellung den Stand erneut abfragen. Die Oberfläche wiederholt keine Änderung selbstständig.
 
@@ -227,7 +236,8 @@ Nach `inspect` die Aktion mit der angegebenen Revision und `--review` aus der zu
 
 * Strg+P öffnet Ziele und Pläne. `planning edit-goal` und `edit-task` lesen eine einzelne Zeile von stdin mit höchstens 512 UTF-8-Bytes. `block-goal` und `block-task` markieren einen Eintrag als blockiert. Jeweils `--id ALIAS --revision N` angeben. Für Aufgaben gilt die Planrevision. Eine Statusänderung startet oder stoppt keinen laufenden Auftrag.
 * Strg+B öffnet die Terminverwaltung. Zum Erstellen zuerst mit Strg+N eine eigene aktive, ungeschützte Textnotiz mit höchstens 4.096 UTF-8-Bytes wählen. In der Terminansicht die neue Termin-ID, Zeitzone, Fälligkeit und Ablauf mit Leerzeichen getrennt eingeben. Die CLI verwendet `scheduling remind --id ID --note NOTE --note-revision N --time-zone UTC --due-at TIME --expires-at TIME`. Beide Zeitangaben benötigen einen UTC-Versatz. Vor der Bestätigung den gesamten Erinnerungstext prüfen. `pause`, `cancel` und `snooze --due-at TIME` verwenden die aktuelle Termin-ID und Revision. Nur einmalige Erinnerungen lassen sich auf einen späteren Zeitpunkt vor Ablauf verschieben. In Bearbeitung befindliche Termine bleiben gesperrt.
-* Strg+O zeigt Kontaktregeln und aktuelle Ruhezeiten. `outreach quiet-hours --id ID --from 21:00 --to 07:00` darf die bisherige Ruhezeit nur erweitern. `withdraw --id ID` zieht eine einzelne Kontaktmöglichkeit zurück. `pause --pause-until TIME` erlaubt bis zu 24 Stunden Pause. `stop` beendet Initiativen bis zur erneuten lokalen Einwilligung. `watch --enabled true` oder `false` steuert bei eigener Freigabe die Anzeige ungelesener Nachrichten auf diesem Gerät im Vordergrund. Die Anzeige löst keine Systembenachrichtigung aus und markiert keine Nachricht als gelesen. Alle Änderungen verwenden `--revision N` aus `data.policy_revision`.
+* `automation inspect` zeigt Erinnerungen und Seitenprüfungen sowie die beiden Rechte dieses Geräts. `automation remind` legt eine einmalige oder wiederkehrende Erinnerung aus einer eigenen Notiz an, `automation research` die wiederkehrende Prüfung einer öffentlichen HTTPS-Seite auf einen Suchbegriff. `automation edit` ändert nur die angegebenen Teile, `automation resume` setzt einen pausierten oder mit `--expires-at` einen abgelaufenen Termin fort. Den Zeitplan geben `--time-zone Europe/Berlin` und `--timing` an, zum Beispiel `--timing "mon,fri 08:00 x10 2027-03-01T00:00:00Z"`. Bei einer Kalenderregel braucht die Bestätigung zusätzlich `--starts-at` aus der Vorschau. Alle Formen stehen in der [Befehlsübersicht](../cli.md#use-a-personal-instance-from-an-enrolled-client).
+* Strg+O zeigt Kontaktregeln und aktuelle Ruhezeiten. `outreach quiet-hours --id ID --from 21:00 --to 07:00` darf die bisherige Ruhezeit nur erweitern. `withdraw --id ID` zieht eine einzelne Kontaktmöglichkeit zurück. `pause --pause-until TIME` erlaubt bis zu 24 Stunden Pause. `stop` beendet Initiativen bis zur erneuten lokalen Einwilligung oder bis ein Gerät mit der Freigabe `manage` sie über `contact` nach Vorschau wieder einschaltet. `watch --enabled true` oder `false` steuert bei eigener Freigabe die Anzeige ungelesener Nachrichten auf diesem Gerät im Vordergrund. Die Anzeige löst keine Systembenachrichtigung aus und markiert keine Nachricht als gelesen. Alle Änderungen verwenden `--revision N` aus `data.policy_revision`.
 
 ### Endpunktstatus
 

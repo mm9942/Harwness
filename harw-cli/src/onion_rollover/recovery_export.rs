@@ -182,7 +182,8 @@ fn read_bounded(file: std::fs::File, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Export names and recipient labels of one service. Other files are ignored.
+/// Export names and recipient labels of one service. Other files are ignored,
+/// and an unusable export does not hide the healthy ones next to it.
 fn recipients(
     directory: &PrivateDirectory,
     service: &str,
@@ -191,17 +192,26 @@ fn recipients(
     let names = read_dir_names(directory.dir.as_fd())
         .map_err(|_| "recovery export directory could not be read")?;
     let mut found = Vec::new();
+    let mut unusable = false;
     for name in names.iter().filter_map(|name| name.to_str()) {
         if !is_export_name(name) {
             continue;
         }
-        let Some((_, scope)) = read_bundle(directory, name)? else {
-            continue;
+        let scope = match read_bundle(directory, name) {
+            Ok(Some((_, scope))) => scope,
+            Ok(None) => continue,
+            Err(_) => {
+                unusable = true;
+                continue;
+            }
         };
         let label = recipient_label(&scope)?;
         if scope.service == service && recipient.is_none_or(|wanted| wanted == label) {
             found.push((name.to_owned(), label));
         }
+    }
+    if unusable {
+        eprintln!("warning: at least one stored recovery history is damaged and was skipped");
     }
     Ok(found)
 }
@@ -260,7 +270,10 @@ fn show_frame(
     }
     // Fixed black on white: scanners do not read codes inverted by a dark theme.
     write!(out, "\x1b[2J\x1b[H")?;
-    writeln!(out, "{title}  Needs a window of 90 x 48 characters. Ctrl-C ends.")?;
+    writeln!(
+        out,
+        "{title}  Needs a window of 90 x 48 characters. Ctrl-C ends."
+    )?;
     for line in image.lines() {
         writeln!(out, "\x1b[38;5;16;48;5;231m{line}\x1b[0m")?;
     }
@@ -711,7 +724,10 @@ mod tests {
         let offer = RouteOffer {
             version: VERSION,
             scope: scope.clone(),
-            prior: route(1, "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead"),
+            prior: route(
+                1,
+                "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead",
+            ),
             prior_record: [3; 32],
             prior_lineage: [4; 32],
             prior_high_water: generation - 1,
@@ -774,6 +790,7 @@ mod tests {
         }
         store(&directory, "client-recovery-note.json", b"other")?;
         store(&directory, &name(&one)?.to_uppercase(), b"other")?;
+        store(&directory, &name(&scope("damaged"))?, b"other")?;
 
         assert_eq!(recipients(&directory, CLIENT_ONION_SERVICE, None)?.len(), 2);
         let label = recipient_label(&two)?;
@@ -831,7 +848,10 @@ mod tests {
             Some(own.commitment()?)
         );
         assert_eq!(wanted_scope(&request(Method::POST, &path)?), None);
-        assert_eq!(wanted_scope(&request(Method::GET, &format!("{path}0"))?), None);
+        assert_eq!(
+            wanted_scope(&request(Method::GET, &format!("{path}0"))?),
+            None
+        );
         assert_eq!(wanted_scope(&request(Method::GET, RECOVERY_PATH)?), None);
         Ok(())
     }

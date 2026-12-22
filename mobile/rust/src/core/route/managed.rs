@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::{Dialer, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT, ONION_HANDSHAKE_TIMEOUT, lock};
 use crate::core::{internal, now_ms};
-use crate::{MobileCore, MobileError, ServerProfile, identity::ValidatedProfile};
+use crate::{ConnectionPhase, MobileCore, MobileError, ServerProfile, identity::ValidatedProfile};
 
 const DOCUMENT_BYTES: usize = 16 * 1024;
 const MAX_MANAGED_PROFILES: usize = 16;
@@ -280,7 +280,7 @@ impl MobileCore {
                 && state.run.is_some()
             {
                 state.stop("The Onion rollover enrollment changed");
-                state.phase = crate::ConnectionPhase::Disconnected;
+                state.phase = ConnectionPhase::Disconnected;
                 state.detail = None;
                 state.retryable_failure = false;
                 state.next_retry_at_ms = None;
@@ -429,7 +429,7 @@ impl MobileCore {
         let shared = self.shared.clone();
         let route_epoch = {
             let state = shared.state();
-            if state.run.is_some() {
+            if connection_active(state.phase, state.run.is_some()) {
                 return Err(recovery_unreachable());
             }
             state.route_policy_epoch
@@ -501,7 +501,7 @@ impl MobileCore {
                 let state = shared.state();
                 if lifetime.is_cancelled()
                     || state.route_policy_epoch != route_epoch
-                    || state.run.is_some()
+                    || connection_active(state.phase, state.run.is_some())
                 {
                     return Err(recovery_unreachable());
                 }
@@ -544,6 +544,12 @@ fn recovery_endpoint(
         Err(RolloverError::Conflict) => Err(status_busy()),
         Err(_) => Err(recovery_failed()),
     }
+}
+
+/// A finished failed attempt keeps its run until the next connect or stop. It
+/// no longer dials, and it is the usual state after a missed address change.
+fn connection_active(phase: ConnectionPhase, has_run: bool) -> bool {
+    has_run && phase != ConnectionPhase::Failed
 }
 
 fn invalid_recovery_endpoint() -> MobileError {
@@ -1376,6 +1382,21 @@ mod tests {
         }
         assert_eq!(scan.bundle()?, Some(bundle));
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_attempt_does_not_block_the_recovery_fetch() {
+        assert!(!connection_active(ConnectionPhase::Failed, true));
+        for phase in [
+            ConnectionPhase::Connecting,
+            ConnectionPhase::Connected,
+            ConnectionPhase::Reconnecting,
+        ] {
+            assert!(connection_active(phase, true));
+        }
+        for phase in [ConnectionPhase::Disconnected, ConnectionPhase::Failed] {
+            assert!(!connection_active(phase, false));
+        }
     }
 
     #[test]

@@ -992,6 +992,8 @@ impl MountedRollover {
         AssistantConversationV2Connection
     );
 
+    assistant_connect!(connect_assistant_live, AssistantLiveConnection);
+
     /// Open a unique OBSERVE-only visit for one Persona revision read
     /// on the current publication of this signed Client enrollment.
     pub async fn connect_assistant_persona_revision(

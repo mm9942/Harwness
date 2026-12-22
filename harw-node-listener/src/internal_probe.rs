@@ -47,6 +47,7 @@ pub use child_info::{
     SealedChildInfoReceiptOutcome,
 };
 use intake_limits::IntakeLimits;
+pub use intake_limits::SealedIntakeRefusals;
 pub use rollover::{
     InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest,
     InternalStageObservation, InternalStageRequest,

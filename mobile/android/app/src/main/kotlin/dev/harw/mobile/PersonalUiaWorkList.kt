@@ -307,7 +307,7 @@ private fun PersonalUiaWorkActivity(props: PersonalUiaSlotProps) {
                 when {
                     detail != null && opened != null -> {
                         WorkGaps(detail.reply.gaps)
-                        WorkDetail(opened)
+                        WorkDetail(opened, enabled) { load(window, work = it) }
                         opened.open?.let { target ->
                             WorkOpen(target, props, enabled) { session ->
                                 val show = latest.onOpenSession
@@ -408,7 +408,7 @@ private fun WorkHeading(text: Int) {
 }
 
 @Composable
-private fun WorkDetail(detail: MobilePersonalUiaWorkDetail) {
+private fun WorkDetail(detail: MobilePersonalUiaWorkDetail, enabled: Boolean, onDetail: (String) -> Unit) {
     WorkFacts(detail.row)
     detail.plan?.let { plan ->
         val label = when (plan.kind) {
@@ -443,6 +443,12 @@ private fun WorkDetail(detail: MobilePersonalUiaWorkDetail) {
     WorkHeading(R.string.uia_work_list_attribution)
     val attribution = detail.attribution
     if (attribution == null) Text(stringResource(R.string.uia_work_list_unrecorded)) else WorkAttribution(attribution)
+    attribution?.parentWork?.let { parent ->
+        Text(stringResource(R.string.uia_work_list_parent))
+        OutlinedButton(enabled = enabled, onClick = { onDetail(parent) }) {
+            Text(stringResource(R.string.uia_work_list_parent_open))
+        }
+    }
 }
 
 @Composable
@@ -450,11 +456,21 @@ private fun WorkAttribution(value: MobilePersonalUiaWorkAttribution) {
     val unrecorded = stringResource(R.string.uia_work_list_unrecorded)
     Text(stringResource(R.string.uia_work_list_executor, value.executor?.let { partyName(it) } ?: unrecorded))
     Text(stringResource(R.string.uia_work_list_initiator, value.initiator?.let { partyName(it) } ?: unrecorded))
-    Text(stringResource(R.string.uia_work_list_purpose, value.purpose ?: unrecorded))
+    Text(stringResource(R.string.uia_work_list_purpose, value.purpose?.let { purposeName(it) } ?: unrecorded))
     WorkHeading(R.string.uia_work_list_budget)
     WorkUsage(value.budget)
     WorkHeading(R.string.uia_work_list_usage)
     WorkUsage(value.usage)
+}
+
+/** A word that this version does not know is shown as it is. */
+@Composable
+private fun purposeName(word: String): String = when (word) {
+    "analysis" -> stringResource(R.string.uia_work_list_purpose_analysis)
+    "review" -> stringResource(R.string.uia_work_list_purpose_review)
+    "verify_artifact" -> stringResource(R.string.uia_work_list_purpose_verify_artifact)
+    "text_review" -> stringResource(R.string.uia_work_list_purpose_text_review)
+    else -> word
 }
 
 @Composable

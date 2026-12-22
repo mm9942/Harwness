@@ -11,12 +11,15 @@ use harw_runtime::{
     EntryKind,
     personal_persona::{PersonalPersonaProjection, PreferenceScope},
 };
-use harw_tui::i18n::tr_for;
+use harw_tui::i18n::{tr_args_for, tr_for};
 use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{output::OutputFormat, personal_uia_grant::active_device, personal_uia_persona};
+use crate::{
+    output::OutputFormat, personal_uia_grant::active_device, personal_uia_persona,
+    personal_uia_persona::remote_editor,
+};
 
 #[derive(Args, Debug)]
 pub(crate) struct PersonaArgs {
@@ -59,6 +62,44 @@ enum PersonaAction {
         revision: u64,
         #[arg(long)]
         allow_discover_readership: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Write the current Persona as TOML, without learned values, memories, grants or keys.
+    Export {
+        /// Create this private file instead of printing the TOML. An existing file is never replaced.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Preview or confirm an import from an exported TOML file or from Persona documents.
+    /// Text without a matching field is shown and never stored.
+    Import {
+        /// File written by export.
+        #[arg(long, conflicts_with_all = ["identity", "personality", "user"])]
+        toml: Option<PathBuf>,
+        /// Read known headings of an identity.md file.
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        /// Read known headings of a Personality.md file.
+        #[arg(long)]
+        personality: Option<PathBuf>,
+        /// Read the user's name from a USER.md file.
+        #[arg(long)]
+        user: Option<PathBuf>,
+        /// Current Discover viewers can see the new effective name.
+        #[arg(long)]
+        allow_discover_readership: bool,
+        /// Store exactly the previewed import.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Preview or change whether this Owner device can edit the Persona remotely.
+    /// The right lasts until it is withdrawn or the device grant ends. Needs --instance.
+    RemoteEdit {
+        /// Allow previews and changes from the device, or withdraw that right.
+        #[arg(long, value_enum)]
+        access: remote_editor::Access,
+        /// Confirm the exact preview.
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -112,9 +153,97 @@ pub(crate) fn run(global: &GlobalArgs, args: PersonaArgs) -> Result<(), String> 
         let value = serde_json::to_value(&page).map_err(|error| error.to_string())?;
         return Printer::new(global.output()).value(&text, value);
     }
+    if let PersonaAction::Export { output } = &args.action {
+        let (home, _runtime, target) = open(global, &args)?;
+        let value = personal_uia_persona::export(&home, &target)?;
+        let value = write_export(&home, value, output.as_deref())?;
+        if matches!(global.output(), OutputFormat::Json) {
+            return Printer::new(global.output()).value("", value);
+        }
+        let omitted = omitted_text(language(&home), &value);
+        return match output {
+            // The TOML stays clean, so the note goes to the other stream.
+            None => {
+                for line in &omitted {
+                    eprintln!("{line}");
+                }
+                let toml = value["toml"].as_str().unwrap_or_default();
+                Printer::new(global.output()).value(toml, Value::Null)
+            }
+            Some(path) => {
+                let written = tr_args_for(
+                    language(&home),
+                    "personal.persona_export_written",
+                    "Persona exported to {path}",
+                    &[("path", &path.display().to_string())],
+                );
+                let text = std::iter::once(written)
+                    .chain(omitted)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Printer::new(global.output()).value(&text, Value::Null)
+            }
+        };
+    }
     let value = run_json(global, args)?;
     let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text, value)
+}
+
+/// Create the requested file with the exported text. An existing file, also a
+/// link, stays untouched.
+fn write_export(home: &Path, mut value: Value, output: Option<&Path>) -> Result<Value, String> {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    let Some(path) = output else {
+        return Ok(value);
+    };
+    let failed = |_| {
+        tr_for(
+            language(home),
+            "personal.persona_export_failed",
+            "The export file could not be created. An existing file is never replaced.",
+        )
+        .to_owned()
+    };
+    let toml = value["toml"].as_str().unwrap_or_default();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(failed)?;
+    file.write_all(toml.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(failed)?;
+    value["output"] = json!(path.display().to_string());
+    Ok(value)
+}
+
+/// One line for each reason why a field is not part of the export.
+fn omitted_text(language: harw_config::UiLanguage, value: &Value) -> Vec<String> {
+    [
+        (
+            "omitted_learned",
+            "personal.persona_export_omitted_learned",
+            "Not exported because the value was learned here: {fields}",
+        ),
+        (
+            "omitted_empty",
+            "personal.persona_export_omitted_empty",
+            "Not exported because the list is empty on purpose: {fields}",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(member, key, english)| {
+        let fields: Vec<&str> = value[member]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        (!fields.is_empty())
+            .then(|| tr_args_for(language, key, english, &[("fields", &fields.join(", "))]))
+    })
+    .collect()
 }
 
 /// The runtime outlives the target it opened.
@@ -145,7 +274,7 @@ fn open(
 
 pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, String> {
     let (home, runtime, target) = open(global, &args)?;
-    use crate::personal_uia_persona::{Edit, apply};
+    use crate::personal_uia_persona::{Edit, Import, apply};
     let (change, confirmation, purpose) = match &args.action {
         PersonaAction::Learning(learning) => {
             if args.instance.is_none() {
@@ -158,7 +287,43 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 &runtime,
             );
         }
-        PersonaAction::Show => return apply(&home, &target, Edit::Show, false, None),
+        PersonaAction::Show => return personal_uia_persona::show(&home, &target),
+        PersonaAction::Export { output } => {
+            let value = personal_uia_persona::export(&home, &target)?;
+            return write_export(&home, value, output.as_deref());
+        }
+        PersonaAction::Import {
+            toml,
+            identity,
+            personality,
+            user,
+            allow_discover_readership,
+            confirm,
+        } => {
+            let import = Import::read(
+                language(&home),
+                toml.as_deref(),
+                [identity.as_deref(), personality.as_deref(), user.as_deref()],
+            )?;
+            return apply(
+                &home,
+                &target,
+                Edit::Import(import),
+                *allow_discover_readership,
+                confirm.as_deref(),
+            );
+        }
+        PersonaAction::RemoteEdit { access, confirm } => {
+            if args.instance.is_none() {
+                return Err(tr_for(
+                    language(&home),
+                    "personal.persona_remote_instance",
+                    "Remote editing of the Persona needs an exact --instance.",
+                )
+                .into());
+            }
+            return remote_editor::manage(&home, &target, *access, confirm.as_deref());
+        }
         PersonaAction::History { before, limit } => {
             let page = personal_uia_persona::history(&target, *before, usize::from(*limit))?;
             return serde_json::to_value(page).map_err(|error| error.to_string());
@@ -579,6 +744,87 @@ mod tests {
         let base = ["persona", "--device", "device-a", "--instance", "alice"];
         PersonaCommand::try_parse_from([base.as_slice(), tail].concat())
             .map(|parsed| parsed.args.action)
+    }
+
+    #[test]
+    fn export_import_and_the_remote_right_parse() {
+        assert!(matches!(
+            parse(&["export"]),
+            Ok(PersonaAction::Export { output: None })
+        ));
+        assert!(matches!(
+            parse(&["export", "--output", "persona.toml"]),
+            Ok(PersonaAction::Export { output: Some(path) }) if path == Path::new("persona.toml")
+        ));
+        // A missing source parses and fails later with a readable message.
+        assert!(matches!(
+            parse(&["import"]),
+            Ok(PersonaAction::Import {
+                toml: None,
+                identity: None,
+                personality: None,
+                user: None,
+                allow_discover_readership: false,
+                confirm: None,
+            })
+        ));
+        assert!(parse(&["import", "--identity", "a", "--user", "b"]).is_ok());
+        assert!(parse(&["import", "--toml", "a", "--identity", "b"]).is_err());
+        assert!(matches!(
+            parse(&["remote-edit", "--access", "off"]),
+            Ok(PersonaAction::RemoteEdit {
+                access: remote_editor::Access::Off,
+                confirm: None,
+            })
+        ));
+        assert!(parse(&["remote-edit"]).is_err());
+        assert!(parse(&["remote-edit", "--access", "read"]).is_err());
+    }
+
+    #[test]
+    fn an_import_names_exactly_one_kind_of_source_and_is_bounded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use personal_uia_persona::Import;
+        let english = harw_config::UiLanguage::English;
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("persona.toml");
+        std::fs::write(&path, "[persona]\n")?;
+        let file = Some(path.as_path());
+        assert!(Import::read(english, None, [None; 3]).is_err());
+        assert!(Import::read(english, file, [file, None, None]).is_err());
+        assert!(matches!(
+            Import::read(english, file, [None; 3])?,
+            Import::Toml(text) if text == "[persona]\n"
+        ));
+        // The limit holds for all documents together.
+        std::fs::write(&path, "a".repeat(20 * 1024))?;
+        assert!(Import::read(english, None, [file, None, None]).is_ok());
+        assert!(Import::read(english, None, [file, file, None]).is_err());
+        std::fs::write(&path, [0xff])?;
+        assert!(Import::read(english, file, [None; 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_export_file_is_private_and_never_replaces_another()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("persona.toml");
+        let value = json!({"toml": "[persona]\n", "omitted_learned": ["interests"]});
+        let written = write_export(folder.path(), value.clone(), Some(&path))?;
+        assert_eq!(written["output"], json!(path.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&path)?, "[persona]\n");
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(write_export(folder.path(), value.clone(), Some(&path)).is_err());
+        assert_eq!(
+            omitted_text(harw_config::UiLanguage::English, &value),
+            ["Not exported because the value was learned here: interests"]
+        );
+        Ok(())
     }
 
     #[test]

@@ -65,6 +65,7 @@ impl Gateway {
             &gateway.id,
             &gateway.identity.public_key,
             registry,
+            None,
         )?
         .ok_or("missing mounted Persona services")?;
         assert!(host.persistent_uia_discovery_available());
@@ -232,6 +233,8 @@ async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     }
     if matches!(exercise, Exercise::MissingSibling) {
         assert!(initial_host.host.persistent_uia_history_available());
+        // Assignments stay readable and can end without a mounted DoD owner.
+        assert!(initial_host.host.persistent_uia_defense_available());
         drop(initial_host);
         // Keep the roster, reverse mapping and both real device grants intact.
         let name = ContentDigest::of(&serde_json::to_vec(&sibling.instance)?);

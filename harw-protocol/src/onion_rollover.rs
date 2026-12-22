@@ -40,6 +40,13 @@ const BASE45: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 /// Announced by a client that can follow a signed rotation. It is an
 /// observation only and grants nothing.
 pub const ROTATION_FEATURE: &str = "onion_rotation_v1";
+/// The Fleet Hub is its own logical service. Its address key never signs for
+/// a Client or another Internal service.
+pub const FLEET_HUB_SERVICE: &str = "fleet-hub";
+/// Signed address changes pushed by the Fleet Hub to its enrolled peers. The
+/// body limit is [`MAX_ROLLOVER_STATE`], because a decision carries its offer.
+pub const HUB_ADDRESS_PATH: &str = "/v1/fleet/service/address";
+const FLEET_HUB_AUTHORITY: &str = "harw-locator-v1-fleet-hub-";
 
 pub type Digest = [u8; 32];
 pub type RotationId = [u8; 16];
@@ -624,9 +631,11 @@ impl RouteVersion {
         append_text(out, &self.locator, 68)
     }
 
-    /// A separately reviewed Client recipient can join after one or more
-    /// signed Aborts. Preserve the active route and bind the independently
-    /// reviewed reservation floor. Ordinary enrollments retain their v1 root.
+    /// A separately reviewed recipient can join after one or more signed
+    /// Aborts. Preserve the active route and bind the reservation floor, with
+    /// a separate domain for each plane. The floor is reviewed independently
+    /// and never taken from the peer or from an offer. Ordinary enrollments
+    /// retain their v1 root.
     pub fn anchor_at_floor(
         &self,
         scope: &RouteScope,
@@ -637,13 +646,20 @@ impl RouteVersion {
         if high_water == self.generation {
             return Ok(anchor);
         }
-        if high_water < self.generation
-            || scope.plane != RolloverPlane::Client
-            || scope.service != crate::channel::CLIENT_ONION_SERVICE
-        {
+        if high_water < self.generation {
             return Err(ShapeError::Generation);
         }
-        let mut bytes = b"harw:onion-rollover:client-anchor-floor:v1\0".to_vec();
+        let client_service = scope.service == crate::channel::CLIENT_ONION_SERVICE;
+        let domain: &[u8] = match scope.plane {
+            RolloverPlane::Client if client_service => {
+                b"harw:onion-rollover:client-anchor-floor:v1\0"
+            }
+            RolloverPlane::Internal if !client_service => {
+                b"harw:onion-rollover:internal-anchor-floor:v1\0"
+            }
+            _ => return Err(ShapeError::Generation),
+        };
+        let mut bytes = domain.to_vec();
         bytes.extend(anchor);
         append_u64(&mut bytes, high_water);
         Ok(digest(&bytes))
@@ -817,6 +833,134 @@ impl CandidateResponse {
         expected.validate()?;
         let value: Self = decode(bytes)?;
         if value.challenge != *expected || value.publication_generation == 0 {
+            return Err(ShapeError::Field);
+        }
+        Ok(())
+    }
+}
+
+/// Name of the locator authority behind one Fleet Hub address key.
+pub fn fleet_hub_authority_id(public_key: &[u8]) -> String {
+    format!(
+        "{FLEET_HUB_AUTHORITY}{}",
+        blake3::Hash::from_bytes(digest(public_key))
+    )
+}
+
+/// The one signing scope of a Fleet Hub address. All peers of the Fleet share
+/// it, so the recipient fields name the Fleet and never a single peer.
+///
+/// # Errors
+/// Refuses fields outside the ordinary route scope limits.
+pub fn fleet_hub_scope(
+    fleet: &str,
+    node: &str,
+    fingerprint: Digest,
+    authority_id: &str,
+    authority_version: u32,
+) -> Result<RouteScope, ShapeError> {
+    let bound = |domain: &[u8]| digest(&[domain, fleet.as_bytes()].concat());
+    let recipients = format!(
+        "fleet-{}",
+        blake3::Hash::from_bytes(bound(b"harw:onion-rollover:fleet-recipients:v1\0"))
+    );
+    let scope = RouteScope {
+        deployment: recipients.clone(),
+        service: FLEET_HUB_SERVICE.into(),
+        plane: RolloverPlane::Internal,
+        node: node.into(),
+        transport_fingerprint: fingerprint,
+        tenant: recipients.clone(),
+        recipient_node: recipients,
+        recipient_fingerprint: bound(b"harw:onion-rollover:fleet-recipients-pin:v1\0"),
+        enrollment_revision: 1,
+        policy_revision: 1,
+        authority_id: authority_id.into(),
+        authority_version,
+    };
+    scope.commitment()?;
+    Ok(scope)
+}
+
+/// One step of a Fleet Hub address change on the mutually authenticated Fleet
+/// channel. The peer still verifies every signature with its own pinned key.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum HubAddressRequest {
+    /// Read the peer's durable state without changing it.
+    State,
+    Offer {
+        offer: SignedOffer,
+    },
+    /// `superseded` marks a commit that a later commit of the same chain
+    /// replaced. Its address may no longer exist and is never dialled.
+    Decision {
+        offer: SignedOffer,
+        decision: SignedDecision,
+        superseded: bool,
+    },
+}
+
+/// The peer's durable state. `staged_checkpoint` is present only after the
+/// peer reached the pending candidate itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAddressReply {
+    pub lineage: Digest,
+    pub active_generation: u64,
+    pub high_water: u64,
+    pub staged_checkpoint: Option<Digest>,
+}
+
+impl HubAddressRequest {
+    /// Shape and scope only. This proves no signature and grants nothing.
+    ///
+    /// # Errors
+    /// Refuses a foreign service or plane and a decision for another offer.
+    pub fn validate(&self) -> Result<(), ShapeError> {
+        let (offer, decision) = match self {
+            Self::State => return Ok(()),
+            Self::Offer { offer } => (offer, None),
+            Self::Decision {
+                offer,
+                decision,
+                superseded,
+            } => {
+                if *superseded && !matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+                    return Err(ShapeError::Field);
+                }
+                (offer, Some(decision))
+            }
+        };
+        let digest = offer.offer.commitment()?;
+        check_signature_length(&offer.signature)?;
+        if offer.offer.scope.service != FLEET_HUB_SERVICE
+            || offer.offer.scope.plane != RolloverPlane::Internal
+        {
+            return Err(ShapeError::Field);
+        }
+        if let Some(decision) = decision {
+            decision.decision.transcript()?;
+            check_signature_length(&decision.signature)?;
+            if decision.decision.offer_digest != digest
+                || decision.decision.rotation_id != offer.offer.rotation_id
+                || decision.decision.candidate_generation != offer.offer.candidate.generation
+            {
+                return Err(ShapeError::Field);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HubAddressReply {
+    /// # Errors
+    /// Refuses an impossible generation or an empty commitment.
+    pub fn validate(&self) -> Result<(), ShapeError> {
+        if self.active_generation == 0 || self.high_water < self.active_generation {
+            return Err(ShapeError::Generation);
+        }
+        if self.lineage == [0; 32] || self.staged_checkpoint == Some([0; 32]) {
             return Err(ShapeError::Field);
         }
         Ok(())

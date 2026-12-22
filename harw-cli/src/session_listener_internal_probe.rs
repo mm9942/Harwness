@@ -36,7 +36,7 @@ mod child_info_recipient;
 mod peer_work;
 pub(crate) use peer_work::{
     Pins as MemoryPins, Route as MemoryRoute, memory_source_pins, open_memory_route,
-    open_peer_route,
+    open_peer_route, peer_accept,
 };
 
 const MAX_CONFIG: u64 = 320 * 1024;

@@ -1,6 +1,7 @@
 //! Trusted-device changes use opaque row handles. No actor, grant, source
 //! path, revision, global session or host identity comes from the browser.
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -17,6 +18,9 @@ pub enum ManagementCommand {
     Scheduling {
         note: Option<String>,
     },
+    /// Reminders and page checks with their own rights. Continues with the
+    /// opened note.
+    Automation {},
     Outreach {},
     /// Memory shared between assistants. It continues a memory visit whose
     /// connection acknowledged it.
@@ -101,6 +105,29 @@ pub enum ManagedChange {
     },
     CancelSchedule {
         handle: String,
+    },
+    CreateReminder {
+        id: String,
+        timing: Value,
+    },
+    CreateResearch {
+        id: String,
+        url: String,
+        term: String,
+        timing: Value,
+        notify_changes: bool,
+    },
+    EditAutomation {
+        handle: String,
+        timing: Option<Value>,
+        note: bool,
+        url: Option<String>,
+        term: Option<String>,
+        notify_changes: Option<bool>,
+    },
+    ResumeAutomation {
+        handle: String,
+        expires_at: Option<String>,
     },
     WatchInbox {
         enabled: bool,
@@ -212,6 +239,37 @@ mod tests {
         assert!(
             serde_json::from_value::<ManagementCommand>(edit).is_ok_and(|op| !op.needs_device())
         );
+    }
+
+    #[test]
+    fn automation_changes_always_need_the_device() {
+        let parse = |change: serde_json::Value| {
+            serde_json::from_value::<ManagementCommand>(
+                json!({"op":"apply", "review":"once", "change":change}),
+            )
+        };
+        for change in [
+            json!({"kind":"create_reminder","id":"r","timing":{"kind":"once"}}),
+            json!({"kind":"create_research","id":"r","url":"https://example.org/","term":"t",
+                "timing":{"kind":"interval"},"notify_changes":true}),
+            json!({"kind":"edit_automation","handle":"known","timing":null,"note":false,
+                "url":null,"term":"t","notify_changes":null}),
+            json!({"kind":"resume_automation","handle":"known","expires_at":null}),
+        ] {
+            assert!(parse(change.clone()).is_ok_and(|op| op.needs_device()));
+            for extra in ["expected", "source"] {
+                let mut foreign = change.clone();
+                foreign[extra] = json!("foreign");
+                assert!(parse(foreign).is_err());
+            }
+        }
+        assert!(
+            serde_json::from_value::<ManagementCommand>(json!({"op":"automation"}))
+                .is_ok_and(|op| !op.needs_device())
+        );
+        // The browser never names the note.
+        let named = json!({"op":"automation","note":"known"});
+        assert!(serde_json::from_value::<ManagementCommand>(named).is_err());
     }
 
     #[test]

@@ -233,11 +233,13 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
                     application: None,
                     verified_empty: true,
                     owner_status: None,
+                    dispatcher: None,
                     findings: Vec::new(),
                     verdicts: None,
                     feed_head: None,
                     feed: None,
                     inbox: None,
+                    history: None,
                     defense_audit: None,
                     defense_audit_unreadable: false,
                 })

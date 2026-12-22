@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="uia_alert_channel">Nachrichten der persönlichen Assistenz</string>
+    <string name="uia_alert_channel">Nachrichten und Hinweise der persönlichen Assistenz</string>
     <string name="uia_alert_title">Neue Nachricht</string>
     <string name="uia_alert_text">Harw entsperren, um die Nachricht zu prüfen.</string>
     <string name="uia_alert_stop">Hinweise für diese Verbindung beenden</string>
     <string name="uia_alert_disabled">Android-Hinweise sind aus. Ungelesene Nachrichten bleiben hier verfügbar.</string>
     <string name="uia_alert_android">Android-Benachrichtigungen</string>
-    <string name="uia_alert_enable">Über neue Nachrichten informieren</string>
-    <string name="uia_alert_confirm">Etwa jede Minute über Onion auf neue Nachrichten von %1$s auf %2$s prüfen, auch im Hintergrund. Hinweise verbergen Namen und Text. Die Prüfung endet beim Trennen oder beim Wechsel der Assistenz. Öffnen markiert die Nachricht nicht als gelesen.</string>
+    <string name="uia_alert_enable">Über neue Nachrichten und Hinweise informieren</string>
+    <string name="uia_alert_confirm">Etwa jede Minute über Onion auf neue Nachrichten, Erinnerungen und Ergebnisse von %1$s auf %2$s prüfen, auch im Hintergrund. Hinweise verbergen Namen und Text. Die Prüfung endet beim Trennen oder beim Wechsel der Assistenz. Öffnen markiert die Nachricht nicht als gelesen.</string>
     <string name="uia_alert_stale">Dieser Hinweis ist nicht mehr verfügbar. Prüfe den aktuellen Verlauf.</string>
     <string name="uia_alert_linked">Nachricht aus deinem Hinweis</string>
 </resources>

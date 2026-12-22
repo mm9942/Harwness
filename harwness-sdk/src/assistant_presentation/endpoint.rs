@@ -3,7 +3,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use harw_protocol::endpoint::{EndpointDescriptorV2, EndpointRequest, EndpointResponse};
+use harw_protocol::endpoint::{
+    EndpointDescriptorV2, EndpointRequest, EndpointResponse, StandingRow,
+};
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
 
 use super::AssistantPresentationClient;
@@ -87,6 +89,38 @@ impl EndpointVisit {
         };
         self.recognize(&viewer)?;
         Ok(endpoints)
+    }
+
+    /// The standing grants this viewer holds.
+    ///
+    /// # Errors
+    /// An older host answers `NotFound`. A changed viewer is refused.
+    pub async fn standing_grants(&self) -> crate::Result<Vec<StandingRow>> {
+        let EndpointResponse::StandingGrants { viewer, grants, .. } =
+            self.exchange(EndpointRequest::StandingGrants).await?
+        else {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
+        };
+        self.recognize(&viewer)?;
+        Ok(grants)
+    }
+
+    /// Give up a standing grant. `false` means access has ended, but the phone
+    /// has not stored it yet. Never repeated here.
+    ///
+    /// # Errors
+    /// Refuses an unknown grant or a malformed answer.
+    pub async fn withdraw_standing(&self, id: u64) -> crate::Result<bool> {
+        match self
+            .exchange(EndpointRequest::WithdrawStanding { id })
+            .await?
+        {
+            EndpointResponse::StandingWithdrawn {
+                id: ended,
+                confirmed,
+            } if ended == id => Ok(confirmed),
+            _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+        }
     }
 
     /// One visit belongs to one exact viewer.

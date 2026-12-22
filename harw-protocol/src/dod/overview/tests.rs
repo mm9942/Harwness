@@ -154,6 +154,16 @@ fn source() -> Snapshot {
             process: None,
             cgroup: None,
         }),
+        origin: Some(dod::FindingOrigin {
+            facts: vec![dod::OriginFact {
+                kind: dod::OriginKind::User,
+                value: Some("private".into()),
+                certainty: dod::OriginCertainty::Observed,
+                reason: None,
+            }],
+            first_seen_unix: Some(42),
+            occurrences: None,
+        }),
     };
     view.findings.push(finding.clone());
     finding.id = make_id();
@@ -189,6 +199,23 @@ fn source() -> Snapshot {
         terminal_committed: None,
         terminal: vec![],
     });
+    view.dispatcher = Some(dod::DispatcherView {
+        state: dod::DispatcherState::Following,
+        since_unix: None,
+        stop: None,
+        gap: None,
+        gaps_total: 0,
+        skipped_lines_total: 0,
+    });
+    view.history = Some(dod::HistoryPage {
+        rows: Vec::new(),
+        next_before: None,
+        cursor_lost: false,
+        total: 0,
+        oldest_unix: None,
+        unreadable_lines: 0,
+        complete: true,
+    });
     view
 }
 
@@ -206,6 +233,9 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
             "unassigned.rule",
             "cgroup_kid",
             "attribution",
+            "origin",
+            "dispatcher",
+            "history",
         ] {
             assert!(!wire.contains(absent));
         }
@@ -254,6 +284,8 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
         assert_eq!(display.findings.len(), 1);
         assert!(display.findings[0].summary.is_empty());
         assert!(display.findings[0].attribution.is_none());
+        assert!(display.findings[0].origin.is_none());
+        assert!(display.dispatcher.is_none() && display.history.is_none());
         assert!(display.sensors.iter().all(|row| row.detail.is_none()));
         assert_eq!(
             display.assignments[0].advice,

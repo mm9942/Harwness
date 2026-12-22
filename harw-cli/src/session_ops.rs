@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use harw_authority::SandboxSpec;
+use harw_home::SessionBinding;
 use harw_operations::adapter::CommandAdapter;
 use harw_operations::context::ServiceMap;
 use harw_operations::operation::{
@@ -121,6 +122,8 @@ pub(crate) enum StagedOp {
 pub(crate) struct HostedOps {
     home: PathBuf,
     bound: Arc<harw_home::ResolvedHomeContext>,
+    /// Transcripts of the profile, the root the shared-profile host uses.
+    sessions_root: PathBuf,
     root_sandbox: SandboxSpec,
     adapters: Arc<Vec<CommandAdapter>>,
     stepups: Arc<StepUpRegistry<StagedOp>>,
@@ -136,8 +139,8 @@ impl HostedOps {
     /// (`OperationRegistry::new()` + `harw_ops::register_all`).
     ///
     /// # Errors
-    /// Text without secrets when the home cannot be bound or the sandbox root is
-    /// not usable.
+    /// Text without secrets when the home cannot be bound or the sandbox root or
+    /// the sessions directory is not usable.
     pub(crate) fn open(home: PathBuf) -> Result<Self, String> {
         let profile = harw_home::active_profile_name(&home);
         let project = harw_home::ProjectRoot {
@@ -150,6 +153,8 @@ impl HostedOps {
         let root_sandbox =
             harw_runtime::root_sandbox(harw_runtime::EntryKind::Web, &bound.project.root)
                 .map_err(|error| format!("remote ops: sandbox root: {error}"))?;
+        let sessions_root = crate::runtime_entry::profile_sessions_root(&home)
+            .map_err(|error| format!("remote ops: {error}"))?;
         let mut registry = OperationRegistry::new();
         harw_ops::register_all(&mut registry);
         let adapters: Vec<CommandAdapter> = registry
@@ -159,6 +164,7 @@ impl HostedOps {
         Ok(Self {
             home,
             bound: Arc::new(bound),
+            sessions_root,
             root_sandbox,
             adapters: Arc::new(adapters),
             stepups: Arc::new(StepUpRegistry::new(Arc::new(TracingStepUpAudit))),
@@ -188,9 +194,27 @@ impl HostedOps {
         self
     }
 
+    /// The context of [`Self::op_context`] is the profile's. A session of an
+    /// isolated project must not run on it, nor one whose project cannot be
+    /// verified. `None`: the call may run.
+    fn refuse_isolated_session(&self, session: Option<&OpsSession>) -> Option<CommandRunResult> {
+        let text = match harw_runtime::session_binding(&self.sessions_root, &session?.session_id) {
+            SessionBinding::New | SessionBinding::Ordinary => return None,
+            SessionBinding::Part(_) => {
+                "In einem Projekt mit eigenem Gedächtnis ist dieser Befehl noch nicht verfügbar."
+            }
+            SessionBinding::Unverifiable => "Das Projekt dieses Gesprächs lässt sich nicht prüfen.",
+        };
+        Some(refused_code(refusal_codes::NOT_AVAILABLE, text))
+    }
+
     /// Remote operation context (pattern `web_op_context`): fresh turn, the
     /// call's session or a fresh one, sandbox narrowed to the caller's tier,
     /// bound home, the profile tenant, and the given remote markers.
+    ///
+    /// The bound home is the profile's for every session. A command line runs
+    /// here only after [`Self::refuse_isolated_session`]; the catalog, config
+    /// and command list are profile configuration, not project memory.
     fn op_context(
         &self,
         caller: &OpsCaller,
@@ -306,6 +330,9 @@ impl HostedOps {
         };
         let invocation = RemoteInvocation { grant, verb };
         if verb.stepup {
+            if let Some(refusal) = self.refuse_isolated_session(session) {
+                return OpsRun::Done(refusal);
+            }
             return OpsRun::Done(
                 self.stage_global(caller, session, adapter, args, invocation, now)
                     .await,
@@ -333,6 +360,10 @@ impl HostedOps {
                     stepup: None,
                 },
             };
+        }
+        // Session actions above never use the context and stay available.
+        if let Some(refusal) = self.refuse_isolated_session(session) {
+            return OpsRun::Done(refusal);
         }
         let ctx = self.op_context(caller, session, Some(invocation), None);
         OpsRun::Done(dispatch_result(
@@ -1451,6 +1482,54 @@ mod tests {
         let without = run_done(&ops, &operator, None, "/stop", "s-2").await?;
         assert!(!without.ok);
         assert_eq!(code(&without), refusal_codes::SESSION_REQUIRED);
+        Ok(())
+    }
+
+    /// A command never runs on the profile's context for a session of an
+    /// isolated project; typed session actions still reach it.
+    #[tokio::test]
+    async fn a_session_of_an_isolated_project_runs_no_profile_command() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, part_name};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let session = |session_id| OpsSession {
+            session_id,
+            hosted: true,
+            model: None,
+        };
+        let isolated = session(world.session(&garden, "garden-1")?);
+        let ordinary = session(world.session(&shop, "shop-1")?);
+        let part = part_name(&world.memory(&garden)?)?;
+        let ops = ops(&world.home)?;
+        let owner = caller(OWNER_CAPS);
+
+        let refused = run_done(&ops, &owner, Some(isolated.clone()), "/status", "i-1").await?;
+        assert!(!refused.ok);
+        assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE);
+        assert!(!refused.text.contains(&part), "{refused:?}");
+        assert!(!refused.text.contains("garden-1"), "{refused:?}");
+
+        for (id, session) in [("i-2", ordinary), ("i-3", hosted_session())] {
+            let status = run_done(&ops, &owner, Some(session), "/status", id).await?;
+            assert!(status.ok, "{status:?}");
+        }
+
+        let stop = ops
+            .command_run(owner, Some(isolated), run_params("/stop", "i-4"))
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(
+            matches!(
+                stop,
+                OpsRun::Session {
+                    action: SessionAction::Interrupt,
+                    ..
+                }
+            ),
+            "{stop:?}"
+        );
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 use std::{num::NonZeroU64, os::unix::fs::PermissionsExt as _};
 
+use harw_ops::proactive::{ContactDecision, ContactKind};
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
     personal_interaction_item_id,
@@ -8,7 +9,11 @@ use harw_session_host::AssistantInteractionReceipt;
 use harw_types::{NodeId, SessionId, TenantId};
 use jiff::SignedDuration;
 
-use super::{policy::Authorization, storage::Journal, *};
+use super::{
+    policy::{Authorization, Effect},
+    storage::Journal,
+    *,
+};
 use crate::personal_uia_provision::open_private;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -468,4 +473,341 @@ pub(crate) fn simulate_receipt_loss(
     };
     row.delivery = Default::default();
     store.save()
+}
+
+fn quiet(from: &str, until: &str) -> TestResult<Option<Quiet>> {
+    Ok(Some(Quiet {
+        zone: "Europe/Berlin".into(),
+        from: from.parse()?,
+        until: until.parse()?,
+    }))
+}
+
+/// The personal mode with one allowed topic. Nothing is queued.
+fn personal(authorization: &Authorization) -> TestResult<Outbox> {
+    let mut outbox = Outbox::default();
+    outbox.change(Update::Quiet(quiet("22:00", "08:00")?))?;
+    outbox.allow(AllowedTopic {
+        topic: authorization.topic.clone(),
+        device: authorization.device.clone(),
+        owner: authorization.owner,
+    })?;
+    outbox.change(Update::Mode(ContactMode::Personal))?;
+    assert!(outbox.valid() && outbox.events.is_empty());
+    Ok(outbox)
+}
+
+#[test]
+fn a_journal_from_before_the_standing_choice_is_written_back_unchanged() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let mut outbox = Outbox::default();
+    assert_eq!(outbox.mode(), ContactMode::Off);
+    outbox.issue(approved("sketch", now)?, timing(now)?, now)?;
+    let old = serde_json::to_value(&outbox)?;
+    assert!(old.get("standing").is_none() && old["events"][0].get("rule").is_none());
+    let loaded: Outbox = serde_json::from_value(old.clone())?;
+    assert!(loaded.valid() && loaded.mode() == ContactMode::FollowUps);
+    assert_eq!(serde_json::to_value(&loaded)?, old);
+    let mut unknown = old;
+    unknown["events"][0]["rule"] = json!("anything");
+    assert!(serde_json::from_value::<Outbox>(unknown).is_err());
+    Ok(())
+}
+
+#[test]
+fn every_wider_choice_raises_and_needs_its_quiet_hours() -> TestResult {
+    let mut outbox = Outbox::default();
+    let personal = Update::Mode(ContactMode::Personal);
+    assert_eq!(outbox.effect(&personal), Effect::Refused);
+    assert_eq!(outbox.effect(&Update::Research(true)), Effect::Refused);
+    let follow_ups = Update::Mode(ContactMode::FollowUps);
+    assert_eq!(outbox.effect(&follow_ups), Effect::Raises);
+    let first = Update::Quiet(quiet("22:00", "08:00")?);
+    assert_eq!(outbox.effect(&first), Effect::Reduces);
+    outbox.change(first)?;
+    assert_eq!(outbox.effect(&personal), Effect::Raises);
+    // Research needs contact to be on at all.
+    assert_eq!(outbox.effect(&Update::Research(true)), Effect::Refused);
+    let before = outbox.revision;
+    outbox.change(personal)?;
+    assert_eq!(outbox.revision, before + 1);
+    outbox.change(Update::Mode(ContactMode::Personal))?;
+    assert_eq!(outbox.revision, before + 1);
+
+    for (update, effect) in [
+        (Update::Mode(ContactMode::Off), Effect::Reduces),
+        (Update::Mode(ContactMode::FollowUps), Effect::Reduces),
+        (Update::Research(true), Effect::Raises),
+        (Update::Research(false), Effect::Unchanged),
+        (Update::Interval(24), Effect::Unchanged),
+        (Update::Interval(720), Effect::Reduces),
+        (Update::Interval(721), Effect::Refused),
+        (Update::Interval(23), Effect::Refused),
+        (Update::Weekly(Some(2)), Effect::Reduces),
+        (Update::Weekly(Some(8)), Effect::Refused),
+        (Update::Quiet(None), Effect::Refused),
+        (Update::Quiet(quiet("22:00", "08:00")?), Effect::Unchanged),
+        (Update::Quiet(quiet("21:00", "08:00")?), Effect::Reduces),
+        (Update::Quiet(quiet("22:00", "07:59")?), Effect::Raises),
+        (Update::Quiet(quiet("23:00", "10:00")?), Effect::Raises),
+        (Update::Quiet(quiet("08:00", "22:00")?), Effect::Raises),
+        (
+            Update::Quiet(Some(Quiet {
+                zone: "UTC".into(),
+                from: "20:00".parse()?,
+                until: "12:00".parse()?,
+            })),
+            Effect::Raises,
+        ),
+        (
+            Update::Quiet(Some(Quiet {
+                zone: "never/a-zone".into(),
+                from: "20:00".parse()?,
+                until: "12:00".parse()?,
+            })),
+            Effect::Refused,
+        ),
+    ] {
+        assert_eq!(outbox.effect(&update), effect);
+    }
+    outbox.change(Update::Interval(72))?;
+    assert_eq!(outbox.effect(&Update::Interval(48)), Effect::Raises);
+    outbox.change(Update::Weekly(Some(2)))?;
+    assert_eq!(outbox.effect(&Update::Weekly(None)), Effect::Raises);
+    assert_eq!(outbox.effect(&Update::Weekly(Some(3))), Effect::Raises);
+    Ok(())
+}
+
+#[test]
+fn stopping_clears_every_initiative_and_an_approval_brings_back_follow_ups_only() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let authorization = approved("sketch", now)?;
+    let mut outbox = personal(&authorization)?;
+    outbox.change(Update::Research(true))?;
+    outbox.stop();
+    assert!(outbox.valid() && outbox.mode() == ContactMode::Off);
+    outbox.issue(approved("garden", now)?, timing(now)?, now)?;
+    assert_eq!(outbox.mode(), ContactMode::FollowUps);
+    let standing = outbox.standing.as_ref().ok_or("standing")?;
+    assert!(!standing.personal && !standing.research_initiative);
+    assert!(standing.quiet.is_some() && standing.topics.len() == 1);
+    Ok(())
+}
+
+#[test]
+fn standing_limits_also_bind_a_single_approval() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let mut outbox = Outbox::default();
+    let mut rule = timing(now)?;
+    rule.weekly_limit = 7;
+    outbox.issue(approved("sketch", now)?, rule.clone(), now)?;
+    assert!(outbox.permitted(&outbox.events[0], now)?);
+    // Noon in Berlin is quiet now, although the approval itself allows it.
+    outbox.change(Update::Quiet(quiet("11:00", "13:00")?))?;
+    assert!(!outbox.permitted(&outbox.events[0], now)?);
+    assert_eq!(
+        outbox.assess(&outbox.events[0], true, now)?,
+        ContactDecision::QuietHours
+    );
+    assert!(outbox.write_deadline(0, now).is_err());
+    let before = timestamp("2026-05-01T08:59:30Z")?;
+    assert_eq!(
+        outbox.write_deadline(0, before)?,
+        timestamp("2026-05-01T09:00:00Z")?
+    );
+
+    let earlier = now.checked_sub(SignedDuration::from_hours(36))?;
+    let mut outbox = Outbox::default();
+    outbox.issue(approved("piano", earlier)?, timing(earlier)?, earlier)?;
+    outbox.events[0].attempted_at = Some(earlier);
+    outbox.events[0].suppress(Suppression::NoOpening);
+    outbox.issue(approved("sketch", now)?, rule, now)?;
+    assert!(outbox.permitted(&outbox.events[1], now)?);
+    outbox.change(Update::Interval(48))?;
+    assert!(!outbox.permitted(&outbox.events[1], now)?);
+    assert_eq!(
+        outbox.assess(&outbox.events[1], true, now)?,
+        ContactDecision::Cooldown
+    );
+    outbox.change(Update::Interval(24))?;
+    outbox.change(Update::Weekly(Some(1)))?;
+    assert!(!outbox.permitted(&outbox.events[1], now)?);
+    Ok(())
+}
+
+#[test]
+fn an_approval_until_revoked_passes_the_policy_and_every_control_still_refuses_it() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let later = now.checked_add(SignedDuration::from_hours(24 * 30))?;
+    let (authorization, rule) = standing("sketch", now)?;
+    let mut outbox = Outbox::default();
+    outbox.issue(authorization.clone(), rule, now)?;
+    let decide = |outbox: &Outbox, free| outbox.assess(&outbox.events[0], free, later);
+    assert_eq!(decide(&outbox, true)?, ContactDecision::Eligible);
+    assert_eq!(decide(&outbox, false)?, ContactDecision::Unanswered);
+    outbox.pause(later.checked_add(SignedDuration::from_secs(1))?);
+    assert_eq!(decide(&outbox, true)?, ContactDecision::Paused);
+    outbox.paused_until = None;
+    outbox.muted.insert(authorization.topic.key()?);
+    assert_eq!(decide(&outbox, true)?, ContactDecision::ExcludedTopic);
+    outbox.muted.clear();
+    outbox.events[0].timing.not_before = Some(later.checked_add(SignedDuration::from_secs(1))?);
+    assert_eq!(decide(&outbox, true)?, ContactDecision::TooEarly);
+    outbox.stop();
+    assert_eq!(decide(&outbox, true)?, ContactDecision::Disabled);
+    Ok(())
+}
+
+#[test]
+fn a_proposal_needs_its_mode_topic_source_and_current_policy() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let authorization = approved("sketch", now)?;
+    let mut outbox = personal(&authorization)?;
+    let kind = ContactKind::PersonalConversation;
+    let candidate = outbox.candidate(&authorization, kind, now)?;
+
+    let mut stale = candidate.clone();
+    stale.revision += 1;
+    assert_eq!(
+        outbox.propose(&stale, &authorization, true, now)?,
+        ContactDecision::StaleScopeOrPolicy
+    );
+    let mut foreign = candidate.clone();
+    foreign.source = ContentDigest::of(b"another fact");
+    assert_eq!(
+        outbox.propose(&foreign, &authorization, true, now)?,
+        ContactDecision::SourceNotAuthorized
+    );
+    let mut agreed = candidate.clone();
+    agreed.kind = ContactKind::AgreedFollowUp;
+    assert_eq!(
+        outbox.propose(&agreed, &authorization, true, now)?,
+        ContactDecision::SourceNotAuthorized
+    );
+    let other = approved("garden", now)?;
+    let unlisted = outbox.candidate(&other, kind, now)?;
+    assert_eq!(
+        outbox.propose(&unlisted, &other, true, now)?,
+        ContactDecision::ExcludedTopic
+    );
+    assert_eq!(
+        outbox.propose(&candidate, &authorization, false, now)?,
+        ContactDecision::Unanswered
+    );
+    let research = outbox.candidate(&authorization, ContactKind::ResearchFinding, now)?;
+    assert_eq!(
+        outbox.propose(&research, &authorization, true, now)?,
+        ContactDecision::SourceNotAuthorized
+    );
+    assert!(outbox.events.is_empty());
+
+    for mode in [ContactMode::FollowUps, ContactMode::Off] {
+        let mut reduced = personal(&authorization)?;
+        reduced.change(Update::Mode(mode))?;
+        let candidate = reduced.candidate(&authorization, kind, now)?;
+        assert_ne!(
+            reduced.propose(&candidate, &authorization, true, now)?,
+            ContactDecision::Eligible
+        );
+        assert!(reduced.events.is_empty() && !reduced.may_open(now)?);
+    }
+
+    assert!(outbox.may_open(now)?);
+    let revision = outbox.revision;
+    assert_eq!(
+        outbox.propose(&candidate, &authorization, true, now)?,
+        ContactDecision::Eligible
+    );
+    assert!(outbox.valid() && outbox.revision == revision && !outbox.may_open(now)?);
+    assert!(outbox.events[0].rule == Some(Rule::Personal));
+    assert!(outbox.permitted(&outbox.events[0], now)?);
+    assert_eq!(
+        outbox.propose(&candidate, &authorization, true, now)?,
+        ContactDecision::Duplicate
+    );
+    Ok(())
+}
+
+#[test]
+fn leaving_a_choice_withdraws_only_what_that_choice_queued() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let authorization = approved("sketch", now)?;
+    let mut outbox = personal(&authorization)?;
+    outbox.change(Update::Research(true))?;
+    outbox.issue(approved("garden", now)?, timing(now)?, now)?;
+    let finding = outbox.candidate(&authorization, ContactKind::ResearchFinding, now)?;
+    assert_eq!(
+        outbox.propose(&finding, &authorization, true, now)?,
+        ContactDecision::Eligible
+    );
+    assert_eq!(outbox.change(Update::Mode(ContactMode::FollowUps))?, 0);
+    assert_eq!(outbox.change(Update::Research(false))?, 1);
+    assert!(outbox.events[0].state.cancellable() && !outbox.events[1].state.cancellable());
+
+    let mut outbox = personal(&authorization)?;
+    let candidate = outbox.candidate(&authorization, ContactKind::PersonalConversation, now)?;
+    outbox.propose(&candidate, &authorization, true, now)?;
+    outbox.issue(approved("garden", now)?, timing(now)?, now)?;
+    outbox.disallow(&authorization.topic);
+    assert!(!outbox.events[0].state.cancellable() && outbox.events[1].state.cancellable());
+    assert!(!outbox.may_open(now)?);
+    // A publication may already be durable. It is never touched.
+    outbox.events[1].attempted_at = Some(now);
+    outbox.events[1].state = State::Publishing {
+        epoch: NonZeroU64::MIN,
+        text_digest: ContentDigest::of(b"text"),
+    };
+    assert_eq!(outbox.change(Update::Mode(ContactMode::Off))?, 0);
+    assert!(matches!(outbox.events[1].state, State::Publishing { .. }));
+    Ok(())
+}
+
+#[test]
+fn a_fruitless_search_waits_and_a_changed_choice_starts_a_new_one() -> TestResult {
+    let now = timestamp("2026-05-01T10:00:00Z")?;
+    let mut outbox = personal(&approved("sketch", now)?)?;
+    outbox.considered(now);
+    let soon = now.checked_add(SignedDuration::from_secs(20))?;
+    assert!(!outbox.may_open(soon)?);
+    assert!(outbox.may_open(now.checked_add(SignedDuration::from_hours(1))?)?);
+    outbox.change(Update::Interval(48))?;
+    assert!(outbox.may_open(soon)?);
+    // Late evening in Berlin.
+    assert!(!outbox.may_open(timestamp("2026-05-01T21:00:00Z")?)?);
+    outbox.mute(&approved("sketch", now)?.topic)?;
+    assert!(!outbox.may_open(soon)?);
+    Ok(())
+}
+
+#[test]
+fn one_call_may_set_quiet_hours_and_raise_but_needs_a_review() -> TestResult {
+    let mut request = ModeArgs {
+        mode: Some(Mode::Personal),
+        research: Some(Switch::On),
+        interval_hours: Some(48),
+        weekly_limit: None,
+        time_zone: Some("Europe/Berlin".into()),
+        quiet_from: Some("22:00".into()),
+        quiet_until: Some("08:00".into()),
+        confirm: None,
+    };
+    let mut outbox = Outbox::default();
+    let change = outbox.revise(request.updates()?)?;
+    assert!(change.changed && change.raises && outbox.valid());
+    assert_eq!((outbox.mode(), outbox.revision), (ContactMode::Personal, 0));
+    let record = fixture()?.0;
+    let review = policy_review("default", (1, 2), &record, 0, &outbox)?;
+    assert!(accepted(Some(&review), &review)? && !accepted(None, &review)?);
+    outbox.change(Update::Interval(72))?;
+    let other = policy_review("default", (1, 2), &record, 0, &outbox)?;
+    assert!(accepted(Some(&review), &other).is_err());
+
+    request.mode = Some(Mode::FollowUps);
+    request.research = Some(Switch::Off);
+    request.interval_hours = None;
+    let change = outbox.revise(request.updates()?)?;
+    assert!(change.changed && !change.raises);
+    request.quiet_from = Some("late".into());
+    assert!(request.updates().is_err());
+    Ok(())
 }

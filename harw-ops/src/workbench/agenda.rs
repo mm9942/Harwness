@@ -689,10 +689,13 @@ impl Entry {
                 && measurement.observed_at >= reservation.reserved_at
                 && measurement.observed_at <= completed_at =>
             {
+                // An edit of URL or term renews the approval. Earlier runs
+                // observed something else and are no baseline.
                 let previous = self
                     .runs
                     .iter()
                     .rev()
+                    .filter(|run| run.reservation.reserved_at >= self.approved_at)
                     .find_map(|run| match &run.observation {
                         Observation::Measured(value) => Some((&run.work_id, value)),
                         _ => None,
@@ -847,13 +850,9 @@ impl Agenda {
         {
             return Err("Ein verknüpfter Termin verwendet nicht die geprüfte Notizrevision.");
         }
-        let bytes = serde_json::to_vec(&(
-            "harw.assistant.note-links/v1",
-            changed,
-            choice,
-            &schedules,
-        ))
-        .map_err(|_| "Der Beleg der Terminentscheidung ist nicht verfügbar.")?;
+        let bytes =
+            serde_json::to_vec(&("harw.assistant.note-links/v1", changed, choice, &schedules))
+                .map_err(|_| "Der Beleg der Terminentscheidung ist nicht verfügbar.")?;
         for row in &mut self.entries {
             if !row.follows(&changed.id) {
                 continue;
@@ -962,10 +961,7 @@ impl Agenda {
         now: Timestamp,
     ) -> Result<Option<Reservation>, &'static str> {
         let row = self.find(id).ok_or("Termin nicht gefunden.")?;
-        if &row.binding != binding
-            || now >= row.plan.expires_at
-            || !row.source_live(notes)
-        {
+        if &row.binding != binding || now >= row.plan.expires_at || !row.source_live(notes) {
             return Err("Die Terminfreigabe ist nicht mehr aktuell.");
         }
         if !row.due(now) || now < row.approved_at {

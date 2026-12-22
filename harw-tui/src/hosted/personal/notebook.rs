@@ -87,6 +87,7 @@ impl NotebookCommand {
 #[derive(Clone)]
 pub enum NoteEditor {
     Owner(super::OwnerEditor),
+    Decision(super::slots::result_decision::NoteInput),
     Create {
         review: String,
     },
@@ -194,6 +195,7 @@ impl NoteEditor {
     pub(super) fn prompt(&self) -> &'static str {
         match self {
             Self::Owner(input) => input.prompt(),
+            Self::Decision(input) => input.prompt(),
             Self::Search { .. } | Self::FullSearch { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -208,6 +210,7 @@ impl NoteEditor {
     pub(super) fn limit(&self) -> usize {
         match self {
             Self::Owner(input) => input.limit(),
+            Self::Decision(input) => input.limit(),
             Self::Create { .. } => 16_384 + 81,
             Self::Replace { .. } => 16_384,
             Self::Search { .. } | Self::FullSearch { .. } => 256,
@@ -230,6 +233,7 @@ impl Screen {
         self.draft = Zeroizing::default();
         self.view.rows.push(match &mut editor {
             NoteEditor::Owner(input) => input.open(&mut self.draft),
+            NoteEditor::Decision(input) => input.open(&mut self.draft),
             NoteEditor::Search { .. } | NoteEditor::FullSearch { .. } => {
                 tr("personal.notes_find", "Search notes").to_owned()
             }
@@ -285,6 +289,13 @@ impl Screen {
                 match input.finish(&self.draft) {
                     Ok((command, Some(prompt))) => self.confirm(prompt, command),
                     Ok((command, None)) => return Some(command),
+                    Err(message) => self.hint = message.into(),
+                }
+                return None;
+            }
+            NoteEditor::Decision(input) => {
+                match input.finish(&self.draft) {
+                    Ok(command) => return Some(command),
                     Err(message) => self.hint = message.into(),
                 }
                 return None;
@@ -470,7 +481,13 @@ mod tests {
 
     #[test]
     fn an_incomplete_layout_is_not_guessed() {
-        for draft in ["", "Title", "Title\ntag", "Title\n\n- item\n\ntext", "Title\n\ntext"] {
+        for draft in [
+            "",
+            "Title",
+            "Title\ntag",
+            "Title\n\n- item\n\ntext",
+            "Title\n\ntext",
+        ] {
             assert!(parse_note(draft).is_none(), "{draft:?}");
         }
     }

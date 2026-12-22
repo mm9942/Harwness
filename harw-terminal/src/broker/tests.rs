@@ -221,6 +221,7 @@ fn record(owner: TerminalIdentity) -> Record {
             exit_code: None,
             signal: None,
         },
+        directory: None,
     }
 }
 
@@ -1304,5 +1305,214 @@ fn configured_timers_and_output_buffer_replace_the_defaults() -> Test {
     session.push_output(&[2; MAX_TERMINAL_BLOCK_BYTES])?;
     assert_eq!(session.output.len(), MAX_TERMINAL_BLOCK_BYTES);
     assert_eq!(session.snapshot().output_start, 1);
+    Ok(())
+}
+
+const FOLDER: &str = "/srv/project";
+const NEXT_REQUEST: &str = "2123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_receipt_replays_only_with_its_exact_start_folder() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    // A receipt stored by a plain open stays valid, and only for plain opens.
+    assert!(access.open(REQUEST, PROFILE, SIZE)?.0.is_none());
+    assert_eq!(
+        access.open_in(REQUEST, PROFILE, SIZE, FOLDER).err(),
+        Some(Refusal::Invalid)
+    );
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.record.request_digest = open_in_digest(PROFILE, SIZE, FOLDER);
+        session.record.directory = Some(FOLDER.into());
+    }
+    let (writer, replayed) = access.open_in(REQUEST, PROFILE, SIZE, FOLDER)?;
+    assert!(writer.is_none());
+    assert_eq!(replayed.handle.id, ID);
+    let taller = TerminalSize { rows: 25, cols: 80 };
+    for refused in [
+        access.open_in(REQUEST, PROFILE, SIZE, "/srv/other"),
+        access.open_in(REQUEST, PROFILE, taller, FOLDER),
+        access.open(REQUEST, PROFILE, SIZE),
+    ] {
+        assert_eq!(refused.err(), Some(Refusal::Invalid));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_record_names_its_start_folder_only_when_one_was_chosen() -> Test {
+    let mut stored = record(owner()?);
+    let ordinary = serde_json::to_value(&stored)?;
+    assert!(ordinary.get("directory").is_none());
+    let earlier: Record = serde_json::from_value(ordinary)?;
+    assert_eq!(earlier.directory, None);
+
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    stored.directory = Some(FOLDER.into());
+    access.broker.state.put(ID, &stored)?;
+    let loaded = access.broker.state.get::<Record>(ID)?;
+    assert_eq!(
+        loaded.and_then(|record| record.directory).as_deref(),
+        Some(FOLDER)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stored_invalid_start_folder_refuses_startup() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let (config, _) = owner_host_files(dir.path())?;
+    let mut stored = record(owner()?);
+    stored.execution_scope = ExecutionScope::OwnerHost;
+    stored.snapshot.profile = "owner-root".into();
+    for (directory, accepted) in [("/srv/../etc", false), (FOLDER, true)] {
+        stored.directory = Some(directory.into());
+        // The journal is locked while open, so release it before the start.
+        state::fixture(dir.path().join("journal"))?.put(ID, &stored)?;
+        assert_eq!(TerminalService::from_file(&config).is_ok(), accepted);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_start_folders_are_refused_before_any_session_exists() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let oversized = format!("/{}", "a".repeat(1024));
+    for directory in [
+        "",
+        "srv",
+        "/srv/../etc",
+        "/srv/.",
+        "/srv\n",
+        oversized.as_str(),
+    ] {
+        assert_eq!(
+            access.open_in(NEXT_REQUEST, PROFILE, SIZE, directory).err(),
+            Some(Refusal::Invalid)
+        );
+    }
+    let sessions = access.broker.sessions.lock().expect("terminal sessions");
+    assert_eq!(sessions.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_start_folder_never_replaces_the_grant_or_the_live_identity() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, grants) = fixture(dir.path())?;
+    let mut retired = access.clone();
+    retired.current = Arc::new(|| false);
+    assert_eq!(
+        retired.open_in(NEXT_REQUEST, PROFILE, SIZE, FOLDER).err(),
+        Some(Refusal::Denied)
+    );
+    grants.replace(2, vec![])?;
+    assert_eq!(
+        access.open_in(NEXT_REQUEST, PROFILE, SIZE, FOLDER).err(),
+        Some(Refusal::Denied)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_device_holds_four_sessions_by_default() -> Test {
+    for (live, expected) in [(3, Refusal::Unavailable), (4, Refusal::Busy)] {
+        let dir = tempfile::tempdir()?;
+        let (access, _) = fixture(dir.path())?;
+        {
+            let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+            sessions.clear();
+            for index in 0..live {
+                let id = format!("{index:032x}");
+                let mut stored = record(owner()?);
+                stored.snapshot.handle.id = id.clone();
+                stored.snapshot.open_request_id = id.clone();
+                let mut session = Session::new(stored, None, None, DEFAULT_LIMITS);
+                session.recovery_pending = true;
+                sessions.insert(id, session);
+            }
+        }
+        // An admitted open gets as far as the fixture's absent launcher.
+        for refused in [
+            access.open(NEXT_REQUEST, PROFILE, SIZE),
+            access.open_in(NEXT_REQUEST, PROFILE, SIZE, FOLDER),
+        ] {
+            assert_eq!(refused.err(), Some(expected));
+        }
+        let sessions = access.broker.sessions.lock().expect("terminal sessions");
+        assert_eq!(sessions.len(), live);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_definite_folder_refusal_leaves_no_session_and_frees_the_request_id() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let (config, grants) = owner_host_files(dir.path())?;
+    let owner = owner()?;
+    let next = dir.path().join("grants.next");
+    std::fs::write(
+        &next,
+        serde_json::to_vec(&serde_json::json!({
+            "execution_scope": "owner_host", "revision": 2,
+            "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+        }))?,
+    )?;
+    std::fs::rename(next, &grants)?;
+    let service = TerminalService::from_file(&config)?;
+    let gate = OwnerExecutionGate::new(|decision| decision(), |release| release());
+    let access = service.access_with_owner_gate(owner, Arc::new(|| true), Arc::new(gate))?;
+
+    let socket = dir.path().join("launcher.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let launcher = std::thread::spawn(move || -> io::Result<()> {
+        for answer in [local::FAILED, local::DIRECTORY_REFUSED] {
+            let (mut probe, _) = listener.accept()?;
+            probe.read_exact(&mut [0])?;
+            let mut ready = vec![local::READY];
+            ready.extend_from_slice(&[1; 32]);
+            probe.write_all(&ready)?;
+            let (mut lease, _) = listener.accept()?;
+            let mut header = [0; 33];
+            lease.read_exact(&mut header)?;
+            assert_eq!(header[0], local::PREPARE_IN);
+            if answer == local::DIRECTORY_REFUSED {
+                lease.write_all(&[local::READY])?;
+                lease.read_exact(&mut [0; 4])?;
+                assert_eq!(local::receive_directory(&lease)?, Path::new(FOLDER));
+            }
+            lease.write_all(&[answer])?;
+        }
+        Ok(())
+    });
+    for expected in [Refusal::UpdateRequired, Refusal::DirectoryUnavailable] {
+        // The second attempt uses the same request ID again.
+        assert_eq!(
+            access
+                .open_in(NEXT_REQUEST, "owner-root", SIZE, FOLDER)
+                .err(),
+            Some(expected)
+        );
+        assert!(
+            service
+                .sessions
+                .lock()
+                .expect("terminal sessions")
+                .is_empty()
+        );
+        assert!(service.state.recover::<Record>()?.is_empty());
+    }
+    launcher.join().expect("launcher fixture")?;
     Ok(())
 }

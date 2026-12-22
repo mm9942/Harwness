@@ -171,7 +171,7 @@ pub(super) async fn run_due(
                 let result = with_owner(home, target, mount, |owner, session| {
                     let binding = owner.enrollment(session)?;
                     let row = authorized(owner, session, &binding, &id)?;
-                    if session.state.notes.resolve(&row.plan.source).is_none() {
+                    if !row.source_live(&session.state.notes) {
                         return Err(HostError::Revoked);
                     }
                     if !row.plan.research() {
@@ -221,7 +221,7 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
     let revoked = session.state.scheduling.iter().any(|grant| {
         grant.reminders.contains(id) && grant.config_revision != owner.record.config_revision
     });
-    if revoked || now >= expiry || session.state.notes.resolve(&row.plan.source).is_none() {
+    if revoked || now >= expiry || !row.source_live(&session.state.notes) {
         let status = if revoked {
             Status::Revoked
         } else if now >= expiry {
@@ -482,24 +482,26 @@ fn deliver(
         if now >= until {
             run.inbox = Notification::Suppressed;
             let result = run.clone();
+            row.release_source();
             session.save(deadline)?;
             return Ok(result);
         }
         retry_until = retry_until.min(until);
     }
     let row = session.state.agenda.find(id).ok_or(HostError::NotFound)?;
-    let source = session
-        .state
-        .notes
-        .resolve(&row.plan.source)
-        .ok_or(HostError::Revoked)?;
+    if !row.source_live(&session.state.notes) {
+        return Err(HostError::Revoked);
+    }
     let run = row
         .runs
         .iter()
         .find(|run| run.inbox == Notification::Pending)
         .ok_or_else(unavailable)?;
     let message = match &row.plan.action {
-        Action::Reminder | Action::PersonaAnniversary { .. } => source.text.clone(),
+        Action::Reminder | Action::PersonaAnniversary { .. } => row
+            .source_text(&session.state.notes)
+            .ok_or(HostError::Revoked)?
+            .to_owned(),
         Action::SetupHealth {
             notify_changes: true,
             ..
@@ -561,6 +563,7 @@ fn deliver(
     let run = pending(row)?;
     run.inbox = Notification::Published;
     let result = run.clone();
+    row.release_source();
     session.save(deadline)?;
     Ok(result)
 }

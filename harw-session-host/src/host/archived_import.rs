@@ -254,6 +254,12 @@ impl HostConnection {
         let mut record = self.new_record(target.clone(), title, None, ticket.scope.tenant.clone());
         record.created_at = destination.at;
         record.updated_at = destination.at;
+        record.agent = self
+            .observed_slot(&ticket.source)?
+            .lock()?
+            .record
+            .agent
+            .clone();
 
         let binding = self.host.driver.archive_journal_binding(&target)?;
         if std::fs::canonicalize(binding.root)? != ticket.scope.root {

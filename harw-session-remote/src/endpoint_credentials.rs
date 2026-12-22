@@ -24,6 +24,8 @@ mod child_info_outbox;
 #[cfg(unix)]
 mod child_info_receipt;
 #[cfg(unix)]
+mod object;
+#[cfg(unix)]
 mod replay;
 #[cfg(unix)]
 mod sealed;
@@ -48,6 +50,12 @@ pub use child_info_receipt::{
 };
 #[cfg(unix)]
 pub use issuing::{AttemptIssue, EndpointIssue, EndpointIssuer};
+#[cfg(unix)]
+pub use object::{
+    AuthenticatedSealedObject, PublishedObject, SealedObject, SealedObjectAdmission,
+    SealedObjectAllocation, SealedObjectProtocol, SealedObjectStore, authenticate_sealed_object,
+    seal_object,
+};
 #[cfg(unix)]
 pub use replay::{
     ChildInfoEvidence, ChildInfoJournal, ChildInfoJournalReview, ChildInfoRejection,
@@ -107,6 +115,8 @@ pub enum EndpointUse {
     Direct,
     InnerStream,
     SealedControl,
+    /// Forwarded agent files. Holds no right to seal control messages.
+    SealedObject,
 }
 
 impl EndpointUse {
@@ -115,6 +125,7 @@ impl EndpointUse {
             Self::Direct => EndpointPurposes::DIRECT,
             Self::InnerStream => EndpointPurposes::INNER_STREAM,
             Self::SealedControl => EndpointPurposes::SEALED_CONTROL,
+            Self::SealedObject => EndpointPurposes::SEALED_OBJECT,
         }
     }
 

@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.MobileAutomationStep
 import uniffi.harw_mobile_ffi.MobileLearningScope
 import uniffi.harw_mobile_ffi.MobileLearningValue
 import uniffi.harw_mobile_ffi.MobileMemoryRight
@@ -26,6 +27,8 @@ class PersonalUiaOwnerReviewsTest {
             Command.PreviewSchedulePause(0u), Command.PreviewScheduleCancel(0u), Command.PreviewSnooze(0u, "later"),
             Command.SharedMemory, Command.OpenShared(0u),
             Command.PreviewSharedGrant(0u, 0u, MobileSharedMemoryRight.READ, MobileSharedMemoryPurpose.CONVERSATION, null),
+            Command.Automation(MobileAutomationStep.Open), Command.Automation(MobileAutomationStep.Notes("", null)),
+            Command.Automation(MobileAutomationStep.UseNote(0u)), Command.Automation(MobileAutomationStep.Resume(0u, null)),
         )
         reads.forEach { assertFalse(it.writesOwnerState()) }
         val writes = listOf(
@@ -34,6 +37,7 @@ class PersonalUiaOwnerReviewsTest {
             Command.Forget(0u), Command.Revoke(0u, MobileMemoryRight.OUTREACH),
             Command.Select(emptyList(), null),
             Command.CreateShared("house"), Command.ConfirmSharedGrant, Command.WithdrawShared(0u),
+            Command.Automation(MobileAutomationStep.Confirm),
         )
         writes.forEach { assertTrue(it.writesOwnerState()) }
     }

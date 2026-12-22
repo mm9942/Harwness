@@ -3,6 +3,7 @@ package dev.harw.mobile
 import android.app.Activity
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,7 +69,8 @@ internal interface UiaNativeChat {
         attempt: Long, revision: Long, text: String, image: PrivateLibraryAssistantImage?, modelId: String,
     ): Long = -4L
     fun runPhoto(attempt: Long, revision: Long, text: String, image: PrivateLibraryAssistantImage): Long = -10L
-    fun cancel(attempt: Long)
+    /** True only if this exact attempt was still running and will stop. */
+    fun cancel(attempt: Long): Boolean
     fun supportsParking(photo: Boolean): Boolean = false
     fun park(attempt: Long): Boolean = false
     /** Current conversation part of a UIA room, or a negative code. */
@@ -93,10 +95,30 @@ internal class UiaRoomChatConnection(
     // Belongs to the lease. Stays null in the anonymous room.
     private var segment: Int? = null
     private var sequence = 0L
-    private class Flight(val marker: UiaRoomAttempt, val serial: Long, val ticket: PrivateAssistantAttemptAdmission.Ticket?)
+    /** What a stop found. The ticket reports nothing back, so its callback records it here. */
+    private class Stop {
+        var reserved = false
+        var accepted = false
+    }
+    private class Flight(
+        val marker: UiaRoomAttempt, val serial: Long, val ticket: PrivateAssistantAttemptAdmission.Ticket?,
+        val stop: Stop, val followUp: String?,
+    )
     private var active: Flight? = null
     private var pendingRead: Any? = null
     private var lastRevision = -1L
+
+    // Private text for the current unlock only. Never saved, logged or shown after a lock.
+    private var queue = FollowUpQueue()
+        set(value) {
+            field = value
+            shownQueue.value = value.items
+        }
+    private val shownQueue = MutableStateFlow<List<FollowUp>>(emptyList())
+    val followUps: StateFlow<List<FollowUp>> = shownQueue.asStateFlow()
+    /** The unclear delivery of a queued message, until a later read settles it. */
+    private class Unclear(val id: String, val lease: UiaRoomUnlockLease, val revision: Long, val text: String)
+    private var unclear: Unclear? = null
 
     init { reload() }
 
@@ -122,27 +144,39 @@ internal class UiaRoomChatConnection(
         Unit
     }
 
-    fun submit(request: UiaRoomSend, activity: Activity? = null, profile: LocalUiaProfile? = null, modelId: String? = null): Boolean = synchronized(guard) {
+    /** [followUp] is the queued message that [request] was built from, see [nextFollowUp]. */
+    fun submit(
+        request: UiaRoomSend, activity: Activity? = null, profile: LocalUiaProfile? = null, modelId: String? = null,
+        followUp: String? = null,
+    ): Boolean = synchronized(guard) {
         val current = state.value
+        if (followUp != null && queue.nextToSend()?.id != followUp) return@synchronized false
         if (closed || active != null || !request.isFor(current) || current !is UiaRoomState.Open || sequence == Long.MAX_VALUE) {
             return@synchronized false
         }
         val serial = ++sequence
+        val stop = Stop()
         val keepRunning = activity != null && profile != null && vaultScope != null &&
             safely(false) { port.supportsParking(photo = request.image != null) }
         val ticket = if (keepRunning && activity != null && profile != null && vaultScope != null) {
             PrivateAssistantAttemptAdmission.request(activity, profile, vaultScope) {
                 // Cancellation before native reservation merely withdraws the
                 // foreground ticket; after detach only exact native Stop exists.
-                synchronized(guard) { safely(Unit) { port.cancel(serial) } }
+                synchronized(guard) { stop.accepted = safely(false) { port.cancel(serial) } }
             } ?: run {
                 state.value = UiaRoomState.Open(current.snapshot, UiaRoomWork.Failed(UiaRoomRetryable.ForegroundDenied))
+                queue = queue.pauseAll()
                 return@synchronized false
             }
         } else null
-        if (ticket == null && !safely(false) { port.reserve(serial) }) return@synchronized false
-        val flight = Flight(UiaRoomAttempt(), serial, ticket)
+        if (ticket == null && !safely(false) { port.reserve(serial) }) {
+            queue = queue.pauseAll()
+            return@synchronized false
+        }
+        if (ticket == null) stop.reserved = true
+        val flight = Flight(UiaRoomAttempt(), serial, ticket, stop, followUp)
         active = flight
+        if (followUp != null) queue = queue.with(followUp, FollowUpState.Sending)
         state.value = UiaRoomState.Open(current.snapshot, UiaRoomWork.Processing(flight.marker))
         work.launch {
             val disposition = if (ticket == null) 1L else if (!ticket.awaitForeground()) -13L else
@@ -150,7 +184,10 @@ internal class UiaRoomChatConnection(
                     when {
                         closed || active !== flight || !ticket.isForeground() -> -13L
                         !safely(false) { port.reserve(serial) } -> -3L
-                        else -> 1L
+                        else -> {
+                            stop.reserved = true
+                            1L
+                        }
                     }
                 }
             val result = if (disposition != 1L) disposition else safely(-8L) {
@@ -161,12 +198,22 @@ internal class UiaRoomChatConnection(
                 else port.runPhoto(serial, request.expectedRevision, request.text, photo.selection)
             }
             val read = if (result == 1L && synchronized(guard) { !closed && active === flight }) safeRead() else null
+            // The next message needs the only foreground slot as soon as Idle is published.
+            ticket?.finish()
             synchronized(guard) finish@{
                 if (closed || active !== flight) return@finish
                 val visible = (state.value as? UiaRoomState.Open)?.snapshot ?: return@finish
                 active = null
                 if (read != null) {
                     publish(read, visible.revision + 1)
+                    val shown = (state.value as? UiaRoomState.Open)?.snapshot
+                    if (shown != null && shown.revision == visible.revision + 1 &&
+                        shown.pairs.lastOrNull()?.user == request.text
+                    ) {
+                        if (followUp != null) queue = queue.accepted(followUp)
+                    } else {
+                        settleFailed(flight, request, visible, definite = false)
+                    }
                 } else {
                     val unsent = if (!uiaRoom) null else when (result) {
                         -4L, -15L -> UiaRoomRetryable.ModelChoice
@@ -175,6 +222,8 @@ internal class UiaRoomChatConnection(
                         else -> null
                     }
                     // Nothing was sent: leaving Open would clear the draft.
+                    settleFailed(flight, request, visible, definite = result in -7L..-3L || result in -16L..-10L)
+                    if (result == -1L) eraseFollowUps()
                     state.value = if (unsent != null) UiaRoomState.Open(visible, UiaRoomWork.Failed(unsent)) else when (result) {
                         -1L -> UiaRoomState.Locked
                         -2L -> UiaRoomState.Unavailable(UiaRoomIssue.Vault)
@@ -223,6 +272,7 @@ internal class UiaRoomChatConnection(
             synchronized(guard) finish@{
                 if (closed) return@finish
                 if (result == -1L || reached == -1L || (read as? UiaNativeRead.Failure)?.code == -1L) {
+                    eraseFollowUps()
                     state.value = UiaRoomState.Locked
                 } else if (read is UiaNativeRead.Snapshot && read.id != old.lease.roomId) {
                     lease = UiaRoomUnlockLease(read.id, old.lease.unlock)
@@ -255,12 +305,87 @@ internal class UiaRoomChatConnection(
             else part.pairs.map { UiaCommittedPair(it.user, it.reply, it.hasLibraryImage) }
         }
 
-    fun cancel(request: UiaRoomCancel) = synchronized(guard) {
-        val flight = active ?: return@synchronized
-        if (!closed && request.isFor(state.value)) {
-            if (flight.ticket == null) safely(Unit) { port.cancel(flight.serial) } else flight.ticket.stop()
+    /** True if the attempt will stop. Its result still arrives through [states]. */
+    fun cancel(request: UiaRoomCancel): Boolean = synchronized(guard) {
+        val flight = active ?: return@synchronized false
+        if (closed || !request.isFor(state.value)) return@synchronized false
+        val accepted = if (flight.ticket == null) safely(false) { port.cancel(flight.serial) } else {
+            flight.ticket.stop()
+            // Before the reservation the withdrawn ticket alone keeps the message from being sent.
+            flight.stop.accepted || !flight.stop.reserved
+        }
+        if (accepted) queue = queue.pauseAll()
+        accepted
+    }
+
+    /** Text only. A photo needs the user at the moment it is sent. */
+    fun enqueueFollowUp(text: String): Boolean = synchronized(guard) {
+        if (closed || state.value !is UiaRoomState.Open || !uiaRoomAcceptsDraft(text) ||
+            queue.items.size >= MaxFollowUps
+        ) return@synchronized false
+        queue = queue.add(FollowUp(UUID.randomUUID().toString(), text))
+        true
+    }
+
+    fun editFollowUp(id: String, text: String): Boolean = synchronized(guard) {
+        if (closed || !uiaRoomAcceptsDraft(text) || queue.items.none {
+                it.id == id && (it.state == FollowUpState.Waiting || it.state == FollowUpState.Paused)
+            }
+        ) return@synchronized false
+        queue = queue.edit(id, text)
+        true
+    }
+
+    fun removeFollowUp(id: String) = synchronized(guard) { queue = queue.remove(id) }
+
+    fun resumeFollowUps() = synchronized(guard) { queue = queue.resume() }
+
+    fun pauseFollowUps() = synchronized(guard) { queue = queue.pauseAll() }
+
+    /** The next queued message for the revision and part shown now. The caller applies the checks of a manual send. */
+    fun nextFollowUp(): Pair<String, UiaRoomSend>? = synchronized(guard) {
+        val current = state.value as? UiaRoomState.Open
+        if (closed || active != null || pendingRead != null || current == null || current.work !== UiaRoomWork.Idle ||
+            (uiaRoom && current.snapshot.needsNextPart)
+        ) return@synchronized null
+        val item = queue.nextToSend() ?: return@synchronized null
+        prepareUiaRoomSend(current, item.text)?.let { item.id to it }
+    }
+
+    /** Any failure, also of a direct message, holds back what was written for after it. */
+    private fun settleFailed(flight: Flight, request: UiaRoomSend, before: UiaRoomSnapshot, definite: Boolean) {
+        val id = flight.followUp
+        if (id != null && definite) {
+            queue = queue.with(id, FollowUpState.Paused)
+        } else if (id != null) {
+            queue = queue.uncertain(id, null)
+            unclear = Unclear(id, before.lease, before.revision, request.text)
+        }
+        queue = queue.pauseAll()
+    }
+
+    private fun settleUnclear(shown: UiaRoomSnapshot, prior: UiaPriorAttempt) {
+        val open = unclear ?: return
+        if (queue.items.none { it.id == open.id && it.state == FollowUpState.Uncertain }) {
+            unclear = null
+        } else if (shown.lease === open.lease && shown.revision == open.revision + 1 &&
+            shown.pairs.lastOrNull()?.user == open.text
+        ) {
+            unclear = null
+            queue = queue.accepted(open.id)
+        } else if (shown.lease === open.lease && shown.revision == open.revision && prior != UiaPriorAttempt.Unknown) {
+            unclear = null
+            queue = queue.with(open.id, FollowUpState.Paused)
         }
     }
+
+    private fun eraseFollowUps() {
+        unclear = null
+        queue = FollowUpQueue()
+    }
+
+    private fun FollowUpQueue.with(id: String, state: FollowUpState): FollowUpQueue =
+        copy(items = items.map { if (it.id == id) it.copy(state = state) else it })
 
     /**
      * Called only by Activity hiding, not explicit UI lock. Native proves the
@@ -294,6 +419,7 @@ internal class UiaRoomChatConnection(
             lease = null
             segment = null
             lastRevision = -1L
+            eraseFollowUps()
             state.value = UiaRoomState.Locked
         }
         if (!parked) work.cancel()
@@ -304,6 +430,7 @@ internal class UiaRoomChatConnection(
     private fun safeSegment(): Long = safely(-2L) { port.segment() }
 
     private fun publish(read: UiaNativeRead, requiredRevision: Long = lastRevision, part: Int? = segment) {
+        if ((read as? UiaNativeRead.Failure)?.code == -1L) eraseFollowUps()
         state.value = when (read) {
             is UiaNativeRead.Failure -> when (read.code) {
                 -1L -> UiaRoomState.Locked
@@ -322,6 +449,7 @@ internal class UiaRoomChatConnection(
                         lease = selected
                         segment = part
                         lastRevision = read.revision
+                        settleUnclear(snapshot, read.priorAttempt)
                         val previous = when (read.priorAttempt) {
                             UiaPriorAttempt.None -> UiaRoomWork.Idle
                             UiaPriorAttempt.Interrupted -> UiaRoomWork.Failed(UiaRoomRetryable.Interrupted)

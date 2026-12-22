@@ -1,25 +1,49 @@
 //! Project a final, fenced read-only cycle without creating a second ledger.
 //! Both callers first resolve the original occurrence and a live observer.
+//!
+//! The owner's decision on one exact result lives in its own sidecar. It
+//! changes no job, plan, grant, notice or message.
 
-use std::{num::NonZeroU64, path::Path};
+use std::{io, num::NonZeroU64, path::Path};
 
-use harw_job_runtime::{JobDisposition, JobOutcome, JobState, StoredJob};
+use harw_job_runtime::{JobDisposition, JobKind, JobOutcome, JobState, StoredJob};
+use harw_job_store::{RecordStore, StoreError};
 use harw_plan_bridge::{
     CYCLE_RECORD_SCHEMA, CycleRecord, CycleRunOutcome, CycleStore, CycleTerminal,
-    cycle_job::IntentCycleJobInput, job_outcome, trigger_cycle::PersonalTriggerCycles,
+    INTENT_CYCLE_JOB_KIND,
+    cycle_job::{IntentCycleJobInput, needs_personal_launcher},
+    job_outcome,
+    team_contribution::{
+        ContributionResult, ContributionStatus, TeamContributionRow, TeamContributionStore,
+    },
+    trigger_cycle::PersonalTriggerCycles,
 };
-use harw_protocol::uia::AssistantCycleResult;
-use harw_session_host::HostError;
+use harw_protocol::uia::{
+    ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, AssistantContributionCheck,
+    AssistantCycleResult, AssistantDecisionRecord, AssistantInstanceKey, AssistantResultContent,
+    AssistantResultDecision, AssistantResultDecisionChange, AssistantResultReference,
+    AssistantResultTarget,
+};
+use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
 use harw_session_store::{
-    ApprovalStore, JobStore, TriggerAdmissionStore,
+    ApprovalStore, JobStore, SessionStoreError, TriggerAdmissionStore,
     trigger::{TriggerJobState, TriggerJobStatus},
 };
-use harw_types::{ContentDigest, WorkId};
+use harw_types::{ApprovalActor, ContentDigest, WorkId};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     personal_uia_cycle::{recover_owner_status, trigger_key},
     personal_uia_grant::Target,
+    personal_uia_provision::open_private,
 };
+
+const DECISIONS: &str = "personal-result-decisions";
+const DECISIONS_VERSION: u32 = 1;
+const MAX_DECISIONS_BYTES: usize = 32 * 1024;
+/// The current decision and every superseded one that is still shown.
+const MAX_DECISIONS: usize = 1 + ASSISTANT_DECISION_HISTORY;
 
 fn unavailable() -> HostError {
     HostError::Storage("A verified Personal UIA result is unavailable".into())
@@ -164,20 +188,42 @@ pub(crate) fn reviewed_cycle(
     let status = recover_owner_status(home, &cycles, &triggers, &jobs, &key, work)?;
     let (result, checkpoint_digest) =
         verified_checkpoint(&jobs, &status)?.ok_or_else(unavailable)?;
-    let reference = ContentDigest::of(
-        &serde_json::to_vec(&(
-            "harw.personal-uia.reviewed-result/v1",
-            &target.record().instance,
-            &target.record().canonical_session,
-            trigger,
-            work,
-            status.revision,
-            checkpoint_digest,
-            result,
-        ))
-        .map_err(|_| unavailable())?,
-    );
+    let reference = cycle_reference(
+        target.record(),
+        trigger,
+        work,
+        status.revision,
+        checkpoint_digest,
+        result,
+    )?;
     Ok((report(reference, result), result))
+}
+
+/// Commits to one exact verified result. Never change the field order.
+fn cycle_reference(
+    record: &PersonalUiaRecord,
+    trigger: &WorkId,
+    work: &WorkId,
+    revision: u64,
+    checkpoint: ContentDigest,
+    result: AssistantCycleResult,
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.reviewed-result/v1",
+        &record.instance,
+        &record.canonical_session,
+        trigger,
+        work,
+        revision,
+        checkpoint,
+        result,
+    ))
+}
+
+fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError> {
+    serde_json::to_vec(value)
+        .map(|bytes| ContentDigest::of(&bytes))
+        .map_err(|_| unavailable())
 }
 
 // Only internal rendering and its cross-module disclosure regression test use this.
@@ -188,6 +234,618 @@ pub(crate) fn report(reference: ContentDigest, result: AssistantCycleResult) -> 
          The worker proposed completion. Owner acceptance remains outstanding.\n",
         result.attempt_epoch, result.sequence, result.verified_criteria,
     )
+}
+
+/// One verified result that the owner can decide on.
+pub(crate) struct Decidable {
+    pub(crate) target: AssistantResultTarget,
+    pub(crate) reference: AssistantResultReference,
+    /// None if the text cannot be shown. The result stays decidable.
+    pub(crate) content: Option<AssistantResultContent>,
+    pub(crate) updated_at: Option<Timestamp>,
+}
+
+/// `Ok(None)` means that there is no verified result. A source that cannot be
+/// read is an error, never an absent result.
+pub(crate) fn decidable(
+    remote_dir: &Path,
+    instance_dir: &Path,
+    jobs: &JobStore,
+    record: &PersonalUiaRecord,
+    target: &AssistantResultTarget,
+) -> Result<Option<Decidable>, HostError> {
+    match target {
+        AssistantResultTarget::Cycle { trigger, work } => {
+            decidable_cycle(instance_dir, jobs, record, trigger, work)
+        }
+        AssistantResultTarget::Contribution { work } => {
+            decidable_contribution(remote_dir, record, work)
+        }
+    }
+}
+
+fn decidable_cycle(
+    instance_dir: &Path,
+    jobs: &JobStore,
+    record: &PersonalUiaRecord,
+    trigger: &WorkId,
+    work: &WorkId,
+) -> Result<Option<Decidable>, HostError> {
+    let triggers = TriggerAdmissionStore::new(instance_dir);
+    let key = trigger_key(record, trigger.clone())?;
+    let Some(schedule) = triggers.get(&key).map_err(|_| unavailable())? else {
+        return Ok(None);
+    };
+    if schedule.occurrence_id().as_ref() != Some(work) {
+        return Ok(None);
+    }
+    let job = match jobs.get(work) {
+        Ok(job) => job,
+        Err(SessionStoreError::JobNotFound { .. }) => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    let kind = JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned());
+    if job.scope.tenant() != &key.tenant
+        || job.job.kind != kind
+        || !matches!(job.scope.submitter(), ApprovalActor::Operator { id } if !id.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let read = if needs_personal_launcher(&job) {
+        TriggerAdmissionStore::read_existing_single_attempt_job
+    } else {
+        TriggerAdmissionStore::read_existing_job
+    };
+    let Some(status) =
+        read(&triggers, &schedule, &job.scope, &kind, work, jobs).map_err(|_| unavailable())?
+    else {
+        return Ok(None);
+    };
+    // An older completion without a checkpoint commitment has no result.
+    let Some((result, checkpoint)) = verified_checkpoint(jobs, &status)? else {
+        return Ok(None);
+    };
+    if job.revision != status.revision {
+        return Err(unavailable());
+    }
+    let reference = AssistantResultReference {
+        digest: cycle_reference(record, trigger, work, status.revision, checkpoint, result)?,
+        revision: NonZeroU64::new(status.revision).ok_or_else(unavailable)?,
+    };
+    let input = IntentCycleJobInput::from_job(&job).map_err(|_| unavailable())?;
+    Ok(Some(Decidable {
+        target: AssistantResultTarget::Cycle {
+            trigger: trigger.clone(),
+            work: work.clone(),
+        },
+        reference,
+        content: cycle_content(
+            &input.spec.objective,
+            input.spec.acceptance.keys().map(String::as_str),
+            result,
+        ),
+        updated_at: Some(status.updated_at),
+    }))
+}
+
+/// Only the owner's objective and the names of the checks. Read targets,
+/// expected values, claims and the workspace stay on the host.
+fn cycle_content<'a>(
+    objective: &str,
+    criteria: impl Iterator<Item = &'a str>,
+    result: AssistantCycleResult,
+) -> Option<AssistantResultContent> {
+    let mut names: Vec<String> = Vec::new();
+    for name in criteria {
+        let name = shown(name, 256, false)?;
+        if names.len() == 32 || names.contains(&name) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(AssistantResultContent::Cycle {
+        objective: shown(objective, 8192, true)?,
+        criteria: names,
+        attempt_epoch: result.attempt_epoch,
+        sequence: result.sequence,
+        verified_criteria: result.verified_criteria,
+    })
+}
+
+fn decidable_contribution(
+    remote_dir: &Path,
+    record: &PersonalUiaRecord,
+    work: &WorkId,
+) -> Result<Option<Decidable>, HostError> {
+    let mut found = received_rows(remote_dir, record)?
+        .into_iter()
+        .filter(|row| row.work.as_ref() == Some(work));
+    let Some(row) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(unavailable());
+    }
+    contribution_result(record, &row, work)
+}
+
+fn contribution_result(
+    record: &PersonalUiaRecord,
+    row: &TeamContributionRow,
+    work: &WorkId,
+) -> Result<Option<Decidable>, HostError> {
+    let ContributionStatus::Verified { evidence } = row.receipt.status else {
+        return Ok(None);
+    };
+    let request = &row.receipt.request;
+    let reference = AssistantResultReference {
+        digest: digest(&(
+            "harw.personal-uia.reviewed-contribution/v1",
+            &record.instance,
+            row.id,
+            row.receipt.intent,
+            evidence.digest,
+            &row.output,
+        ))?,
+        revision: request.contribution_revision,
+    };
+    let from = request.recipient.instance.key.instance_id.clone();
+    let content = match &row.output {
+        None => Some(AssistantResultContent::Contribution { from, output: None }),
+        Some(output) => {
+            shown_output(output).map(|output| AssistantResultContent::Contribution {
+                from,
+                output: Some(Box::new(output)),
+            })
+        }
+    };
+    Ok(Some(Decidable {
+        target: AssistantResultTarget::Contribution { work: work.clone() },
+        reference,
+        content,
+        updated_at: row.updated_at,
+    }))
+}
+
+/// Contributions that this exact assistant requested. The ledger belongs to
+/// the owner and also names their other assistants.
+fn received_rows(
+    remote_dir: &Path,
+    record: &PersonalUiaRecord,
+) -> Result<Vec<TeamContributionRow>, HostError> {
+    let scope = &record.instance.scope;
+    let owner = digest(&("harw.team.owner/v1", scope))?;
+    let path = remote_dir
+        .join("personal-uia-teams")
+        .join(owner.to_string())
+        .join("ledger");
+    match open_private(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(unavailable()),
+    }
+    let views = TeamContributionStore::open_existing(&path)
+        .and_then(|store| store.ledgers(scope, Timestamp::now()))
+        .map_err(|_| unavailable())?;
+    Ok(views
+        .into_iter()
+        .flat_map(|view| view.contributions)
+        .filter(|row| row.receipt.request.issuer.instance.key == record.instance)
+        .collect())
+}
+
+/// Verified contributions received by this assistant.
+pub(crate) struct Received {
+    pub(crate) results: Vec<Decidable>,
+    /// A verified contribution without a job cannot be named by a target.
+    pub(crate) partial: bool,
+}
+
+/// All of them from one read of the ledger.
+pub(crate) fn received(
+    remote_dir: &Path,
+    record: &PersonalUiaRecord,
+) -> Result<Received, HostError> {
+    let mut received = Received {
+        results: Vec::new(),
+        partial: false,
+    };
+    for row in received_rows(remote_dir, record)? {
+        match &row.work {
+            Some(work) => received
+                .results
+                .extend(contribution_result(record, &row, work)?),
+            None => {
+                received.partial |= matches!(row.receipt.status, ContributionStatus::Verified { .. });
+            }
+        }
+    }
+    Ok(received)
+}
+
+fn unshowable(ch: char, multiline: bool) -> bool {
+    (ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')))
+        || matches!(
+            ch,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+        )
+}
+
+/// Plain bounded text without control or direction characters. None if
+/// nothing readable is left.
+pub(crate) fn shown(text: &str, max: usize, multiline: bool) -> Option<String> {
+    const CUT: &str = "…";
+    let mut clean: String = text
+        .chars()
+        .map(|ch| if unshowable(ch, multiline) { ' ' } else { ch })
+        .collect();
+    if clean.len() > max {
+        let mut end = max.saturating_sub(CUT.len());
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+        clean.push_str(CUT);
+    }
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
+fn shown_rows(rows: &[String], count: usize, max: usize) -> Option<Vec<String>> {
+    if rows.len() > count {
+        return None;
+    }
+    rows.iter().map(|row| shown(row, max, true)).collect()
+}
+
+/// Untrusted text of another assistant within the limits of the protocol.
+fn shown_output(output: &ContributionResult) -> Option<ContributionResult> {
+    let mut checks: Vec<AssistantContributionCheck> = Vec::new();
+    for check in &output.checks {
+        let criterion = shown(&check.criterion, 256, false)?;
+        if checks.len() == 8 || checks.iter().any(|other| other.criterion == criterion) {
+            return None;
+        }
+        let note = match &check.note {
+            Some(note) => Some(shown(note, 256, true)?),
+            None => None,
+        };
+        checks.push(AssistantContributionCheck {
+            criterion,
+            outcome: check.outcome,
+            note,
+        });
+    }
+    Some(ContributionResult {
+        findings: shown_rows(&output.findings, 16, 1024)?,
+        limitations: shown_rows(&output.limitations, 8, 512)?,
+        open_questions: shown_rows(&output.open_questions, 8, 512)?,
+        checks,
+    })
+}
+
+fn decisions_unavailable() -> HostError {
+    HostError::Storage("The decisions on this Personal UIA result are unavailable".into())
+}
+
+fn store_failure(error: StoreError) -> HostError {
+    match error {
+        StoreError::Contended { .. } => {
+            HostError::Busy("Another decision on this result is being saved".into())
+        }
+        _ => decisions_unavailable(),
+    }
+}
+
+fn decision_id(
+    instance: &AssistantInstanceKey,
+    target: &AssistantResultTarget,
+) -> Result<String, HostError> {
+    digest(&("harw.personal-uia.result-decision/v1", instance, target)).map(|id| id.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDecisions {
+    version: u32,
+    instance: AssistantInstanceKey,
+    target: AssistantResultTarget,
+    /// Oldest first.
+    records: Vec<AssistantDecisionRecord>,
+}
+
+fn receipt(
+    instance: &AssistantInstanceKey,
+    target: &AssistantResultTarget,
+    record: &AssistantDecisionRecord,
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.result-decision-receipt/v1",
+        instance,
+        target,
+        record.revision,
+        &record.result,
+        record.decision,
+        &record.note,
+        record.decided_at,
+    ))
+}
+
+fn note_valid(record: &AssistantDecisionRecord) -> bool {
+    match record.note.as_deref() {
+        Some(note) => {
+            note.len() <= ASSISTANT_DECISION_NOTE_BYTES
+                && !note.trim().is_empty()
+                && !note.chars().any(|ch| unshowable(ch, true))
+        }
+        None => record.decision != AssistantResultDecision::ClarificationRequested,
+    }
+}
+
+impl StoredDecisions {
+    fn valid_for(
+        &self,
+        instance: &AssistantInstanceKey,
+        target: &AssistantResultTarget,
+    ) -> Result<bool, HostError> {
+        if self.version != DECISIONS_VERSION
+            || &self.instance != instance
+            || &self.target != target
+            || self.records.is_empty()
+            || self.records.len() > MAX_DECISIONS
+        {
+            return Ok(false);
+        }
+        for pair in self.records.windows(2) {
+            if pair[0].revision.checked_add(1) != Some(pair[1].revision)
+                || pair[0].decided_at > pair[1].decided_at
+            {
+                return Ok(false);
+            }
+        }
+        // The first kept record can only follow others that were dropped.
+        if self.records.len() < MAX_DECISIONS && self.records[0].revision != NonZeroU64::MIN {
+            return Ok(false);
+        }
+        for record in &self.records {
+            if !note_valid(record) || receipt(instance, target, record)? != record.receipt {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Every kept decision on one target, oldest first.
+pub(crate) struct Decisions {
+    records: Vec<AssistantDecisionRecord>,
+}
+
+impl Decisions {
+    /// Creates nothing. A damaged, foreign or oversized file is an error and
+    /// never reads as "no decision".
+    pub(crate) fn read(
+        jobs: &JobStore,
+        record: &PersonalUiaRecord,
+        target: &AssistantResultTarget,
+    ) -> Result<Self, HostError> {
+        match RecordStore::<()>::open_existing_ambient(jobs.root()).map_err(store_failure)? {
+            Some(store) => Self::load(&store, &record.instance, target),
+            None => Ok(Self {
+                records: Vec::new(),
+            }),
+        }
+    }
+
+    fn load(
+        store: &RecordStore<()>,
+        instance: &AssistantInstanceKey,
+        target: &AssistantResultTarget,
+    ) -> Result<Self, HostError> {
+        let id = decision_id(instance, target)?;
+        let Some(bytes) = store.read_sidecar(DECISIONS, &id).map_err(store_failure)? else {
+            return Ok(Self {
+                records: Vec::new(),
+            });
+        };
+        if bytes.len() > MAX_DECISIONS_BYTES {
+            return Err(decisions_unavailable());
+        }
+        let stored: StoredDecisions =
+            serde_json::from_slice(&bytes).map_err(|_| decisions_unavailable())?;
+        if !stored.valid_for(instance, target)? {
+            return Err(decisions_unavailable());
+        }
+        Ok(Self {
+            records: stored.records,
+        })
+    }
+
+    pub(crate) fn latest(&self) -> Option<&AssistantDecisionRecord> {
+        self.records.last()
+    }
+
+    /// Zero means that there has never been a decision.
+    pub(crate) fn revision(&self) -> u64 {
+        self.latest().map_or(0, |record| record.revision.get())
+    }
+
+    /// The decision on exactly this result, and every other one newest first.
+    pub(crate) fn view(
+        &self,
+        reference: &AssistantResultReference,
+    ) -> Result<(Option<AssistantDecisionRecord>, Vec<AssistantDecisionRecord>), HostError> {
+        let current = self
+            .latest()
+            .filter(|record| record.result == *reference);
+        let older = &self.records[..self.records.len() - usize::from(current.is_some())];
+        // A result that was replaced never comes back.
+        if current.is_none() && older.iter().any(|record| record.result == *reference) {
+            return Err(decisions_unavailable());
+        }
+        let history = older
+            .iter()
+            .rev()
+            .take(ASSISTANT_DECISION_HISTORY)
+            .cloned()
+            .collect();
+        Ok((current.cloned(), history))
+    }
+
+    /// The stored receipt if exactly this change was already applied.
+    pub(crate) fn replay(
+        &self,
+        change: &AssistantResultDecisionChange,
+    ) -> Option<AssistantDecisionRecord> {
+        let revision = change.expected.checked_add(1)?;
+        self.records
+            .iter()
+            .find(|record| {
+                record.revision.get() == revision
+                    && record.result == change.result
+                    && record.decision == change.decision
+                    && record.note == change.note
+            })
+            .cloned()
+    }
+}
+
+pub(crate) enum Decided {
+    Applied {
+        record: AssistantDecisionRecord,
+        current_revision: NonZeroU64,
+        replay: bool,
+    },
+    /// Nothing was written.
+    Conflict {
+        result: Option<AssistantResultReference>,
+        decision_revision: u64,
+    },
+}
+
+/// Save one decision on the exact result, or return the receipt of the same
+/// earlier one. The caller holds the shared guards of the current owner.
+pub(crate) fn decide(
+    remote_dir: &Path,
+    instance_dir: &Path,
+    jobs: &JobStore,
+    record: &PersonalUiaRecord,
+    change: &AssistantResultDecisionChange,
+    live: &dyn Fn() -> bool,
+) -> Result<Decided, HostError> {
+    let present = || -> Result<Option<AssistantResultReference>, HostError> {
+        let found = decidable(remote_dir, instance_dir, jobs, record, &change.target)?;
+        Ok(found.map(|found| found.reference))
+    };
+    decide_on(jobs, &record.instance, change, &present, live)
+}
+
+enum Save {
+    Store(StoreError),
+    Refused(HostError),
+}
+
+impl From<StoreError> for Save {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// `present` reads the reference of the result as it is now.
+fn decide_on(
+    jobs: &JobStore,
+    instance: &AssistantInstanceKey,
+    change: &AssistantResultDecisionChange,
+    present: &dyn Fn() -> Result<Option<AssistantResultReference>, HostError>,
+    live: &dyn Fn() -> bool,
+) -> Result<Decided, HostError> {
+    change
+        .validate()
+        .map_err(|_| HostError::Protocol("invalid result decision".into()))?;
+    let conflict = |result, decision_revision| {
+        Ok(Decided::Conflict {
+            result,
+            decision_revision,
+        })
+    };
+    // Without a job directory there is no decision to replay. A request for a
+    // missing result must not create one.
+    if RecordStore::<()>::open_existing_ambient(jobs.root())
+        .map_err(store_failure)?
+        .is_none()
+    {
+        let current = present()?;
+        if current.as_ref() != Some(&change.result) {
+            return conflict(current, 0);
+        }
+    }
+    let store = RecordStore::<()>::create_ambient(jobs.root()).map_err(store_failure)?;
+    let id = decision_id(instance, &change.target)?;
+    let _lock = store.lock(&id).map_err(store_failure)?;
+    let mut decisions = Decisions::load(&store, instance, &change.target)?;
+    if let Some(record) = decisions.replay(change) {
+        return Ok(Decided::Applied {
+            record,
+            current_revision: NonZeroU64::new(decisions.revision())
+                .ok_or_else(decisions_unavailable)?,
+            replay: true,
+        });
+    }
+    let current = present()?;
+    if current.as_ref() != Some(&change.result) || decisions.revision() != change.expected {
+        return conflict(current, decisions.revision());
+    }
+    let decided_at = Timestamp::now();
+    if decisions
+        .latest()
+        .is_some_and(|last| decided_at < last.decided_at)
+    {
+        return Err(decisions_unavailable());
+    }
+    let mut decided = AssistantDecisionRecord {
+        revision: change
+            .expected
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(decisions_unavailable)?,
+        result: change.result.clone(),
+        decision: change.decision,
+        note: change.note.clone(),
+        decided_at,
+        receipt: ContentDigest::of(&[]),
+    };
+    decided.receipt = receipt(instance, &change.target, &decided)?;
+    if decisions.records.len() == MAX_DECISIONS {
+        decisions.records.remove(0);
+    }
+    decisions.records.push(decided.clone());
+    // The same rules as for reading, so a saved file is always readable.
+    decisions.view(&change.result)?;
+    let stored = StoredDecisions {
+        version: DECISIONS_VERSION,
+        instance: instance.clone(),
+        target: change.target.clone(),
+        records: decisions.records,
+    };
+    let bytes = serde_json::to_vec(&stored).map_err(|_| decisions_unavailable())?;
+    if bytes.len() > MAX_DECISIONS_BYTES || !stored.valid_for(instance, &change.target)? {
+        return Err(decisions_unavailable());
+    }
+    store
+        .write_sidecar_checked(DECISIONS, &id, &bytes, || {
+            if !live() || present().map_err(Save::Refused)?.as_ref() != Some(&change.result) {
+                return Err(Save::Refused(HostError::Revoked));
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            Save::Store(error) => store_failure(error),
+            Save::Refused(error) => error,
+        })?;
+    Ok(Decided::Applied {
+        current_revision: decided.revision,
+        record: decided,
+        replay: false,
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +901,328 @@ mod tests {
         assert!(text.ends_with('\n'));
         assert!(!text.contains("private") && !text.contains("/tmp/"));
         assert_eq!(text, report(ContentDigest::of(private), result));
+        Ok(())
+    }
+
+    /// One target of one assistant with a replaceable current result.
+    struct Fixture {
+        home: tempfile::TempDir,
+        jobs: JobStore,
+        record: PersonalUiaRecord,
+        target: AssistantResultTarget,
+    }
+
+    fn fixture() -> TestResult<Fixture> {
+        let home = tempfile::tempdir().map_err(ctx("temporary profile"))?;
+        let node = harw_types::NodeId::try_from_str("coordinator").map_err(ctx("node"))?;
+        let record = PersonalUiaRecord {
+            created_at: None,
+            lifecycle: Default::default(),
+            profile_policy: None,
+            instance: AssistantInstanceKey {
+                instance_id: harw_protocol::uia::AssistantInstanceId::parse("personal")
+                    .map_err(ctx("instance"))?,
+                scope: harw_protocol::uia::AssistantScope {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: harw_types::TenantId::try_from_str("tenant").map_err(ctx("tenant"))?,
+                    user_id: "owner".to_owned(),
+                },
+            },
+            coordinator_node: node,
+            coordinator_key: [1; 32],
+            canonical_session: harw_types::SessionId::try_from_str("session")
+                .map_err(ctx("session"))?,
+            definition: harw_protocol::uia::DefinitionRef {
+                id: "harwness.agent.fixture-uia@1".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+            model_route: None,
+        };
+        let jobs = JobStore::new(home.path());
+        std::fs::create_dir_all(jobs.root()).map_err(ctx("job directory"))?;
+        Ok(Fixture {
+            jobs,
+            home,
+            record,
+            target: AssistantResultTarget::Contribution {
+                work: WorkId::try_from_str("received-work").map_err(ctx("work id"))?,
+            },
+        })
+    }
+
+    fn reference(content: &[u8]) -> AssistantResultReference {
+        AssistantResultReference {
+            digest: ContentDigest::of(content),
+            revision: NonZeroU64::MIN,
+        }
+    }
+
+    impl Fixture {
+        fn change(
+            &self,
+            content: &[u8],
+            expected: u64,
+            decision: AssistantResultDecision,
+            note: Option<&str>,
+        ) -> AssistantResultDecisionChange {
+            AssistantResultDecisionChange {
+                target: self.target.clone(),
+                result: reference(content),
+                expected,
+                decision,
+                note: note.map(str::to_owned),
+            }
+        }
+
+        fn decide(
+            &self,
+            change: &AssistantResultDecisionChange,
+            present: Option<&[u8]>,
+        ) -> Result<Decided, HostError> {
+            decide_on(
+                &self.jobs,
+                &self.record.instance,
+                change,
+                &|| Ok(present.map(reference)),
+                &|| true,
+            )
+        }
+
+        fn read(&self) -> Result<Decisions, HostError> {
+            Decisions::read(&self.jobs, &self.record, &self.target)
+        }
+
+        fn file(&self) -> TestResult<std::path::PathBuf> {
+            let id = decision_id(&self.record.instance, &self.target).map_err(ctx("id"))?;
+            Ok(self.jobs.root().join(DECISIONS).join(format!("{id}.json")))
+        }
+    }
+
+    fn applied(decided: Decided) -> TestResult<(AssistantDecisionRecord, u64, bool)> {
+        match decided {
+            Decided::Applied {
+                record,
+                current_revision,
+                replay,
+            } => Ok((record, current_revision.get(), replay)),
+            Decided::Conflict { .. } => Err(crate::test_support::TestError::Unexpected(
+                "conflict".to_owned(),
+            )),
+        }
+    }
+
+    #[test]
+    fn a_decision_is_replayed_once_and_superseded_with_its_receipt() -> TestResult {
+        use AssistantResultDecision as D;
+        let fixture = fixture()?;
+        assert_eq!(fixture.read().map_err(ctx("first read"))?.revision(), 0);
+        assert!(!fixture.file()?.exists());
+
+        let accept = fixture.change(b"one", 0, D::Accepted, None);
+        let (first, current, replay) =
+            applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        assert_eq!((first.revision.get(), current, replay), (1, 1, false));
+        let bytes = std::fs::read(fixture.file()?).map_err(ctx("stored decision"))?;
+
+        // The result may be gone by the time the lost answer is repeated.
+        let (again, current, replay) =
+            applied(fixture.decide(&accept, None).map_err(ctx("replay"))?)?;
+        assert!(again == first && replay && current == 1);
+        assert_eq!(
+            std::fs::read(fixture.file()?).map_err(ctx("after replay"))?,
+            bytes
+        );
+
+        let other = fixture.change(b"one", 0, D::Rejected, None);
+        assert!(matches!(
+            fixture.decide(&other, Some(b"one")),
+            Ok(Decided::Conflict {
+                decision_revision: 1,
+                ..
+            })
+        ));
+        let ask = fixture.change(b"one", 1, D::ClarificationRequested, Some("Which line?"));
+        let (second, ..) = applied(fixture.decide(&ask, Some(b"one")).map_err(ctx("ask"))?)?;
+        let (current, history) = fixture
+            .read()
+            .and_then(|decisions| decisions.view(&reference(b"one")))
+            .map_err(ctx("view"))?;
+        assert!(current.as_ref() == Some(&second) && history == vec![first.clone()]);
+
+        let (late, current, replay) =
+            applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("late"))?)?;
+        assert!(late == first && replay && current == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_or_missing_result_refuses_and_needs_a_new_decision() -> TestResult {
+        use AssistantResultDecision as D;
+        let fixture = fixture()?;
+        let accept = fixture.change(b"one", 0, D::Accepted, None);
+        for present in [Some(&b"two"[..]), None] {
+            let Decided::Conflict {
+                result,
+                decision_revision,
+            } = fixture.decide(&accept, present).map_err(ctx("changed"))?
+            else {
+                return Err(crate::test_support::TestError::Unexpected("saved".into()));
+            };
+            assert!(result == present.map(reference) && decision_revision == 0);
+        }
+        assert!(!fixture.file()?.exists());
+
+        applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        let decisions = fixture.read().map_err(ctx("read"))?;
+        let (current, history) = decisions
+            .view(&reference(b"two"))
+            .map_err(ctx("changed view"))?;
+        assert!(current.is_none() && history.len() == 1);
+        let next = fixture.change(b"two", 1, D::Accepted, None);
+        let (record, ..) = applied(fixture.decide(&next, Some(b"two")).map_err(ctx("next"))?)?;
+        assert_eq!(record.revision.get(), 2);
+        // The replaced result cannot come back.
+        assert!(
+            fixture
+                .read()
+                .and_then(|decisions| decisions.view(&reference(b"one")))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_history_is_bounded_and_revisions_keep_rising() -> TestResult {
+        use AssistantResultDecision as D;
+        let fixture = fixture()?;
+        let note = "\n".repeat(ASSISTANT_DECISION_NOTE_BYTES - 1) + "a";
+        for expected in 0..12 {
+            let decision = if expected % 2 == 0 {
+                D::Accepted
+            } else {
+                D::Rejected
+            };
+            let change = fixture.change(b"one", expected, decision, Some(&note));
+            applied(
+                fixture
+                    .decide(&change, Some(b"one"))
+                    .map_err(ctx("decide"))?,
+            )?;
+        }
+        let decisions = fixture.read().map_err(ctx("read"))?;
+        assert_eq!(decisions.revision(), 12);
+        assert_eq!(decisions.records.len(), MAX_DECISIONS);
+        let (_, history) = decisions.view(&reference(b"one")).map_err(ctx("view"))?;
+        let revisions: Vec<_> = history.iter().map(|row| row.revision.get()).collect();
+        assert_eq!(revisions, (4..=11).rev().collect::<Vec<_>>());
+        let dropped = fixture.change(b"one", 0, D::Accepted, Some(&note));
+        assert!(matches!(
+            fixture.decide(&dropped, Some(b"one")),
+            Ok(Decided::Conflict {
+                decision_revision: 12,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_foreign_or_interrupted_file_never_reads_as_undecided() -> TestResult {
+        use AssistantResultDecision as D;
+        let fixture = fixture()?;
+        let accept = fixture.change(b"one", 0, D::Accepted, None);
+        applied(fixture.decide(&accept, Some(b"one")).map_err(ctx("accept"))?)?;
+        let path = fixture.file()?;
+        let bytes = std::fs::read(&path).map_err(ctx("stored decision"))?;
+        let original: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(ctx("decode decision"))?;
+
+        let reject = fixture.change(b"one", 1, D::Rejected, None);
+        let stopped = decide_on(
+            &fixture.jobs,
+            &fixture.record.instance,
+            &reject,
+            &|| Ok(Some(reference(b"one"))),
+            &|| false,
+        );
+        assert!(matches!(stopped, Err(HostError::Revoked)));
+        assert_eq!(std::fs::read(&path).map_err(ctx("unchanged"))?, bytes);
+
+        for (pointer, value) in [
+            ("/version", serde_json::json!(2)),
+            ("/instance/instance_id", serde_json::json!("other")),
+            ("/target/work", serde_json::json!("other-work")),
+            ("/records/0/decision", serde_json::json!("rejected")),
+            ("/records/0/revision", serde_json::json!(2)),
+            ("/records", serde_json::json!([])),
+        ] {
+            let mut changed = original.clone();
+            *some_or(changed.pointer_mut(pointer), "stored field")? = value;
+            std::fs::write(&path, changed.to_string()).map_err(ctx("change decision"))?;
+            assert!(fixture.read().is_err(), "{pointer}");
+            assert!(fixture.decide(&reject, Some(b"one")).is_err(), "{pointer}");
+        }
+        for damaged in [Vec::new(), vec![b' '; MAX_DECISIONS_BYTES + 1]] {
+            std::fs::write(&path, damaged).map_err(ctx("damage decision"))?;
+            assert!(fixture.read().is_err());
+        }
+        std::fs::write(&path, &bytes).map_err(ctx("restore decision"))?;
+        assert_eq!(fixture.read().map_err(ctx("restored"))?.revision(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reading_a_missing_result_creates_nothing() -> TestResult {
+        let fixture = fixture()?;
+        std::fs::remove_dir_all(fixture.jobs.root()).map_err(ctx("remove job directory"))?;
+        let trigger = WorkId::try_from_str("daily").map_err(ctx("trigger"))?;
+        let work = WorkId::try_from_str("daily-work").map_err(ctx("work"))?;
+        let missing = [
+            AssistantResultTarget::Cycle { trigger, work },
+            fixture.target.clone(),
+        ];
+        let root = fixture.home.path();
+        let instance_dir = root.join("instance");
+        for target in &missing {
+            let found = decidable(root, &instance_dir, &fixture.jobs, &fixture.record, target)
+                .map_err(ctx("missing result"))?;
+            assert!(found.is_none());
+            let decisions = Decisions::read(&fixture.jobs, &fixture.record, target)
+                .map_err(ctx("missing decision"))?;
+            assert_eq!(decisions.revision(), 0);
+        }
+        let accept = fixture.change(b"one", 0, AssistantResultDecision::Accepted, None);
+        assert!(matches!(
+            fixture.decide(&accept, None),
+            Ok(Decided::Conflict { result: None, .. })
+        ));
+        assert!(!fixture.jobs.root().exists() && !instance_dir.exists());
+        assert!(!root.join("personal-uia-teams").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shown_content_is_plain_bounded_and_never_silently_empty() -> TestResult {
+        assert_eq!(
+            shown("a\u{202e}b\r\nc\u{7}", 64, true).as_deref(),
+            Some("a b \nc ")
+        );
+        assert_eq!(shown("a\nb", 64, false).as_deref(), Some("a b"));
+        assert_eq!(shown(" \u{200e}\n", 64, true), None);
+        let cut = some_or(shown(&"ä".repeat(64), 64, true), "cut text")?;
+        assert!(cut.len() <= 64 && cut.ends_with('…'));
+        let result = AssistantCycleResult {
+            attempt_epoch: NonZeroU64::MIN,
+            sequence: NonZeroU64::MIN,
+            verified_criteria: std::num::NonZeroU32::MIN,
+            requires_owner_acceptance: true,
+        };
+        assert!(cycle_content("Read", ["a", "b"].into_iter(), result).is_some());
+        assert!(cycle_content("Read", ["a\n", "a\t"].into_iter(), result).is_none());
+        assert!(cycle_content(" ", ["a"].into_iter(), result).is_none());
         Ok(())
     }
 }

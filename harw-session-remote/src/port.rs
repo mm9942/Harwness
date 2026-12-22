@@ -7,8 +7,8 @@
 
 use harw_protocol::device_access;
 use harw_protocol::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
-    METHOD_JOBS_RETRY,
+    METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL,
+    METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY,
 };
 use harw_protocol::methods::{
     METHOD_APPROVAL_RESP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST,
@@ -26,8 +26,8 @@ use harw_protocol::methods::{
     METHOD_ARCHIVE_CHECKPOINT_PAGE, METHOD_ARCHIVE_CHECKPOINT_PREVIOUS, METHOD_FORK_INCLUSIVE,
 };
 use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, JobDetail, JobTargetParams,
-    JobsListParams, JobsListResult,
+    AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult, JobDetail,
+    JobTargetParams, JobsListParams, JobsListResult,
 };
 use harw_protocol::session_wire::{
     ApprovalRespondParams, ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult,
@@ -980,6 +980,13 @@ impl SessionPort for RemotePort {
         Box::pin(self.connection.file_chunk(request))
     }
 
+    fn cloud_files_frame(
+        &self,
+        frame: harw_protocol::cloud_files_v2::SealedFileFrame,
+    ) -> PortFuture<'_, harw_protocol::cloud_files_v2::SealedFileFrame> {
+        Box::pin(self.connection.file_frame(frame))
+    }
+
     fn cloud_library(
         &self,
         command: harw_protocol::cloud_library::CloudLibraryCommandV1,
@@ -1548,6 +1555,14 @@ impl SessionPort for RemotePort {
         Box::pin(async move {
             self.connection
                 .call(METHOD_AGENTS_STOP, &params, Effect::None)
+                .await
+        })
+    }
+
+    fn agents_select(&self, params: AgentSelectParams) -> PortFuture<'_, CommandRunResult> {
+        Box::pin(async move {
+            self.connection
+                .call(METHOD_AGENTS_SELECT, &params, Effect::None)
                 .await
         })
     }

@@ -776,6 +776,8 @@ function EndChoice({ value, unlimited, retention, onChange }: {
   const t = texts();
   const [own, setOwn] = useState(false);
   const presets = [7, 30, 90].map(days => days * DAY);
+  // A chosen retention period stays the visible end when learning is taken out.
+  const kept = own || value === null || value === retention || presets.includes(value) ? null : value;
   const chosen = own ? "own" : value === null ? "none" : String(value);
   return <>
     <label>{t.end}
@@ -787,6 +789,7 @@ function EndChoice({ value, unlimited, retention, onChange }: {
         <option value="none">{unlimited}</option>
         {presets.filter(secs => secs !== retention).map(secs => <option key={secs} value={secs}>{secs / DAY} {t.days}</option>)}
         {retention !== undefined && <option value={retention}>{t.retention} ({amount(retention / DAY)} {t.days})</option>}
+        {kept !== null && <option value={kept}>{amount(kept / DAY)} {t.days}</option>}
         <option value="own">{t.ownDays}</option>
       </select>
     </label>

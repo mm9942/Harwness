@@ -15,7 +15,7 @@ The optional `limits` object in the broker configuration sets the session limits
 | `lifetime_secs` | 28800 | 60 to 28800 | Total age at which a session closes. The launcher enforces the same eight-hour ceiling. |
 | `idle_secs` | 900 | 60 to 28800 | Time without input, resize or reattachment before an attached session closes. |
 | `detached_grace_secs` | 3600 | 60 to 28800 | Time without output or CPU activity before a detached session closes. |
-| `sessions_per_device` | 2 | 1 to 8 | Live sessions for one device. |
+| `sessions_per_device` | 4 | 1 to 8 | Live sessions for one device. |
 | `sessions_per_node` | 8 | 1 to 8 | Live sessions for the whole node. |
 | `output_buffer_bytes` | 262144 | 16384 to 1048576 | Output retained in memory per session. |
 
@@ -35,12 +35,15 @@ An active launcher unit is not proof of readiness: the launcher keeps listening 
 
 ## Terminal links and recovery
 
-Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path over the authenticated node transport. The upgrade offers `harw.terminal.v2, harw.terminal.v1`. Match the Hello feature to the selected subprotocol. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
+Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path over the authenticated node transport. The upgrade offers `harw.terminal.v2, harw.terminal.v1`. The gateway also accepts `harw.terminal.v3`, which this client offer does not include yet. Match the Hello feature to the selected subprotocol. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
 
 | Selected subprotocol | Hello feature | Input and resizing |
 |---|---|---|
 | `harw.terminal.v1` | `terminal_v1` | Wait for each receipt, including the resize receipt, before sending more input. |
 | `harw.terminal.v2` | `terminal_v2` | Short input blocks may be in flight together. One resize can follow them, with an ordered result confirming the new or unchanged grid. |
+| `harw.terminal.v3` | `terminal_v3` | As v2, and `open_in` starts a new session in an absolute folder on the host. |
+
+`open_in` takes the same grant, Owner and quota checks as `open`. The folder is absolute UTF-8 of at most 1024 bytes without control characters and without `.` or `..` parts. It belongs to the request, so the same request ID with another folder is refused. The session journal keeps the folder. Audit events, logs and session lists do not. Isolated profiles refuse every chosen folder: each lease gets a new empty workspace that no client can name in advance, and the other folders under the workspace root belong to other leases or to their tombstones. [Explicit Owner host execution](#explicit-owner-host-execution) describes the checks for the host terminal.
 
 After an incomplete write or uncertain acknowledgment, stop the writer. Never replay unconfirmed keystrokes. For a lost Open reply, find the original request ID with `harw terminal --host lab list --request-id ID`. Reattach using the returned handle and the last output offset actually applied on that client. An output gap means the retained ring has moved past that offset.
 
@@ -158,6 +161,8 @@ Owner profile provisioning selects `/bin/zsh`, with `/bin/bash` as the fallback 
 
 The provisioning script writes the terminal `limits` with a repeatable `--terminal-limit NAME=VALUE`, for example `--terminal-limit idle_secs=600`. It checks the same bounds before installing anything. Later runs keep the installed limits unless the option changes them. `NAME=default` removes one. Pass the same options to `--prepare` and `--apply`.
 
-Both services start the process at `/root` with host-wide UID 0 authority. The launcher leaves the host capabilities and resource policy in effect. It checks the traced process, cwd, stdio and cgroup attachment before releasing the approved image. Lease cleanup acts on the exact tracked process and cgroup. Host files and effects persist after the lease ends. Empty verified cgroup tombstones count toward the existing launcher journal capacity and can be retired during quiesced maintenance.
+Both services start the process at `/root` with host-wide UID 0 authority. Only the terminal can start elsewhere, in the folder that an `open_in` names. The launcher opens that folder without following a link in any part of the path, and the child compares the device and inode of its working directory before the shell starts. HOME stays `/root`. A missing folder, a file or a link is refused with its own error. If the folder is replaced during the launch, the open fails as unavailable. There is never a fallback to `/root` or another folder. The launcher leaves the host capabilities and resource policy in effect. It checks the traced process, cwd, stdio and cgroup attachment before releasing the approved image. Lease cleanup acts on the exact tracked process and cgroup. Host files and effects persist after the lease ends. Empty verified cgroup tombstones count toward the existing launcher journal capacity and can be retired during quiesced maintenance.
+
+Update the gateway, `harw-terminal-launcher` and `harw-job-exec` together. An older launcher keeps serving ordinary sessions and answers a chosen folder with the notice that the terminal service needs an update. An older gateway refuses to start on a session record that contains `directory`. Before returning to one, quiesce the service and retire those records.
 
 The root process tests in `harw-terminal/tests/owner_host.rs` require a disposable writable cgroup v2 subtree in `HARW_OWNER_HOST_TEST_CGROUP_ROOT`, a private root-owned `/root/harw-owner-native-fixture-<nonce>` directory in `HARW_OWNER_HOST_TEST_DIR` and the matching root-owned `harw-job-exec` binary in `HARW_OWNER_HOST_TEST_TRAMPOLINE`.

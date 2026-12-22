@@ -305,7 +305,10 @@ impl ListenerState {
     /// Ruft `ListenerHistory::observe_with_config(events, now, config)` auf
     /// und merkt sich, ob gespeichert werden muss: sofort nach dem
     /// Lernzyklus oder einem neuen Schlüssel, gedrosselt, wenn nur bekannte
-    /// Listener erneut gesehen wurden.
+    /// Listener erneut gesehen wurden. Als neu zählt der genaue Schlüssel: ein
+    /// Listener, den eine frühere Datei nur ohne Protokoll und Bind-Klasse
+    /// kennt, wird also sofort unter seinem genauen Schlüssel gespeichert,
+    /// obwohl die Regel ihn nicht meldet.
     ///
     /// # Arguments
     /// - `events` (`&[SecurityEvent]`): die Ereignisse des gerade
@@ -523,7 +526,10 @@ mod tests {
                 cgroup: None,
                 process: None,
             }),
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -591,6 +597,45 @@ mod tests {
 
         let restarted = ListenerState::open(Some(path));
         assert_eq!(restarted.load_failure(), Some(LoadFailure::Missing));
+        Ok(())
+    }
+
+    /// Eine frühere Datei kennt nur den Port. Der erste Zyklus mit Endpunkt
+    /// speichert den genauen Schlüssel sofort, ohne die Datei zu verwerfen.
+    #[test]
+    fn test_legacy_keys_are_replaced_and_persisted_at_once() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("state directory"))?;
+        let path = state_path(&dir);
+        let mut legacy = ListenerHistory::new();
+        legacy.observe(&[listener(8080, at(10)?)], at(10)?);
+        std::fs::write(&path, legacy.to_json().map_err(ctx("legacy history"))?)
+            .map_err(ctx("write before-upgrade history"))?;
+
+        let mut upgraded = ListenerState::open(Some(path.clone()));
+        assert_eq!(upgraded.load_failure(), None);
+        // Der Installationsbeleg wird unabhängig nachgetragen; danach wäre
+        // bloßes Wiedersehen eine Minute lang gedrosselt.
+        assert!(upgraded.persist_if_due(at(11)?));
+
+        let mut event = listener(8080, at(12)?);
+        event.kind = EventKind::ListenerOpened {
+            port: 8080,
+            endpoint: Some(harw_dod_signals::ListenerEndpoint {
+                protocol: harw_dod_signals::ListenerTransport::Tcp,
+                address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                socket_uid: 1000,
+                owner: harw_dod_signals::ListenerOwner::Resolved,
+            }),
+        };
+        let exact = ListenerKey::from_event(&event, None).ok_or(TestError::Missing("exact key"))?;
+        upgraded.learn(std::slice::from_ref(&event), at(12)?, None);
+        assert!(upgraded.persist_if_due(at(12)?), "the exact key is new");
+
+        let restarted = ListenerState::open(Some(path));
+        assert_eq!(restarted.load_failure(), None);
+        assert!(restarted.history().contains(&exact));
+        assert!(!restarted.history().contains(&key(8080)?));
+        assert_eq!(restarted.health().keys, 1);
         Ok(())
     }
 

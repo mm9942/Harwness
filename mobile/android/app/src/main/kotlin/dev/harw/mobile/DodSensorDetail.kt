@@ -95,6 +95,6 @@ internal fun DodSensorDetail(sensor: MobileDodSensor) {
             stringResource(R.string.dod_status_sensor_age, dodTime(row.atUnix), dodStatus(row.state)),
             style = MaterialTheme.typography.bodySmall,
         )
-        row.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        row.reason?.takeUnless { row.state == "not_present" }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
 }

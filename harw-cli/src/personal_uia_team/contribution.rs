@@ -47,8 +47,7 @@ use super::{
     EvidenceDirectory, LocalOwner, NewWork, TeamStorage, open_team_plan, team_storage, with_retry,
 };
 use crate::{
-    personal_uia_budget, personal_uia_cycle::execution::approved_config,
-    personal_uia_grant::Target,
+    personal_uia_budget, personal_uia_cycle::execution::approved_config, personal_uia_grant::Target,
 };
 
 /// The model has to be able to answer at all.
@@ -145,14 +144,14 @@ pub(super) fn shared(
 }
 
 /// The bounded input of the single model call.
-struct Prompt {
+pub(super) struct Prompt {
     rules: String,
     user: String,
     max_output: u32,
 }
 
 impl Prompt {
-    fn request(&self) -> ModelRequest {
+    pub(super) fn request(&self) -> ModelRequest {
         let mut history = ConversationHistory::new();
         history.push_user_text(self.user.as_str());
         ModelRequest::new(
@@ -170,7 +169,7 @@ impl Prompt {
 
 /// Refuses artifacts that changed or are not text, and input that leaves no
 /// room for an answer within the token limit.
-fn prompt(
+pub(super) fn prompt(
     request: &ContributionRequest,
     evidence: &EvidenceDirectory<'_>,
 ) -> TeamResult<Prompt> {
@@ -183,8 +182,8 @@ fn prompt(
     let artifacts = request
         .artifacts()
         .map(|artifact| {
-            let text = String::from_utf8(evidence.read(artifact)?)
-                .map_err(|_| TeamError::Evidence)?;
+            let text =
+                String::from_utf8(evidence.read(artifact)?).map_err(|_| TeamError::Evidence)?;
             Ok(json!({"digest": artifact.digest, "text": text}))
         })
         .collect::<TeamResult<Vec<_>>>()?;
@@ -265,7 +264,10 @@ fn parse(spec: &ContributionSpec, text: &str) -> Option<ContributionResult> {
     check_result(spec, &result).then_some(result)
 }
 
-fn accepted(spec: &ContributionSpec, reply: &ModelResponse) -> Option<ContributionResult> {
+pub(super) fn accepted(
+    spec: &ContributionSpec,
+    reply: &ModelResponse,
+) -> Option<ContributionResult> {
     if reply.stop != StopReason::EndTurn || !reply.tool_calls.is_empty() {
         return None;
     }
@@ -273,7 +275,7 @@ fn accepted(spec: &ContributionSpec, reply: &ModelResponse) -> Option<Contributi
 }
 
 /// None if the provider reported no use, which is not the same as zero.
-fn measured(usage: &TokenUsage) -> Option<u64> {
+pub(super) fn measured(usage: &TokenUsage) -> Option<u64> {
     usage
         .prompt_tokens()
         .checked_add(usage.output_tokens)
@@ -549,9 +551,8 @@ impl Attempt {
     fn begin(&self) -> TeamResult<Option<(StartedWork, ResolvedConfig)>> {
         let owner = self.owner(true);
         // Only called while the authority holds the catalog lock.
-        let open = || {
-            self.issuer.require_new_work().is_ok() && self.recipient.require_new_work().is_ok()
-        };
+        let open =
+            || self.issuer.require_new_work().is_ok() && self.recipient.require_new_work().is_ok();
         let mut config = None;
         let started = with_retry(COMMIT_ATTEMPTS, || {
             let gated = NewWork {
@@ -611,17 +612,14 @@ impl Attempt {
             if attempt > 0 {
                 std::thread::sleep(ADMISSION_PAUSE);
             }
-            let checked = self.store.with_running_work(
-                &self.owner(false),
-                &self.request,
-                started,
-                || {
-                    let (_, destination) = self.destination()?;
-                    (destination == *started.destination())
-                        .then_some(())
-                        .ok_or(TeamError::Conflict)
-                },
-            );
+            let checked =
+                self.store
+                    .with_running_work(&self.owner(false), &self.request, started, || {
+                        let (_, destination) = self.destination()?;
+                        (destination == *started.destination())
+                            .then_some(())
+                            .ok_or(TeamError::Conflict)
+                    });
             match checked {
                 Ok(()) => return true,
                 // Another process may hold a lock for a moment.
@@ -648,8 +646,7 @@ impl Attempt {
             .map_or(spec.deadline, |end| end.min(spec.deadline));
         let left = Duration::try_from(end.duration_since(Timestamp::now())).unwrap_or_default();
         let cancel = CancelToken::new();
-        let mut reply =
-            std::pin::pin!(provider.respond(request.with_cancel_token(cancel.clone())));
+        let mut reply = std::pin::pin!(provider.respond(request.with_cancel_token(cancel.clone())));
         let mut limit = std::pin::pin!(tokio::time::sleep(left));
         let mut renewal = tokio::time::interval(RENEWAL);
         // The first tick is immediate, and the lease is still new.

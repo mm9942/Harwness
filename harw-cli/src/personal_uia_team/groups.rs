@@ -7,6 +7,9 @@
 //! device and assistant. Nothing here creates a grant. A device with the
 //! right to manage can request the analysis or review that an existing grant
 //! describes, and only within the limits of the grant and of the team.
+//!
+//! The shared plan of a team is described in `planning`. Its proposals and the
+//! records of linked results are part of the same file.
 
 use std::{
     collections::BTreeMap,
@@ -28,24 +31,28 @@ use harw_fsutil::{
 use harw_home::{TrustStatus, project_key, project_trust_status, trust::TrustStore};
 use harw_job_store::StoreError;
 use harw_plan::FilePlanStore;
-use harw_plan_bridge::team_contribution::{
-    ContributionApproval, ContributionRequest, ContributionResult, ContributionSpec,
-    ContributionStatus, PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow,
-    TeamContributionStore, TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer, TeamResult,
-    contribution_handle,
+use harw_plan_bridge::{
+    team_contribution::{
+        ContributionApproval, ContributionRequest, ContributionResult, ContributionSpec,
+        ContributionStatus, PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow,
+        TeamContributionStore, TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer,
+        TeamResult, contribution_handle,
+    },
+    team_plan::PROPOSAL_PREFIX,
 };
 use harw_protocol::{
     PortError,
     uia::{
         ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_DOMAIN_REVIEW_SECS,
-        AssistantBlockedReason as Blocked, AssistantCapability, AssistantContribution,
-        AssistantContributionKind, AssistantContributionReceipt,
+        ASSISTANT_PROPOSAL_PAGE, AssistantBlockedReason as Blocked, AssistantCapability,
+        AssistantContribution, AssistantContributionKind, AssistantContributionReceipt,
         AssistantContributionState as State, AssistantCooperationAction as Action,
         AssistantCooperationChange as Change, AssistantCooperationGrant,
         AssistantCooperationReply as Reply, AssistantCooperationRequest as Request,
         AssistantCooperationResult as Outcome, AssistantGroup, AssistantGroupContent,
         AssistantGroupRole, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantScope, AssistantSharedItem, CoordinatorRef,
+        AssistantScope, AssistantSharedItem, AssistantStepEvidence, AssistantStepProposal,
+        CoordinatorRef,
     },
 };
 use harw_session_host::{
@@ -63,8 +70,9 @@ use serde_json::{Value, json};
 use super::{
     TeamSelection, TeamStorage, check_plan_step,
     contribution::{Launch, Submission, launch, shared, submit_contribution},
-    matches_record, open_plan_at, open_team_directory, owner_root, owner_storage, read_spec,
-    require_pinned, with_team_epoch,
+    matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
+    planning::{self, LinkRecord, StoredProposal},
+    read_spec, require_pinned, with_team_epoch,
 };
 use crate::{
     cli::GlobalArgs,
@@ -79,7 +87,7 @@ use crate::{
 const VERSION: u8 = 1;
 const FILE: &str = "groups.json";
 const LOCK: &str = ".groups.lock";
-const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Archived teams included.
 const MAX_GROUPS: usize = 64;
 const MAX_SHARES: usize = 32;
@@ -175,29 +183,33 @@ enum Access {
 /// All teams of one owner and the devices they are released to.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Book {
+pub(super) struct Book {
     version: u8,
-    owner: AssistantScope,
+    pub(super) owner: AssistantScope,
     sharing_revision: u64,
-    groups: Vec<Team>,
+    pub(super) groups: Vec<Team>,
     sharing: Vec<Share>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) proposals: Vec<StoredProposal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) links: Vec<LinkRecord>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Team {
-    id: String,
-    revision: NonZeroU64,
-    content: AssistantGroupContent,
-    archived: bool,
+pub(super) struct Team {
+    pub(super) id: String,
+    pub(super) revision: NonZeroU64,
+    pub(super) content: AssistantGroupContent,
+    pub(super) archived: bool,
     /// Revision at which the present coordinator was chosen. A proposal of an
     /// earlier term is void.
-    coordinator_since: NonZeroU64,
+    pub(super) coordinator_since: NonZeroU64,
 }
 
 impl Team {
     /// The shared limits of all work under the name of this team.
-    fn limit(&self) -> TeamLimit {
+    pub(super) fn limit(&self) -> TeamLimit {
         let budget = &self.content.budget;
         TeamLimit {
             max_tokens: budget.max_tokens.get(),
@@ -219,17 +231,19 @@ struct Share {
 }
 
 impl Book {
-    fn empty(owner: &AssistantScope) -> Self {
+    pub(super) fn empty(owner: &AssistantScope) -> Self {
         Self {
             version: VERSION,
             owner: owner.clone(),
             sharing_revision: 0,
             groups: Vec::new(),
             sharing: Vec::new(),
+            proposals: Vec::new(),
+            links: Vec::new(),
         }
     }
 
-    fn team(&self, id: &str) -> Option<&Team> {
+    pub(super) fn team(&self, id: &str) -> Option<&Team> {
         self.groups.iter().find(|team| team.id == id)
     }
 
@@ -259,7 +273,7 @@ impl Book {
         }
     }
 
-    fn valid_for(&self, owner: &AssistantScope) -> bool {
+    pub(super) fn valid_for(&self, owner: &AssistantScope) -> bool {
         self.version == VERSION
             && self.owner == *owner
             && self.groups.len() <= MAX_GROUPS
@@ -279,14 +293,15 @@ impl Book {
                         .iter()
                         .any(|other| other.device == row.device && other.instance == row.instance)
             })
+            && planning::valid(self)
     }
 }
 
-fn invalid() -> HostError {
+pub(super) fn invalid() -> HostError {
     HostError::Storage("The team list is unavailable.".into())
 }
 
-fn host_error(error: TeamError) -> HostError {
+pub(super) fn host_error(error: TeamError) -> HostError {
     match error {
         TeamError::Storage(StoreError::Contended { .. }) => busy(),
         TeamError::Denied => HostError::Revoked,
@@ -294,11 +309,11 @@ fn host_error(error: TeamError) -> HostError {
     }
 }
 
-fn busy() -> HostError {
+pub(super) fn busy() -> HostError {
     HostError::Busy("The teams are in use.".into())
 }
 
-fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError> {
+pub(super) fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError> {
     serde_json::to_vec(value)
         .map(|bytes| ContentDigest::of(&bytes))
         .map_err(|_| invalid())
@@ -330,15 +345,19 @@ fn read_book(directory: &File, owner: &AssistantScope) -> Result<Book, HostError
 }
 
 /// The book under its lock, which is only tried and never awaited.
-struct Locked<'a> {
+pub(super) struct Locked<'a> {
     directory: &'a File,
     lock: File,
-    book: Book,
+    pub(super) book: Book,
 }
 
 impl<'a> Locked<'a> {
     /// Only a writer creates the lock file.
-    fn open(directory: &'a File, owner: &AssistantScope, write: bool) -> Result<Self, HostError> {
+    pub(super) fn open(
+        directory: &'a File,
+        owner: &AssistantScope,
+        write: bool,
+    ) -> Result<Self, HostError> {
         let fd = directory.as_fd();
         let path = Path::new(LOCK);
         if entry_type_at(fd, path)?.is_some_and(|kind| kind != EntryType::File) {
@@ -372,7 +391,7 @@ impl<'a> Locked<'a> {
     }
 
     /// `live` is checked again after the temporary file was written.
-    fn save(&self, book: &Book, live: &dyn Fn() -> bool) -> Result<(), HostError> {
+    pub(super) fn save(&self, book: &Book, live: &dyn Fn() -> bool) -> Result<(), HostError> {
         if !book.valid_for(&self.book.owner) {
             return Err(invalid());
         }
@@ -417,7 +436,7 @@ struct Use {
 
 /// The present state in wire form, unfiltered and uncut.
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     groups: Vec<AssistantGroup>,
     grants: Vec<AssistantCooperationGrant>,
     contributions: Vec<AssistantContribution>,
@@ -427,6 +446,15 @@ struct Rows {
     /// The contribution that already uses up a grant, by the ID of the grant.
     slots: BTreeMap<String, String>,
     ledger_teams: Vec<String>,
+    /// Filled by `planning::fill`, like the two below.
+    pub(super) proposals: Vec<AssistantStepProposal>,
+    pub(super) evidence: Vec<AssistantStepEvidence>,
+    /// Present revision of the plan that a group works on, by group. A plan
+    /// that cannot be read is missing.
+    pub(super) plan_revisions: BTreeMap<String, u64>,
+    /// Some plan was only in use by others. Its rows then look unknown without
+    /// being so, and they must not pass for a state of the plan.
+    pub(super) contended: bool,
 }
 
 impl Rows {
@@ -532,9 +560,35 @@ impl Rows {
     }
 
     /// Covers everything, so that sections read one after another can be
-    /// recognised as one state regardless of their filter.
-    fn snapshot(&self) -> Result<ContentDigest, HostError> {
-        digest(&(&self.groups, &self.grants, &self.contributions))
+    /// recognised as one state regardless of their filter. Busy if a plan was
+    /// in use, because the same state would look different a moment later.
+    pub(super) fn snapshot(&self) -> Result<ContentDigest, HostError> {
+        if self.contended {
+            return Err(busy());
+        }
+        digest(&(
+            &self.groups,
+            &self.grants,
+            &self.contributions,
+            &self.proposals,
+            &self.evidence,
+        ))
+    }
+
+    /// Refuse the answer to a change of the shared plan while the plan is in
+    /// use. Other changes do not depend on it.
+    fn require_plan(&self, change: &Change) -> Result<(), HostError> {
+        let planned = matches!(
+            change,
+            Change::ProposeSteps { .. } | Change::LinkEvidence { .. }
+        );
+        if planned && self.contended {
+            return Err(HostError::Busy(
+                "The plan is in use. The change may be saved already, so read the teams again."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The contribution that uses up the grant of a request for work.
@@ -543,7 +597,8 @@ impl Rows {
         self.contributions.iter().find(|row| row.id == *id)
     }
 
-    /// The present revision of the object that a change names.
+    /// The present revision of the object that a change names. For a change of
+    /// the shared plan that is the revision of the plan.
     fn revision(&self, change: &Change) -> Option<u64> {
         match change {
             Change::CreateGroup { id, .. }
@@ -566,6 +621,9 @@ impl Rows {
                 .map(|row| row.revision),
             Change::RequestContribution { grant, .. } => {
                 self.requested(grant).map(|row| row.revision)
+            }
+            Change::ProposeSteps { group, .. } | Change::LinkEvidence { group, .. } => {
+                return self.plan_revisions.get(group).copied();
             }
         }
         .map(NonZeroU64::get)
@@ -604,6 +662,44 @@ impl Rows {
                     .map(|contribution| Outcome::ContributionSaved {
                         contribution,
                         replay,
+                    })
+            }
+            Change::ProposeSteps {
+                group,
+                plan_revision,
+            } => {
+                let open = self.proposals.iter().filter(|row| {
+                    row.group == *group
+                        && row.plan_revision == *plan_revision
+                        && row.contribution.is_none()
+                        && row.stale == Some(false)
+                });
+                counted(open.count()).map(|proposals| Outcome::StepsProposed {
+                    group: group.clone(),
+                    plan_revision: *plan_revision,
+                    proposals,
+                })
+            }
+            Change::LinkEvidence {
+                group,
+                plan_revision,
+            } => {
+                let content = self.groups.iter().find(|row| row.id == *group);
+                let goal = content.and_then(|row| planning::plan_goal(&row.content));
+                let linked = self.evidence.iter().filter(|row| {
+                    row.plan_revision == *plan_revision
+                        && row.linked == Some(true)
+                        && goal.is_some_and(|(project, plan, _)| {
+                            row.project == project && row.plan == plan
+                        })
+                });
+                let current = self.plan_revisions.get(group);
+                counted(linked.count())
+                    .zip(current)
+                    .map(|(linked, current)| Outcome::EvidenceLinked {
+                        group: group.clone(),
+                        plan_revision: *current,
+                        linked,
                     })
             }
         }
@@ -649,6 +745,22 @@ impl Rows {
                         wall_secs: used.wall_secs,
                     }),
                 }
+            }
+            Action::Proposals { group, offset } => {
+                let listed = self
+                    .proposals
+                    .iter()
+                    .filter(|row| group.as_ref().is_none_or(|group| row.group == *group));
+                let (rows, next_offset) = page_of(listed, *offset, ASSISTANT_PROPOSAL_PAGE);
+                Outcome::Proposals { rows, next_offset }
+            }
+            Action::Evidence { group, offset } => {
+                let listed = self
+                    .evidence
+                    .iter()
+                    .filter(|row| group.is_none() || row.group == *group);
+                let (rows, next_offset) = page(listed, *offset);
+                Outcome::Evidence { rows, next_offset }
             }
             Action::Preview { .. } | Action::Apply { .. } => return Ok(None),
         }))
@@ -727,27 +839,41 @@ fn waiting_reason(row: &TeamContributionRow, now: Timestamp) -> Option<Blocked> 
     }
 }
 
+/// The size of a finished change. None if nothing is left of it.
+fn counted(rows: usize) -> Option<u16> {
+    let rows = rows.min(usize::from(ASSISTANT_COOPERATION_ROWS));
+    u16::try_from(rows).ok().filter(|rows| *rows > 0)
+}
+
 /// One page and the offset of the next one, within the rows a section lists.
 fn page<'a, T: Clone + 'a>(
     rows: impl Iterator<Item = &'a T>,
     offset: u16,
 ) -> (Vec<T>, Option<u16>) {
+    page_of(rows, offset, ASSISTANT_COOPERATION_PAGE)
+}
+
+fn page_of<'a, T: Clone + 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    offset: u16,
+    size: usize,
+) -> (Vec<T>, Option<u16>) {
     let listed: Vec<&T> = rows.take(usize::from(ASSISTANT_COOPERATION_ROWS)).collect();
     let start = usize::from(offset).min(listed.len());
     let page: Vec<T> = listed[start..]
         .iter()
-        .take(ASSISTANT_COOPERATION_PAGE)
+        .take(size)
         .map(|row| (*row).clone())
         .collect();
     let end = start + page.len();
-    let next = (page.len() == ASSISTANT_COOPERATION_PAGE && end < listed.len())
+    let next = (page.len() == size && end < listed.len())
         .then(|| u16::try_from(end).ok())
         .flatten();
     (page, next)
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Decision {
+pub(super) enum Decision {
     /// The present revision, or None if the object does not exist.
     Conflict(Option<u64>),
     Protected,
@@ -836,7 +962,9 @@ fn decide(
             row.can_cancel
         }
         // Needs more than the listed rows, see `Visit::decide`.
-        Change::RequestContribution { .. } => false,
+        Change::RequestContribution { .. }
+        | Change::ProposeSteps { .. }
+        | Change::LinkEvidence { .. } => false,
     };
     Ok(if allowed {
         Decision::Ready
@@ -846,7 +974,7 @@ fn decide(
 }
 
 /// A request for work, as far as the teams and the ledger settle it.
-enum Asked {
+pub(super) enum Asked {
     Settled(Decision),
     /// The same request is stored already.
     Stored(Box<ContributionRequest>),
@@ -854,13 +982,13 @@ enum Asked {
     Open(Box<Assignment>),
 }
 
-struct Assignment {
-    request: ContributionRequest,
+pub(super) struct Assignment {
+    pub(super) request: ContributionRequest,
     limit: TeamLimit,
 }
 
 /// `issuer` is the assistant over which the request came.
-fn requested(
+pub(super) fn requested(
     book: &Book,
     views: &[TeamLedgerView],
     change: &Change,
@@ -872,6 +1000,7 @@ fn requested(
     };
     let protected = || Asked::Settled(Decision::Protected);
     let Change::RequestContribution {
+        request_id,
         group,
         grant,
         grant_revision,
@@ -884,7 +1013,10 @@ fn requested(
         .iter()
         .filter(|view| view.team_id == *group)
         .find_map(|view| {
-            let row = view.grants.iter().find(|row| row.id.to_string() == *grant)?;
+            let row = view
+                .grants
+                .iter()
+                .find(|row| row.id.to_string() == *grant)?;
             Some((view, &row.grant))
         });
     let Some((view, granted)) = named else {
@@ -940,6 +1072,9 @@ fn requested(
         && spec.deadline <= granted.expires_at
         && spec.deadline <= team.content.deadline
         && spec.dependencies.iter().all(known)
+        // An approval has to match the proposal as it is stored now.
+        && (!request_id.starts_with(PROPOSAL_PREFIX)
+            || planning::approvable(book, views, change))
         // An interrupted admission is counted among the rows already.
         && (slot.is_some() || limit.admits(&view.contributions, spec));
     if !allowed {
@@ -950,7 +1085,7 @@ fn requested(
 
 /// The stored form of a request under this grant. None if it names another
 /// kind, recipient or set of artifacts than the owner approved.
-fn assignment(granted: &PeerReadGrant, change: &Change) -> Option<ContributionRequest> {
+pub(super) fn assignment(granted: &PeerReadGrant, change: &Change) -> Option<ContributionRequest> {
     let Change::RequestContribution {
         request_id,
         grant_revision,
@@ -992,7 +1127,7 @@ fn assignment(granted: &PeerReadGrant, change: &Change) -> Option<ContributionRe
 }
 
 /// The one trusted project with this key.
-fn project_root(home: &Path, key: &str) -> Option<PathBuf> {
+pub(super) fn project_root(home: &Path, key: &str) -> Option<PathBuf> {
     let store = TrustStore::load(home).ok()?;
     let mut matching = store
         .records()
@@ -1050,9 +1185,9 @@ fn subject(book: &Book, change: &Change) -> Option<AssistantGroupContent> {
 
 /// Perform a decided group change. Ledgers and receipts are never touched.
 ///
-/// No proposal of a coordinator is stored yet, so none is invalidated. Later
-/// ones have to name the term they were made in, see `coordinator_since`.
-fn advance(book: &mut Book, change: &Change) -> Result<(), HostError> {
+/// Proposals stay stored as well. Those that do not fit the changed team any
+/// more are void, see `planning::holds`.
+pub(super) fn advance(book: &mut Book, change: &Change) -> Result<(), HostError> {
     let id = match change {
         Change::CreateGroup { id, content } => {
             book.groups.push(Team {
@@ -1088,18 +1223,19 @@ fn advance(book: &mut Book, change: &Change) -> Result<(), HostError> {
 
 /// One authenticated owner on this coordinator. The caller holds the current
 /// membership and epoch while it is used.
-struct Owner<'a> {
-    home: &'a Path,
+pub(super) struct Owner<'a> {
+    pub(super) home: &'a Path,
     remote_dir: &'a Path,
+    pub(super) profile: &'a str,
     identity: (u64, u64),
-    scope: &'a AssistantScope,
+    pub(super) scope: &'a AssistantScope,
     node: &'a NodeId,
     key: &'a [u8; 32],
-    epoch: NonZeroU64,
+    pub(super) epoch: NonZeroU64,
 }
 
 impl<'a> Owner<'a> {
-    fn local(
+    pub(super) fn local(
         home: &'a Path,
         target: &'a Target,
         record: &'a PersonalUiaRecord,
@@ -1108,6 +1244,7 @@ impl<'a> Owner<'a> {
         Ok(Self {
             home,
             remote_dir: target.remote_dir(),
+            profile: target.profile_name(),
             identity: target.directory_identity()?,
             scope: &record.instance.scope,
             node: &record.coordinator_node,
@@ -1116,11 +1253,11 @@ impl<'a> Owner<'a> {
         })
     }
 
-    fn root(&self, create: bool) -> Result<Option<(File, PathBuf)>, HostError> {
+    pub(super) fn root(&self, create: bool) -> Result<Option<(File, PathBuf)>, HostError> {
         owner_root(self.remote_dir, self.identity, self.scope, create).map_err(host_error)
     }
 
-    fn book(&self) -> Result<Book, HostError> {
+    pub(super) fn book(&self) -> Result<Book, HostError> {
         match self.root(false)? {
             Some((directory, _)) => read_book(&directory, self.scope),
             None => Ok(Book::empty(self.scope)),
@@ -1135,14 +1272,14 @@ impl<'a> Owner<'a> {
         Ok(remote)
     }
 
-    fn catalog(&self) -> Result<PersonalUiaCatalog, HostError> {
+    pub(super) fn catalog(&self) -> Result<PersonalUiaCatalog, HostError> {
         let state = open_team_directory(&self.remote()?, STORE)?;
         PersonalUiaCatalog::from_directory(open_team_directory(&state, "catalog")?)
     }
 
     /// The records of all members, or None if one is not a current assistant
     /// of this owner here. The catalog itself does not know its custody.
-    fn members(
+    pub(super) fn members(
         &self,
         content: &AssistantGroupContent,
     ) -> Result<Option<Vec<PersonalUiaRecord>>, HostError> {
@@ -1189,20 +1326,27 @@ impl<'a> Owner<'a> {
             .map_err(host_error)
     }
 
-    fn views(&self, now: Timestamp) -> Result<Vec<TeamLedgerView>, HostError> {
+    pub(super) fn views(&self, now: Timestamp) -> Result<Vec<TeamLedgerView>, HostError> {
         match self.ledger()? {
             Some(store) => store.ledgers(self.scope, now).map_err(host_error),
             None => Ok(Vec::new()),
         }
     }
 
-    fn rows(&self, book: &Book, now: Timestamp, writable: bool) -> Result<Rows, HostError> {
+    pub(super) fn rows(
+        &self,
+        book: &Book,
+        now: Timestamp,
+        writable: bool,
+    ) -> Result<Rows, HostError> {
         let views = self.views(now)?;
         let catalog = self.catalog()?;
-        Ok(Rows::build(book, &views, now, writable, &|row| {
+        let mut rows = Rows::build(book, &views, now, writable, &|row| {
             self.blocked(&catalog, row)
                 .or_else(|| waiting_reason(row, now))
-        }))
+        });
+        planning::fill(self, book, &views, now, &mut rows)?;
+        Ok(rows)
     }
 
     fn blocked(&self, catalog: &PersonalUiaCatalog, row: &TeamContributionRow) -> Option<Blocked> {
@@ -1404,7 +1548,7 @@ fn conflict(revision: Option<u64>) -> HostError {
     })
 }
 
-fn confirmed(given: Option<&str>, expected: ContentDigest) -> Result<bool, HostError> {
+pub(super) fn confirmed(given: Option<&str>, expected: ContentDigest) -> Result<bool, HostError> {
     match given {
         None => Ok(false),
         Some(code) if code == expected.to_string() => Ok(true),
@@ -1518,7 +1662,7 @@ pub(super) fn share(
     print(global, output)
 }
 
-fn open_target(
+pub(super) fn open_target(
     home: &Path,
     profile: &str,
     device: &DeviceId,
@@ -1535,12 +1679,12 @@ fn open_target(
     Ok(target)
 }
 
-fn print(global: &GlobalArgs, output: Value) -> Result<(), String> {
+pub(super) fn print(global: &GlobalArgs, output: Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(&text, output)
 }
 
-fn message(error: HostError) -> String {
+pub(super) fn message(error: HostError) -> String {
     match error {
         HostError::Denied(text) | HostError::Busy(text) | HostError::Storage(text) => text,
         other => other.to_string(),
@@ -1635,11 +1779,12 @@ fn release(home: &Path, target: &Target, args: &ShareArgs) -> Result<Value, Host
                 // The teams belong to the owner, not to the one assistant.
                 "disclosure": [
                     "teams", "members", "goals", "budgets", "grants", "contribution_states",
-                    "contribution_results",
+                    "contribution_results", "plan_steps", "step_evidence",
                 ],
                 "changes": if args.access == Access::Manage {
                     json!([
                         "teams", "revoke_grant", "stop_contribution", "request_contribution",
+                        "propose_steps", "link_evidence",
                     ])
                 } else {
                     json!([])
@@ -1880,6 +2025,7 @@ impl Visit<'_> {
         Owner {
             home: &self.source.home,
             remote_dir: &self.source.remote,
+            profile: &self.source.profile,
             identity: self.source.identity,
             scope: &instance.key.scope,
             node: &instance.coordinator.node,
@@ -1899,7 +2045,7 @@ impl Visit<'_> {
             return Err(HostError::Revoked);
         }
         digest(&(
-            "harw.team.cooperation.release/v1",
+            "harw.team.cooperation.release/v2",
             &self.source.profile,
             self.source.identity,
             identity(&self.source.directory)?,
@@ -1940,6 +2086,22 @@ impl Visit<'_> {
         now: Timestamp,
     ) -> Result<(Decision, Requested), HostError> {
         let nothing = Requested::default();
+        if matches!(
+            change,
+            Change::ProposeSteps { .. } | Change::LinkEvidence { .. }
+        ) {
+            // The team is asked for steps by its coordinator only.
+            let foreign = matches!(change, Change::ProposeSteps { group, .. }
+            if book.team(group).is_some_and(|team| {
+                team.content.coordinator != self.record.instance.instance_id
+            }));
+            let decision = if foreign {
+                Decision::Protected
+            } else {
+                planning::decide(owner, book, change, now)?
+            };
+            return Ok((decision, nothing));
+        }
         if !matches!(change, Change::RequestContribution { .. }) {
             return Ok((owner.decide(book, rows, change, now)?, nothing));
         }
@@ -2099,8 +2261,7 @@ impl Visit<'_> {
                             review: review(&share, change, until)?.to_hex().to_string(),
                             review_until: until,
                             shared: work.prepared.map_or_else(Vec::new, |work| work.shared),
-                            // No proposal is stored yet, see `advance`.
-                            invalidated: 0,
+                            invalidated: planning::invalidated(&locked.book, &rows, change),
                         },
                         Decision::Done => Outcome::Conflict {
                             current_revision: rows.revision(change),
@@ -2141,6 +2302,7 @@ impl Visit<'_> {
                                 started = Instant::now();
                                 now = Timestamp::now();
                                 rows = owner.rows(&locked.book, now, share.writable)?;
+                                rows.require_plan(change)?;
                                 if written {
                                     // Only now, so that the answer still shows
                                     // the first revision of new work.
@@ -2204,6 +2366,13 @@ impl Visit<'_> {
     ) -> Result<bool, HostError> {
         if let Some(work) = work {
             return self.submit(owner, work, live);
+        }
+        if matches!(
+            change,
+            Change::ProposeSteps { .. } | Change::LinkEvidence { .. }
+        ) {
+            let device = &self.member.device;
+            return planning::write(owner, locked, change, device, Timestamp::now(), live);
         }
         let (id, expected, team) = match change {
             Change::RevokeGrant { id, expected } => {
@@ -2359,7 +2528,7 @@ impl AssistantNotebookWitness for Witness {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{num::NonZeroU32, os::unix::fs::PermissionsExt as _};
 
     use clap::Parser as _;
@@ -2371,17 +2540,18 @@ mod tests {
 
     use super::*;
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    pub(in crate::personal_uia_team) type TestResult<T = ()> =
+        Result<T, Box<dyn std::error::Error>>;
 
-    fn at(second: i64) -> TestResult<Timestamp> {
+    pub(in crate::personal_uia_team) fn at(second: i64) -> TestResult<Timestamp> {
         Ok(Timestamp::from_second(second)?)
     }
 
-    fn revision(value: u64) -> TestResult<NonZeroU64> {
+    pub(in crate::personal_uia_team) fn revision(value: u64) -> TestResult<NonZeroU64> {
         Ok(NonZeroU64::new(value).ok_or("revision")?)
     }
 
-    fn scope() -> TestResult<AssistantScope> {
+    pub(in crate::personal_uia_team) fn scope() -> TestResult<AssistantScope> {
         Ok(AssistantScope {
             issuer: NodeId::try_from_str("owner")?,
             issuer_key_fingerprint: [1; 32],
@@ -2390,7 +2560,9 @@ mod tests {
         })
     }
 
-    fn content(coordinator: &str) -> TestResult<AssistantGroupContent> {
+    pub(in crate::personal_uia_team) fn content(
+        coordinator: &str,
+    ) -> TestResult<AssistantGroupContent> {
         Ok(serde_json::from_value(json!({
             "name": "Travel team",
             "members": [
@@ -2411,7 +2583,10 @@ mod tests {
         })
     }
 
-    fn update(expected: u64, content: AssistantGroupContent) -> Change {
+    pub(in crate::personal_uia_team) fn update(
+        expected: u64,
+        content: AssistantGroupContent,
+    ) -> Change {
         Change::UpdateGroup {
             id: "travel".into(),
             expected,
@@ -2419,7 +2594,10 @@ mod tests {
         }
     }
 
-    fn reassign(expected: u64, coordinator: &str) -> TestResult<Change> {
+    pub(in crate::personal_uia_team) fn reassign(
+        expected: u64,
+        coordinator: &str,
+    ) -> TestResult<Change> {
         Ok(Change::ReassignCoordinator {
             id: "travel".into(),
             expected,
@@ -2427,7 +2605,7 @@ mod tests {
         })
     }
 
-    fn archive(expected: u64) -> Change {
+    pub(in crate::personal_uia_team) fn archive(expected: u64) -> Change {
         Change::ArchiveGroup {
             id: "travel".into(),
             expected,
@@ -2485,7 +2663,10 @@ mod tests {
     }
 
     /// The grant of `grant`, for a review of one further artifact.
-    fn review_grant(occurrence: u64, expires_at: i64) -> TestResult<PeerReadGrant> {
+    pub(in crate::personal_uia_team) fn review_grant(
+        occurrence: u64,
+        expires_at: i64,
+    ) -> TestResult<PeerReadGrant> {
         Ok(PeerReadGrant {
             work: Some(WorkTerms {
                 kind: AssistantContributionKind::Review,
@@ -2530,7 +2711,11 @@ mod tests {
         Ok(row)
     }
 
-    fn settled(book: &Book, view: TeamLedgerView, change: &Change) -> TestResult<Decision> {
+    pub(in crate::personal_uia_team) fn settled(
+        book: &Book,
+        view: TeamLedgerView,
+        change: &Change,
+    ) -> TestResult<Decision> {
         let one = AssistantInstanceId::parse("one")?;
         Ok(match requested(book, &[view], change, &one, at(10)?) {
             Asked::Settled(decision) => decision,
@@ -2539,7 +2724,9 @@ mod tests {
         })
     }
 
-    fn grant_row(grant: PeerReadGrant) -> TestResult<TeamGrantRow> {
+    pub(in crate::personal_uia_team) fn grant_row(
+        grant: PeerReadGrant,
+    ) -> TestResult<TeamGrantRow> {
         let id = digest(&(&grant.team_id, grant.occurrence))?;
         Ok(TeamGrantRow { id, grant })
     }
@@ -2570,7 +2757,7 @@ mod tests {
         })
     }
 
-    fn view(
+    pub(in crate::personal_uia_team) fn view(
         team: &str,
         grants: Vec<TeamGrantRow>,
         contributions: Vec<TeamContributionRow>,
@@ -2755,7 +2942,12 @@ mod tests {
                 vec![grant_row(open.clone())?, grant_row(ended.clone())?],
                 vec![
                     work(&open, ContributionStatus::Admitted, 1, Some(5))?,
-                    work(&ended, ContributionStatus::Verified { evidence }, 3, Some(6))?,
+                    work(
+                        &ended,
+                        ContributionStatus::Verified { evidence },
+                        3,
+                        Some(6),
+                    )?,
                 ],
             )],
         )?;
@@ -2871,7 +3063,11 @@ mod tests {
         // The team allows 1000 tokens, and 800 of them are taken.
         let taken = (2..=3)
             .map(|index| {
-                requested_row(&review_grant(index, 500)?, &change, ContributionStatus::Pending)
+                requested_row(
+                    &review_grant(index, 500)?,
+                    &change,
+                    ContributionStatus::Pending,
+                )
             })
             .collect::<TestResult<Vec<_>>>()?;
         assert_eq!(
@@ -2998,15 +3194,17 @@ mod tests {
         let mut row = requested_row(&granted, &change, ContributionStatus::Admitted)?;
         assert_eq!(waiting_reason(&row, at(10)?), None);
         row.open_dependencies = true;
-        assert_eq!(
-            waiting_reason(&row, at(10)?),
-            Some(Blocked::DependencyOpen)
-        );
+        assert_eq!(waiting_reason(&row, at(10)?), Some(Blocked::DependencyOpen));
         assert_eq!(
             waiting_reason(&row, at(400)?),
             Some(Blocked::DeadlinePassed)
         );
-        let plain = work(&grant("travel", 1, 5)?, ContributionStatus::Admitted, 1, None)?;
+        let plain = work(
+            &grant("travel", 1, 5)?,
+            ContributionStatus::Admitted,
+            1,
+            None,
+        )?;
         assert_eq!(waiting_reason(&plain, at(10)?), None);
         Ok(())
     }
@@ -3207,7 +3405,12 @@ mod tests {
             digest: ContentDigest::of(b"route"),
             bytes: 3,
         };
-        let done = work(&grant, ContributionStatus::Verified { evidence }, 3, Some(6))?;
+        let done = work(
+            &grant,
+            ContributionStatus::Verified { evidence },
+            3,
+            Some(6),
+        )?;
         let rows = build(&book()?, &[view("travel", vec![], vec![done])])?;
         let action = Action::Receipt {
             contribution: rows.contributions[0].id.clone(),

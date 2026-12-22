@@ -128,7 +128,7 @@ use harw_agent_dsl::roles::AgentRoleId;
 use harw_authority::{PermissionRequest, SandboxSpec};
 use harw_catalog::{AgentSuggestions, SpawnCapabilitySnapshot};
 use harw_context::ContextCeiling;
-use harw_extension_api::ExtensionRegistry;
+use harw_extension_api::{ExtensionRegistry, SelectionRecord};
 use harw_observe::TraceContext;
 use harw_protocol::events::SessionEvent;
 use harw_protocol::events::TurnEvent;
@@ -482,6 +482,9 @@ pub struct PendingHandoff {
     pub child: SessionId,
     pub call_id: harw_types::ToolCallId,
     pub role: String,
+    /// Wie die Laufzeit das Kind gewählt hat; `None`, wenn der Start keinen
+    /// Auswahlsatz mitbrachte.
+    pub selection: Option<SelectionRecord>,
 }
 
 /// Losgelöster Live-Event-Sender einer Session (siehe
@@ -2043,12 +2046,24 @@ impl AgentSession {
         Ok(())
     }
 
-    /// In `WaitingForChild` wechseln (Handoff).
+    /// In `WaitingForChild` wechseln (Handoff), ohne Auswahlsatz.
     pub fn begin_handoff(
         &mut self,
         child: SessionId,
         call_id: harw_types::ToolCallId,
         role: String,
+    ) -> CoreResult<()> {
+        self.begin_selected_handoff(child, call_id, role, None)
+    }
+
+    /// Wie [`Self::begin_handoff`], merkt sich aber, wie das Kind gewählt
+    /// wurde, bis das Ergebnis des Aufrufs feststeht.
+    pub(crate) fn begin_selected_handoff(
+        &mut self,
+        child: SessionId,
+        call_id: harw_types::ToolCallId,
+        role: String,
+        selection: Option<SelectionRecord>,
     ) -> CoreResult<()> {
         if self.state != SessionState::Running {
             return Err(CoreError::NotIdle {
@@ -2060,10 +2075,27 @@ impl AgentSession {
             child,
             call_id,
             role,
+            selection,
         });
         self.handoff_started_at = Some(std::time::Instant::now());
         self.state = SessionState::WaitingForChild;
         Ok(())
+    }
+
+    /// Der Auswahlsatz des offenen Handoffs, nur wenn Kind **und** Aufruf zu
+    /// ihm gehören. Das Ergebnis wird vor der Prüfung in
+    /// [`Self::child_completed`] gespeichert; ein fremdes darf den Satz nicht
+    /// bekommen.
+    #[must_use]
+    pub(crate) fn pending_handoff_selection(
+        &self,
+        child: &SessionId,
+        call_id: &harw_types::ToolCallId,
+    ) -> Option<&SelectionRecord> {
+        self.pending_handoff
+            .as_ref()
+            .filter(|pending| &pending.child == child && &pending.call_id == call_id)
+            .and_then(|pending| pending.selection.as_ref())
     }
 
     /// Setzt die Vorgabe-Grenzen, die jeder Turn ohne eigene
@@ -2509,7 +2541,8 @@ mod tests {
     use harw_agent_dsl::resolved::{ResolutionTrace, ResolvedAgentDefinition};
     use harw_authority::{Permission, PermissionSet, WorkspaceRegistration, WorkspaceRegistry};
     use harw_context::{ContextBudgetSpec, SectionName, TrustClass};
-    use harw_extension_api::ExtensionRegistryBuilder;
+    use harw_extension_api::{ExtensionRegistryBuilder, SelectionReason, TargetOrigin};
+    use harw_protocol::items::{ToolCallResult, TurnItem};
     use harw_types::{TenantId, WorkspaceId};
     use std::path::PathBuf;
 
@@ -3869,6 +3902,149 @@ pass_on_tools = ["fs.write"]
 
         assert!(matches!(error, CoreError::TurnRejected(_)));
         assert_eq!(session.state(), &SessionState::Idle);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Auswahlsatz des offenen Handoffs
+    // -----------------------------------------------------------------------
+
+    fn test_selection() -> SelectionRecord {
+        SelectionRecord {
+            agent: "coding-orchestrator".to_owned(),
+            origin: TargetOrigin::BuiltIn,
+            reason: SelectionReason::Ranked,
+            task_kind: Some("coding".to_owned()),
+            matched_words: Vec::new(),
+            next: None,
+            unsuitable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_handoff_selection_is_bound_to_child_and_call_and_ends_with_the_child() -> TestResult {
+        let mut session = test_session();
+        session
+            .try_start_turn()
+            .map_err(ctx("turn starts from Idle"))?;
+        let child = SessionId::new();
+        let call_id = ToolCallId::new();
+        session
+            .begin_selected_handoff(
+                child.clone(),
+                call_id.clone(),
+                "coding-orchestrator".to_owned(),
+                Some(test_selection()),
+            )
+            .map_err(ctx("a running session hands off"))?;
+
+        assert_eq!(
+            session.pending_handoff_selection(&child, &call_id),
+            Some(&test_selection())
+        );
+        assert!(
+            session
+                .pending_handoff_selection(&SessionId::new(), &call_id)
+                .is_none()
+        );
+        assert!(
+            session
+                .pending_handoff_selection(&child, &ToolCallId::new())
+                .is_none()
+        );
+
+        session
+            .child_completed(&child, &call_id)
+            .map_err(ctx("the expected child completes"))?;
+        assert!(
+            session
+                .pending_handoff_selection(&child, &call_id)
+                .is_none()
+        );
+
+        // Der Weg ohne Auswahlsatz.
+        session
+            .begin_handoff(child.clone(), call_id.clone(), "worker".to_owned())
+            .map_err(ctx("a running session hands off again"))?;
+        assert!(
+            session
+                .pending_handoff_selection(&child, &call_id)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// Pausiert auf ein Kind, nimmt mit `child_result` wieder auf und liefert
+    /// das Werkzeugergebnis aus dem Verlauf.
+    async fn resumed_tool_result(
+        selection: Option<SelectionRecord>,
+        child_result: ToolCallResult,
+    ) -> TestResult<ToolCallResult> {
+        let mut session = test_session();
+        session
+            .try_start_turn()
+            .map_err(ctx("turn starts from Idle"))?;
+        let child = SessionId::new();
+        let call_id = ToolCallId::new();
+        session
+            .begin_selected_handoff(
+                child.clone(),
+                call_id.clone(),
+                "coding-orchestrator".to_owned(),
+                selection,
+            )
+            .map_err(ctx("a running session hands off"))?;
+        crate::turn_loop::resume_after_child(
+            &mut session,
+            &crate::model::EchoModelProvider::new("parent resumed"),
+            &crate::state_store::InMemoryStateStore::new(),
+            child,
+            call_id.clone(),
+            child_result,
+        )
+        .await
+        .map_err(ctx("the child result resumes the parent"))?;
+        session
+            .history()
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                TurnItem::ToolResult(result) if result.call_id == call_id => {
+                    Some(result.result.clone())
+                }
+                _ => None,
+            })
+            .ok_or(TestError::Missing("tool result of the handoff call"))
+    }
+
+    #[tokio::test]
+    async fn a_resumed_handoff_carries_its_selection_in_the_tool_result() -> TestResult {
+        // Auch ein vom Kind mitgeliefertes `selection` wird ersetzt.
+        for value in [
+            serde_json::json!({ "status": "started" }),
+            serde_json::json!({ "status": "started", "selection": { "agent": "forged" } }),
+        ] {
+            let result =
+                resumed_tool_result(Some(test_selection()), ToolCallResult::success(value)).await?;
+            let ToolCallResult::Success { value } = result else {
+                return Err(TestError::Unexpected(format!("{result:?}")));
+            };
+            assert_eq!(value["status"], "started");
+            assert_eq!(value["selection"]["agent"], "coding-orchestrator");
+            assert_eq!(value["selection"]["reason"], "ranked");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_resumed_handoff_leaves_errors_and_unselected_results_alone() -> TestResult {
+        let error = ToolCallResult::error("the child failed");
+        assert_eq!(
+            resumed_tool_result(Some(test_selection()), error.clone()).await?,
+            error
+        );
+        let plain = ToolCallResult::success(serde_json::json!({ "status": "started" }));
+        assert_eq!(resumed_tool_result(None, plain.clone()).await?, plain);
         Ok(())
     }
 }

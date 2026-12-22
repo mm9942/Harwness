@@ -327,6 +327,7 @@ impl OverviewSummary {
                 record_digest: Some(row.record_digest.clone()),
                 containment: None,
                 attribution: None,
+                origin: None,
             });
             view.assignments.push(AssignedIncident {
                 finding_id: row.finding_id,

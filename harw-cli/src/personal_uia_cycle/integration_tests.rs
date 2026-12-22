@@ -74,6 +74,8 @@ mod memory_corrections;
 mod notebook;
 #[path = "../personal_uia_capabilities/activity/control_tests.rs"]
 mod personal_driver_control;
+#[path = "../personal_uia_tasks/host_tests.rs"]
+mod personal_tasks;
 #[path = "prepare_for_device_tests.rs"]
 mod prepare_for_device;
 #[path = "../personal_uia_model/integration.rs"]

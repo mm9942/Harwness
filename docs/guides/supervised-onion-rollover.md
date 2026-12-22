@@ -75,7 +75,10 @@ order. Each has its own `scope`, `recipient_public_key_hex`,
   only. After the start, replace it with `retained_checkpoint`, the 32 bytes
   of the checkpoint that the controller logged for this peer. The start
   refuses a peer that cannot mount the current generation before it writes
-  anything. At generation one without an aborted attempt every peer can join.
+  anything. A peer can also join after rotations and aborted attempts, at the
+  exported `genesis` and `genesis_high_water`. Check both values on the peer
+  independently. Update harw on that peer first: an older version refuses a
+  role above generation one and would block the quorum.
 - **Rotate:** every required peer must stage within the same two minutes and
   keep its channel live until the decision. The old address stays until every
   peer has confirmed, unless you choose `retire`.

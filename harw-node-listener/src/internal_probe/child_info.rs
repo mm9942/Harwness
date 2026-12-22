@@ -293,6 +293,17 @@ impl Service {
         }
         if receipt_request {
             use SealedChildInfoReceiptOutcome::{Found, Pending, Rejected, Unavailable};
+            // A lookup reads the ledger and signs, but uses no message budget.
+            if let Err(limit) = self
+                .limits
+                .admit_receipt(admission.key_fingerprint(), Instant::now())
+            {
+                tracing::debug!(
+                    limit = limit.label(),
+                    "sealed child information receipt limited"
+                );
+                return child_info_reply(StatusCode::TOO_MANY_REQUESTS);
+            }
             let result = tokio::select! {
                 biased;
                 _ = admission.retired() => Unavailable,

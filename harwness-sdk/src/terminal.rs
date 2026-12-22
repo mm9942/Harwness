@@ -449,6 +449,10 @@ pub enum TerminalRefusal {
     NotFound,
     /// The PTY accepted no bytes from the submitted input block.
     Backpressure,
+    /// The chosen start folder is missing or was refused. Nothing was started.
+    DirectoryUnavailable,
+    /// The terminal service on the host needs an update. Nothing was started.
+    UpdateRequired,
 }
 
 impl TerminalRefusal {
@@ -461,6 +465,8 @@ impl TerminalRefusal {
             remote::Refusal::Stale => Self::Stale,
             remote::Refusal::NotFound => Self::NotFound,
             remote::Refusal::Backpressure => Self::Backpressure,
+            remote::Refusal::DirectoryUnavailable => Self::DirectoryUnavailable,
+            remote::Refusal::UpdateRequired => Self::UpdateRequired,
         }
     }
 }

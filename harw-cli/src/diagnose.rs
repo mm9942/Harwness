@@ -135,6 +135,15 @@ enum Action {
         seconds: u16,
         #[command(flatten)]
         options: CaptureOptions,
+        /// Eigene freigegebene Serversitzung, deren Zustand mit „i“ gelesen werden kann.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Beendet eine dauerhafte Freigabe eines Handys für dieses Gerät.
+    Withdraw {
+        /// Nummer der dauerhaften Freigabe aus „harw diagnose list“.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        grant: u64,
     },
     /// Am Server eine eigene Sitzung für das registrierte Erstellergerät öffnen.
     /// Die Freigabe endet beim Schließen, mit Strg+C oder automatisch.
@@ -276,14 +285,26 @@ fn budget_text(language: UiLanguage, max_events: u16, max_bytes: u32) -> String 
     )
 }
 
-fn terms_text(language: UiLanguage, terms: &GrantTerms) -> String {
-    let data = match terms.sensitivity {
-        DiagnosticSensitivity::Status => tr_for(
+/// `session` means that the grant covers a server session. Its inspection
+/// tells more than the events of a phone, which never answers one.
+fn terms_text(language: UiLanguage, terms: &GrantTerms, session: bool) -> String {
+    let data = match (terms.sensitivity, session) {
+        (DiagnosticSensitivity::Status, true) => tr_for(
+            language,
+            "personal.endpoint_data_session_status",
+            "states, current stage, model request, pending approval (kind and ID), agent and job counts, timing",
+        ),
+        (DiagnosticSensitivity::Progress, true) => tr_for(
+            language,
+            "personal.endpoint_data_session_progress",
+            "states, current stage, model request, pending approval (kind and ID), agent and job counts, timing and recorded progress stages",
+        ),
+        (DiagnosticSensitivity::Status, false) => tr_for(
             language,
             "personal.endpoint_data_status",
             "states and timing",
         ),
-        DiagnosticSensitivity::Progress => tr_for(
+        (DiagnosticSensitivity::Progress, false) => tr_for(
             language,
             "personal.endpoint_data_progress",
             "states, timing and progress stages",
@@ -324,6 +345,14 @@ fn no_subscribe(language: UiLanguage) -> &'static str {
         language,
         "personal.endpoint_no_subscribe",
         "This grant does not allow subscriptions.",
+    )
+}
+
+fn no_capture(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "personal.endpoint_no_capture",
+        "This grant does not allow recordings.",
     )
 }
 

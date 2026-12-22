@@ -111,8 +111,8 @@ impl JobStoreWorkLauncher {
 
     /// Erzeugt einen Launcher für das Profilverzeichnis `profile_dir`
     /// (`<home>/profiles/<aktives-profil>`); [`JobStore`] hängt selbst die
-    /// Komponente `jobs` an — dieselbe Wurzel, die `chat.rs`
-    /// (`active_profile_job_store_root`) verwendet.
+    /// Komponente `jobs` an — dieselbe Wurzel, die `chat.rs` für gewöhnliche
+    /// Projekte verwendet (`harw_runtime::job_store_root`).
     #[must_use]
     pub(crate) fn for_profile_dir(profile_dir: &Path) -> Self {
         Self::new(Arc::new(JobStore::new(profile_dir)))

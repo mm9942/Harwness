@@ -1,4 +1,6 @@
 //! Independent operator opt-in for receiving and for each outbound peer.
+//! Analysis and review for another gateway need an own `accept` entry for the
+//! assistant and the purpose. Without one they are declined.
 //! Keep raw locators and public keys in the pinned Internal configuration.
 use std::{
     collections::HashSet,
@@ -17,6 +19,7 @@ use harw_types::{ContentDigest, DeviceId, NodeId};
 use serde::Deserialize;
 
 use super::{ConfigPin, HubSign, MAX_PEERS, private_publisher_paths, read_settings};
+use crate::personal_uia_team::peer::Accept;
 use harw_protocol::internal_probe::{
     InternalDestination as Destination, InternalEndpoint as Endpoint,
 };
@@ -31,6 +34,9 @@ pub(super) struct Settings {
     receive: bool,
     #[serde(default)]
     destinations: Vec<Outbound>,
+    /// Never replaces an approved grant. It only limits what is accepted.
+    #[serde(default)]
+    accept: Vec<Accept>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +54,28 @@ pub(super) fn recipient(settings: &super::Settings) -> Result<Option<DeviceId>, 
 }
 
 pub(super) fn memory_recipient(settings: &super::Settings) -> Result<Option<DeviceId>, String> {
+    if settings
+        .memory
+        .as_ref()
+        .is_some_and(|policy| !policy.accept.is_empty())
+    {
+        return Err(UNAVAILABLE.into());
+    }
     validate(settings, settings.memory.as_ref())
+}
+
+/// The present limits for outside work, read again for each request so that a
+/// change applies at once.
+pub(crate) async fn peer_accept(device: &DeviceId) -> Result<Vec<Accept>, String> {
+    let path = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG").ok_or(UNAVAILABLE)?;
+    let (pin, settings) = read_settings(PathBuf::from(path)).await?;
+    if recipient(&settings)?.as_ref() != Some(device) || !pin.current() {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(settings
+        .peer_work
+        .map(|policy| policy.accept)
+        .unwrap_or_default())
 }
 
 fn validate(
@@ -60,6 +87,17 @@ fn validate(
     };
     let mut nodes = HashSet::new();
     if policy.destinations.len() > MAX_PEERS || (!policy.receive && policy.destinations.is_empty())
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    if policy.accept.len() > MAX_PEERS
+        || (!policy.receive && !policy.accept.is_empty())
+        || policy.accept.iter().enumerate().any(|(index, entry)| {
+            !entry.valid()
+                || policy.accept[..index].iter().any(|other| {
+                    other.assistant == entry.assistant && other.purpose == entry.purpose
+                })
+        })
     {
         return Err(UNAVAILABLE.into());
     }

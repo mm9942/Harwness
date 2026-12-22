@@ -3,8 +3,8 @@
 import { isToken } from "./assistant";
 import type { Schedule } from "./assistantNotebook";
 import {
-  inspectControls, matchesSchedule, permittedControl,
-  type Control, type Outreach, type ReminderSource, type Scheduling,
+  inspectAutomation, inspectControls, inspectReview, matchesAutomation, matchesSchedule, permittedAutomation, permittedControl,
+  type Automation, type AutomationDetails, type AutomationEntry, type Control, type Outreach, type ReminderSource, type Scheduling,
 } from "./assistantControls";
 
 export const rights = { read: "Lesen", inference: "Modellnutzung", outreach: "Kontaktaufnahme" };
@@ -23,7 +23,7 @@ export type Change =
   | { kind: "share_withdraw"; handle: string };
 
 export type ManagementCommand =
-  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" }
+  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "automation" }
   | { op: "scheduling"; note: string | null }
   | { op: "search"; query: string }
   | { op: "fact"; handle: string }
@@ -50,7 +50,8 @@ export const taskStates = {
   completed: "Erledigt", superseded: "Ersetzt", invalidated: "Ungültig",
 };
 
-type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string; effect?: SharedEffect };
+type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string;
+  details?: AutomationDetails; effect?: SharedEffect };
 type Lease = { valid_ms: number; writable: boolean; review?: Review };
 type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean; share?: boolean };
 export type SharedRight = "read" | "write";
@@ -92,10 +93,10 @@ export type SharedMemory = Lease & {
   assistants: { handle: string; instance: string; active: boolean; provider: string | null; model: string | null }[];
 };
 export type SharedDetail = Lease & { status: "shared_space"; space: SharedCounts; grants: SharedGrant[]; records: SharedRecord[] };
-export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | Planning | Learning | (Lease & (Scheduling | Outreach));
+export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
 export type Management = Current | {
   status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain";
-  revision?: string | null; replay?: boolean; scheduled?: Schedule;
+  revision?: string | null; replay?: boolean; scheduled?: Schedule; automation?: AutomationEntry;
 };
 
 function revision(value: unknown, zero = false) {
@@ -209,6 +210,7 @@ export function deviceRequired(action: Change) {
 
 function allowed(page: Current, change: Change) {
   if (page.status === "scheduling" || page.status === "outreach") return permittedControl(page, change);
+  if (page.status === "automation") return permittedAutomation(page, change);
   switch (change.kind) {
     case "learn":
       return page.status === "learning" && page.rows.some(row => row.handle === change.proposal) && flags(change.accept);
@@ -258,7 +260,8 @@ function allowed(page: Current, change: Change) {
 }
 
 export function readManagement(data: unknown, command: ManagementCommand, previous?: Management, note?: ReminderSource): Management {
-  const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string; effect?: SharedEffect };
+  const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string;
+    details?: AutomationDetails; effect?: SharedEffect };
   if (command.op === "apply" && (!previous || !("valid_ms" in previous)
     || !previous.review || previous.review.handle !== command.review
     || JSON.stringify(previous.review.change) !== JSON.stringify(command.change))) throw Error();
@@ -266,11 +269,12 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
     if (command.op !== "preview" || !previous || !("valid_ms" in previous) || previous.review
       // `writable` covers only private entries. The host decides about shared memory.
       || !previous.writable && !sharedChange(command.change) || !allowed(previous, command.change) || !lease(view.valid_ms) || view.valid_ms > previous.valid_ms
-      || (command.change.kind === "remind" ? !safeText(view.message, 4096, true) : view.message !== undefined)
+      || (previous.status === "automation" ? !inspectReview(view.details, view.message, previous, command.change)
+        : view.details !== undefined || (command.change.kind === "remind" ? !safeText(view.message, 4096, true) : view.message !== undefined))
       || !matchesEffect(view.effect, previous, command.change)
       || !isToken(view.review) || !isToken(view.fingerprint) || view.device !== deviceRequired(command.change)) throw Error();
     return { ...previous, valid_ms: view.valid_ms, review: { handle: view.review, change: command.change,
-      device: view.device, fingerprint: view.fingerprint, message: view.message, effect: view.effect } };
+      device: view.device, fingerprint: view.fingerprint, message: view.message, details: view.details, effect: view.effect } };
   }
   if (["conflict", "protected", "unavailable", "uncertain", "applied", "rejected", "unchanged"].includes(view.status)) {
     const terminal = view as Exclude<Management, Current>;
@@ -284,6 +288,11 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         if (!terminal.scheduled || terminal.revision !== terminal.scheduled.revision
           || !matchesSchedule(terminal.scheduled, command.change, previous)) throw Error();
         return { status: terminal.status, scheduled: terminal.scheduled, revision: terminal.revision };
+      }
+      if (previous?.status === "automation") {
+        if (!terminal.automation || terminal.revision !== terminal.automation.revision
+          || !matchesAutomation(terminal.automation, command.change, previous)) throw Error();
+        return { status: terminal.status, automation: terminal.automation, revision: terminal.revision };
       }
       if (previous?.status === "outreach" && BigInt(terminal.revision) !== BigInt(previous.revision) + 1n) throw Error();
     }
@@ -307,6 +316,9 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
     case "scheduling":
       if (view.note !== null && !revision(view.note.revision)) throw Error();
       inspectControls(view, command, previous, note);
+      break;
+    case "automation":
+      inspectAutomation(view, command, previous);
       break;
     case "learning":
       if (command.op !== "learning" || !bounded(view.rows, 16) || !revision(view.revision, true)

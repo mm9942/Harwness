@@ -2,7 +2,7 @@
 //! revisions and digests only. Never retain a note body or apply a draft on
 //! refresh. An uncertain write requires an explicit new read.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, ops::ControlFlow};
 
 use harw_tui::hosted::HostedConnector as _;
 use harw_web::assistant::NotebookCommand as Op;
@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 
+mod full;
 mod plan;
 mod suggestion;
 #[cfg(test)]
@@ -32,6 +33,9 @@ pub(super) struct Notebook {
     observation: Option<(Action, blake3::Hash)>,
     review: Option<Review>,
     suggested: Option<suggestion::Offer>,
+    /// Present only while the host answers with complete notes. It replaces
+    /// `next`, `observation` and `review` of the first version.
+    full: Option<full::State>,
 }
 
 struct Share {
@@ -91,19 +95,29 @@ impl Session {
             _ => None,
         };
         let mut book = std::mem::take(&mut self.notebook);
+        if !self.permissions.as_ref().is_some_and(|grant| {
+            [
+                Capability::Discover,
+                Capability::ReadConversation,
+                Capability::SendMessage,
+            ]
+            .iter()
+            .all(|cap| grant.capabilities.contains(cap))
+        }) {
+            return Ok(json!({"status":"unavailable"}));
+        }
+        // A fresh list tries complete notes first. All later steps stay with
+        // the version that answered it.
+        let operation = match self
+            .notebook_full(&mut book, operation, home, access)
+            .await?
+        {
+            ControlFlow::Break(data) => return Ok(data),
+            ControlFlow::Continue(operation) => operation,
+        };
         let Some(grant) = &self.permissions else {
             return Ok(json!({"status":"unavailable"}));
         };
-        if ![
-            Capability::Discover,
-            Capability::ReadConversation,
-            Capability::SendMessage,
-        ]
-        .iter()
-        .all(|cap| grant.capabilities.contains(cap))
-        {
-            return Ok(json!({"status":"unavailable"}));
-        }
         let Plan { action, step } =
             if matches!(operation, Op::Suggest { .. } | Op::ConfirmSuggestion { .. }) {
                 if self.chat.pending() {
@@ -242,7 +256,10 @@ impl Notebook {
         if row.handle != handle
             || row.protected
             || self.review.is_some()
-            || self.observation.is_none()
+            || self
+                .full
+                .as_ref()
+                .map_or(self.observation.is_none(), |full| !full.settled())
             || until <= Instant::now()
         {
             return Err(Failure::Review);

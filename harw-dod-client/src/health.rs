@@ -27,6 +27,11 @@
 //! family, capability, configured state, provenance, last poll, drops and a
 //! short history of health changes. Every value the sentinel does not know
 //! is absent.
+//!
+//! The additive `findings_export` object ([`FindingsExportCounters`]) counts
+//! the written, lost and failed rows of the findings file.
+//! [`HealthReport::findings_export`] is `None` when the sentinel runs no
+//! findings export or predates the object; that never means zero.
 
 use std::io::Read as _;
 use std::num::NonZeroU32;
@@ -278,6 +283,22 @@ pub struct IpcCounters {
     pub decode_errors_total: Option<u64>,
 }
 
+/// Counters of the sentinel's findings file since its start.
+///
+/// `None` in a field means the sentinel did not report it, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingsExportCounters {
+    /// Rows written to the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_total: Option<u64>,
+    /// Rows that took a sequence number but are not in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_total: Option<u64>,
+    /// Failed rows plus a failed open at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures_total: Option<u64>,
+}
+
 /// Outcome of the sentinel's Landlock self-restriction (PL-100 WP0.7).
 ///
 /// The default is [`Self::Unknown`]: a `landlock` object without an
@@ -418,6 +439,10 @@ pub struct HealthReport {
     /// Source coverage for sentinels that report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<SourceCoverage>,
+    /// Counters of the findings file; `None` when the sentinel runs no
+    /// findings export or predates the field, never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_export: Option<FindingsExportCounters>,
 }
 
 impl HealthReport {
@@ -856,6 +881,44 @@ mod tests {
         let json = serde_json::to_string(&report)?;
         let again: HealthReport = serde_json::from_str(&json)?;
         assert_eq!(again.ipc.and_then(|ipc| ipc.decode_errors_total), Some(4));
+        Ok(())
+    }
+
+    /// A missing findings export, an unreported counter and a real zero stay
+    /// three different things.
+    #[test]
+    fn findings_export_omission_is_distinct_from_a_reported_zero() -> TestResult {
+        let with = |object: &str| {
+            serde_json::from_str::<HealthReport>(&format!(
+                r#"{{"schema_version": 1, "written_at": "2026-10-28T10:00:00Z",
+                    "findings_export": {object}}}"#
+            ))
+        };
+        let full = with(r#"{"written_total": 12, "lost_total": 1, "failures_total": 2}"#)?;
+        assert_eq!(
+            full.findings_export,
+            Some(FindingsExportCounters {
+                written_total: Some(12),
+                lost_total: Some(1),
+                failures_total: Some(2),
+            })
+        );
+        let partial = with(r#"{"lost_total": 0}"#)?;
+        assert_eq!(
+            partial.findings_export,
+            Some(FindingsExportCounters {
+                written_total: None,
+                lost_total: Some(0),
+                failures_total: None,
+            })
+        );
+        assert_eq!(with("null")?.findings_export, None);
+        let older: HealthReport = serde_json::from_str(SAMPLE)?;
+        assert_eq!(older.findings_export, None);
+        for report in [full, partial, older] {
+            let again: HealthReport = serde_json::from_str(&serde_json::to_string(&report)?)?;
+            assert_eq!(again.findings_export, report.findings_export);
+        }
         Ok(())
     }
 

@@ -9,11 +9,12 @@ use harw_config::UiLanguage;
 use harw_protocol::endpoint::{
     CapturePurpose, CaptureState, DiagnosticOperation as Op, DiagnosticResult as Reply,
     DiagnosticViewer, EndpointDescriptor as Endpoint, EndpointDescriptorV2 as Detail,
-    EndpointFeature, EndpointKind, EndpointPresence, INVITATION_SECS,
+    EndpointFeature, EndpointKind, EndpointPresence, INVITATION_SECS, MAX_STANDING_ROWS,
+    StandingRow,
 };
 use harw_tui::{
     endpoint::{inspect_lines, observed_time, presence_label},
-    i18n::tr_for,
+    i18n::{tr_args_for, tr_for},
 };
 use harw_types::SessionId;
 use harwness_sdk::{
@@ -24,8 +25,8 @@ use serde_json::json;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::{
-    Action, CaptureOptions, DISABLED, budget_text, confirm, console, invitation, no_subscribe,
-    purpose_text, random_id, rights_text, terms_text,
+    Action, CaptureOptions, DISABLED, budget_text, confirm, console, invitation, no_capture,
+    no_subscribe, purpose_text, random_id, rights_text, terms_text,
 };
 use crate::{
     attach_cmd::hosted::{PinnedSource, discovery},
@@ -36,6 +37,10 @@ const LOST: &str = "Der Endpunkt ist nicht erreichbar. Erneut auflisten und Frei
 const CHANGED: &str = "Die Diagnosefreigabe fehlt oder hat sich geändert. Bitte erneut auflisten.";
 const UNSUPPORTED: &str =
     "Der Host unterstützt diesen Diagnosezugang nicht oder die Antwort ist ungültig.";
+const INVALID: &str = "Diese Aktion ist für die Freigabe oder Restdauer ungültig.";
+/// A phone renews the lease of a standing grant with every poll. An action
+/// for the whole lease would be refused if the last poll is seconds ago.
+const LEASE_SLACK_SECS: u16 = 20;
 
 fn message(error: SdkError) -> String {
     match error {
@@ -53,9 +58,7 @@ fn message(error: SdkError) -> String {
         SdkError::RemoteCall(Call::Protocol) | SdkError::Rollover(RolloverFailure::Unsupported) => {
             UNSUPPORTED
         }
-        SdkError::InvalidInput { .. } => {
-            "Diese Aktion ist für die Freigabe oder Restdauer ungültig."
-        }
+        SdkError::InvalidInput { .. } => INVALID,
         _ => CHANGED,
     }
     .into()
@@ -73,6 +76,35 @@ fn handle(binding: &str, viewer: &DiagnosticViewer, endpoint: &Endpoint) -> Resu
     ))
     .map_err(|_| DISABLED)?;
     Ok(blake3::hash(&identity).to_hex()[..32].to_owned())
+}
+
+/// Names a standing grant itself. Its target is left out, because it changes
+/// whenever the phone reconnects.
+fn standing_handle(
+    binding: &str,
+    viewer: &DiagnosticViewer,
+    grant: &StandingRow,
+) -> Result<String, String> {
+    let identity = serde_json::to_vec(&(
+        "harw.diagnostics.standing.v1",
+        binding,
+        viewer,
+        grant.id,
+        &grant.node,
+        &grant.device,
+        grant.domain,
+        grant.terms.rights.capture,
+    ))
+    .map_err(|_| DISABLED)?;
+    Ok(blake3::hash(&identity).to_hex()[..32].to_owned())
+}
+
+/// Only the exact target proves that a row belongs to a standing grant.
+fn held(grant: &StandingRow, endpoint: &Endpoint) -> bool {
+    grant.target.as_ref() == Some(&endpoint.target)
+        && endpoint.kind == EndpointKind::Android
+        && endpoint.domain == grant.domain
+        && endpoint.allow_capture == grant.terms.rights.capture
 }
 
 /// Whether a handle once named this grant. The rights of a status row are
@@ -93,6 +125,236 @@ struct Row {
     endpoint: Endpoint,
     /// Missing if the host does not report it.
     detail: Option<Detail>,
+    /// The standing grant behind this row, if there is one.
+    standing: Option<StandingRow>,
+}
+
+impl Row {
+    /// The duration for one action. The lease of a standing grant is renewed
+    /// anyway, so a longer wish is cut. A timed grant refuses it as before.
+    fn fitting(&self, wanted: u16) -> u16 {
+        if self.standing.is_none() {
+            return wanted;
+        }
+        let lease = self.endpoint.remaining_secs;
+        wanted.min(lease.saturating_sub(LEASE_SLACK_SECS).max(1))
+    }
+}
+
+/// A standing grant whose phone cannot be read now.
+struct Waiting {
+    handle: String,
+    grant: StandingRow,
+    /// The last observation of this phone, never a promise.
+    seen: Option<Detail>,
+}
+
+/// Everything this viewer may see at one time.
+struct Listing {
+    rows: Vec<Row>,
+    waiting: Vec<Waiting>,
+    truncated: bool,
+    /// The host has named all standing grants. Only then may a missing one be
+    /// interpreted.
+    standing_known: bool,
+}
+
+impl Listing {
+    fn holds(&self, id: u64) -> bool {
+        self.rows
+            .iter()
+            .filter_map(|row| row.standing.as_ref())
+            .chain(self.waiting.iter().map(|waiting| &waiting.grant))
+            .any(|grant| grant.id == id)
+    }
+}
+
+/// Assign the directory to the standing grants. `None` for the grants means
+/// that the host does not offer any.
+fn merge(
+    binding: &str,
+    viewer: &DiagnosticViewer,
+    grants: Option<Vec<StandingRow>>,
+    found: Vec<(Endpoint, Option<Detail>)>,
+    truncated: bool,
+) -> Result<Listing, String> {
+    // A full answer may lack further grants.
+    let standing_known = grants
+        .as_ref()
+        .is_some_and(|grants| grants.len() < MAX_STANDING_ROWS);
+    let mut open = grants
+        .unwrap_or_default()
+        .into_iter()
+        .map(|grant| {
+            let waiting = Waiting {
+                handle: standing_handle(binding, viewer, &grant)?,
+                grant,
+                seen: None,
+            };
+            Ok((waiting, false))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut rows = Vec::new();
+    for (endpoint, detail) in found {
+        let status = detail
+            .as_ref()
+            .filter(|detail| detail.presence != EndpointPresence::Reachable);
+        let (handle, standing) = if let Some(status) = status {
+            // An unreachable phone is shown with its grant, not once more.
+            let mut known = false;
+            for (waiting, _) in &mut open {
+                if waiting.grant.node != endpoint.target.node
+                    || status.device.as_ref() != Some(&waiting.grant.device)
+                {
+                    continue;
+                }
+                known = true;
+                if waiting
+                    .seen
+                    .as_ref()
+                    .is_none_or(|seen| seen.observed_at < status.observed_at)
+                {
+                    waiting.seen = Some(status.clone());
+                }
+            }
+            if known {
+                continue;
+            }
+            (None, None)
+        } else if let Some((waiting, connected)) = open
+            .iter_mut()
+            .find(|(waiting, _)| held(&waiting.grant, &endpoint))
+        {
+            *connected = true;
+            (Some(waiting.handle.clone()), Some(waiting.grant.clone()))
+        } else {
+            (Some(handle(binding, viewer, &endpoint)?), None)
+        };
+        rows.push(Row {
+            handle,
+            endpoint,
+            detail,
+            standing,
+        });
+    }
+    let waiting = open
+        .into_iter()
+        .filter_map(|(waiting, connected)| (!connected).then_some(waiting))
+        .collect();
+    Ok(Listing {
+        rows,
+        waiting,
+        truncated,
+        standing_known,
+    })
+}
+
+fn asleep_text(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "personal.standing_asleep",
+        "The phone does not answer. The app is probably asleep. The standing grant still applies. Open the app there and try again.",
+    )
+}
+
+/// Why a standing grant cannot be used now.
+fn waiting_text(language: UiLanguage, waiting: &Waiting) -> &'static str {
+    let seen = waiting.seen.as_ref().map(|detail| detail.presence);
+    match (seen, waiting.grant.target.is_some()) {
+        (Some(EndpointPresence::Offline), _) => tr_for(
+            language,
+            "personal.standing_offline",
+            "The phone is offline. The standing grant still applies. Open the app there and try again.",
+        ),
+        (Some(EndpointPresence::Suspended | EndpointPresence::Unknown), _) => asleep_text(language),
+        (Some(EndpointPresence::Starting | EndpointPresence::Reachable), _) | (None, true) => {
+            tr_for(
+                language,
+                "personal.standing_starting",
+                "The phone is just connecting. Try again in a few seconds.",
+            )
+        }
+        (None, false) => tr_for(
+            language,
+            "personal.standing_absent",
+            "The phone is not connected. It is offline or the app is asleep. The standing grant still applies. Open the app there and try again.",
+        ),
+    }
+}
+
+fn waiting_reason(language: UiLanguage, waiting: &Waiting) -> String {
+    let reason = waiting_text(language, waiting);
+    waiting.seen.as_ref().map_or_else(
+        || reason.into(),
+        |detail| format!("{reason}\n{}", observed(language, detail)),
+    )
+}
+
+/// Why the operation on `key` failed, as far as a new directory shows it.
+/// `prior` is the row which this same visit has used, `changed` tells that the
+/// host did not know the grant any more.
+fn explanation(
+    language: UiLanguage,
+    binding: &str,
+    viewer: &DiagnosticViewer,
+    key: &str,
+    prior: Option<&Row>,
+    changed: bool,
+    listing: &Listing,
+) -> Option<String> {
+    if let Some(waiting) = listing.waiting.iter().find(|row| row.handle == key) {
+        return Some(waiting_reason(language, waiting));
+    }
+    if let Some(row) = listing
+        .rows
+        .iter()
+        .find(|row| row.standing.is_some() && row.handle.as_deref() == Some(key))
+    {
+        // A silent phone stays listed until its heartbeat lapses.
+        let silent = prior.is_some_and(|prior| prior.endpoint.target == row.endpoint.target);
+        return Some(if silent {
+            asleep_text(language).into()
+        } else {
+            tr_for(
+                language,
+                "personal.standing_reconnected",
+                "The phone has reconnected. The interrupted action was not repeated. Run the command again.",
+            )
+            .into()
+        });
+    }
+    // The host forgets the list only when it restarts, which ends the visit.
+    if listing.standing_known
+        && prior
+            .and_then(|prior| prior.standing.as_ref())
+            .is_some_and(|grant| !listing.holds(grant.id))
+    {
+        return Some(
+            tr_for(
+                language,
+                "personal.standing_ended",
+                "The standing grant has ended. It was withdrawn, or the device no longer has access.",
+            )
+            .into(),
+        );
+    }
+    if let Some(detail) = listing
+        .rows
+        .iter()
+        .filter(|row| row.handle.is_none())
+        .find(|row| refers(binding, viewer, &row.endpoint, key))
+        .and_then(|row| row.detail.as_ref())
+    {
+        return Some(observed(language, detail));
+    }
+    (changed && prior.is_none() && listing.standing_known).then(|| {
+        tr_for(
+            language,
+            "personal.standing_missing",
+            "There is no grant with this ID. A standing grant keeps its ID. If it is missing, it was withdrawn or the phone has not connected since the server was restarted.",
+        )
+        .into()
+    })
 }
 
 /// What a capture is for and what it may record at most.
@@ -158,48 +420,107 @@ impl Client {
         })
     }
 
-    /// The directory with verified details, and whether rows are missing.
-    async fn rows(&self) -> Result<(Vec<Row>, bool), String> {
+    /// The standing grants this viewer holds. `None` means that the host does
+    /// not offer any.
+    async fn standing(&self) -> Result<Option<Vec<StandingRow>>, String> {
         discovery::verify(&self.source).await?;
+        let grants = match self.visit.standing_grants().await {
+            Ok(grants) => Some(grants),
+            Err(SdkError::RemoteCall(Call::NotFound)) => None,
+            Err(error) => return Err(message(error)),
+        };
+        discovery::verify(&self.source).await?;
+        Ok(grants)
+    }
+
+    /// The directory with verified details and all standing grants.
+    async fn rows(&self) -> Result<Listing, String> {
+        let grants = self.standing().await?;
         let listing = self.visit.listing().await.map_err(message)?;
         discovery::verify(&self.source).await?;
         let viewer = self.visit.viewer().ok_or(DISABLED)?;
-        let rows = listing
-            .rows
-            .into_iter()
-            .map(|(endpoint, detail)| {
-                let handle = detail
-                    .as_ref()
-                    .is_none_or(|detail| detail.presence == EndpointPresence::Reachable)
-                    .then(|| handle(&self.binding, viewer, &endpoint))
-                    .transpose()?;
-                Ok(Row {
-                    handle,
-                    endpoint,
-                    detail,
-                })
-            })
-            .collect::<Result<_, String>>()?;
-        Ok((rows, listing.truncated))
+        merge(
+            &self.binding,
+            viewer,
+            grants,
+            listing.rows,
+            listing.truncated,
+        )
     }
 
     /// After a lost or missing grant, look once whether the host still knows
     /// its status. The failed operation itself is never repeated.
-    async fn explain(&self, key: &str, error: String) -> String {
+    async fn explain(&self, key: &str, prior: Option<&Row>, error: String) -> String {
         if error != CHANGED && error != LOST {
             return error;
         }
-        let Ok((rows, _)) = self.rows().await else {
+        let Ok(listing) = self.rows().await else {
             return error;
         };
         let Some(viewer) = self.visit.viewer() else {
             return error;
         };
-        rows.iter()
-            .filter(|row| row.handle.is_none())
-            .find(|row| refers(&self.binding, viewer, &row.endpoint, key))
-            .and_then(|row| row.detail.as_ref())
-            .map_or(error, |detail| observed(self.language, detail))
+        explanation(
+            self.language,
+            &self.binding,
+            viewer,
+            key,
+            prior,
+            error == CHANGED,
+            &listing,
+        )
+        .unwrap_or(error)
+    }
+
+    /// End a standing grant from this device. Never repeated automatically.
+    async fn withdraw(&self, id: u64, printer: Printer) -> Result<(), String> {
+        if self.standing().await?.is_none() {
+            return Err(tr_for(
+                self.language,
+                "personal.standing_unsupported",
+                "This server does not offer standing grants.",
+            )
+            .into());
+        }
+        let number = id.to_string();
+        let say = |key, english| tr_args_for(self.language, key, english, &[("id", &number)]);
+        let unclear = || {
+            say(
+                "personal.standing_unclear",
+                "It is unclear whether standing grant {id} has ended. Repeat the command.",
+            )
+        };
+        let confirmed = match self.visit.withdraw_standing(id).await {
+            Ok(confirmed) => confirmed,
+            Err(SdkError::RemoteCall(Call::NotFound)) => {
+                return Err(say(
+                    "personal.standing_unknown_id",
+                    "The server does not know standing grant {id}. It has already ended, or the phone has not connected since the server was restarted.",
+                ));
+            }
+            Err(SdkError::RemoteCall(
+                Call::Transport | Call::Protocol | Call::AuthorityRevoked,
+            )) => return Err(unclear()),
+            Err(error) => return Err(message(error)),
+        };
+        discovery::verify(&self.source)
+            .await
+            .map_err(|_| unclear())?;
+        let text = if confirmed {
+            say(
+                "personal.standing_withdrawn",
+                "Standing grant {id} has ended. The phone has confirmed this.",
+            )
+        } else {
+            say(
+                "personal.standing_unconfirmed",
+                "Access through standing grant {id} has ended here. The phone has not stored this yet. Repeat the command while the phone is connected.",
+            )
+        };
+        printer.value(
+            &text,
+            json!({"grant":id, "ended":true, "confirmed":confirmed}),
+        )
     }
 
     /// The exact rights as the host states them. An older host reports none.
@@ -216,6 +537,14 @@ impl Client {
     /// The limits for a capture, never above those of the grant. `None` means
     /// that this host or endpoint cannot state any.
     async fn limits(&self, row: &Row, options: CaptureOptions) -> Result<Option<Limits>, String> {
+        // Without this, a missing right would look like a changed grant.
+        if row
+            .detail
+            .as_ref()
+            .is_some_and(|detail| !detail.rights.capture)
+        {
+            return Err(no_capture(self.language).into());
+        }
         if row.detail.as_ref().is_none_or(|detail| detail.protocol < 2) {
             return if options.stated() {
                 Err(UNSUPPORTED.into())
@@ -246,7 +575,7 @@ impl Client {
         let rights = match self.rights(row).await {
             Ok(rights) => rights,
             Err(error) => {
-                let reason = self.explain(key, error).await;
+                let reason = self.explain(key, Some(row), error).await;
                 eprintln!(
                     "{}: {reason}",
                     tr_for(self.language, "personal.endpoint_rights", "Rights")
@@ -264,13 +593,20 @@ impl Client {
         printer.value(&lines, value)
     }
 
+    /// The names are those of `rows`, so both accept the same handle.
     async fn directory(&self) -> Result<Vec<(String, Endpoint)>, String> {
-        discovery::verify(&self.source).await?;
+        let grants = self.standing().await?.unwrap_or_default();
         let rows = self.visit.directory().await.map_err(message)?;
         discovery::verify(&self.source).await?;
         let viewer = self.visit.viewer().ok_or(DISABLED)?;
         rows.into_iter()
-            .map(|endpoint| Ok((handle(&self.binding, viewer, &endpoint)?, endpoint)))
+            .map(|endpoint| {
+                let name = match grants.iter().find(|grant| held(grant, &endpoint)) {
+                    Some(grant) => standing_handle(&self.binding, viewer, grant)?,
+                    None => handle(&self.binding, viewer, &endpoint)?,
+                };
+                Ok((name, endpoint))
+            })
             .collect()
     }
 
@@ -286,10 +622,7 @@ impl Client {
         detail: Option<&Detail>,
         operation: Op,
     ) -> Result<Reply, String> {
-        let detailed = matches!(
-            operation,
-            Op::StartCaptureV2 { .. } | Op::InspectV2 { .. }
-        );
+        let detailed = matches!(operation, Op::StartCaptureV2 { .. } | Op::InspectV2 { .. });
         discovery::verify(&self.source).await?;
         let response = match detail.filter(|_| detailed) {
             Some(detail) => self.visit.query_v2(detail, operation).await,
@@ -309,7 +642,7 @@ impl Client {
         println!("Der Code gilt höchstens zwei Minuten. Strg+C bricht ab.");
         let deadline = Instant::now() + Duration::from_secs(INVITATION_SECS);
         loop {
-            let (rows, truncated) = tokio::select! {
+            let listing = tokio::select! {
                 _ = tokio::signal::ctrl_c() => return Ok(()),
                 _ = sleep_until(deadline) => return Err("Die Einladung ist abgelaufen.".into()),
                 rows = async {
@@ -317,14 +650,21 @@ impl Client {
                     self.rows().await
                 } => rows?,
             };
-            if rows.iter().any(|row| {
+            // A phone which reconnects under its standing grant has not
+            // accepted this invitation.
+            if listing.rows.iter().any(|row| {
                 row.endpoint.kind == EndpointKind::Android
                     && row.handle.is_some()
+                    && row.standing.is_none()
+                    && !listing
+                        .waiting
+                        .iter()
+                        .any(|waiting| waiting.grant.node == row.endpoint.target.node)
                     && !prior
                         .iter()
                         .any(|old| old.endpoint.target == row.endpoint.target)
             }) {
-                return list(&rows, truncated, self.language, printer);
+                return list(&listing, self.language, printer);
             }
         }
     }
@@ -481,15 +821,30 @@ fn identity(language: UiLanguage, detail: &Detail) -> String {
     )
 }
 
-fn list(
-    rows: &[Row],
-    truncated: bool,
-    language: UiLanguage,
-    printer: Printer,
-) -> Result<(), String> {
+fn standing_text(language: UiLanguage, grant: &StandingRow) -> String {
+    tr_args_for(
+        language,
+        "personal.standing_grant",
+        "Standing grant {id} since {time}",
+        &[
+            ("id", &grant.id.to_string()),
+            ("time", &observed_time(grant.since)),
+        ],
+    )
+}
+
+fn standing_value(grant: &StandingRow) -> serde_json::Value {
+    json!({
+        "id":grant.id, "since":grant.since, "terms":grant.terms,
+        "connected":grant.target.is_some(),
+    })
+}
+
+/// The directory as text lines and as one flat JSON entry per grant.
+fn entries(listing: &Listing, language: UiLanguage) -> (Vec<String>, Vec<serde_json::Value>) {
     let mut text = Vec::new();
     let mut json = Vec::new();
-    for row in rows {
+    for row in &listing.rows {
         let (endpoint, detail) = (&row.endpoint, row.detail.as_ref());
         let capture = match (&row.handle, endpoint.allow_capture) {
             (None, _) => "",
@@ -511,6 +866,9 @@ fn list(
                 text.push(format!("    {}", rights_text(language, detail.rights)));
             }
         }
+        if let Some(grant) = &row.standing {
+            text.push(format!("    {}", standing_text(language, grant)));
+        }
         // A missing value means that the host does not report it.
         json.push(json!({
             "device":row.handle, "node":endpoint.target.node, "kind":endpoint.kind,
@@ -521,12 +879,45 @@ fn list(
             "owner":detail.map(|d| &d.owner), "device_id":detail.and_then(|d| d.device.as_ref()),
             "protocol":detail.map(|d| d.protocol), "features":detail.map(|d| &d.features),
             "rights":detail.map(|d| d.rights),
+            "standing":row.standing.as_ref().map(standing_value),
         }));
     }
+    for waiting in &listing.waiting {
+        let (grant, seen) = (&waiting.grant, waiting.seen.as_ref());
+        text.push(format!(
+            "{}  {} · {:?} · {:?}",
+            waiting.handle,
+            grant.node.as_str().escape_default(),
+            EndpointKind::Android,
+            grant.domain
+        ));
+        text.push(format!("    {}", standing_text(language, grant)));
+        text.push(format!("    {}", waiting_text(language, waiting)));
+        if let Some(seen) = seen {
+            text.push(format!("    {}", observed(language, seen)));
+            text.push(format!("    {}", identity(language, seen)));
+        }
+        text.push(format!("    {}", terms_text(language, &grant.terms, false)));
+        // No right can be used now. The terms are those of the grant.
+        json.push(json!({
+            "device":waiting.handle, "node":grant.node, "kind":EndpointKind::Android,
+            "domain":grant.domain, "remaining_secs":null, "allow_capture":false,
+            "presence":seen.map(|d| d.presence), "observed_at":seen.map(|d| d.observed_at),
+            "tenant":seen.map(|d| &d.tenant), "issuer":seen.map(|d| &d.issuer),
+            "owner":seen.map(|d| &d.owner), "device_id":grant.device,
+            "protocol":seen.map(|d| d.protocol), "features":seen.map(|d| &d.features),
+            "rights":null, "standing":standing_value(grant),
+        }));
+    }
+    (text, json)
+}
+
+fn list(listing: &Listing, language: UiLanguage, printer: Printer) -> Result<(), String> {
+    let (mut text, json) = entries(listing, language);
     if text.is_empty() {
         text.push("Keine aktiven Diagnosefreigaben.".into());
     }
-    if truncated {
+    if listing.truncated {
         // The JSON form is a plain list, so the notice has its own stream.
         eprintln!(
             "{}",
@@ -602,7 +993,11 @@ pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
             remaining_secs,
         } => format!(
             "{} · {} · {remaining_secs} s",
-            terms_text(language, terms),
+            terms_text(
+                language,
+                terms,
+                features.contains(&EndpointFeature::Inspect),
+            ),
             support_text(language, *protocol, features)
         ),
         Reply::Unavailable => "Die Diagnose ist nicht mehr verfügbar.".into(),
@@ -636,11 +1031,15 @@ pub(super) async fn run(
     printer: Printer,
 ) -> Result<(), String> {
     let client = Client::connect(home, alias).await?;
-    let (rows, truncated) = client.rows().await?;
+    // By its number, because an unconfirmed withdrawal is not listed any more.
+    if let Action::Withdraw { grant } = action {
+        return client.withdraw(grant, printer).await;
+    }
+    let listing = client.rows().await?;
     let key = match &action {
-        Action::List => return list(&rows, truncated, client.language, printer),
-        Action::Invite => return client.invite(&rows, printer).await,
-        Action::Allow { .. } => return Err(DISABLED.into()),
+        Action::List => return list(&listing, client.language, printer),
+        Action::Invite => return client.invite(&listing.rows, printer).await,
+        Action::Allow { .. } | Action::Withdraw { .. } => return Err(DISABLED.into()),
         Action::Status(target)
         | Action::Logs { target, .. }
         | Action::Trace { target, .. }
@@ -649,12 +1048,21 @@ pub(super) async fn run(
         | Action::Session { target, .. }
         | Action::Tui { target, .. } => target.device.clone(),
     };
-    let result = match rows.iter().find(|row| row.handle.as_ref() == Some(&key)) {
+    let selected = listing
+        .rows
+        .iter()
+        .find(|row| row.handle.as_ref() == Some(&key));
+    let result = match selected {
         Some(row) => operate(&client, action, &key, row, printer).await,
-        None => Err(CHANGED.into()),
+        None => {
+            if let Some(waiting) = listing.waiting.iter().find(|row| row.handle == key) {
+                return Err(waiting_reason(client.language, waiting));
+            }
+            Err(CHANGED.into())
+        }
     };
     match result {
-        Err(error) => Err(client.explain(&key, error).await),
+        Err(error) => Err(client.explain(&key, selected, error).await),
         done => done,
     }
 }
@@ -682,12 +1090,16 @@ async fn operate(
         } => {
             let duration =
                 seconds.unwrap_or_else(|| endpoint.remaining_secs.saturating_sub(1).clamp(1, 60));
-            return client.follow(row, after, duration, printer).await;
+            return client
+                .follow(row, after, row.fitting(duration), printer)
+                .await;
         }
         Action::Trace {
             seconds, options, ..
         } => {
-            return client.trace(key, row, seconds, options, printer).await;
+            return client
+                .trace(key, row, row.fitting(seconds), options, printer)
+                .await;
         }
         Action::CaptureStatus { capture, .. } => Op::CaptureStatus { id: capture },
         Action::Stop { capture, .. } => Op::StopCapture { id: capture },
@@ -706,7 +1118,7 @@ async fn operate(
                 .transpose()
                 .map_err(|_| DISABLED)?;
             if session.is_some() && endpoint.kind != EndpointKind::Server {
-                return Err(CHANGED.into());
+                return Err(INVALID.into());
             }
             // Without the capture right the view still reads and follows.
             let limits = if endpoint.allow_capture || options.stated() {
@@ -715,9 +1127,12 @@ async fn operate(
                 None
             };
             let detail = row.detail.as_ref();
+            let seconds = row.fitting(seconds);
             return console::run(client, key, endpoint, detail, seconds, limits, session).await;
         }
-        Action::List | Action::Invite | Action::Allow { .. } => return Err(DISABLED.into()),
+        Action::List | Action::Invite | Action::Allow { .. } | Action::Withdraw { .. } => {
+            return Err(DISABLED.into());
+        }
     };
     let reply = client.ask(endpoint, row.detail.as_ref(), op).await?;
     show(&reply, client.language, printer)
@@ -729,10 +1144,282 @@ mod tests {
     use harw_protocol::{
         HostedState,
         endpoint::{
-            DiagnosticDomain, DiagnosticRights, EndpointRef, Observed, SessionInspect, SessionOwner,
+            DiagnosticDomain, DiagnosticRights, EndpointRef, Observed, SessionInspect,
+            SessionOwner, StandingGrant,
         },
     };
     use harw_types::{DeviceId, NodeId};
+
+    const ENGLISH: UiLanguage = UiLanguage::English;
+
+    fn viewer() -> Result<DiagnosticViewer, String> {
+        Ok(DiagnosticViewer {
+            tenant: harw_types::TenantId::try_from_str("tenant").map_err(|_| DISABLED)?,
+            device: DeviceId::try_from_str("laptop").map_err(|_| DISABLED)?,
+            node: NodeId::try_from_str("laptop-node").map_err(|_| DISABLED)?,
+            key_fingerprint: [1; 32],
+            membership_revision: 3,
+        })
+    }
+
+    /// The phone's lease after its connection number `epoch`.
+    fn target(epoch: u64) -> Result<EndpointRef, String> {
+        Ok(EndpointRef {
+            node: NodeId::try_from_str("phone").map_err(|_| DISABLED)?,
+            runtime_epoch: epoch,
+            grant_revision: 1,
+            route_epoch: 3,
+        })
+    }
+
+    fn standing(id: u64, epoch: Option<u64>) -> Result<StandingRow, String> {
+        Ok(StandingRow {
+            id,
+            node: NodeId::try_from_str("phone").map_err(|_| DISABLED)?,
+            device: DeviceId::try_from_str("phone-device").map_err(|_| DISABLED)?,
+            domain: DiagnosticDomain::Stream,
+            terms: StandingGrant::terms(true, true),
+            since: 5,
+            target: epoch.map(target).transpose()?,
+        })
+    }
+
+    fn phone(epoch: u64, presence: EndpointPresence) -> Result<Detail, String> {
+        let rights = if presence == EndpointPresence::Reachable {
+            StandingGrant::terms(true, true).rights
+        } else {
+            DiagnosticRights::default()
+        };
+        Ok(Detail {
+            target: target(epoch)?,
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Stream,
+            tenant: harw_types::TenantId::try_from_str("tenant").map_err(|_| DISABLED)?,
+            issuer: NodeId::try_from_str("server").map_err(|_| DISABLED)?,
+            owner: "owner".into(),
+            device: Some(DeviceId::try_from_str("phone-device").map_err(|_| DISABLED)?),
+            protocol: 2,
+            features: vec![EndpointFeature::Presence],
+            presence,
+            observed_at: epoch,
+            remaining_secs: 600,
+            rights,
+        })
+    }
+
+    fn merged(
+        grants: Option<Vec<StandingRow>>,
+        details: Vec<Detail>,
+        truncated: bool,
+    ) -> Result<Listing, String> {
+        let found = details
+            .into_iter()
+            .map(|detail| (detail.to_v1(), Some(detail)))
+            .collect();
+        merge("source", &viewer()?, grants, found, truncated)
+    }
+
+    #[test]
+    fn a_standing_handle_survives_every_reconnect() -> Result<(), String> {
+        let mut other = viewer()?;
+        let name = standing_handle("source", &other, &standing(7, Some(1))?)?;
+        for epoch in [None, Some(2)] {
+            assert_eq!(
+                standing_handle("source", &other, &standing(7, epoch)?)?,
+                name
+            );
+        }
+        assert_ne!(
+            standing_handle("source", &other, &standing(8, Some(1))?)?,
+            name
+        );
+        assert_ne!(
+            standing_handle("other", &other, &standing(7, Some(1))?)?,
+            name
+        );
+        other.membership_revision += 1;
+        assert_ne!(
+            standing_handle("source", &other, &standing(7, Some(1))?)?,
+            name
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_target_joins_a_row_with_its_standing_grant() -> Result<(), String> {
+        use EndpointPresence::{Offline, Reachable, Unknown};
+        let grant = standing(7, Some(2))?;
+        let name = standing_handle("source", &viewer()?, &grant)?;
+        let row = phone(2, Reachable)?;
+
+        // The status of an earlier connection is not listed separately.
+        let listing = merged(
+            Some(vec![grant.clone()]),
+            vec![row.clone(), phone(1, Offline)?],
+            false,
+        )?;
+        assert_eq!(listing.rows.len(), 1);
+        assert_eq!(listing.rows[0].handle.as_ref(), Some(&name));
+        assert_eq!(listing.rows[0].standing.as_ref(), Some(&grant));
+        assert!(listing.waiting.is_empty() && listing.standing_known && listing.holds(7));
+
+        // Another target or another right is a grant of its own.
+        let timed = handle("source", &viewer()?, &row.to_v1())?;
+        let mut narrower = grant.clone();
+        narrower.terms = StandingGrant::terms(false, true);
+        for other in [standing(7, Some(3))?, standing(7, None)?, narrower] {
+            let listing = merged(Some(vec![other]), vec![row.clone()], false)?;
+            assert_eq!(listing.rows[0].handle.as_ref(), Some(&timed));
+            assert!(listing.rows[0].standing.is_none());
+            assert_eq!(listing.waiting.len(), 1);
+        }
+        let older = merged(None, vec![row.clone()], false)?;
+        assert_eq!(older.rows[0].handle.as_ref(), Some(&timed));
+        assert!(!older.standing_known && older.waiting.is_empty());
+
+        // The latest status explains the grant. Others stay in the list.
+        let mut stranger = phone(1, Offline)?;
+        stranger.device = Some(DeviceId::try_from_str("tablet").map_err(|_| DISABLED)?);
+        let listing = merged(
+            Some(vec![standing(7, None)?]),
+            vec![phone(2, Unknown)?, phone(1, Offline)?, stranger],
+            true,
+        )?;
+        assert!(listing.truncated);
+        assert_eq!(listing.rows.len(), 1);
+        assert!(listing.rows[0].handle.is_none());
+        assert_eq!(listing.waiting[0].handle, name);
+        assert_eq!(
+            listing.waiting[0].seen.as_ref().map(|seen| seen.presence),
+            Some(Unknown)
+        );
+
+        // A cut directory still names the grant. A full list may lack one.
+        let cut = merged(Some(vec![grant]), Vec::new(), true)?;
+        assert_eq!(cut.waiting.len(), 1);
+        let full = (1..=MAX_STANDING_ROWS as u64)
+            .map(|id| standing(id, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(!merged(Some(full), Vec::new(), false)?.standing_known);
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_grant_says_why() -> Result<(), String> {
+        use EndpointPresence::{Offline, Starting, Suspended, Unknown};
+        for (presence, connected, expected) in [
+            (Some(Offline), None, "is offline."),
+            (Some(Suspended), None, "probably asleep"),
+            (Some(Unknown), Some(1), "probably asleep"),
+            (Some(Starting), Some(1), "just connecting"),
+            (None, Some(1), "just connecting"),
+            (None, None, "not connected"),
+        ] {
+            let seen = presence.map(|presence| phone(1, presence)).transpose()?;
+            let listing = merged(
+                Some(vec![standing(7, connected)?]),
+                seen.into_iter().collect(),
+                false,
+            )?;
+            let text = waiting_text(ENGLISH, &listing.waiting[0]);
+            assert!(text.contains(expected), "{presence:?}: {text}");
+            let reason = waiting_reason(ENGLISH, &listing.waiting[0]);
+            assert_eq!(reason.lines().count(), 1 + usize::from(presence.is_some()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_operation_names_the_state_of_its_standing_grant() -> Result<(), String> {
+        use EndpointPresence::{Offline, Reachable};
+        let viewer = viewer()?;
+        let key = standing_handle("source", &viewer, &standing(7, None)?)?;
+        let connected = |epoch| {
+            merged(
+                Some(vec![standing(7, Some(epoch))?]),
+                vec![phone(epoch, Reachable)?],
+                false,
+            )
+        };
+        let why = |prior: Option<&Row>, changed, listing: &Listing| {
+            explanation(ENGLISH, "source", &viewer, &key, prior, changed, listing)
+        };
+        let before = connected(1)?;
+        let prior = before.rows.first();
+        let expect = |text: Option<String>, part: &str| {
+            let text = text.ok_or("no explanation")?;
+            assert!(text.contains(part), "{text}");
+            Ok::<_, String>(())
+        };
+
+        let lost = merged(
+            Some(vec![standing(7, None)?]),
+            vec![phone(1, Offline)?],
+            false,
+        )?;
+        expect(why(prior, false, &lost), "is offline.")?;
+        expect(why(prior, true, &before), "probably asleep")?;
+        expect(why(prior, true, &connected(2)?), "has reconnected")?;
+        expect(why(None, true, &connected(2)?), "has reconnected")?;
+
+        // Only a visit which has seen the grant can tell that it ended.
+        let empty = merged(Some(Vec::new()), Vec::new(), false)?;
+        expect(why(prior, true, &empty), "has ended")?;
+        expect(why(None, true, &empty), "no grant with this ID")?;
+        assert_eq!(why(None, false, &empty), None);
+        let older = merged(None, Vec::new(), false)?;
+        assert_eq!(why(None, true, &older), None);
+        assert_eq!(why(prior, true, &older), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_standing_grant_cuts_a_long_action_to_its_lease() -> Result<(), String> {
+        let mut listing = merged(
+            Some(vec![standing(7, Some(1))?]),
+            vec![phone(1, EndpointPresence::Reachable)?],
+            false,
+        )?;
+        let row = listing.rows.first_mut().ok_or(DISABLED)?;
+        assert_eq!((row.fitting(600), row.fitting(60)), (580, 60));
+        row.endpoint.remaining_secs = 5;
+        assert_eq!(row.fitting(60), 1);
+        row.standing = None;
+        assert_eq!(row.fitting(600), 600);
+        Ok(())
+    }
+
+    #[test]
+    fn connected_and_waiting_grants_have_the_same_keys() -> Result<(), String> {
+        let keys = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .map(|entry| entry.keys().cloned().collect::<Vec<_>>())
+        };
+        let connected = merged(
+            Some(vec![standing(7, Some(1))?]),
+            vec![phone(1, EndpointPresence::Reachable)?],
+            false,
+        )?;
+        let (lines, reachable) = entries(&connected, ENGLISH);
+        assert!(lines.iter().any(|line| line.contains("Standing grant 7")));
+        assert_eq!(reachable[0]["standing"]["connected"], json!(true));
+        assert_eq!(reachable[0]["remaining_secs"], json!(600));
+
+        let waiting = merged(Some(vec![standing(7, None)?]), Vec::new(), false)?;
+        let (lines, absent) = entries(&waiting, ENGLISH);
+        assert!(lines.iter().any(|line| line.contains("not connected")));
+        assert_eq!(absent[0]["device"], reachable[0]["device"]);
+        assert_eq!(absent[0]["remaining_secs"], json!(null));
+        assert_eq!(absent[0]["allow_capture"], json!(false));
+        assert_eq!(absent[0]["standing"]["id"], json!(7));
+        assert_eq!(absent[0]["standing"]["connected"], json!(false));
+        assert_eq!(keys(&absent[0]), keys(&reachable[0]));
+
+        let timed = merged(None, vec![phone(1, EndpointPresence::Reachable)?], false)?;
+        assert_eq!(entries(&timed, ENGLISH).1[0]["standing"], json!(null));
+        Ok(())
+    }
 
     #[test]
     fn only_a_detailed_host_gets_the_full_inspection() -> Result<(), String> {

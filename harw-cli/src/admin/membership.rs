@@ -97,6 +97,20 @@ pub(crate) enum MembershipRow {
     OtherBinding,
 }
 
+/// One enrolled device with a pinned key and its issued membership, also when
+/// its role has ended. An administrative view, never authority.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) struct AccessMember {
+    pub(crate) record: DeviceRecord,
+    pub(crate) key_fingerprint: [u8; 32],
+    /// The role of the device has ended.
+    pub(crate) ended: bool,
+    pub(crate) member: Option<VerifiedUserMembership>,
+    /// Without a membership: a revoked row of this exact binding or an active
+    /// row of another binding, so that none can be issued now.
+    pub(crate) barred: bool,
+}
+
 fn registry_error() -> String {
     "Die Mitgliedschaftsdatei konnte nicht sicher gelesen oder geschrieben werden.".into()
 }
@@ -371,6 +385,109 @@ impl Registry {
             key_fingerprint: enrolled.fingerprint,
             issued_revision: row.issued_revision,
         })
+    }
+
+    /// Every unrevoked, unambiguous and pinned device, also with an ended role.
+    /// An administrative view for reviews. Unlike the lookups of live access it
+    /// is never evidence of a right.
+    ///
+    /// # Errors
+    /// `Busy` while the membership store is written, `Storage` when one of the
+    /// policy files cannot be read in full.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn access_members(&self) -> std::result::Result<Vec<AccessMember>, HostError> {
+        self.require_pinned_path().map_err(|_| member_storage())?;
+        let reader = self.read_lock()?;
+        let scan = DeviceRegistry::new(&self.path)
+            .scan_bounded(MAX_POLICY_BYTES)
+            .map_err(|_| member_storage())?;
+        if !scan.rejected.is_empty() {
+            return Err(member_storage());
+        }
+        let bindings = match &reader {
+            Some(_) => self.load().map_err(|_| member_storage())?.bindings,
+            None => Vec::new(),
+        };
+        let peers = crate::session_serve_remote::read_peer_pins(
+            &self.path.join(crate::session_listener::PEERS_FILE),
+        )
+        .map_err(|_| member_storage())?;
+        let pins = crate::session_listener::peer_key_fingerprints(&peers);
+        let mut members = Vec::new();
+        for record in scan.known() {
+            let rivals = scan
+                .known()
+                .filter(|other| other.node_id == record.node_id || other.device == record.device)
+                .count();
+            let safe = [
+                record.device.as_str(),
+                record.node_id.as_str(),
+                record.tenant.as_str(),
+            ]
+            .into_iter()
+            .all(safe_id);
+            let Some(key) = pins
+                .get(record.node_id.as_str())
+                .copied()
+                .filter(|key| *key != [0; 32] && rivals == 1 && safe && !record.revoked)
+            else {
+                continue;
+            };
+            let binding = DeviceBinding {
+                device: record.device.clone(),
+                node: record.node_id.clone(),
+                tenant: record.tenant.clone(),
+                fingerprint: key,
+            };
+            let member = bindings
+                .iter()
+                .find(|row| row.revoked_revision.is_none() && row.device == binding)
+                .map(|row| VerifiedUserMembership {
+                    user_id: row.user.clone(),
+                    tenant: binding.tenant.clone(),
+                    device: binding.device.clone(),
+                    node: binding.node.clone(),
+                    key_fingerprint: key,
+                    issued_revision: row.issued_revision,
+                });
+            let barred = member.is_none()
+                && bindings.iter().any(|row| {
+                    row.device == binding
+                        || (row.revoked_revision.is_none() && row.device.device == binding.device)
+                });
+            members.push(AccessMember {
+                record: record.clone(),
+                key_fingerprint: key,
+                ended: scan.expired.contains(record),
+                member,
+                barred,
+            });
+        }
+        Ok(members)
+    }
+
+    /// Count a reviewed device without a membership as belonging to `user_id`,
+    /// who already has one in the same tenant. Repeating it returns the same
+    /// membership. A revoked membership of this exact device stays refused.
+    ///
+    /// # Errors
+    /// Refuses another key than the reviewed one, an unknown user and any
+    /// other membership of this device.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn issue_same_owner(
+        &self,
+        device: &DeviceId,
+        expected_key_fingerprint: [u8; 32],
+        user_id: &str,
+    ) -> Result<VerifiedUserMembership> {
+        let expected = self.current_device(device)?;
+        if expected.fingerprint != expected_key_fingerprint {
+            return Err(policy_error());
+        }
+        // For an existing row `issue` answers with the revision of the whole
+        // store, so read the issued membership back.
+        self.issue(expected, Some(user_id.to_owned()))?;
+        self.owner_provisioning_membership(device)
     }
 
     /// Hold the writer lock for just these named recipients. The caller also
@@ -1219,6 +1336,93 @@ mod tests {
             Err(HostError::Revoked)
         ));
         assert_eq!(effects, 1);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn an_ended_role_keeps_its_membership_in_the_administrative_view() -> TestResult {
+        let (directory, registry, rival, enrolled, member) = issued_membership()?;
+        let view = || -> TestResult<AccessMember> {
+            let mut rows = registry.access_members().map_err(ctx("access view"))?;
+            assert_eq!(rows.len(), 1);
+            crate::test_support::some_or(rows.pop(), "access member")
+        };
+        let before = view()?;
+        assert!(!before.ended && !before.barred && before.member.as_ref() == Some(&member));
+        assert_eq!(before.key_fingerprint, enrolled.fingerprint);
+
+        let devices = DeviceRegistry::new(directory.path());
+        devices
+            .set_role_end(&enrolled.device, Some(1))
+            .map_err(ctx("end the role"))?;
+        assert!(
+            registry
+                .owner_provisioning_membership(&enrolled.device)
+                .is_err()
+        );
+        let ended = view()?;
+        assert!(ended.ended && ended.member.as_ref() == Some(&member));
+
+        rival
+            .revoke(&enrolled, &member.user_id)
+            .map_err(ctx("revoke membership"))?;
+        let revoked = view()?;
+        assert!(revoked.member.is_none() && revoked.barred);
+
+        devices
+            .mark_revoked(&enrolled.device)
+            .map_err(ctx("revoke device"))?;
+        assert!(
+            registry
+                .access_members()
+                .map_err(ctx("without the device"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_membership_of_the_same_owner_is_issued_once_for_the_reviewed_key() -> TestResult {
+        let (directory, registry, rival, enrolled, member) = issued_membership()?;
+        let second = DeviceRecord {
+            node_id: NodeId::try_from_str("tablet").map_err(ctx("second node"))?,
+            device: DeviceId::try_from_str("slate").map_err(ctx("second device"))?,
+            tenant: enrolled.tenant.clone(),
+            tier: PermissionTier::Observer,
+            revoked: false,
+            label: "second device".into(),
+            approve_optin: false,
+        };
+        DeviceRegistry::new(directory.path())
+            .enroll(&second)
+            .map_err(ctx("enroll second device"))?;
+        let key = [8; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let pins = directory.path().join(crate::session_listener::PEERS_FILE);
+        let mut text = std::fs::read_to_string(&pins).map_err(ctx("read pins"))?;
+        text.push_str(&format!("tablet | {}\n", hex(&key)));
+        std::fs::write(&pins, text).map_err(ctx("pin second device"))?;
+        let pin = *blake3::hash(&key).as_bytes();
+        let issue = |pin, user: &str| registry.issue_same_owner(&second.device, pin, user);
+
+        assert!(issue([9; 32], &member.user_id).is_err());
+        assert!(issue(pin, "u_20000000000000000000000000000000").is_err());
+        let first = issue(pin, &member.user_id).map_err(ctx("issue"))?;
+        assert_eq!(first.user_id, member.user_id);
+        assert!(first.issued_revision > member.issued_revision);
+        assert!(issue(pin, &member.user_id).map_err(ctx("issue again"))? == first);
+
+        let binding = DeviceBinding {
+            device: second.device.clone(),
+            node: second.node_id.clone(),
+            tenant: second.tenant.clone(),
+            fingerprint: pin,
+        };
+        rival
+            .revoke(&binding, &member.user_id)
+            .map_err(ctx("revoke"))?;
+        assert!(issue(pin, &member.user_id).is_err());
         Ok(())
     }
 }

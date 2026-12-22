@@ -658,7 +658,7 @@ Both are optional sentinel flags; the shipped unit enables both:
 | File | Flag | Written | Content |
 |---|---|---|---|
 | `/var/lib/harw-dod/export/findings.jsonl` | `--findings-export <abs path>` | appended per **reported** finding (repeats inside the dedup cooldown are not written); rotated at 16 MiB (`--findings-export-keep`) | one JSON object per line: `finding_id` (UUIDv4), `host`, `rule_id`, `severity`, `summary` (escaped, ≤ 512 bytes), `observed_at` (time of the triggering observation), `schema_version: 3`, an optional `scope` (cgroup path) plus `scope_obfuscated`, and the v3 fields `instance` (UUIDv4 per sentinel start), `seq` (from 1; a gap means a lost line), `kind`, `hardness`, `dedup_key`, `occurrences`, `first_seen`, `cgroup_kid?`, `record_digest?` (BLAKE3 of the spooled record) and `evidence_card?` (≤ 4 KiB: event counts, agreeing `uid`/`destination`/`path`/`process{pid,comm}`, all escaped) |
-| `/var/lib/harw-dod/export/health.json` | `--health-export <abs path>` (default: `health.json` next to the findings export) | replaced atomically (temporary file + rename) every poll cycle | `schema_version: 1`, `written_at`, `config_digest`, `profile` (both `null` on built-in defaults), `sensors[]` (`id`, `health` = `bound`/`retrying`/`degraded`, `degrade_reason?`, `last_ok_at?`, `readings_total`, `errors_total`), `ipc` (`probes_connected`, `events_total`, `dropped_total`, `peers_rejected_total`, `events_last_cycle`, `dropped_last_cycle`, `events_last_60s`, `dropped_last_60s`), `ring` (ring entries evicted before the rules saw them: `overflow_{samples,events}_{total,last_cycle,last_60s}`), `windows` (`last_cycle_ms`, `last_60s_ms`), `spool` (`null` without a spool; else `state` = `ok`/`degraded`, `degrade_reason`, cumulative and last-60-s counters), `landlock` (`outcome` = `fully_enforced`/`partially_enforced`/`not_enforced`/`failed`, `requested_abi`, `effective_abi` — the kernel's level, `null` without Landlock), `listener_history` (`state` = `ok`/`degraded`, `degrade_reason?`, `keys`, `primed`) |
+| `/var/lib/harw-dod/export/health.json` | `--health-export <abs path>` (default: `health.json` next to the findings export) | replaced atomically (temporary file + rename) every poll cycle | `schema_version: 1`, `written_at`, `config_digest`, `profile` (both `null` on built-in defaults), `sensors[]` (`id`, `health` = `bound`/`retrying`/`degraded`/`not_present`, `degrade_reason?`, `last_ok_at?`, `readings_total`, `errors_total`), `ipc` (`probes_connected`, `events_total`, `dropped_total`, `peers_rejected_total`, `events_last_cycle`, `dropped_last_cycle`, `events_last_60s`, `dropped_last_60s`), `ring` (ring entries evicted before the rules saw them: `overflow_{samples,events}_{total,last_cycle,last_60s}`), `windows` (`last_cycle_ms`, `last_60s_ms`), `spool` (`null` without a spool; else `state` = `ok`/`degraded`, `degrade_reason`, cumulative and last-60-s counters), `landlock` (`outcome` = `fully_enforced`/`partially_enforced`/`not_enforced`/`failed`, `requested_abi`, `effective_abi` — the kernel's level, `null` without Landlock), `listener_history` (`state` = `ok`/`degraded`, `degrade_reason?`, `keys`, `primed`) |
 
 Versions 2 and 3 of the findings line are additive: a line without
 `schema_version` is version 1, and every reader ignores unknown fields, so
@@ -666,6 +666,15 @@ old and new lines parse alike (roll out readers before the sentinel). The
 `health.json` additions keep `schema_version: 1`. Neither file contains raw
 events, configuration contents or secrets; the evidence card carries only
 escaped, bounded summaries.
+
+`not_present` means that this machine has no such hardware, for example no
+temperature sensor in a virtual machine. Only the thermal and GPU sensors can
+report it, and only after the sentinel listed the parent directory completely
+and found no matching device. It counts neither as an error nor as degraded,
+raises no finding, and is checked again every hour. `degrade_reason` is
+`virtual_machine` when DMI or the CPU flags prove one. A missing or unreadable
+directory, or a source that disappears while the sentinel runs, stays
+`degraded`.
 
 **Spool and dedup state** (not exports, owner-only, PL-100 WP0.4/WP0.12).
 With `--findings-export` the sentinel freezes one `FindingRecord` per
@@ -748,9 +757,12 @@ At the shipped level `--log info` the DoD services write to the journal:
 
 The lines name rules, reasons and counts, never the observed paths,
 destinations or command lines. Every reported finding is in
-`findings.jsonl`, and all counts are in the telemetry and in `health.json`.
-A quiet journal is not a sign of missing findings. Use `--log debug` only
-for a short diagnosis: it writes several lines per poll cycle and event.
+`findings.jsonl`, and the Sentinel's counts are in the telemetry and in
+`health.json`. The BPF probe's loss counts appear only in its log lines, where
+each line gives the sum since the previous one. The audit netlink probe's
+counts also appear only in its log lines, as totals since its start. A quiet
+journal is not a sign of missing findings. Use `--log debug` only for a short
+diagnosis: it writes several lines per poll cycle and event.
 
 The larger files the services write themselves have these limits:
 
@@ -765,10 +777,10 @@ The larger files the services write themselves have these limits:
 | `escalator-spool` (opt-in) | the same limits as `spool`, in addition to it |
 | Warden action ledger | no size limit. It grows with each action; its hash chain is checked at every start, so never truncate or rotate it by hand |
 
-**Journal limit per service.** Every shipped `.service` file sets
-`LogRateLimitIntervalSec=600` and `LogRateLimitBurst=300`: journald drops
-what a service writes beyond 300 lines in 10 minutes and notes how many
-lines it dropped. To change the limit, run
+**Journal limit per service.** Every service file under `deploy/systemd` sets
+`LogRateLimitIntervalSec=600` and `LogRateLimitBurst=300`: journald drops what
+a service writes beyond 300 lines in 10 minutes and notes how many lines it
+dropped. To change the limit, run
 `sudo systemctl edit harw-sentinel.service` and add:
 
 ```ini

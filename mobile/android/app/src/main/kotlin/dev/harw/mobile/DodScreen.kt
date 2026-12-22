@@ -672,7 +672,7 @@ private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?, sensors: D
         }
         if (sensors != null) {
             val label = if (sensors.truncated) R.string.dod_health_bound_partial else R.string.dod_health_bound
-            Text(stringResource(label, sensors.bound, sensors.reported), style = MaterialTheme.typography.labelLarge)
+            Text(stringResource(label, sensors.bound, sensors.reported - sensors.notPresent), style = MaterialTheme.typography.labelLarge)
         } else if (snapshot.health == "readable" && snapshot.healthStale == false) {
             Text(stringResource(R.string.dod_health_no_rows))
         }
@@ -1373,6 +1373,20 @@ private val MobileDodDefenseOutcome.label: Int get() = when (this) {
 
 @Composable
 private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean?, verified: Boolean, onFindings: (String) -> Unit) {
+    if (sensor.state == "not_present") {
+        val name = dodSensorFamilyLabel(sensor.detail?.family)?.let { stringResource(it) } ?: sensor.id
+        val text = if (sensor.reason == "virtual_machine") R.string.dod_sensor_not_present_virtual else R.string.dod_sensor_not_present
+        DodCard {
+            Text(stringResource(text, name), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (stale != false) {
+                Text(
+                    stringResource(if (stale == true) R.string.dod_health_stale else R.string.dod_health_age_unknown),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        return
+    }
     DodCard {
         DodHeading(sensor.id)
         val state = when (stale) {
@@ -1505,6 +1519,7 @@ private fun dodStatusLabel(value: String?): Int? = when (value) {
     "bound" -> R.string.dod_status_bound
     "retrying" -> R.string.dod_status_retrying
     "degraded" -> R.string.dod_status_degraded
+    "not_present" -> R.string.dod_status_not_present
     "available" -> R.string.dod_status_available
     "fresh" -> R.string.dod_status_fresh
     "not detected" -> R.string.dod_status_not_detected

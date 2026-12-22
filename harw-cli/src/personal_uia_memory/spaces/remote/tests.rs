@@ -297,3 +297,25 @@ fn only_shared_source_and_non_private_reader_can_activate_and_cli_rejects_partia
     }
     Ok(())
 }
+
+#[test]
+fn a_retired_source_lists_and_ends_every_release() -> TestResult {
+    let (source, _reader, offer, expiry) = fixture()?;
+    let ticket = issue(&source, &offer, &expiry, "allow")?;
+    let mut state = source.state()?;
+    let rows: Vec<_> = state
+        .remote
+        .releases()
+        .map(|(id, revision, end)| (id.clone(), revision, end))
+        .collect();
+    let expected = (
+        ticket.id()?.to_string(),
+        ticket.grant_revision,
+        ticket.expires_at,
+    );
+    assert_eq!(rows, [expected]);
+    state.remote.end_releases();
+    assert_eq!(state.remote.slots(), 0);
+    assert!(state.valid(&source.namespace()?));
+    Ok(())
+}

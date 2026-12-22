@@ -44,6 +44,7 @@ internal fun markFirstRunDone(context: Context) {
 @Composable
 internal fun FirstRunScreen(
     onConnect: () -> Unit,
+    onAssistant: () -> Unit,
     onProviders: () -> Unit,
     onLocalModels: () -> Unit,
     onSkip: () -> Unit,
@@ -66,6 +67,14 @@ internal fun FirstRunScreen(
             ) {
                 Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.onboarding_connect_action), textAlign = TextAlign.Center)
+                }
+            }
+            FirstRunOption(
+                title = stringResource(R.string.uia_landing_first_run_title),
+                detail = stringResource(R.string.uia_landing_first_run_detail),
+            ) {
+                OutlinedButton(onClick = onAssistant, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.uia_landing_first_run_action), textAlign = TextAlign.Center)
                 }
             }
             FirstRunOption(

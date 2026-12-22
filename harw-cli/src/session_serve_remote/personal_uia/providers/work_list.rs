@@ -1,6 +1,10 @@
 //! Serves the read-only `WorkList` review of the mounted instances. The host
 //! admits a review with the conversation right, so this provider additionally
-//! proves the right to observe activity before it reads any source.
+//! proves the right to observe activity before it reads any source. Work with
+//! other assistants needs the owner's own approving device on top of that.
+
+mod attribution;
+mod recorded;
 
 use std::{
     collections::HashMap, num::NonZeroU64, os::fd::AsFd as _, path::Path, sync::Arc, time::Instant,
@@ -25,6 +29,7 @@ use harw_session_host::{
 use harw_session_store::JobStore;
 use jiff::{SignedDuration, Timestamp};
 
+use self::recorded::Recorded;
 use super::{Mount, MountedInstance};
 use crate::{
     admin::membership::Registry,
@@ -200,7 +205,9 @@ impl Visit<'_> {
                 .map(|intake| intake.paused),
         };
         let opened = Timestamp::now();
-        let found = list::collect(&input, opened, attached)?;
+        let recorded = Recorded::read(self, opened, attached)?;
+        let mut found = list::collect(&input, opened, attached)?;
+        let facts = recorded.merge(&mut found);
         let presence = list::presence(
             &found.items,
             input.new_work_paused,
@@ -228,12 +235,13 @@ impl Visit<'_> {
             }
             Action::Detail { work } => {
                 let item = list::resolve(&found.items, work)?;
-                let detail = list::detail(&input, item, |device| {
+                let mut detail = list::detail(&input, item, |device| {
                     fleet
                         .membership
                         .owner_provisioning_membership(device)
                         .map_err(|_| HostError::NotFound)
                 })?;
+                self.attribute(&found.items, item, &facts, &mut detail)?;
                 Outcome::Detail {
                     detail: Box::new(detail),
                 }

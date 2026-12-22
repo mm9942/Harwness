@@ -50,6 +50,7 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     Command.Learning, Command.Memory, Command.Planning, Command.Next,
     Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask -> false
+    is Command.Automation -> step.changesSchedule()
     Command.SaveSuggestion, Command.ConfirmSchedule, Command.ConfirmOutreach, Command.ConfirmPlan, is Command.Decide, is Command.Create, is Command.Update,
     is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared -> true
@@ -204,6 +205,11 @@ internal fun PersonalUiaOwnerReviews(
             }
         }) { Text(stringResource(title)) }
     }
+    PersonalUiaOwnerTeams(
+        access, entry, name, coordinator, current,
+        idle = { idle() && active == null },
+        canChange = canChange, onProtect = onProtect, onRetire = onRetire,
+    )
     val window = active ?: return
     if (!current()) return
     val page = window.page
@@ -351,6 +357,7 @@ private fun OwnerResults(result: Outcome?, actions: OwnerActions) {
             Text(stringResource(R.string.owner_applied, result.row.revision.toString()))
             ScheduleSummary(result.row)
         }
+        is Outcome.Automation -> AutomationView(result.view, actions)
         is Outcome.Proposals -> LearningProposals(result, actions)
         is Outcome.Learned -> LearningDecision(result)
         is Outcome.Plan -> PlanningView(result, actions)

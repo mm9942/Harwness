@@ -1,9 +1,14 @@
 //! Owner-controlled policy and read-only assessment for proactive conversation.
 
-use std::{io::Read, path::Path};
+use std::{
+    io::Read,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use harw_config::{ConfigSaveOutcome, ConfigWriter};
 use harw_fsutil::{OpenMode, ensure_private_regular, open_nofollow};
+use harw_home::ResolvedHomeContext;
 use harw_macros::operation;
 use harw_operations::{FromRawArgs, OpContext, OpError, OpOutput};
 use harw_types::{ContentDigest, IngressSurface, PermissionTier, Principal, PrincipalKind};
@@ -33,6 +38,8 @@ pub enum ContactMode {
 #[serde(default, deny_unknown_fields)]
 pub struct ContactPolicy {
     pub mode: ContactMode,
+    /// Share results of the assistant's own research without a request.
+    pub research_initiative: bool,
     pub scope: Option<ContactScope>,
     pub allowed_topics: Vec<String>,
     pub muted_topics: Vec<String>,
@@ -45,6 +52,7 @@ impl Default for ContactPolicy {
     fn default() -> Self {
         Self {
             mode: ContactMode::Off,
+            research_initiative: false,
             scope: None,
             allowed_topics: Vec::new(),
             muted_topics: Vec::new(),
@@ -121,6 +129,85 @@ impl ContactPolicy {
             .map(QuietHours::timezone)
             .transpose()
     }
+
+    /// Evaluate only. The caller has verified the owner, the instance and the
+    /// evidence, and serializes any admission with policy/history updates.
+    #[must_use]
+    pub fn assess(
+        &self,
+        revision: u32,
+        candidate: &ContactCandidate,
+        ctx: &ContactContext<'_>,
+    ) -> ContactDecision {
+        use ContactDecision::*;
+
+        if self.mode == ContactMode::Off {
+            return Disabled;
+        }
+        if self.scope.as_ref() != Some(ctx.scope)
+            || &candidate.scope != ctx.scope
+            || revision != candidate.revision
+            || ctx.current_definition != candidate.definition
+        {
+            return StaleScopeOrPolicy;
+        }
+        if !valid_id(&candidate.topic)
+            || candidate.causal_depth > 1
+            || candidate.proposed_at > ctx.now
+            || candidate.not_before < candidate.proposed_at
+            || candidate.expires_at <= candidate.not_before
+            || candidate.expires_at.as_second() - candidate.proposed_at.as_second()
+                > MAX_CANDIDATE_AGE_SECONDS
+        {
+            return InvalidCandidate;
+        }
+        if ctx.authorized_source != Some(candidate.source)
+            || !ctx.source_is_low_risk
+            || ctx.follows_outgoing_contact
+            || !match candidate.kind {
+                ContactKind::AgreedFollowUp => ctx.agreed_follow_up,
+                ContactKind::PersonalConversation => self.mode == ContactMode::Personal,
+                // The mode is not Off here.
+                ContactKind::ResearchFinding => self.research_initiative,
+            }
+        {
+            return SourceNotAuthorized;
+        }
+        if !self.allowed_topics.contains(&candidate.topic)
+            || self.muted_topics.contains(&candidate.topic)
+        {
+            return ExcludedTopic;
+        }
+        if ctx.now >= candidate.expires_at {
+            return Expired;
+        }
+        if ctx.seen_dedup_key == Some(candidate.dedup_key) {
+            return Duplicate;
+        }
+        if ctx.unanswered {
+            return Unanswered;
+        }
+        if self.pause_until.is_some_and(|until| ctx.now < until) {
+            return Paused;
+        }
+        if ctx.now < candidate.not_before {
+            return TooEarly;
+        }
+        let Ok(timezone) = self.validate() else {
+            return Disabled;
+        };
+        if let Some((quiet_hours, timezone)) = self.quiet_hours.as_ref().zip(timezone)
+            && quiet_hours.contains(ctx.now, timezone)
+        {
+            return QuietHours;
+        }
+        if ctx.last_contact_at.is_some_and(|last| {
+            ctx.now.as_second() - last.as_second() < i64::from(self.min_interval_seconds)
+        }) {
+            return Cooldown;
+        }
+        Eligible
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -128,6 +215,7 @@ impl ContactPolicy {
 pub enum ContactKind {
     AgreedFollowUp,
     PersonalConversation,
+    ResearchFinding,
 }
 
 /// A bounded proposal carrying an evidence identifier and an exact policy
@@ -170,7 +258,6 @@ pub enum ContactDecision {
 /// the exact owner and instance. Silence blocks future unsolicited contact.
 pub struct ContactContext<'a> {
     pub scope: &'a ContactScope,
-    pub principal: &'a Principal,
     pub current_definition: ContentDigest,
     pub authorized_source: Option<ContentDigest>,
     pub source_is_low_risk: bool,
@@ -192,82 +279,26 @@ pub struct ContactSettings {
 }
 
 impl ContactSettings {
-    /// Evaluate only. The caller must independently verify current scope and
-    /// evidence and serialize any future admission with policy/history updates.
+    /// Evaluate the policy of this file for its owner and profile only. The
+    /// caller must independently verify current scope and evidence and serialize
+    /// any future admission with policy/history updates.
     #[must_use]
     pub fn assess(
         &self,
         candidate: &ContactCandidate,
+        principal: &Principal,
         ctx: &ContactContext<'_>,
     ) -> ContactDecision {
-        use ContactDecision::*;
-
         if self.policy.mode == ContactMode::Off {
-            return Disabled;
+            return ContactDecision::Disabled;
         }
-        if !is_profile_owner(ctx.principal)
-            || self.owner.as_deref() != Some(ctx.principal.id())
+        if !is_profile_owner(principal)
+            || self.owner.as_deref() != Some(principal.id())
             || self.profile_binding != Some(candidate.profile_binding)
-            || self.policy.scope.as_ref() != Some(ctx.scope)
-            || &candidate.scope != ctx.scope
-            || self.revision != candidate.revision
-            || ctx.current_definition != candidate.definition
         {
-            return StaleScopeOrPolicy;
+            return ContactDecision::StaleScopeOrPolicy;
         }
-        if !valid_id(&candidate.topic)
-            || candidate.causal_depth > 1
-            || candidate.proposed_at > ctx.now
-            || candidate.not_before < candidate.proposed_at
-            || candidate.expires_at <= candidate.not_before
-            || candidate.expires_at.as_second() - candidate.proposed_at.as_second()
-                > MAX_CANDIDATE_AGE_SECONDS
-        {
-            return InvalidCandidate;
-        }
-        if ctx.authorized_source != Some(candidate.source)
-            || !ctx.source_is_low_risk
-            || ctx.follows_outgoing_contact
-            || (candidate.kind == ContactKind::AgreedFollowUp && !ctx.agreed_follow_up)
-            || (self.policy.mode == ContactMode::FollowUps
-                && candidate.kind != ContactKind::AgreedFollowUp)
-        {
-            return SourceNotAuthorized;
-        }
-        if !self.policy.allowed_topics.contains(&candidate.topic)
-            || self.policy.muted_topics.contains(&candidate.topic)
-        {
-            return ExcludedTopic;
-        }
-        if ctx.now >= candidate.expires_at {
-            return Expired;
-        }
-        if ctx.seen_dedup_key == Some(candidate.dedup_key) {
-            return Duplicate;
-        }
-        if ctx.unanswered {
-            return Unanswered;
-        }
-        if self.policy.pause_until.is_some_and(|until| ctx.now < until) {
-            return Paused;
-        }
-        if ctx.now < candidate.not_before {
-            return TooEarly;
-        }
-        let Ok(timezone) = self.policy.validate() else {
-            return Disabled;
-        };
-        if let Some((quiet_hours, timezone)) = self.policy.quiet_hours.as_ref().zip(timezone)
-            && quiet_hours.contains(ctx.now, timezone)
-        {
-            return QuietHours;
-        }
-        if ctx.last_contact_at.is_some_and(|last| {
-            ctx.now.as_second() - last.as_second() < i64::from(self.policy.min_interval_seconds)
-        }) {
-            return Cooldown;
-        }
-        Eligible
+        self.policy.assess(self.revision, candidate, ctx)
     }
 
     #[must_use]
@@ -336,7 +367,7 @@ fn parse_settings(doc: &str, profile_dir: &Path) -> Result<ContactSettings, OpEr
 
 /// Read the exact bound profile policy. A missing policy is Off. Invalid or
 /// inaccessible policy is an error and should suppress contact.
-pub fn load(profile: &harw_home::ResolvedHomeContext) -> Result<ContactSettings, OpError> {
+pub fn load(profile: &ResolvedHomeContext) -> Result<ContactSettings, OpError> {
     read_profile(&profile.profile_dir)
 }
 
@@ -419,8 +450,138 @@ impl FromRawArgs for ProactiveArgs {
 
 fn usage() -> OpError {
     OpError::InvalidArguments(
-        "/proactive show | set <revision> <policy-json> | off <revision>".to_owned(),
+        "/proactive show | set <revision> [--confirm <token>] <policy-json> | off [<revision>]"
+            .to_owned(),
     )
+}
+
+/// Contact policy of the assistant that this profile hosts.
+#[derive(Clone, Debug, Serialize)]
+pub struct AssistantContact {
+    pub instance: String,
+    pub revision: u64,
+    pub policy: ContactPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub enum AssistantContactSave {
+    Applied(AssistantContact),
+    /// Nothing was saved. More contact needs this confirmation.
+    Preview {
+        contact: AssistantContact,
+        confirmation: String,
+    },
+}
+
+/// The policy that the hosted assistant really follows. `Ok(None)` means that
+/// the profile hosts no assistant. An error ends the command and never falls
+/// back to the policy file, which nobody follows then.
+pub trait AssistantContactStore: Send + Sync {
+    fn show(&self, profile: &ResolvedHomeContext) -> Result<Option<AssistantContact>, String>;
+
+    fn set(
+        &self,
+        profile: &ResolvedHomeContext,
+        expected: u64,
+        policy: ContactPolicy,
+        confirmation: Option<&str>,
+    ) -> Result<Option<AssistantContactSave>, String>;
+
+    /// Needs no revision, because stopping can only reduce contact.
+    fn off(&self, profile: &ResolvedHomeContext) -> Result<Option<AssistantContact>, String>;
+}
+
+static ASSISTANT: OnceLock<Arc<dyn AssistantContactStore>> = OnceLock::new();
+
+/// Let `/proactive` use the assistant of the bound profile. The first store of
+/// the process stays.
+pub fn install_assistant_policy(store: Arc<dyn AssistantContactStore>) {
+    let _ = ASSISTANT.set(store);
+}
+
+fn parse_policy(tokens: &[&str]) -> Result<ContactPolicy, OpError> {
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .map(|token| token.len().saturating_add(1))
+            .try_fold(0usize, usize::checked_add)
+            .is_none_or(|size| size > MAX_POLICY_BYTES)
+    {
+        return Err(usage());
+    }
+    serde_json::from_str(&tokens.join(" ")).map_err(|_| usage())
+}
+
+/// `Ok(None)` when the profile hosts no assistant.
+fn assistant_command(
+    store: &dyn AssistantContactStore,
+    profile: &ResolvedHomeContext,
+    tokens: &[&str],
+) -> Result<Option<OpOutput>, OpError> {
+    let (contact, state) = match tokens {
+        [] | ["show"] => (store.show(profile), "current"),
+        ["off"] => (store.off(profile), "applied"),
+        ["off", revision] => {
+            revision.parse::<u64>().map_err(|_| usage())?;
+            (store.off(profile), "applied")
+        }
+        ["set", revision, "--confirm", token, policy @ ..] => {
+            return assistant_set(store, profile, revision, Some(*token), policy);
+        }
+        ["set", revision, policy @ ..] => {
+            return assistant_set(store, profile, revision, None, policy);
+        }
+        _ => return Err(usage()),
+    };
+    let Some(contact) = contact.map_err(OpError::Execution)? else {
+        return Ok(None);
+    };
+    Ok(Some(OpOutput {
+        text: contact_text(&contact)?,
+        data: Some(json!({"contact": contact, "state": state, "confirmation": null})),
+    }))
+}
+
+fn assistant_set(
+    store: &dyn AssistantContactStore,
+    profile: &ResolvedHomeContext,
+    revision: &str,
+    confirmation: Option<&str>,
+    policy: &[&str],
+) -> Result<Option<OpOutput>, OpError> {
+    let expected = revision.parse::<u64>().map_err(|_| usage())?;
+    let policy = parse_policy(policy)?;
+    let saved = store
+        .set(profile, expected, policy, confirmation)
+        .map_err(OpError::Execution)?;
+    let output = match saved {
+        None => return Ok(None),
+        Some(AssistantContactSave::Applied(contact)) => OpOutput {
+            text: contact_text(&contact)?,
+            data: Some(json!({"contact": contact, "state": "applied", "confirmation": null})),
+        },
+        // The contact already carries the next revision. Confirming needs the
+        // one that the user typed.
+        Some(AssistantContactSave::Preview {
+            contact,
+            confirmation,
+        }) => OpOutput {
+            text: format!(
+                "{}\nPreview only. Nothing was saved. This allows more contact.\n\
+                 To apply it, run:\n\
+                 /proactive set {expected} --confirm {confirmation} <same policy-json>",
+                contact_text(&contact)?
+            ),
+            data: Some(json!({
+                "contact": contact, "state": "preview", "confirmation": confirmation,
+            })),
+        },
+    };
+    Ok(Some(output))
+}
+
+fn contact_text(contact: &AssistantContact) -> Result<String, OpError> {
+    serde_json::to_string_pretty(contact).map_err(|_| config_error())
 }
 
 #[operation(
@@ -440,6 +601,11 @@ async fn proactive(ctx: &OpContext, args: ProactiveArgs) -> Result<OpOutput, OpE
     }
     let profile = crate::config_util::bound_home(ctx)?;
     let tokens = args.tokens.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(store) = ASSISTANT.get()
+        && let Some(output) = assistant_command(store.as_ref(), profile, &tokens)?
+    {
+        return Ok(output);
+    }
     let (settings, warning) = match tokens.as_slice() {
         [] | ["show"] => (load(profile)?, false),
         ["off", revision] => {
@@ -455,17 +621,9 @@ async fn proactive(ctx: &OpContext, args: ProactiveArgs) -> Result<OpOutput, OpE
                 matches!(outcome, ConfigSaveOutcome::DurabilityUncertain(_)),
             )
         }
-        ["set", revision, policy @ ..] if !policy.is_empty() => {
+        ["set", revision, policy @ ..] => {
             let revision = revision.parse().map_err(|_| usage())?;
-            if policy
-                .iter()
-                .map(|token| token.len().saturating_add(1))
-                .try_fold(0usize, usize::checked_add)
-                .is_none_or(|size| size > MAX_POLICY_BYTES)
-            {
-                return Err(usage());
-            }
-            let policy = serde_json::from_str(&policy.join(" ")).map_err(|_| usage())?;
+            let policy = parse_policy(policy)?;
             let (settings, outcome) = save(&profile.profile_dir, principal.id(), revision, policy)?;
             (
                 settings,
@@ -574,7 +732,6 @@ mod tests {
         };
         let mut ctx = ContactContext {
             scope: &candidate.scope,
-            principal: &principal,
             current_definition: definition,
             authorized_source: Some(source),
             source_is_low_risk: true,
@@ -586,36 +743,45 @@ mod tests {
             now: "2026-03-08T14:00:00Z".parse()?,
         };
         assert_eq!(
-            ContactSettings::default().assess(&candidate, &ctx),
+            ContactSettings::default().assess(&candidate, &principal, &ctx),
             ContactDecision::Disabled
         );
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Eligible);
+        assert_eq!(
+            settings.assess(&candidate, &principal, &ctx),
+            ContactDecision::Eligible
+        );
         ctx.unanswered = true;
         assert_eq!(
-            settings.assess(&candidate, &ctx),
+            settings.assess(&candidate, &principal, &ctx),
             ContactDecision::Unanswered
         );
         ctx.unanswered = false;
         ctx.seen_dedup_key = Some(candidate.dedup_key);
         assert_eq!(
-            settings.assess(&candidate, &ctx),
+            settings.assess(&candidate, &principal, &ctx),
             ContactDecision::Duplicate
         );
         ctx.seen_dedup_key = None;
         ctx.last_contact_at = Some("2026-03-07T14:00:01Z".parse()?);
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Cooldown);
+        assert_eq!(
+            settings.assess(&candidate, &principal, &ctx),
+            ContactDecision::Cooldown
+        );
         ctx.last_contact_at = Some("2026-03-07T14:00:00Z".parse()?);
-        assert_eq!(settings.assess(&candidate, &ctx), ContactDecision::Eligible);
+        assert_eq!(
+            settings.assess(&candidate, &principal, &ctx),
+            ContactDecision::Eligible
+        );
         ctx.follows_outgoing_contact = true;
         assert_eq!(
-            settings.assess(&candidate, &ctx),
+            settings.assess(&candidate, &principal, &ctx),
             ContactDecision::SourceNotAuthorized
         );
         ctx.follows_outgoing_contact = false;
         let mut candidate = candidate.clone();
         candidate.revision += 1;
         assert_eq!(
-            settings.assess(&candidate, &ctx),
+            settings.assess(&candidate, &principal, &ctx),
             ContactDecision::StaleScopeOrPolicy
         );
         Ok(())
@@ -633,6 +799,157 @@ mod tests {
         assert!(hours.contains("2026-11-01T05:30:00Z".parse()?, zone.clone()));
         assert!(hours.contains("2026-11-01T06:30:00Z".parse()?, zone.clone()));
         assert!(!hours.contains("2026-11-01T07:00:00Z".parse()?, zone));
+        Ok(())
+    }
+
+    #[test]
+    fn each_kind_of_contact_needs_its_own_permission() -> Result<(), Box<dyn std::error::Error>> {
+        let source = ContentDigest::of(b"authorized observation");
+        let definition = ContentDigest::of(b"assistant definition");
+        let scope = scope();
+        let mut candidate = ContactCandidate {
+            profile_binding: ContentDigest::of(b"profile"),
+            scope: scope.clone(),
+            kind: ContactKind::ResearchFinding,
+            source,
+            dedup_key: ContentDigest::of(b"observation + topic"),
+            revision: 3,
+            definition,
+            topic: "gardening".into(),
+            proposed_at: "2026-03-08T12:00:00Z".parse()?,
+            not_before: "2026-03-08T13:00:00Z".parse()?,
+            expires_at: "2026-03-12T12:00:00Z".parse()?,
+            causal_depth: 1,
+        };
+        let mut ctx = ContactContext {
+            scope: &scope,
+            current_definition: definition,
+            authorized_source: Some(source),
+            source_is_low_risk: true,
+            follows_outgoing_contact: false,
+            agreed_follow_up: false,
+            seen_dedup_key: None,
+            unanswered: false,
+            last_contact_at: None,
+            now: "2026-03-08T14:00:00Z".parse()?,
+        };
+        let mut policy = ContactPolicy {
+            mode: ContactMode::FollowUps,
+            ..policy()
+        };
+        let refused = ContactDecision::SourceNotAuthorized;
+        assert_eq!(policy.assess(3, &candidate, &ctx), refused);
+        policy.research_initiative = true;
+        assert_eq!(
+            policy.assess(3, &candidate, &ctx),
+            ContactDecision::Eligible
+        );
+        assert_eq!(
+            policy.assess(4, &candidate, &ctx),
+            ContactDecision::StaleScopeOrPolicy
+        );
+        candidate.kind = ContactKind::PersonalConversation;
+        assert_eq!(policy.assess(3, &candidate, &ctx), refused);
+        candidate.kind = ContactKind::AgreedFollowUp;
+        assert_eq!(policy.assess(3, &candidate, &ctx), refused);
+        ctx.agreed_follow_up = true;
+        assert_eq!(
+            policy.assess(3, &candidate, &ctx),
+            ContactDecision::Eligible
+        );
+        policy.mode = ContactMode::Off;
+        assert_eq!(
+            policy.assess(3, &candidate, &ctx),
+            ContactDecision::Disabled
+        );
+        Ok(())
+    }
+
+    /// Answers every call the same way. A `set` without the confirmation is a
+    /// preview.
+    struct FakeStore(Result<Option<AssistantContact>, String>);
+
+    impl AssistantContactStore for FakeStore {
+        fn show(&self, _: &ResolvedHomeContext) -> Result<Option<AssistantContact>, String> {
+            self.0.clone()
+        }
+
+        fn set(
+            &self,
+            _: &ResolvedHomeContext,
+            expected: u64,
+            policy: ContactPolicy,
+            confirmation: Option<&str>,
+        ) -> Result<Option<AssistantContactSave>, String> {
+            let Some(contact) = self.0.clone()? else {
+                return Ok(None);
+            };
+            let contact = AssistantContact {
+                revision: expected + 1,
+                policy,
+                ..contact
+            };
+            Ok(Some(if confirmation == Some("token") {
+                AssistantContactSave::Applied(contact)
+            } else {
+                AssistantContactSave::Preview {
+                    contact,
+                    confirmation: "token".into(),
+                }
+            }))
+        }
+
+        fn off(&self, _: &ResolvedHomeContext) -> Result<Option<AssistantContact>, String> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn the_hosted_assistant_answers_and_its_error_never_means_no_assistant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let profile = crate::config_util::test_home_context(temp.path())?;
+        let run = |store: &FakeStore, tokens: &[&str]| assistant_command(store, &profile, tokens);
+        let policy = r#"{"mode":"personal"}"#;
+        let commands: [&[&str]; 3] = [&["show"], &["off"], &["set", "4", policy]];
+
+        let absent = FakeStore(Ok(None));
+        let failed = FakeStore(Err("unavailable".into()));
+        for tokens in commands {
+            assert!(run(&absent, tokens)?.is_none());
+            assert!(matches!(run(&failed, tokens), Err(OpError::Execution(_))));
+        }
+
+        let hosted = FakeStore(Ok(Some(AssistantContact {
+            instance: "first".into(),
+            revision: 4,
+            policy: ContactPolicy::default(),
+        })));
+        let state = |output: &OpOutput| {
+            output
+                .data
+                .as_ref()
+                .map(|data| data["state"].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(state(&run(&hosted, &[])?.ok_or("show")?), "current");
+        // The revision is optional, but it must be a number.
+        assert_eq!(state(&run(&hosted, &["off", "1"])?.ok_or("off")?), "applied");
+        assert!(run(&hosted, &["off", "x"]).is_err());
+
+        let preview = run(&hosted, commands[2])?.ok_or("preview")?;
+        assert_eq!(state(&preview), "preview");
+        assert!(preview.text.contains("Nothing was saved"));
+        assert!(
+            preview
+                .text
+                .contains("/proactive set 4 --confirm token <same policy-json>")
+        );
+        let confirmed = ["set", "4", "--confirm", "token", policy];
+        let applied = run(&hosted, &confirmed)?.ok_or("applied")?;
+        assert_eq!(state(&applied), "applied");
+        assert!(run(&hosted, &confirmed[..4]).is_err());
+        assert!(run(&hosted, &["set", "4"]).is_err());
         Ok(())
     }
 }

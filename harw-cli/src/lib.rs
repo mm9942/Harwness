@@ -36,6 +36,8 @@ mod agent_tool_policy;
 mod attach_cmd;
 mod auth;
 mod auth_migrate;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod device_access;
 mod device_cmd;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod diagnose;
@@ -702,6 +704,8 @@ pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
     // catalog through an injected contract (`harw agent …`, `/agent …`, the
     // automatic UIA build); this process provides them.
     harw_registry_defaults::compiler_defaults::install();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    personal_uia_outreach::install_proactive();
     if let Some(args) = kill_passthrough_args(std::env::args_os()) {
         return run_kill(args);
     }
@@ -1053,10 +1057,11 @@ fn legacy_hint(old: &str, new: &str) {
 /// # Description
 /// Modus und Ziel werden *vor* dem Chat aufgelöst: ein unbekannter
 /// Modusname darf keine Session starten, und ein `--goal` muss im
-/// Goal-Store stehen, bevor der erste Turn Kontext einsammelt. Die Spec
-/// dient hier nur dem Config-Laden (Home, cwd, Repo-Trust); die eigentliche
-/// Montage baut `chat::run_chat`. `--approval` und `--model` gehen als
-/// Sitzungs-Overrides an die Montage.
+/// Goal-Store stehen, bevor der erste Turn Kontext einsammelt. In einem
+/// Projekt mit eigenem Gedächtnis legt es erst der Chat in dessen Teil an.
+/// Die Spec dient hier nur dem Config-Laden (Home, cwd, Repo-Trust) und der
+/// Projektauflösung; die eigentliche Montage baut `chat::run_chat`.
+/// `--approval` und `--model` gehen als Sitzungs-Overrides an die Montage.
 ///
 /// # Errors
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
@@ -1084,6 +1089,7 @@ fn run_chat_entry_with_workspace(
         mode: startup.mode,
         plan: startup.services.to_runtime(),
         goal_context: startup.goal_context,
+        deferred_planning: startup.deferred,
         approval: global.approval,
         model: global.model.clone(),
         agent: global.agent.clone(),
@@ -1576,10 +1582,15 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 confirm.as_deref(),
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Provisioning(args) => {
+                personal_uia_provision::access::run(&global, args)
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::GrantPersonal {
                 device,
                 instance,
                 expires_at,
+                duration,
                 until_revoked,
                 read_conversation,
                 send_messages,
@@ -1594,8 +1605,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 &global,
                 &device,
                 instance.as_deref(),
-                expires_at.as_deref(),
-                until_revoked,
+                personal_uia_grant::RequestedTerm {
+                    expires_at: expires_at.as_deref(),
+                    duration,
+                    until_revoked,
+                },
                 personal_uia_grant::GrantPermissions {
                     read_conversation,
                     send_messages,
@@ -1862,8 +1876,17 @@ fn cmd_init(home_override: Option<PathBuf>) -> Result<(), String> {
     println!("neu geschriebene Dateien: {}", report.written_files.len());
 
     let cwd = std::env::current_dir().map_err(|error| format!("cwd: {error}"))?;
-    let project =
-        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
+    // Vor `git init` und dem Projektzustand: beides gehört nur in ein
+    // gewöhnliches Projekt.
+    runtime_entry::refuse_isolated(&home, &cwd, "harw init")?;
+    let context = runtime_entry::profile_memory_context(&home, &cwd)?;
+    if let Some(reason) = context.memory.state().reason() {
+        return Err(format!(
+            "harw init: {}: {reason}",
+            context.memory.project_root().display()
+        ));
+    }
+    let project = &context.project;
     if !project.root.join(".git").exists() {
         let status = ProcessCommand::new("git")
             .arg("init")
@@ -1883,7 +1906,7 @@ fn cmd_init(home_override: Option<PathBuf>) -> Result<(), String> {
         }
         println!("Git-Repository angelegt: {}", project.root.display());
     }
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    let project_home = &context.project_home;
     project_home.ensure().map_err(|error| error.to_string())?;
     println!(
         "Harw-Projektzustand angelegt: {}",
@@ -2028,6 +2051,12 @@ fn serve_mcp(
         );
     }
 
+    // Der Dienst arbeitet auf Job- und Wissensspeicher des Profils.
+    if let Some(home) = home.as_deref() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        runtime_entry::refuse_isolated(home, &cwd, "harw serve")?;
+    }
+
     require_home_for_sealed_refs(&config, home.as_deref())?;
     let secret_resolver = open_serve_secret_resolver(&config, home.as_deref())?;
     // `doc.read_pdf` (docs/design/doc_read_pdf_design.md §W4): nutzt Mistral
@@ -2082,16 +2111,14 @@ fn serve_mcp(
     // ist das Arbeitsverzeichnis des Dienstes — dagegen löst der Worker die
     // Pfade des Mutationsvertrags auf.
     let plan_node_services = match home.as_deref() {
-        // Nur das Vorhandensein eines HARW-Home entscheidet (`plans/` gibt es
-        // nur unter Home). Der Home-Pfad selbst fließt hier nicht ein: der
-        // Projekt-Root von `build_plan_node_services` ist laut Kommentar
-        // oben bewusst das Arbeitsverzeichnis des Dienstes
-        // (`std::env::current_dir()`), nicht `home_path` — `runtime_root`
-        // unten ist die Stelle, die `home_path` tatsächlich verwendet.
-        Some(_) => {
+        // Der Projekt-Root ist laut Kommentar oben bewusst das
+        // Arbeitsverzeichnis des Dienstes (`std::env::current_dir()`), nicht
+        // `home_path`; das Home dient hier nur dazu, das Projekt in dessen
+        // Registry aufzulösen.
+        Some(home_path) => {
             let plan_config = plan_tool_config_from_section(&config.harness.tools.plan)?;
             let project_root = std::env::current_dir().map_err(|error| error.to_string())?;
-            build_plan_node_services(&plan_config, &project_root)?
+            build_plan_node_services(home_path, &plan_config, &project_root)?
         }
         // Ohne HARW-Home gibt es kein `plans/`-Verzeichnis. `plan-node`-Jobs
         // enden dann sichtbar als blockiert, statt still übersprungen zu werden.
@@ -2133,6 +2160,20 @@ fn serve_mcp(
         knowledge,
         verify_runner,
     });
+
+    // Neben dem Profil bedient der Worker die Teile isolierter Projekte, aber
+    // nur auf dem Job-Speicher des aktiven Profils: ein externes
+    // Config-Verzeichnis und ein Dienst ohne Home haben keine.
+    let parts = home
+        .as_deref()
+        .filter(|home| {
+            harw_home::profile_dir(home, &harw_home::active_profile_name(home))
+                .is_ok_and(|profile| profile == storage_root)
+        })
+        .map(|home| job_worker::PartSource {
+            home: home.to_path_buf(),
+            configured_submitters: Arc::clone(&worker_context.configured_submitters),
+        });
 
     // Zwei Runtimes (G-054): der Listener behält seine `current_thread`-Runtime
     // auf dem Hauptthread; der Job-Worker bekommt eine eigene auf einem eigenen
@@ -2182,7 +2223,10 @@ fn serve_mcp(
             plan_node_services,
             shutdown_rx,
             worker_context,
-            worker_options,
+            job_worker::JobWorkerService {
+                options: worker_options,
+                parts,
+            },
         )
     })?;
 
@@ -3017,7 +3061,8 @@ impl PlanServices {
 ///
 /// Ein `String`, wenn ein persistenter Store sein Wurzelverzeichnis nicht
 /// öffnen kann oder einen vorhandenen Stand nicht gegen die Konfiguration
-/// validieren konnte.
+/// validieren konnte. Für den Teil eines isolierten Projekts nennt er weder
+/// Pfad noch Ursache.
 ///
 /// # Concurrency
 ///
@@ -3041,19 +3086,35 @@ pub(crate) fn build_plan_services(
         });
     }
 
-    project_home.ensure().map_err(|error| error.to_string())?;
+    // Die Pfade eines Teils enthalten dessen Kennung; sie steht in keinem Log
+    // und keiner Meldung.
+    let part =
+        *project_home == harw_home::project::ProjectHome::for_part(project_home.dir.clone());
+    project_home.ensure().map_err(|error| {
+        if part {
+            "Das Gedächtnis des Projekts konnte nicht geöffnet werden".to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
     let plan_root = project_home.plans_dir().join(plan_space);
     let goal_root = project_home.goals_dir().join(goal_space);
 
     let (plan, goal): (Arc<dyn PlanStore>, Arc<dyn GoalStore>) = if config.persist {
         let plan_store =
             FilePlanStore::with_config(&plan_root, config.clone()).map_err(|error| {
+                if part {
+                    return "Der Plan-Store des Projekts konnte nicht geöffnet werden".to_owned();
+                }
                 format!(
                     "Plan-Store unter {} konnte nicht geöffnet werden: {error}",
                     plan_root.display()
                 )
             })?;
         let goal_store = FileGoalStore::new(&goal_root).map_err(|error| {
+            if part {
+                return "Der Goal-Store des Projekts konnte nicht geöffnet werden".to_owned();
+            }
             format!(
                 "Goal-Store unter {} konnte nicht geöffnet werden: {error}",
                 goal_root.display()
@@ -3069,13 +3130,21 @@ pub(crate) fn build_plan_services(
 
     let findings = Arc::new(FindingStore::new(project_home.plans_dir()));
 
-    tracing::info!(
-        persist = config.persist,
-        plan_root = %plan_root.display(),
-        goal_root = %goal_root.display(),
-        max_nodes = config.max_nodes,
-        "plan.services.registered"
-    );
+    if part {
+        tracing::info!(
+            persist = config.persist,
+            max_nodes = config.max_nodes,
+            "plan.services.registered"
+        );
+    } else {
+        tracing::info!(
+            persist = config.persist,
+            plan_root = %plan_root.display(),
+            goal_root = %goal_root.display(),
+            max_nodes = config.max_nodes,
+            "plan.services.registered"
+        );
+    }
 
     Ok(PlanServices {
         plan: Some(plan),
@@ -3137,6 +3206,9 @@ struct PlanningStartup {
     goal_context: Option<Arc<dyn ContextProvider>>,
     /// Plan-Dienste (Plan-, Goal- und Finding-Store, falls aktiv).
     services: PlanServices,
+    /// Gesetzt, wenn das Projekt nicht als gewöhnlich feststand: `services` und
+    /// `goal_context` sind dann leer, der Chat öffnet die Planung selbst.
+    deferred: Option<chat::DeferredPlanning>,
 }
 
 /// Legt das Startziel an und bindet es an den Plan.
@@ -3271,6 +3343,17 @@ fn seed_startup_goal(
     ))
 }
 
+/// Legt das Ziel aus `--goal` an und meldet es auf stdout.
+///
+/// # Errors
+/// Wie [`seed_startup_goal`].
+fn announce_startup_goal(services: &PlanServices, statement: &str) -> Result<(), String> {
+    let summary = seed_startup_goal(services, statement, STARTUP_GOAL_ID)?;
+    tracing::info!(goal_id = STARTUP_GOAL_ID, "startup.goal.seeded");
+    println!("{summary}");
+    Ok(())
+}
+
 /// Baut die Plan-Dienste, mit denen der Job-Worker `plan-node`-Jobs ausführt.
 ///
 /// # Beschreibung
@@ -3290,37 +3373,80 @@ fn seed_startup_goal(
 /// wird nicht gewährt.
 ///
 /// # Argumente
-/// - `home` (`&Path`): HARW-Home; darunter liegen `plans/` und `goals/`.
+/// - `home` (`&Path`): HARW-Home, dessen Registry das Projekt auflöst.
 /// - `config` (`&PlanToolConfig`): Gate und Grenzen der Planungsfläche.
 /// - `project_root` (`&Path`): Wurzel des Arbeitsbereichs, gegen die die Pfade
-///   des Mutationsvertrags aufgelöst werden.
+///   des Mutationsvertrags aufgelöst werden. `plans/` und `goals/` liegen in
+///   seinem Projekt, bei einem isolierten Projekt in dessen Teil.
 ///
 /// # Rückgabe
 /// `Some(_)`, wenn die Planungsfläche aktiv ist und einen Plan-Store hat;
-/// `None`, wenn `[tools.plan] enabled = false` — dann meldet der Worker jeden
-/// `plan-node`-Job sichtbar als blockiert.
+/// `None`, wenn `[tools.plan] enabled = false` oder das Projekt-Gedächtnis
+/// zurzeit nicht benutzbar ist — dann meldet der Worker jeden `plan-node`-Job
+/// sichtbar als blockiert.
 ///
 /// # Fehler
+/// - `Err(String)`: das Projekt ließ sich nicht auflösen oder der Teil eines
+///   isolierten Projekts nicht vorbereiten.
 /// - `Err(String)`: die Plan-Dienste ließen sich nicht aufbauen oder
 ///   `project_root` ließ sich nicht als Workspace binden
 ///   ([`harw_runtime::RuntimeError::Sandbox`]).
 fn build_plan_node_services(
+    home: &Path,
     config: &PlanToolConfig,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
-    let project = harw_home::project::discover_project(project_root, &[])
-        .map_err(|error| error.to_string())?;
+    let context = runtime_entry::profile_memory_context(home, project_root)?;
+    if context.memory.write_root().is_none() {
+        return Ok(None);
+    }
+    if context.memory.state() == harw_home::ProjectMemoryState::Isolated {
+        // Ohne Planungsfläche entsteht auch im Teil nichts.
+        if !config.is_enabled() {
+            return Ok(None);
+        }
+        // `part.v1` steht vor jedem anderen Inhalt eines Teils.
+        harw_runtime::prepare_project_home(&context).map_err(|error| error.to_string())?;
+        return build_plan_home_services(config, &context.project_home, project_root);
+    }
+    // Der Ordner des gewöhnlichen Projekts selbst, auch wenn es in einem
+    // Repository mit eigenem Gedächtnis liegt.
+    let project = harw_home::project::ProjectRoot {
+        root: context.memory.project_root().to_path_buf(),
+        ..context.project
+    };
     build_plan_worker_services(config, &project, project_root)
 }
 
+/// Öffnet die Plan-Dienste im Ordner von `project`. Nur für gewöhnliche
+/// Projekte: für ein isoliertes ist das aufgelöste Projekt-Home nötig
+/// ([`build_plan_home_services`]).
+///
+/// # Errors
+/// Wie [`build_plan_home_services`].
 fn build_plan_worker_services(
     config: &PlanToolConfig,
     project: &harw_home::project::ProjectRoot,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
     let project_home = harw_home::project::ProjectHome::at(project);
+    build_plan_home_services(config, &project_home, project_root)
+}
+
+/// Öffnet die Plan-Dienste im aufgelösten `project_home`, dem Ordner eines
+/// gewöhnlichen oder dem Teil eines isolierten Projekts. `project_root` ist die
+/// Obergrenze der Sandbox jedes Knotens.
+///
+/// # Errors
+/// Die Stores ließen sich nicht öffnen oder `project_root` nicht als Workspace
+/// binden.
+pub(crate) fn build_plan_home_services(
+    config: &PlanToolConfig,
+    project_home: &harw_home::project::ProjectHome,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
     let services = build_plan_services(
-        &project_home,
+        project_home,
         config,
         DEFAULT_PLAN_SPACE,
         DEFAULT_GOAL_SPACE,
@@ -3379,10 +3505,13 @@ fn local_runtime_spec(
 ///    hier ab, bevor irgendein Store entsteht. Der Modus ist ein Rückgabewert,
 ///    kein Prozesszustand.
 /// 3. `[tools.plan]` in **eine** [`PlanToolConfig`] übersetzen.
-/// 4. Mit genau dieser Konfiguration die Dienste bauen
+/// 4. Das Projekt auflösen. Steht es nicht als gewöhnlich fest, endet die
+///    Funktion hier, ohne einen Store zu öffnen, und reicht `--goal` weiter
+///    ([`chat::DeferredPlanning`]).
+/// 5. Mit genau dieser Konfiguration die Dienste bauen
 ///    ([`build_plan_services`]).
-/// 5. Den [`GoalContextProvider`] vorbereiten.
-/// 6. Ein `--goal` anlegen und binden.
+/// 6. Den [`GoalContextProvider`] vorbereiten.
+/// 7. Ein `--goal` anlegen und binden.
 ///
 /// Die Freigabepolitik aus `[policy] require_approval_for` baut die
 /// [`harw_runtime::RuntimeAssembly`] selbst; sie ist deshalb nicht Teil des
@@ -3396,12 +3525,13 @@ fn local_runtime_spec(
 ///
 /// # Returns
 /// Den [`PlanningStartup`] mit Modus, Konfiguration, Ziel-Kontext und
-/// Plan-Diensten.
+/// Plan-Diensten; mit gesetztem `deferred` sind die letzten beiden leer.
 ///
 /// # Errors
 /// Ein `String` bei Home-, Config- oder Trust-Ladefehler, unbekanntem Modus,
 /// ungültiger `[tools.plan]`-Sektion, nicht öffenbarem Store oder abgelehnter
-/// Ziel-Mutation.
+/// Ziel-Mutation. Ein nicht auflösbares Projekt ist hier kein Fehler; der Chat
+/// löst es selbst auf und meldet ihn.
 ///
 /// # Concurrency
 /// Rein synchron; kein globaler Zustand.
@@ -3421,11 +3551,30 @@ fn prepare_planning_startup(
     );
 
     let plan_config = plan_tool_config_from_section(&config.harness.tools.plan)?;
-    let project =
-        harw_home::project::discover_project(&spec.cwd, &[]).map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    // Ein Fehler der Auflösung entfällt hier mit Absicht: sie gilt nur für die
+    // Identität des Profils. Der Chat löst mit seiner UIA erneut auf, meldet
+    // den Fehler oder öffnet die Planung.
+    let ordinary = runtime_entry::profile_memory_context(&spec.home, &spec.cwd)
+        .ok()
+        .filter(|context| context.memory.state() == harw_home::ProjectMemoryState::Ordinary);
+    let Some(context) = ordinary else {
+        return Ok(PlanningStartup {
+            mode,
+            services: PlanServices {
+                plan: None,
+                goal: None,
+                findings: None,
+                config: plan_config.clone(),
+            },
+            plan_config,
+            goal_context: None,
+            deferred: Some(chat::DeferredPlanning {
+                goal: requested_goal.map(str::to_owned),
+            }),
+        });
+    };
     let services = build_plan_services(
-        &project_home,
+        &context.project_home,
         &plan_config,
         DEFAULT_PLAN_SPACE,
         DEFAULT_GOAL_SPACE,
@@ -3441,9 +3590,7 @@ fn prepare_planning_startup(
     };
 
     if let Some(statement) = requested_goal {
-        let summary = seed_startup_goal(&services, statement, STARTUP_GOAL_ID)?;
-        tracing::info!(goal_id = STARTUP_GOAL_ID, "startup.goal.seeded");
-        println!("{summary}");
+        announce_startup_goal(&services, statement)?;
     }
 
     Ok(PlanningStartup {
@@ -3451,6 +3598,7 @@ fn prepare_planning_startup(
         plan_config,
         goal_context,
         services,
+        deferred: None,
     })
 }
 
@@ -3620,7 +3768,8 @@ fn analyze_assembly(
 /// `Ok(())`, nachdem der Bericht der Operation ausgegeben wurde.
 ///
 /// # Errors
-/// Ein `String` bei widersprüchlichen Flags, abgeschalteter Planungsfläche,
+/// Ein `String` bei widersprüchlichen Flags, einem Projekt mit eigenem oder
+/// zurzeit nicht benutzbarem Gedächtnis, abgeschalteter Planungsfläche,
 /// Config-/Trust-/Montagefehlern (inkl. fehlender Provider-Einrichtung ohne
 /// `--dry-run`), zu niedriger Berechtigungsstufe oder abgelehnter Operation.
 ///
@@ -3631,9 +3780,16 @@ fn cmd_analyze(global: &GlobalArgs, args: &AnalyzeArgs) -> Result<(), String> {
     let tokens = analyze_tokens(args)?;
     let mut spec =
         local_runtime_spec(global.home.clone(), EntryKind::Analyze, IngressSurface::Cli)?;
+    runtime_entry::refuse_isolated(&spec.home, &spec.cwd, "harw analyze")?;
     let startup = prepare_planning_startup(&spec, global.mode.as_deref(), global.goal.as_deref())?;
     if !startup.plan_config.is_enabled() {
         return Err(analyze_plan_surface_disabled());
+    }
+    if startup.deferred.is_some() {
+        return Err(
+            "harw analyze ist nicht möglich: Das Projekt-Gedächtnis ist zurzeit nicht benutzbar."
+                .to_owned(),
+        );
     }
     let plan = startup
         .services
@@ -4179,6 +4335,7 @@ fn print_runtime_rights(home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_entry::memory_fixture::{World, tree};
     use crate::test_support::{TestError, TestResult, ctx};
 
     #[test]
@@ -4926,6 +5083,148 @@ mod tests {
             ));
         };
         assert!(error.contains("voelliger-unsinn"), "{error}");
+        Ok(())
+    }
+
+    fn planning_startup_in(
+        world: &World,
+        folder: &Path,
+        goal: Option<&str>,
+    ) -> TestResult<PlanningStartup> {
+        let spec = runtime_entry::runtime_spec(
+            EntryKind::Tui,
+            &world.home,
+            folder,
+            runtime_entry::local_principal(IngressSurface::Tui),
+        );
+        prepare_planning_startup(&spec, None, goal).map_err(ctx("planning startup"))
+    }
+
+    /// In einem isolierten Projekt entsteht hier nichts; der Zielsatz geht an
+    /// den Chat.
+    #[test]
+    fn an_isolated_project_defers_planning_and_goal_to_the_chat() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let parts = world.profile_dir().join("project-parts");
+        let before = (tree(&garden)?, tree(&parts)?);
+
+        let startup = planning_startup_in(&world, &garden, Some("Beete anlegen"))?;
+
+        assert!(startup.services.to_runtime().is_none());
+        assert!(startup.goal_context.is_none());
+        let deferred = startup
+            .deferred
+            .ok_or(TestError::Missing("deferred planning"))?;
+        assert_eq!(deferred.goal.as_deref(), Some("Beete anlegen"));
+        assert_eq!((tree(&garden)?, tree(&parts)?), before);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_opens_planning_and_seeds_the_goal_at_once() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+
+        let startup = planning_startup_in(&world, &shop, Some("Regal bauen"))?;
+
+        assert!(startup.deferred.is_none());
+        let goal = startup
+            .services
+            .goal
+            .as_ref()
+            .ok_or(TestError::Missing("goal store"))?
+            .current()
+            .map_err(ctx("read goal"))?;
+        assert_eq!(goal.statement, "Regal bauen");
+        assert!(shop.join(".harw/plans").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_defers_planning_without_a_trace() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        world.damage_registry()?;
+
+        let startup = planning_startup_in(&world, &shop, Some("Regal bauen"))?;
+
+        assert!(startup.deferred.is_some());
+        assert!(startup.services.to_runtime().is_none());
+        assert!(tree(&shop)?.is_empty());
+
+        let services =
+            build_plan_node_services(&world.home, &PlanToolConfig::enabled_defaults(), &shop)
+                .map_err(ctx("plan node services"))?;
+        assert!(services.is_none());
+        assert!(tree(&shop)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_nodes_of_an_isolated_project_use_its_own_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let parts = world.profile_dir().join("project-parts");
+        let before = tree(&garden)?;
+
+        let on = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let off = PlanToolConfig {
+            enabled: false,
+            ..on.clone()
+        };
+        let parts_before = tree(&parts)?;
+        let none = build_plan_node_services(&world.home, &off, &garden)
+            .map_err(ctx("plan services switched off"))?;
+        assert!(none.is_none());
+        assert_eq!(tree(&parts)?, parts_before);
+
+        let services = build_plan_node_services(&world.home, &on, &garden)
+            .map_err(ctx("plan node services"))?
+            .ok_or(TestError::Missing("plan node services"))?;
+
+        assert_eq!(
+            services.sandbox().workspace().canonical_root(),
+            garden.as_path()
+        );
+        let context = runtime_entry::profile_memory_context(&world.home, &garden)
+            .map_err(ctx("resolve project"))?;
+        assert!(context.project_home.dir.starts_with(&parts));
+        assert!(context.project_home.plans_dir().is_dir());
+        assert_eq!(tree(&garden)?, before);
+        Ok(())
+    }
+
+    /// Die Fehler der Stores nennen Pfade; der eines Teils enthält dessen ID.
+    #[test]
+    fn a_plan_store_error_in_a_part_does_not_name_it() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let context = runtime_entry::profile_memory_context(&world.home, &garden)
+            .map_err(ctx("resolve project"))?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let part = context
+            .memory
+            .part()
+            .ok_or(TestError::Missing("isolated part"))?;
+        std::fs::write(
+            context.project_home.plans_dir().join(DEFAULT_PLAN_SPACE),
+            "no directory",
+        )
+        .map_err(ctx("block the plan space"))?;
+
+        let config = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let error = build_plan_node_services(&world.home, &config, &garden)
+            .err()
+            .ok_or(TestError::Missing("plan store error"))?;
+
+        assert!(!error.contains(part.as_str()), "{error}");
         Ok(())
     }
 

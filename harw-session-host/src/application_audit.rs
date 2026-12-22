@@ -475,6 +475,7 @@ mod correlation {
                 network_egress: None,
             }),
             attribution: None,
+            origin: None,
         });
         let binding = Binding {
             peer: ContentDigest::of(b"peer"),

@@ -2,7 +2,9 @@
 //!
 //! One UTF-8 JSON [`WireMessage`] per text message. The control codec refuses
 //! binary input. A negotiated Cloud Files client decodes correlated binary
-//! responses with [`crate::file_chunk`]. Malformed input is an error value:
+//! responses with [`crate::file_chunk`], and the connection driver takes
+//! negotiated sealed file frames out before it calls [`decode`]. Every binary
+//! message that still arrives here is refused. Malformed input is an error value:
 //! the connection driver maps every [`CodecError`] to a stable
 //! [`CloseReason`] or a JSON-RPC error response.
 
@@ -53,7 +55,7 @@ pub enum CloseReason {
     ProtocolError,
     /// An inbound message exceeded the size limit.
     MessageTooBig,
-    /// A binary message arrived; binary is reserved.
+    /// A binary message arrived that this connection did not negotiate.
     BinaryRefused,
     /// The client's authority was revoked.
     Revoked,
@@ -190,7 +192,8 @@ pub enum Inbound {
 /// Why an inbound message could not be decoded or an outbound one encoded.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
-    /// A binary message arrived; binary is reserved in v1.
+    /// A binary message arrived. Negotiated sealed file frames never reach
+    /// [`decode`]; any other binary message is reserved.
     Binary,
     /// Not a valid wire message (bad JSON, wrong shape, raw frame, wrong
     /// notification method) or not encodable.

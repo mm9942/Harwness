@@ -239,6 +239,7 @@ internal fun SettingsHub(
     diagnosticsConnection: HarwConnection = connection,
     diagnosticsLocal: Boolean = false,
     protectDiagnostics: () -> Unit = {},
+    endpointAuthorization: ApprovalAuthorization? = null,
     workspacePick: WorkspaceDocumentPick,
     chooseWorkspaceFile: (WorkspaceDocument) -> Unit,
     localDisconnected: Boolean,
@@ -379,7 +380,7 @@ internal fun SettingsHub(
         WorkspaceReaderDialog(diagnosticsConnection, workspacePick, chooseWorkspaceFile) { workspaceOpen = false }
     }
     if (endpointOpen && !diagnosticsLocal) {
-        EndpointDialog(diagnosticsConnection) { endpointOpen = false }
+        EndpointDialog(diagnosticsConnection, endpointAuthorization) { endpointOpen = false }
     }
     if (assignmentOpen && !diagnosticsLocal) {
         DodAssistantAssignmentDialog(diagnosticsConnection, protectDiagnostics) { assignmentOpen = false }
@@ -390,6 +391,7 @@ internal fun SettingsHub(
 }
 
 /** The device's own UIA and the one chosen for the server. Both can be read without a connection. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AssistantRows(state: WorkspaceState, onOpen: (SettingsRoute) -> Unit) {
     val context = LocalContext.current
@@ -410,6 +412,30 @@ private fun AssistantRows(state: WorkspaceState, onOpen: (SettingsRoute) -> Unit
     HubRow(stringResource(R.string.directory_local), localDetail, null) { onOpen(SettingsRoute.AssistantLocal) }
     HubRow(stringResource(R.string.directory_cloud), stringResource(cloudUiaNotice(state)), null) {
         onOpen(SettingsRoute.AssistantCloud)
+    }
+    var start by remember { mutableStateOf(readAssistantStartPreference(context)) }
+    val side = assistantStartSide(start, state.assistantLandingSource())
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Text(stringResource(R.string.uia_landing_setting_title), style = MaterialTheme.typography.bodyLarge)
+        Text(stringResource(R.string.uia_landing_setting_detail), style = MaterialTheme.typography.bodySmall)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AssistantStartPreference.entries.forEach { choice ->
+                if (choice != AssistantStartPreference.Phone || BuildConfig.LOCAL_UIA) FilterChip(
+                    selected = side == choice,
+                    onClick = {
+                        start = choice
+                        writeAssistantStartPreference(context, choice)
+                    },
+                    label = {
+                        Text(stringResource(when (choice) {
+                            AssistantStartPreference.Server -> R.string.uia_landing_setting_server
+                            AssistantStartPreference.Phone -> R.string.uia_landing_setting_phone
+                            AssistantStartPreference.Home -> R.string.uia_landing_setting_home
+                        }))
+                    },
+                )
+            }
+        }
     }
 }
 

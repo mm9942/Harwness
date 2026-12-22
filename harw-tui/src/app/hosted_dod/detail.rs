@@ -169,6 +169,7 @@ fn state(value: SensorState) -> &'static str {
         SensorState::Bound => "bound",
         SensorState::Retrying => "retrying",
         SensorState::Degraded => "degraded",
+        SensorState::NotPresent => "not_present",
         SensorState::Unknown => unknown(),
     }
 }
@@ -248,13 +249,17 @@ mod tests {
             let detail: SensorDetail = serde_json::from_value(serde_json::json!({
                 "family": "quantum",
                 "provenance": "elsewhere",
-                "history": [{"at_unix": 7, "state": "paused"}],
+                "history": [
+                    {"at_unix": 7, "state": "not_present"},
+                    {"at_unix": 8, "state": "paused"},
+                ],
             }))
             .expect("newer detail");
             let lines = sensor(Some(&detail));
             assert_eq!(lines[0], "Family: Unknown · Capability: Unknown");
             assert_eq!(lines[1], "Configured: Unknown · Data source: Unknown");
-            assert_eq!(lines[4], "7 · Unknown");
+            assert_eq!(lines[4], "8 · Unknown");
+            assert_eq!(lines[5], "7 · not_present");
         });
     }
 

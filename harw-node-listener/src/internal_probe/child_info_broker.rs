@@ -536,16 +536,22 @@ impl Operation {
         if !self.admits(&binding, &admission) {
             return child_info_reply(StatusCode::FORBIDDEN);
         }
-        // Only the route's own sender reaches this point. Charge it before the
-        // worker verifies any signature. Header fields select no budget.
-        if matches!(self, Self::Deposit)
-            && let Err(limit) = service.intake_limits.admit(
+        // Only the route's own peer reaches this point. Charge its sender before
+        // the worker verifies any signature. Header fields select no budget.
+        let now = std::time::Instant::now();
+        let charged = match self {
+            Self::Deposit => service.intake_limits.admit(
                 admission.key_fingerprint(),
                 binding.grant.tenant,
                 argument.len(),
-                std::time::Instant::now(),
-            )
-        {
+                now,
+            ),
+            Self::Receipt => service
+                .intake_limits
+                .admit_receipt(admission.key_fingerprint(), now),
+            Self::Fetch | Self::Settle => Ok(()),
+        };
+        if let Err(limit) = charged {
             binding.grant.queue.note_refusal();
             tracing::debug!(limit = limit.label(), "sealed broker intake limited");
             return child_info_reply(StatusCode::TOO_MANY_REQUESTS);

@@ -12,7 +12,8 @@ mod tests;
 use std::num::NonZeroU64;
 
 use harw_protocol::uia::{
-    AssistantLearningAction as Learn, AssistantLearningReply as Learned,
+    AssistantAutomationAction as Automate, AssistantAutomationReply as Automations,
+    AssistantAutomationRow, AssistantLearningAction as Learn, AssistantLearningReply as Learned,
     AssistantLearningResult as Decision, AssistantMemoryAccess as Access,
     AssistantMemoryAction as Memory, AssistantMemoryReply as Remembered,
     AssistantMemoryResult as Facts, AssistantMemoryRight as Right, AssistantMemoryRow as Fact,
@@ -54,6 +55,7 @@ struct Visit {
     reminder: Option<notebook::ReminderNote>,
     schedule_expiry: Option<Timestamp>,
     outreach: Option<recurring::Outreach>,
+    automation: Option<recurring::Automation>,
     access: Option<Access>,
     /// The last memory connection acknowledged the shared memory extension.
     shared: bool,
@@ -74,6 +76,7 @@ enum Target {
     Goal(EditTarget),
     Task(EditTarget),
     Schedule { row: Row, busy: bool },
+    Automation(AssistantAutomationRow),
     Contact(Contact),
     Space(String),
     Recipient(Recipient),
@@ -100,6 +103,7 @@ enum Read {
     Record(Fact),
     Plan(u16),
     Scheduling(u16),
+    Automation(u16),
     Outreach,
     Shared,
     SharedSpace(String),
@@ -110,6 +114,7 @@ enum Call {
     Memory(Memory),
     Plan(Plan),
     Schedule(Schedule),
+    Automation(Automate),
     Reach(Reach),
 }
 
@@ -119,6 +124,7 @@ enum Answer {
     Memory(Remembered, bool),
     Plan(Planned),
     Schedule(ScheduleReply),
+    Automation(Automations),
     Reach(Reached),
 }
 
@@ -129,7 +135,7 @@ impl Session {
         home: &Path,
         access: &BrowserAccess,
     ) -> Result<Value> {
-        let previous = self.management.0.take();
+        let mut previous = self.management.0.take();
         let book = std::mem::take(&mut self.notebook);
         if self.chat.pending() {
             return Err(Failure::Unknown);
@@ -148,6 +154,20 @@ impl Session {
             return Ok(json!({"status":"unavailable"}));
         }
         let start = Instant::now();
+        // The notebook handle was used up by the page that opened the note.
+        let opened = if matches!(&op, Op::Automation {}) {
+            previous
+                .as_mut()
+                .filter(|visit| {
+                    visit.grant == grant.grant_revision
+                        && visit.until > start
+                        && visit.preview.is_none()
+                })
+                .and_then(|visit| visit.reminder.take())
+                .filter(|note| note.until > start)
+        } else {
+            None
+        };
         let lease = self
             .expires
             .min(self.grant_until.ok_or(Failure::Changed)?)
@@ -159,6 +179,7 @@ impl Session {
                 | Op::Search { .. }
                 | Op::Planning {}
                 | Op::Scheduling { .. }
+                | Op::Automation {}
                 | Op::Outreach {}
         ) {
             Visit::new(grant.grant_revision, lease)
@@ -169,6 +190,10 @@ impl Session {
         };
         if let Op::Scheduling { note: Some(handle) } = &op {
             let note = book.reminder(handle)?;
+            visit.until = visit.until.min(note.until);
+            visit.reminder = Some(note);
+        }
+        if let Some(note) = opened {
             visit.until = visit.until.min(note.until);
             visit.reminder = Some(note);
         }
@@ -191,6 +216,7 @@ impl Session {
                     &call,
                     Call::Plan(Plan::Preview { .. })
                         | Call::Schedule(Schedule::Preview { .. })
+                        | Call::Automation(Automate::Preview { .. })
                         | Call::Reach(Reach::Preview { .. })
                         | Call::Memory(Memory::Shared {
                             action: Shared::Preview { .. }
@@ -235,6 +261,7 @@ impl Session {
                         | Read::Search(_, 1..)
                         | Read::Plan(1..)
                         | Read::Scheduling(1..)
+                        | Read::Automation(1..)
                         | Read::Shared
                         | Read::SharedSpace(_)
                 );
@@ -252,6 +279,9 @@ impl Session {
                     Read::Plan(offset) => Call::Plan(Plan::Inspect { offset: *offset }),
                     Read::Scheduling(offset) => {
                         Call::Schedule(Schedule::Inspect { offset: *offset })
+                    }
+                    Read::Automation(offset) => {
+                        Call::Automation(Automate::Page { offset: *offset })
                     }
                     Read::Outreach => Call::Reach(Reach::Inspect),
                     Read::Shared => Call::Memory(Memory::Shared {
@@ -306,6 +336,11 @@ impl Session {
                 .scheduling_if_current(selected, visit.grant, visit.share, action, current)
                 .await
                 .map(Answer::Schedule),
+            Call::Automation(action) => self
+                .client
+                .automation_if_current(selected, visit.grant, visit.share, action, current)
+                .await
+                .map(Answer::Automation),
             Call::Reach(action) => self
                 .client
                 .outreach_if_current(selected, visit.grant, visit.share, action, current)
@@ -341,6 +376,13 @@ impl Session {
                 row.grant_revision,
                 Some(row.sharing_revision),
                 row.writable,
+            ),
+            Answer::Automation(row) => (
+                row.checked_at,
+                row.expires_at,
+                row.grant_revision,
+                Some(row.sharing_revision),
+                row.access.reminders || row.access.research,
             ),
             Answer::Reach(row) => (
                 row.checked_at,
@@ -418,11 +460,12 @@ impl Session {
                 }
                 answer => answer,
             };
-            match recurring::confirmation(answer, &visit)? {
+            match recurring::confirmation(answer, &visit, recurring::quotes_note(&change))? {
                 recurring::Confirmation::Review {
                     review,
                     review_until,
                     message,
+                    details,
                 } => {
                     proposal.approval = Some((review, review_until));
                     visit.until =
@@ -434,6 +477,9 @@ impl Session {
                         self.preview_change(home, &mut visit, proposal, summary, start)?;
                     if let Some(message) = message {
                         data["message"] = json!(message);
+                    }
+                    if let Some(details) = details {
+                        data["details"] = details;
                     }
                     self.management.0 = Some(visit);
                     return Ok(data);
@@ -527,6 +573,7 @@ impl Visit {
             reminder: None,
             schedule_expiry: None,
             outreach: None,
+            automation: None,
             access: None,
             shared: false,
             shared_at: None,
@@ -543,6 +590,7 @@ impl Visit {
             Op::Memory {} => Ok(Read::Memory),
             Op::Planning {} => Ok(Read::Plan(0)),
             Op::Scheduling { .. } => Ok(Read::Scheduling(0)),
+            Op::Automation {} => Ok(Read::Automation(0)),
             Op::Outreach {} => Ok(Read::Outreach),
             Op::Search { query } => Ok(Read::Search(query, 0)),
             Op::Fact { handle } => match self.target(&handle)? {
@@ -584,6 +632,7 @@ impl Call {
             Self::Memory(action) => action.writes(),
             Self::Plan(action) => action.writes(),
             Self::Schedule(action) => action.writes(),
+            Self::Automation(action) => action.writes(),
             Self::Reach(action) => action.writes(),
         }
     }

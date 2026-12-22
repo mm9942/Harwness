@@ -398,6 +398,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { personalUiaRecoveryFiles[0].deleteChecked() }.exceptionOrNull(),
             runCatching { personalUiaRecoveryFiles[1].deleteChecked() }.exceptionOrNull(),
             runCatching { personalUiaNoticesFile.deleteChecked() }.exceptionOrNull(),
+            runCatching { AtomicFile(File(context.noBackupFilesDir, "standing-diagnosis-v1.json")).deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodPolicyFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),

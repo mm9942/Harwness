@@ -12,7 +12,10 @@ use crossterm::event::{
 };
 use harw_protocol::uia::MAX_ASSISTANT_SUBMIT_TEXT_BYTES;
 use ratatui::layout::Rect;
-use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
+use tokio::sync::mpsc::{
+    Receiver, Sender,
+    error::{TryRecvError, TrySendError},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,6 +29,13 @@ pub use owner::OwnerEditor;
 pub use timing::{ReminderSource, TimingEditor, clock_minutes};
 mod render;
 pub use notebook::{NoteEditor, NotebookCommand};
+use slots::{
+    Domain,
+    live::{Action as LiveAction, LivePhase, LiveUpdate},
+};
+
+/// Pause between two history reads after live replies.
+const RELOAD_PAUSE: Duration = Duration::from_secs(2);
 
 /// Typed inputs only. The driver validates every request against the live
 /// selection and the exact reviewed snapshot or offer. No transport authority
@@ -160,6 +170,13 @@ pub enum ActivityUpdate {
     Revoked,
 }
 
+/// Provisional reply beside a view. It never becomes part of the transcript.
+pub struct LiveView {
+    pub updates: tokio::sync::watch::Receiver<LiveUpdate>,
+    /// The view of an own running send. The next view reports its result.
+    pub sending: bool,
+}
+
 /// A replace-only projection. No previous assistant's messages survive an
 /// authority failure, a directory change or a failed refresh.
 #[derive(Default)]
@@ -184,6 +201,8 @@ pub struct View {
     pub latest: bool,
     /// Optional, independent live status for the selected private job.
     pub activity: Option<tokio::sync::watch::Receiver<ActivityUpdate>>,
+    /// Live text of the running reply, if the host offers it.
+    pub live: Option<LiveView>,
     /// Conservative deadline measured before the authenticated request.
     pub valid_until: Option<Instant>,
     /// Retained independent operator visit. A stale or retired source
@@ -270,6 +289,8 @@ struct Screen {
     page_step: usize,
     reviewed_end: bool,
     activity: Option<ActivityUpdate>,
+    /// Provisional text, wiped with its last holder.
+    live: Option<LiveUpdate>,
     draft: Zeroizing<String>,
     editor: Option<NoteEditor>,
     reader: Option<DocumentReader>,
@@ -290,9 +311,21 @@ impl Screen {
                 | Command::Select { .. }
                 | Command::WithdrawSelection { .. }
         );
-        sender
-            .try_send(command)
-            .map_err(|_| tr("personal.disconnected", "The connection closed."))?;
+        match sender.try_send(command) {
+            Ok(()) => {}
+            // A stop or withdraw is still on its way to the driver.
+            Err(TrySendError::Full(command)) => {
+                if let Command::Submit { text, .. } = command {
+                    self.cursor = text.len();
+                    self.draft = text;
+                }
+                self.hint = busy().into();
+                return Ok(());
+            }
+            Err(TrySendError::Closed(_)) => {
+                return Err(tr("personal.disconnected", "The connection closed.").into());
+            }
+        }
         wipe(&mut self.view);
         if leaves {
             self.assistant.zeroize();
@@ -304,6 +337,33 @@ impl Screen {
             ..Self::default()
         };
         Ok(())
+    }
+
+    /// Sends a stop or withdraw and keeps the view, the text and the draft.
+    fn control(&mut self, command: Command, sender: &Sender<Command>) -> Result<(), String> {
+        match sender.try_send(command) {
+            Ok(()) => {
+                // One key press asks once. The driver reports the outcome.
+                if let Some(live) = &mut self.live {
+                    live.can_stop = false;
+                    live.can_withdraw = false;
+                }
+                self.hint.clear();
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                self.hint = busy().into();
+                Ok(())
+            }
+            Err(TrySendError::Closed(_)) => {
+                Err(tr("personal.disconnected", "The connection closed.").into())
+            }
+        }
+    }
+
+    /// Whether an own send runs. Its composer only collects the next draft.
+    fn sending(&self) -> bool {
+        self.view.live.as_ref().is_some_and(|live| live.sending)
     }
 
     fn show(&mut self, result: Result<View, String>) {
@@ -318,11 +378,22 @@ impl Screen {
             .into(),
             ..View::default()
         });
-        let scroll = if view.latest { usize::MAX } else { 0 };
+        let newest = view.latest || view.live.as_ref().is_some_and(|live| live.sending);
+        let scroll = if newest { usize::MAX } else { 0 };
         let assistant = view
             .assistant
             .as_deref()
             .map(|name| clean(name).replace('\n', " "));
+        // A draft typed during a send stays with this conversation only.
+        let keep = self.sending()
+            && view.submit_review.is_some()
+            && assistant.is_some()
+            && assistant == self.assistant;
+        let (draft, cursor) = if keep {
+            (std::mem::take(&mut self.draft), self.cursor)
+        } else {
+            Default::default()
+        };
         wipe(&mut self.view);
         self.assistant.zeroize();
         *self = Self {
@@ -330,6 +401,8 @@ impl Screen {
             assistant,
             failed,
             scroll,
+            draft,
+            cursor,
             reader: self.reader,
             ..Self::default()
         };
@@ -364,12 +437,83 @@ impl Screen {
         true
     }
 
+    /// Adopts the newest live state. A closed stream keeps no text.
+    fn read_live(&mut self) -> bool {
+        let Some(stream) = &mut self.view.live else {
+            return false;
+        };
+        let closed = match stream.updates.has_changed() {
+            Ok(false) if self.live.is_some() => return false,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let mut update = stream.updates.borrow_and_update().clone();
+        if update.phase == LivePhase::Revoked {
+            self.show(Err(
+                tr("personal.expired", "View expired. Open it again.").into()
+            ));
+            return true;
+        }
+        if closed {
+            let silent = self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.phase == LivePhase::Idle && live.turn.is_none());
+            if !stream.sending {
+                self.view.live = None;
+            } else if silent {
+                return false;
+            }
+            update = LiveUpdate::default();
+        }
+        // Follow the end of the text only for a reader who is already there.
+        if self.confirmation.is_none() && self.scroll >= self.maximum {
+            self.scroll = usize::MAX;
+        }
+        self.live = Some(update);
+        true
+    }
+
+    /// Whether a live reply ended and nothing here would be lost by loading
+    /// the saved history.
+    fn wants_history(&self) -> bool {
+        !self.waiting
+            && !self.sending()
+            && self.view.latest
+            && self.draft.is_empty()
+            && self.confirmation.is_none()
+            && self.picker.is_none()
+            && self.editor.is_none()
+            && self.live.as_ref().is_some_and(|live| {
+                matches!(
+                    live.phase,
+                    LivePhase::Saved | LivePhase::Stopped | LivePhase::Failed | LivePhase::Reload
+                )
+            })
+    }
+
+    /// The one control the live view offers now.
+    fn live_control(&mut self) -> Option<Command> {
+        let live = self.live.as_ref();
+        let action = if live.is_some_and(|live| live.can_withdraw) {
+            Some(LiveAction::Withdraw)
+        } else {
+            live.filter(|live| live.can_stop)
+                .and_then(|live| live.turn)
+                .map(|turn| LiveAction::Stop { turn })
+        };
+        if action.is_none() {
+            self.hint = tr("uia_live.not_running", "This reply is no longer running.").into();
+        }
+        action.map(|action| Command::Domain(Domain::Live(action)))
+    }
+
     fn insert(&mut self, value: &str) {
         if let Some(picker) = &mut self.picker {
             picker.insert(value);
             return;
         }
-        if (self.view.submit_review.is_none() && self.editor.is_none())
+        if (self.view.submit_review.is_none() && self.editor.is_none() && !self.sending())
             || self.confirmation.is_some()
         {
             return;
@@ -457,6 +601,24 @@ impl Screen {
                     return Some(command);
                 }
             }
+            return None;
+        }
+        if key.code == KeyCode::Char('x')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.view.live.is_some()
+            && self.editor.is_none()
+        {
+            if key.kind == KeyEventKind::Press {
+                return self.live_control();
+            }
+            return None;
+        }
+        if self.sending() && !edits_draft(key, self.draft.is_empty()) {
+            self.hint = tr(
+                "uia_live.draft_kept",
+                "Your draft stays here until the reply has ended.",
+            )
+            .into();
             return None;
         }
         let count = self.view.options.len();
@@ -622,6 +784,31 @@ impl Screen {
     }
 }
 
+fn busy() -> &'static str {
+    tr("uia_live.busy", "The previous request is still running.")
+}
+
+/// Keys that only scroll or change the draft while an own send runs.
+fn edits_draft(key: KeyEvent, empty: bool) -> bool {
+    match key.code {
+        KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End
+        | KeyCode::Backspace
+        | KeyCode::Delete => true,
+        KeyCode::Enter => key.modifiers == KeyModifiers::SHIFT,
+        KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => true,
+        KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => !empty,
+        KeyCode::Char(_) => (key.modifiers - KeyModifiers::SHIFT).is_empty(),
+        _ => false,
+    }
+}
+
 /// Render in the foreground while a single independent driver handles SDK
 /// calls. Closing cancels the caller's outstanding future. The driver stores
 /// any uncertain send identity *before* dispatch.
@@ -736,6 +923,8 @@ pub(crate) struct PersonalPane {
     sender: Sender<Command>,
     replies: Receiver<Result<View, String>>,
     loaded: Instant,
+    /// Last history read caused by a live reply.
+    reloaded: Option<Instant>,
     usable: bool,
 }
 
@@ -759,6 +948,7 @@ impl PersonalPane {
             sender,
             replies,
             loaded: Instant::now(),
+            reloaded: None,
             usable: false,
         })
     }
@@ -783,6 +973,18 @@ impl PersonalPane {
             Err(TryRecvError::Empty) => {}
         }
         dirty |= screen.read_activity();
+        let live = screen.read_live();
+        dirty |= live;
+        // A running send or a growing reply is no stale view.
+        if screen.sending()
+            || (live
+                && screen
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.phase == LivePhase::Writing))
+        {
+            self.loaded = Instant::now();
+        }
         // Never keep a stale private transcript or a pending confirmation
         // visible indefinitely. The next send still rechecks the exact page.
         if screen.view.expired() {
@@ -790,6 +992,17 @@ impl PersonalPane {
                 tr("personal.expired", "View expired. Open it again.").into()
             ));
             self.loaded = Instant::now();
+            dirty = true;
+        }
+        // Decided here, so that a draft or an open prompt is never replaced.
+        if screen.wants_history()
+            && self.sender.capacity() > 0
+            && self
+                .reloaded
+                .is_none_or(|last| last.elapsed() >= RELOAD_PAUSE)
+        {
+            screen.request(Command::Latest, &self.sender)?;
+            self.reloaded = Some(Instant::now());
             dirty = true;
         }
         if !screen.waiting && self.loaded.elapsed() >= Duration::from_secs(60) {
@@ -820,8 +1033,14 @@ impl PersonalPane {
         match event {
             PaneEvent::Key(_) if !self.usable => return Ok(false),
             PaneEvent::Key(key) => {
-                if let Some(command) = screen.key(key) {
-                    screen.request(command, &self.sender)?;
+                match screen.key(key) {
+                    Some(
+                        command @ Command::Domain(Domain::Live(
+                            LiveAction::Stop { .. } | LiveAction::Withdraw,
+                        )),
+                    ) => screen.control(command, &self.sender)?,
+                    Some(command) => screen.request(command, &self.sender)?,
+                    None => {}
                 }
             }
             PaneEvent::Paste(value) => {
@@ -855,7 +1074,7 @@ impl PersonalPane {
             PaneMode::Choose
         } else if name.is_none() {
             PaneMode::Closed
-        } else if view.submit_review.is_some() {
+        } else if view.submit_review.is_some() || self.screen.sending() {
             PaneMode::Conversation
         } else if view.latest {
             PaneMode::ReadOnly
@@ -1003,6 +1222,148 @@ mod pane_tests {
             assert!(!text.contains("Ctrl+Q Quit"), "{text}");
             assert_eq!(text.matches("F1 Inbox").count(), lists, "{text}");
         }
+        Ok(())
+    }
+
+    fn live(update: LiveUpdate, sending: bool) -> (tokio::sync::watch::Sender<LiveUpdate>, View) {
+        let (sender, updates) = tokio::sync::watch::channel(update);
+        let view = View {
+            live: Some(LiveView { updates, sending }),
+            submit_review: (!sending).then(|| "page".into()),
+            latest: !sending,
+            ..chat("")
+        };
+        (sender, view)
+    }
+
+    fn writing(text: &str) -> LiveUpdate {
+        LiveUpdate {
+            phase: LivePhase::Writing,
+            own: true,
+            turn: Some(std::num::NonZeroU64::MIN),
+            text: std::sync::Arc::new(Zeroizing::new(text.into())),
+            can_stop: true,
+            ..LiveUpdate::default()
+        }
+    }
+
+    fn ctrl_x() -> PaneEvent {
+        PaneEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+    }
+
+    #[test]
+    fn a_stop_is_sent_once_and_keeps_the_view_and_the_draft() -> TestResult {
+        let (mut pane, (mut commands, views)) = opened()?;
+        assert!(matches!(commands.try_recv(), Ok(Command::Open)));
+        let area = Rect::new(0, 0, 100, 30);
+        let (_updates, view) = live(writing("Half\x1b[2J a reply"), true);
+        views
+            .try_send(Ok(view))
+            .map_err(|_| TestError::Missing("sending view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        let text = drawn(&mut pane, area)?;
+        assert!(text.contains(" a reply") && text.contains("not saved yet"), "{text}");
+        assert!(text.contains("Running jobs continue") && !text.contains('\x1b'), "{text}");
+        // The composer collects the next draft, Enter sends nothing.
+        assert_eq!(pane.handle_event(PaneEvent::Paste("next".into())), Ok(true));
+        assert_eq!(pane.handle_event(press(KeyCode::Enter)), Ok(true));
+        assert_eq!(pane.handle_event(press(KeyCode::F(2))), Ok(true));
+        assert!(commands.try_recv().is_err());
+        for _ in 0..2 {
+            assert_eq!(pane.handle_event(ctrl_x()), Ok(true));
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Domain(Domain::Live(LiveAction::Stop { turn })))
+                if turn == std::num::NonZeroU64::MIN
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(pane.header().1, PaneMode::Conversation);
+        assert!(drawn(&mut pane, area)?.contains(" a reply"));
+        // The final view of the same assistant keeps the draft.
+        views
+            .try_send(Ok(chat("Sent")))
+            .map_err(|_| TestError::Missing("final view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        assert_eq!(pane.screen.draft.as_str(), "next");
+        assert!(!drawn(&mut pane, area)?.contains(" a reply"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_draft_of_a_send_never_reaches_another_assistant() -> TestResult {
+        for next in [
+            Ok(View {
+                assistant: Some("Someone else".into()),
+                ..chat("")
+            }),
+            Err("Access lost".to_owned()),
+        ] {
+            let (mut pane, (_commands, views)) = opened()?;
+            let (_updates, view) = live(LiveUpdate::default(), true);
+            views
+                .try_send(Ok(view))
+                .map_err(|_| TestError::Missing("sending view"))?;
+            assert_eq!(pane.tick(), Ok(true));
+            drawn(&mut pane, Rect::new(0, 0, 100, 30))?;
+            assert_eq!(pane.handle_event(PaneEvent::Paste("next".into())), Ok(true));
+            assert_eq!(pane.screen.draft.as_str(), "next");
+            views
+                .try_send(next)
+                .map_err(|_| TestError::Missing("final view"))?;
+            assert_eq!(pane.tick(), Ok(true));
+            assert!(pane.screen.draft.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_reply_loads_the_history_unless_a_draft_is_open() -> TestResult {
+        for draft in [true, false] {
+            let (mut pane, (mut commands, views)) = opened()?;
+            assert!(matches!(commands.try_recv(), Ok(Command::Open)));
+            let (updates, view) = live(writing("text"), false);
+            views
+                .try_send(Ok(view))
+                .map_err(|_| TestError::Missing("view"))?;
+            assert_eq!(pane.tick(), Ok(true));
+            drawn(&mut pane, Rect::new(0, 0, 100, 30))?;
+            if draft {
+                pane.handle_event(PaneEvent::Paste("draft".into()))
+                    .map_err(|_| TestError::Missing("draft"))?;
+            }
+            updates.send_replace(LiveUpdate {
+                phase: LivePhase::Saved,
+                can_stop: false,
+                ..writing("text")
+            });
+            assert_eq!(pane.tick(), Ok(true));
+            assert_eq!(
+                matches!(commands.try_recv(), Ok(Command::Latest)),
+                !draft
+            );
+            assert_eq!(pane.screen.draft.is_empty(), !draft);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_revoked_live_view_removes_its_text() -> TestResult {
+        let (mut pane, (_commands, views)) = opened()?;
+        let (updates, view) = live(writing("private words"), false);
+        views
+            .try_send(Ok(view))
+            .map_err(|_| TestError::Missing("view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        let area = Rect::new(0, 0, 100, 30);
+        assert!(drawn(&mut pane, area)?.contains("private words"));
+        updates.send_replace(LiveUpdate {
+            phase: LivePhase::Revoked,
+            ..LiveUpdate::default()
+        });
+        assert_eq!(pane.tick(), Ok(true));
+        assert!(pane.screen.live.is_none() && pane.screen.view.rows.is_empty());
+        assert!(!drawn(&mut pane, area)?.contains("private words"));
         Ok(())
     }
 

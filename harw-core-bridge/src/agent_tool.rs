@@ -2624,7 +2624,7 @@ fn reducer_ceiling(name: &str) -> Option<PermissionSet> {
 ///
 /// # Concurrency
 /// Reine Funktion (bis auf das `tracing`-Event), lock-frei, threadsicher.
-fn resolve_authority_reducer(name: &str) -> fn(&SandboxSpec) -> SandboxSpec {
+pub(crate) fn resolve_authority_reducer(name: &str) -> fn(&SandboxSpec) -> SandboxSpec {
     match name {
         "reduce_to_read_only" => reduce_to_read_only,
         "reduce_to_read_execute" => reduce_to_read_execute,

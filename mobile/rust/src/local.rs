@@ -85,6 +85,7 @@ pub(crate) async fn open_local(
     use crate::home::AppHome;
 
     let home = AppHome::open(&files_dir)?;
+    crate::providers::migrate_guessed_windows(&home);
     home.install_process_home()?;
     open_local_home(home, keystore, features, device).await
 }
@@ -1097,6 +1098,9 @@ fn local_vision_busy() -> MobileError {
 impl harw_core::ModelProvider for SwitchingModel {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
+            // The summary of a compaction must not speak as the chat's UIA.
+            // Everything else stays: it goes to the chat's own route or fails.
+            let summary = harw_core::is_compaction_call();
             let session = harw_core::current_session_id();
             // One read: a switch during the turn cannot combine the identity
             // of one UIA with the provider of another.
@@ -1106,7 +1110,8 @@ impl harw_core::ModelProvider for SwitchingModel {
                 .transpose()
                 .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?
                 .unwrap_or_default();
-            if let Some(chosen) = setup.persona.as_deref() {
+            let persona = setup.persona.as_deref().filter(|_| !summary);
+            if let Some(chosen) = persona {
                 request.system_prompt = with_session_persona(
                     &request.system_prompt,
                     chosen,
@@ -1121,10 +1126,7 @@ impl harw_core::ModelProvider for SwitchingModel {
             request.reasoning_effort = request.reasoning_effort.or(setup.effort);
             match &current.3 {
                 CachedProvider::Local { model, .. } => {
-                    let compact = setup
-                        .persona
-                        .as_deref()
-                        .and_then(crate::uia::compact_chat_persona);
+                    let compact = persona.and_then(crate::uia::compact_chat_persona);
                     // Keep the cache locked until the local inference worker
                     // finishes; another chat may not remap the active GGUF.
                     let direct_vision = session
@@ -1147,6 +1149,41 @@ impl harw_core::ModelProvider for SwitchingModel {
                     model.respond(request).await
                 }
             }
+        })
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        let (model, _) =
+            crate::uia::chat_model_setup(&self.home, Some(session.as_str()), None).ok()?;
+        // An invalid choice has no limits here; the request itself reports it.
+        let (route, model_id) = resolve_chat_route(&self.home, model.as_deref()).ok()??;
+        if route != crate::home::LOCAL_ROUTE_ID {
+            return crate::providers::route_model_limits(&self.home, &route, &model_id);
+        }
+        // The session asks before every round, so this never waits for the
+        // engine and never loads it. The engine may use less than configured
+        // for a smaller model; the round after loading corrects that.
+        let loaded = self
+            .current
+            .try_lock()
+            .ok()
+            .and_then(|current| match &current.3 {
+                CachedProvider::Local { model, .. }
+                    if harw_core::ModelProvider::pinned_model_id(model.as_ref()).as_ref()
+                        == Some(&model_id) =>
+                {
+                    Some(model.context_window())
+                }
+                _ => None,
+            });
+        let window = loaded.unwrap_or_else(|| local_gguf_config().n_ctx);
+        (window > 0).then(|| harw_core::ActiveModelLimits {
+            window_tokens: u64::from(window),
+            max_output_tokens: None,
+            thinking: false,
         })
     }
 }
@@ -1658,6 +1695,147 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limits_follow_the_chats_own_model_and_never_wait() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let store = ProviderStore::from_parts(home.clone(), MemoryKeystore::new());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-4.6".into(), "grok-previous".into()],
+        )?;
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        for (id, window) in [("grok-4.6", 64_000), ("grok-previous", 96_000)] {
+            std::fs::write(
+                home.home().join("models").join(format!("xai--{id}.toml")),
+                format!("id = '{id}'\nprovider = 'xai'\ncontext_window = {window}\n"),
+            )?;
+        }
+        store.set_chat_model("sess-own".into(), Some("xai/grok-previous".into()))?;
+        let model = SwitchingModel {
+            home: home.clone(),
+            baseline_persona: None,
+            resolver: store.resolver().clone(),
+            current: tokio::sync::Mutex::new(unloaded_chat_provider()),
+        };
+        let window = |id: &str| {
+            harw_core::ModelProvider::active_model_limits(
+                &model,
+                &harw_types::SessionId::from_str(id),
+            )
+            .map(|limits| limits.window_tokens)
+        };
+        assert_eq!(window("sess-other"), Some(64_000));
+        assert_eq!(window("sess-own"), Some(96_000));
+        {
+            // Another answer holds the model.
+            let _busy = model.current.lock().await;
+            assert_eq!(window("sess-own"), Some(96_000));
+        }
+
+        let models = dir.path().join("gguf");
+        std::fs::create_dir_all(&models)?;
+        std::fs::write(models.join("x.gguf"), b"GGUF")?;
+        std::fs::write(
+            models.join("x.gguf.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "id": "own-x",
+                "origin": "imported",
+                "file_name": "x.gguf",
+                "size_bytes": 4,
+                "sha256": "00",
+            }))?,
+        )?;
+        home.set_local_models_dir(models.to_str().ok_or("non-utf8 temp path")?)?;
+        let local = format!("{}/own-x", crate::home::LOCAL_ROUTE_ID);
+        store.set_chat_model("sess-device".into(), Some(local))?;
+        let configured = Some(u64::from(local_gguf_config().n_ctx));
+        assert_eq!(window("sess-device"), configured);
+        {
+            let _busy = model.current.lock().await;
+            assert_eq!(window("sess-device"), configured);
+        }
+
+        // A chosen model that is gone never takes the limits of the default.
+        store.set_route_models("xai".into(), vec!["grok-4.6".into()])?;
+        assert_eq!(window("sess-own"), None);
+        assert_eq!(window("sess-other"), Some(64_000));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_summary_goes_to_the_chats_own_model_without_the_persona() -> TestResult {
+        use crate::uia::{UiaSetup, UiaStore};
+        use harw_protocol::session_wire::{CommandRunParams, features};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-4.6".into(), "grok-previous".into()],
+        )?;
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        // Large enough that no turn compacts on its own.
+        store.set_route_context_window("xai".into(), 128_000)?;
+        let uias = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+        let uia = uias.create_uia(UiaSetup {
+            name: "Ari".into(),
+            identity: "Selected phone identity".into(),
+            personality: String::new(),
+            user_name: String::new(),
+            user_context: String::new(),
+            persona: None,
+        })?;
+        uias.activate_uia(uia.id)?;
+        let manage = vec![features::MANAGE.into()];
+        let backend = open_local_home(home, keystore, manage, (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        store.set_chat_model(session.as_str().into(), Some("xai/grok-previous".into()))?;
+
+        for start in ["First", "Second"] {
+            let prompt = format!("{start} {}", "long prompt ".repeat(2_000));
+            let request = capture_fixture_turn(port, &listener, &session, prompt.trim()).await?;
+            assert_eq!(request["model"], "grok-previous");
+            assert!(
+                request["messages"]
+                    .to_string()
+                    .contains("Selected phone identity")
+            );
+            wait_for_fixture_idle(port, &session).await?;
+        }
+
+        let (request, started) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    Ok(port
+                        .command_run(CommandRunParams {
+                            session_id: Some(session.clone()),
+                            line: "/compact".into(),
+                            client_msg_id: "compact-1".into(),
+                        })
+                        .await?)
+                }
+            )
+        })
+        .await??;
+        assert!(started.ok, "{}", started.text);
+        assert_eq!(request["model"], "grok-previous");
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("long prompt"));
+        assert!(!messages.contains("Selected phone identity"));
+        wait_for_fixture_idle(port, &session).await?;
         Ok(())
     }
 
@@ -2244,7 +2422,7 @@ mod tests {
                 session_id,
                 text: prompt.into(),
                 expect_head: ack.head,
-                client_msg_id: prompt.replace(' ', "-"),
+                client_msg_id: prompt.replace(' ', "-").chars().take(64).collect(),
                 force: false,
                 images: Vec::new(),
                 files: Vec::new(),

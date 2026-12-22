@@ -86,6 +86,8 @@ fn graph_preserves_direct_parents_and_discards_other_roots() -> Result<()> {
     let reply = |running| AgentsListResult {
         running,
         library: Vec::new(),
+        startable: Vec::new(),
+        selected: Vec::new(),
     };
     let graph = agent_graph(
         &root,

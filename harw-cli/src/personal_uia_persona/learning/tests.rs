@@ -151,6 +151,67 @@ fn cursor_receipt_and_fields_survive_reopen_without_churn_or_cross_instance_repl
 }
 
 #[test]
+fn learning_keeps_the_anniversary_wish_and_records_what_it_did() -> TestResult {
+    use harw_agent_dsl::persona::AnniversaryPreference::Notify;
+    let directory = private_fixture_dir()?;
+    let instance = open_private(directory.path())?;
+    let record = fixture()?;
+    let owner = store::append_transition(
+        &instance,
+        directory.path(),
+        &record,
+        (&Snapshot::default(), None),
+        store::Transition {
+            fields: PersonalPersonaOverrides::new(Some("Mira".to_owned()), None, None)?,
+            anniversary: Some(Notify),
+            receipt: ContentDigest::of(b"wish"),
+            restored_revision: None,
+            source: Some(store::Recorded::OwnerEdit),
+            request: None,
+        },
+        &|| true,
+    )?;
+    let (_, mut state) = store::load_learning(&instance, &record)?;
+    let policy = policy();
+    state.policies.push(policy);
+    let first = message(3);
+    let checked = check(first, 1, Timestamp::UNIX_EPOCH, Verdict::Applied);
+    let fields = state.record(&owner, first, policy, checked.clone(), false)?;
+    let commit = |expected: &Snapshot, state, fields, receipt| {
+        store::commit_learning(
+            &instance,
+            directory.path(),
+            &record,
+            expected,
+            state,
+            fields,
+            receipt,
+        )
+    };
+    let learned = commit(&owner, state, fields, checked.receipt)?;
+    let (_, mut state) = store::load_learning(&instance, &record)?;
+    let fields = state.forget(&learned, policy.slot);
+    let removed = commit(&learned, state, fields, ContentDigest::of(b"forget"))?;
+    assert_eq!(removed.revision, 3);
+    let ledger = store::peek(&instance, &record)?;
+    assert_eq!(
+        [1, 2, 3].map(|revision| ledger.anniversary_at(revision)),
+        [Some(Notify); 3]
+    );
+    let (rows, _) = store::history::entries(&ledger, None, 2)?;
+    assert_eq!(
+        rows.iter().map(|row| row.source).collect::<Vec<_>>(),
+        [
+            store::history::Source::LearnedRemoved,
+            store::history::Source::Learned
+        ]
+    );
+    // The removed value is gone from the older revision as well.
+    assert!(rows[1].learned_changes.is_empty() && rows[1].learned_value_forgotten);
+    Ok(())
+}
+
+#[test]
 fn learning_never_changes_owner_fields_and_cannot_self_grant() -> TestResult {
     let mut state = State::default();
     let mut grant = policy();

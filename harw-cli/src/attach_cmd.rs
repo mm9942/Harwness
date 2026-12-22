@@ -421,7 +421,7 @@ fn run_target(
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
-        if args.rollover_preflight || args.rollover_recover.is_some() {
+        if args.rollover_preflight || args.rollover_recover.is_some() || args.rollover_fetch {
             require_onion_client_target(&target)?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
             {
@@ -429,6 +429,7 @@ fn run_target(
                 let source = hosted::PinnedSource::load(home, target).await?;
                 let status = match args.rollover_recover.as_deref() {
                     Some(path) => source.rollover_recover(path).await,
+                    None if args.rollover_fetch => source.rollover_fetch().await,
                     None => source.rollover_preflight().await,
                 }
                 .map_err(|error| error.to_string())?;
@@ -1044,9 +1045,44 @@ mod tests {
             in_process: false,
             rollover_preflight: false,
             rollover_recover: None,
+            rollover_fetch: false,
             session: None,
             socket: socket.map(PathBuf::from),
             host: host.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_rollover_fetch_needs_one_host_and_no_other_mode() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser as _;
+
+        let parse = |options: &[&str]| {
+            Cli::try_parse_from(["harw", "attach"].iter().chain(options).copied())
+                .map(|cli| cli.command)
+        };
+        let fetch = ["--host", "h", "--rollover-fetch"];
+        assert!(matches!(
+            parse(&fetch),
+            Ok(Some(Command::Attach(args)))
+                if args.rollover_fetch
+                    && !args.rollover_preflight
+                    && args.rollover_recover.is_none()
+                    && args.host.as_deref() == Some("h")
+        ));
+        assert!(matches!(
+            parse(&fetch[..2]),
+            Ok(Some(Command::Attach(args))) if !args.rollover_fetch
+        ));
+        assert!(parse(&["--rollover-fetch"]).is_err());
+        assert!(parse(&["--in-process", "--rollover-fetch"]).is_err());
+        for other in [
+            &["session"][..],
+            &["--rollover-preflight"],
+            &["--rollover-recover", "f"],
+            &["--in-process"],
+        ] {
+            assert!(parse(&[&fetch[..], other].concat()).is_err());
         }
     }
 

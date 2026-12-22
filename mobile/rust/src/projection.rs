@@ -157,9 +157,14 @@ impl TurnContext {
                     history_items_dropped: *history_items_dropped,
                     diagnostics: diagnostics.as_ref().map(Into::into),
                 });
+                if let Some(compaction) = &mut self.compaction {
+                    compaction.latest = false;
+                }
             }
+            // The regular compaction follows the end of its turn. One that the
+            // user started belongs to no turn and only runs between turns.
             SessionFrame::Turn(TurnEvent::CompactionApplied {
-                turn_id: Some(turn_id),
+                turn_id,
                 items_before,
                 items_after,
                 tokens_before,
@@ -167,14 +172,27 @@ impl TurnContext {
                 summarized,
                 elided_results,
                 ..
-            }) if self.active && self.turn.as_ref() == Some(turn_id) => {
+            }) if turn_id
+                .as_ref()
+                .map_or(!self.active, |id| self.turn.as_ref() == Some(id)) =>
+            {
+                // Without a round in between this one continues the previous
+                // compaction. Counted from its own start, the last measured
+                // round would still contain what was already removed.
+                let earlier = self.compaction.take().filter(|earlier| earlier.latest);
+                let earlier = earlier.as_ref();
                 self.compaction = Some(MobileContextCompaction {
-                    items_before: *items_before,
+                    items_before: earlier.map_or(*items_before, |earlier| earlier.items_before),
                     items_after: *items_after,
-                    tokens_before: *tokens_before,
+                    tokens_before: earlier
+                        .and_then(|earlier| earlier.tokens_before)
+                        .or(*tokens_before),
                     tokens_after: *tokens_after,
-                    summarized: *summarized,
-                    elided_results: *elided_results,
+                    summarized: *summarized || earlier.is_some_and(|earlier| earlier.summarized),
+                    elided_results: earlier
+                        .map_or(0, |earlier| earlier.elided_results)
+                        .saturating_add(*elided_results),
+                    latest: true,
                 });
             }
             _ => {}
@@ -186,7 +204,12 @@ impl TurnContext {
             return None;
         }
         Some(MobileTurnContext {
-            turn_id: self.turn.as_ref()?.to_string(),
+            // Empty: a compaction was seen, but no turn on this attachment.
+            turn_id: self
+                .turn
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             round: self.round.clone(),
             compaction: self.compaction.clone(),
         })
@@ -440,12 +463,13 @@ impl SessionState {
         self.approvals.clear_visible();
         // Older hosts report Running until the ended turn is settled. Only a
         // frame of another turn shows that the session works again.
-        self.mission
-            .set_root_state(if after_turn_end && ack.session.state == HostedState::Running {
+        self.mission.set_root_state(
+            if after_turn_end && ack.session.state == HostedState::Running {
                 MobileAgentState::Done
             } else {
                 root_state(&ack.session.state)
-            });
+            },
+        );
         self.replay = (!fresh && self.ring.mark.is_some()).then(|| RingReplay {
             head: ack.head,
             last: None,
@@ -1274,8 +1298,7 @@ impl SessionState {
         index: usize,
         expected: &harw_protocol::session_wire::SessionFileRef,
     ) -> bool {
-        if self.attached_session.as_ref() != Some(session)
-            || item.as_str().starts_with(ECHO_PREFIX)
+        if self.attached_session.as_ref() != Some(session) || item.as_str().starts_with(ECHO_PREFIX)
         {
             return false;
         }
@@ -3237,7 +3260,120 @@ mod tests {
             (captured.tokens_before, captured.tokens_after),
             (None, Some(51))
         );
-        assert!(captured.summarized);
+        assert!(captured.summarized && captured.latest);
+
+        // Only the next measured round ends that.
+        feed(&mut state, 3, turn(context("t1", None)));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert!(shown.round.is_some());
+        assert!(!shown.compaction.ok_or("compaction missing")?.latest);
+        Ok(())
+    }
+
+    fn compacted(id: Option<&str>, tokens: (u64, u64), summarized: bool) -> SessionFrame {
+        turn(TurnEvent::CompactionApplied {
+            turn_id: id.map(TurnId::from_str),
+            reason: "sentinel private detail".into(),
+            items_before: 9,
+            items_after: 4,
+            tokens_before: Some(tokens.0),
+            tokens_after: Some(tokens.1),
+            summarized,
+            elided_results: 3,
+        })
+    }
+
+    #[test]
+    fn context_shows_the_compaction_after_its_turn_and_ignores_foreign_ones() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", None)));
+        // One without a turn cannot belong to a chat that is answering.
+        feed(&mut state, 2, compacted(None, (90, 10), true));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert!(shown.compaction.is_none());
+
+        feed(
+            &mut state,
+            3,
+            turn(TurnEvent::TurnCompleted {
+                turn_id: TurnId::from_str("t1"),
+                usage: Default::default(),
+            }),
+        );
+        state.attached(&ack(HostedState::Idle, at(4)), true);
+        feed(&mut state, 4, presence());
+        feed(&mut state, 5, compacted(Some("other"), (90, 10), true));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert!(shown.compaction.is_none());
+
+        feed(&mut state, 6, compacted(Some("t1"), (90, 40), false));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert_eq!(shown.turn_id, "t1");
+        assert!(shown.round.is_some());
+        let first = shown.compaction.ok_or("compaction missing")?;
+        assert!(first.latest && !first.summarized);
+        assert_eq!(
+            (first.tokens_before, first.tokens_after),
+            (Some(90), Some(40))
+        );
+        assert!(snapshot(&state).running_turn_id.is_none());
+
+        // No round in between: the second one continues the first.
+        feed(&mut state, 7, compacted(None, (40, 15), true));
+        let merged = snapshot(&state)
+            .turn_context
+            .and_then(|shown| shown.compaction)
+            .ok_or("compaction missing")?;
+        assert_eq!((merged.items_before, merged.items_after), (9, 4));
+        assert_eq!(
+            (merged.tokens_before, merged.tokens_after),
+            (Some(90), Some(15))
+        );
+        assert!(merged.latest && merged.summarized);
+        assert_eq!(merged.elided_results, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn context_after_a_measured_round_starts_a_new_compaction() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, compacted(Some("t1"), (90, 40), true));
+        feed(&mut state, 2, turn(context("t1", None)));
+        feed(&mut state, 3, compacted(Some("t1"), (60, 20), false));
+        let shown = snapshot(&state)
+            .turn_context
+            .and_then(|shown| shown.compaction)
+            .ok_or("compaction missing")?;
+        assert_eq!(
+            (shown.tokens_before, shown.tokens_after),
+            (Some(60), Some(20))
+        );
+        assert!(shown.latest && !shown.summarized);
+        assert_eq!(shown.elided_results, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn context_shows_a_manual_compaction_without_any_known_turn() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Idle, at(0)), true);
+        feed(&mut state, 0, presence());
+        assert!(snapshot(&state).turn_context.is_none());
+        feed(&mut state, 1, compacted(None, (90, 10), true));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert!(shown.turn_id.is_empty() && shown.round.is_none());
+        assert!(!format!("{shown:?}").contains("sentinel private detail"));
+        assert_eq!(
+            shown.compaction.and_then(|done| done.tokens_after),
+            Some(10)
+        );
+        assert!(snapshot(&state).running_turn_id.is_none());
         Ok(())
     }
 
@@ -3347,7 +3483,10 @@ mod tests {
     fn feed_at(state: &mut SessionState, durable: u64, live: u32, frame: SessionFrame) {
         state.observe(&FrameEnvelope {
             session_id: SessionId::from_str("s1"),
-            cursor: Cursor { durable, ..at(live) },
+            cursor: Cursor {
+                durable,
+                ..at(live)
+            },
             frame,
         });
     }

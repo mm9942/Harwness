@@ -1,7 +1,7 @@
 //! Durable reservations for a single admitted sealed-control context.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::os::{fd::AsFd, unix::fs::MetadataExt};
@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
-    unlink_at, write_atomic_at_with_outcome,
+    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, read_dir_names,
+    same_file_at, unlink_at, write_atomic_at_with_outcome,
 };
 use harw_protocol::e2ee::{
     MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlFrame, SealedControlHeader, SealedControlPlane,
@@ -34,7 +34,7 @@ pub use migration::{ChildInfoJournal, ChildInfoJournalReview};
 const STATE: &str = "reservations-v1.json";
 const FLOOR: &str = "floor-v1.json";
 const INITIALIZING: &str = "sealed-delivery-initializing-v1.json";
-const LOCK: &str = "receiver.lock";
+pub(super) const LOCK: &str = "receiver.lock";
 const MAX_ACTIVE: usize = 128;
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_FLOOR_BYTES: u64 = 512;
@@ -1561,8 +1561,13 @@ pub(super) struct PrivateDirectory {
 
 impl PrivateDirectory {
     pub(super) fn require_distinct(&self, other: &Self) -> Result<(), Error> {
+        self.require_other(&other.dir)
+    }
+
+    /// Refuse a directory that is this one under any name.
+    pub(super) fn require_other(&self, other: &File) -> Result<(), Error> {
         let local = self.dir.metadata().map_err(|_| Error::Storage)?;
-        let other = other.dir.metadata().map_err(|_| Error::Storage)?;
+        let other = other.metadata().map_err(|_| Error::Storage)?;
         if (local.dev(), local.ino()) == (other.dev(), other.ino()) {
             return Err(Error::Conflict);
         }
@@ -1573,7 +1578,8 @@ impl PrivateDirectory {
         Self::create_with_policy(root, false)
     }
 
-    /// Only for an unpublished reservation, under its provisioning fence.
+    /// Only for an unpublished reservation, under its provisioning fence, or
+    /// after the caller has refused an existing directory that is not its own.
     pub(super) fn open_or_create_unpublished(root: &Path) -> Result<(Self, File), Error> {
         Self::create_with_policy(root, true)
     }
@@ -1668,6 +1674,12 @@ impl PrivateDirectory {
         self.dir.sync_all().map_err(|_| Error::Uncertain)
     }
 
+    /// Every entry name, sorted, including the lock and temporary files.
+    pub(super) fn names(&self) -> Result<Vec<OsString>, Error> {
+        self.check_location()?;
+        read_dir_names(self.dir.as_fd()).map_err(|_| Error::Storage)
+    }
+
     pub(super) fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, Error> {
         self.read_optional(name, limit)?.ok_or(Error::Storage)
     }
@@ -1744,7 +1756,7 @@ impl PrivateDirectory {
     }
 }
 
-fn check_dir(dir: &File) -> Result<(), Error> {
+pub(super) fn check_dir(dir: &File) -> Result<(), Error> {
     ensure_owned_directory(dir).map_err(|_| Error::Storage)?;
     if dir.metadata().map_err(|_| Error::Storage)?.mode() & 0o077 != 0 {
         return Err(Error::Storage);

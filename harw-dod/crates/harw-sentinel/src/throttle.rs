@@ -423,7 +423,7 @@ impl CoarseSubject {
             EventKind::FileWrite { path } => Self::FileWrite {
                 path: ContentDigest::of(path.as_bytes()),
             },
-            EventKind::ListenerOpened { port } => Self::Listener { port: *port },
+            EventKind::ListenerOpened { port, .. } => Self::Listener { port: *port },
             EventKind::AuthEvent { outcome } => Self::Auth { outcome: *outcome },
             EventKind::SensorDegraded { sensor } => Self::SensorDegraded {
                 sensor: ContentDigest::of(sensor.as_str().as_bytes()),

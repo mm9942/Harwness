@@ -359,7 +359,7 @@ fn samples_page(snapshot: &DodSnapshot) -> Value {
     .into_page(snapshot)
 }
 
-fn event_kind(sensor: &str, state: SensorHealthState) -> Value {
+fn event_kind(sensor: &str, state: SensorHealthState, virtual_machine: bool) -> Value {
     match state {
         SensorHealthState::Degraded => json!({ "kind": "sensor-degraded", "sensor": sensor }),
         SensorHealthState::Bound | SensorHealthState::Retrying | SensorHealthState::Unknown => {
@@ -368,6 +368,17 @@ fn event_kind(sensor: &str, state: SensorHealthState) -> Value {
                 "sensor": sensor,
                 "state": sensor_state_label(state),
             })
+        }
+        SensorHealthState::NotPresent => {
+            let mut kind = json!({
+                "kind": "sensor-state",
+                "sensor": sensor,
+                "state": sensor_state_label(state),
+            });
+            if virtual_machine {
+                kind["reason"] = json!("virtual_machine");
+            }
+            kind
         }
     }
 }
@@ -396,17 +407,20 @@ fn events_page(snapshot: &DodSnapshot) -> Value {
         let id = bounded(&sensor.id);
         // Der Bericht führt den ältesten Wechsel zuerst; umgekehrt gelesen
         // bleibt bei gleicher Zeit der jüngere vorn (stabile Sortierung).
-        changes.extend(
-            history
-                .iter()
-                .rev()
-                .map(|change| (change.at, id.clone(), change.health)),
-        );
+        // Vom Grund bleibt nur der feste Beleg: anderer Text kann Pfade tragen.
+        changes.extend(history.iter().rev().map(|change| {
+            (
+                change.at,
+                id.clone(),
+                change.health,
+                change.degrade_reason.as_deref() == Some("virtual_machine"),
+            )
+        }));
     }
     if !reported {
         return PageBody::without_data(PageState::Unavailable, verified).into_page(snapshot);
     }
-    changes.sort_by_key(|(at, _, _)| Reverse(*at));
+    changes.sort_by_key(|(at, ..)| Reverse(*at));
     changes.truncate(SECURITY_PAGE_LIMIT);
     PageBody {
         state: PageState::Readable,
@@ -417,12 +431,12 @@ fn events_page(snapshot: &DodSnapshot) -> Value {
         total: None,
         items: changes
             .into_iter()
-            .map(|(at, sensor, state)| {
+            .map(|(at, sensor, state, virtual_machine)| {
                 json!({
                     "sensor": sensor,
                     "observedAt": rfc3339(at),
                     "actor": null,
-                    "kind": event_kind(&sensor, state),
+                    "kind": event_kind(&sensor, state, virtual_machine),
                 })
             })
             .collect(),
@@ -793,6 +807,7 @@ mod tests {
                     ipc: None,
                     landlock: None,
                     coverage: None,
+                    findings_export: None,
                 }),
                 health_export: ExportState::Readable,
                 findings: summarize(&lines, Duration::from_secs(24 * 3600), at(0)),
@@ -1101,6 +1116,37 @@ mod tests {
                 },
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_hardware_names_only_a_proven_virtual_machine() -> TestResult {
+        let mut snapshot = snapshot_of(Vec::new());
+        let change = |offset, reason: Option<&str>| SensorTransition {
+            at: at(offset),
+            health: SensorHealthState::NotPresent,
+            degrade_reason: reason.map(str::to_owned),
+        };
+        report(&mut snapshot)?.sensors[0].detail = Some(SensorDetail {
+            history: Some(vec![
+                change(-30, Some("virtual_machine")),
+                change(-20, None),
+                change(-10, Some("/var/lib/probe")),
+            ]),
+            ..SensorDetail::default()
+        });
+        let page = events_page(&snapshot);
+        let kinds: Vec<&Value> = page["items"]
+            .as_array()
+            .ok_or(TestError::Missing("items"))?
+            .iter()
+            .map(|item| &item["kind"])
+            .collect();
+        let bare = json!({ "kind": "sensor-state", "sensor": "exec", "state": "not_present" });
+        let mut proven = bare.clone();
+        proven["reason"] = json!("virtual_machine");
+        assert_eq!(kinds, [&bare, &bare, &proven]);
+        assert!(!page.to_string().contains("/var/lib"));
         Ok(())
     }
 

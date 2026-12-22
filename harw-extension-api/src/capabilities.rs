@@ -222,6 +222,155 @@ pub trait AgentSpawner: Send + Sync {
         _record: SelectionRecord,
     ) {
     }
+
+    /// Prüft die Bitte eines Aufrufers, einem laufenden Orchestrator ein
+    /// befristetes Weitergaberecht zu geben, **bevor** jemand gefragt wird.
+    ///
+    /// # Description
+    /// Eine Implementierung legt die geprüfte Bitte unter `caller` und
+    /// `call_id` bereit und liefert den Fragetext für die Nutzerin. Gewährt
+    /// ist damit noch nichts.
+    ///
+    /// # Errors
+    /// Ein Grund für das Modell; dann wird keine Frage gestellt. Der Default
+    /// lehnt immer ab.
+    fn review_grant(
+        &self,
+        _caller: &SessionId,
+        _call_id: &ToolCallId,
+        _arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        Err("temporary rights are not available in this session".to_owned())
+    }
+
+    /// Der Kern meldet die Antwort auf die Frage zu genau diesem Aufruf. Nur
+    /// er darf sie melden, nie ein Werkzeug. Der Default ignoriert sie.
+    fn note_grant_answer(&self, _caller: &SessionId, _call_id: &ToolCallId, _answer: GrantAnswer) {}
+
+    /// Hält fest, welches Recht `session` für einen Start fehlte, damit der
+    /// Orchestrator es bei seiner Wurzel erbitten kann.
+    ///
+    /// # Returns
+    /// Die Kennung des Vermerks; `None`, wenn keiner angelegt wurde. Der
+    /// Default legt nie einen an.
+    fn record_missing_rights(
+        &self,
+        _session: &SessionId,
+        _call_id: Option<&ToolCallId>,
+        _missing: MissingRights,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Die befristeten Rechte und Bitten, die `session` sehen darf. Reine
+    /// Anzeige; der Default ist leer.
+    fn grant_view(&self, _session: &SessionId) -> GrantView {
+        GrantView::default()
+    }
+}
+
+/// Was einem Orchestrator fehlte, um ein Ziel (ganz) zu starten.
+///
+/// Reine Daten aus der Laufzeit. Ob `target` existiert, steht bewusst nicht
+/// darin: ein unbekannter und ein verborgener Name sehen gleich aus.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissingRights {
+    /// Der angefragte Zielname.
+    pub target: String,
+    /// `true`, wenn das Ziel selbst nicht freigegeben ist.
+    pub target_not_granted: bool,
+    /// Werkzeuge, die der Orchestrator nicht weitergeben darf.
+    pub tools: BTreeSet<String>,
+    /// Rechte, die seine Sandbox nicht hält.
+    pub permissions: BTreeSet<Permission>,
+}
+
+/// Der Stand eines [`RightRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightRequestState {
+    /// Noch nicht entschieden.
+    Open,
+    /// Ein befristetes Recht wurde dazu gewährt.
+    Granted,
+    /// Abgelehnt.
+    Refused,
+    /// Ohne Antwort abgelaufen.
+    Expired,
+}
+
+/// Ein Vermerk der Laufzeit über ein fehlendes Weitergaberecht.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightRequest {
+    /// Von der Laufzeit vergebene Kennung.
+    pub id: String,
+    /// Der Orchestrator, dem das Recht fehlte.
+    pub session: SessionId,
+    /// Seine Rolle.
+    pub role: String,
+    /// Der Übergabe-Aufruf, bei dem es zuletzt fehlte.
+    pub call_id: Option<ToolCallId>,
+    /// Das Kind, das ohne die Werkzeuge gestartet ist; `None` nach einer
+    /// Ablehnung.
+    pub child: Option<SessionId>,
+    /// Was fehlte.
+    pub missing: MissingRights,
+    /// `true`, sobald der Orchestrator selbst darum gebeten hat.
+    pub asked: bool,
+    /// Der Stand.
+    pub state: RightRequestState,
+}
+
+/// Ein befristetes Weitergaberecht in der Ansicht einer Sitzung.
+///
+/// `None` in `uses_left` und `seconds_left` heißt „bis dieser Lauf endet“ und
+/// ist nicht dasselbe wie 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantSummary {
+    /// Kennung, mit der sich das Recht zurücknehmen lässt.
+    pub id: String,
+    /// Der Orchestrator, der es weitergeben darf.
+    pub receiver: SessionId,
+    /// Seine Rolle.
+    pub receiver_role: String,
+    /// Weitergebbare Werkzeuge.
+    pub tools: BTreeSet<String>,
+    /// Zusätzliche Rechte für die Sandbox des Workers.
+    pub permissions: BTreeSet<Permission>,
+    /// Zusätzliche Netz-Hosts für die Sandbox des Workers.
+    pub hosts: BTreeSet<String>,
+    /// Worker, die erst dieses Recht freigibt.
+    pub targets: BTreeSet<String>,
+    /// Worker, für die es gilt; leer heißt jeder, den der Orchestrator
+    /// starten darf.
+    pub workers: BTreeSet<String>,
+    /// Verbleibende Starts.
+    pub uses_left: Option<u32>,
+    /// Verbleibende Zeit in Sekunden.
+    pub seconds_left: Option<u64>,
+    /// `true` für eine Sitzung auf dem Weg zum Empfänger: sichtbar, für ihre
+    /// eigenen Worker aber nicht nutzbar.
+    pub in_transit: bool,
+}
+
+/// Was eine Sitzung von den befristeten Rechten sieht.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrantView {
+    /// Geltende Rechte.
+    pub rights: Vec<GrantSummary>,
+    /// Bitten: für die Wurzel die offenen darunter, für einen Orchestrator
+    /// die eigenen samt Ausgang.
+    pub requests: Vec<RightRequest>,
+}
+
+/// Die Antwort auf die Frage zu einem befristeten Recht.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantAnswer {
+    /// Die Nutzerin hat genau diesem Aufruf zugestimmt.
+    Approved,
+    /// Sie hat abgelehnt.
+    Rejected,
+    /// Es kam keine Antwort.
+    TimedOut,
 }
 
 /// Katalogdaten eines sichtbaren Delegationsziels (Plan R9, Teil C).

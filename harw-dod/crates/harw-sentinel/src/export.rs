@@ -52,7 +52,12 @@
 //!   be rendered safely (PL-100 WP0.9): the scope is then withheld instead of
 //!   silently dropped;
 //! - `evidence_card` (optional, [`EvidenceCard`]): a small summary of the
-//!   triggering events, at most [`MAX_EVIDENCE_CARD_BYTES`] serialized.
+//!   triggering events, at most [`MAX_EVIDENCE_CARD_BYTES`] serialized;
+//! - `origin` (optional, [`ExportOrigin`], always the last field): sensor,
+//!   listener endpoint and process that **all** matching events share, also
+//!   without `dispatch`. It is display evidence, is not covered by
+//!   `record_digest` and is dropped first when the line would exceed
+//!   [`MAX_LINE_BYTES`]. It does not change `schema_version`.
 //!
 //! Die Feldtypen sind dieselben, die der Hub deserialisiert:
 //! [`harw_types::FindingId`], [`harw_types::HostId`],
@@ -68,7 +73,9 @@
 //! [`MAX_SUMMARY_BYTES`] Bytes), `scope` über [`sanitize_scope`] (wird nie
 //! umgeschrieben, nur zurückgehalten) und jede Zeichenkette der
 //! `evidence_card` über `harw_untrusted_text::escape_line`. Unsichtbare und
-//! steuernde Zeichen erscheinen als sichtbares `\u{…}`.
+//! steuernde Zeichen erscheinen als sichtbares `\u{…}`. `origin` trägt nur
+//! typisierte Werte, einen geprüften Sensornamen und einen escapten
+//! Programmnamen; keiner dieser Werte steht in einer Logzeile.
 //!
 //! # Datei
 //! - geöffnet mit `O_APPEND | O_CREAT`, neu angelegt mit Modus
@@ -115,12 +122,14 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use harw_dod_rules::{Finding, FindingKind, RuleChecked};
-use harw_dod_signals::{EventKind, Hardness, SecurityEvent, Severity};
+use harw_dod_signals::{
+    EventKind, Hardness, ListenerOwner, ListenerTransport, SecurityEvent, Severity,
+};
 use harw_observe::{MetricValue, TelemetrySink};
 use harw_types::{ContentDigest, FindingId, HostId, ImpactSeverity};
 use harw_untrusted_text::{escape_line, is_clean};
@@ -235,6 +244,9 @@ struct ExportLine<'a> {
     listener_history_digest: Option<ContentDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
+    /// Immer das letzte Feld; fällt zuerst weg ([`MAX_LINE_BYTES`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a ExportOrigin>,
 }
 
 /// Alles, was eine Exportzeile über einen Befund trägt (Schema v3).
@@ -285,6 +297,9 @@ pub struct LineFields<'a> {
     pub evidence_card: Option<&'a EvidenceCard>,
     /// Complete trigger-set attribution, not inferred from a rule or summary.
     pub dispatch: Option<&'a DispatchOrigin>,
+    /// Was alle passenden Ereignisse gemeinsam haben; optional und das erste
+    /// Feld, das bei einer zu langen Zeile wegfällt.
+    pub origin: Option<&'a ExportOrigin>,
 }
 
 /// A v4 attribution. Mixed/unknown sensors do not get a dispatch identity.
@@ -300,12 +315,7 @@ impl DispatchOrigin {
     #[must_use]
     pub fn from_events(events: &[&SecurityEvent]) -> Option<Self> {
         let sensor = agreed(events.iter().map(|event| event.sensor.as_str()))?;
-        if sensor.is_empty()
-            || sensor.len() > 64
-            || !sensor
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !is_sensor_name(sensor) {
             return None;
         }
         let uid = agreed(
@@ -330,6 +340,164 @@ impl DispatchOrigin {
     }
 }
 
+/// Ob `sensor` als Sensorname exportiert werden darf: 1 bis 64 Bytes aus
+/// ASCII-Buchstaben, Ziffern, `-`, `_` und `.`.
+fn is_sensor_name(sensor: &str) -> bool {
+    !sensor.is_empty()
+        && sensor.len() <= 64
+        && sensor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Längste Zeile ohne Zeilenumbruch, die die Leser annehmen
+/// (`harw_dod_client::findings::MAX_LINE_BYTES`).
+pub const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Woher ein Befund stammt (`origin`): Sensor, Listener und Prozess.
+///
+/// # Description
+/// Trägt nur, was **alle** passenden Ereignisse gemeinsam haben — nie
+/// geraten. Ein fehlender Wert ist unbekannt; mit `several_sources`
+/// unterscheiden sich die Quellen in mindestens einem Merkmal.
+/// `socket_uid` ist der Besitzer des Sockets, kein Beleg für das Programm.
+///
+/// Nur zur Anzeige: `record_digest` deckt diese Angaben nicht ab. Vertrauen
+/// verdienen sie nur so weit wie die geprüfte Exportdatei (Eigentümer und
+/// festgehaltenes Verzeichnis). Die Feldreihenfolge ist die
+/// Schreibreihenfolge.
+///
+/// # Concurrency
+/// Reiner Werttyp, `Send + Sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportOrigin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sensor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener: Option<OriginListener>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<OriginProcess>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    several_sources: bool,
+}
+
+/// Der lauschende Socket eines [`ExportOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OriginListener {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<&'static str>,
+}
+
+/// Der beobachtete Prozess eines [`ExportOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OriginProcess {
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl ExportOrigin {
+    /// Was ein einzelnes Ereignis über seine Herkunft sagt.
+    #[must_use]
+    pub fn of_event(event: &SecurityEvent) -> Self {
+        let sensor = event.sensor.as_str();
+        let listener = match &event.kind {
+            EventKind::ListenerOpened { port, endpoint } => {
+                let endpoint = endpoint.as_ref();
+                Some(OriginListener {
+                    protocol: endpoint.map(|endpoint| transport_label(endpoint.protocol)),
+                    address: endpoint.map(|endpoint| endpoint.address),
+                    port: Some(*port),
+                    socket_uid: endpoint.map(|endpoint| endpoint.socket_uid),
+                    owner: endpoint.map(|endpoint| owner_label(endpoint.owner)),
+                })
+            }
+            _ => None,
+        };
+        let process = event
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.process.as_ref())
+            .filter(|process| process.pid != 0)
+            .map(|process| OriginProcess {
+                pid: process.pid,
+                name: process
+                    .comm
+                    .as_deref()
+                    .map(|comm| escape_line(comm, MAX_EVIDENCE_COMM_CHARS))
+                    .filter(|name| !name.is_empty()),
+            });
+        Self {
+            sensor: is_sensor_name(sensor).then(|| sensor.to_owned()),
+            listener,
+            process,
+            several_sources: false,
+        }
+    }
+
+    /// Behält nur, was `self` und `other` gemeinsam haben. Jede Abweichung
+    /// löscht das Merkmal und setzt `several_sources` dauerhaft.
+    pub fn merge(&mut self, other: &Self) {
+        let mut differs = keep_shared(&mut self.sensor, other.sensor.as_ref());
+        differs |= match (self.listener.as_mut(), other.listener.as_ref()) {
+            (Some(own), Some(other)) => own.merge(other),
+            _ => keep_shared(&mut self.listener, other.listener.as_ref()),
+        };
+        differs |= keep_shared(&mut self.process, other.process.as_ref());
+        self.several_sources |= differs || other.several_sources;
+    }
+
+    /// Übernimmt zusätzlich eine anderswo festgestellte Abweichung der
+    /// Quellen; ein gesetztes `several_sources` bleibt gesetzt.
+    #[must_use]
+    pub fn with_several_sources(mut self, several: bool) -> Self {
+        self.several_sources |= several;
+        self
+    }
+}
+
+impl OriginListener {
+    /// Vergleicht jedes Merkmal für sich; `true` bei einer Abweichung.
+    fn merge(&mut self, other: &Self) -> bool {
+        // `0.0.0.0` und `::` heißen zusammen „jede Adresse": der übliche
+        // Dienst auf IPv4 und IPv6, keine zweite Quelle.
+        let everywhere = match (self.address, other.address) {
+            (Some(own), Some(other)) => {
+                own != other && own.is_unspecified() && other.is_unspecified()
+            }
+            _ => false,
+        };
+        let mut differs = if everywhere {
+            self.address = Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            false
+        } else {
+            keep_shared(&mut self.address, other.address.as_ref())
+        };
+        differs |= keep_shared(&mut self.protocol, other.protocol.as_ref());
+        differs |= keep_shared(&mut self.port, other.port.as_ref());
+        differs |= keep_shared(&mut self.socket_uid, other.socket_uid.as_ref());
+        differs |= keep_shared(&mut self.owner, other.owner.as_ref());
+        differs
+    }
+}
+
+/// Leert `own`, wenn `other` abweicht, und meldet dann `true`.
+fn keep_shared<T: PartialEq>(own: &mut Option<T>, other: Option<&T>) -> bool {
+    let differs = own.as_ref() != other;
+    if differs {
+        *own = None;
+    }
+    differs
+}
+
 impl<'a> LineFields<'a> {
     /// Die Felder eines geprüften Befundes mit seinem Throttle-Stempel; ohne
     /// Scope, Cgroup, Record und Karte.
@@ -339,8 +507,8 @@ impl<'a> LineFields<'a> {
     /// - `stamp` (`ThrottleStamp`): seine Entscheidung im Throttle.
     ///
     /// # Returns
-    /// Die Felder; `scope`, `cgroup_kid`, `record_digest` und
-    /// `evidence_card` sind `None`.
+    /// Die Felder; `scope`, `cgroup_kid`, `record_digest`, `evidence_card`,
+    /// `dispatch` und `origin` sind `None`.
     #[must_use]
     pub fn of(finding: &'a Finding<RuleChecked>, stamp: ThrottleStamp) -> Self {
         Self {
@@ -357,6 +525,7 @@ impl<'a> LineFields<'a> {
             record_digest: None,
             evidence_card: None,
             dispatch: None,
+            origin: None,
         }
     }
 }
@@ -555,6 +724,27 @@ pub const fn hardness_label(hardness: Hardness) -> &'static str {
     }
 }
 
+/// Die Export-Schreibweise von `origin.listener.protocol`.
+///
+/// Erschöpfendes `match` ohne Wildcard, wie [`impact_severity`].
+const fn transport_label(transport: ListenerTransport) -> &'static str {
+    match transport {
+        ListenerTransport::Tcp => "tcp",
+        ListenerTransport::Udp => "udp",
+    }
+}
+
+/// Die Export-Schreibweise von `origin.listener.owner`.
+///
+/// Erschöpfendes `match` ohne Wildcard, wie [`impact_severity`].
+const fn owner_label(owner: ListenerOwner) -> &'static str {
+    match owner {
+        ListenerOwner::Resolved => "resolved",
+        ListenerOwner::NoPermission => "no_permission",
+        ListenerOwner::NotFound => "not_found",
+    }
+}
+
 /// Escapt eine Befund-Zusammenfassung für den Export.
 ///
 /// # Description
@@ -610,7 +800,8 @@ pub fn sanitize_scope(raw: Option<&str>) -> Option<&str> {
 /// # Description
 /// `summary` geht durch [`sanitize_summary`], `scope` durch
 /// [`sanitize_scope`]; ein nicht leerer, aber nicht darstellbarer Scope wird
-/// weggelassen und als `scope_obfuscated: true` gemeldet.
+/// weggelassen und als `scope_obfuscated: true` gemeldet. Wäre die Zeile mit
+/// `origin` länger als [`MAX_LINE_BYTES`], fällt `origin` weg.
 ///
 /// # Arguments
 /// - `fields` (`&LineFields`): der Befund samt Stempel, Herkunft, Record und
@@ -641,7 +832,7 @@ fn encode_attributed(
 ) -> Result<String, serde_json::Error> {
     let scope = sanitize_scope(fields.scope);
     let scope_obfuscated = scope.is_none() && fields.scope.is_some_and(|raw| !raw.is_empty());
-    let line = ExportLine {
+    let mut line = ExportLine {
         schema_version: if fields.dispatch.is_some() {
             DISPATCH_SCHEMA_VERSION
         } else {
@@ -679,8 +870,12 @@ fn encode_attributed(
                 && fields.cgroup_kid.is_some_and(|id| id != 0)
                 && fields.record_digest.is_some()
         }),
+        origin: fields.origin,
     };
     let mut encoded = serde_json::to_string(&line)?;
+    if encoded.len() > MAX_LINE_BYTES && line.origin.take().is_some() {
+        encoded = serde_json::to_string(&line)?;
+    }
     encoded.push('\n');
     Ok(encoded)
 }
@@ -1860,6 +2055,7 @@ mod tests {
             record_digest: None,
             evidence_card: None,
             dispatch: None,
+            origin: None,
         }
     }
 
@@ -1912,6 +2108,7 @@ mod tests {
             record_digest: Some(record_digest),
             evidence_card: Some(card),
             dispatch: None,
+            origin: None,
         };
         encode_line(&fields, &host()?, INSTANCE, 7).map_err(ctx("encode"))
     }
@@ -2284,6 +2481,272 @@ mod tests {
             serde_json::from_str(line.trim_end()).map_err(ctx("hub-shaped parse"))?;
         assert!(parsed.summary.len() <= MAX_SUMMARY_BYTES);
         assert!(parsed.summary.starts_with("evil\\u{000a}{"));
+        Ok(())
+    }
+
+    /// Ein TCP-Listener mit Endpunkt und bekanntem Prozess `demo`.
+    fn listener_event(address: &str, port: u16, pid: u32) -> TestResult<SecurityEvent> {
+        Ok(SecurityEvent {
+            sensor: harw_types::SensorId::from_str("listener-0"),
+            observed_at: Timestamp::UNIX_EPOCH,
+            actor: Some(harw_dod_signals::Actor {
+                uid: 1000,
+                auid: None,
+                cgroup: None,
+                process: Some(process_context(pid, Some("demo"))),
+            }),
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: Some(harw_dod_signals::ListenerEndpoint {
+                    protocol: ListenerTransport::Tcp,
+                    address: address.parse().map_err(ctx("test address"))?,
+                    socket_uid: 1000,
+                    owner: ListenerOwner::Resolved,
+                }),
+            },
+        })
+    }
+
+    /// Eine schlichte Zeile von `rule_id` mit `origin`.
+    fn line_with_origin(rule_id: &str, origin: Option<&ExportOrigin>) -> TestResult<String> {
+        let id = finding_id()?;
+        encode(&LineFields {
+            origin,
+            ..fields(
+                &id,
+                rule_id,
+                Severity::High,
+                "s",
+                Timestamp::UNIX_EPOCH,
+                None,
+            )
+        })
+    }
+
+    #[test]
+    fn origin_is_the_last_field_and_every_reader_accepts_it() -> TestResult {
+        let event = listener_event("192.0.2.7", 8080, 4711)?;
+        let origin = ExportOrigin::of_event(&event);
+        let dispatch =
+            DispatchOrigin::from_events(&[&event]).ok_or(TestError::Missing("dispatch"))?;
+        let id = finding_id()?;
+        for (dispatch, version) in [(None, 3), (Some(&dispatch), 4)] {
+            let text = encode(&LineFields {
+                dispatch,
+                origin: Some(&origin),
+                ..fields(
+                    &id,
+                    "listener-new",
+                    Severity::High,
+                    "s",
+                    Timestamp::UNIX_EPOCH,
+                    None,
+                )
+            })?;
+            assert!(
+                text.ends_with(concat!(
+                    r#","origin":{"sensor":"listener-0","listener":{"protocol":"tcp","#,
+                    r#""address":"192.0.2.7","port":8080,"socket_uid":1000,"owner":"resolved"},"#,
+                    r#""process":{"pid":4711,"name":"demo"}}}"#,
+                    "\n"
+                )),
+                "{text}"
+            );
+            // Die Spiegel stehen für die Leser vor `origin`.
+            let hub: HubDodFinding =
+                serde_json::from_str(text.trim_end()).map_err(ctx("hub reader"))?;
+            assert_eq!(hub.schema_version, Some(version));
+            let signals: SecuritySignalsLine =
+                serde_json::from_str(text.trim_end()).map_err(ctx("security_signals reader"))?;
+            assert_client_contract(&signals);
+
+            let row = harw_dod_client::parse_finding_line(&text)
+                .ok_or(TestError::Missing("client row"))?;
+            assert_eq!(row.schema_version, Some(version));
+            assert_eq!(row.dispatch.is_some(), dispatch.is_some());
+            let read = row.origin.ok_or(TestError::Missing("client origin"))?;
+            assert_eq!(read.sensor.as_deref(), Some("listener-0"));
+            assert!(!read.several_sources);
+            assert_eq!(
+                read.listener,
+                Some(harw_dod_client::OriginListener {
+                    protocol: Some(harw_dod_client::ListenerProtocol::Tcp),
+                    address: Some("192.0.2.7".parse().map_err(ctx("address"))?),
+                    port: Some(8080),
+                    socket_uid: Some(1000),
+                    owner: Some(harw_dod_client::ListenerOwner::Resolved),
+                })
+            );
+            assert_eq!(
+                read.process,
+                Some(harw_dod_client::OriginProcess {
+                    pid: 4711,
+                    name: Some("demo".to_owned()),
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn origin_labels_are_the_reader_spellings() {
+        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            let label = transport_label(transport);
+            assert_eq!(
+                harw_dod_client::ListenerProtocol::from_wire(label).map(|value| value.as_str()),
+                Some(label)
+            );
+        }
+        for owner in [
+            ListenerOwner::Resolved,
+            ListenerOwner::NoPermission,
+            ListenerOwner::NotFound,
+        ] {
+            let label = owner_label(owner);
+            assert_eq!(
+                harw_dod_client::ListenerOwner::from_wire(label).map(|value| value.as_str()),
+                Some(label)
+            );
+        }
+    }
+
+    #[test]
+    fn origin_leaves_unknown_facts_out() -> TestResult {
+        let bare = SecurityEvent {
+            sensor: harw_types::SensorId::from_str("bad sensor"),
+            observed_at: Timestamp::UNIX_EPOCH,
+            actor: None,
+            kind: EventKind::ListenerOpened {
+                port: 8080,
+                endpoint: None,
+            },
+        };
+        let origin = serde_json::to_value(ExportOrigin::of_event(&bare)).map_err(ctx("origin"))?;
+        assert_eq!(origin, serde_json::json!({"listener": {"port": 8080}}));
+
+        let mut nobody = listener_event("::1", 8080, 0)?;
+        assert_eq!(ExportOrigin::of_event(&nobody).process, None, "pid 0");
+        nobody.sensor = harw_types::SensorId::from_str(&"s".repeat(65));
+        assert_eq!(ExportOrigin::of_event(&nobody).sensor, None);
+
+        let text = line_with_origin("egress-flow", None)?;
+        assert!(!text.contains("\"origin\""), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn origin_merge_keeps_only_shared_facts() -> TestResult {
+        let merged = |first: &SecurityEvent, second: &SecurityEvent| {
+            let mut origin = ExportOrigin::of_event(first);
+            origin.merge(&ExportOrigin::of_event(second));
+            origin
+        };
+        let address = |origin: &ExportOrigin| {
+            origin
+                .listener
+                .as_ref()
+                .and_then(|listener| listener.address)
+        };
+        let v4 = listener_event("0.0.0.0", 8080, 7)?;
+        let v6 = listener_event("::", 8080, 7)?;
+        assert_eq!(merged(&v4, &v4), ExportOrigin::of_event(&v4));
+        for origin in [merged(&v4, &v6), merged(&v6, &v4)] {
+            assert_eq!(origin, ExportOrigin::of_event(&v6), "every address");
+            assert!(!origin.several_sources);
+        }
+
+        let loopback = merged(
+            &listener_event("127.0.0.1", 8080, 7)?,
+            &listener_event("::1", 8080, 7)?,
+        );
+        assert_eq!(address(&loopback), None);
+        assert!(loopback.several_sources);
+        let listener = loopback.listener.ok_or(TestError::Missing("listener"))?;
+        assert_eq!(listener.port, Some(8080), "the other facts are shared");
+        assert_eq!(listener.owner, Some("resolved"));
+
+        let mut other_sensor = v4.clone();
+        other_sensor.sensor = harw_types::SensorId::from_str("listener-1");
+        let origin = merged(&v4, &other_sensor);
+        assert_eq!(origin.sensor, None);
+        assert!(origin.listener.is_some() && origin.process.is_some());
+        assert!(origin.several_sources);
+
+        let origin = merged(&v4, &listener_event("0.0.0.0", 9090, 7)?);
+        assert_eq!(
+            origin.listener.as_ref().map(|listener| listener.port),
+            Some(None)
+        );
+        assert!(address(&origin).is_some() && origin.several_sources);
+
+        // Ein gelöschtes Merkmal kommt nicht zurück.
+        let mut origin = merged(&v4, &listener_event("0.0.0.0", 8080, 8)?);
+        assert_eq!(origin.process, None);
+        origin.merge(&ExportOrigin::of_event(&v4));
+        assert_eq!(origin.process, None);
+        assert!(origin.several_sources);
+
+        let single = ExportOrigin::of_event(&v4);
+        assert!(!single.clone().with_several_sources(false).several_sources);
+        assert!(single.with_several_sources(true).several_sources);
+        assert!(origin.with_several_sources(false).several_sources, "sticky");
+        Ok(())
+    }
+
+    #[test]
+    fn origin_escapes_and_bounds_a_hostile_program_name() -> TestResult {
+        let mut event = listener_event("::", 8080, 9)?;
+        let hostile = format!("a\n\u{202E}{}", "\u{1}".repeat(40));
+        if let Some(actor) = event.actor.as_mut() {
+            actor.process = Some(process_context(9, Some(hostile.as_str())));
+        }
+        let origin = ExportOrigin::of_event(&event);
+        let name = origin
+            .process
+            .as_ref()
+            .and_then(|process| process.name.as_deref())
+            .ok_or(TestError::Missing("program name"))?;
+        assert!(name.starts_with("a\\u{000a}\\u{202e}"), "{name}");
+        assert!(is_clean(name) && name.chars().count() <= MAX_EVIDENCE_COMM_CHARS);
+
+        for comm in [None, Some("")] {
+            if let Some(actor) = event.actor.as_mut() {
+                actor.process = Some(process_context(9, comm));
+            }
+            assert_eq!(
+                ExportOrigin::of_event(&event).process,
+                Some(OriginProcess { pid: 9, name: None })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlong_line_drops_the_origin_first() -> TestResult {
+        let origin = ExportOrigin::of_event(&listener_event("192.0.2.7", 8080, 4711)?);
+        // Eine Regelkennung, mit der die Zeile ohne Umbruch genau passt.
+        let filling = |origin: Option<&ExportOrigin>| -> TestResult<String> {
+            let empty = line_with_origin("", origin)?;
+            (MAX_LINE_BYTES + 1)
+                .checked_sub(empty.len())
+                .map(|room| "r".repeat(room))
+                .ok_or(TestError::Missing("room for the rule id"))
+        };
+
+        let full = filling(None)?;
+        let plain = line_with_origin(&full, None)?;
+        assert_eq!(plain.trim_end().len(), MAX_LINE_BYTES);
+        assert_eq!(line_with_origin(&full, Some(&origin))?, plain);
+
+        let fits = filling(Some(&origin))?;
+        let kept = line_with_origin(&fits, Some(&origin))?;
+        assert_eq!(kept.trim_end().len(), MAX_LINE_BYTES);
+        assert!(kept.contains("\"origin\""));
+        let over = format!("{fits}r");
+        assert_eq!(
+            line_with_origin(&over, Some(&origin))?,
+            line_with_origin(&over, None)?
+        );
         Ok(())
     }
 

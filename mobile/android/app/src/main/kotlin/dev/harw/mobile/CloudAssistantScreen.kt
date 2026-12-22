@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -24,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,8 +34,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +69,7 @@ import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.CloudAssistantAccess
 import uniffi.harw_mobile_ffi.MobileCloudAssistantSnapshot
 import uniffi.harw_mobile_ffi.MobileCloudAssistantStatus
+import uniffi.harw_mobile_ffi.MobileCloudAssistantTurn
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.ServerProfile
 
@@ -109,19 +116,28 @@ internal interface AssistantFollowUpStorage {
     suspend fun clear()
 }
 
-private class SavedFollowUps(private val store: FollowUpStore, private val target: FollowUpKey) : AssistantFollowUpStorage {
-    override suspend fun load(): FollowUpQueue? = onDisk(null) { (store.load(target) as? FollowUpLoad.Found)?.queue }
+private class SavedFollowUps(
+    private val store: DeviceStore,
+    private val target: FollowUpKey,
+    private val sessions: FollowUps,
+) : AssistantFollowUpStorage {
+    private val reset = sessions.resets
+
+    override suspend fun load(): FollowUpQueue? =
+        onDisk(null) { (store.followUps.load(target) as? FollowUpLoad.Found)?.queue }
 
     override suspend fun save(queue: FollowUpQueue): Boolean = onDisk(false) {
-        store.save(target, queue)
+        // A late write must not bring back what a removed profile or setup left behind.
+        check(reset == sessions.resets && !store.hasPendingReset())
+        store.followUps.save(target, queue)
         true
     }
 
-    override suspend fun clear() = onDisk(Unit) { store.delete(target) }
+    override suspend fun clear() = onDisk(Unit) { store.followUps.delete(target) }
 
     private suspend fun <T> onDisk(failed: T, use: () -> T): T = withContext(Dispatchers.IO) {
         try {
-            use()
+            SharedStorageLock.withLock { use() }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -131,9 +147,12 @@ private class SavedFollowUps(private val store: FollowUpStore, private val targe
 }
 
 /** Null while the owner is not completely known. The messages then stay in memory. */
-internal fun assistantFollowUpStorage(connection: HarwConnection, id: String): AssistantFollowUpStorage? {
+internal fun assistantFollowUpStorage(
+    context: Context, connection: HarwConnection, id: String,
+): AssistantFollowUpStorage? {
     val target = FollowUpKey.of(ChatFileSlot(ChatFileOwner.of(connection.state.value), id)) ?: return null
-    return SavedFollowUps(connection.followUpStore, target)
+    // The files share one lock and one key, so this store is the same as that of the session chats.
+    return SavedFollowUps(DeviceStore(context.applicationContext), target, connection.followUps)
 }
 
 /**
@@ -179,6 +198,10 @@ internal class AssistantFollowUps(
     fun canResend(id: String): Boolean =
         id in missing && id in choices && item(id)?.state == FollowUpState.Uncertain
 
+    /** Its ID may already stand for the present text at the host. */
+    fun canEdit(id: String): Boolean =
+        id !in delivered && item(id)?.state.let { it == FollowUpState.Waiting || it == FollowUpState.Paused }
+
     fun next(): FollowUp? = if (hidden) null else queue.nextToSend()
 
     suspend fun load() {
@@ -199,8 +222,7 @@ internal class AssistantFollowUps(
     }
 
     suspend fun edit(id: String, text: String): Boolean {
-        val editable = item(id)?.state.let { it == FollowUpState.Waiting || it == FollowUpState.Paused }
-        if (!editable || text.isBlank() || !accepts(text)) return false
+        if (!canEdit(id) || text.isBlank() || !accepts(text)) return false
         queue = queue.edit(id, text)
         reasons = reasons - id
         save()
@@ -225,9 +247,11 @@ internal class AssistantFollowUps(
         if (next()?.id != id) return false
         queue = queue.with(id, FollowUpState.Sending)
         reasons = reasons - id
-        missing = missing - id
-        if (save()) return item(id)?.state == FollowUpState.Sending
-        queue = queue.with(id, FollowUpState.Paused)
+        if (save()) {
+            missing = missing - id
+            return item(id)?.state == FollowUpState.Sending
+        }
+        queue = queue.with(id, unsent(id))
         reasons = reasons + (id to R.string.assistant_follow_up_not_saved)
         return false
     }
@@ -238,7 +262,7 @@ internal class AssistantFollowUps(
     suspend fun refused(id: String, reason: Int) {
         if (item(id) == null) return
         reasons = reasons + (id to reason)
-        change(id) { it.with(id, FollowUpState.Paused) }
+        change(id) { it.with(id, unsent(id)) }
     }
 
     suspend fun retryLater(id: String) {
@@ -334,6 +358,9 @@ internal class AssistantFollowUps(
         missing = missing - id
     }
 
+    /** A refused resend proves nothing about the first delivery, so that stays unclear. */
+    private fun unsent(id: String) = if (id in delivered) FollowUpState.Uncertain else FollowUpState.Paused
+
     /** Leaving the screen must not drop a change. Each save takes the newest queue. */
     private suspend fun save(): Boolean = storage == null || withContext(NonCancellable) {
         saving.withLock {
@@ -342,7 +369,10 @@ internal class AssistantFollowUps(
                 storage.clear()
                 true
             } else {
-                storage.save(current)
+                // An earlier delivery must still count after a restart, also while its resend waits.
+                storage.save(current.copy(items = current.items.map {
+                    if (it.id in delivered && it.state != FollowUpState.Sending) it.copy(state = FollowUpState.Uncertain) else it
+                }))
             }
         }
     }
@@ -475,10 +505,12 @@ internal fun AssistantFollowUpList(
     canUseAsNew: Boolean,
     onCheck: (String) -> Unit,
     canCheck: Boolean,
+    canEdit: (String) -> Boolean = { true },
     canResend: (String) -> Boolean = { false },
     resendLabel: Int = R.string.cloud_screen_resend,
     onResend: (String) -> Unit = {},
     note: Int? = null,
+    keyboard: KeyboardOptions = KeyboardOptions.Default,
     details: @Composable (FollowUp) -> Unit = {},
 ) {
     // A message can be settled while its text is being changed.
@@ -525,7 +557,7 @@ internal fun AssistantFollowUpList(
                     }
                 }
                 if (item.state != FollowUpState.Sending) Row {
-                    if (item.state != FollowUpState.Uncertain) {
+                    if (item.state != FollowUpState.Uncertain && canEdit(item.id)) {
                         TextButton(onClick = { onEdit(AssistantFollowUpEdit(item.id, item.text)) }) {
                             Text(stringResource(R.string.assistant_follow_up_edit))
                         }
@@ -535,13 +567,14 @@ internal fun AssistantFollowUpList(
             }
         }
     }
-    if (edit != null) AssistantFollowUpEditor(edit, accepts, onSave, onClose = { onEdit(null) })
+    if (edit != null) AssistantFollowUpEditor(edit, accepts, keyboard, onSave, onClose = { onEdit(null) })
 }
 
 @Composable
 private fun AssistantFollowUpEditor(
     edit: AssistantFollowUpEdit,
     accepts: (String) -> Boolean,
+    keyboard: KeyboardOptions,
     onSave: suspend (String, String) -> Boolean,
     onClose: () -> Unit,
 ) {
@@ -553,15 +586,19 @@ private fun AssistantFollowUpEditor(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
         title = { Text(stringResource(R.string.assistant_follow_up_edit_title)) },
         text = {
-            OutlinedTextField(
-                value = edit.text,
-                onValueChange = { edit.text = it; refused = false },
-                isError = !valid || refused,
-                supportingText = if (valid && !refused) null
-                else ({ Text(stringResource(R.string.assistant_follow_up_invalid)) }),
-                maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            // A dialog brings its own registry. Nothing of a private message goes into Android's saved state.
+            CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                OutlinedTextField(
+                    value = edit.text,
+                    onValueChange = { edit.text = it; refused = false },
+                    isError = !valid || refused,
+                    supportingText = if (valid && !refused) null
+                    else ({ Text(stringResource(R.string.assistant_follow_up_invalid)) }),
+                    keyboardOptions = keyboard,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         },
         confirmButton = {
             TextButton(enabled = edit.text.isNotBlank() && valid, onClick = {
@@ -596,11 +633,11 @@ internal fun AssistantStoppedNotice(
     }
 }
 
-/** [supported] is null until this connection was asked. */
+/** [supported] is null until this connection was asked. Without [again] one unsuccessful stop is the last one. */
 @Composable
-internal fun AssistantStopButton(stop: AssistantStop, supported: Boolean?, onStop: () -> Unit) {
+internal fun AssistantStopButton(stop: AssistantStop, supported: Boolean?, again: Boolean = true, onStop: () -> Unit) {
     val stopping = stop.pending || stop.accepted
-    OutlinedButton(enabled = supported == true && !stopping, onClick = onStop) {
+    OutlinedButton(enabled = supported == true && !stopping && (again || stop.notice == null), onClick = onStop) {
         Text(stringResource(if (stopping) R.string.assistant_follow_up_stopping else R.string.assistant_follow_up_stop))
     }
 }
@@ -615,7 +652,6 @@ internal fun AssistantStopNote(stop: AssistantStop, supported: Boolean?) {
     )
 }
 
-
 /** A separate route. No session composer, saved input, import, attachment, tool, or local fallback. */
 @Composable
 internal fun CloudAssistantScreen(
@@ -626,10 +662,11 @@ internal fun CloudAssistantScreen(
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val followUps = remember(owner) {
-        AssistantFollowUps(assistantFollowUpStorage(connection, CloudFollowUps)) {
+        AssistantFollowUps(assistantFollowUpStorage(context, connection, CloudFollowUps)) {
             it.toByteArray(Charsets.UTF_8).size <= AssistantPromptBytes
         }
     }
@@ -777,9 +814,13 @@ internal fun CloudAssistantScreen(
                 sendsEnded++
                 if (result.status == MobileCloudAssistantStatus.READY && result.turns.none { it.clientMessageId == id }) {
                     snapshot = result
-                    followUps.unclear(id)
-                    notice = R.string.cloud_screen_delivery_unconfirmed
-                    check = true
+                    if (stopping.settle()) {
+                        followUps.stopped(id)
+                    } else {
+                        followUps.unclear(id)
+                        notice = R.string.cloud_screen_delivery_unconfirmed
+                        check = true
+                    }
                 } else {
                     if (result.status == MobileCloudAssistantStatus.READY) followUps.confirmed(id)
                     show(result)
@@ -851,7 +892,7 @@ internal fun CloudAssistantScreen(
     val sending = sendingId != null
     val recallBytes = remember(result) { cloudTurnBytes(turns) }
     val selectedBytes = selectedRecall.sumOf { recallBytes[it] ?: 0 }
-    val canSubmitNew = draft.isNotBlank() && followUps.loaded &&
+    val canSubmitNew = draft.isNotBlank() && followUps.loaded && !followUps.full &&
         (selectedModel == null || availableModels?.contains(selectedModel) == true) && (!recallMode ||
         (owner.recallSupported && selectedRecall.size in 1..AssistantRecallTurns &&
             selectedRecall.all(recallBytes::containsKey) && selectedBytes <= AssistantRecallBytes))
@@ -866,6 +907,7 @@ internal fun CloudAssistantScreen(
     }
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(title = stringResource(R.string.directory_cloud_assistant), onBack = onBack) {
+            AssistantModeBadge(AssistantMode.PrivateCloud)
             TextButton(enabled = idle, onClick = { enqueue(CloudAssistantCommand.Status) }) {
                 Text(stringResource(R.string.chat_approval_reload))
             }
@@ -913,9 +955,9 @@ internal fun CloudAssistantScreen(
                 Text(stringResource(R.string.cloud_screen_history_scope))
                 ServerVisibilityNote()
                 if (owner.sharedSupported) {
-                    OutlinedButton(
-                        onClick = { openSharedRoom = true },
-                    ) { Text(stringResource(R.string.cloud_shared_assistant_open)) }
+                    OutlinedButton(onClick = { openSharedRoom = true }) {
+                        Text(stringResource(R.string.cloud_shared_assistant_open))
+                    }
                 }
             }
             when (result?.status) {
@@ -930,9 +972,9 @@ internal fun CloudAssistantScreen(
                 }
                 MobileCloudAssistantStatus.READY -> {
                     item {
-                        OutlinedButton(
-                            onClick = { searching = true },
-                        ) { Text(stringResource(R.string.cloud_screen_search_sessions)) }
+                        OutlinedButton(onClick = { searching = true }) {
+                            Text(stringResource(R.string.cloud_screen_search_sessions))
+                        }
                     }
                     if (owner.recallSupported && turns.isNotEmpty()) item {
                         TextButton(onClick = {
@@ -1013,6 +1055,7 @@ internal fun CloudAssistantScreen(
                 canUseAsNew = draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
                 onCheck = { enqueue(CloudAssistantCommand.Status) },
                 canCheck = idle,
+                canEdit = followUps::canEdit,
                 canResend = followUps::canResend,
                 resendLabel = R.string.cloud_screen_resend,
                 onResend = followUps::resend,

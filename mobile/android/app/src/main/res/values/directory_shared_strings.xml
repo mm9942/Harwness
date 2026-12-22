@@ -122,7 +122,7 @@
     <string name="personal_uia_activity_review_notice">The checks are complete. Marking this notice as read leaves the owner’s decision open.</string>
     <string name="personal_uia_activity_mark_read">Mark as read on this device</string>
     <string name="personal_uia_activity_read_marker_unavailable">Read status is unavailable on this device.</string>
-    <string name="personal_uia_activity_owner_acceptance">Awaiting owner acceptance</string>
+    <string name="personal_uia_activity_owner_acceptance">Your decision: see Results</string>
     <string name="personal_uia_work_export">Export work reference</string>
     <string name="personal_uia_work_export_done">Work reference saved.</string>
     <string name="personal_uia_work_export_failed">The work reference could not be exported.</string>

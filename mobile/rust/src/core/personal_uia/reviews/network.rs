@@ -48,6 +48,7 @@ enum Action {
     Outreach(AssistantOutreachAction, Option<outreach::Preview>),
     Scheduling(AssistantSchedulingAction, Option<scheduling::Preview>),
     ReminderNotes(scheduling::Notes),
+    Automation(scheduling::Automation),
 }
 
 impl Authority {
@@ -221,6 +222,14 @@ impl MobilePersonalUiaVisit {
                     false,
                 )
             }
+            Action::Automation(operation) => {
+                let writing = operation.writes();
+                (
+                    self.automate(operation, grant_revision, sharing_revision, until)
+                        .await?,
+                    writing,
+                )
+            }
             Action::Planning(action, preview) => {
                 let writing = action.writes();
                 let request = AssistantPlanningRequest {
@@ -322,5 +331,21 @@ mod tests {
                 .resolve(reject(0), now + Duration::from_secs(5))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_schedule_confirm_needs_its_own_current_page() {
+        let now = Instant::now();
+        let confirm = || Command::Automation {
+            step: super::super::MobileAutomationStep::Confirm,
+        };
+        assert!(matches!(
+            proposals(now).resolve(confirm(), now),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            proposals(now).resolve(confirm(), now + Duration::from_secs(5)),
+            Err(Status::RefreshRequired)
+        ));
     }
 }

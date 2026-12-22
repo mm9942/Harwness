@@ -3079,6 +3079,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                         }
                         .into(),
                     ),
+                    dispatcher: None,
                     findings: Vec::new(),
                     verdicts: None,
                     feed_head: None,
@@ -3103,6 +3104,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                         terminal_committed: None,
                         terminal: Vec::new(),
                     }),
+                    history: None,
                 })
             },
         )
@@ -6601,7 +6603,10 @@ async fn damaged_limits_are_told_and_only_a_reset_repairs_them() -> TestResult {
     std::fs::write(file.ok_or("no limits file")?, "geheim")?;
 
     let shown = owner.budget_show(&session)?;
-    assert!(shown.ok && shown.text.contains("/budget reset"), "{shown:?}");
+    assert!(
+        shown.ok && shown.text.contains("/budget reset"),
+        "{shown:?}"
+    );
     assert!(!shown.text.contains("geheim"));
     assert!(shown.data.ok_or("no data")?["limits"]["turn_rounds"].is_null());
     let refused = owner.budget_set(&session, &rounds(4)).await?;

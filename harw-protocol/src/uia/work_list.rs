@@ -344,6 +344,9 @@ pub struct AssistantWorkAttribution {
     pub executor: Option<AssistantWorkParty>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator: Option<AssistantWorkParty>,
+    /// A stable snake_case word: `analysis`, `review`, `verify_artifact` or
+    /// `text_review`. Never the text of a request. Clients show an unknown
+    /// word as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

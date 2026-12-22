@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_look_tone_action">Handlungsbedarf</string>
+    <string name="dod_look_tone_attention">Bitte ansehen</string>
+    <string name="dod_look_tone_good">Funktioniert</string>
+    <string name="dod_look_tone_neutral">Information</string>
+    <string name="dod_look_details">Technische Details</string>
+    <string name="dod_look_details_open">Eingeblendet</string>
+    <string name="dod_look_details_closed">Ausgeblendet</string>
+
+    <string name="dod_look_time_now">Gerade eben</string>
+    <string name="dod_look_time_minutes">Vor %1$d Min.</string>
+    <string name="dod_look_time_today">Heute, %1$s</string>
+    <string name="dod_look_time_yesterday">Gestern, %1$s</string>
+
+    <string name="dod_look_rule_egress_flow_title">Verbindung zu einer nicht erlaubten Adresse</string>
+    <string name="dod_look_rule_egress_flow_meaning">Ein Programm hat sich mit einer Adresse verbunden, die nicht auf der Liste der erlaubten Adressen steht. Das kann harmlos sein, zum Beispiel bei einem neuen Dienst.</string>
+    <string name="dod_look_rule_listener_new_title">Neuer offener Port</string>
+    <string name="dod_look_rule_listener_new_meaning">Ein Programm nimmt Verbindungen an einem Port an, der auf diesem Computer bisher nicht aufgefallen ist.</string>
+    <string name="dod_look_rule_exec_writable_path_title">Programm von einem ungewöhnlichen Ort gestartet</string>
+    <string name="dod_look_rule_exec_writable_path_meaning">Ein Programm wurde aus einem Ordner gestartet, den Benutzer ändern können, oder sein Ordner ist nicht bekannt. Auch Entwicklerwerkzeuge machen das.</string>
+    <string name="dod_look_rule_persistence_write_title">Start- oder Anmeldeeinstellungen geändert</string>
+    <string name="dod_look_rule_persistence_write_meaning">Eine Datei wurde geändert, die Programme automatisch starten oder eine Anmeldung erlauben kann. Prüfe das, wenn du nichts geändert hast.</string>
+    <string name="dod_look_rule_structure_drift_title">Etwas weicht vom bekannten Zustand ab</string>
+    <string name="dod_look_rule_structure_drift_meaning">Der bekannte Zustand dieses Computers oder eines Projekts hat sich geändert, oder ein Prüfwerkzeug hat etwas gemeldet.</string>
+    <string name="dod_look_rule_advisory_correlate_title">Bekannte Schwachstelle in einer Softwarekomponente</string>
+    <string name="dod_look_rule_advisory_correlate_meaning">Eine Softwarekomponente passt zu einer veröffentlichten Sicherheitswarnung. Prüfe, ob es ein Update gibt.</string>
+    <string name="dod_look_rule_baseline_deviation_title">Ungewöhnlicher Messwert</string>
+    <string name="dod_look_rule_baseline_deviation_meaning">Ein Messwert liegt außerhalb des erwarteten Bereichs, oder dieser Bereich ist nicht richtig eingestellt.</string>
+    <string name="dod_look_rule_sensor_degraded_title">Sensor funktioniert nicht richtig</string>
+    <string name="dod_look_rule_sensor_degraded_meaning">Manches bleibt vielleicht unbemerkt, bis der Sensor wieder funktioniert.</string>
+    <string name="dod_look_rule_spool_degraded_title">Probleme beim Speichern neuer Meldungen</string>
+    <string name="dod_look_rule_spool_degraded_meaning">Der Computer kann neue Meldungen nicht alle zuverlässig speichern. Einige können fehlen.</string>
+    <string name="dod_look_rule_dispatch_starved_title">Automatische Bewertung am Limit</string>
+    <string name="dod_look_rule_dispatch_starved_meaning">Neue Meldungen werden vielleicht später oder gar nicht bewertet.</string>
+
+    <string name="dod_look_outcome_notice">Nur gemeldet. Es gab keinen weiteren Schritt.</string>
+    <string name="dod_look_outcome_queued">Wartet auf Bewertung.</string>
+    <string name="dod_look_outcome_question_opened">Eine Frage wurde gestellt.</string>
+    <string name="dod_look_outcome_withdrawn">Die Frage wurde zurückgezogen.</string>
+    <string name="dod_look_outcome_dropped">Nicht automatisch bewertet.</string>
+    <string name="dod_look_outcome_starved">Die automatische Bewertung war am Limit.</string>
+    <string name="dod_look_outcome_grouped">Mit ähnlichen Meldungen gruppiert.</string>
+    <string name="dod_look_outcome_merged">Mit einer anderen Bewertung zusammengelegt.</string>
+    <string name="dod_look_outcome_answer_saved">Eine Antwort wurde gespeichert.</string>
+    <string name="dod_look_outcome_unattributed">Die Quelle ist nicht bekannt.</string>
+    <string name="dod_look_outcome_source_gap">Einige Meldungen fehlen oder konnten nicht gelesen werden.</string>
+    <string name="dod_look_outcome_failed">Die Bewertung endete ohne Ergebnis.</string>
+    <string name="dod_look_outcome_verdict">Automatisch bewertet.</string>
+
+    <string name="dod_look_reason_state_not_durable">Der Server konnte seinen Stand nicht speichern.</string>
+    <string name="dod_look_reason_run_unsettled">Eine Bewertung endete ohne klares Ergebnis.</string>
+    <string name="dod_look_reason_source_refused">Die Sensormeldungen wurden abgelehnt oder konnten nicht gelesen werden.</string>
+    <string name="dod_look_reason_missing_rows">Einige Meldungen fehlen.</string>
+    <string name="dod_look_reason_unreadable_line">Einige Meldungen konnten nicht gelesen werden.</string>
+    <string name="dod_look_reason_legacy_coverage">Eine ältere Version hat nicht alles aufgezeichnet.</string>
+    <string name="dod_look_reason_unrecorded">Eine ältere Version hat den Grund nicht aufgezeichnet.</string>
+    <string name="dod_look_reason_no_permission">Der Sicherheitsdienst darf nicht in Programme anderer Benutzer hineinsehen.</string>
+    <string name="dod_look_reason_process_ended">Das Programm war schon beendet.</string>
+    <string name="dod_look_reason_not_reported">Der Server hat das nicht gemeldet.</string>
+    <string name="dod_look_reason_several_sources">Mehrere Quellen passen, deshalb wird keine genannt.</string>
+    <string name="dod_look_reason_withheld">Der Server sendet diese Angabe nicht.</string>
+    <string name="dod_look_reason_unverified_source">Die Quelle dieser Meldung konnte nicht geprüft werden.</string>
+    <string name="dod_look_reason_other">Der Server nennt keinen weiteren Grund.</string>
+    <string name="dod_look_reason_permanent">Der Sensor kann auf diesem Computer zurzeit nicht arbeiten.</string>
+    <string name="dod_look_reason_retries_exhausted">Der Sensor ist mehrmals hintereinander ausgefallen.</string>
+    <string name="dod_look_reason_virtual_machine">Das ist eine virtuelle Maschine. Sie hat diese Hardware nicht.</string>
+    <string name="dod_look_reason_unsupported">Dieser Sensor wird hier nicht unterstützt oder ist nicht eingerichtet.</string>
+    <string name="dod_look_reason_stale">Der Sensor hat in letzter Zeit nichts gesendet.</string>
+    <string name="dod_look_reason_probe_degraded">Der Sensor hat selbst ein Problem gemeldet.</string>
+</resources>

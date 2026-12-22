@@ -1,22 +1,30 @@
 //! The owner's decision on one exact verified result. No result text, path,
-//! follow-up task, actor, owner or tenant can enter a request. A decision
-//! merges, publishes, reruns and grants nothing, and asking for clarification
-//! sends no message. A changed result never inherits an earlier decision.
+//! follow-up task, actor, owner or tenant can enter a request, while a reply
+//! can show the bounded content that the owner decides on. A decision merges,
+//! publishes, reruns and grants nothing, and asking for clarification sends no
+//! message. A changed result never inherits an earlier decision.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AssistantInstanceRef, DefinitionRef, UiaProtocolError, activity_work_id,
-    notebook2::{digest_set, filled, fresh, token},
+    AssistantContributionResult, AssistantInstanceId, AssistantInstanceRef, DefinitionRef,
+    UiaProtocolError, activity_work_id,
+    notebook2::{digest_set, distinct, filled, fresh, token},
     scope_id,
 };
 
 pub const ASSISTANT_DECISION_NOTE_BYTES: usize = 1024;
 pub const ASSISTANT_DECISION_HISTORY: usize = 8;
+/// Most results that one list can name.
+pub const ASSISTANT_DECISION_PAGE: usize = 20;
+const TITLE_BYTES: usize = 256;
+const OBJECTIVE_BYTES: usize = 8192;
+const CRITERIA: usize = 32;
+const CRITERION_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +89,13 @@ pub struct AssistantResultDecisionChange {
 }
 
 impl AssistantResultDecisionChange {
+    /// The same limits for a change that reaches no request, as on the host.
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.valid()
+            .then_some(())
+            .ok_or(UiaProtocolError::Capabilities)
+    }
+
     fn valid(&self) -> bool {
         self.target.valid()
             && self.result.valid()
@@ -92,6 +107,8 @@ impl AssistantResultDecisionChange {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantResultDecisionAction {
+    /// The newest verified results, those without a decision first.
+    List {},
     Inspect {
         target: AssistantResultTarget,
     },
@@ -120,7 +137,7 @@ pub struct AssistantResultDecisionRequest {
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
     pub grant_revision: NonZeroU64,
-    /// Obtained by an Inspect, then bound to every other action.
+    /// Obtained by a List or Inspect, then bound to every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharing_revision: Option<NonZeroU64>,
     pub action: AssistantResultDecisionAction,
@@ -133,6 +150,7 @@ impl AssistantResultDecisionRequest {
         self.definition.validate()?;
         let bound = self.sharing_revision.is_some();
         let valid = match &self.action {
+            A::List {} => true,
             A::Inspect { target } => target.valid(),
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
@@ -163,6 +181,79 @@ impl AssistantDecisionRecord {
     }
 }
 
+/// One verified result that the owner can decide on.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantDecidableResult {
+    pub target: AssistantResultTarget,
+    /// First line of the objective. None for a contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The other assistant that made the contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<AssistantInstanceId>,
+    pub updated_at: Timestamp,
+    pub requires_owner_acceptance: bool,
+}
+
+impl AssistantDecidableResult {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        self.target.valid()
+            && self
+                .title
+                .as_deref()
+                .is_none_or(|title| filled(title, TITLE_BYTES, false))
+            && self.updated_at <= checked_at
+    }
+}
+
+/// What the owner decides on, without any path, claim or other job input.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantResultContent {
+    Cycle {
+        objective: String,
+        /// Names of the acceptance criteria, not their expected values.
+        criteria: Vec<String>,
+        attempt_epoch: NonZeroU64,
+        sequence: NonZeroU64,
+        verified_criteria: NonZeroU32,
+    },
+    Contribution {
+        from: AssistantInstanceId,
+        /// Untrusted text of the other assistant. None if only an artifact
+        /// was verified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<Box<AssistantContributionResult>>,
+    },
+}
+
+impl AssistantResultContent {
+    fn valid_for(&self, target: &AssistantResultTarget) -> bool {
+        match (self, target) {
+            (
+                Self::Cycle {
+                    objective,
+                    criteria,
+                    ..
+                },
+                AssistantResultTarget::Cycle { .. },
+            ) => {
+                filled(objective, OBJECTIVE_BYTES, true)
+                    && criteria.len() <= CRITERIA
+                    && criteria
+                        .iter()
+                        .all(|name| filled(name, CRITERION_BYTES, false))
+                    && distinct(criteria)
+            }
+            (Self::Contribution { output, .. }, AssistantResultTarget::Contribution { .. }) => {
+                output.as_ref().is_none_or(|output| output.valid())
+            }
+            _ => false,
+        }
+    }
+}
+
 fn view_valid(
     result: &AssistantResultReference,
     requires_owner_acceptance: bool,
@@ -190,6 +281,12 @@ fn view_valid(
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantResultDecisionResult {
+    List {
+        rows: Vec<AssistantDecidableResult>,
+        /// Not every result could be read or shown. An empty partial list
+        /// does not mean that there is no result.
+        partial: bool,
+    },
     View {
         target: AssistantResultTarget,
         result: AssistantResultReference,
@@ -200,6 +297,9 @@ pub enum AssistantResultDecisionResult {
         /// Superseded decisions and those on earlier results.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         history: Vec<AssistantDecisionRecord>,
+        /// None if the host could not show the content. Never empty text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<AssistantResultContent>,
     },
     /// There is no verified result to decide on. This is not a rejection.
     Unavailable {
@@ -260,6 +360,13 @@ impl AssistantResultDecisionReply {
             return Err(UiaProtocolError::Capabilities);
         }
         let valid = match (&request.action, &self.result) {
+            (A::List {}, R::List { rows, .. }) => {
+                rows.len() <= ASSISTANT_DECISION_PAGE
+                    && rows.iter().enumerate().all(|(index, row)| {
+                        row.valid(self.checked_at)
+                            && !rows[..index].iter().any(|other| other.target == row.target)
+                    })
+            }
             (
                 A::Inspect { target },
                 R::View {
@@ -268,9 +375,13 @@ impl AssistantResultDecisionReply {
                     requires_owner_acceptance,
                     current,
                     history,
+                    content,
                 },
             ) => {
                 found == target
+                    && content
+                        .as_ref()
+                        .is_none_or(|content| content.valid_for(target))
                     && view_valid(
                         result,
                         *requires_owner_acceptance,
@@ -529,6 +640,7 @@ mod tests {
                     requires_owner_acceptance,
                     current,
                     history,
+                    content: None,
                 },
             )?
             .validate_for(&request)
@@ -555,6 +667,140 @@ mod tests {
             .collect::<TestResult<Vec<_>>>()?;
         assert!(accepted(true, None, many[..8].to_vec())?);
         assert!(!accepted(true, None, many)?);
+        Ok(())
+    }
+
+    fn cycle(objective: &str, criteria: &[&str]) -> AssistantResultContent {
+        AssistantResultContent::Cycle {
+            objective: objective.into(),
+            criteria: criteria.iter().map(|&name| name.into()).collect(),
+            attempt_epoch: NonZeroU64::MIN,
+            sequence: NonZeroU64::MIN,
+            verified_criteria: NonZeroU32::MIN,
+        }
+    }
+
+    fn contribution(output: Option<serde_json::Value>) -> TestResult<AssistantResultContent> {
+        Ok(AssistantResultContent::Contribution {
+            from: AssistantInstanceId::parse("other")?,
+            output: output.map(serde_json::from_value).transpose()?,
+        })
+    }
+
+    #[test]
+    fn a_list_names_each_decidable_result_once_and_bounds_its_text() -> TestResult {
+        let request = select(AssistantResultDecisionAction::List {})?;
+        assert!(!request.action.writes());
+        let mut unbound = request.clone();
+        unbound.sharing_revision = None;
+        unbound.validate()?;
+        let row = |work: &str| -> TestResult<AssistantDecidableResult> {
+            Ok(AssistantDecidableResult {
+                target: AssistantResultTarget::Contribution {
+                    work: WorkId::try_from_str(work)?,
+                },
+                title: None,
+                from: Some(AssistantInstanceId::parse("other")?),
+                updated_at: Timestamp::UNIX_EPOCH,
+                requires_owner_acceptance: true,
+            })
+        };
+        let answer = |rows, partial| {
+            result(
+                &request,
+                AssistantResultDecisionResult::List { rows, partial },
+            )
+        };
+        let listed = answer(vec![row("work:1")?, row("work:2")?], false)?;
+        listed.validate_for(&request)?;
+        let copy: AssistantResultDecisionReply =
+            serde_json::from_str(&serde_json::to_string(&listed)?)?;
+        assert!(copy == listed);
+        answer(vec![], true)?.validate_for(&request)?;
+
+        let twice = answer(vec![row("work:1")?, row("work:1")?], false)?;
+        assert!(twice.validate_for(&request).is_err());
+        let foreign = answer(vec![row("not a work id/..")?], false)?;
+        assert!(foreign.validate_for(&request).is_err());
+        let many = (0..=ASSISTANT_DECISION_PAGE)
+            .map(|index| row(&format!("work:{index}")))
+            .collect::<TestResult<Vec<_>>>()?;
+        answer(many[1..].to_vec(), true)?.validate_for(&request)?;
+        assert!(answer(many, true)?.validate_for(&request).is_err());
+        for title in ["", "two\nlines", &"a".repeat(TITLE_BYTES + 1)] {
+            let mut bad = row("work:1")?;
+            bad.title = Some(title.into());
+            assert!(answer(vec![bad], false)?.validate_for(&request).is_err());
+        }
+        let mut future = row("work:1")?;
+        future.updated_at = at(1)?;
+        assert!(answer(vec![future], false)?.validate_for(&request).is_err());
+
+        let mut injected = json!(listed);
+        injected["result"]["rows"][0]["path"] = json!("/private");
+        assert!(serde_json::from_value::<AssistantResultDecisionReply>(injected).is_err());
+        let action = json!({"kind":"list","query":"text"});
+        assert!(serde_json::from_value::<AssistantResultDecisionAction>(action).is_err());
+        let inspect = select(AssistantResultDecisionAction::Inspect { target: target()? })?;
+        assert!(listed.validate_for(&inspect).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn content_fits_its_target_and_missing_content_stays_unknown() -> TestResult {
+        let shown = |target: AssistantResultTarget, content| -> TestResult<bool> {
+            let request = select(AssistantResultDecisionAction::Inspect {
+                target: target.clone(),
+            })?;
+            let answer = result(
+                &request,
+                AssistantResultDecisionResult::View {
+                    target,
+                    result: reference(b"result"),
+                    requires_owner_acceptance: true,
+                    current: None,
+                    history: vec![],
+                    content,
+                },
+            )?;
+            let wire = serde_json::to_string(&answer)?;
+            assert!(serde_json::from_str::<AssistantResultDecisionReply>(&wire)? == answer);
+            Ok(answer.validate_for(&request).is_ok())
+        };
+        let received = || -> TestResult<AssistantResultTarget> {
+            Ok(AssistantResultTarget::Contribution {
+                work: WorkId::try_from_str("work:1")?,
+            })
+        };
+        assert!(shown(target()?, None)?);
+        assert!(shown(target()?, Some(cycle("Read\nboth", &["a", "b"])))?);
+        assert!(!shown(target()?, Some(cycle(" ", &["a"])))?);
+        assert!(!shown(target()?, Some(cycle("Read", &["a", "a"])))?);
+        assert!(!shown(target()?, Some(cycle("Read", &["a\nb"])))?);
+        assert!(!shown(
+            target()?,
+            Some(cycle(&"a".repeat(OBJECTIVE_BYTES + 1), &["a"]))
+        )?);
+        assert!(!shown(target()?, Some(contribution(None)?))?);
+        assert!(!shown(received()?, Some(cycle("Read", &["a"])))?);
+        assert!(shown(received()?, Some(contribution(None)?))?);
+        let output = json!({"findings":["One finding"]});
+        assert!(shown(received()?, Some(contribution(Some(output))?))?);
+        let output = json!({"findings":["\u{202e}reversed"]});
+        assert!(!shown(received()?, Some(contribution(Some(output))?))?);
+
+        let older = json!({
+            "kind":"view", "target":target()?, "result":reference(b"result"),
+            "requires_owner_acceptance":true
+        });
+        let AssistantResultDecisionResult::View { content, .. } = serde_json::from_value(older)?
+        else {
+            return Err("view".into());
+        };
+        assert!(content.is_none());
+        let mut injected = json!(cycle("Read", &["a"]));
+        injected["read_targets"] = json!(["/private"]);
+        assert!(serde_json::from_value::<AssistantResultContent>(injected).is_err());
         Ok(())
     }
 

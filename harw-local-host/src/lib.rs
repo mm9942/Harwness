@@ -154,6 +154,11 @@ impl LocalOwner {
 /// Types an embedder needs to write an extra tool contributor, so it does not
 /// need its own dependencies on the runtime crates.
 pub mod ext {
+    pub use harw_agent_dsl::persona::{
+        AnniversaryPreference, EvolutionMode, Initiative, LeapDay, PersonaAge, PersonaDocument,
+        PersonaDocumentError, PersonaEvolution, PersonaIdentity, PersonaInteraction,
+        PersonaLearning, PersonaPersonality, PersonaSections,
+    };
     pub use harw_extension_api::ToolProvider;
     pub use harw_runtime::personal_persona::PersonalPersonaProjection;
     pub use harw_runtime::{AssemblyContributor, AssemblyInputs, AssemblyParts, RuntimeResult};
@@ -696,6 +701,22 @@ pub fn agent_library(layers: &[PathBuf]) -> Vec<harw_protocol::session_wire::Age
     rows
 }
 
+/// What the owner's profile share of a host covers.
+enum ProfileFolders {
+    /// No share.
+    None,
+    /// The sessions of this state directory, without projects.
+    SessionsOnly,
+    /// Every folder below this root is a project.
+    Projects(PathBuf),
+}
+
+impl ProfileFolders {
+    fn projects(root: Option<PathBuf>) -> Self {
+        root.map_or(Self::None, Self::Projects)
+    }
+}
+
 /// A running in-process session host.
 pub struct LocalHost {
     host: SessionHost,
@@ -765,7 +786,8 @@ impl LocalHost {
         surface: Option<ToolSurface>,
         projects_root: Option<PathBuf>,
     ) -> Result<Self, LocalHostError> {
-        Self::open_project_host(config, model, contributors, surface, projects_root, false)
+        let profile = ProfileFolders::projects(projects_root);
+        Self::open_project_host(config, model, contributors, surface, profile, false)
     }
 
     /// Opens the embedded phone host with the observer-only command catalogue.
@@ -779,12 +801,16 @@ impl LocalHost {
         surface: Option<ToolSurface>,
         projects_root: Option<PathBuf>,
     ) -> Result<Self, LocalHostError> {
-        Self::open_project_host(config, model, contributors, surface, projects_root, true)
+        let profile = ProfileFolders::projects(projects_root);
+        Self::open_project_host(config, model, contributors, surface, profile, true)
     }
 
     /// Open a desktop in-process client using the same read-only catalogue
     /// and durable notices as the embedded client. The caller must keep
     /// exclusive custody of the state directory until host shutdown.
+    ///
+    /// The owner can rename and fork the sessions of this state directory.
+    /// There are no projects: every session runs in `config.workspace`.
     ///
     /// # Errors
     /// As [`Self::open`].
@@ -792,7 +818,14 @@ impl LocalHost {
         config: LocalHostConfig,
         model: Arc<dyn ModelProvider>,
     ) -> Result<Self, LocalHostError> {
-        Self::open_project_host(config, model, Vec::new(), None, None, true)
+        Self::open_project_host(
+            config,
+            model,
+            Vec::new(),
+            None,
+            ProfileFolders::SessionsOnly,
+            true,
+        )
     }
 
     fn open_project_host(
@@ -800,7 +833,7 @@ impl LocalHost {
         model: Arc<dyn ModelProvider>,
         contributors: Vec<Arc<dyn AssemblyContributor>>,
         surface: Option<ToolSurface>,
-        projects_root: Option<PathBuf>,
+        profile: ProfileFolders,
         embedded_phone: bool,
     ) -> Result<Self, LocalHostError> {
         std::fs::create_dir_all(&config.workspace).map_err(|error| {
@@ -821,19 +854,27 @@ impl LocalHost {
         if let Some(surface) = surface {
             factory = factory.with_tool_surface(surface);
         }
-        let index = projects_root.map(|root| {
-            // Best effort: a missing folder is created on first use.
-            let _ = std::fs::create_dir_all(&root);
-            Arc::new(FolderProfileIndex::new(sessions_root.clone(), root))
-        });
-        if let Some(index) = &index {
-            let index = Arc::clone(index);
-            factory = factory.with_session_cwd(Arc::new(move |id: &SessionId| {
-                harw_session_host::ProfileIndex::workdir(&*index, id)
-                    .ok()
-                    .flatten()
-            }));
-        }
+        let index = match profile {
+            ProfileFolders::None => None,
+            // Every session runs in the workspace, so the factory keeps its
+            // own default and no resolver is needed.
+            ProfileFolders::SessionsOnly => Some(Arc::new(FolderProfileIndex::sessions_only(
+                sessions_root.clone(),
+                config.workspace.clone(),
+            ))),
+            ProfileFolders::Projects(root) => {
+                // Best effort: a missing folder is created on first use.
+                let _ = std::fs::create_dir_all(&root);
+                let index = Arc::new(FolderProfileIndex::new(sessions_root.clone(), root));
+                let resolver = Arc::clone(&index);
+                factory = factory.with_session_cwd(Arc::new(move |id: &SessionId| {
+                    harw_session_host::ProfileIndex::workdir(&*resolver, id)
+                        .ok()
+                        .flatten()
+                }));
+                Some(index)
+            }
+        };
         let read_ops = embedded_phone.then(|| {
             read_ops::PhoneReadOps::new(
                 config.owner.actor(),
@@ -1823,6 +1864,259 @@ mod tests {
             other => return Err(format!("expected a refusal, got {other:?}").into()),
         }
         show(&unnamed).await?;
+        host.shutdown();
+        Ok(())
+    }
+
+    /// Item ID, role and text of a visible message.
+    type Message = (
+        String,
+        harw_protocol::session_wire::DisplayedForkRoleV1,
+        String,
+    );
+
+    /// Runs one turn to its settled end. The returned stream keeps the session
+    /// attached, which a displayed fork requires.
+    async fn settled_turn(
+        port: &HostConnection,
+        id: &SessionId,
+        text: &str,
+    ) -> TestResult<(harw_protocol::Cursor, Box<dyn harw_protocol::FrameSource>)> {
+        use harw_protocol::session_wire::{AttachParams, SubmitParams, SubmitResult};
+        use harw_protocol::{HostedState, SessionEvent, SessionFrame, StreamProfile, TurnEvent};
+        use std::time::Duration;
+
+        let attach = AttachParams {
+            session_id: id.clone(),
+            from: None,
+            profile: StreamProfile::Full,
+            tail_items: 200,
+        };
+        let (ack, mut frames) = port.attach(attach.clone()).await?;
+        let submitted = port
+            .submit(SubmitParams {
+                session_id: id.clone(),
+                text: text.to_owned(),
+                expect_head: ack.head,
+                client_msg_id: text.to_owned(),
+                force: false,
+                images: Vec::new(),
+                files: Vec::new(),
+                rewind_before: None,
+            })
+            .await?;
+        assert!(matches!(submitted, SubmitResult::Accepted { .. }));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // The settled head follows the terminal event.
+            let mut completed = false;
+            while let Some(frame) = frames.next().await? {
+                match frame.frame {
+                    SessionFrame::Session(SessionEvent::SessionError { message, .. }) => {
+                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into());
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => completed = true,
+                    SessionFrame::Heartbeat if completed => return Ok(()),
+                    _ => {}
+                }
+            }
+            Err("the attachment ended before the turn".into())
+        })
+        .await??;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let rows = port.list().await?;
+                if rows
+                    .iter()
+                    .any(|row| row.session_id == *id && row.state == HostedState::Idle)
+                {
+                    let (ack, frames) = port.attach(attach.clone()).await?;
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ack.head, frames));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?
+    }
+
+    /// The visible user and assistant messages of `id`, oldest first.
+    async fn messages_of(
+        port: &HostConnection,
+        id: &SessionId,
+        generation: u32,
+    ) -> TestResult<Vec<Message>> {
+        use harw_protocol::items::{ContentPart, TurnItem};
+        use harw_protocol::session_wire::{DisplayedForkRoleV1, HistoryParams};
+        use harw_protocol::{Cursor, SessionFrame, TurnEvent};
+
+        let text = |content: &[ContentPart]| {
+            content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let frames = port
+            .history(HistoryParams {
+                session_id: id.clone(),
+                before: Cursor {
+                    generation,
+                    durable: u64::MAX,
+                    live: 0,
+                },
+                limit: 200,
+            })
+            .await?;
+        Ok(frames
+            .into_iter()
+            .filter_map(|frame| match frame.frame {
+                SessionFrame::Turn(TurnEvent::ItemAdded { item, .. }) => match item {
+                    TurnItem::UserMessage(message) => Some((
+                        message.id.as_str().to_owned(),
+                        DisplayedForkRoleV1::User,
+                        text(&message.content),
+                    )),
+                    TurnItem::AssistantMessage(message) => Some((
+                        message.id.as_str().to_owned(),
+                        DisplayedForkRoleV1::Assistant,
+                        text(&message.content),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The texts a new fork starts with.
+    async fn fork_texts(port: &HostConnection, id: &SessionId) -> TestResult<Vec<String>> {
+        let (ack, _frames) = port
+            .attach(harw_protocol::session_wire::AttachParams {
+                session_id: id.clone(),
+                from: None,
+                profile: harw_protocol::StreamProfile::Full,
+                tail_items: 200,
+            })
+            .await?;
+        Ok(texts(&messages_of(port, id, ack.head.generation).await?))
+    }
+
+    fn texts(messages: &[Message]) -> Vec<String> {
+        messages.iter().map(|(_, _, text)| text.clone()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_host_renames_and_forks_its_own_sessions_without_projects() -> TestResult {
+        use harw_protocol::PortError;
+        use harw_protocol::session_wire::{
+            CreateInParams, DisplayedForkRowV1, DisplayedForkV1, ForkFrom, ProjectsParams,
+            RenameParams, ShareMode, displayed_fork_body_v1,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let host = LocalHost::open_client(config.clone(), echo_model())?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        assert_eq!(
+            port.projects(ProjectsParams::default()).await?.share.mode,
+            ShareMode::Continue
+        );
+        let source = port.create(CreateParams::default()).await?.session_id;
+        let (_, first) = settled_turn(&port, &source, "first question").await?;
+        drop(first);
+        let (head, attached) = settled_turn(&port, &source, "second question").await?;
+
+        let renamed = port
+            .rename(RenameParams {
+                session_id: source.clone(),
+                title: "Own title".into(),
+            })
+            .await?;
+        assert_eq!(renamed.session_id, source);
+        assert_eq!(renamed.title.as_deref(), Some("Own title"));
+        let titled = |rows: Vec<harw_protocol::session_wire::SessionSummary>| {
+            rows.into_iter()
+                .find(|row| row.session_id == source)
+                .and_then(|row| row.title)
+        };
+        assert_eq!(titled(port.list().await?).as_deref(), Some("Own title"));
+
+        let messages = messages_of(&port, &source, head.generation).await?;
+        assert_eq!(
+            texts(&messages),
+            ["first question", "hi", "second question", "hi"]
+        );
+        let last = messages.last().ok_or("no message to fork from")?;
+        let mut rows = Vec::new();
+        for (id, role, text) in &messages {
+            let body = displayed_fork_body_v1(text, &[])?;
+            rows.push(DisplayedForkRowV1 {
+                item_id: id.clone(),
+                role: *role,
+                body_digest: *harw_types::ContentDigest::of(&body).as_bytes(),
+            });
+        }
+        let displayed = port
+            .create(CreateParams {
+                fork_from: Some(ForkFrom {
+                    session_id: source.clone(),
+                    before_item: last.0.clone(),
+                    displayed: Some(DisplayedForkV1 {
+                        head: harw_protocol::Cursor { live: 0, ..head },
+                        rows,
+                        durable_receipt: true,
+                    }),
+                }),
+                ..CreateParams::default()
+            })
+            .await?
+            .session_id;
+        assert_ne!(displayed, source);
+        assert_eq!(fork_texts(&port, &displayed).await?, texts(&messages));
+
+        let before_second = port
+            .create(CreateParams {
+                fork_from: Some(ForkFrom {
+                    session_id: source.clone(),
+                    before_item: messages[2].0.clone(),
+                    displayed: None,
+                }),
+                ..CreateParams::default()
+            })
+            .await?
+            .session_id;
+        assert_eq!(
+            fork_texts(&port, &before_second).await?,
+            ["first question", "hi"]
+        );
+
+        let refused = port
+            .create_in(CreateInParams {
+                project_key: "demo".into(),
+                title: None,
+            })
+            .await;
+        assert!(matches!(refused, Err(PortError::Denied(_))));
+        for folder in [
+            temp.path().join("projects"),
+            config.workspace.join("projects"),
+            config.workspace.join("demo"),
+            config.state_dir.join("projects"),
+        ] {
+            assert!(!folder.exists());
+        }
+
+        drop(attached);
+        drop(port);
+        host.shutdown();
+        drop(host);
+        let host = LocalHost::open_client(config, echo_model())?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        assert_eq!(titled(port.list().await?).as_deref(), Some("Own title"));
         host.shutdown();
         Ok(())
     }

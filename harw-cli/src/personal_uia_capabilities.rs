@@ -274,10 +274,13 @@ pub(crate) fn work(
             })
         }));
     if let Some(endpoint) = endpoint {
-        let launcher = crate::chat_work_driver::personal_launcher(
+        let launcher = crate::chat::capped_launcher(
             &home,
-            target.profile_name().to_owned(),
-            mounted.assembly.sandbox().workspace().canonical_root(),
+            crate::chat_work_driver::personal_launcher(
+                &home,
+                target.profile_name().to_owned(),
+                mounted.assembly.sandbox().workspace().canonical_root(),
+            ),
         );
         let detached_home = home.clone();
         let detached = DetachedOrigin {
@@ -723,6 +726,7 @@ fn assemble(
         .clone()
         .ok_or("Approve a model route for this Personal UIA first.")?;
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    crate::runtime_entry::refuse_isolated(home, &cwd, "Persönliche Assistenten-Arbeit")?;
     let spec: RuntimeSpec = runtime_spec(
         EntryKind::Tui,
         home,
@@ -755,6 +759,7 @@ fn assemble(
         mode: planning.mode,
         plan: planning.services.to_runtime(),
         goal_context: planning.goal_context,
+        deferred_planning: planning.deferred,
         approval: Some(ApprovalMode::AlwaysAsk),
         model: None,
         agent: None,

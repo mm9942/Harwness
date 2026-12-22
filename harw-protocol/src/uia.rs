@@ -39,10 +39,14 @@ pub use learning::{
     AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
 };
 mod memory;
-pub use memory::{ASSISTANT_SHARED_MEMORY_GRANTS, ASSISTANT_SHARED_MEMORY_RECORDS, ASSISTANT_SHARED_MEMORY_SPACES, AssistantSharedMemoryAction, AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose, AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight, AssistantSharedMemorySpace, AssistantSharedMemoryState,
-    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction,
-    AssistantMemoryReply, AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight,
-    AssistantMemoryRow, AssistantMemorySource,
+pub use memory::{
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, ASSISTANT_SHARED_MEMORY_GRANTS,
+    ASSISTANT_SHARED_MEMORY_RECORDS, ASSISTANT_SHARED_MEMORY_SPACES, AssistantMemoryAccess,
+    AssistantMemoryAction, AssistantMemoryReply, AssistantMemoryRequest, AssistantMemoryResult,
+    AssistantMemoryRight, AssistantMemoryRow, AssistantMemorySource, AssistantSharedMemoryAction,
+    AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose,
+    AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight,
+    AssistantSharedMemorySpace, AssistantSharedMemoryState,
 };
 mod outreach;
 pub use outreach::{
@@ -174,13 +178,14 @@ pub use cooperation::{
     ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
     ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_CONTRIBUTION_FINDINGS,
     ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_GROUP_MEMBERS,
-    AssistantBlockedReason, AssistantCheckOutcome, AssistantContribution,
+    ASSISTANT_PROPOSAL_PAGE, AssistantBlockedReason, AssistantCheckOutcome, AssistantContribution,
     AssistantContributionCheck, AssistantContributionKind, AssistantContributionReceipt,
     AssistantContributionResult, AssistantContributionSpec, AssistantContributionState,
     AssistantCooperationAction, AssistantCooperationChange, AssistantCooperationGrant,
     AssistantCooperationReply, AssistantCooperationRequest, AssistantCooperationResult,
     AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-    AssistantGroupMember, AssistantGroupRole, AssistantSharedItem,
+    AssistantGroupMember, AssistantGroupRole, AssistantProposalGrant, AssistantSharedItem,
+    AssistantStepEvidence, AssistantStepProposal,
 };
 mod defense;
 pub use defense::{
@@ -265,12 +270,13 @@ pub use provisioning::{
     AssistantOpenWorkState, AssistantPolicyDifference, AssistantProvisioningAction,
     AssistantProvisioningChange, AssistantProvisioningPreview, AssistantProvisioningRefusal,
     AssistantProvisioningReply, AssistantProvisioningRequest, AssistantProvisioningResult,
-    AssistantProvisioningStorage, AssistantProvisioningSubject, AssistantRetirementArea,
-    AssistantRetirementCount, AssistantRetirementInventory,
+    AssistantProvisioningStorage, AssistantProvisioningSubject, AssistantProvisioningTarget,
+    AssistantRetirementArea, AssistantRetirementCount, AssistantRetirementInventory,
 };
 mod result_decision;
 pub use result_decision::{
-    ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, AssistantDecisionRecord,
+    ASSISTANT_DECISION_HISTORY, ASSISTANT_DECISION_NOTE_BYTES, ASSISTANT_DECISION_PAGE,
+    AssistantDecidableResult, AssistantDecisionRecord, AssistantResultContent,
     AssistantResultDecision, AssistantResultDecisionAction, AssistantResultDecisionChange,
     AssistantResultDecisionReply, AssistantResultDecisionRequest, AssistantResultDecisionResult,
     AssistantResultReference, AssistantResultTarget,

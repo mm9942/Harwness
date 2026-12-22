@@ -27,6 +27,9 @@ internal class PersonalUiaAccess(
     // A one-shot foreground request for a currently visible complete message.
     val requestedSuggestion = androidx.compose.runtime.mutableStateOf<String?>(null)
 
+    /** Presence last read on this visit, shared by the header and the activity view. */
+    val workPresence = androidx.compose.runtime.mutableStateOf<PersonalUiaWorkPresence?>(null)
+
     fun presentation() = if (current()) visit.presentation() else null
 
     /** Functions the selected coordinator offers on this visit now. A retired visit offers none. */
@@ -61,6 +64,28 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    suspend fun defense(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileDefenseCommand,
+        review: uniffi.harw_mobile_ffi.MobileDefenseReview?,
+    ): uniffi.harw_mobile_ffi.MobileDefensePage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.defenseAssignment(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun contactRules(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileContactCommand,
+        review: uniffi.harw_mobile_ffi.MobileContactReview?,
+    ): uniffi.harw_mobile_ffi.MobileContactPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.contactRules(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
     suspend fun workbench(
         entry: PersonalUiaEntry, command: MobilePersonalUiaWorkbenchCommand,
         review: MobilePersonalUiaWorkbenchReview?,
@@ -74,6 +99,122 @@ internal class PersonalUiaAccess(
 
     suspend fun setup(entry: PersonalUiaEntry) =
         if (matchesSelection(entry)) visit.setup().takeIf { matchesSelection(entry) } else null
+
+    suspend fun workList(
+        entry: PersonalUiaEntry, filter: uniffi.harw_mobile_ffi.MobilePersonalUiaWorkFilter?, after: String?, background: Boolean,
+    ) = if (matchesSelection(entry)) visit.workPage(filter, after, background).takeIf { matchesSelection(entry) } else null
+
+    suspend fun workDetail(entry: PersonalUiaEntry, work: String) =
+        if (matchesSelection(entry)) visit.workDetail(work).takeIf { matchesSelection(entry) } else null
+
+    suspend fun notices(
+        entry: PersonalUiaEntry, unreadOnly: Boolean,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaNotices? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.notices(unreadOnly)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun olderNotices(
+        entry: PersonalUiaEntry, review: uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeReview,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaNotices? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.olderNotices(review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun acknowledgeNotice(
+        entry: PersonalUiaEntry, review: uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeReview, id: String,
+    ) = if (matchesSelection(entry)) visit.acknowledgeNotice(review, id).takeIf { matchesSelection(entry) } else null
+
+    suspend fun devices(
+        entry: PersonalUiaEntry, after: String?,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaDevices? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.devicesPage(after)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Sends once. Null after the call leaves the outcome unknown. */
+    suspend fun revokeDevice(
+        entry: PersonalUiaEntry, review: uniffi.harw_mobile_ffi.MobilePersonalUiaDevicesReview, index: UInt,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaDevices? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.revokeDevice(review, index)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun resultDecision(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileResultDecisionCommand, review: uniffi.harw_mobile_ffi.MobileResultDecisionReview?,
+    ): uniffi.harw_mobile_ffi.MobileResultDecisionPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.resultDecision(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun provisioning(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileProvisioningCommand,
+        review: uniffi.harw_mobile_ffi.MobileProvisioningReview?,
+    ): uniffi.harw_mobile_ffi.MobileProvisioningPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.provisioning(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun topics(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileTopicsCommand,
+        review: uniffi.harw_mobile_ffi.MobileTopicsReview?,
+    ): uniffi.harw_mobile_ffi.MobileTopicsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.researchTopics(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun teams(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileTeamsCommand,
+        review: uniffi.harw_mobile_ffi.MobileTeamsReview?,
+    ): uniffi.harw_mobile_ffi.MobileTeamsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.teams(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.back?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun personaEditor(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobilePersonaCommand,
+        review: uniffi.harw_mobile_ffi.MobilePersonaReview?,
+    ): uniffi.harw_mobile_ffi.MobilePersonaPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.personaEditor(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** The caller closes the view. */
+    fun liveReply() = if (current()) visit.liveReply() else null
+
+    fun liveReplyMissing(live: uniffi.harw_mobile_ffi.MobilePersonalUiaLive) =
+        current() && visit.liveReplyMissing(live)
 
     suspend fun permissions(entry: PersonalUiaEntry) =
         if (matchesSelection(entry)) visit.permissions().takeIf { matchesSelection(entry) } else null
@@ -180,6 +321,7 @@ internal class PersonalUiaAccess(
 
     fun retire() {
         requestedSuggestion.value = null
+        workPresence.value = null
         visit.retire()
     }
 }

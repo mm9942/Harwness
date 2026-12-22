@@ -31,6 +31,30 @@ use crate::tls;
 use crate::transport_class::ObservedTransport;
 use crate::wire::{read_frame, write_frame};
 
+/// An async function as a service that is always ready.
+#[derive(Clone)]
+struct RequestFn<F>(F);
+
+impl<F, R, B> tower_service::Service<Request<Incoming>> for RequestFn<F>
+where
+    F: Fn(Request<Incoming>) -> R,
+    R: Future<Output = Response<B>> + Send + 'static,
+{
+    type Response = Response<B>;
+    type Error = std::convert::Infallible;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<Incoming>) -> Self::Future {
+        let reply = (self.0)(request);
+        Box::pin(async move { Ok(reply.await) })
+    }
+}
+
 /// The TLS stream of an accepted, authenticated connection.
 pub type ServerTlsStream = tokio_rustls::server::TlsStream<TcpStream>;
 
@@ -330,6 +354,28 @@ impl NodeTransportServer {
             handshake_timeout,
         )
         .await
+    }
+
+    /// [`Self::serve_io`] with an async function instead of a service type.
+    ///
+    /// # Errors
+    /// Handshake, timeout or HTTP failures.
+    pub async fn serve_io_fn<I, F, R, B>(
+        &self,
+        io: I,
+        handler: F,
+        handshake_timeout: Duration,
+    ) -> Result<(), TransportError>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(Request<Incoming>) -> R + Clone + Send + 'static,
+        R: Future<Output = Response<B>> + Send + 'static,
+        B: http_body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    {
+        self.serve_io(io, RequestFn(handler), handshake_timeout)
+            .await
     }
 
     /// Serves one already-connected byte stream (e.g. an accepted onion

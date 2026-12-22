@@ -4,16 +4,23 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fmt::Write as _, fs, os::unix::fs::DirBuilderExt as _, path::Path, process::Output,
+    collections::BTreeSet,
+    fmt::Write as _,
+    fs,
+    io::Write as _,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
     time::Duration,
 };
 
 use data_encoding::HEXLOWER;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
-use harw_session_host::record::RecordStore;
+use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceRef};
+use harw_session_host::{record::RecordStore, uia_grants::UNTIL_REVOKED};
 use harw_session_store::{RecordKind, TranscriptRecord, TranscriptStore};
-use harw_types::{DeviceId, NodeId, PermissionTier, SessionId, TenantId, ThreadRef};
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, SessionId, TenantId, ThreadRef};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response,
@@ -35,6 +42,10 @@ const REVIEW: &str = "harwness.agent.setup-reviewer@1";
 const PLANNER: &str = "harwness.agent.setup-planner@1";
 
 async fn cli(home: &Path, args: &[&str]) -> TestResult<Output> {
+    cli_with(home, args, Stdio::inherit()).await
+}
+
+async fn cli_with(home: &Path, args: &[&str], input: Stdio) -> TestResult<Output> {
     Ok(timeout(
         Duration::from_secs(30),
         Command::new(env!("CARGO_BIN_EXE_harw"))
@@ -44,6 +55,7 @@ async fn cli(home: &Path, args: &[&str]) -> TestResult<Output> {
             .arg("--home")
             .arg(home)
             .args(args)
+            .stdin(input)
             .kill_on_drop(true)
             .output(),
     )
@@ -51,7 +63,17 @@ async fn cli(home: &Path, args: &[&str]) -> TestResult<Output> {
 }
 
 async fn uia(home: &Path, args: &[&str]) -> TestResult<Value> {
-    let output = cli(home, &[&["--json", "uia"][..], args].concat()).await?;
+    report(cli(home, &[&["--json", "uia"][..], args].concat()).await?)
+}
+
+/// Every call reads the text from the start again.
+async fn uia_with(home: &Path, args: &[&str], text: &Path) -> TestResult<Value> {
+    let input = fs::File::open(text)?;
+    let args = [&["--json", "uia"][..], args].concat();
+    report(cli_with(home, &args, input.into()).await?)
+}
+
+fn report(output: Output) -> TestResult<Value> {
     assert!(
         output.status.success(),
         "{}",
@@ -324,11 +346,13 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     assert_eq!(ungranted["config_revision"], 2);
     assert_eq!(ungranted.get("grant"), Some(&Value::Null));
 
-    let until = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
-    let expiry = until.to_string();
+    let expiry = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(3600))?
+        .to_string();
     let grant = ["grant-personal", "--device", PHONE, "--expires-at", &expiry];
     refused(home, &grant, "--instance").await?;
-    let discover = [&grant[..], &["--instance", studio]].concat();
+    // An Owner device needs no expiry on the exact instance.
+    let discover = ["grant-personal", "--device", PHONE, "--instance", studio];
     let selection = confirmed(home, &discover).await?;
     assert_eq!(selection["membership_revision"], 2);
     assert_eq!(selection["grant_revision"], 1);
@@ -337,7 +361,9 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     assert_eq!(limited["device_grant"], "selection");
     assert_eq!(
         limited["grant"],
-        json!({"revision": 1, "expires_at": until, "permissions": ["discover"]})
+        json!({
+            "revision": 1, "until_revoked": true, "expires_at": null, "permissions": ["discover"]
+        })
     );
 
     // A cold gateway has not yet established the epoch needed for a write grant.
@@ -369,7 +395,9 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     assert_eq!(messages["device_grant"], "messages");
     assert_eq!(
         messages["grant"],
-        json!({"revision": 3, "expires_at": until, "permissions": permissions})
+        json!({
+            "revision": 3, "until_revoked": true, "expires_at": null, "permissions": permissions
+        })
     );
     let updated = uia(home, &inventory).await?;
     let rows = updated["instances"].as_array().ok_or("updated inventory")?;
@@ -391,7 +419,9 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     assert_eq!(after["model_binding"], "follow_profile");
     assert_eq!(
         after["grant"],
-        json!({"revision": 4, "expires_at": until, "permissions": []})
+        json!({
+            "revision": 4, "until_revoked": true, "expires_at": null, "permissions": []
+        })
     );
     membership(home, "revoke", PHONE, Some(owner)).await?;
     refused(home, &inventory, "Genau ein aktives Gerät").await?;
@@ -496,9 +526,6 @@ async fn one_owner_phone_sets_up_three_profile_followers_alongside_shared_sessio
     let rows = before["instances"].as_array().ok_or("inventory")?;
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|row| row["device_grant"] == "missing"));
-    let expiry = Timestamp::now()
-        .checked_add(SignedDuration::from_secs(3600))?
-        .to_string();
     let permissions = json!([
         "discover",
         "read_conversation",
@@ -514,8 +541,6 @@ async fn one_owner_phone_sets_up_three_profile_followers_alongside_shared_sessio
                 PHONE,
                 "--instance",
                 instance,
-                "--expires-at",
-                &expiry,
                 "--read-conversation",
                 "--send-messages",
                 "--observe-activity",
@@ -593,6 +618,238 @@ fn messaging_grant(instance: &str) -> [&str; 7] {
 #[path = "personal_uia_setup/lifecycle.rs"]
 mod lifecycle;
 
+fn private_file(path: &Path, bytes: &[u8]) -> TestResult {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// A stored DoD assignment until revoked, without any duty. Its file name comes
+/// from the typed scope, because the order of the keys counts.
+fn assign(remote: &Path, assistant: &AssistantInstanceRef, rule: &str) -> TestResult<PathBuf> {
+    let id = ContentDigest::of(&serde_json::to_vec(&(
+        "harw.dod.primary.v1",
+        &assistant.key.scope,
+        rule,
+    ))?);
+    let digest = ContentDigest::of(b"fixture");
+    let state = json!({
+        "version": 1,
+        "revision": 1,
+        "assignment": {
+            "principal": {
+                "assistant": assistant,
+                "catalog": digest,
+                "device": PHONE,
+                "membership": digest,
+                "rule": rule,
+            },
+            "source": {
+                "host": "fixture-host",
+                "identity": [1, 2],
+                "dispatcher": "00000000-0000-4000-8000-000000000003",
+            },
+            "revision": 1,
+            "expires_unix": UNTIL_REVOKED.as_second(),
+            "grant": null,
+            "decisions": [],
+            "execution": null,
+        },
+    });
+    let path = remote.join(format!("dod-assignment-{id}.json"));
+    private_file(&path, &serde_json::to_vec(&state)?)?;
+    Ok(path)
+}
+
+fn kinds(rows: &Value) -> TestResult<Vec<&str>> {
+    rows.as_array()
+        .ok_or("rows")?
+        .iter()
+        .map(|row| row["kind"].as_str().ok_or_else(|| "kind".into()))
+        .collect()
+}
+
+#[tokio::test]
+async fn retirement_ends_protection_and_memory_rights_of_exactly_one_assistant() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let (socket, studio) = owner_phone(home).await?;
+    let remote = harw_home::profile_dir(home, "default")?.join("session-host/remote");
+    let provisioned = provision(home, PHONE, REVIEW).await?;
+    let reviewer = provisioned["instance_id"].as_str().ok_or("reviewer")?;
+    let grant = [&messaging_grant(&studio)[..], &["--until-revoked"]].concat();
+    confirmed(home, &grant).await?;
+
+    // Both assistants of the owner keep their duties in the same directory.
+    let selection = ["--device", PHONE, "--instance", studio.as_str()];
+    let export = [&["export-personal-reference"][..], &selection].concat();
+    let first: AssistantInstanceRef = serde_json::from_value(uia(home, &export).await?)?;
+    let mut second = first.clone();
+    second.key.instance_id = AssistantInstanceId::parse(reviewer)?;
+    let own_duty = assign(&remote, &first, "exec")?;
+    let other_duty = assign(&remote, &second, "egress-flow")?;
+    let other_bytes = fs::read(&other_duty)?;
+
+    let spaces = [&["memory"][..], &selection, &["spaces"]].concat();
+    let changes: [&[&str]; 5] = [
+        &[
+            "create",
+            "--space",
+            "notes",
+            "--mutation-id",
+            "create-notes",
+        ],
+        &[
+            "grant",
+            "--right",
+            "write",
+            "--space",
+            "notes",
+            "--mutation-id",
+            "grant-notes",
+        ],
+        &[
+            "shared",
+            "create",
+            "--space",
+            "team",
+            "--mutation-id",
+            "create-team",
+        ],
+        &[
+            "shared",
+            "grant",
+            "--space",
+            "team",
+            "--assistant",
+            studio.as_str(),
+            "--right",
+            "write",
+            "--mutation-id",
+            "grant-studio",
+        ],
+        &[
+            "shared",
+            "grant",
+            "--space",
+            "team",
+            "--assistant",
+            reviewer,
+            "--right",
+            "write",
+            "--mutation-id",
+            "grant-reviewer",
+        ],
+    ];
+    for change in changes {
+        let applied = confirmed(home, &[&spaces[..], change].concat()).await?;
+        assert_eq!(applied["state"], "applied");
+    }
+    let text = temp.path().join("plan.txt");
+    fs::write(&text, "The shared plan has three open points.")?;
+    let write = [
+        &spaces[..],
+        &[
+            "shared",
+            "write",
+            "--space",
+            "team",
+            "--fact",
+            "plan",
+            "--expected-revision",
+            "0",
+            "--mutation-id",
+            "write-plan",
+        ],
+    ]
+    .concat();
+    let preview = uia_with(home, &write, &text).await?;
+    let token = preview["confirmation"].as_str().ok_or("write review")?;
+    let apply = [&write[..], &["--confirm", token]].concat();
+    assert_eq!(uia_with(home, &apply, &text).await?["state"], "applied");
+
+    // One unreadable file or store is unknown and blocks. It is never empty.
+    let pause = [&["lifecycle", "pause"][..], &selection].concat();
+    let retire = [&["lifecycle", "retire"][..], &selection].concat();
+    confirmed(home, &pause).await?;
+    let damaged = remote.join("dod-assignment-x.json");
+    let foreign = remote.join("personal-uia/memory-spaces-foreign");
+    private_file(&damaged, b"damaged")?;
+    fs::DirBuilder::new().mode(0o700).create(&foreign)?;
+    let blocked = uia(home, &retire).await?;
+    assert_eq!(blocked["unreadable"], json!(["defense", "shared"]));
+    for area in ["defense", "shared"] {
+        assert_eq!(blocked["inventory"][area], json!({"state": "unknown"}));
+    }
+    assert_eq!(blocked["ready"], false);
+    assert!(blocked.get("confirmation").is_none());
+    fs::remove_file(damaged)?;
+    fs::remove_dir(foreign)?;
+
+    let review = uia(home, &retire).await?;
+    assert_eq!(review["unreadable"], json!([]));
+    assert_eq!(review["ready"], true);
+    let duties = &review["inventory"]["defense"]["items"];
+    assert_eq!(kinds(duties)?, ["defense_assignment"]);
+    assert_eq!(duties[0]["until_revoked"], true);
+    assert_eq!(
+        kinds(&review["inventory"]["shared"]["items"])?,
+        ["memory_grant", "shared_memory_grant"]
+    );
+    let token = review["confirmation"].as_str().ok_or("retire review")?;
+    let apply = [&retire[..], &["--confirm", token]].concat();
+    let retired = uia(home, &apply).await?;
+    assert_eq!(retired["state"], "applied");
+    let receipt = &retired["receipt"];
+    assert_eq!(receipt["state"], "complete");
+    let withdrawn: BTreeSet<_> = kinds(&receipt["withdrawn"])?.into_iter().collect();
+    assert_eq!(
+        withdrawn,
+        BTreeSet::from([
+            "defense_assignment",
+            "device_grant",
+            "memory_grant",
+            "shared_memory_grant"
+        ])
+    );
+    assert!(kinds(&receipt["retained"])?.contains(&"memory_spaces"));
+    assert_eq!(&uia(home, &apply).await?["receipt"], receipt);
+
+    // The other assistant keeps its duty, its right and every shared record.
+    let ended: Value = serde_json::from_slice(&fs::read(&own_duty)?)?;
+    assert_eq!(ended.get("assignment"), Some(&Value::Null));
+    assert_eq!(ended["revision"], 2);
+    assert_eq!(fs::read(&other_duty)?, other_bytes);
+    let shared = [
+        "memory",
+        "--device",
+        PHONE,
+        "--instance",
+        reviewer,
+        "spaces",
+        "shared",
+    ];
+    let show = [&shared[..], &["show", "--space", "team"]].concat();
+    let team = uia(home, &show).await?;
+    let grants = team["grants"].as_array().ok_or("shared grants")?;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["instance"], reviewer);
+    let records = team["records"].as_array().ok_or("shared records")?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["author"], json!(studio));
+    let read = [&shared[..], &["read", "--space", "team", "--fact", "plan"]].concat();
+    assert_eq!(
+        uia(home, &read).await?["text"],
+        "The shared plan has three open points.\n"
+    );
+    socket.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn owner_messaging_until_revoked_binds_lifetime_and_revision_to_review() -> TestResult {
     let temp = tempfile::tempdir()?;
@@ -600,30 +857,23 @@ async fn owner_messaging_until_revoked_binds_lifetime_and_revision_to_review() -
     let (socket, instance) = owner_phone(home).await?;
     let grant = messaging_grant(&instance);
     let persistent = [&grant[..], &["--until-revoked"]].concat();
-    let until = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
-    let expiry = until.to_string();
+    let expiry = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(3600))?
+        .to_string();
     let timed = [&grant[..], &["--expires-at", &expiry]].concat();
 
-    // Review identical permissions and the same missing grant with different lifetimes.
+    // An Owner device keeps its rights until revoked, so it takes no expiry.
     let marker = Timestamp::MAX.to_string();
     let invalid = [&grant[..], &["--expires-at", &marker]].concat();
-    refused(home, &invalid, "24 Stunden").await?;
-    let limited = uia(home, &timed).await?;
-    assert!(limited.get("until_revoked").is_none());
+    refused(home, &invalid, "in der Zukunft").await?;
+    refused(home, &timed, "bis zum Widerruf").await?;
     let preview = uia(home, &persistent).await?;
-    let timed_token = limited["confirmation"].as_str().ok_or("timed review")?;
     let token = preview["confirmation"].as_str().ok_or("owner review")?;
-    assert_eq!(limited["expires_at"], json!(until));
-    assert_ne!(timed_token, token);
     let permissions = json!(["discover", "read_conversation", "send_message"]);
     assert_eq!(preview["state"], "preview");
     assert_eq!(preview["until_revoked"], true);
     assert_eq!(preview.get("expires_at"), Some(&Value::Null));
     assert_eq!(preview["capabilities"], permissions);
-    let wrong = [&persistent[..], &["--confirm", timed_token]].concat();
-    refused(home, &wrong, "Bestätigung ungültig").await?;
-    let wrong = [&timed[..], &["--confirm", token]].concat();
-    refused(home, &wrong, "Bestätigung ungültig").await?;
     let before = details(home, PHONE, &instance).await?;
     assert_eq!(before.get("grant"), Some(&Value::Null));
 
@@ -698,6 +948,14 @@ async fn messaging_until_revoked_requires_owner_at_preview_and_confirmation() ->
     );
     refused(home, &persistent, "Owner").await?;
     refused(home, &apply, "Owner").await?;
+    // Another device needs an end, which the owner chooses without an upper limit.
+    let until = Timestamp::now().checked_add(SignedDuration::from_secs(30 * 24 * 60 * 60))?;
+    let expiry = until.to_string();
+    let timed = [&grant[..], &["--expires-at", &expiry]].concat();
+    let timed = uia(home, &timed).await?;
+    assert_eq!(timed["state"], "preview");
+    assert_eq!(timed["expires_at"], json!(until));
+    assert!(timed.get("until_revoked").is_none());
     let after = details(home, PHONE, &instance).await?;
     assert_eq!(after.get("grant"), Some(&Value::Null));
 
@@ -772,19 +1030,8 @@ async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke
     assert_eq!(initial["device_grant"], "missing");
     assert_eq!(initial.get("grant"), Some(&Value::Null));
 
-    let until = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
-    let expiry = until.to_string();
-    let grant = |device: &'static str| {
-        [
-            "grant-personal",
-            "--device",
-            device,
-            "--instance",
-            instance,
-            "--expires-at",
-            expiry.as_str(),
-        ]
-    };
+    let grant =
+        |device: &'static str| ["grant-personal", "--device", device, "--instance", instance];
     let required = [
         "--read-conversation",
         "--send-messages",
@@ -849,10 +1096,13 @@ async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke
             .set_tier(&phone, PermissionTier::Maintainer)?
             .written
     );
-    refused(home, &apply, "Owner-Gerät mit approve").await?;
-    assert_eq!(details(home, PHONE, instance).await?, before);
+    refused(home, &apply, "Ohne Ablaufzeitpunkt").await?;
+    let paused = details(home, PHONE, instance).await?;
+    assert_eq!(paused["device_grant"], "owner_required");
+    assert_eq!(paused["grant"]["permissions"], json!([]));
 
     assert!(registry.set_tier(&phone, PermissionTier::Owner)?.written);
+    assert_eq!(details(home, PHONE, instance).await?, before);
     let issued = confirmed(home, &delegated).await?;
     let delegated_permissions = json!([
         "discover",
@@ -868,18 +1118,22 @@ async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke
     let active = details(home, PHONE, instance).await?;
     assert_eq!(
         active["grant"],
-        json!({"revision": 3, "expires_at": until, "permissions": delegated_permissions})
+        json!({
+            "revision": 3, "until_revoked": true, "expires_at": null,
+            "permissions": delegated_permissions
+        })
     );
 
-    // A role downgrade hides the now unusable right without rewriting the grant.
+    // A role downgrade suspends every right without rewriting the grant.
     assert!(
         registry
             .set_tier(&phone, PermissionTier::Maintainer)?
             .written
     );
     let downgraded = details(home, PHONE, instance).await?;
+    assert_eq!(downgraded["device_grant"], "owner_required");
     assert_eq!(downgraded["grant"]["revision"], 3);
-    assert_eq!(downgraded["grant"]["permissions"], permissions);
+    assert_eq!(downgraded["grant"]["permissions"], json!([]));
     assert!(registry.set_tier(&phone, PermissionTier::Owner)?.written);
     assert_eq!(details(home, PHONE, instance).await?, active);
 
@@ -895,7 +1149,9 @@ async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke
     assert_eq!(after["device_grant"], "revoked");
     assert_eq!(
         after["grant"],
-        json!({"revision": 4, "expires_at": until, "permissions": []})
+        json!({
+            "revision": 4, "until_revoked": true, "expires_at": null, "permissions": []
+        })
     );
     assert_eq!(details(home, DESK, instance).await?, desk);
     assert_eq!(host.durable_epoch()?.get(), epoch);
@@ -919,20 +1175,8 @@ async fn persona_revision_grant_is_device_specific_and_requires_its_own_review()
     let instance = provisioned["instance_id"].as_str().ok_or("instance")?;
     let owner = provisioned["owner_user_id"].as_str().ok_or("owner")?;
     membership(home, "issue", DESK, Some(owner)).await?;
-    let expiry = Timestamp::now()
-        .checked_add(SignedDuration::from_secs(3600))?
-        .to_string();
-    let grant = |device: &'static str| {
-        [
-            "grant-personal",
-            "--device",
-            device,
-            "--instance",
-            instance,
-            "--expires-at",
-            expiry.as_str(),
-        ]
-    };
+    let grant =
+        |device: &'static str| ["grant-personal", "--device", device, "--instance", instance];
 
     // No model, conversation grant or approval opt-in is needed for this read.
     let desk = grant(DESK);
@@ -1001,16 +1245,9 @@ async fn persona_revision_grant_is_device_specific_and_requires_its_own_review()
             .set_tier(&phone, PermissionTier::Maintainer)?
             .written
     );
-    assert_eq!(
-        details(home, PHONE, instance).await?["grant"]["permissions"],
-        json!([
-            "discover",
-            "read_conversation",
-            "send_message",
-            "observe_activity",
-            "read_persona_revision"
-        ])
-    );
+    let downgraded = details(home, PHONE, instance).await?;
+    assert_eq!(downgraded["device_grant"], "owner_required");
+    assert_eq!(downgraded["grant"]["permissions"], json!([]));
     assert_eq!(host.durable_epoch()?.get(), epoch);
     socket.abort();
     Ok(())

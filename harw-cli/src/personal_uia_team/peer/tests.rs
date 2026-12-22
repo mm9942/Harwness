@@ -7,19 +7,32 @@ use std::{
 };
 
 use harw_plan::{PlanId, RevisionId, TaskId};
-use harw_plan_bridge::team_contribution::{ApprovedArtifact, ContributionRequest, TeamPeer};
-use harw_protocol::uia::{
-    AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope, CoordinatorRef,
+use harw_plan_bridge::team_contribution::{
+    ApprovedArtifact, ContributionRequest, ContributionSpec, ReturnSchema, TeamPeer,
+};
+use harw_protocol::{
+    internal_probe::peer_work::{DeclineReason, EgressTarget, PeerEgress},
+    uia::{
+        AssistantCheckOutcome, AssistantContributionCheck, AssistantContributionKind,
+        AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
+        CoordinatorRef,
+    },
 };
 use harw_session_store::{JobListQuery, JobStore};
 use harw_types::{ContentDigest, NodeId, TenantId};
 use jiff::{SignedDuration, Timestamp};
 
 use super::super::{RecordStore, open_private};
-use super::{grant::Purpose, journal::Binding, *};
+use super::{
+    authority::admits_epoch,
+    grant::{Purpose, WorkLimits},
+    journal::Binding,
+    *,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const TEXT: &[u8] = b"private one  \nline\t\nlast\n";
+const OTHER: &[u8] = b"private two\n";
 
 fn party(name: &str, fingerprint: u8) -> TestResult<TeamPeer> {
     let node = NodeId::try_from_str(format!("coordinator-{name}"))?;
@@ -82,6 +95,7 @@ fn grant() -> TestResult<Grant> {
         team_bytes: NonZeroU64::new(96).ok_or("team bytes")?,
         team_parallel: NonZeroU32::new(2).ok_or("parallelism")?,
         allow_origin_cancel: true,
+        limits: None,
     })
 }
 
@@ -99,8 +113,12 @@ fn open(path: &Path, grant: &Grant, side: Side, create: bool) -> TestResult<Jour
 }
 
 fn approve(journal: &mut Journal, grant: &Grant, side: Side) -> TestResult<usize> {
-    let source = journal.root.join("shared.txt");
-    fs::write(&source, TEXT)?;
+    let mut sources = Vec::new();
+    for (index, (_, text)) in grant.request.artifacts().zip([TEXT, OTHER]).enumerate() {
+        let source = journal.root.join(format!("shared-{index}.txt"));
+        fs::write(&source, text)?;
+        sources.push(source);
+    }
     Ok(journal.authorize(
         grant.clone(),
         side,
@@ -109,7 +127,7 @@ fn approve(journal: &mut Journal, grant: &Grant, side: Side) -> TestResult<usize
             membership_revision: 1,
             device_key: [9; 32],
         },
-        &source,
+        &sources,
         &|| true,
     )?)
 }
@@ -149,7 +167,7 @@ pub(crate) fn recipient_receipt_fixture(
         grant: &grant,
         command: &Operation::Authorize {
             side: Side::Recipient,
-            from,
+            from: vec![from],
         },
     };
     let ticket = grant.ticket()?;
@@ -518,8 +536,498 @@ fn grants_are_exact_and_cannot_rebind_the_slot_or_widen_the_schema() -> TestResu
     let mut message = serde_json::to_value(Command {
         ticket: grant.ticket()?,
         operation: Action::Admit,
+        terms: None,
     })?;
     message["approval"] = json!(true);
     assert!(serde_json::from_value::<Command>(message).is_err());
+    Ok(())
+}
+
+/// One review of two artifacts by the model of the recipient.
+fn work_grant() -> TestResult<Grant> {
+    let mut grant = grant()?;
+    grant.purpose = Purpose::AssistantWorkV1;
+    grant.request.work = Some(Box::new(ContributionSpec {
+        request_id: "request-1".into(),
+        kind: AssistantContributionKind::Review,
+        return_schema: ReturnSchema::FindingsV1,
+        brief: "Compare both notes.".into(),
+        criteria: vec!["Dates agree".into()],
+        dependencies: Vec::new(),
+        artifacts: vec![ApprovedArtifact {
+            digest: ContentDigest::of(OTHER),
+            max_bytes: NonZeroU32::new(32).ok_or("bytes")?,
+        }],
+        max_tokens: NonZeroU64::new(4000).ok_or("tokens")?,
+        wall_secs: NonZeroU32::new(60).ok_or("wall")?,
+        deadline: grant.expires_at,
+    }));
+    grant.limits = Some(WorkLimits {
+        egress: PeerEgress {
+            to: EgressTarget::RecipientModel,
+            max_bytes: NonZeroU64::new(1000).ok_or("egress")?,
+        },
+        max_cost_micro_usd: None,
+        depth: 0,
+        ancestry: Vec::new(),
+    });
+    grant.expires_at = UNTIL_REVOKED;
+    Ok(grant)
+}
+
+fn accept(more: &str) -> TestResult<Accept> {
+    let accept = Accept::fixture(&format!(
+        "assistant = \"second\"\npurpose = \"review\"\nmax_tokens = 4000\nmax_wall_secs = 60\nmax_bytes = 96\n{more}"
+    ))?;
+    assert!(accept.valid());
+    Ok(accept)
+}
+
+fn offer(journal: &mut Journal, index: usize, accept: Option<&Accept>) -> TestResult<Receipt> {
+    Ok(work::offer(journal, index, accept, false, true, &|| true)?)
+}
+
+fn finding() -> ContributionResult {
+    ContributionResult {
+        findings: vec!["One date differs.".into()],
+        limitations: Vec::new(),
+        open_questions: Vec::new(),
+        checks: vec![AssistantContributionCheck {
+            criterion: "Dates agree".into(),
+            outcome: AssistantCheckOutcome::NotMet,
+            note: None,
+        }],
+    }
+}
+
+fn stop(journal: &mut Journal, index: usize) -> TestResult<Receipt> {
+    let owner = ApprovalActor::Operator {
+        id: "local-owner".into(),
+    };
+    Ok(jobs::handle(
+        journal,
+        index,
+        Action::Cancel,
+        Some(owner),
+        &|| true,
+    )?)
+}
+
+fn job_count(journal: &Journal) -> TestResult<usize> {
+    let jobs = JobStore::new(&journal.root).list(&JobListQuery::default())?;
+    Ok(jobs.jobs.len())
+}
+
+#[test]
+fn a_text_review_never_carries_model_work() -> TestResult {
+    let work = work_grant()?;
+    work.validate()?;
+    let plain = grant()?;
+    plain.validate()?;
+    let value = serde_json::to_value(&plain)?;
+    assert!(value.get("limits").is_none());
+    assert!(value["request"].get("work").is_none());
+    let command = serde_json::to_value(plain.command(Action::Admit)?)?;
+    assert!(command.get("terms").is_none());
+
+    let mut review = plain.clone();
+    review.request.work = work.request.work.clone();
+    assert!(matches!(review.validate(), Err(TeamError::Denied)));
+    let mut review = plain;
+    review.limits = work.limits.clone();
+    assert!(matches!(review.validate(), Err(TeamError::Denied)));
+    for part in [true, false] {
+        let mut partial = work.clone();
+        if part {
+            partial.limits = None;
+        } else {
+            partial.request.work = None;
+        }
+        assert!(matches!(partial.validate(), Err(TeamError::Denied)));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_model_work_without_an_end_outlives_a_restart() -> TestResult {
+    let later = NonZeroU64::new(2).ok_or("epoch")?;
+    let work = work_grant()?;
+    let mut value = serde_json::to_value(&work)?;
+    value
+        .as_object_mut()
+        .ok_or("grant")?
+        .remove("expires_at")
+        .ok_or("the end is always written")?;
+    let open: Grant = serde_json::from_value(value)?;
+    assert!(open == work && open.expires_at == UNTIL_REVOKED);
+    let mut ending = work.clone();
+    ending.expires_at = Timestamp::now().checked_add(SignedDuration::from_secs(7200))?;
+    ending.validate()?;
+    let mut review = grant()?;
+    review.expires_at = UNTIL_REVOKED;
+    for (grant, fresh) in [(&open, true), (&ending, false), (&review, false)] {
+        assert_eq!(admits_epoch(grant, Side::Recipient, later, true), fresh);
+        assert!(admits_epoch(grant, Side::Recipient, later, false));
+        assert!(admits_epoch(grant, Side::Recipient, NonZeroU64::MIN, true));
+    }
+    let mut future = open;
+    future.request.recipient.instance.coordinator.epoch = later;
+    assert!(!admits_epoch(
+        &future,
+        Side::Recipient,
+        NonZeroU64::MIN,
+        false
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_declined_request_reserves_nothing_and_stays_declined() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let grant = work_grant()?;
+    let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+    let source = journal.root.join("only.txt");
+    fs::write(&source, TEXT)?;
+    let owner = Binding {
+        device: DeviceId::from_str("owner-device"),
+        membership_revision: 1,
+        device_key: [9; 32],
+    };
+    let one = journal.authorize(grant.clone(), Side::Recipient, owner, &[source], &|| true);
+    assert!(matches!(one, Err(TeamError::Evidence)));
+    let index = approve(&mut journal, &grant, Side::Recipient)?;
+    assert!(run(&mut journal, index, Action::Admit).is_err());
+    let declined = offer(&mut journal, index, None)?;
+    assert_eq!(
+        declined.status,
+        State::Declined {
+            reason: DeclineReason::PurposeNotAccepted
+        }
+    );
+    assert!(declined.matches(&grant.command(Action::Admit)?));
+    let accept = accept("")?;
+    drop(journal);
+    let mut journal = open(temp.path(), &grant, Side::Recipient, false)?;
+    assert_eq!(offer(&mut journal, index, Some(&accept))?, declined);
+    assert_eq!(run(&mut journal, index, Action::Inspect)?, declined);
+    let row = journal.entry(index)?;
+    assert!(!row.reserved && row.charged() == 0 && row.reserved_tokens() == 0);
+    assert_eq!(job_count(&journal)?, 0);
+    Ok(())
+}
+
+#[test]
+fn waiting_work_holds_nothing_and_is_admitted_later() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let mut grant = work_grant()?;
+    grant.team_bytes = NonZeroU64::new(192).ok_or("pool")?;
+    let mut other = grant.clone();
+    other.request.occurrence = NonZeroU64::new(2).ok_or("occurrence")?;
+    let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+    let index = approve(&mut journal, &grant, Side::Recipient)?;
+    let second = approve(&mut journal, &other, Side::Recipient)?;
+    let ready = accept("")?;
+    let paused = work::offer(&mut journal, index, Some(&ready), true, true, &|| true)?;
+    assert_eq!(paused.status, State::Waiting);
+    let clock = |hours: i64| -> TestResult<String> {
+        let time = Timestamp::now().checked_add(SignedDuration::from_hours(hours))?;
+        let zoned = time.to_zoned(jiff::tz::TimeZone::UTC);
+        Ok(zoned.strftime("%H:%M").to_string())
+    };
+    let closed = accept(&format!(
+        "[[available]]\nfrom = \"{}\"\nuntil = \"{}\"\n",
+        clock(2)?,
+        clock(3)?
+    ))?;
+    assert_eq!(offer(&mut journal, index, Some(&closed))?, paused);
+    assert_eq!(run(&mut journal, index, Action::Inspect)?, paused);
+    assert_eq!(journal.entry(index)?.charged(), 0);
+    assert_eq!(job_count(&journal)?, 0);
+
+    let admitted = offer(&mut journal, index, Some(&ready))?;
+    assert_eq!(admitted.status, State::Reserved);
+    // A pause ends nothing that is already admitted.
+    let again = work::offer(&mut journal, index, Some(&ready), true, true, &|| true)?;
+    assert_eq!(again, admitted);
+    assert_eq!(journal.entry(index)?.charged(), 96);
+    assert_eq!(job_count(&journal)?, 1);
+    // One at a time is the default.
+    assert_eq!(
+        offer(&mut journal, second, Some(&ready))?.status,
+        State::Waiting
+    );
+    stop(&mut journal, index)?;
+    assert_eq!(
+        offer(&mut journal, second, Some(&ready))?.status,
+        State::Reserved
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stop_releases_only_work_that_was_not_claimed() -> TestResult {
+    let accept = accept("")?;
+    for claimed in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let grant = work_grant()?;
+        let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+        let index = approve(&mut journal, &grant, Side::Recipient)?;
+        offer(&mut journal, index, Some(&accept))?;
+        let claim = if claimed {
+            work::begin(&mut journal, index, &|| true)?
+        } else {
+            None
+        };
+        let State::Cancelled { started, .. } = stop(&mut journal, index)?.status else {
+            return Err("cancelled".into());
+        };
+        assert_eq!(started, claimed);
+        let row = journal.entry(index)?;
+        assert_eq!(row.charged(), if claimed { 96 } else { 0 });
+        assert_eq!(row.reserved_tokens(), if claimed { 4000 } else { 0 });
+        // Unknown for stopped work, zero for work that never started.
+        assert_eq!(use_value(row).is_null(), claimed);
+        if let Some(claim) = claim {
+            assert!(!work::live(&JobStore::new(&journal.root), &claim));
+            let late = work::settle(
+                &mut journal,
+                index,
+                &claim,
+                Some(finding()),
+                Some(10),
+                1,
+                &|| true,
+            );
+            // The stop is the outcome. Nothing replaces it.
+            assert!(late.is_ok_and(|receipt| matches!(receipt.status, State::Cancelled { .. })));
+        }
+        assert!(work::begin(&mut journal, index, &|| true)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_expired_attempt_is_uncertain_and_never_ready_again() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let mut grant = work_grant()?;
+    let end = Timestamp::now().checked_add(SignedDuration::from_secs(3))?;
+    grant.expires_at = end;
+    grant.request.work.as_mut().ok_or("work")?.deadline = end;
+    let accept = accept("")?;
+    let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+    let index = approve(&mut journal, &grant, Side::Recipient)?;
+    offer(&mut journal, index, Some(&accept))?;
+    let claim = work::begin(&mut journal, index, &|| true)?.ok_or("claim")?;
+    assert!(work::begin(&mut journal, index, &|| true)?.is_none());
+    let running = offer(&mut journal, index, Some(&accept))?;
+    let State::Running { placement } = running.status else {
+        return Err("running".into());
+    };
+    while Timestamp::now() <= end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let uncertain = run(&mut journal, index, Action::Inspect)?;
+    assert_eq!(uncertain.status, State::Uncertain { placement });
+    assert_eq!(offer(&mut journal, index, Some(&accept))?, uncertain);
+    assert!(work::begin(&mut journal, index, &|| true)?.is_none());
+    assert!(
+        work::settle(
+            &mut journal,
+            index,
+            &claim,
+            Some(finding()),
+            Some(10),
+            1,
+            &|| true
+        )
+        .is_err()
+    );
+    drop(journal);
+    let mut journal = open(temp.path(), &grant, Side::Recipient, false)?;
+    assert_eq!(run(&mut journal, index, Action::Inspect)?, uncertain);
+    assert_eq!(journal.entry(index)?.charged(), 96);
+    assert_eq!(journal.entry(index)?.reserved_tokens(), 4000);
+    assert!(use_value(journal.entry(index)?).is_null());
+    Ok(())
+}
+
+#[test]
+fn the_origin_keeps_exactly_the_result_that_was_settled() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let grant = work_grant()?;
+    let accept = accept("")?;
+    let origin = temp.path().join("origin");
+    let mut source = open(&origin, &grant, Side::Origin, true)?;
+    let a = approve(&mut source, &grant, Side::Origin)?;
+    source.prepare(a, Action::Admit, &|| true)?;
+    let recipient = temp.path().join("recipient");
+    let mut target = open(&recipient, &grant, Side::Recipient, true)?;
+    let b = approve(&mut target, &grant, Side::Recipient)?;
+    let admitted = offer(&mut target, b, Some(&accept))?;
+    source.record(a, admitted, &|| true)?;
+    let claim = work::begin(&mut target, b, &|| true)?.ok_or("claim")?;
+    assert!(work::live(&JobStore::new(&target.root), &claim));
+    let running = run(&mut target, b, Action::Inspect)?;
+    let State::Running { placement } = running.status else {
+        return Err("running".into());
+    };
+    source.record(a, running, &|| true)?;
+    assert!(
+        source
+            .prepare(a, Action::Execute { placement }, &|| true)
+            .is_err()
+    );
+    let done = work::settle(
+        &mut target,
+        b,
+        &claim,
+        Some(finding()),
+        Some(1200),
+        7,
+        &|| true,
+    )?;
+    assert!(done.matches(&grant.command(Action::Inspect)?));
+    assert!(done.output.as_deref() == Some(&finding()));
+    assert_eq!(run(&mut target, b, Action::Inspect)?, done);
+
+    let mut altered = done.clone();
+    altered.output.as_mut().ok_or("output")?.findings[0].push('!');
+    assert!(source.record(a, altered, &|| true).is_err());
+    let mut missing = done.clone();
+    missing.output = None;
+    assert!(source.record(a, missing, &|| true).is_err());
+    assert!(source.result(a)?.is_none());
+    source.record(a, done.clone(), &|| true)?;
+    source.record(a, done, &|| true)?;
+    drop(source);
+    let source = open(&origin, &grant, Side::Origin, false)?;
+    assert!(source.result(a)? == Some(finding()));
+    for row in [source.entry(a)?, target.entry(b)?] {
+        assert!(!serde_json::to_string(row)?.contains("One date differs"));
+        assert_eq!(row.charged(), 96);
+        assert_eq!(row.reserved_tokens(), 1200);
+        let value = accounting(row, &row.owner)?;
+        assert_eq!(value["used"], json!({"tokens": 1200, "wall_secs": 7}));
+        assert_eq!(value["reserved_tokens"], json!(1200));
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_or_excessive_use_ends_as_a_failure_with_the_full_charge() -> TestResult {
+    let accept = accept("")?;
+    for (result, tokens) in [(None, None), (Some(finding()), Some(4001))] {
+        let temp = tempfile::tempdir()?;
+        let grant = work_grant()?;
+        let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+        let index = approve(&mut journal, &grant, Side::Recipient)?;
+        offer(&mut journal, index, Some(&accept))?;
+        let claim = work::begin(&mut journal, index, &|| true)?.ok_or("claim")?;
+        let failed = work::settle(&mut journal, index, &claim, result, tokens, 7, &|| true)?;
+        assert!(matches!(failed.status, State::Failed { .. }) && failed.output.is_none());
+        let row = journal.entry(index)?;
+        assert_eq!(row.reserved_tokens(), 4000);
+        assert_eq!(use_value(row), json!({"tokens": tokens, "wall_secs": 7}));
+        let job = JobStore::new(&journal.root).get(&row.ticket.work_id)?;
+        assert_eq!(job.job.usage.tokens, tokens.unwrap_or(4000));
+        assert_eq!(offer(&mut journal, index, Some(&accept))?, failed);
+    }
+    Ok(())
+}
+
+#[test]
+fn delegated_work_needs_its_parent_and_shares_the_budget_of_it() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let mut parent = work_grant()?;
+    parent.limits.as_mut().ok_or("limits")?.depth = 1;
+    let mut child = parent.clone();
+    child.request.team_id = "onward".into();
+    child.request.issuer = party("second", 2)?;
+    child.request.recipient = party("third", 3)?;
+    child.source = parent.destination.identity.clone();
+    child.destination.identity = Endpoint {
+        node: NodeId::from_str("third-service"),
+        key_fingerprint: ContentDigest::of(b"third-key"),
+    };
+    child.team_bytes = NonZeroU64::new(192).ok_or("pool")?;
+    child.request.work.as_mut().ok_or("work")?.max_tokens =
+        NonZeroU64::new(2000).ok_or("tokens")?;
+    let limits = child.limits.as_mut().ok_or("limits")?;
+    limits.depth = 0;
+    limits.ancestry = vec![parent.as_ancestor()?];
+    child.validate()?;
+    let mut twin = child.clone();
+    twin.request.occurrence = NonZeroU64::new(2).ok_or("occurrence")?;
+
+    let lone = temp.path().join("lone");
+    let mut journal = open(&lone, &child, Side::Origin, true)?;
+    assert!(approve(&mut journal, &child, Side::Origin).is_err());
+    drop(journal);
+
+    let owner = temp.path().join("owner");
+    let mut journal = open(&owner, &parent, Side::Recipient, true)?;
+    let from = approve(&mut journal, &parent, Side::Recipient)?;
+    let first = approve(&mut journal, &child, Side::Origin)?;
+    let second = approve(&mut journal, &twin, Side::Origin)?;
+    assert!(matches!(
+        journal.prepare(first, Action::Admit, &|| true),
+        Err(TeamError::Denied)
+    ));
+    offer(&mut journal, from, Some(&accept("")?))?;
+    let claim = work::begin(&mut journal, from, &|| true)?.ok_or("claim")?;
+    work::settle(
+        &mut journal,
+        from,
+        &claim,
+        Some(finding()),
+        Some(1000),
+        1,
+        &|| true,
+    )?;
+    journal.prepare(first, Action::Admit, &|| true)?;
+    // 1000 and 2000 are taken, so another 2000 exceed the 4000 of the parent.
+    assert!(matches!(
+        journal.prepare(second, Action::Admit, &|| true),
+        Err(TeamError::Budget)
+    ));
+    drop(journal);
+    let journal = open(&owner, &parent, Side::Recipient, false)?;
+    assert_eq!(journal.entry(first)?.reserved_tokens(), 2000);
+    assert_eq!(journal.entry(second)?.reserved_tokens(), 0);
+
+    // The same assistant cannot come up twice.
+    let mut cycle = child;
+    cycle.request.recipient = party("first", 1)?;
+    cycle.destination.identity = parent.source.clone();
+    assert!(matches!(cycle.validate(), Err(TeamError::Denied)));
+    Ok(())
+}
+
+#[test]
+fn an_entry_from_before_model_work_still_loads() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let grant = grant()?;
+    let mut journal = open(temp.path(), &grant, Side::Recipient, true)?;
+    let index = approve(&mut journal, &grant, Side::Recipient)?;
+    let placement = run(&mut journal, index, Action::Admit)?
+        .status
+        .placement()
+        .ok_or("lease")?;
+    let failed = State::Failed {
+        placement,
+        used: None,
+    };
+    journal.entry_mut(index)?.receipt = Some(Receipt::new(grant.ticket()?, failed)?);
+    let mut value = serde_json::to_value(journal.entry(index)?)?;
+    let text = value.to_string();
+    for key in ["\"limits\"", "\"work\"", "\"used\"", "\"output\""] {
+        assert!(!text.contains(key), "{key}");
+    }
+    let fields = value.as_object_mut().ok_or("entry")?;
+    fields.remove("execution_requested");
+    fields.remove("awaiting_receipt");
+    let old: Entry = serde_json::from_value(value)?;
+    assert!(old.grant == grant && old.status() == failed);
+    assert_eq!(old.charged(), 64);
     Ok(())
 }

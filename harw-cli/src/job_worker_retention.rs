@@ -7,7 +7,8 @@
 //! [`harw_ops::retention_job::run_retention_sweep_job`] aus: blockierende
 //! Dateiarbeit in `spawn_blocking`, Abbruch kooperativ per Lease-Signal und
 //! Store-Poll, Frist aus der Payload. Der Aufruf liegt in der Memory-Lane der
-//! langen Läufe, damit ein Sweep andere Job-Arten nicht aufhält.
+//! langen Läufe, damit ein Sweep andere Job-Arten nicht aufhält. Im
+//! Job-Speicher eines isolierten Projekts lehnt der Treiber den Sweep ab.
 
 use harw_job_runtime::{JobClaim, JobKind, JobOutcome};
 use harw_ops::retention_job::{
@@ -41,7 +42,12 @@ pub(super) async fn execute_retention_sweep_claim(
     let spec: RetentionSweepSpec = match serde_json::from_value(input) {
         Ok(spec) => spec,
         Err(error) => {
-            tracing::warn!(work_id = %work_id.as_str(), %error, "retention_sweep payload rejected");
+            // Nur die Art des Fehlers: sein Text kann Werte der Payload zitieren.
+            tracing::warn!(
+                work_id = %work_id.as_str(),
+                category = ?error.classify(),
+                "retention_sweep payload rejected"
+            );
             return JobOutcome::Failed {
                 reason: INVALID_PAYLOAD_REASON.to_owned(),
             };

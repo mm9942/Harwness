@@ -241,6 +241,7 @@ pub struct MobileSessionPlanUpdate {
 }
 
 /// Numeric projection of root turn events on the current session attachment.
+/// `turn_id` is empty when a compaction was seen but no turn yet.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileTurnContext {
     pub turn_id: String,
@@ -267,6 +268,9 @@ pub struct MobileContextCompaction {
     pub tokens_after: Option<u64>,
     pub summarized: bool,
     pub elided_results: u32,
+    /// No later model round has been measured yet.
+    #[uniffi(default = true)]
+    pub latest: bool,
 }
 
 mod request_inspector;

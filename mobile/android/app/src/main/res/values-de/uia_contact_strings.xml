@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_contact_title">Kontaktregeln</string>
+    <string name="uia_contact_mode">Kontakt: %1$s</string>
+    <string name="uia_contact_mode_off">Nur auf Anfrage</string>
+    <string name="uia_contact_mode_follow_ups">Freigegebene Nachfragen</string>
+    <string name="uia_contact_mode_personal">Eigene Initiative</string>
+    <string name="uia_contact_research_on">Recherche ohne Anfrage: erlaubt</string>
+    <string name="uia_contact_research_off">Recherche ohne Anfrage: aus</string>
+    <string name="uia_contact_interval">Mindestens %1$s Stunden zwischen zwei Nachrichten</string>
+    <string name="uia_contact_daily_limit">Nachrichten pro Tag: %1$s</string>
+    <string name="uia_contact_weekly_limit">Nachrichten pro Woche: %1$s</string>
+    <string name="uia_contact_no_limit">nicht festgelegt</string>
+    <string name="uia_contact_quiet">Ruhezeiten: %1$s – %2$s · %3$s</string>
+    <string name="uia_contact_quiet_missing">Keine ständigen Ruhezeiten. Lege sie auf dem Server fest.</string>
+    <string name="uia_contact_paused">Pausiert bis %1$s</string>
+    <string name="uia_contact_topics">Themen: %1$s, stummgeschaltet: %2$s</string>
+    <string name="uia_contact_topics_partial">Mindestens %1$s Themen, davon stummgeschaltet: %2$s</string>
+    <string name="uia_contact_no_topics">Keine Themen. Themen erlaubst du auf dem Server.</string>
+    <string name="uia_contact_reminders_independent">Gewünschte Erinnerungen kommen unabhängig von diesen Regeln.</string>
+    <string name="uia_contact_read_only">Dieses Gerät darf die Regeln nur lesen.</string>
+    <string name="uia_contact_set_mode">Kontakt: %1$s</string>
+    <string name="uia_contact_set_research_on">Recherche ohne Anfrage erlauben</string>
+    <string name="uia_contact_set_research_off">Recherche ohne Anfrage ausschalten</string>
+    <string name="uia_contact_set_interval">Mindestens %1$s Stunden warten</string>
+    <string name="uia_contact_review_title">Mehr Kontakt erlauben?</string>
+    <string name="uia_contact_confirm">Erlauben</string>
+    <string name="uia_contact_confirm_off">Der Assistent meldet sich nur auf Anfrage.</string>
+    <string name="uia_contact_confirm_personal">Der Assistent darf zu den von dir erlaubten Themen selbst ein Gespräch beginnen. Ruhezeiten und Grenzen gelten weiter.</string>
+    <string name="uia_contact_confirm_follow_ups">Der Assistent darf zu einzeln freigegebenen Themen nachfragen. Ruhezeiten und Grenzen gelten weiter.</string>
+    <string name="uia_contact_confirm_research">Der Assistent darf eigene Recherche ohne Anfrage teilen. Er erhält dadurch keinen neuen Zugriff.</string>
+    <string name="uia_contact_confirm_research_off">Der Assistent teilt eigene Recherche nur auf Anfrage.</string>
+    <string name="uia_contact_confirm_interval">Der Assistent darf sich nach %1$s Stunden wieder melden. Das ist früher als bisher.</string>
+    <string name="uia_contact_applied">Die Kontaktregeln wurden geändert.</string>
+    <string name="uia_contact_withdrawn">Zurückgezogene wartende Nachrichten: %1$s</string>
+    <string name="uia_contact_unchanged">Das gilt bereits.</string>
+    <string name="uia_contact_conflict">Die Kontaktregeln haben sich inzwischen geändert. Öffne sie erneut.</string>
+    <string name="uia_contact_protected">Für dieses Gerät nicht erlaubt, oder ein Schritt fehlt. Lege zuerst auf dem Server Ruhezeiten fest und gib dieses Gerät frei.</string>
+    <string name="uia_contact_unsupported">Die Kontaktregeln sind für dieses Gerät nicht freigegeben, oder der Koordinator unterstützt sie nicht.</string>
+    <string name="uia_contact_expired">Dieser Stand ist nicht mehr aktuell. Lade ihn erneut.</string>
+    <string name="uia_contact_refresh">Aktualisieren</string>
+    <string name="uia_contact_enable_hint">Unter Kontaktregeln kannst du einen Modus wählen, wenn dieses Gerät dafür freigegeben wurde.</string>
+</resources>

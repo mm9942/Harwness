@@ -26,6 +26,11 @@ mod watches;
 mod work_control;
 mod work_list;
 
+pub(super) use defense::State as DefenseState;
+pub(super) use provisioning::State as ProvisioningState;
+pub(super) use result_decision::State as ResultDecisionState;
+pub(super) use teams::State as TeamsState;
+
 use std::{path::Path, pin::Pin};
 
 use harw_web::assistant::AssistantDomain;

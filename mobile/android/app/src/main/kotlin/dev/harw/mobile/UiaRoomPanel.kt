@@ -70,6 +70,9 @@ import kotlinx.coroutines.CancellationException
  *
  * onSubmit must synchronously latch an accepted request or return false. True means admitted,
  * never committed. Do not add transcript text until native returns a durable snapshot.
+ *
+ * onRequestCancel tells whether the running reply will stop. [followUps] are the messages the owner
+ * sends one by one after it; [followUpEdit] is held by the owner, who sends nothing while it is open.
  */
 @Composable
 internal fun UiaRoomPanel(
@@ -77,7 +80,7 @@ internal fun UiaRoomPanel(
     onRequestUnlock: () -> Unit,
     onRetryOpen: () -> Unit,
     onSubmit: (UiaRoomSend) -> Boolean,
-    onRequestCancel: (UiaRoomCancel) -> Unit,
+    onRequestCancel: (UiaRoomCancel) -> Boolean,
     onDismissIssue: (UiaRoomUnlockLease, UiaRoomWork.Failed) -> Unit,
     modifier: Modifier = Modifier,
     draftState: MutableState<String>? = null,
@@ -92,6 +95,13 @@ internal fun UiaRoomPanel(
     answerer: UiaRoomAnswerer? = null,
     onContinue: (Int) -> Boolean = { false },
     loadEarlier: (suspend (Int) -> List<UiaCommittedPair>?)? = null,
+    followUps: List<FollowUp> = emptyList(),
+    followUpEdit: AssistantFollowUpEdit? = null,
+    onFollowUpEdit: (AssistantFollowUpEdit?) -> Unit = {},
+    onEnqueue: (String) -> Boolean = { false },
+    onSaveFollowUp: (String, String) -> Boolean = { _, _ -> false },
+    onRemoveFollowUp: (String) -> Unit = {},
+    onResumeFollowUps: () -> Unit = {},
 ) {
     val latestState by rememberUpdatedState(state)
     // No subtree widget or editable state can register a Bundle saver with Home/Activity.
@@ -149,7 +159,7 @@ internal fun UiaRoomPanel(
                         },
                         cancel = {
                             val request = prepareUiaRoomCancel(state)
-                            if (request != null && request.isFor(latestState)) onRequestCancel(request)
+                            request != null && request.isFor(latestState) && onRequestCancel(request)
                         },
                         dismissIssue = {
                             val latest = latestState
@@ -171,6 +181,14 @@ internal fun UiaRoomPanel(
                         answerer = answerer,
                         onContinue = onContinue,
                         loadEarlier = loadEarlier,
+                        followUps = followUps,
+                        followUpEdit = followUpEdit,
+                        onFollowUpEdit = onFollowUpEdit,
+                        onEnqueue = onEnqueue,
+                        onSaveFollowUp = onSaveFollowUp,
+                        onRemoveFollowUp = onRemoveFollowUp,
+                        onResumeFollowUps = onResumeFollowUps,
+                        onCheckDelivery = onRetryOpen,
                     )
                 }
             }
@@ -208,9 +226,21 @@ internal class SubmittedRoomDraft(
     snapshot: UiaRoomSnapshot,
     val text: String,
     val image: UiaRoomImageDraft?,
+    /** Work shown when this was sent. A failure from before says nothing about this message. */
+    private val before: UiaRoomWork = UiaRoomWork.Idle,
+    /** An older text that is still offered for use. */
+    val earlier: SubmittedRoomDraft? = null,
 ) {
     val lease = snapshot.lease
     val revision = snapshot.revision
+    /** The reply was seen running, or the room was shown again since. */
+    var seen = false
+    /** Not in the history, and the field already held other text. */
+    var unsent by mutableStateOf(false)
+
+    fun isOver(state: UiaRoomState.Open): Boolean =
+        state.snapshot.lease !== lease || state.snapshot.revision != revision ||
+            (state.permitsSend && (seen || state.work !== before))
 
     fun wasCommitted(next: UiaRoomSnapshot): Boolean =
         next.lease === lease && next.revision == revision + 1 &&
@@ -223,7 +253,7 @@ internal class SubmittedRoomDraft(
 private fun RoomConversation(
     state: UiaRoomState.Open,
     send: (String, UiaRoomImageDraft?) -> Boolean,
-    cancel: () -> Unit,
+    cancel: () -> Boolean,
     dismissIssue: () -> Unit,
     modifier: Modifier,
     draftState: MutableState<String>?,
@@ -238,6 +268,14 @@ private fun RoomConversation(
     answerer: UiaRoomAnswerer?,
     onContinue: (Int) -> Boolean,
     loadEarlier: (suspend (Int) -> List<UiaCommittedPair>?)?,
+    followUps: List<FollowUp>,
+    followUpEdit: AssistantFollowUpEdit?,
+    onFollowUpEdit: (AssistantFollowUpEdit?) -> Unit,
+    onEnqueue: (String) -> Boolean,
+    onSaveFollowUp: (String, String) -> Boolean,
+    onRemoveFollowUp: (String) -> Unit,
+    onResumeFollowUps: () -> Unit,
+    onCheckDelivery: () -> Unit,
 ) {
     // Nested under a per-unlock key and no SaveableStateRegistry. Never save this
     // draft to Android state, preferences, clipboard, files, diagnostics, or a ViewModel.
@@ -279,20 +317,26 @@ private fun RoomConversation(
             }
         } else LaunchedEffect(expected) { if (photoPreview === expected) photoPreview = null }
     }
-    // Queue admission can precede Android's foreground grant. Preserve the
-    // visible draft on denial, Stop or model failure, with no automatic retry.
-    val settledCommit = submitted?.wasCommitted(state.snapshot) == true
+    // Queue admission can precede Android's foreground grant. Give the text back
+    // on denial, Stop or model failure, with no automatic retry.
+    val settledCommit = submitted?.let { !it.unsent && it.wasCommitted(state.snapshot) } == true
+    LaunchedEffect(Unit) { submitted?.seen = true }
     LaunchedEffect(state.snapshot, state.work, submitted) {
-        val previous = submitted ?: return@LaunchedEffect
+        val previous = submitted?.takeIf { !it.unsent } ?: return@LaunchedEffect
+        if (state.work is UiaRoomWork.Processing) previous.seen = true
         if (previous.wasCommitted(state.snapshot)) {
             imageDraftState?.let { holder ->
                 if (previous.image != null && holder.value === previous.image) holder.value = null
             }
-            if (draft == previous.text) draft = ""
+            submitted = previous.earlier
+        } else if (previous.isOver(state)) {
+            if (draft.isBlank()) {
+                draft = previous.text
+                submitted = previous.earlier
+            } else {
+                previous.unsent = true
+            }
         }
-        if (state.work is UiaRoomWork.Failed || state.snapshot.revision != previous.revision ||
-            state.snapshot.lease !== previous.lease
-        ) submitted = null
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val pairs = state.snapshot.pairs
@@ -465,6 +509,8 @@ private fun RoomConversation(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             ) {
+                // Null until the user asked to stop exactly this reply.
+                var stopping by remember(work.attempt) { mutableStateOf<Boolean?>(null) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -475,8 +521,19 @@ private fun RoomConversation(
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelMedium,
                     )
-                    TextButton(onClick = cancel) { Text(stringResource(R.string.common_cancel)) }
+                    TextButton(enabled = stopping != true, onClick = { stopping = cancel() }) {
+                        Text(
+                            stringResource(
+                                if (stopping == true) R.string.assistant_follow_up_stopping
+                                else R.string.assistant_follow_up_stop,
+                            ),
+                        )
+                    }
                 }
+                if (stopping == false) Text(
+                    stringResource(R.string.assistant_follow_up_stop_refused),
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             is UiaRoomWork.Failed -> Surface(
@@ -530,18 +587,59 @@ private fun RoomConversation(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextButton(enabled = state.permitsSend && !settledCommit, onClick = {
-                    if (!settledCommit && imageDraftState?.value === image) {
-                        submitted = null
-                        imageDraftState?.value = null
-                    }
+                    if (!settledCommit && imageDraftState?.value === image) imageDraftState?.value = null
                 }) { Text(stringResource(R.string.private_library_assistant_remove_photo)) }
             }
         }
+        val unsent = submitted?.takeIf { it.unsent }
+        AssistantStoppedNotice(
+            unsent?.text,
+            canUse = draft.isBlank() && state.work !== UiaRoomWork.Continuing,
+            onUse = { text ->
+                if (draft.isBlank() && submitted === unsent) {
+                    draft = text
+                    submitted = unsent?.earlier
+                }
+            },
+            onClose = { if (submitted === unsent) submitted = unsent?.earlier },
+            // The room already names why there is no reply.
+            stopped = false,
+        )
+        AssistantFollowUpList(
+            items = followUps,
+            reasons = emptyMap(),
+            edit = followUpEdit,
+            onEdit = onFollowUpEdit,
+            accepts = ::uiaRoomAcceptsDraft,
+            onSave = { id, text -> onSaveFollowUp(id, text) },
+            onRemove = onRemoveFollowUp,
+            onResume = onResumeFollowUps,
+            onUseAsNew = { item ->
+                if (draft.isBlank()) {
+                    draft = item.text
+                    onRemoveFollowUp(item.id)
+                }
+            },
+            canUseAsNew = draft.isBlank(),
+            onCheck = { onCheckDelivery() },
+            canCheck = state.permitsSend,
+            note = R.string.assistant_follow_up_private_note,
+            keyboard = KeyboardOptions(autoCorrectEnabled = false),
+        )
+        // A waiting message keeps its place in front of a new one.
+        val queueing = state.work is UiaRoomWork.Processing || followUps.firstOrNull()?.state == FollowUpState.Waiting
+        // The running message brought its own photo. Another one is sent only by hand.
+        val photoWaits = queueing && image != null && image !== submitted?.image
+        if (photoWaits) Text(
+            stringResource(R.string.assistant_follow_up_photo_wait),
+            style = MaterialTheme.typography.bodySmall,
+        )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = draft,
                 onValueChange = { if (it.length <= 8 * 1024) draft = it },
-                enabled = state.permitsSend && !settledCommit,
+                // Stays enabled at the end of a reply, so the keyboard does not close while typing.
+                enabled = state.work !== UiaRoomWork.Continuing,
                 label = {
                     Text(
                         if (answerer == null) stringResource(R.string.local_uia_room_message_label)
@@ -555,14 +653,25 @@ private fun RoomConversation(
             FilledIconButton(
                 onClick = {
                     val typed = draft
-                    if (!settledCommit && send(typed, image)) {
-                        submitted = SubmittedRoomDraft(state.snapshot, typed, image)
+                    if (queueing) {
+                        if (!photoWaits && onEnqueue(typed)) draft = ""
+                    } else if (!settledCommit && send(typed, image)) {
+                        submitted = SubmittedRoomDraft(
+                            state.snapshot, typed, image, state.work, submitted?.takeIf { it.unsent },
+                        )
+                        draft = ""
                     }
                 },
-                enabled = state.permitsSend && !partFull && !settledCommit && uiaRoomAcceptsDraft(draft) &&
-                    (image == null || image.isFor(state)),
+                enabled = uiaRoomAcceptsDraft(draft) && state.work !== UiaRoomWork.Continuing &&
+                    if (queueing) !photoWaits && followUps.size < MaxFollowUps
+                    else !partFull && !settledCommit && (image == null || image.isFor(state)),
             ) {
-                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = stringResource(R.string.local_uia_room_send))
+                Icon(
+                    Icons.AutoMirrored.Outlined.Send,
+                    contentDescription = stringResource(
+                        if (queueing) R.string.assistant_follow_up_add else R.string.local_uia_room_send,
+                    ),
+                )
             }
         }
     }

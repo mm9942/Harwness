@@ -2,6 +2,17 @@
 // Review handles are short-lived and scoped to the current selection.
 import { isToken, type History } from "./assistant";
 
+export type ChecklistItem = { text: string; done: boolean };
+export type NoteContent = { title?: string; text: string; tags?: string[]; checklist?: ChecklistItem[] };
+export type NoteEdit =
+  | { kind: "save"; content: NoteContent }
+  | { kind: "check"; index: number; done: boolean }
+  | { kind: "archive"; archived: boolean }
+  | { kind: "pin"; pinned: boolean }
+  | { kind: "delete" };
+export type ScheduleChoice = "cancel" | "detach";
+
+// The full commands exist only for a view that the host marked as full.
 export type NotebookCommand =
   | { op: "list"; query: string; archived: boolean }
   | { op: "scheduled" | "renew" }
@@ -12,7 +23,10 @@ export type NotebookCommand =
   | { op: "preview_create"; id: string; text: string }
   | { op: "preview_save"; note: string; text: string }
   | { op: "save"; review: string; text: string }
-  | { op: "delete"; review: string };
+  | { op: "delete"; review: string }
+  | { op: "preview_full_create"; id: string; content: NoteContent }
+  | { op: "preview_full"; note: string; edit: NoteEdit; schedules?: ScheduleChoice }
+  | { op: "apply_full"; review: string; edit: NoteEdit };
 
 export const scheduleKinds = {
   reminder: "Erinnerung", research: "Recherche", setup_health: "Einrichtungsprüfung",
@@ -23,10 +37,22 @@ export const scheduleStates = {
   expired: "Abgelaufen", source_changed: "Quelle geändert", revoked: "Freigabe entzogen",
 };
 
+export const linkedKinds = {
+  ...scheduleKinds, briefing: "Briefing", reflect: "Reflexion", goal_revisit: "Zielprüfung",
+};
+export const linkedStates = { ...scheduleStates, source_forgotten: "Quelle vergessen" };
+
 export type Note = {
   handle: string; id: string; revision: string; author: "owner" | "assistant";
   title: string | null; excerpt: string; updated_at: string;
   pinned: boolean; archived: boolean; protected: boolean;
+  // Present in full views only.
+  tags?: string[]; checklist_total?: number; checklist_done?: number; schedules?: number;
+};
+
+export type LinkedSchedule = {
+  id: string; revision: string; kind: keyof typeof linkedKinds; status: keyof typeof linkedStates;
+  next_due: string | null; busy: boolean;
 };
 
 export type Schedule = {
@@ -38,11 +64,17 @@ export type Schedule = {
 type Review = {
   status: "review"; valid_ms: number; writable: boolean; review: string;
   id: string; expected: string; delete: boolean;
+  full?: true; edit?: NoteEdit; choice?: ScheduleChoice | null; schedules?: LinkedSchedule[];
 };
+// The host changed nothing. The same edit needs an explicit decision.
+export type Choice = { edit: NoteEdit; schedules: LinkedSchedule[] };
 
 type Access = { valid_ms: number; writable: boolean; review?: Review };
-export type Notes = Access & { status: "notes"; rows: Note[]; more: string | null };
-export type Opened = Access & { status: "note"; note: Note; text: string };
+export type Notes = Access & { status: "notes"; full?: true; rows: Note[]; more: string | null };
+export type Opened = Access & {
+  status: "note"; note: Note; text: string;
+  full?: true; checklist?: ChecklistItem[]; schedules?: LinkedSchedule[]; choice?: Choice;
+};
 type Suggested = Access & { status: "suggestion"; review: Review; text: string; turn: string; id: string };
 export type Notebook = Notes | Opened | Suggested
   | (Access & { status: "scheduled"; rows: Schedule[]; more: string | null })
@@ -67,12 +99,48 @@ export function noteText(value: unknown): value is string {
   return typeof value === "string" && !!value.trim() && label(value, 16_384)
     && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u206f]/u.test(value);
 }
+function line(value: unknown, length: number): value is string {
+  return noteText(value) && label(value, length) && !/[\n\t]/.test(value);
+}
+function tagList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 16 && value.every(tag => line(tag, 64));
+}
+function checkItems(value: unknown): value is ChecklistItem[] {
+  return Array.isArray(value) && value.length <= 64
+    && value.every(item => !!item && line(item.text, 256) && typeof item.done === "boolean");
+}
+export function noteContent(value: NoteContent) {
+  const tags = value.tags ?? [];
+  return (value.title === undefined || line(value.title, 256)) && noteText(value.text)
+    && tagList(tags) && new Set(tags).size === tags.length && checkItems(value.checklist ?? [])
+    // The complete request has a fixed limit after escaping.
+    && label(JSON.stringify(value), 61_000);
+}
+function linked(rows: unknown): rows is LinkedSchedule[] {
+  return Array.isArray(rows) && rows.length <= 32 && new Set(rows.map(row => row?.id)).size === rows.length
+    && rows.every((row: LinkedSchedule) => noteId(row.id) && revision(row.revision)
+      && typeof row.kind === "string" && Object.hasOwn(linkedKinds, row.kind)
+      && typeof row.status === "string" && Object.hasOwn(linkedStates, row.status)
+      && (row.next_due === null || date(row.next_due)) && typeof row.busy === "boolean"
+      && (row.busy || row.status === "scheduled" || row.status === "paused"));
+}
+function count(value: unknown, limit: number): value is number {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= limit;
+}
+function fullNote(row: Note) {
+  return base(row) && (row.title === null || line(row.title, 256)) && (row.protected || row.author === "owner")
+    && tagList(row.tags) && count(row.checklist_total, 64) && count(row.checklist_done, row.checklist_total)
+    && count(row.schedules, 32);
+}
 function note(row: Note) {
+  return base(row) && (row.protected || (!row.archived && row.author === "owner"));
+}
+function base(row: Note) {
   return isToken(row.handle) && noteId(row.id) && revision(row.revision)
     && (row.title === null || label(row.title, 256)) && label(row.excerpt, 320)
     && date(row.updated_at) && ["owner", "assistant"].includes(row.author)
     && typeof row.pinned === "boolean" && typeof row.archived === "boolean"
-    && typeof row.protected === "boolean" && (row.protected || (!row.archived && row.author === "owner"));
+    && typeof row.protected === "boolean";
 }
 export function schedule(row: Schedule) {
   return noteId(row.id) && revision(row.revision) && typeof row.kind === "string" && Object.hasOwn(scheduleKinds, row.kind)
@@ -85,13 +153,19 @@ export function schedule(row: Schedule) {
 
 export function readNotebook(data: unknown, op: NotebookCommand, previous?: Notebook, history?: History): Notebook {
   const view = data as Exclude<Notebook, Suggested> | Review | { status: "renewed"; valid_ms: number; writable: boolean }
+    | { status: "choice"; full: true; valid_ms: number; writable: boolean; id: string; schedules: LinkedSchedule[] }
     | { status: "suggestion"; valid_ms: number; writable: boolean; turn: string; review: string; id: string; text: string };
   if (view.status === "unavailable" || view.status === "changed" || view.status === "uncertain") {
     return { status: view.status };
   }
-  if (["note", "notes", "scheduled", "renewed", "review", "suggestion"].includes(view.status) && !("valid_ms" in view)) throw Error();
+  if (["note", "notes", "scheduled", "renewed", "review", "suggestion", "choice"].includes(view.status) && !("valid_ms" in view)) throw Error();
   if ("valid_ms" in view && (!Number.isInteger(view.valid_ms) || view.valid_ms < 0
     || view.valid_ms > 90_000 || typeof view.writable !== "boolean")) throw Error();
+  // A view never moves between the two notebook versions.
+  const mark = (data as { full?: unknown }).full;
+  if (mark !== undefined && mark !== true) throw Error();
+  const full = mark === true;
+  const before = (previous as { full?: unknown } | undefined)?.full === true;
   switch (view.status) {
     case "suggestion": {
       if (op.op !== "suggest" || !history || op.head !== history.head || op.turn !== view.turn || !view.writable
@@ -111,26 +185,41 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
         || (view.more !== null && (!isToken(view.more) || view.rows.length !== 20))
         || new Set(view.rows.map(row => row.id)).size !== view.rows.length) throw Error();
       if (view.status === "notes") {
-        if (!view.rows.every(note) || new Set(view.rows.map(row => row.handle)).size !== view.rows.length
+        if ((op.op === "more" && full !== before) || !view.rows.every(full ? fullNote : note)
+          || new Set(view.rows.map(row => row.handle)).size !== view.rows.length
           || (op.op === "list" && !op.archived && view.rows.some(row => row.archived))) throw Error();
       } else if (!view.rows.every(schedule)) throw Error();
       return view;
     }
     case "note": {
-      if (op.op !== "get" || previous?.status !== "notes" || !note(view.note)
-        || "review" in view || !noteText(view.text) || !view.text.startsWith(view.note.excerpt)
+      if (op.op !== "get" || previous?.status !== "notes" || full !== before
+        || !(full ? fullNote : note)(view.note) || "review" in view || "choice" in view
+        || !noteText(view.text) || !view.text.startsWith(view.note.excerpt)
         || previous.writable !== view.writable) throw Error();
       const observed = previous.rows.find(row => row.handle === op.note);
       if (observed?.id !== view.note.id || observed.revision !== view.note.revision
         || observed.protected !== view.note.protected) throw Error();
+      if (full && (!checkItems(view.checklist) || view.checklist.length !== view.note.checklist_total
+        || view.checklist.filter(item => item.done).length !== view.note.checklist_done
+        || !linked(view.schedules) || view.schedules.length !== view.note.schedules)) throw Error();
       return view;
     }
     case "renewed":
       if (op.op !== "renew" || !previous || previous.status === "suggestion" || !("valid_ms" in previous) || previous.writable !== view.writable) throw Error();
       return { ...previous, valid_ms: view.valid_ms, review: undefined };
+    case "choice": {
+      const edit: NoteEdit | undefined = op.op === "preview_delete" ? { kind: "delete" }
+        : op.op === "preview_full" && op.schedules === undefined ? op.edit : undefined;
+      if (!full || !before || !edit || previous?.status !== "note" || !previous.writable || !view.writable
+        || (op.op !== "preview_delete" && op.op !== "preview_full") || previous.note.handle !== op.note
+        || previous.note.id !== view.id || !linked(view.schedules) || !view.schedules.length) throw Error();
+      return { ...previous, valid_ms: view.valid_ms, review: undefined, choice: { edit, schedules: view.schedules } };
+    }
     case "review": {
       if (!view.writable || !isToken(view.review) || !noteId(view.id) || !previous
-        || !("writable" in previous) || !previous.writable || view.delete !== (op.op === "preview_delete")) throw Error();
+        || !("writable" in previous) || !previous.writable || full !== before) throw Error();
+      if (full) return reviewed(view, op, previous);
+      if (view.delete !== (op.op === "preview_delete")) throw Error();
       if (op.op === "preview_create") {
         if (previous.status !== "notes" || op.id !== view.id || view.expected !== "0") throw Error();
       } else if ((op.op !== "preview_save" && op.op !== "preview_delete")
@@ -143,7 +232,10 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
     case "saved":
     case "protected":
     case "conflict": {
-      if ((op.op !== "save" && op.op !== "delete" && op.op !== "confirm_suggestion")
+      if (view.status === "protected" && before && previous?.status === "note" && previous.note.id === view.id
+        && (op.op === "preview_full" || op.op === "preview_delete") && previous.note.handle === op.note) return view;
+      if ((op.op !== "save" && op.op !== "delete" && op.op !== "confirm_suggestion" && op.op !== "apply_full")
+        || (op.op !== "delete" && (op.op === "apply_full") !== before)
         || !previous || !("valid_ms" in previous) || (op.op === "confirm_suggestion") !== (previous.status === "suggestion")
         || !previous.review || previous.review.review !== op.review || previous.review.id !== view.id
         || previous.review.delete !== (op.op === "delete")) throw Error();
@@ -157,4 +249,24 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
     }
     default: throw Error();
   }
+}
+
+// A full review repeats the exact edit of the request, including the decision
+// for linked schedules.
+function reviewed(view: Review, op: NotebookCommand, previous: Notebook): Notebook {
+  if (!linked(view.schedules)) throw Error();
+  if (op.op === "preview_full_create") {
+    if (previous.status !== "notes" || op.id !== view.id || view.expected !== "0" || view.delete
+      || view.choice !== null || view.schedules.length) throw Error();
+    const edit: NoteEdit = { kind: "save", content: op.content };
+    return { ...previous, valid_ms: view.valid_ms, review: { ...view, edit } };
+  }
+  if ((op.op !== "preview_full" && op.op !== "preview_delete") || previous.status !== "note"
+    || previous.note.handle !== op.note || previous.note.id !== view.id
+    || previous.note.revision !== view.expected || previous.note.protected) throw Error();
+  const edit: NoteEdit = op.op === "preview_full" ? op.edit : { kind: "delete" };
+  const choice = op.op === "preview_full" ? op.schedules ?? null : null;
+  if (view.delete !== (edit.kind === "delete") || view.choice !== choice
+    || (choice === null && view.schedules.length)) throw Error();
+  return { ...previous, valid_ms: view.valid_ms, choice: undefined, review: { ...view, edit } };
 }

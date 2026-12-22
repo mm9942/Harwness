@@ -48,6 +48,23 @@ import uniffi.harw_mobile_ffi.ValidationOutcome
 /** Eintraege der Probe-Liste, die auf einmal angezeigt werden. */
 private const val ProbeListLimit = 60
 
+internal sealed interface ContextWindowInput {
+    /** Nichts festgelegt: es gelten die bekannten Grenzen des Modells. */
+    data object Automatic : ContextWindowInput
+    data class Tokens(val value: ULong) : ContextWindowInput
+    data object Invalid : ContextWindowInput
+}
+
+private const val ContextWindowMin = 4_096uL
+private const val ContextWindowMax = 2_000_000uL
+
+internal fun contextWindowInput(text: String): ContextWindowInput {
+    if (text.isBlank()) return ContextWindowInput.Automatic
+    val tokens = text.trim().toULongOrNull() ?: return ContextWindowInput.Invalid
+    return if (tokens in ContextWindowMin..ContextWindowMax) ContextWindowInput.Tokens(tokens)
+        else ContextWindowInput.Invalid
+}
+
 /**
  * Bearbeitet die Modellliste eines Providers: Eingabefeld je Modell mit Mülleimer,
  * "+" für ein weiteres Feld und "Beim Anbieter abrufen" (Probe mit dem gespeicherten Schlüssel).
@@ -64,6 +81,9 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
     var error by remember { mutableStateOf<String?>(null) }
     var filter by remember { mutableStateOf("") }
     var contextWindow by remember { mutableStateOf("") }
+    var loadedWindow by remember { mutableStateOf<ULong?>(null) }
+    var windowLoaded by remember { mutableStateOf(false) }
+    var windowFailed by remember { mutableStateOf(false) }
     var synchronous by remember { mutableStateOf(false) }
     var modeLoaded by remember { mutableStateOf(false) }
 
@@ -74,7 +94,18 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
             synchronous = it
             modeLoaded = true
         }
+        withContext(Dispatchers.IO) { runCatching { store.routeContextWindow(route.id) } }
+            .onSuccess {
+                loadedWindow = it
+                contextWindow = it?.toString().orEmpty()
+                windowLoaded = true
+            }
+            .onFailure { windowFailed = true }
     }
+    val window = contextWindowInput(contextWindow)
+    // Ein unveraenderter Wert wird nie geschrieben: importierte Modelle koennen eigene Fenster haben.
+    val windowChanged = windowLoaded && contextWindow != loadedWindow?.toString().orEmpty()
+    val windowInvalid = windowChanged && window == ContextWindowInput.Invalid
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDone(false) },
@@ -123,8 +154,21 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                     value = contextWindow,
                     onValueChange = { contextWindow = it.filter { c -> c.isDigit() }.take(8) },
                     singleLine = true,
+                    enabled = windowLoaded && !saving,
+                    isError = windowInvalid || windowFailed,
                     label = { Text(stringResource(R.string.models_screen_context_override)) },
-                    supportingText = { Text(stringResource(R.string.models_screen_context_hint)) },
+                    supportingText = {
+                        Text(
+                            when {
+                                windowFailed -> stringResource(R.string.chat_budget_window_load_failed)
+                                windowInvalid -> stringResource(
+                                    R.string.chat_budget_invalid_range,
+                                    ContextWindowMin.toString(), ContextWindowMax.toString(),
+                                )
+                                else -> stringResource(R.string.chat_budget_window_hint)
+                            },
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -215,7 +259,7 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
         },
         confirmButton = {
             TextButton(
-                enabled = !saving && models.any { it.isNotBlank() },
+                enabled = !saving && !windowInvalid && models.any { it.isNotBlank() },
                 onClick = {
                     saving = true
                     error = null
@@ -223,7 +267,12 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                         try {
                             withContext(Dispatchers.IO) {
                                 store.setRouteModels(route.id, models.map { it.trim() }.filter { it.isNotEmpty() })
-                                contextWindow.toULongOrNull()?.takeIf { it >= 4096uL }?.let { store.setRouteContextWindow(route.id, it) }
+                                if (windowChanged) when (window) {
+                                    ContextWindowInput.Automatic -> store.clearRouteContextWindow(route.id)
+                                    is ContextWindowInput.Tokens ->
+                                        if (window.value != loadedWindow) store.setRouteContextWindow(route.id, window.value)
+                                    ContextWindowInput.Invalid -> Unit
+                                }
                                 if (modeLoaded) store.setRouteSynchronous(route.id, synchronous)
                             }
                             onDone(true)

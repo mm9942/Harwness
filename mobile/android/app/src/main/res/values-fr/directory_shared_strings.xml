@@ -122,7 +122,7 @@
     <string name="personal_uia_activity_review_notice">Les vérifications sont terminées. Marquer cet avis comme lu laisse la décision au propriétaire.</string>
     <string name="personal_uia_activity_mark_read">Marquer comme lu sur cet appareil</string>
     <string name="personal_uia_activity_read_marker_unavailable">Le statut de lecture est indisponible sur cet appareil.</string>
-    <string name="personal_uia_activity_owner_acceptance">En attente de validation par le propriétaire</string>
+    <string name="personal_uia_activity_owner_acceptance">Votre décision : voir Résultats</string>
     <string name="personal_uia_work_export">Exporter la référence de travail</string>
     <string name="personal_uia_work_export_done">Référence de travail enregistrée.</string>
     <string name="personal_uia_work_export_failed">Impossible d’exporter la référence de travail.</string>

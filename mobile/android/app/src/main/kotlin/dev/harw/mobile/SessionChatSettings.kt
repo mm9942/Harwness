@@ -62,6 +62,8 @@ internal class ChatQuickPickers {
         private set
     var model by mutableStateOf(ChatQuickChoice())
         private set
+    /** How full the context is; null while unknown. */
+    var contextPercent by mutableStateOf<Int?>(null)
     private var showAgent: () -> Unit = {}
     private var showModel: () -> Unit = {}
 
@@ -90,7 +92,11 @@ internal fun ChatQuickPickerRow(pickers: ChatQuickPickers, local: Boolean) {
                 pickers.model, pickers::openModel, Modifier.weight(1f))
             val open = pickers.openSettings
             ChatQuickPickerButton(
-                stringResource(R.string.chat_quick_picker_settings), ChatQuickChoice(enabled = open != null),
+                stringResource(R.string.chat_quick_picker_settings),
+                ChatQuickChoice(
+                    pickers.contextPercent?.let { stringResource(R.string.chat_budget_percent_short, it.toString()) },
+                    enabled = open != null,
+                ),
                 { open?.invoke() }, Modifier.weight(1f),
             )
 
@@ -155,8 +161,13 @@ internal fun SessionChatSettings(
     archiveMenu: ChatArchiveMenuEntry,
     onAgentChanged: () -> Unit,
 ) {
+    // Outside the key: an uncertain result must stay visible after a reconnect.
+    val budget = rememberChatBudgetState(connection, sessionId)
+    LaunchedEffect(budget, state.online, state.generation) {
+        budget.connectionChanged(state.online, state.generation)
+    }
     key(connection, sessionId, sessionHomeScope(state), state.generation) {
-        ScopedChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu, onAgentChanged)
+        ScopedChatSettings(state, window, sessionId, session, connection, budget, agentVersion, archiveMenu, onAgentChanged)
     }
 }
 
@@ -168,6 +179,7 @@ private fun ScopedChatSettings(
     sessionId: String,
     session: MobileSession?,
     connection: HarwConnection,
+    budget: ChatBudgetState,
     agentVersion: Int,
     archiveMenu: ChatArchiveMenuEntry,
     onAgentChanged: () -> Unit,
@@ -259,6 +271,8 @@ private fun ScopedChatSettings(
     val blockedModel = stringResource(R.string.chat_quick_picker_model_unavailable)
     SideEffect {
         archiveMenu.quickPickers.openSettings = openOverview
+        archiveMenu.quickPickers.contextPercent =
+            contextFillPercent(currentTurnContext(state, sessionId), budget.data?.windowTokens)
         archiveMenu.quickPickers.publish(
             ChatQuickChoice(localAgent?.selectedName, localAgent?.canChoose == true, blockedAgent),
             ChatQuickChoice((localModelLabel ?: cloudModelLabel).takeUnless { it == placeholder },
@@ -269,6 +283,7 @@ private fun ScopedChatSettings(
     DisposableEffect(archiveMenu.quickPickers) {
         onDispose {
             archiveMenu.quickPickers.openSettings = null
+            archiveMenu.quickPickers.contextPercent = null
             archiveMenu.quickPickers.publish(ChatQuickChoice(), ChatQuickChoice(), {}, {})
         }
     }
@@ -338,6 +353,10 @@ private fun ScopedChatSettings(
                         modelBlock?.let {
                             Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                    HorizontalDivider()
+                    ChatContextBudgetPanel(connection, state, sessionId, budget, active) {
+                        page == ChatSettingsPage.Overview && currentPickerTarget()
                     }
                     HorizontalDivider()
                     TextButton(onClick = {

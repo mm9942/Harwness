@@ -136,7 +136,7 @@ impl<'a> Store<'a> {
         Ok(store)
     }
 
-    fn directory_name(namespace: &Namespace) -> String {
+    pub(super) fn directory_name(namespace: &Namespace) -> String {
         format!("memory-spaces-{}", namespace.id)
     }
 

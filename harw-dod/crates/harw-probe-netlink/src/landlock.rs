@@ -14,7 +14,7 @@
 //!
 //! # Warum keine Wurzel
 //! Anders als `harw-probe-fs` (fanotify auf konfigurierten Verzeichnissen)
-//! und `harw-probe-bpf` (BTF, tracefs, `/proc/self`) braucht diese Sonde nach
+//! und `harw-probe-bpf` (BTF, `/proc/self`) braucht diese Sonde nach
 //! dem Start **keinen** Pfad mehr: der Audit-Socket ist geöffnet und
 //! gebunden, der Sentinel-Socket verbunden, `tracing` schreibt auf den
 //! bereits offenen stderr-Deskriptor, und `jiff::Timestamp::now` liest die

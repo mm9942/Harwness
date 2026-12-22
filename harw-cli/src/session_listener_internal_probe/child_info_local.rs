@@ -4,6 +4,7 @@ use std::{
     fs::Metadata,
     future::Future,
     io::Read as _,
+    num::NonZeroU32,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     pin::Pin,
@@ -74,6 +75,12 @@ struct Settings {
     #[cfg(feature = "onion-child-info-broker")]
     #[serde(default)]
     broker: Option<BrokerSettings>,
+    /// The exact grant this one replaced. Its key only opens frames sealed
+    /// before the approved replacement. The broker must keep the old mailbox
+    /// until that window, at most ten minutes, has ended.
+    #[cfg(feature = "onion-child-info-broker")]
+    #[serde(default)]
+    replaced: Option<ReplacedSettings>,
 }
 
 impl Settings {
@@ -109,6 +116,18 @@ impl Settings {
             return Err(
                 "ChildInfo receipt_only and attempt channels require direct registration".into(),
             );
+        }
+        #[cfg(feature = "onion-child-info-broker")]
+        if let Some(replaced) = &settings.replaced
+            && (!replaced.directory.is_absolute()
+                || replaced.grant.journal.as_os_str().is_empty()
+                || replaced.grant.checkpoint_floor.as_os_str().is_empty()
+                || settings
+                    .broker
+                    .as_ref()
+                    .is_none_or(|broker| broker.mailbox == replaced.mailbox))
+        {
+            return Err("replaced ChildInfo grant requires a broker and its own custody".into());
         }
         Ok(settings)
     }
@@ -165,9 +184,27 @@ struct BrokerSettings {
 }
 
 #[cfg(feature = "onion-child-info-broker")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacedSettings {
+    grant: Grant,
+    /// Private directory with the credentials and the encryption seed of `grant`.
+    directory: PathBuf,
+    /// The mailbox of `grant` at the same broker.
+    mailbox: ContentDigest,
+}
+
+#[cfg(feature = "onion-child-info-broker")]
+type ReplacedRecipient = child_info_recipient::broker::BrokerRecipient<
+    child_info_recipient::broker::ReplacedOwner<AttemptOwner>,
+>;
+
+#[cfg(feature = "onion-child-info-broker")]
 pub(super) struct PreparedBroker {
     recipient: child_info_recipient::broker::BrokerRecipient<AttemptOwner>,
     target: ChildInfoBrokerTarget,
+    /// The replaced key with its own mailbox, while its window is open.
+    replaced: Option<(ReplacedRecipient, ChildInfoBrokerTarget)>,
     tor: OnionClientConfig,
 }
 
@@ -180,23 +217,46 @@ impl PreparedBroker {
         let Self {
             recipient,
             target,
+            replaced,
             tor,
         } = *self;
         let client = tokio::task::spawn_blocking(move || OnionClient::launch(&tor))
             .await
             .map_err(|_| "ChildInfo broker outbound transport interrupted")?
             .map_err(|_| "ChildInfo broker outbound transport unavailable")?;
-        recipient.start(client, target, identity)
+        let client = Arc::new(client);
+        let current = recipient.start(client.clone(), target, identity.clone())?;
+        let Some((previous, target)) = replaced else {
+            return Ok(current);
+        };
+        match previous.start(client, target, identity) {
+            Ok(previous) => Ok(current.with_previous(previous)),
+            Err(_) => {
+                note_replaced_not_retained();
+                Ok(current)
+            }
+        }
     }
 }
 
 #[cfg(feature = "onion-child-info-broker")]
 impl BrokerSettings {
+    /// `replaced` is the mailbox of the replaced grant. It only adds a second
+    /// target and never decides whether the current one is available.
     fn prepare(
         self,
         directory: &Path,
         grant: &Grant,
-    ) -> Result<(ChildInfoBrokerTarget, OnionClientConfig, ConfigPin), String> {
+        replaced: Option<ContentDigest>,
+    ) -> Result<
+        (
+            ChildInfoBrokerTarget,
+            Option<ChildInfoBrokerTarget>,
+            OnionClientConfig,
+            ConfigPin,
+        ),
+        String,
+    > {
         let (pin, key) = read_pin(
             &directory.join("broker-transport.pub"),
             harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
@@ -218,17 +278,22 @@ impl BrokerSettings {
             .locator
             .parse::<OnionLocator>()
             .map_err(|_| "invalid ChildInfo broker locator")?;
-        let probe = InternalProbeTarget::new(
-            service,
-            LocatorVersion::new(generation, locator),
-            self.node,
-            key.to_vec(),
-        )
-        .map_err(|_| "invalid ChildInfo broker pin")?;
-        let target = ChildInfoBrokerTarget::new(probe, *self.mailbox.as_bytes())
-            .map_err(|_| "invalid ChildInfo broker mailbox")?;
+        let locator = LocatorVersion::new(generation, locator);
+        let target = |mailbox: ContentDigest| -> Result<ChildInfoBrokerTarget, String> {
+            let probe = InternalProbeTarget::new(
+                service.clone(),
+                locator.clone(),
+                self.node.clone(),
+                key.to_vec(),
+            )
+            .map_err(|_| "invalid ChildInfo broker pin")?;
+            ChildInfoBrokerTarget::new(probe, *mailbox.as_bytes())
+                .map_err(|_| "invalid ChildInfo broker mailbox".into())
+        };
+        let current = target(self.mailbox)?;
+        let previous = replaced.and_then(|mailbox| target(mailbox).ok());
         let (state, cache) = super::private_publisher_paths(&self.outbound_directory)?;
-        Ok((target, OnionClientConfig::new(state, cache), pin))
+        Ok((current, previous, OnionClientConfig::new(state, cache), pin))
     }
 }
 
@@ -383,6 +448,14 @@ fn prepare_grant(
     owned_directory(directory)?;
     let (config_pin, raw) = read_pin(path, MAX_CONFIG)?;
     let settings = Settings::parse(&raw)?;
+    #[cfg(feature = "onion-child-info-broker")]
+    if settings
+        .replaced
+        .as_ref()
+        .is_some_and(|replaced| replaced.directory == directory)
+    {
+        return Err("replaced ChildInfo grant requires its own directory".into());
+    }
     if require_channels
         && (settings.channels.is_none()
             || !runtime.admits_sealed_child_info(
@@ -406,40 +479,20 @@ fn prepare_grant(
     let (recipient_credential_pin, recipient_credential) =
         read_pin(&directory.join("recipient.credential"), 8192)?;
     let grant = settings.grant;
-    let signer_path = directory.join("recipient-signing.seed");
-    let (signer_pin, signer) = match (&settings.signing_key, &settings.infrastructure) {
-        (None, _) => {
-            let (pin, seed) = read_pin(&signer_path, 32)?;
-            let signer = SealedMessageSigner::from_seed(
-                grant.recipient.signing_version,
-                seed.as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid ChildInfo signer seed")?,
-            )
-            .map_err(|_| "ChildInfo signer unavailable")?;
-            (Some(pin), signer)
-        }
-        (Some(reference), Some(infrastructure)) => {
-            // Two possible sources of one key would leave its custody unclear.
-            if !std::fs::symlink_metadata(&signer_path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err("ChildInfo signing_key excludes a signing seed file".into());
-            }
-            let signer = crate::admin::endpoint_credentials::service_signer(
-                reference,
-                grant.recipient.signing_version,
-                infrastructure,
-            )?;
-            (None, signer)
-        }
-        (Some(_), None) => return Err("ChildInfo signer unavailable".into()),
-    };
+    let (signer_pin, signer) = load_signer(
+        directory,
+        settings.signing_key.as_ref(),
+        settings.infrastructure.as_ref(),
+        grant.recipient.signing_version,
+    )?;
+    #[cfg(feature = "onion-child-info-broker")]
+    let replaced_mailbox = settings.replaced.as_ref().map(|replaced| replaced.mailbox);
     #[cfg(feature = "onion-child-info-broker")]
     let (broker, broker_pin) = match settings.broker {
         Some(settings) => {
-            let (target, tor, pin) = settings.prepare(directory, &grant)?;
-            (Some((target, tor)), Some(pin))
+            let (target, previous, tor, pin) =
+                settings.prepare(directory, &grant, replaced_mailbox)?;
+            (Some((target, previous, tor)), Some(pin))
         }
         None => (None, None),
     };
@@ -539,7 +592,17 @@ fn prepare_grant(
         .map_err(|_| "ChildInfo recipient unavailable")?,
     };
     #[cfg(feature = "onion-child-info-broker")]
-    if let Some((target, tor)) = broker {
+    if let Some((target, previous_target, tor)) = broker {
+        // Any failure on the replaced side only drops the replaced key.
+        let previous = settings.replaced.map(|replaced| {
+            let signer = load_signer(
+                directory,
+                settings.signing_key.as_ref(),
+                settings.infrastructure.as_ref(),
+                grant.recipient.signing_version,
+            )?;
+            load_replaced(path, (&grant, &keys), replaced, signer)
+        });
         let recipient = child_info_recipient::broker::BrokerRecipient::prepare(
             intake,
             grant,
@@ -547,9 +610,19 @@ fn prepare_grant(
             keys,
             owner,
         )?;
+        let replaced = previous.and_then(|previous| {
+            let mounted = previous
+                .and_then(|previous| recipient.replaced(intake, &sender_transport, previous));
+            let mounted = mounted.ok().zip(previous_target);
+            if mounted.is_none() {
+                note_replaced_not_retained();
+            }
+            mounted
+        });
         return Ok(PreparedRegistration::Broker(Box::new(PreparedBroker {
             recipient,
             target,
+            replaced,
             tor,
         })));
     }
@@ -562,6 +635,91 @@ fn prepare_grant(
         settings.receipt_only,
     )
     .map(PreparedRegistration::Direct)
+}
+
+fn load_signer(
+    directory: &Path,
+    reference: Option<&EndpointKeyReference>,
+    infrastructure: Option<&InfrastructureSection>,
+    version: NonZeroU32,
+) -> Result<(Option<ConfigPin>, SealedMessageSigner), String> {
+    let signer_path = directory.join("recipient-signing.seed");
+    match (reference, infrastructure) {
+        (None, _) => {
+            let (pin, seed) = read_pin(&signer_path, 32)?;
+            let signer = SealedMessageSigner::from_seed(
+                version,
+                seed.as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid ChildInfo signer seed")?,
+            )
+            .map_err(|_| "ChildInfo signer unavailable")?;
+            Ok((Some(pin), signer))
+        }
+        (Some(reference), Some(infrastructure)) => {
+            // Two possible sources of one key would leave its custody unclear.
+            if !std::fs::symlink_metadata(&signer_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("ChildInfo signing_key excludes a signing seed file".into());
+            }
+            let signer = crate::admin::endpoint_credentials::service_signer(
+                reference,
+                version,
+                infrastructure,
+            )?;
+            Ok((None, signer))
+        }
+        (Some(_), None) => Err("ChildInfo signer unavailable".into()),
+    }
+}
+
+/// Load the exact grant that the current one replaced. The signing key is the
+/// unchanged current one, so `signer` never comes from the replaced directory.
+#[cfg(feature = "onion-child-info-broker")]
+fn load_replaced(
+    path: &Path,
+    current: (&Grant, &RecipientKeys),
+    replaced: ReplacedSettings,
+    signer: (Option<ConfigPin>, SealedMessageSigner),
+) -> Result<child_info_recipient::broker::Replaced, String> {
+    let ReplacedSettings {
+        grant, directory, ..
+    } = replaced;
+    let (signer_pin, signer) = signer;
+    owned_directory(&directory)?;
+    let (sender_pin, sender_credential) = read_pin(&directory.join("sender.credential"), 8192)?;
+    let (recipient_pin, recipient_credential) =
+        read_pin(&directory.join("recipient.credential"), 8192)?;
+    let (seed_pin, seed) = read_pin(&directory.join("recipient-encryption.seed"), 32)?;
+    let keys = RecipientKeys {
+        issuer: current.1.issuer,
+        sender_credential: sender_credential.to_vec(),
+        recipient_credential: recipient_credential.to_vec(),
+        recipient: SealedRecipientKey::from_seed(
+            grant.recipient.recipient_version,
+            seed.as_slice()
+                .try_into()
+                .map_err(|_| "invalid ChildInfo recipient seed")?,
+        )
+        .map_err(|_| "ChildInfo recipient unavailable")?,
+        signer,
+    };
+    let (approval, cutover_ms) = maintenance::pin_replaced(path, current, (&grant, &keys))?;
+    let mut pins = vec![sender_pin, recipient_pin, seed_pin];
+    pins.extend(signer_pin);
+    Ok(child_info_recipient::broker::Replaced {
+        grant,
+        keys,
+        cutover_ms,
+        current: Box::new(move || approval.current() && pins.iter().all(ConfigPin::current)),
+    })
+}
+
+/// Losing the replaced key never affects the current one.
+#[cfg(feature = "onion-child-info-broker")]
+fn note_replaced_not_retained() {
+    tracing::info!("replaced ChildInfo recipient key not retained");
 }
 
 fn read_pin(path: &Path, max: u64) -> Result<(ConfigPin, Zeroizing<Vec<u8>>), String> {
@@ -590,14 +748,11 @@ mod tests {
 
     use super::{ContentDigest, Settings};
 
-    fn settings(options: &str) -> Result<Settings, String> {
+    fn grant(table: &str) -> String {
         let digest = ContentDigest::of(b"fixture");
-        let raw = format!(
+        format!(
             r#"
-job_root = "jobs"
-lease_commitment = "{digest}"
-{options}
-[grant]
+[{table}]
 issuer = "issuer"
 issuer_version = 1
 deployment = "deployment"
@@ -613,7 +768,7 @@ owner_epoch = 1
 valid_until_ms = 9
 journal = "journal"
 checkpoint_floor = "floor"
-[grant.sender]
+[{table}.sender]
 session = "child"
 node = "source"
 transport_key = "{digest}"
@@ -622,7 +777,7 @@ signing_version = 1
 recipient_version = 1
 revision = 1
 role = {{ kind = "runtime", instance = "worker", work_id = "work", attempt = 1 }}
-[grant.recipient]
+[{table}.recipient]
 session = "parent"
 node = "target"
 transport_key = "{digest}"
@@ -632,8 +787,36 @@ recipient_version = 1
 revision = 1
 role = {{ kind = "owner" }}
 "#
+        )
+    }
+
+    fn settings(options: &str) -> Result<Settings, String> {
+        let digest = ContentDigest::of(b"fixture");
+        let raw = format!(
+            r#"
+job_root = "jobs"
+lease_commitment = "{digest}"
+{options}
+{}"#,
+            grant("grant")
         );
         Settings::parse(raw.as_bytes())
+    }
+
+    fn broker(mailbox: ContentDigest) -> String {
+        let pin = ContentDigest::of(b"sealed frame");
+        format!(
+            r#"
+[broker]
+service_id = "service"
+locator = "locator"
+locator_generation = 1
+node = "broker"
+key_fingerprint = "{pin}"
+mailbox = "{mailbox}"
+outbound_directory = "outbound"
+"#
+        )
     }
 
     #[test]
@@ -688,22 +871,64 @@ role = {{ kind = "owner" }}
     #[test]
     fn receipt_only_cannot_be_combined_with_broker() {
         let pin = ContentDigest::of(b"sealed frame");
-        let broker = format!(
-            r#"
-[broker]
-service_id = "service"
-locator = "locator"
-locator_generation = 1
-node = "broker"
-key_fingerprint = "{pin}"
-mailbox = "{pin}"
-outbound_directory = "outbound"
-"#
-        );
+        let broker = broker(pin);
         assert_eq!(
             settings(&broker).is_ok(),
             cfg!(feature = "onion-child-info-broker")
         );
         assert!(settings(&format!(r#"receipt_only = "{pin}"{broker}"#)).is_err());
+    }
+
+    #[test]
+    fn a_replaced_grant_needs_a_broker_and_its_own_custody() -> Result<(), String> {
+        let current = ContentDigest::of(b"current mailbox");
+        let previous = ContentDigest::of(b"previous mailbox");
+        let broker = broker(current);
+        let grant = grant("replaced.grant");
+        let replaced = |directory: &str, mailbox: ContentDigest, extra: &str, grant: &str| {
+            format!(
+                "[replaced]\ndirectory = \"{directory}\"\nmailbox = \"{mailbox}\"\n{extra}{grant}"
+            )
+        };
+        let valid = replaced("/private/previous", previous, "", &grant);
+        let parsed = settings(&format!("{broker}{valid}"));
+        #[cfg(feature = "onion-child-info-broker")]
+        {
+            assert!(settings(&broker)?.replaced.is_none());
+            let replaced = parsed?.replaced.ok_or("missing replaced grant")?;
+            assert_eq!(replaced.mailbox, previous);
+            assert_eq!(
+                replaced.directory,
+                std::path::Path::new("/private/previous")
+            );
+        }
+        #[cfg(not(feature = "onion-child-info-broker"))]
+        assert!(parsed.is_err());
+
+        assert!(settings("").is_ok());
+        assert!(settings(&valid).is_err());
+        for refused in [
+            replaced("previous", previous, "", &grant),
+            replaced("/private/previous", current, "", &grant),
+            replaced("/private/previous", previous, "seed = \"other\"\n", &grant),
+            replaced(
+                "/private/previous",
+                previous,
+                "",
+                &grant.replace("journal = \"journal\"", "journal = \"\""),
+            ),
+            replaced(
+                "/private/previous",
+                previous,
+                "",
+                &grant.replace("checkpoint_floor = \"floor\"", ""),
+            ),
+        ] {
+            assert!(
+                settings(&format!("{broker}{refused}")).is_err(),
+                "{refused}"
+            );
+        }
+        Ok(())
     }
 }

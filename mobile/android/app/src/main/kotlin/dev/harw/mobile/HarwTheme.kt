@@ -7,12 +7,21 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 // Keep text accents legible on each background; solid actions use the reference pink.
 private val HarwLightAccent = Color(0xFF9B3059)
 private val HarwActionPink = Color(0xFFFF80C2)
 private val HarwActionInk = Color(0xFF2B0920)
 private val HarwDarkAccent = HarwActionPink
+
+// One meaning per colour, always together with an icon and words:
+// red (error) = act now; amber (attention) = worth a look, or still catching up;
+// green (tertiary) = working; neutral surfaces = information, past events, not available.
+private val HarwLightAttention = Color(0xFFFFE7B8)
+private val HarwLightOnAttention = Color(0xFF4A3200)
+private val HarwDarkAttention = Color(0xFF3A2C10)
+private val HarwDarkOnAttention = Color(0xFFFFDFA3)
 
 private val HarwLight = lightColorScheme(
     primary = HarwLightAccent,
@@ -86,6 +95,13 @@ internal fun ColorScheme.harwAccentButtonContainer(enabled: Boolean): Color =
 
 internal fun ColorScheme.harwAccentButtonContent(enabled: Boolean): Color =
     if (enabled) HarwActionInk else onSurfaceVariant
+
+/** Amber: worth a look, or still catching up. Never used for "act now". */
+internal val ColorScheme.harwAttentionContainer: Color
+    get() = if (surface.luminance() > 0.5f) HarwLightAttention else HarwDarkAttention
+
+internal val ColorScheme.harwOnAttentionContainer: Color
+    get() = if (surface.luminance() > 0.5f) HarwLightOnAttention else HarwDarkOnAttention
 
 /**
  * Maps the theme preference from SettingsHub PREF_THEME to a dark-mode override.

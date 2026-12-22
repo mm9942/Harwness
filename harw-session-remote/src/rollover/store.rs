@@ -28,6 +28,8 @@ const STATE: &str = "routes-v1.json";
 const WRITE_AHEAD: &str = "transition-v1.pending";
 const LOCK: &str = "writer.lock";
 const CARRIER: &str = "carrier.lock";
+#[cfg(feature = "onion")]
+const SUPERSEDED: &str = "superseded-v1";
 const MAX_STATE: u64 = 2 * 1024 * 1024;
 
 /// Canonical pin owner initialized by trusted enrollment. Connecting through
@@ -601,6 +603,78 @@ impl RoutePinStore {
         self.enrollment.verify_decision(&offer, decision)?;
         check_decision_time(decision, now_ms()?)?;
         Ok(offer)
+    }
+
+    /// Append one complete signed step of the Fleet Hub address chain. Only a
+    /// Fleet Hub enrollment may use it: the Client and Internal commit proofs
+    /// stay the sole way to move every other route.
+    #[cfg(feature = "onion")]
+    pub(super) fn append_decided(
+        &self,
+        expected: PinRevision,
+        offer: SignedOffer,
+        decision: SignedDecision,
+        now_ms: u64,
+        before_write: impl FnOnce(PinCheckpoint) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        self.enrollment.require_fleet_hub()?;
+        self.edit(
+            expected,
+            |document, _| {
+                if document.history.len() >= HISTORY_LIMIT {
+                    return Err(RolloverError::Capacity);
+                }
+                self.enrollment.verify_offer(&offer)?;
+                self.enrollment.verify_decision(&offer, &decision)?;
+                check_decision_time(&decision, now_ms)?;
+                if document
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.offer != offer.offer)
+                {
+                    return Err(RolloverError::Conflict);
+                }
+                let offer = document.pending.take().unwrap_or(offer);
+                document.history.push(Completed { offer, decision });
+                Ok(())
+            },
+            |previous| before_write(previous.checkpoint()),
+        )
+    }
+
+    /// The verified Fleet Hub chain together with the image it was read from.
+    #[cfg(feature = "onion")]
+    pub(super) fn decided(&self) -> Result<(PinSnapshot, Vec<(SignedOffer, SignedDecision)>)> {
+        self.enrollment.require_fleet_hub()?;
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (document, _, snapshot) = self.load()?;
+        self.remember(&snapshot)?;
+        let rows = document.history.into_iter();
+        Ok((snapshot, rows.map(|row| (row.offer, row.decision)).collect()))
+    }
+
+    /// Name a commit whose address was already replaced, durably and before
+    /// that commit is appended. It needs no clearing: the next applied commit
+    /// makes another record active.
+    #[cfg(feature = "onion")]
+    pub(super) fn mark_superseded(&self, record: Digest) -> Result<()> {
+        self.enrollment.require_fleet_hub()?;
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        self.write(SUPERSEDED, &record)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) fn superseded(&self) -> Result<Option<Digest>> {
+        self.enrollment.require_fleet_hub()?;
+        let _guard = self.lock()?;
+        self.file(SUPERSEDED)?
+            .map(|file| {
+                Digest::try_from(read_bounded(file, 32)?.as_slice())
+                    .map_err(|_| RolloverError::Invalid)
+            })
+            .transpose()
     }
 
     fn finish(

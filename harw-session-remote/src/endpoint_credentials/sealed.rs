@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use aws_lc_rs::signature::UnparsedPublicKey;
 use crypt_guard::pq_hpke::{
-    Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPublicKey, Suite,
+    Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, Suite,
     derive_recipient_key_pair,
 };
 use harw_protocol::e2ee::{
@@ -21,7 +21,8 @@ use super::{
     SealedDeliveryLedger, VerifiedEndpointCredential,
 };
 
-const CONTROL_SUITE: Suite = Suite::new(Kem::MlKem1024P384, Kdf::Shake256, Aead::ChaCha20Poly1305);
+pub(super) const CONTROL_SUITE: Suite =
+    Suite::new(Kem::MlKem1024P384, Kdf::Shake256, Aead::ChaCha20Poly1305);
 // The pinned CryptGuard CGH3 record has a 20-byte header. ML-KEM-1024/P-384
 // enc is 1568 + 97 bytes; ChaCha20-Poly1305 adds a 16-byte tag.
 const CGH3_HEADER_BYTES: usize = 20;
@@ -60,6 +61,18 @@ impl SealedRecipientKey {
             && credential.credential().recipient_version == u64::from(self.version.get())
             && ContentDigest::of(&credential.credential().recipient_public_key)
                 == self.public_key_digest
+    }
+
+    /// The private key, only for an object credential of this exact version.
+    pub(super) fn object_private_key(
+        &self,
+        credential: &VerifiedEndpointCredential<'_>,
+    ) -> Option<&RecipientPrivateKey> {
+        (credential.purpose == EndpointUse::SealedObject
+            && credential.credential().recipient_version == u64::from(self.version.get())
+            && ContentDigest::of(&credential.credential().recipient_public_key)
+                == self.public_key_digest)
+            .then(|| self.key_pair.private_key())
     }
 
     pub fn from_key_pair(
@@ -348,37 +361,59 @@ fn check_context(
     now_ms: u64,
 ) -> Result<(), EndpointCredentialError> {
     use EndpointCredentialError::NotAdmitted;
-    let source = sender.credential();
-    let target = recipient.credential();
     let context_digest = context.commitment().map_err(|_| NotAdmitted)?;
-    if sender.purpose != EndpointUse::SealedControl
-        || recipient.purpose != EndpointUse::SealedControl
-        || header.plane != context.plane
-        || source.plane != context.plane
-        || target.plane != context.plane
-        || source.deployment != context.deployment
-        || target.deployment != context.deployment
-        || source.tenant != context.tenant
-        || target.tenant != context.tenant
-        || sender.digest != context.sender_credential
-        || recipient.digest != context.recipient_credential
-        || source.signing_public_key == target.signing_public_key
-        || source.recipient_public_key == target.recipient_public_key
+    if header.plane != context.plane
         || &header.sender_credential != context.sender_credential.as_bytes()
         || &header.recipient_credential != context.recipient_credential.as_bytes()
         || &header.context_commitment != context_digest.as_bytes()
-        || source.signing_version != u64::from(context.sender_signing_version.get())
-        || target.recipient_version != u64::from(context.recipient_kem_version.get())
-        || !matches_fence(context.fence, &source.role, &target.role)
-        || header.issued_at_ms > now_ms
-        || header.issued_at_ms < source.not_before_ms.max(target.not_before_ms)
-        || now_ms >= header.expires_at_ms
-        || now_ms >= sender.valid_until_ms.min(recipient.valid_until_ms)
-        || header.expires_at_ms > source.not_after_ms.min(target.not_after_ms)
+        || !admits_pair(
+            EndpointUse::SealedControl,
+            sender,
+            recipient,
+            context,
+            header.issued_at_ms,
+            header.expires_at_ms,
+            now_ms,
+        )
     {
         return Err(NotAdmitted);
     }
     Ok(())
+}
+
+/// Every check of two credentials, their context and the time that does not
+/// depend on a wire header. The caller compares the claimed selectors itself.
+pub(super) fn admits_pair(
+    purpose: EndpointUse,
+    sender: &VerifiedEndpointCredential<'_>,
+    recipient: &VerifiedEndpointCredential<'_>,
+    context: &SealedControlContext<'_>,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    let source = sender.credential();
+    let target = recipient.credential();
+    sender.purpose == purpose
+        && recipient.purpose == purpose
+        && source.plane == context.plane
+        && target.plane == context.plane
+        && source.deployment == context.deployment
+        && target.deployment == context.deployment
+        && source.tenant == context.tenant
+        && target.tenant == context.tenant
+        && sender.digest == context.sender_credential
+        && recipient.digest == context.recipient_credential
+        && source.signing_public_key != target.signing_public_key
+        && source.recipient_public_key != target.recipient_public_key
+        && source.signing_version == u64::from(context.sender_signing_version.get())
+        && target.recipient_version == u64::from(context.recipient_kem_version.get())
+        && matches_fence(context.fence, &source.role, &target.role)
+        && issued_at_ms <= now_ms
+        && issued_at_ms >= source.not_before_ms.max(target.not_before_ms)
+        && now_ms < expires_at_ms
+        && now_ms < sender.valid_until_ms.min(recipient.valid_until_ms)
+        && expires_at_ms <= source.not_after_ms.min(target.not_after_ms)
 }
 
 pub(super) fn matches_fence(

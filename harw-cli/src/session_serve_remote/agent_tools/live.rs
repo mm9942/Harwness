@@ -102,6 +102,7 @@ fn configure(
         generation: 1,
         owner_agent: None,
         tool_agents: Vec::new(),
+        agent: None,
     })?;
     let local_fingerprint =
         node_key_fingerprint(&listener.identity.public_key).ok_or("bad listener key")?;

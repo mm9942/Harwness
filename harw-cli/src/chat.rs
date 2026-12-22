@@ -17,9 +17,11 @@
 //!
 //! - Speicher: durabler Transkript-Speicher und Job-Speicher des aktiven
 //!   Profils, Gedächtnis ([`build_memory`]), `secrets:`-Resolver.
-//! - Planungsdienste und Ziel-Kontext aus [`ChatStartup`] — von `main.rs`
-//!   genau einmal geöffnet und hier nur durchgereicht; der Ziel-Kontext
-//!   gelangt über den privaten `GoalContextContributor` in die Registry (E11).
+//! - Planungsdienste und Ziel-Kontext aus [`ChatStartup`] — für ein
+//!   gewöhnliches Projekt von `main.rs` genau einmal geöffnet und hier nur
+//!   durchgereicht, sonst nach der Projektauflösung hier geöffnet
+//!   ([`DeferredPlanning`]); der Ziel-Kontext gelangt über den privaten
+//!   `GoalContextContributor` in die Registry (E11).
 //!
 //! # Zweige
 //! - **Interaktiv** (kein `initial_prompt`): `ChatTuiFactory` implementiert
@@ -48,6 +50,7 @@
 //!     mode: InteractionMode::Chat,
 //!     plan: None,
 //!     goal_context: None,
+//!     deferred_planning: None,
 //!     approval: None,
 //!     model: None,
 //!     agent: None,
@@ -102,6 +105,12 @@ const PROMPT_RESUME_CONFLICT: &str = "cannot combine an initial prompt with --re
 const RESUME_SELECTION_CANCELLED: &str =
     "session resume cancelled; no session was selected, so a new session was not started.";
 const PERSONAL_WORK_ISOLATED: &str = "Persönliche Assistenten-Arbeit ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar";
+const GOAL_WITHOUT_MEMORY: &str =
+    "`--goal` ist nicht möglich: Das Projekt-Gedächtnis ist zurzeit nicht benutzbar.";
+// Die Fehler der Stores nennen den Pfad des Teils; diese Texte nicht.
+const PART_PLANNING_FAILED: &str =
+    "Die Planung des isolierten Projekts konnte nicht geöffnet werden.";
+const PART_GOAL_FAILED: &str = "Das Ziel konnte im isolierten Projekt nicht angelegt werden.";
 const JOB_LEDGER_UNRESOLVED: &str = "Der Job-Speicher des Projekts lässt sich nicht bestimmen.";
 
 // Die fail-closed Auflösung einer defensiv abgefangenen One-shot-Rückfrage.
@@ -115,11 +124,12 @@ fn one_shot_approval_rejection() -> ApprovalResolution {
 ///
 /// # Description
 /// CONTRACTS-W2d2 §1.3. `main.rs` löst `--mode` bzw. `[mode] default` zu
-/// `mode` auf, öffnet die Planungsdienste **genau einmal** gegen das aktive
-/// Profil und baut optional den Ziel-Kontext
-/// (`harw_plan_bridge::GoalContextProvider`). `chat.rs` öffnet keinen dieser
-/// Dienste selbst — zwei Store-Instanzen auf derselben Datei wären ein
-/// Datenverlust-Risiko.
+/// `mode` auf, öffnet für ein gewöhnliches Projekt die Planungsdienste
+/// **genau einmal** und baut optional den Ziel-Kontext
+/// (`harw_plan_bridge::GoalContextProvider`). `chat.rs` öffnet diese Dienste
+/// dann nicht erneut — zwei Store-Instanzen auf derselben Datei wären ein
+/// Datenverlust-Risiko. In jedem anderen Fall öffnet `main.rs` nichts und
+/// setzt `deferred_planning`.
 ///
 /// # Concurrency
 /// `Clone`: `mode` ist `Copy`, `plan` besteht aus `Arc`s, `goal_context` ist
@@ -132,6 +142,9 @@ pub(crate) struct ChatStartup {
     pub(crate) plan: Option<PlanServices>,
     /// Kontext-Beitrag für jeden Turn (Ziel-Kontext); `None` heißt keiner.
     pub(crate) goal_context: Option<Arc<dyn ContextProvider>>,
+    /// Vom Chat noch zu öffnende Planung; `None` heißt, `plan` und
+    /// `goal_context` sind endgültig.
+    pub(crate) deferred_planning: Option<DeferredPlanning>,
     /// Explizit gewählter Freigabemodus (`--approval`,
     /// `RuntimeSpec::approval_override`); `None` lässt die Konfiguration
     /// entscheiden.
@@ -144,6 +157,16 @@ pub(crate) struct ChatStartup {
     /// `harness.active_agent_definition`. `None` lässt die Konfiguration
     /// entscheiden.
     pub(crate) agent: Option<String>,
+}
+
+/// Planung, die die Composition-Root nicht geöffnet hat, weil das Projekt dort
+/// nicht als gewöhnlich feststand. Der Chat öffnet sie nach seiner Auflösung.
+///
+/// Ohne `Debug`: der Zielsatz ist Text der Nutzerin.
+#[derive(Clone, Default)]
+pub(crate) struct DeferredPlanning {
+    /// Der Zielsatz aus `--goal`; der Chat legt ihn genau einmal an.
+    pub(crate) goal: Option<String>,
 }
 
 /// Zusätzliche Chat-Flags, die `harw-cli/src/cli.rs::ChatArgs` heute noch
@@ -189,6 +212,30 @@ fn install_command_port(home: &std::path::Path, jobs: &harw_config::harness_conf
             trampoline: jobs.trampoline.clone(),
         },
     );
+}
+
+/// Kürzt die Logs unter `<home>/logs`; ohne laufendes Gateway tut es sonst
+/// niemand.
+fn cap_worker_logs(home: &Path) {
+    if let Err(error) = crate::lifecycle::cap_home_logs(home) {
+        tracing::warn!(error = ?error.kind(), "work_driver.log_cap_failed");
+    }
+}
+
+/// `launcher`, der die Logs vor jedem Start eines Workers begrenzt.
+pub(crate) fn capped_launcher(
+    home: &Path,
+    launcher: harw_tui::WorkDriverLauncher,
+) -> harw_tui::WorkDriverLauncher {
+    let home = home.to_path_buf();
+    Arc::new(
+        move |work_id: &harw_types::WorkId, phase: harw_tui::WorkDriverLaunchPhase| {
+            if phase == harw_tui::WorkDriverLaunchPhase::Launch {
+                cap_worker_logs(&home);
+            }
+            launcher(work_id, phase)
+        },
+    )
 }
 
 /// Startet den Default-Chat-Pfad.
@@ -374,12 +421,14 @@ pub fn run_chat(
                 // Profils.
                 && !local_memory.is_isolated()
             {
+                // `launcher` nimmt offene Starts sofort wieder auf.
+                cap_worker_logs(&home);
                 let launcher = crate::chat_work_driver::launcher(
                     &home,
                     harw_home::active_profile_name(&home),
                     assembly.sandbox().workspace().canonical_root(),
                 );
-                sources.with_work_driver(launcher)
+                sources.with_work_driver(capped_launcher(&home, launcher))
             } else {
                 sources
             };
@@ -487,7 +536,8 @@ struct ChatRuntimeInputs {
     // Das aufgelöste Projekt-Gedächtnis; alle Projektspeicher unten stammen
     // daraus. Jede Montage prüft ihre Sitzung dagegen.
     local_memory: LocalMemory,
-    // Planungsdienste und Ziel-Kontext aus der Composition-Root.
+    // Planungsdienste und Ziel-Kontext aus der Composition-Root bzw. aus
+    // `project_planning`; `deferred_planning` ist hier immer `None`.
     startup: ChatStartup,
     // Durabler Transkript-Speicher des aktiven Profils.
     state_store: Arc<dyn StateStore>,
@@ -588,8 +638,11 @@ impl ChatRuntimeInputs {
             }
         };
         let context = local_memory.context();
-        if local_memory.is_isolated() && startup.plan.is_some() {
-            (startup.plan, startup.goal_context) = isolated_planning(context, config)?;
+        let deferred = startup.deferred_planning.take();
+        if deferred.is_some() || local_memory.is_isolated() {
+            let goal = deferred.and_then(|deferred| deferred.goal);
+            (startup.plan, startup.goal_context) =
+                project_planning(context, config, goal.as_deref())?;
         }
         let turn_guard = Arc::new(TurnGuardStateStore::new(
             transcript_state_store(&sessions_root, cli_thread_for_session),
@@ -627,21 +680,52 @@ impl ChatRuntimeInputs {
     }
 }
 
-/// Baut Plan-Dienste und Ziel-Kontext im Teil des isolierten Projekts. Die der
-/// Composition-Root liegen im Projektordner und dürfen hier nicht dienen.
-fn isolated_planning(
+/// Baut Plan-Dienste und Ziel-Kontext im aufgelösten Projekt-Home, bei einem
+/// isolierten Projekt also in dessen Teil, und legt `goal` dort an.
+///
+/// Ohne Schreibwurzel wird nichts geöffnet.
+///
+/// # Errors
+/// Dienste nicht zu öffnen, leerer Zielsatz, `goal` ohne Planungsfläche oder
+/// ohne benutzbares Projekt-Gedächtnis, oder das Ziel wird abgelehnt. Kein Text
+/// nennt den Teil.
+fn project_planning(
     context: &ResolvedHomeContext,
     config: &ResolvedConfig,
+    goal: Option<&str>,
 ) -> Result<(Option<PlanServices>, Option<Arc<dyn ContextProvider>>), String> {
-    let plan = crate::build_plan_services(
+    if context.memory.write_root().is_none() {
+        return match goal {
+            Some(_) => Err(GOAL_WITHOUT_MEMORY.to_owned()),
+            None => Ok((None, None)),
+        };
+    }
+    let isolated = context.memory.state() == ProjectMemoryState::Isolated;
+    let services = crate::build_plan_services(
         &context.project_home,
         &crate::plan_tool_config_from_section(&config.harness.tools.plan)?,
         crate::DEFAULT_PLAN_SPACE,
         crate::DEFAULT_GOAL_SPACE,
     )
-    // Der Fehler nennt den Pfad des Teils.
-    .map_err(|_| "Die Planung des isolierten Projekts konnte nicht geöffnet werden.")?
-    .to_runtime();
+    .map_err(|error| {
+        if isolated {
+            PART_PLANNING_FAILED.to_owned()
+        } else {
+            error
+        }
+    })?;
+    if let Some(goal) = goal {
+        // Mit Store und Zielsatz kann nur noch ein Store ablehnen.
+        let from_store = services.goal.is_some() && !goal.trim().is_empty();
+        crate::announce_startup_goal(&services, goal).map_err(|error| {
+            if isolated && from_store {
+                PART_GOAL_FAILED.to_owned()
+            } else {
+                error
+            }
+        })?;
+    }
+    let plan = services.to_runtime();
     let goal_context = plan.as_ref().map(|plan| {
         Arc::new(harw_plan_bridge::GoalContextProvider::new(
             Arc::clone(&plan.goal),
@@ -1062,14 +1146,10 @@ fn resolve_startup_resume_selection(
             });
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            let id = prompt_for_session(
-                &filtered,
-                unreadable,
-                &mut stdin.lock(),
-                &mut stdout.lock(),
-            )
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| RESUME_SELECTION_CANCELLED.to_owned())?;
+            let id =
+                prompt_for_session(&filtered, unreadable, &mut stdin.lock(), &mut stdout.lock())
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| RESUME_SELECTION_CANCELLED.to_owned())?;
             if let Some(memory) = memory {
                 memory.check_session(Some(&id))?;
             }
@@ -1776,6 +1856,7 @@ mod tests {
             mode,
             plan: None,
             goal_context: None,
+            deferred_planning: None,
             approval: None,
             model: None,
             agent: None,
@@ -1909,7 +1990,8 @@ mod tests {
     fn isolated_inputs_open_every_store_in_the_part() -> TestResult {
         let world = World::new()?;
         let garden = world.isolated("garden")?;
-        // Die Composition-Root öffnet ihre Plan-Dienste noch ohne Auflösung.
+        // Auch fertig übergebene Plan-Dienste eines anderen Ordners dienen hier
+        // nie.
         let elsewhere = world.folder("elsewhere")?;
         let project =
             harw_home::project::discover_project(&elsewhere, &[]).map_err(ctx("discover"))?;
@@ -1941,7 +2023,10 @@ mod tests {
         assert!(inputs.local_memory.is_isolated());
         let layout = inputs.local_memory.context().memory.part_layout();
         let layout = layout.ok_or(TestError::Missing("part layout"))?;
-        assert_eq!(inputs.job_store.root().parent(), Some(layout.root.as_path()));
+        assert_eq!(
+            inputs.job_store.root().parent(),
+            Some(layout.root.as_path())
+        );
         assert!(inputs.memory.is_some() && layout.tier.join("warm").is_dir());
         assert!(inputs.project_facts.is_some() && inputs.global_facts.is_none());
         let plan = inputs
@@ -1997,6 +2082,134 @@ mod tests {
         assert!(inputs.memory.is_none());
         assert!(inputs.project_facts.is_none() && inputs.global_facts.is_none());
         assert!(tree(&shop)?.is_empty());
+        Ok(())
+    }
+
+    fn deferred(goal: Option<&str>) -> ChatStartup {
+        ChatStartup {
+            deferred_planning: Some(DeferredPlanning {
+                goal: goal.map(str::to_owned),
+            }),
+            ..startup(InteractionMode::Chat)
+        }
+    }
+
+    #[test]
+    fn a_deferred_goal_is_created_in_the_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let repository = tree(&garden)?;
+
+        let inputs = world_inputs(&world, &garden, deferred(Some("Beete anlegen")))?;
+
+        assert!(inputs.startup.deferred_planning.is_none());
+        assert!(inputs.startup.goal_context.is_some());
+        let plan = inputs
+            .startup
+            .plan
+            .as_ref()
+            .ok_or(TestError::Missing("plan services of the part"))?;
+        let goal = plan.goal.current().map_err(ctx("read goal"))?;
+        assert_eq!(goal.statement, "Beete anlegen");
+        assert!(goal.plan_id.is_some() && goal.plan_revision.is_some());
+        let context = inputs.local_memory.context();
+        let layout = context.memory.part_layout();
+        let layout = layout.ok_or(TestError::Missing("part layout"))?;
+        let plans = context.project_home.plans_dir();
+        assert!(plans.starts_with(&layout.root) && plans.is_dir());
+        assert_eq!(tree(&garden)?, repository);
+        Ok(())
+    }
+
+    /// Stand das Projekt erst im Chat als gewöhnlich fest, geht das Ziel nicht
+    /// verloren.
+    #[test]
+    fn a_deferred_goal_of_an_ordinary_project_is_created_in_its_folder() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+
+        let inputs = world_inputs(&world, &shop, deferred(Some("Regal bauen")))?;
+
+        let plan = inputs
+            .startup
+            .plan
+            .as_ref()
+            .ok_or(TestError::Missing("plan services"))?;
+        let goal = plan.goal.current().map_err(ctx("read goal"))?;
+        assert_eq!(goal.statement, "Regal bauen");
+        assert!(shop.join(".harw/plans").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_refuses_a_goal_and_opens_no_plans() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        world.damage_registry()?;
+
+        let error = world_inputs(&world, &shop, deferred(Some("Regal bauen")))
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+        assert!(error.to_string().contains(GOAL_WITHOUT_MEMORY), "{error}");
+        assert!(tree(&shop)?.is_empty());
+
+        let inputs = world_inputs(&world, &shop, deferred(None))?;
+        assert!(inputs.startup.plan.is_none() && inputs.startup.goal_context.is_none());
+        assert!(tree(&shop)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_goal_in_an_isolated_project_keeps_its_own_message() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let part = part_name(&world.memory(&garden)?)?;
+
+        let error = world_inputs(&world, &garden, deferred(Some("  ")))
+            .err()
+            .ok_or(TestError::Missing("refusal"))?
+            .to_string();
+
+        assert!(error.contains("nicht-leeren Zielsatz"), "{error}");
+        assert!(!error.contains(&part), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_capped_launcher_shortens_the_log_only_before_a_launch() -> TestResult {
+        use harw_tui::WorkDriverLaunchPhase;
+
+        let home = tempfile::tempdir().map_err(ctx("create home"))?;
+        let logs = harw_home::paths::logs_dir(home.path());
+        std::fs::create_dir_all(&logs).map_err(ctx("create logs"))?;
+        let log = logs.join("work-driver.log");
+        let oversized = 8 * 1024 * 1024 + 1;
+        std::fs::File::create(&log)
+            .and_then(|file| file.set_len(oversized))
+            .map_err(ctx("write log"))?;
+        let size = || {
+            std::fs::metadata(&log)
+                .map(|meta| meta.len())
+                .map_err(ctx("log size"))
+        };
+        let launcher = capped_launcher(
+            home.path(),
+            Arc::new(
+                |_: &harw_types::WorkId, phase: WorkDriverLaunchPhase| match phase {
+                    WorkDriverLaunchPhase::Prepare => Ok(()),
+                    WorkDriverLaunchPhase::Launch => Err("kein Worker".to_owned()),
+                },
+            ),
+        );
+        let work = harw_types::WorkId::from_str("work-1");
+
+        assert_eq!(launcher(&work, WorkDriverLaunchPhase::Prepare), Ok(()));
+        assert_eq!(size()?, oversized);
+        assert_eq!(
+            launcher(&work, WorkDriverLaunchPhase::Launch),
+            Err("kein Worker".to_owned())
+        );
+        assert!(size()? < oversized);
         Ok(())
     }
 

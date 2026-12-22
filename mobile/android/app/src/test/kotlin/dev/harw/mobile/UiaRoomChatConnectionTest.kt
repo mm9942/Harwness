@@ -391,6 +391,151 @@ class UiaRoomChatConnectionTest {
         } finally { connection.onRevoked() }
     }
 
+    private fun committed(vararg texts: String, prior: UiaPriorAttempt = UiaPriorAttempt.None) =
+        UiaNativeRead.Snapshot(room, texts.size.toLong(), texts.map { UiaCommittedPair(it, "Antwort") }, prior)
+
+    private fun UiaRoomChatConnection.sendNext(): Boolean {
+        val (id, request) = checkNotNull(nextFollowUp())
+        return submit(request, followUp = id)
+    }
+
+    @Test fun theNextMessageUsesTheRevisionAfterTheReply() = runBlocking {
+        val revisions = CopyOnWriteArrayList<Long>()
+        val port = object : UiaPort(read = {
+            when (it) {
+                1 -> committed()
+                2 -> committed("eins")
+                else -> committed("eins", "zwei")
+            }
+        }) {
+            override fun run(attempt: Long, revision: Long, text: String): Long {
+                revisions.add(revision)
+                return 1L
+            }
+        }
+        val connection = UiaRoomChatConnection(port)
+        try {
+            val initial = connection.awaitOpen()
+            assertTrue(connection.submit(prepareUiaRoomSend(initial, "eins")!!))
+            assertTrue(connection.enqueueFollowUp(" zwei "))
+            connection.awaitOpen { it.snapshot.revision == 1L && it.work === UiaRoomWork.Idle }
+            assertTrue(connection.sendNext())
+            connection.awaitOpen { it.snapshot.revision == 2L }
+            withTimeout(3000) { connection.followUps.first { it.isEmpty() } }
+            assertEquals(listOf(0L, 1L), revisions)
+        } finally { connection.onRevoked() }
+    }
+
+    @Test fun aFailedMessagePausesWhatWasWrittenAfterIt() = runBlocking {
+        val release = CountDownLatch(1)
+        val port = object : UiaPort() {
+            override fun run(attempt: Long, revision: Long, text: String): Long {
+                check(release.await(3, TimeUnit.SECONDS))
+                return -6L
+            }
+        }
+        val connection = UiaRoomChatConnection(port)
+        try {
+            assertTrue(connection.submit(prepareUiaRoomSend(connection.awaitOpen(), "eins")!!))
+            assertTrue(connection.enqueueFollowUp("zwei"))
+            assertNull("a reply is running", connection.nextFollowUp())
+            release.countDown()
+            val failed = connection.awaitOpen { it.work is UiaRoomWork.Failed }
+            assertEquals(FollowUpState.Paused, connection.followUps.value.single().state)
+            connection.dismissIssue(failed.snapshot.lease, failed.work as UiaRoomWork.Failed)
+            assertNull(connection.nextFollowUp())
+            connection.resumeFollowUps()
+            assertEquals("zwei", connection.nextFollowUp()?.second?.text)
+        } finally {
+            release.countDown()
+            connection.onRevoked()
+        }
+    }
+
+    @Test fun anUnclearMessageIsSettledByReadingOnly() = runBlocking {
+        for (arrived in listOf(false, true)) {
+            val port = UiaPort(result = -8L, read = {
+                if (it == 1) committed()
+                else if (arrived) committed("eins")
+                else committed(prior = UiaPriorAttempt.Interrupted)
+            })
+            val connection = UiaRoomChatConnection(port)
+            try {
+                connection.awaitOpen()
+                assertTrue(connection.enqueueFollowUp("eins"))
+                assertTrue(connection.sendNext())
+                withTimeout(3000) { connection.followUps.first { it.single().state == FollowUpState.Uncertain } }
+                assertNull(connection.nextFollowUp())
+                withTimeout(3000) { connection.states.filterIsInstance<UiaRoomState.Unavailable>().first() }
+                connection.reload()
+                connection.awaitOpen()
+                assertEquals(if (arrived) emptyList() else listOf(FollowUpState.Paused), connection.followUps.value.map { it.state })
+                assertEquals(1, port.count("run"))
+            } finally { connection.onRevoked() }
+        }
+    }
+
+    @Test fun lockingErasesTheNextMessages() = runBlocking {
+        for (parked in listOf(false, true)) {
+            val connection = UiaRoomChatConnection(UiaPort())
+            try {
+                connection.awaitOpen()
+                assertTrue(connection.enqueueFollowUp("eins"))
+                assertNotNull(connection.nextFollowUp())
+                connection.onRevoked(parked)
+                assertTrue(connection.followUps.value.isEmpty())
+                assertNull(connection.nextFollowUp())
+                assertFalse(connection.enqueueFollowUp("zwei"))
+            } finally { connection.onRevoked() }
+        }
+    }
+
+    @Test fun aStopTellsWhetherItTookEffect() = runBlocking {
+        for (stops in listOf(true, false)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val port = object : UiaPort() {
+                override fun run(attempt: Long, revision: Long, text: String): Long {
+                    entered.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                    return -7L
+                }
+                override fun cancel(attempt: Long) = stops
+            }
+            val connection = UiaRoomChatConnection(port)
+            try {
+                assertTrue(connection.submit(prepareUiaRoomSend(connection.awaitOpen(), "eins")!!))
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                assertTrue(connection.enqueueFollowUp("zwei"))
+                assertEquals(stops, connection.cancel(prepareUiaRoomCancel(connection.states.value)!!))
+                val expected = if (stops) FollowUpState.Paused else FollowUpState.Waiting
+                assertEquals(expected, connection.followUps.value.single().state)
+            } finally {
+                release.countDown()
+                connection.onRevoked()
+            }
+        }
+    }
+
+    @Test fun aFullPartHoldsTheNextMessageUntilTheNewPart() = runBlocking {
+        val texts = Array(128) { "Frage $it" }
+        val port = UiaPort(
+            read = { if (it == 1) committed(*texts) else UiaNativeRead.Snapshot(other, 0L, emptyList()) },
+            next = { 1L },
+        )
+        val connection = UiaRoomChatConnection(port, uiaRoom = true)
+        try {
+            assertTrue(connection.awaitOpen().snapshot.needsNextPart)
+            assertTrue(connection.enqueueFollowUp("weiter"))
+            assertNull(connection.nextFollowUp())
+            assertTrue(connection.continueRoom(0))
+            val new = connection.awaitOpen { it.snapshot.segment == 1 }
+            val request = connection.nextFollowUp()!!.second
+            assertSame(new.snapshot.lease, request.lease)
+            assertEquals(0L, request.expectedRevision)
+        } finally { connection.onRevoked() }
+    }
+
     private fun entryId(number: Int) = number.toString(16).padStart(32, '0')
 
     private fun note(number: Int, text: String = "x", remindAtMs: Long? = null) =

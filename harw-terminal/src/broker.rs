@@ -14,7 +14,7 @@ use harw_protocol::operator_command::{OWNER_HOST_PROFILE, is_owner_host_profile}
 use harw_protocol::terminal::{
     MAX_TERMINAL_BLOCK_BYTES, TerminalBlock, TerminalErrorCode as Refusal, TerminalHandle,
     TerminalLimits, TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState,
-    next_block_offset,
+    next_block_offset, validate_directory,
 };
 use harw_types::{ContentDigest, DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ const DEFAULT_LIMITS: TerminalLimits = TerminalLimits {
     detached_grace_secs: 60 * 60,
     idle_secs: 15 * 60,
     lifetime_secs: 8 * 60 * 60,
-    sessions_per_device: 2,
+    sessions_per_device: 4,
     sessions_per_node: 8,
 };
 const MAX_RECORDS: usize = 32;
@@ -536,6 +536,9 @@ struct Record {
     launcher: local::LauncherIdentity,
     boot: String,
     snapshot: TerminalSnapshot,
+    /// The start folder of an `OpenIn`. Never audited, logged or listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
 }
 
 struct Session {
@@ -867,6 +870,10 @@ impl TerminalService {
                 || record.owner.node != config.node
                 || !profiles.contains_key(&record.snapshot.profile)
                 || record.snapshot.size.validate().is_err()
+                || record
+                    .directory
+                    .as_deref()
+                    .is_some_and(|directory| validate_directory(directory).is_err())
             {
                 return Err(io::Error::other(
                     "terminal recovery identity or profile changed",
@@ -1353,10 +1360,38 @@ impl TerminalAccess {
         size: TerminalSize,
         ingress_current: &dyn Fn() -> bool,
     ) -> Result<(Option<TerminalAttachment>, TerminalSnapshot), Refusal> {
+        self.open_from(request_id, profile, size, None, ingress_current)
+    }
+
+    /// `open` with an absolute start folder on the host. Every other rule is
+    /// the same. A refused folder starts nothing and leaves no receipt.
+    pub fn open_in(
+        &self,
+        request_id: &str,
+        profile: &str,
+        size: TerminalSize,
+        directory: &str,
+    ) -> Result<(Option<TerminalAttachment>, TerminalSnapshot), Refusal> {
+        self.open_from(request_id, profile, size, Some(directory), &|| true)
+    }
+
+    /// The only path to a new shell, with or without a start folder.
+    fn open_from(
+        &self,
+        request_id: &str,
+        profile: &str,
+        size: TerminalSize,
+        directory: Option<&str>,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<(Option<TerminalAttachment>, TerminalSnapshot), Refusal> {
         if !state::valid_id(request_id) {
             return Err(Refusal::Invalid);
         }
         let size = size.validate().map_err(|_| Refusal::Invalid)?;
+        let directory = directory
+            .map(validate_directory)
+            .transpose()
+            .map_err(|_| Refusal::Invalid)?;
         let revision = self.revision(profile)?;
         let profile = self.broker.profiles.get(profile).ok_or(Refusal::Denied)?;
         let release_gate = if self.requires_owner() {
@@ -1369,7 +1404,10 @@ impl TerminalAccess {
             .sessions
             .lock()
             .map_err(|_| Refusal::Unavailable)?;
-        let request_digest = open_digest(profile.id.as_str(), size);
+        let request_digest = match directory {
+            None => open_digest(profile.id.as_str(), size),
+            Some(directory) => open_in_digest(profile.id.as_str(), size, directory),
+        };
         if let Some(session) = sessions.values().find(|item| {
             item.record.owner == self.identity && item.snapshot().open_request_id == request_id
         }) {
@@ -1435,22 +1473,35 @@ impl TerminalAccess {
                 exit_code: None,
                 signal: None,
             },
+            directory: directory.map(Into::into),
         };
         let mut session = Session::new(record, None, Some(Arc::clone(&self.current)), limits);
         session.opening = true;
         sessions.insert(reserved.clone(), session);
         drop(sessions);
         let scope = self.broker.execution_scope;
-        let prepared =
-            local::probe(&profile.socket, profile.launcher_uid, scope).and_then(|authority| {
-                local::PreparedLease::prepare(
-                    &profile.socket,
-                    profile.launcher_uid,
-                    scope,
-                    &authority,
-                    size,
-                )
-                .map(|prepared| (authority, prepared))
+        let prepared = local::probe(&profile.socket, profile.launcher_uid, scope)
+            .map_err(|_| Refusal::Unavailable)
+            .and_then(|authority| {
+                let prepared = match directory {
+                    None => local::PreparedLease::prepare(
+                        &profile.socket,
+                        profile.launcher_uid,
+                        scope,
+                        &authority,
+                        size,
+                    )
+                    .map_err(|_| Refusal::Unavailable),
+                    Some(directory) => local::PreparedLease::prepare_in(
+                        &profile.socket,
+                        profile.launcher_uid,
+                        scope,
+                        &authority,
+                        size,
+                        directory,
+                    ),
+                }?;
+                Ok((authority, prepared))
             });
         let mut sessions = self
             .broker
@@ -1458,7 +1509,7 @@ impl TerminalAccess {
             .lock()
             .map_err(|_| Refusal::Unavailable)?;
         let mut session = sessions.remove(&reserved).ok_or(Refusal::Unavailable)?;
-        let (authority, prepared) = prepared.map_err(|_| Refusal::Unavailable)?;
+        let (authority, prepared) = prepared?;
         let id = prepared.id.clone();
         if sessions.contains_key(&id) {
             return Err(Refusal::Unavailable);
@@ -1978,6 +2029,18 @@ fn open_digest(profile: &str, size: TerminalSize) -> [u8; 32] {
     digest.update(&[0]);
     digest.update(&size.rows.to_be_bytes());
     digest.update(&size.cols.to_be_bytes());
+    *digest.finalize().as_bytes()
+}
+
+/// A separate context keeps the receipts of plain opens unchanged and makes
+/// the same request ID with another folder, or without one, a different request.
+fn open_in_digest(profile: &str, size: TerminalSize, directory: &str) -> [u8; 32] {
+    let mut digest = blake3::Hasher::new_derive_key("harw terminal v3 open in request");
+    digest.update(profile.as_bytes());
+    digest.update(&[0]);
+    digest.update(&size.rows.to_be_bytes());
+    digest.update(&size.cols.to_be_bytes());
+    digest.update(directory.as_bytes());
     *digest.finalize().as_bytes()
 }
 

@@ -342,10 +342,12 @@ fn course(
                 *max_runs = 2;
             }
         }
+        // Dates before a snoozed run are merged into it.
         next.extend(
             dates
                 .iter()
                 .skip(1)
+                .filter(|at| **at > first)
                 .take(PREVIEW.saturating_sub(1))
                 .map(|at| delayed(plan, *at)),
         );
@@ -814,6 +816,7 @@ fn stage(
             commit(state, scope, binding, plan, &course, status)?;
             if renewed && let Some(entry) = state.agenda.find_mut(&id) {
                 // Findings about another source or term are not comparable.
+                // `Entry::finish` compares only runs reserved since then.
                 entry.approved_at = now;
             }
             course
@@ -1016,10 +1019,7 @@ fn commit(
         standing_approval(scope, binding, &plan).map_err(|_| RejectedChange::Protected)?;
     let id = plan.id.clone();
     let listed = matches!(plan.action, Task::Reminder | Task::Research { .. });
-    let entry = state
-        .agenda
-        .find_mut(&id)
-        .ok_or(RejectedChange::Conflict)?;
+    let entry = state.agenda.find_mut(&id).ok_or(RejectedChange::Conflict)?;
     entry.revision = entry
         .revision
         .checked_add(1)
@@ -1294,9 +1294,7 @@ mod tests {
     use super::super::super::{scheduling::Grant, store::Sharing};
     use super::*;
     use harw_knowledge::workbench::assistant::{AssistantScope, NoteChange, NoteContent};
-    use harw_ops::workbench::agenda::{
-        Agenda, Gap, Notification, Observation, Reservation, Run,
-    };
+    use harw_ops::workbench::agenda::{Agenda, Gap, Notification, Observation, Reservation, Run};
     use harw_types::DeviceId;
     use std::num::NonZeroU64;
 
@@ -1424,13 +1422,7 @@ mod tests {
 
         fn shown(&self, id: &str) -> TestResult<Row> {
             let entry = self.state.agenda.find(&work(id)?).ok_or("entry")?;
-            Ok(row(
-                &self.state,
-                entry,
-                &self.access,
-                self.now,
-                self.limit,
-            )?)
+            Ok(row(&self.state, entry, &self.access, self.now, self.limit)?)
         }
 
         /// Runs completed so far. The next one stays as it is.
@@ -1634,7 +1626,10 @@ mod tests {
         };
         let staged = case.accept(&edit("watch", 1, longer))?;
         assert_eq!(staged.next.first(), Some(&at("2027-03-01T14:00:00Z")?));
-        assert_eq!(case.entry("watch")?.plan.due_at, at("2027-03-01T11:00:00Z")?);
+        assert_eq!(
+            case.entry("watch")?.plan.due_at,
+            at("2027-03-01T11:00:00Z")?
+        );
         let moved = AssistantAutomationEdit {
             timing: Some(hourly("2027-03-01T12:00:00Z", 9)?),
             ..KEEP
@@ -1670,14 +1665,31 @@ mod tests {
         case.now = at("2027-03-02T09:00:00Z")?;
         let staged = case.accept(&resume("one", 1, None))?;
         assert_eq!(staged.next.first(), Some(&snoozed));
-        assert_eq!(
-            case.entry("one")?.anchor,
-            Some(at("2027-03-02T08:00:00Z")?)
-        );
+        assert_eq!(case.entry("one")?.anchor, Some(at("2027-03-02T08:00:00Z")?));
         case.entry("one")?.status = Status::Paused;
         case.now = at("2027-03-05T09:00:00Z")?;
         let staged = case.accept(&resume("one", 2, None))?;
         assert_eq!(staged.next.first(), Some(&at("2027-03-06T08:00:00Z")?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_snooze_beyond_the_next_date_absorbs_it() -> TestResult {
+        let mut case = Case::new()?;
+        case.accept(&reminder(daily(count(4), "2027-03-20T00:00:00Z")?))?;
+        let snoozed = at("2027-03-03T09:00:00Z")?;
+        let entry = case.entry("one")?;
+        entry.status = Status::Paused;
+        entry.next_due = Some(snoozed);
+        let staged = case.accept(&resume("one", 1, None))?;
+        assert_eq!(
+            staged.next,
+            [
+                snoozed,
+                at("2027-03-04T08:00:00Z")?,
+                at("2027-03-05T08:00:00Z")?
+            ]
+        );
         Ok(())
     }
 

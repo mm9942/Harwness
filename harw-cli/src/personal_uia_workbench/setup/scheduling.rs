@@ -187,7 +187,7 @@ fn stage(
                 || row.approval
                     != standing_approval(scope, binding, &row.plan)
                         .map_err(|_| RejectedChange::Protected)?
-                || state.notes.resolve(&row.plan.source).is_none()
+                || !row.source_live(&state.notes)
             {
                 return Err(RejectedChange::Protected);
             }
@@ -410,4 +410,96 @@ pub(crate) fn scheduling_fixture(
             attached,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_knowledge::workbench::assistant::{
+        AssistantScope, Author, NoteChange, NoteContent, Notebook,
+    };
+    use harw_ops::workbench::agenda::{Agenda, LinkChoice};
+    use harw_types::DeviceId;
+
+    use super::*;
+
+    #[test]
+    fn a_detached_reminder_stays_controllable() -> Result<(), Box<dyn std::error::Error>> {
+        const TEXT: &str = "Buy a ticket.";
+        let scope = ContentDigest::of(b"instance");
+        let now = Timestamp::now();
+        let limit = now.checked_add(SignedDuration::from_secs(7200))?;
+        let due_at = now.checked_add(SignedDuration::from_secs(3600))?;
+        let binding = Binding {
+            device: DeviceId::try_from_str("phone")?,
+            enrollment: 1,
+            grant_revision: std::num::NonZeroU64::MIN,
+            digest: ContentDigest::of(b"phone"),
+        };
+        let content = |text: &str| NoteContent {
+            title: None,
+            text: text.into(),
+            tags: Vec::new(),
+            checklist: Vec::new(),
+        };
+        let mut state = State {
+            notes: Notebook::new(AssistantScope::from_catalog_digest(scope)),
+            setup_proposal: None,
+            agenda: Agenda::default(),
+            enrolled: vec![binding.clone()],
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: Vec::new(),
+            diagnosis: Default::default(),
+        };
+        let note = WorkId::try_from_str("trip")?;
+        let create = NoteChange::Create {
+            author: Author::Owner,
+            content: content(TEXT),
+        };
+        let reviewed = state.notes.apply(&note, 0, create, now)?.note;
+        let plan = Plan {
+            id: WorkId::try_from_str("one")?,
+            source: reviewed.clone(),
+            action: Task::Reminder,
+            due_at,
+            timezone: "UTC".into(),
+            expires_at: limit,
+            recurrence: None,
+            quiet_hours: None,
+        };
+        let approval = standing_approval(scope, &binding, &plan)?;
+        state
+            .agenda
+            .register(plan, &state.notes, binding.clone(), approval, now, limit)?;
+        let replace = NoteChange::Replace {
+            content: content("Stay at home."),
+        };
+        let changed = state.notes.apply(&note, 1, replace, now)?.note;
+
+        let pause = Change::Pause {
+            id: "one".into(),
+            expected: 1,
+        };
+        assert!(matches!(
+            stage(&mut state, scope, &binding, &pause, now, limit),
+            Err(RejectedChange::Protected)
+        ));
+        state
+            .agenda
+            .resolve_links(Some((&reviewed, TEXT)), &changed, LinkChoice::Detach, now)?;
+        assert!(stage(&mut state, scope, &binding, &pause, now, limit).is_ok());
+        let cancel = Change::Cancel {
+            id: "one".into(),
+            expected: 2,
+        };
+        assert!(stage(&mut state, scope, &binding, &cancel, now, limit).is_ok());
+        assert!(
+            state
+                .agenda
+                .entries
+                .iter()
+                .all(|row| row.status == Status::Cancelled)
+        );
+        Ok(())
+    }
 }

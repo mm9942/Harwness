@@ -38,6 +38,7 @@ impl Command {
 #[derive(Clone)]
 pub enum OwnerEditor {
     Timing(super::TimingEditor),
+    Teams(super::slots::teams::Input),
     Goal {
         id: String,
         expected: u64,
@@ -70,6 +71,7 @@ impl OwnerEditor {
     pub(super) fn prompt(&self) -> &'static str {
         match self {
             Self::Timing(input) => input.prompt(),
+            Self::Teams(input) => input.prompt(),
             Self::Search { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -87,7 +89,8 @@ impl OwnerEditor {
 
     pub(super) const fn limit(&self) -> usize {
         match self {
-            Self::Timing(_) => 320,
+            Self::Timing(input) => input.limit(),
+            Self::Teams(input) => input.limit(),
             Self::Search { .. } => 256,
             Self::Create { .. } => ASSISTANT_MEMORY_BYTES + 61,
             Self::Replace { .. } => ASSISTANT_MEMORY_BYTES,
@@ -98,6 +101,7 @@ impl OwnerEditor {
     pub(super) fn open(&mut self, draft: &mut Zeroizing<String>) -> String {
         match self {
             Self::Timing(input) => input.heading(),
+            Self::Teams(input) => input.open(draft),
             Self::Search { .. } => tr("personal.fact_search", "Search memories").into(),
             Self::Create { space, .. } => format!(
                 "{space} · {}",
@@ -144,6 +148,12 @@ impl OwnerEditor {
                 return input
                     .preview(draft)
                     .map(|preview| (preview, None))
+                    .ok_or(invalid);
+            }
+            Self::Teams(input) => {
+                return input
+                    .finish(draft)
+                    .map(|command| (command, None))
                     .ok_or(invalid);
             }
             Self::Search { review } => {

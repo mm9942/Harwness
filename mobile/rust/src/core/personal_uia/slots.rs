@@ -26,6 +26,59 @@ mod work_control;
 mod work_list;
 
 use super::MobilePersonalUiaVisit;
+pub use contact::{
+    MobileContactChange, MobileContactCommand, MobileContactMode, MobileContactPage,
+    MobileContactQuiet, MobileContactResult, MobileContactReview,
+};
+pub use defense::{
+    MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
+    MobileDefenseGrant, MobileDefenseHumanAction, MobileDefenseLimits, MobileDefensePage,
+    MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult, MobileDefenseReview,
+    MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
+};
+pub use devices::{MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview};
+pub use live::{
+    MobilePersonalUiaLive, MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus,
+    MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate,
+};
+pub use notices::{MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource, MobilePersonalUiaNotices};
+pub use persona_editor::{
+    MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference,
+    MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative,
+    MobilePersonaLeapDay, MobilePersonaLearnedDifference, MobilePersonaLearnedValue,
+    MobilePersonaMonthDay, MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal,
+    MobilePersonaResult, MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow,
+    MobilePersonaSource, MobilePersonaUnmapped, MobilePersonaValue,
+};
+pub use provisioning::{
+    MobileOpenWork, MobileOpenWorkState, MobileProvisioningAssistant, MobileProvisioningCommand,
+    MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningRefusal,
+    MobileProvisioningResult, MobileProvisioningReview, MobileRetirementArea, MobileRetirementCount,
+    MobileRetirementInventory,
+};
+pub use result_decision::{
+    MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,
+    MobileResultDecisionKind, MobileResultDecisionOutcome, MobileResultDecisionOutput,
+    MobileResultDecisionPage, MobileResultDecisionRecord, MobileResultDecisionResult,
+    MobileResultDecisionReview, MobileResultDecisionRow,
+};
+pub use teams::{
+    MobileBlockedReason, MobileCheckOutcome, MobileContribution, MobileContributionCheck,
+    MobileContributionDraft, MobileContributionKind, MobileContributionOutput,
+    MobileContributionReceipt, MobileContributionSpec, MobileContributionState, MobileTeam,
+    MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
+    MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
+    MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
+    MobileTeamsSection,
+};
+pub use topics::{
+    MobileEvidenceStance, MobileEvidenceState, MobileHypothesis, MobileHypothesisActor,
+    MobileHypothesisProposal, MobileHypothesisStatus, MobileHypothesisStep, MobileTopicChange,
+    MobileTopicCheck, MobileTopicContent, MobileTopicDetail, MobileTopicEvidence,
+    MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun, MobileTopicState, MobileTopicTarget,
+    MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult, MobileTopicsReview,
+};
+pub use work_list::{MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting};
 
 /// One separately mounted function of an assistant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

@@ -304,6 +304,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         super.onStart()
         getSharedPreferences(PinPrefs, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(startupPinListener)
         if (!startupAuthenticated) refreshStartupPin()
+        cloud.recheckReaders()
+        onDevice.recheckReaders()
     }
 
     private fun refreshStartupPin() {
@@ -373,6 +375,9 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Read before the intent is replaced below. The app's own notifications have another action.
+        val plainStart = intent?.action == Intent.ACTION_MAIN && intent.data == null &&
+            !intent.hasExtra(HarwConnectionService.ExtraOpenSession)
         val notification = intent?.takeIf {
             it.action == OpenDodAction || it.action == OpenPersonalUiaAction ||
                 it.action == HarwConnectionService.OpenSessionAlertAction ||
@@ -392,6 +397,9 @@ internal open class MainActivity : HarwLocaleActivity() {
             })
         }
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && this !is SessionWindowActivity && this !is DodWakeActivity) {
+            window.assistantStart = if (plainStart) AssistantStartIntent.Plain else AssistantStartIntent.Explicit
+        }
         if (window.remoteTerminal != null || this is DodWakeActivity) preparePrivateWindow()
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey)
             ?: (privateWindow && intent.getBooleanExtra(SelectedLocalBackendKey, false))
@@ -549,6 +557,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action != Intent.ACTION_MAIN) window.assistantStart = null
         if (intent.action == OpenDodAction || intent.action == OpenPersonalUiaAction ||
             intent.action == OpenLocalUiaReminderAction ||
             intent.action == HarwConnectionService.OpenSessionAlertAction
@@ -671,6 +680,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         viewLocal = source.local
         window.dodRoute = null
         window.openLink(link)
+        window.linkOpened = true
     }
 
     private fun handleDodLink(intent: Intent) {
@@ -784,12 +794,23 @@ internal open class MainActivity : HarwLocaleActivity() {
         val settingsRoute = settingsRouteName?.let { runCatching { SettingsRoute.valueOf(it) }.getOrNull() }
         // Local or Cloud holds for the whole visit, also after a tap has switched the tab.
         var personalUiaLocal by rememberSaveable { mutableStateOf(false) }
+        var startVisit by rememberSaveable { mutableStateOf(AssistantStartVisit.None) }
+        // True while the user is choosing the assistant for the start.
+        var assistantSetup by rememberSaveable { mutableStateOf(false) }
         fun openSettings(route: SettingsRoute?) {
-            if (route != SettingsRoute.PersonalUia) cancelLocalUiaOpen()
+            if (route != SettingsRoute.PersonalUia) {
+                cancelLocalUiaOpen()
+                startVisit = AssistantStartVisit.None
+            }
+            if (route != SettingsRoute.Connection && route != SettingsRoute.AssistantCloud &&
+                route != SettingsRoute.AssistantLocal && route != SettingsRoute.Uias
+            ) assistantSetup = false
+            window.assistantStart = null
             settingsRouteName = route?.name
         }
         fun openPersonalUia(from: PersonalUiaEntryPoint) {
             cancelLocalUiaOpen()
+            startVisit = AssistantStartVisit.None
             personalUiaLocal = personalUiaOpensLocal(from, viewLocal, cloud.state.value.profile != null)
             // A reminder names its own UIA. The configured one must not open first.
             window.localUiaOpening.autoOpen = personalUiaLocal && from != PersonalUiaEntryPoint.Reminder
@@ -1108,7 +1129,13 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
             CompositionLocalProvider(LocalPrivateLibraryGallery provides handoff) {
                 LocalUiaDevScreen(
-                    assistant, onBack = { libraryPhoto = null; closeAssistantDev() },
+                    assistant,
+                    onBack = {
+                        libraryPhoto = null
+                        closeAssistantDev()
+                        // The app started in this room, so Back leads to the normal home.
+                        if (startVisit == AssistantStartVisit.Phone) openSettings(null)
+                    },
                     startInLibrary = assistantStartsInLibrary,
                     workHostState = localState,
                     workConnection = onDevice,
@@ -1196,6 +1223,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     else personalSelections.selected?.nameFor(personalUiaSource(cloudState)),
                 selectedPersonalUiaBadge = if (homeUiaLocal) null
                     else visiblePersonalUiaBadge(personalSelections.selected?.inbox),
+                selectedPersonalUiaMode = if (homeUiaLocal) AssistantMode.PrivateLocal else AssistantMode.Persistent,
                 viewingLocal = viewLocal,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
                 operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
@@ -1229,6 +1257,52 @@ internal open class MainActivity : HarwLocaleActivity() {
             connectingFromSetup = false
             connectingLocalFromSetup = false
             openPersonalUia(from)
+        }
+        fun openAssistant(local: Boolean, visit: AssistantStartVisit = AssistantStartVisit.None) {
+            connectingFromSetup = false
+            connectingLocalFromSetup = false
+            cancelLocalUiaOpen()
+            personalUiaLocal = local
+            window.localUiaOpening.autoOpen = local && visit != AssistantStartVisit.Choose
+            startVisit = visit
+            openSettings(SettingsRoute.PersonalUia)
+        }
+        fun leaveAssistantSettings(local: Boolean) {
+            if (assistantSetup) openAssistant(local) else openSettings(SettingsRoute.Hub)
+        }
+        val start = window.assistantStart
+        val landingSource = cloudState.assistantLandingSource()
+        val landingScope = cloudState.cloudUiaScope()
+        LaunchedEffect(start, landingSource, landingScope) {
+            if (start == null) return@LaunchedEffect
+            // Something else is open already, or the first run comes first.
+            fun taken() = settingsRouteName != null || viewChosen || window.sessionId != null ||
+                window.projectKey != null || window.alertTarget != null || window.newChat != null ||
+                window.dodRoute != null || window.cloudFiles != null || window.operatorCommands != null ||
+                window.remoteTerminal != null || personalAlert != null || localUiaOpening.reminder != null ||
+                localUiaOpening.pending != null || assistantDev != null || cloudAssistant != null ||
+                cloudLibrary.visit != null || (landingSource == AssistantLandingSource.Unpaired && !firstRunDone)
+            lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+            val preference = readAssistantStartPreference(app)
+            val selection = readAssistantSelection(app, assistantStartSide(preference, landingSource), landingScope)
+            lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+            val live = cloud.state.value
+            // The effect runs again for a changed source.
+            if (window.assistantStart != start || live.assistantLandingSource() != landingSource ||
+                live.cloudUiaScope() != landingScope
+            ) return@LaunchedEffect
+            val target = landingTarget(start, taken(), selection, landingSource, preference)
+            if (target == AssistantLandingTarget.Wait) return@LaunchedEffect
+            window.assistantStart = null
+            when (target) {
+                AssistantLandingTarget.ServerChat -> {
+                    viewLocal = false
+                    openAssistant(local = false, AssistantStartVisit.Server)
+                }
+                AssistantLandingTarget.PhoneChat -> openAssistant(local = true, AssistantStartVisit.Phone)
+                AssistantLandingTarget.Choose -> openAssistant(local = false, AssistantStartVisit.Choose)
+                AssistantLandingTarget.Home, AssistantLandingTarget.Wait -> Unit
+            }
         }
         val reminder = localUiaOpening.reminder
         LaunchedEffect(reminder) { if (reminder != null) openSettings(null) }
@@ -1325,6 +1399,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                 openSettings(null)
             }
         }
+        LaunchedEffect(window.linkOpened) {
+            if (window.linkOpened) {
+                window.linkOpened = false
+                openSettings(null)
+            }
+        }
         // Never infer a session's backend from whichever directory loaded first.
         LaunchedEffect(alertTarget, cloudOnly) {
             if (alertTarget == null && cloudOnly != null) {
@@ -1332,8 +1412,16 @@ internal open class MainActivity : HarwLocaleActivity() {
                 viewLocal = false
             }
         }
-        LaunchedEffect(cloudState.online, connectingFromSetup) {
-            if (cloudState.online && connectingFromSetup) {
+        val assistantSource = personalUiaSource(cloudState) != null
+        LaunchedEffect(cloudState.online, connectingFromSetup, assistantSetup, assistantSource) {
+            if (!cloudState.online) return@LaunchedEffect
+            // The source check keeps Connection open over the direct route, which lists no assistants.
+            if (assistantSetup && settingsRouteName == SettingsRoute.Connection.name &&
+                (connectingFromSetup || assistantSource)
+            ) {
+                connectingFromSetup = false
+                openSettings(SettingsRoute.AssistantCloud)
+            } else if (connectingFromSetup) {
                 openSettings(null)
                 connectingFromSetup = false
             }
@@ -1359,7 +1447,11 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         BackHandler(backStep(settingsRoute != null, sessionId, projectKey) != BackStep.Exit) {
             when (backStep(settingsRoute != null, sessionId, projectKey)) {
-                BackStep.CloseSettings -> openSettings(settingsRoute?.let(::settingsParent))
+                BackStep.CloseSettings -> when {
+                    assistantSetup && settingsRoute == SettingsRoute.AssistantLocal -> leaveAssistantSettings(local = true)
+                    assistantSetup && settingsRoute == SettingsRoute.AssistantCloud -> leaveAssistantSettings(local = false)
+                    else -> openSettings(settingsRoute?.let(::settingsParent))
+                }
                 BackStep.CloseSession -> window.select(null)
                 BackStep.CloseProject -> {
                     window.selectProject(null)
@@ -1414,7 +1506,51 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            settingsRoute == SettingsRoute.PersonalUia && (startVisit == AssistantStartVisit.Choose ||
+                (startVisit == AssistantStartVisit.Server && !assistantSource)) -> {
+                fun setUp(preference: AssistantStartPreference, route: SettingsRoute) {
+                    writeAssistantStartPreference(this, preference)
+                    assistantSetup = true
+                    openSettings(route)
+                }
+                AssistantLandingScreen(
+                    status = assistantLandingStatus(
+                        startVisit, cloudState, readAutoConnect(this) && !readManualDisconnect(this),
+                    ),
+                    onSessions = { openSettings(null) },
+                    // Leads to the Local tab with its private chats. It opens no room by itself.
+                    onPrivateChats = if (BuildConfig.LOCAL_UIA) ({
+                        openSettings(null)
+                        window.select(null)
+                        window.selectProject(null)
+                        viewChosen = true
+                        viewLocal = true
+                        connectingLocalFromSetup = startLocalChatHost()
+                        homeMenuExpanded = true
+                    }) else null,
+                    onConnection = {
+                        // With a source already there, the setup would skip Connection and show the list again.
+                        if (!assistantSource && (startVisit == AssistantStartVisit.Choose ||
+                                landingSource == AssistantLandingSource.Revoked)
+                        ) assistantSetup = true
+                        openSettings(SettingsRoute.Connection)
+                    },
+                    onChooseServer = if (landingSource == AssistantLandingSource.Paired) ({
+                        setUp(AssistantStartPreference.Server, SettingsRoute.AssistantCloud)
+                    }) else null,
+                    onChoosePhone = if (BuildConfig.LOCAL_UIA) ({
+                        setUp(AssistantStartPreference.Phone, SettingsRoute.AssistantLocal)
+                    }) else null,
+                    onStartHome = {
+                        writeAssistantStartPreference(this, AssistantStartPreference.Home)
+                        openSettings(null)
+                    },
+                    onBack = { openSettings(null) },
+                )
+            }
             settingsRoute == SettingsRoute.PersonalUia -> {
+                // Shown once, the page stays when the connection drops. It holds open receipts and next messages.
+                LaunchedEffect(Unit) { if (startVisit == AssistantStartVisit.Server) startVisit = AssistantStartVisit.None }
                 SideEffect { preparePrivateWindow() }
                 val phone = localState.localPersonalUiaSource()
                 var review by remember(phone) { mutableStateOf<LocalUiaDraftReview?>(null) }
@@ -1454,6 +1590,21 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onOpenSettings = {
                         openSettings(if (personalUiaLocal) SettingsRoute.AssistantLocal else SettingsRoute.AssistantCloud)
                     },
+                    onOpenSession = open@{ id ->
+                        val current = cloud.state.value
+                        val profile = current.sessionSourceKey() ?: return@open false
+                        val valid = !personalUiaLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                            settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
+                            window.newChat == null && personalUiaSource(current) != null &&
+                            current.sessionSummariesGeneration == current.generation &&
+                            current.sessions.any { it.sessionId == id }
+                        if (!valid || !SessionIdPattern.matches(id) || !window.selectCloudSession(id, profile)) return@open false
+                        window.dodRoute = null
+                        viewChosen = true
+                        viewLocal = false
+                        openSettings(null)
+                        true
+                    },
                     onBack = { openSettings(null) },
                 )
                 review?.let { request ->
@@ -1483,6 +1634,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     diagnosticsConnection = connection,
                     diagnosticsLocal = viewLocal,
                     protectDiagnostics = ::preparePrivateWindow,
+                    endpointAuthorization = approvalAuthorization,
                     workspacePick = window.workspacePick,
                     chooseWorkspaceFile = { document ->
                         when (document) {
@@ -1576,7 +1728,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
             settingsRoute == SettingsRoute.AssistantLocal -> {
                 LocalAssistantSettingsScreen(
-                    onBack = { openSettings(SettingsRoute.Hub) },
+                    onBack = { leaveAssistantSettings(local = true) },
                     onManageUias = { openSettings(SettingsRoute.Uias) },
                     onOpenProviders = { openSettings(SettingsRoute.Providers) },
                     onOpenLocalModels = { openSettings(SettingsRoute.LocalModels) },
@@ -1585,7 +1737,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             settingsRoute == SettingsRoute.AssistantCloud -> {
                 CloudUiaSettingsScreen(
                     connection = cloud,
-                    onBack = { openSettings(SettingsRoute.Hub) },
+                    onBack = { leaveAssistantSettings(local = false) },
                     onOpenConnection = { openSettings(SettingsRoute.Connection) },
                     onProtect = ::preparePrivateWindow,
                 )
@@ -1705,6 +1857,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             showSetup && settingsRoute == null && cloudState.profile == null && !firstRunDone -> {
                 FirstRunScreen(
                     onConnect = { finishFirstRun(); openSettings(SettingsRoute.Connection) },
+                    onAssistant = { finishFirstRun(); assistantSetup = true; openSettings(SettingsRoute.Connection) },
                     onProviders = { finishFirstRun(); openSettings(SettingsRoute.Providers) },
                     onLocalModels = { finishFirstRun(); openSettings(SettingsRoute.LocalModels) },
                     onSkip = { finishFirstRun() },
@@ -2196,6 +2349,10 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val jobImport = PersonalUiaJobPicker()
     val personalDocument = PersonalDocumentPicker()
     val localUiaOpening = LocalUiaOpening()
+    /** The normal start that has not been decided yet. Never saved: a restored window does not land. */
+    var assistantStart by mutableStateOf<AssistantStartIntent?>(null)
+    /** An accepted link has set its target. Workspace then closes the page that would cover it. */
+    var linkOpened by mutableStateOf(false)
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
@@ -2574,11 +2731,14 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     /** Puts a refused message back as an ordinary unsent draft. Sending it again is always the user's tap. */
-    fun restoreSentImages(slot: ChatFileSlot, sent: SentImageMessage, error: String?, asked: Boolean): Boolean {
-        if (sentImages[slot] !== sent || firstMessage(slot) != null) return false
+    fun restoreSentImages(
+        slot: ChatFileSlot, sent: SentImageMessage, error: String?, asked: Boolean,
+        ledger: SentImageMessages = sentImages,
+    ): Boolean {
+        if (ledger[slot] !== sent || firstMessage(slot) != null) return false
         val restored = returnSentMessage(draft(slot), chatFiles[slot].isNotEmpty(), sent, error, asked) ?: return false
         drafts = drafts + (slot to restored)
-        sentImages.forget(slot)
+        ledger.forget(slot)
         return true
     }
 
@@ -2725,6 +2885,18 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         return submitPrepared(connection, slot, target.generation, head, image, target.scope)
     }
 
+    /** Moves the draft behind the running reply. The connection sends it, also without this window. */
+    fun queueFollowUp(connection: HarwConnection, slot: ChatFileSlot): FollowUpAdd {
+        val current = draft(slot)
+        if (current.sending || current.uncertain || current.attempt != null || current.rewindBefore != null ||
+            chatFiles[slot].isNotEmpty() || firstMessage(slot) != null || sessionId != slot.id ||
+            slot.owner != ChatFileOwner.of(connection.state.value)
+        ) return FollowUpAdd.NotReady
+        val added = connection.followUps.add(slot, current.text, current.images)
+        if (added == FollowUpAdd.Added) drafts = drafts - slot
+        return added
+    }
+
     private fun submitPrepared(
         connection: HarwConnection, fileSlot: ChatFileSlot, generation: Long, head: SessionCursor,
         transientCloudImage: uniffi.harw_mobile_ffi.PromptImage? = null,
@@ -2760,10 +2932,12 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
                 DraftResult.Accepted, is DraftResult.ExactAccepted -> {
                     if (attempt.images.isNotEmpty() && attempt.rewindBefore == null) {
                         // The draft's own images only, never the transient Cloud Library bytes.
-                        sentImages.remember(fileSlot, SentImageMessage(
+                        val sent = SentImageMessage(
                             attempt.text, current.text, current.images, attempt.images.size,
                             attempt.id, attempt.head, previousUserItem,
-                        ))
+                        )
+                        sentImages.remember(fileSlot, sent)
+                        connection.followUps.watchImages(fileSlot, sent)
                     }
                     chatFiles.clear(fileSlot)
                     drafts - fileSlot
@@ -2774,8 +2948,14 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
                             chatFiles.progress(fileSlot, file.id, ChatFilePhase.Ready)
                         }
                     }
+                    // The queue keeps an unknown delivery and leaves the composer free. It can hold
+                    // neither files, nor Library bytes, nor a rewrite.
+                    val moved = result.ambiguous && files.isEmpty() && transientCloudImage == null &&
+                        attempt.rewindBefore == null && connection.followUps.uncertain(fileSlot, FollowUp(
+                            attempt.id, attempt.text, current.images, FollowUpState.Uncertain, attempt.head, result.error,
+                        ))
                     val uncertain = latest.uncertain || result.ambiguous
-                    drafts + (fileSlot to latest.copy(
+                    if (moved) drafts - fileSlot else drafts + (fileSlot to latest.copy(
                         error = result.error,
                         uncertain = uncertain,
                         // Do not keep the transient Cloud Library bytes in an

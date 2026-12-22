@@ -4,7 +4,7 @@ import {
   fields, scopes, values, goalStates, taskStates, rights, safeText,
   type Change, type Current, type Management, type ManagementCommand, type Planning, type Proposal,
 } from "@/lib/assistantManagement";
-import { Contacts, ControlSummary, Schedules } from "./AutomationControls";
+import { AutomationRow, Automations, Contacts, ControlSummary, Schedules } from "./AutomationControls";
 import { ScheduleRow } from "./NotebookPanel";
 import { CodeForm } from "./CodeForm";
 import { MemoryPanel, SharedSummary } from "./MemoryPanel";
@@ -22,7 +22,9 @@ function ProposalDetails({ row }: { row: Proposal }) {
 
 function Summary({ view, change }: { view: Current; change: Change }) {
   if (view.status === "shared" || view.status === "shared_space") return <SharedSummary view={view} change={change} />;
-  if (view.status === "scheduling" || view.status === "outreach") return <ControlSummary view={view} change={change} />;
+  if (view.status === "scheduling" || view.status === "outreach" || view.status === "automation") {
+    return <ControlSummary view={view} change={change} />;
+  }
   if (change.kind === "learn" && view.status === "learning") {
     const row = view.rows.find(item => item.handle === change.proposal);
     return row && <><ProposalDetails row={row} /><p>{change.accept ? "Vorschlag übernehmen" : "Vorschlag ablehnen"}</p></>;
@@ -144,6 +146,7 @@ export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra
     {view && !("valid_ms" in view) && <p role="status">{notices[view.status]}
       {view.revision && " · Revision " + view.revision}{view.replay && " · Bereits ausgeführt"}</p>}
     {view && !("valid_ms" in view) && view.scheduled && <ScheduleRow row={view.scheduled} />}
+    {view && !("valid_ms" in view) && view.automation && <AutomationRow row={view.automation} />}
     {page && request ? <article>
       <h3>Änderung bestätigen</h3>
       <Summary view={page} change={request.change} />
@@ -171,6 +174,7 @@ export function ManagementPanel({ view, host, busy, pending, run, dismiss, extra
         </article>)}
       </>}
       {page?.status === "scheduling" && <Schedules view={page} busy={disabled} invoke={invoke} />}
+      {page?.status === "automation" && <Automations view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "outreach" && <Contacts key={page.checked_at} view={page} busy={disabled} invoke={invoke} />}
       {page?.status === "planning" && <PlanView view={page} busy={disabled} invoke={invoke} />}
       {(page?.status === "memory" || page?.status === "facts" || page?.status === "fact"

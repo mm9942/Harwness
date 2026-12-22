@@ -2,7 +2,8 @@
 //!
 //! Projekte sind Ordner unter `<projects_root>/<slug>`; der Projektschluessel ist der Slug.
 //! Sessions stammen aus den Metas des Transcript-Verzeichnisses des Hosts. Der Index
-//! schreibt nur beim Anlegen eines neuen Projektordners (`resolve_project`).
+//! schreibt nur beim Anlegen eines neuen Projektordners (`resolve_project`). Ohne
+//! Projektordner ([`FolderProfileIndex::sessions_only`]) schreibt er nie.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,10 @@ const NO_PROJECT_LABEL: &str = "Ohne Projekt";
 #[derive(Debug)]
 pub struct FolderProfileIndex {
     sessions_root: PathBuf,
-    projects_root: PathBuf,
+    /// `None` = dieser Host kennt keine Projekte.
+    projects_root: Option<PathBuf>,
+    /// Ohne Projekte der einzige Ordner, in dem eine Session laufen darf.
+    workspace: Option<PathBuf>,
 }
 
 impl FolderProfileIndex {
@@ -35,12 +39,24 @@ impl FolderProfileIndex {
     pub fn new(sessions_root: PathBuf, projects_root: PathBuf) -> Self {
         Self {
             sessions_root,
-            projects_root,
+            projects_root: Some(projects_root),
+            workspace: None,
+        }
+    }
+
+    /// Index nur ueber `sessions_root`: keine Projekte und kein neuer Ordner.
+    /// Eine Session, die einen Ordner nennt, laeuft nur in `workspace`.
+    #[must_use]
+    pub fn sessions_only(sessions_root: PathBuf, workspace: PathBuf) -> Self {
+        Self {
+            sessions_root,
+            projects_root: None,
+            workspace: Some(workspace),
         }
     }
 
     fn canonical_projects_root(&self) -> Option<PathBuf> {
-        std::fs::canonicalize(&self.projects_root).ok()
+        std::fs::canonicalize(self.projects_root.as_deref()?).ok()
     }
 
     fn rows(
@@ -316,8 +332,11 @@ impl ProfileIndex for FolderProfileIndex {
         if !is_safe_slug(project_key) {
             return Ok(None);
         }
+        let Some(root) = self.projects_root.as_deref() else {
+            return Ok(None);
+        };
         // Der Projektordner wird bei Bedarf angelegt (neues Projekt).
-        if std::fs::create_dir_all(&self.projects_root).is_err() {
+        if std::fs::create_dir_all(root).is_err() {
             return Ok(None);
         }
         let Some(parent) = self.canonical_projects_root() else {
@@ -348,7 +367,7 @@ impl ProfileIndex for FolderProfileIndex {
     }
 
     fn supports_existing_project_assignment(&self) -> bool {
-        true
+        self.projects_root.is_some()
     }
 
     fn resolve_existing_project(
@@ -395,9 +414,15 @@ impl ProfileIndex for FolderProfileIndex {
         else {
             return Ok(None);
         };
-        let (Ok(canonical), Some(root)) =
-            (std::fs::canonicalize(&dir), self.canonical_projects_root())
-        else {
+        let Ok(canonical) = std::fs::canonicalize(&dir) else {
+            return Ok(None);
+        };
+        if let Some(workspace) = self.workspace.as_deref() {
+            let pinned = canonical.is_dir()
+                && std::fs::canonicalize(workspace).is_ok_and(|workspace| workspace == canonical);
+            return Ok(pinned.then_some(canonical));
+        }
+        let Some(root) = self.canonical_projects_root() else {
             return Ok(None);
         };
         if canonical.is_dir() && canonical != root && canonical.starts_with(&root) {
@@ -480,6 +505,48 @@ mod tests {
             })?
             .rows;
         assert_eq!(system, rows);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_only_admits_the_pinned_workspace_and_creates_no_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let sessions = root.path().join("sessions");
+        let workspace = root.path().join("workspace");
+        let nested = workspace.join("nested");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::create_dir(&other)?;
+        let index = FolderProfileIndex::sessions_only(sessions.clone(), workspace.clone());
+
+        for (name, folder, admitted) in [
+            ("pinned", Some(&workspace), true),
+            ("nested", Some(&nested), false),
+            ("other", Some(&other), false),
+            ("unnamed", None, false),
+        ] {
+            let id = SessionId::from_str(name);
+            let folder = folder.map(PathBuf::as_path);
+            meta::set_project(&sessions, &id, folder, folder, None)?;
+            let expected = admitted
+                .then(|| std::fs::canonicalize(&workspace))
+                .transpose()?;
+            assert_eq!(index.workdir(&id)?, expected, "{name}");
+        }
+
+        assert!(index.resolve_project("demo")?.is_none());
+        assert!(index.resolve_existing_project("demo")?.is_none());
+        assert!(!index.supports_existing_project_assignment());
+        assert!(index.folders().is_empty());
+        let mut left = std::fs::read_dir(root.path())?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        left.sort();
+        assert_eq!(left, ["other", "sessions", "workspace"]);
+
+        std::fs::remove_dir_all(&workspace)?;
+        assert!(index.workdir(&SessionId::from_str("pinned"))?.is_none());
         Ok(())
     }
 }

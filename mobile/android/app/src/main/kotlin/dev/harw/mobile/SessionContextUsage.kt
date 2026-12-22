@@ -36,8 +36,41 @@ internal fun SessionContextUsage(context: MobileTurnContext?) {
         Text(stringResource(R.string.chat_context_title), style = MaterialTheme.typography.titleSmall)
         if (context == null) {
             ContextLine(stringResource(R.string.chat_context_unavailable))
+        } else {
+            ContextSummary(context, unknown)
         }
-        context?.round?.let { round ->
+    }
+}
+
+@Composable
+private fun ContextSummary(context: MobileTurnContext, unknown: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val percent = contextFillPercent(context)
+        Text(
+            percent?.let { stringResource(R.string.chat_budget_percent, it.toString()) }
+                ?: stringResource(R.string.chat_budget_fill_unknown),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        context.compaction?.let { compaction ->
+            ContextLine(stringResource(
+                R.string.chat_budget_last_compaction,
+                contextCounter(compaction.tokensBefore, unknown),
+                contextCounter(compaction.tokensAfter, unknown),
+            ))
+        }
+        var details by remember { mutableStateOf(false) }
+        TextButton(onClick = { details = !details }) {
+            Text(stringResource(if (details) R.string.chat_budget_hide_details else R.string.chat_budget_details))
+        }
+        if (details) ContextDetails(context, unknown)
+    }
+}
+
+/** Exact figures and the request breakdown, for people who want them. */
+@Composable
+private fun ContextDetails(context: MobileTurnContext, unknown: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        context.round?.let { round ->
             ContextLine(stringResource(
                 R.string.chat_context_window,
                 contextCounter(round.usedTokens, unknown),
@@ -90,7 +123,7 @@ internal fun SessionContextUsage(context: MobileTurnContext?) {
                     ?: ContextLine(stringResource(R.string.usage_inspector_unavailable))
             }
         }
-        context?.compaction?.let { compaction ->
+        context.compaction?.let { compaction ->
             ContextLine(stringResource(
                 R.string.chat_context_compaction,
                 compaction.itemsBefore.toString(),

@@ -15,6 +15,11 @@
 //! `definition.toml`. Aendern sie sich, wird diese Datei zuerst geschrieben und bei
 //! einem Fehler wiederhergestellt. Ein Chat bekommt sie als eigenen Abschnitt hinter
 //! dem Text aus `system.md`; dort steht er nie.
+//!
+//! Export und Import nutzen das Persona-Dokument des Hosts als einziges Dateiformat.
+//! Eine Datei enthaelt nur Name und beschreibende Persona-Angaben, nie Chats,
+//! Modelle, Werkzeuge, Lernregeln oder Rechte. Was fehlt, wird benannt. Ein Import
+//! ist nach einer Vorschau eine neue, inaktive UIA aus der lokalen Vorlage.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -194,6 +199,9 @@ pub struct LocalAssistantSetup {
     pub model: Option<String>,
     /// Canonical effort level; `None` = the provider's default.
     pub effort: Option<String>,
+    /// The active UIA is the built-in one of the phone.
+    #[uniffi(default = false)]
+    pub built_in: bool,
 }
 
 /// A model for the private chat of a UIA, with its real destination.
@@ -236,6 +244,99 @@ pub enum UiaEditError {
     #[error("an entry is too long or contains invalid characters")]
     Invalid,
     #[error("the UIA could not be read or saved")]
+    Storage,
+}
+
+/// One entry of a UIA in a change list, an export or an import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum UiaField {
+    Name,
+    Identity,
+    Personality,
+    UserName,
+    UserContext,
+    Gender,
+    Pronouns,
+    FormOfAddress,
+    Age,
+    Traits,
+    CommunicationStyle,
+    Interests,
+    Humor,
+    RelationshipStyle,
+    Language,
+    /// Learning proposals; the value is `on` or empty.
+    Learning,
+    // The form has no field for the following entries.
+    Reflection,
+    ByLanguage,
+    Initiative,
+    WorkingStyle,
+    Anniversary,
+}
+
+/// One entry an edit would change. Empty = standard text or not stated.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UiaFieldChange {
+    pub field: UiaField,
+    pub before: String,
+    pub after: String,
+}
+
+/// One entry of an imported file.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UiaFieldValue {
+    pub field: UiaField,
+    /// Empty = nothing that can be shown.
+    pub value: String,
+}
+
+/// The persona file of an own UIA.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UiaExport {
+    /// Suggested file name.
+    pub file_name: String,
+    pub text: String,
+    /// BLAKE3 of exactly `text`.
+    pub digest: String,
+    /// Stated entries of the UIA that are not in the file.
+    pub omitted: Vec<UiaField>,
+}
+
+/// What an import would create. Nothing is stored yet.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UiaImportPreview {
+    /// The name is empty if the file has none that can be used here.
+    pub setup: UiaSetup,
+    /// Pass back to [`UiaStore::import_uia`]; it binds the import to this text.
+    pub digest: String,
+    /// Entries that are taken over.
+    pub values: Vec<UiaFieldValue>,
+    /// Entries of the file that are not taken over.
+    pub omitted: Vec<UiaFieldValue>,
+}
+
+/// Why a UIA could not be exported or imported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum UiaTransferError {
+    #[error("this build cannot export or import a UIA")]
+    Unavailable,
+    #[error("the UIA does not exist or is not unique")]
+    Missing,
+    #[error("the UIA was not created with the setup form or inherits persona details")]
+    NotExportable,
+    #[error("the persona file is too large")]
+    TooLarge,
+    #[error("the file is no supported persona file or has unknown entries")]
+    Unsupported,
+    #[error("the persona has values that cannot be used here")]
+    Invalid,
+    #[error("the name is missing or cannot be used")]
+    InvalidName,
+    #[error("the content changed in the meantime")]
+    Changed,
+    /// Also returned when the profile has too many UIAs.
+    #[error("the file or the UIA could not be read or saved")]
     Storage,
 }
 
@@ -356,6 +457,44 @@ impl UiaStore {
         with_persona_preview(prompt, &clean).map_err(|_| UiaEditError::Invalid)
     }
 
+    /// The entries [`Self::update_uia`] would change, with the same refusals.
+    /// Writes nothing.
+    pub fn preview_uia_changes(
+        &self,
+        id: String,
+        revision: String,
+        setup: UiaSetup,
+    ) -> Result<Vec<UiaFieldChange>, UiaEditError> {
+        let clean = clean_setup(&setup).map_err(|_| UiaEditError::Invalid)?;
+        let _definitions = DEFINITION_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _system = SYSTEM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (current, _, _) = self.prepare_edit(&id, &revision, &clean)?;
+        let persona = match &clean.persona {
+            None => current.setup.persona.clone(),
+            Some(table) => Some(parse_persona_table(table).ok_or(UiaEditError::Invalid)?),
+        };
+        let after = UiaSetup {
+            name: clean.name,
+            identity: clean.identity,
+            personality: clean.personality,
+            user_name: clean.user_name,
+            user_context: clean.user_context,
+            persona,
+        };
+        Ok(setup_rows(&current.setup)
+            .into_iter()
+            .zip(setup_rows(&after))
+            .filter(|(before, after)| before != after)
+            .map(|((field, before), (_, after))| UiaFieldChange {
+                field,
+                before,
+                after,
+            })
+            .collect())
+    }
+
     /// Replaces the saved fields of an own UIA. Id, directory, chats and the
     /// active selection stay. Refuses when `revision` is no longer current.
     pub fn update_uia(
@@ -401,6 +540,53 @@ impl UiaStore {
             name: clean.name,
             active,
         })
+    }
+
+    /// The persona file of an own UIA. Reads only.
+    pub fn export_uia(&self, id: String) -> Result<UiaExport, UiaTransferError> {
+        let _definitions = DEFINITION_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _system = SYSTEM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load_editable(&id).map_err(|error| match error {
+            UiaEditError::Missing => UiaTransferError::Missing,
+            UiaEditError::NotEditable => UiaTransferError::NotExportable,
+            UiaEditError::Changed | UiaEditError::Invalid | UiaEditError::Storage => {
+                UiaTransferError::Storage
+            }
+        })?;
+        let (text, omitted) = export_document(&current)?;
+        Ok(UiaExport {
+            file_name: format!("{}.persona.toml", slug_of(&current.setup.name)),
+            digest: text_digest(&text),
+            text,
+            omitted,
+        })
+    }
+
+    /// What [`Self::import_uia`] would create from a persona file. The text is
+    /// data of any origin. Reads and writes nothing.
+    pub fn preview_uia_import(&self, text: String) -> Result<UiaImportPreview, UiaTransferError> {
+        import_document(&text)
+    }
+
+    /// Creates a new, inactive UIA with the local standard tools from exactly the
+    /// previewed `text`. `name` is the confirmed name.
+    pub fn import_uia(
+        &self,
+        text: String,
+        digest: String,
+        name: String,
+    ) -> Result<UiaProfile, UiaTransferError> {
+        if text_digest(&text) != digest {
+            return Err(UiaTransferError::Changed);
+        }
+        let mut setup = import_document(&text)?.setup;
+        setup.name = clean_name(&name).map_err(|_| UiaTransferError::InvalidName)?;
+        clean_setup(&setup).map_err(|_| UiaTransferError::Invalid)?;
+        // Takes DEFINITION_LOCK itself; never call it with the lock held.
+        self.create_uia(setup)
+            .map_err(|_| UiaTransferError::Storage)
     }
 
     /// Die UIA, mit der dieser Chat läuft; `None` = die aktive UIA des Profils.
@@ -501,12 +687,14 @@ impl UiaStore {
                 Some((name.clone(), usable))
             })
             .unwrap_or_default();
+        let built_in = choice.uia.as_deref() == Some(PHONE_UIA_ID);
         Ok(LocalAssistantSetup {
             uia_id: choice.uia,
             name,
             available,
             model: choice.model,
             effort: choice.effort.map(|effort| effort.to_string()),
+            built_in,
         })
     }
 
@@ -2462,6 +2650,66 @@ mod edit_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn changes_name_only_what_differs_and_write_nothing() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = UiaStore::new(root.path().to_string_lossy().into_owned())?;
+        let created = UiaSetup {
+            identity: "Ich bin Quinn.".into(),
+            user_name: "Mia".into(),
+            ..fields("Quinn")
+        };
+        let id = store.create_uia(created)?.id;
+        let dir = dir_of(&store, &id)?;
+        let before = files(&dir)?;
+        let saved = store.saved_uia_setup(id.clone())?;
+        let changes =
+            |setup| store.preview_uia_changes(id.clone(), saved.revision.clone(), setup);
+        assert_eq!(changes(saved.setup.clone()), Ok(Vec::new()));
+
+        let edited = UiaSetup {
+            identity: String::new(),
+            user_context: " Neuer Kontext ".into(),
+            ..saved.setup.clone()
+        };
+        let row = |field, before: &str, after: &str| UiaFieldChange {
+            field,
+            before: before.into(),
+            after: after.into(),
+        };
+        assert_eq!(
+            changes(UiaSetup {
+                name: "Robin".into(),
+                ..edited
+            }),
+            Ok(vec![
+                row(UiaField::Name, "Quinn", "Robin"),
+                row(UiaField::Identity, "Ich bin Quinn.", ""),
+                row(UiaField::UserContext, "", "Neuer Kontext"),
+            ])
+        );
+        assert_eq!(changes(fields("Ari\u{202e}")), Err(UiaEditError::Invalid));
+        assert_eq!(files(&dir)?, before);
+
+        store.update_uia(id.clone(), saved.revision.clone(), fields("Robin"))?;
+        assert_eq!(changes(fields("Ari")), Err(UiaEditError::Changed));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "local-host"))]
+    #[test]
+    fn a_build_without_the_host_neither_exports_nor_imports() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = UiaStore::new(root.path().to_string_lossy().into_owned())?;
+        let id = store.create_uia(fields("Quinn"))?.id;
+        assert_eq!(store.export_uia(id), Err(UiaTransferError::Unavailable));
+        assert_eq!(
+            store.preview_uia_import("version = 1\n".into()),
+            Err(UiaTransferError::Unavailable)
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2630,6 +2878,45 @@ mod persona_tests {
         assert_eq!(files(&dir)?.1, plain);
         let saved = store.saved_uia_setup(id)?;
         assert_eq!((saved.setup, saved.persona_editable), (setup(None), true));
+        Ok(())
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn changes_name_the_typed_entries_that_differ() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let id = store.create_uia(setup(Some(persona())))?.id;
+        let dir = dir_of(&store, &id)?;
+        let before = files(&dir)?;
+        let saved = store.saved_uia_setup(id.clone())?;
+        let changes = |persona| {
+            store.preview_uia_changes(id.clone(), saved.revision.clone(), setup(persona))
+        };
+        // Without a persona in the request the stored one stays.
+        assert_eq!(changes(None), Ok(Vec::new()));
+        assert_eq!(changes(Some(persona())), Ok(Vec::new()));
+
+        let changed = UiaPersonaSetup {
+            age: "34".into(),
+            timezone: String::new(),
+            traits: " ruhig ,neugierig".into(),
+            propose_learning: false,
+            ..persona()
+        };
+        let row = |field, before: &str, after: &str| UiaFieldChange {
+            field,
+            before: before.into(),
+            after: after.into(),
+        };
+        assert_eq!(
+            changes(Some(changed)),
+            Ok(vec![
+                row(UiaField::Age, "2000-02-29 (Europe/Berlin)", "34"),
+                row(UiaField::Learning, "on", ""),
+            ])
+        );
+        assert_eq!(files(&dir)?, before);
         Ok(())
     }
 
@@ -2901,6 +3188,340 @@ mod persona_tests {
     }
 }
 
+#[cfg(all(test, feature = "local-host"))]
+mod transfer_tests {
+    use super::*;
+    use std::fs;
+
+    use harw_local_host::ext::PersonaDocument;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn setup(persona: Option<UiaPersonaSetup>) -> UiaSetup {
+        UiaSetup {
+            name: "Quinn".into(),
+            identity: "Ich bin Quinn.\n\nIch mag\tSteine.".into(),
+            personality: "Geheimer Ton".into(),
+            user_name: "Mia".into(),
+            user_context: "Privater Kontext".into(),
+            persona,
+        }
+    }
+
+    fn persona() -> UiaPersonaSetup {
+        UiaPersonaSetup {
+            gender: "weiblich".into(),
+            pronouns: "sie, ihr".into(),
+            age: "2000-02-29".into(),
+            timezone: "Europe/Berlin".into(),
+            traits: "ruhig, neugierig".into(),
+            language: "auto".into(),
+            propose_learning: true,
+            ..Default::default()
+        }
+    }
+
+    fn open(root: &tempfile::TempDir) -> TestResult<Arc<UiaStore>> {
+        Ok(UiaStore::new(root.path().to_string_lossy().into_owned())?)
+    }
+
+    fn dir_of(store: &UiaStore, id: &str) -> TestResult<PathBuf> {
+        Ok(store
+            .scan()
+            .into_iter()
+            .find(|(_, existing, _)| existing == id)
+            .ok_or("missing test UIA")?
+            .0)
+    }
+
+    fn files(dir: &Path) -> TestResult<(String, String)> {
+        Ok((
+            fs::read_to_string(dir.join("definition.toml"))?,
+            fs::read_to_string(dir.join("system.md"))?,
+        ))
+    }
+
+    fn append(dir: &Path, extra: &str) -> TestResult {
+        let (definition, _) = files(dir)?;
+        fs::write(dir.join("definition.toml"), format!("{definition}{extra}"))?;
+        Ok(())
+    }
+
+    fn entry(field: UiaField, value: &str) -> UiaFieldValue {
+        UiaFieldValue {
+            field,
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn an_export_creates_a_new_inactive_uia_and_leaves_the_old_one() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let source = store.create_uia(setup(Some(persona())))?.id;
+        let dir = dir_of(&store, &source)?;
+        let before = files(&dir)?;
+        let export = store.export_uia(source.clone())?;
+        assert_eq!(export.file_name, "quinn.persona.toml");
+        assert_eq!(
+            export.omitted,
+            [
+                UiaField::Personality,
+                UiaField::UserContext,
+                UiaField::Learning
+            ]
+        );
+        for private in [
+            "Geheimer Ton",
+            "Privater Kontext",
+            "learning",
+            "evolution",
+            source.as_str(),
+        ] {
+            assert!(!export.text.contains(private), "{private}");
+        }
+
+        let preview = store.preview_uia_import(export.text.clone())?;
+        let expected = UiaSetup {
+            identity: "Ich bin Quinn. Ich mag Steine.".into(),
+            personality: String::new(),
+            user_context: String::new(),
+            ..setup(Some(UiaPersonaSetup {
+                propose_learning: false,
+                ..persona()
+            }))
+        };
+        assert_eq!(preview.setup, expected);
+        assert_eq!(preview.digest, export.digest);
+        assert!(preview.omitted.is_empty());
+        assert!(
+            preview
+                .values
+                .contains(&entry(UiaField::Age, "2000-02-29 (Europe/Berlin)"))
+        );
+        assert_eq!(store.list_uias()?.len(), 2);
+
+        let imported = store.import_uia(export.text, export.digest, "Robin".into())?;
+        assert_ne!(imported.id, source);
+        assert!(!imported.active);
+        assert_eq!(store.home.info()?.active_uia.as_deref(), Some(PHONE_UIA_ID));
+        let saved = store.saved_uia_setup(imported.id.clone())?;
+        assert!(saved.persona_editable);
+        assert_eq!(
+            saved.setup,
+            UiaSetup {
+                name: "Robin".into(),
+                ..expected
+            }
+        );
+        let tools = |id: &str| -> TestResult<Option<toml::Value>> {
+            let table: toml::Table = toml::from_str(&files(&dir_of(&store, id)?)?.0)?;
+            Ok(table.get("tools").cloned())
+        };
+        assert_eq!(tools(&imported.id)?, tools(PHONE_UIA_ID)?);
+        assert_eq!(files(&dir)?, before);
+        assert_eq!(store.list_uias()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_switched_off_learning_policy_is_no_omission() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let id = store
+            .create_uia(UiaSetup {
+                personality: String::new(),
+                user_context: String::new(),
+                ..setup(Some(UiaPersonaSetup {
+                    propose_learning: false,
+                    ..persona()
+                }))
+            })?
+            .id;
+        assert!(store.export_uia(id)?.omitted.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_previewed_text_is_imported() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let text = "name = \"Quinn\"\n";
+        let digest = store.preview_uia_import(text.into())?.digest;
+        for (text, digest) in [
+            ("name = \"Quinn\"\n\n", digest.as_str()),
+            (text, "0"),
+            (text, ""),
+        ] {
+            assert_eq!(
+                store.import_uia(text.into(), digest.into(), "Quinn".into()),
+                Err(UiaTransferError::Changed)
+            );
+        }
+        assert_eq!(store.list_uias()?.len(), 1);
+        store.import_uia(text.into(), digest, "Quinn".into())?;
+        assert_eq!(store.list_uias()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_entries_versions_and_sizes_are_refused() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        for (text, error) in [
+            (
+                "[tools]\nadmitted = [\"shell.exec\"]\n".to_owned(),
+                UiaTransferError::Unsupported,
+            ),
+            ("path = \"x\"\n".into(), UiaTransferError::Unsupported),
+            (
+                "[persona]\nscript = \"x\"\n".into(),
+                UiaTransferError::Unsupported,
+            ),
+            ("version = 2\n".into(), UiaTransferError::Unsupported),
+            (
+                format!("#{}", "a".repeat(PersonaDocument::MAX_BYTES)),
+                UiaTransferError::TooLarge,
+            ),
+            (
+                "[persona.identity.age]\nmode = \"birth-date\"\nbirth_date = \"2000-01-01\"\ntimezone = \"NoSuch/Place\"\n"
+                    .into(),
+                UiaTransferError::Invalid,
+            ),
+        ] {
+            assert_eq!(store.preview_uia_import(text.clone()), Err(error));
+            let digest = text_digest(&text);
+            assert_eq!(
+                store.import_uia(text, digest, "Quinn".into()),
+                Err(error)
+            );
+        }
+        assert_eq!(store.list_uias()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_form_cannot_show_is_named_and_not_imported() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let name = "Q".repeat(MAX_NAME_CHARS + 1);
+        let text = format!(
+            r#"name = "{name}"
+working_style = "careful"
+anniversary = "notify"
+
+[persona.identity]
+pronouns = ["sie, ihr"]
+
+[persona.identity.age]
+mode = "anchored"
+years = 30
+as_of_local_date = "2020-01-01"
+timezone = "Etc/UTC"
+
+[persona.personality]
+traits = ["calm", "kind"]
+
+[persona.interaction]
+initiative = "proactive"
+
+[persona.learning]
+enabled = true
+
+[persona.evolution]
+mode = "allowlisted-automatic"
+automatic_fields = ["interests"]
+
+[persona.by_language.de]
+pronouns = ["sie"]
+"#
+        );
+        let preview = store.preview_uia_import(text.clone())?;
+        assert!(preview.setup.name.is_empty());
+        assert_eq!(preview.values, [entry(UiaField::Traits, "calm, kind")]);
+        assert_eq!(
+            preview.omitted,
+            [
+                entry(UiaField::Name, &name),
+                entry(UiaField::Pronouns, "sie, ihr"),
+                entry(UiaField::Age, "30 (2020-01-01, Etc/UTC)"),
+                entry(UiaField::Learning, ""),
+                entry(UiaField::ByLanguage, "de"),
+                entry(UiaField::Initiative, "proactive"),
+                entry(UiaField::WorkingStyle, "careful"),
+                entry(UiaField::Anniversary, "notify"),
+            ]
+        );
+
+        assert_eq!(
+            store.import_uia(text.clone(), preview.digest.clone(), String::new()),
+            Err(UiaTransferError::InvalidName)
+        );
+        assert_eq!(store.list_uias()?.len(), 1);
+        let id = store.import_uia(text, preview.digest, "Robin".into())?.id;
+        let saved = store.saved_uia_setup(id.clone())?;
+        assert!(saved.persona_editable);
+        assert!(
+            saved
+                .setup
+                .persona
+                .is_some_and(|persona| !persona.propose_learning)
+        );
+        let (definition, _) = files(&dir_of(&store, &id)?)?;
+        assert!(definition.contains("mode = \"off\"") && !definition.contains("automatic"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_export_keeps_descriptive_values_the_form_cannot_show() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        let id = store.create_uia(setup(None))?.id;
+        let dir = dir_of(&store, &id)?;
+        append(
+            &dir,
+            "\n[persona.by_language.de]\npronouns = [\"sie\", \"ihr\"]\n",
+        )?;
+        let text = store.export_uia(id)?.text;
+        assert!(text.contains("[persona.by_language.de]"));
+
+        let patched = store.create_uia(setup(None))?.id;
+        append(
+            &dir_of(&store, &patched)?,
+            "\n[patch.persona.identity.gender]\nset = \"weiblich\"\n",
+        )?;
+        for (id, error) in [
+            (patched.as_str(), UiaTransferError::NotExportable),
+            (PHONE_UIA_ID, UiaTransferError::NotExportable),
+            ("harwness.agent.uia-none@1", UiaTransferError::Missing),
+        ] {
+            assert_eq!(store.export_uia(id.into()), Err(error));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_import_respects_the_profile_limit() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = open(&root)?;
+        for index in store.scan().len()..MAX_PROFILES {
+            let agent = store.agents_dir().join(format!("uia-z-{index}"));
+            fs::create_dir(&agent)?;
+            fs::write(
+                agent.join("definition.toml"),
+                render_definition(&format!("harwness.agent.uia-z-{index}@1"), "Extra")?,
+            )?;
+        }
+        let text = "name = \"Quinn\"\n";
+        assert_eq!(
+            store.import_uia(text.into(), text_digest(text), "Quinn".into()),
+            Err(UiaTransferError::Storage)
+        );
+        assert_eq!(store.list_uias()?.len(), MAX_PROFILES);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod model_tests {
     use super::*;
@@ -3061,6 +3682,7 @@ mod model_tests {
     fn local_assistant_keeps_the_stored_choice_when_its_definition_is_unusable() -> TestResult {
         let root = tempfile::tempdir()?;
         let store = open(&root)?;
+        assert!(store.local_assistant()?.built_in);
         let id = create(&store, "Quinn")?;
         store.set_uia_model(id.clone(), Some("api/one".into()), Some("max".into()), None)?;
         store.activate_uia(id.clone())?;
@@ -3070,6 +3692,7 @@ mod model_tests {
             available: true,
             model: Some("api/one".into()),
             effort: Some("max".into()),
+            built_in: false,
         };
         assert_eq!(store.local_assistant()?, expected);
         let unavailable = LocalAssistantSetup {
@@ -3810,6 +4433,355 @@ fn with_persona_preview(mut text: String, clean: &CleanSetup) -> Result<String, 
         text.push_str(&persona_toml(persona)?);
     }
     Ok(text)
+}
+
+/// All entries of the form, in the order of [`UiaField`].
+fn setup_rows(setup: &UiaSetup) -> Vec<(UiaField, String)> {
+    let persona = setup.persona.clone().unwrap_or_default();
+    let age = if persona.age.contains('-') {
+        format!("{} ({})", persona.age, persona.timezone)
+    } else {
+        persona.age
+    };
+    let learning = if persona.propose_learning { "on" } else { "" };
+    vec![
+        (UiaField::Name, setup.name.clone()),
+        (UiaField::Identity, setup.identity.clone()),
+        (UiaField::Personality, setup.personality.clone()),
+        (UiaField::UserName, setup.user_name.clone()),
+        (UiaField::UserContext, setup.user_context.clone()),
+        (UiaField::Gender, persona.gender),
+        (UiaField::Pronouns, persona.pronouns),
+        (UiaField::FormOfAddress, persona.form_of_address),
+        (UiaField::Age, age),
+        (UiaField::Traits, persona.traits),
+        (UiaField::CommunicationStyle, persona.communication_style),
+        (UiaField::Interests, persona.interests),
+        (UiaField::Humor, persona.humor),
+        (UiaField::RelationshipStyle, persona.relationship_style),
+        (UiaField::Language, persona.language),
+        (UiaField::Learning, learning.to_owned()),
+    ]
+}
+
+/// Binds an import to the text that was previewed.
+fn text_digest(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+#[cfg(feature = "local-host")]
+use transfer::{export_document, import_document};
+
+#[cfg(not(feature = "local-host"))]
+fn export_document(_current: &Editable) -> Result<(String, Vec<UiaField>), UiaTransferError> {
+    Err(UiaTransferError::Unavailable)
+}
+
+#[cfg(not(feature = "local-host"))]
+fn import_document(_text: &str) -> Result<UiaImportPreview, UiaTransferError> {
+    Err(UiaTransferError::Unavailable)
+}
+
+/// The form values as a persona document of the host, and back.
+#[cfg(feature = "local-host")]
+mod transfer {
+    use harw_local_host::ext::{
+        AnniversaryPreference, EvolutionMode, Initiative, LeapDay, PersonaAge, PersonaDocument,
+        PersonaDocumentError, PersonaIdentity, PersonaInteraction, PersonaSections,
+    };
+
+    use super::*;
+
+    fn refused(error: PersonaDocumentError) -> UiaTransferError {
+        match error {
+            PersonaDocumentError::TooLarge => UiaTransferError::TooLarge,
+            PersonaDocumentError::Unsupported => UiaTransferError::Unsupported,
+            PersonaDocumentError::Invalid(_) => UiaTransferError::Invalid,
+        }
+    }
+
+    /// Removes the learning rules, which never travel, and names those that
+    /// permit something. Reflection is only valid together with evolution.
+    fn take_policy(persona: &mut PersonaSections) -> Vec<UiaField> {
+        let learning = persona.learning.take().unwrap_or_default();
+        let evolution = persona.evolution.take().unwrap_or_default();
+        let reflection = std::mem::take(&mut persona.reflection);
+        let permitted = [
+            learning.enabled,
+            learning.learn_preferences,
+            learning.develop_interests,
+            learning.propose_personality_updates,
+        ]
+        .contains(&Some(true));
+        let mut taken = Vec::new();
+        if permitted || evolution.mode != EvolutionMode::Off {
+            taken.push(UiaField::Learning);
+        }
+        if !reflection.is_empty() {
+            taken.push(UiaField::Reflection);
+        }
+        taken
+    }
+
+    /// The document allows no control character, but the form allows line breaks.
+    fn single_line(text: &str) -> String {
+        if text.chars().any(char::is_control) {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn storable(persona: PersonaSections) -> bool {
+        PersonaDocument {
+            persona,
+            ..Default::default()
+        }
+        .to_toml()
+        .is_ok()
+    }
+
+    /// File text and the stated entries that are not part of it.
+    pub(super) fn export_document(
+        current: &Editable,
+    ) -> Result<(String, Vec<UiaField>), UiaTransferError> {
+        // The inherited values are not known here.
+        if persona_value(&current.definition, "patch", "persona").is_some() {
+            return Err(UiaTransferError::NotExportable);
+        }
+        let mut persona = match current.definition.get("persona") {
+            Some(value) => value
+                .clone()
+                .try_into::<PersonaSections>()
+                .map_err(|_| UiaTransferError::Invalid)?,
+            None => PersonaSections::default(),
+        };
+        let policy = take_policy(&mut persona);
+        let setup = &current.setup;
+        let mut omitted = Vec::new();
+
+        // A typed self-description already replaces the text of the form.
+        let typed = persona
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.self_description.is_some());
+        if !setup.identity.is_empty() && !typed {
+            let text = Some(single_line(&setup.identity));
+            let only = PersonaSections {
+                identity: Some(PersonaIdentity {
+                    self_description: text.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            if storable(only) {
+                persona.identity.get_or_insert_default().self_description = text;
+            } else {
+                omitted.push(UiaField::Identity);
+            }
+        }
+        if !setup.personality.is_empty() {
+            omitted.push(UiaField::Personality);
+        }
+        let typed = persona
+            .interaction
+            .as_ref()
+            .and_then(|interaction| interaction.user_form_of_address.as_deref());
+        if !setup.user_name.is_empty() && typed != Some(setup.user_name.as_str()) {
+            let text = Some(single_line(&setup.user_name));
+            let only = PersonaSections {
+                interaction: Some(PersonaInteraction {
+                    user_form_of_address: text.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            if typed.is_none() && storable(only) {
+                persona
+                    .interaction
+                    .get_or_insert_default()
+                    .user_form_of_address = text;
+            } else {
+                omitted.push(UiaField::UserName);
+            }
+        }
+        if !setup.user_context.is_empty() {
+            omitted.push(UiaField::UserContext);
+        }
+        omitted.extend(policy);
+
+        let document = PersonaDocument {
+            name: Some(setup.name.clone()),
+            persona,
+            ..Default::default()
+        };
+        let text = document.to_toml().map_err(|error| match error {
+            PersonaDocumentError::TooLarge => UiaTransferError::TooLarge,
+            PersonaDocumentError::Unsupported | PersonaDocumentError::Invalid(_) => {
+                UiaTransferError::Invalid
+            }
+        })?;
+        Ok((text, omitted))
+    }
+
+    #[derive(Default)]
+    struct Omitted(Vec<UiaFieldValue>);
+
+    impl Omitted {
+        fn push(&mut self, field: UiaField, value: impl Into<String>) {
+            self.0.push(UiaFieldValue {
+                field,
+                value: value.into(),
+            });
+        }
+
+        /// Takes a text that fits the field of the form.
+        fn text(&mut self, field: UiaField, value: Option<String>, limit: usize) -> String {
+            match value {
+                Some(value) if value.chars().count() > limit => {
+                    self.push(field, value);
+                    String::new()
+                }
+                value => value.unwrap_or_default(),
+            }
+        }
+
+        /// Takes a list that the comma separated field of the form can state.
+        fn list(&mut self, field: UiaField, values: Vec<String>) -> String {
+            if values.is_empty() {
+                return String::new();
+            }
+            let joined = values.join(", ");
+            if joined.split(',').map(str::trim).eq(&values) {
+                return joined;
+            }
+            self.push(field, values.join("; "));
+            String::new()
+        }
+
+        /// Age and timezone fields of the form.
+        fn age(&mut self, age: Option<PersonaAge>) -> (String, String) {
+            let value = match age {
+                None | Some(PersonaAge::Unspecified {}) => return Default::default(),
+                Some(PersonaAge::Fixed { years }) => return (years.to_string(), String::new()),
+                Some(PersonaAge::BirthDate {
+                    birth_date,
+                    timezone,
+                    leap_day,
+                }) => {
+                    let date = birth_date.to_string();
+                    // The form always observes a leap day on February 28.
+                    if leap_day == LeapDay::default() || !date.ends_with("-02-29") {
+                        return (date, timezone);
+                    }
+                    format!("{date} ({timezone}; 02-29 → 03-01)")
+                }
+                Some(PersonaAge::Anchored {
+                    years,
+                    as_of_local_date,
+                    timezone,
+                    ..
+                }) => format!("{years} ({as_of_local_date}, {timezone})"),
+            };
+            self.push(UiaField::Age, value);
+            Default::default()
+        }
+    }
+
+    /// Takes only what the form can show, so that the new UIA stays editable.
+    pub(super) fn import_document(text: &str) -> Result<UiaImportPreview, UiaTransferError> {
+        let document = PersonaDocument::parse(text).map_err(refused)?;
+        let mut sections = document.persona;
+        let policy = take_policy(&mut sections);
+        let identity = sections.identity.unwrap_or_default();
+        let personality = sections.personality.unwrap_or_default();
+        let interaction = sections.interaction.unwrap_or_default();
+        let mut omitted = Omitted::default();
+
+        let name = document.name.unwrap_or_default();
+        let name = match clean_name(&name) {
+            Ok(name) => name,
+            Err(_) => {
+                if !name.is_empty() {
+                    omitted.push(UiaField::Name, name);
+                }
+                String::new()
+            }
+        };
+        let self_description = omitted.text(
+            UiaField::Identity,
+            identity.self_description,
+            MAX_IDENTITY_CHARS,
+        );
+        let user_name = omitted.text(
+            UiaField::UserName,
+            interaction.user_form_of_address,
+            MAX_USER_NAME_CHARS,
+        );
+        let pronouns = omitted.list(UiaField::Pronouns, identity.pronouns);
+        let (age, timezone) = omitted.age(identity.age);
+        let persona = UiaPersonaSetup {
+            gender: identity.gender.unwrap_or_default(),
+            pronouns,
+            form_of_address: identity.form_of_address.unwrap_or_default(),
+            age,
+            timezone,
+            traits: omitted.list(UiaField::Traits, personality.traits),
+            communication_style: personality.communication_style.unwrap_or_default(),
+            interests: omitted.list(UiaField::Interests, personality.interests),
+            humor: personality.humor.unwrap_or_default(),
+            relationship_style: interaction.relationship_style.unwrap_or_default(),
+            language: interaction.language.unwrap_or_default(),
+            // A file never permits learning here.
+            propose_learning: false,
+        };
+        for field in policy {
+            omitted.push(field, "");
+        }
+        if !sections.by_language.is_empty() {
+            let tags: Vec<String> = sections.by_language.into_keys().collect();
+            omitted.push(UiaField::ByLanguage, tags.join(", "));
+        }
+        if let Some(initiative) = interaction.initiative {
+            let value = match initiative {
+                Initiative::Reactive => "reactive",
+                Initiative::Proactive => "proactive",
+            };
+            omitted.push(UiaField::Initiative, value);
+        }
+        if let Some(style) = document.working_style {
+            omitted.push(UiaField::WorkingStyle, style);
+        }
+        if let Some(anniversary) = document.anniversary {
+            let value = match anniversary {
+                AnniversaryPreference::Off => "off",
+                AnniversaryPreference::Notify => "notify",
+            };
+            omitted.push(UiaField::Anniversary, value);
+        }
+        if persona_problem(&persona, "Harw").is_some() {
+            return Err(UiaTransferError::Invalid);
+        }
+        let setup = UiaSetup {
+            name,
+            identity: self_description,
+            personality: String::new(),
+            user_name,
+            user_context: String::new(),
+            persona: (persona != UiaPersonaSetup::default()).then_some(persona),
+        };
+        let values = setup_rows(&setup)
+            .into_iter()
+            .filter(|(field, value)| *field != UiaField::Learning && !value.is_empty())
+            .map(|(field, value)| UiaFieldValue { field, value })
+            .collect();
+        Ok(UiaImportPreview {
+            setup,
+            digest: text_digest(text),
+            values,
+            omitted: omitted.0,
+        })
+    }
 }
 
 /// Kleinbuchstaben, Ziffern und `-`; Umlaute werden transliteriert.

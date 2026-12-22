@@ -1,17 +1,17 @@
 //! Foreground compose for an explicitly mounted personal UIA.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harw_context::SectionName;
 use harw_core::cancel::{CancelReason, CancelToken};
-use harw_core::compaction::estimate_history_tokens;
+use harw_core::compaction::{estimate_history_bytes, is_pinned_summary};
 use harw_core::state_store::{StateStoreError, StateStoreResult};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
 use harw_core::{
     AgentSession, AutoCompactPolicy, CompactDecision, ConversationHistory, CoreError, CoreResult,
     ModelError, ModelFuture, ModelProvider, ModelRequest, ModelStreamEvent, SessionActivation,
-    StateStore, StreamSink, ToolProfile, compact_for_budget_cancellable,
+    StateStore, StreamSink, TokenCalibration, ToolProfile, compact_for_budget_cancellable,
 };
 use harw_extension_api::{ExtFuture, ExtensionRegistryBuilder};
 use harw_protocol::items::{ContentPart, TurnItem};
@@ -141,6 +141,16 @@ type DisclosureCommit = (PersonalRecallCommitGate, jiff::Timestamp);
 type SendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Opens the receiver of one provisional reply.
 type OpenReply = Arc<dyn Fn(SendCheck) -> StreamSink + Send + Sync>;
+/// Reads the kept summary of the conversation, if there is a usable one.
+type LoadCheckpoint = Arc<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+/// Replaces the kept summary. Returns whether it is stored.
+type SaveCheckpoint = Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>;
+
+/// Revision of the stored summary form. Another one is never read.
+const CHECKPOINT_FORMAT: u8 = 1;
+/// Bounds the extra model calls before one reply. A longer backlog continues
+/// at the next message.
+const MAX_SUMMARIES_PER_TURN: usize = 4;
 
 /// One private driver for the canonical personal transcript.
 pub struct PersonalUiaComposer {
@@ -158,19 +168,52 @@ pub struct PersonalUiaComposer {
     next_name: Option<String>,
     /// Consumed like the name, so no receiver reaches a later turn.
     next_reply: Option<OpenReply>,
-    policy: AutoCompactPolicy,
-    checkpoint: Option<PersonalCheckpoint>,
+    view: PersonalView,
 }
 
-/// Private memory of this composer, never stored, logged or exposed: the
-/// compacted form of the first `covered` items of the canonical transcript.
+/// What the model sees of the canonical transcript.
+struct PersonalView {
+    policy: AutoCompactPolicy,
+    /// The history budget of the session before any narrowing.
+    history_bytes: usize,
+    checkpoint: Option<PersonalCheckpoint>,
+    durable: OnceLock<(LoadCheckpoint, SaveCheckpoint)>,
+}
+
+/// The compacted form of the first `covered` items of the canonical
+/// transcript. This is private conversation content: it leaves the composer
+/// only through [`PersonalUiaComposer::keep_checkpoints`] and is never logged.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersonalCheckpoint {
+    format: u8,
     covered: usize,
     digest: ContentDigest,
     items: Vec<TurnItem>,
 }
 
 impl PersonalCheckpoint {
+    /// `body` stands for the first `covered` items of `full`. Its recent
+    /// messages that are still verbatim stay in the transcript only.
+    fn of(mut body: Vec<TurnItem>, full: &[TurnItem], mut covered: usize) -> Option<Self> {
+        while let Some(before) = covered.checked_sub(1)
+            && let (Some(last), Some(original)) = (body.last(), full.get(before))
+            && same_item(last, original)
+        {
+            body.pop();
+            covered = before;
+        }
+        if body.is_empty() || covered == 0 {
+            return None;
+        }
+        Some(Self {
+            format: CHECKPOINT_FORMAT,
+            covered,
+            digest: covered_digest(full.get(..covered)?)?,
+            items: body,
+        })
+    }
+
     /// The compacted items and everything after them. `None` if the covered
     /// part of `full` is no longer the one that was compacted.
     fn view(&self, full: &[TurnItem]) -> Option<ConversationHistory> {
@@ -184,6 +227,15 @@ impl PersonalCheckpoint {
 /// Digest over the IDs and contents of transcript items.
 fn covered_digest(items: &[TurnItem]) -> Option<ContentDigest> {
     Some(ContentDigest::of(&serde_json::to_vec(items).ok()?))
+}
+
+/// Items have no equality of their own, so their stored form decides.
+fn same_item(one: &TurnItem, other: &TurnItem) -> bool {
+    one.id() == other.id()
+        && matches!(
+            (serde_json::to_vec(one), serde_json::to_vec(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
 }
 
 /// Explicit context projections for one personal turn. A persona disclosure
@@ -304,6 +356,7 @@ impl RuntimeAssembly {
             ..self.turn_limits.to_core()
         });
         session.set_max_output_tokens(Some(limits.output_reserve_tokens()));
+        let history_bytes = session.context_budget().max_history_bytes;
         // Check the existing Core ceiling/activation contract before taking the
         // single root slot. This starts no turn and consumes no host grant.
         TurnControl::new()
@@ -346,8 +399,12 @@ impl RuntimeAssembly {
             installed_name,
             next_name: None,
             next_reply: None,
-            policy,
-            checkpoint: None,
+            view: PersonalView {
+                policy,
+                history_bytes,
+                checkpoint: None,
+                durable: OnceLock::new(),
+            },
         })
     }
 }
@@ -451,6 +508,14 @@ impl PersonalUiaComposer {
     /// value, also with `None`.
     pub fn stream_next_turn(&mut self, open: Option<OpenReply>) {
         self.next_reply = open;
+    }
+
+    /// Keep the summary of a long conversation beyond this process. Both calls
+    /// may block and run off the async executor. Only the first registration
+    /// counts. The stored value is private conversation content.
+    pub fn keep_checkpoints(&self, load: LoadCheckpoint, save: SaveCheckpoint) {
+        // A later registration names the same place, so it is dropped.
+        let _ = self.view.durable.set((load, save));
     }
 
     /// Prepare explicit Owner-approved persona data for one exact foreground
@@ -754,16 +819,10 @@ impl PersonalUiaComposer {
                 "personal message ID already exists in this transcript".to_owned(),
             ));
         }
-        if let Some(reason) = compact_view(
-            &mut self.session,
-            &mut self.checkpoint,
-            self.policy,
-            &model,
-            &full,
-            &message.text,
-            &cancel,
-        )
-        .await?
+        if let Some(reason) = self
+            .view
+            .prepare(&mut self.session, &model, &full, &message.text, &cancel)
+            .await?
         {
             // `run_turn` stores the user message first. A stop before it
             // leaves the transcript as it was.
@@ -775,7 +834,7 @@ impl PersonalUiaComposer {
             message_digest,
             lease: lease.as_ref(),
             disclosure_commit_gate,
-            view: self.checkpoint.as_ref(),
+            view: self.view.checkpoint.as_ref(),
         };
         run_turn(
             &mut self.session,
@@ -787,83 +846,218 @@ impl PersonalUiaComposer {
     }
 }
 
-/// Compact what the model will see of an overlong transcript. The stored
-/// transcript is never changed. Returns the reason of a stop during this step.
-///
-/// # Errors
-/// Rejects an admission that ended meanwhile. A failed summary is no error,
-/// the turn then continues with the history as it was.
-async fn compact_view(
-    session: &mut AgentSession,
-    checkpoint: &mut Option<PersonalCheckpoint>,
-    policy: AutoCompactPolicy,
-    model: &AdmittedModel<'_>,
-    full: &ConversationHistory,
-    text: &str,
-    cancel: &CancelToken,
-) -> CoreResult<Option<CancelReason>> {
-    let above_threshold = |session: &AgentSession| {
-        let tokens = estimate_history_tokens(session.history(), session.token_calibration());
-        policy.decide(tokens, false).should_compact()
-    };
-    let known = checkpoint
-        .as_ref()
-        .and_then(|saved| saved.view(full.items()));
-    let mut view = if let Some(view) = known {
-        view
-    } else {
-        *checkpoint = None;
-        full.clone()
-    };
-    session.set_auto_compact(Some(policy));
-    // Compaction never touches the current turn. The new message starts it,
-    // under a temporary ID that leaves this function with no checkpoint.
-    let temporary = view.push_user_text(text);
-    *session.history_mut() = view;
-    if !above_threshold(session) {
-        return Ok(None);
-    }
-    let outcome = compact_for_budget_cancellable(
-        session,
-        model,
-        policy.regular_target_tokens(),
-        0,
-        Some(CompactDecision::BudgetExceeded),
-        cancel,
-    )
-    .await;
-    let compacted = match outcome {
-        Err(CoreError::Model(ModelError::Cancelled)) => {
-            return Ok(Some(cancel.reason().unwrap_or(CancelReason::User)));
+impl PersonalView {
+    /// Compact what the model will see of an overlong transcript. The stored
+    /// transcript is never changed. Returns the reason of a stop during this
+    /// step. Every finished summary stays, also after a later stop.
+    ///
+    /// # Errors
+    /// Rejects an admission that ended meanwhile. A failed summary is no error,
+    /// the turn then continues with the recent part of the history.
+    async fn prepare(
+        &mut self,
+        session: &mut AgentSession,
+        model: &AdmittedModel<'_>,
+        full: &ConversationHistory,
+        text: &str,
+        cancel: &CancelToken,
+    ) -> CoreResult<Option<CancelReason>> {
+        let policy = self.policy;
+        session.set_auto_compact(Some(policy));
+        // Undo the narrowing of an earlier turn.
+        session.set_configured_max_history_bytes(Some(self.history_bytes));
+        let calibration = *session.token_calibration();
+        let over = |items: &[TurnItem]| {
+            let tokens = calibration.bytes_to_tokens(estimate_history_bytes(items));
+            policy.decide(tokens, false).should_compact()
+        };
+
+        let known = self
+            .checkpoint
+            .as_ref()
+            .and_then(|saved| saved.view(full.items()));
+        if known.is_none() {
+            self.checkpoint = None;
         }
-        Ok(outcome) if !outcome.no_op => match session.history().items().split_last() {
-            Some((last, items)) if last.id() == &temporary => {
-                covered_digest(full.items()).map(|digest| PersonalCheckpoint {
-                    covered: full.len(),
-                    digest,
-                    items: items.to_vec(),
-                })
+        // Compaction never touches the current turn. The new message starts it,
+        // under a temporary ID that leaves this function with no checkpoint.
+        let mut view = known.unwrap_or_else(|| full.clone());
+        let mut temporary = view.push_user_text(text);
+        // A transcript that fits is sent in full and needs no kept summary.
+        if self.checkpoint.is_none() && over(view.items()) {
+            let restored = self.restore(full.items()).await;
+            if let Some((saved, restored)) = restored {
+                self.checkpoint = Some(saved);
+                view = restored;
+                temporary = view.push_user_text(text);
             }
-            _ => None,
-        },
-        _ => None,
-    };
-    // Core turns a refused summary call into a no-op, so an admission that
-    // ended during the call has to end the turn here.
-    model.lease.revalidate().await.map_err(|_| unavailable())?;
-    if compacted.is_some() {
-        *checkpoint = compacted;
+        }
+
+        for _ in 0..MAX_SUMMARIES_PER_TURN {
+            let items = view.items();
+            if !over(items) {
+                break;
+            }
+            let end = fold_end(items, &policy, &calibration).unwrap_or(items.len());
+            let Some((head, tail)) = items.split_at_checked(end) else {
+                break;
+            };
+            *session.history_mut() = ConversationHistory::from_items(head.to_vec());
+            let outcome = compact_for_budget_cancellable(
+                session,
+                model,
+                policy.regular_target_tokens(),
+                0,
+                Some(CompactDecision::BudgetExceeded),
+                cancel,
+            )
+            .await;
+            let summarized = match outcome {
+                Err(CoreError::Model(ModelError::Cancelled)) => {
+                    return Ok(Some(cancel.reason().unwrap_or(CancelReason::User)));
+                }
+                Ok(outcome) => outcome.summarized,
+                Err(_) => false,
+            };
+            // Core turns a refused summary call into a no-op, so an admission
+            // that ended during the call has to end the turn here, before
+            // anything is kept or stored.
+            model.lease.revalidate().await.map_err(|_| unavailable())?;
+            let folded = summarized
+                .then(|| self.folded(session.history().items(), tail, full.items(), &temporary))
+                .flatten();
+            // A failed step is not repeated in this turn.
+            let failed = folded.is_none();
+            if let Some((checkpoint, next)) = folded {
+                self.save(&checkpoint).await;
+                self.checkpoint = Some(checkpoint);
+                view = next;
+            }
+            if let Some(reason) = cancel.reason() {
+                return Ok(Some(reason));
+            }
+            if failed {
+                break;
+            }
+        }
+
+        if over(view.items()) {
+            // With a policy the turn loop refuses a request that exceeds the
+            // window by its own estimate, so the provider decides instead. This
+            // one request keeps the pinned summary, the new message and the
+            // newest turns that fit. Transcript and checkpoint stay complete,
+            // and the next message continues from the last checkpoint.
+            session.set_auto_compact(None);
+            let available =
+                (policy.available_input_tokens() as f64 * calibration.bytes_per_token()) as usize;
+            session.set_configured_max_history_bytes(Some(self.history_bytes.min(available)));
+        }
+        Ok(None)
     }
-    if let Some(reason) = cancel.reason() {
-        return Ok(Some(reason));
+
+    /// Join one finished summary step with the untouched `tail`, whose last
+    /// item is the new message unless the step already contained it.
+    fn folded(
+        &self,
+        compacted: &[TurnItem],
+        tail: &[TurnItem],
+        full: &[TurnItem],
+        temporary: &ItemId,
+    ) -> Option<(PersonalCheckpoint, ConversationHistory)> {
+        let next: Vec<_> = compacted.iter().chain(tail).cloned().collect();
+        let (last, items) = next.split_last()?;
+        if last.id() != temporary {
+            return None;
+        }
+        let later = tail.len().saturating_sub(1);
+        let covered = full.len().checked_sub(later)?;
+        if self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|previous| covered < previous.covered)
+        {
+            return None;
+        }
+        let body = items.get(..items.len().checked_sub(later)?)?.to_vec();
+        let checkpoint = PersonalCheckpoint::of(body, full, covered)?;
+        Some((checkpoint, ConversationHistory::from_items(next)))
     }
-    if above_threshold(session) {
-        // With a policy the turn loop refuses a request that exceeds the
-        // window by its own estimate. After a failed compaction the provider
-        // decides instead. The next message sets the policy again.
-        session.set_auto_compact(None);
+
+    /// The kept summary with its view, if it belongs to exactly this
+    /// transcript. A missing, damaged or foreign one is ignored.
+    async fn restore(
+        &self,
+        full: &[TurnItem],
+    ) -> Option<(PersonalCheckpoint, ConversationHistory)> {
+        let load = Arc::clone(&self.durable.get()?.0);
+        let value = tokio::task::spawn_blocking(move || load()).await.ok()??;
+        let saved: PersonalCheckpoint = serde_json::from_value(value).ok()?;
+        if saved.format != CHECKPOINT_FORMAT || !saved.items.first().is_some_and(is_pinned_summary)
+        {
+            return None;
+        }
+        let view = saved.view(full)?;
+        Some((saved, view))
     }
-    Ok(None)
+
+    /// Without a durable copy the summary holds until this process ends, and
+    /// is only made again afterwards.
+    async fn save(&self, checkpoint: &PersonalCheckpoint) {
+        let Some((_, save)) = self.durable.get() else {
+            return;
+        };
+        let save = Arc::clone(save);
+        let saved = match serde_json::to_value(checkpoint) {
+            Ok(value) => tokio::task::spawn_blocking(move || save(value))
+                .await
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if !saved {
+            tracing::warn!("a personal conversation summary could not be stored");
+        }
+    }
+}
+
+/// Where one summary call stops, so that its input is not cut. `None` leaves
+/// everything to one call.
+///
+/// The end is always before a user message, so a question is never separated
+/// from its answer. Core never summarises the last turn of its input and may
+/// keep recent ones that fit the target. At least two turns with more new text
+/// than the target therefore always leave something to summarise. A single turn
+/// longer than the window is still shortened by core's own rule. Normal growth
+/// needs exactly one call.
+fn fold_end(
+    items: &[TurnItem],
+    policy: &AutoCompactPolicy,
+    calibration: &TokenCalibration,
+) -> Option<usize> {
+    let limit = policy.effective_compact_threshold_tokens();
+    let target = policy.regular_target_tokens();
+    let (mut bytes, mut pinned) = (0_u64, 0_u64);
+    let (mut turns, mut end) = (0_usize, None);
+    for (index, item) in items.iter().enumerate() {
+        if matches!(item, TurnItem::UserMessage(_)) {
+            let new = calibration.bytes_to_tokens(bytes.saturating_sub(pinned));
+            if turns >= 2 && new > target {
+                let within = calibration.bytes_to_tokens(bytes) <= limit;
+                if within || end.is_none() {
+                    end = Some(index);
+                }
+                if !within {
+                    break;
+                }
+            }
+            turns += 1;
+        }
+        let size = estimate_history_bytes(std::slice::from_ref(item));
+        bytes = bytes.saturating_add(size);
+        if is_pinned_summary(item) {
+            pinned = pinned.saturating_add(size);
+        }
+    }
+    end
 }
 
 struct AdmittedState<'a> {
@@ -1115,7 +1309,7 @@ fn only_direct_xai_foreground_replies_omit_the_output_limit() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use harw_core::ModelResponse;
@@ -1145,6 +1339,8 @@ mod tests {
         Answer,
         Fail,
         Hold,
+        /// Answers the first summary and holds every later one.
+        HoldLater,
     }
 
     struct Call {
@@ -1199,12 +1395,14 @@ mod tests {
                     return Ok(ModelResponse::text(REPLY));
                 }
                 let on_summary = *lock(&self.on_summary);
+                let first = self.compactions().iter().filter(|call| **call).count() == 1;
                 match on_summary {
                     OnSummary::Answer => {}
+                    OnSummary::HoldLater if first => {}
                     OnSummary::Fail => {
                         return Err(ModelError::RequestFailed("fixture failure".to_owned()));
                     }
-                    OnSummary::Hold => {
+                    OnSummary::Hold | OnSummary::HoldLater => {
                         self.started.notify_one();
                         self.release.notified().await;
                     }
@@ -1221,9 +1419,18 @@ mod tests {
     }
 
     impl Transcript {
-        fn long() -> Self {
+        fn with_turns(count: usize) -> Self {
+            let transcript = Self {
+                rows: Arc::default(),
+                live: Arc::new(AtomicBool::new(true)),
+            };
+            transcript.add_turns(0..count);
+            transcript
+        }
+
+        fn add_turns(&self, numbers: std::ops::Range<usize>) {
             let mut history = ConversationHistory::new();
-            for n in 0..TURNS {
+            for n in numbers {
                 history.push_user_text(format!(
                     "Question number {n} about the garden and the plants that grow in it."
                 ));
@@ -1232,10 +1439,7 @@ mod tests {
                     None,
                 );
             }
-            Self {
-                rows: Arc::new(Mutex::new(history.items().to_vec())),
-                live: Arc::new(AtomicBool::new(true)),
-            }
+            lock(&self.rows).extend_from_slice(history.items());
         }
 
         fn stored(&self) -> Result<Vec<String>> {
@@ -1283,6 +1487,45 @@ mod tests {
                 lock(&self.rows).push(item.clone());
                 Ok(())
             })
+        }
+    }
+
+    /// A place outside the composer that keeps its last checkpoint.
+    #[derive(Clone, Default)]
+    struct Kept {
+        value: Arc<Mutex<Option<serde_json::Value>>>,
+        loads: Arc<AtomicUsize>,
+        saves: Arc<AtomicUsize>,
+        refuse: bool,
+    }
+
+    impl Kept {
+        fn holding(value: serde_json::Value) -> Self {
+            Self {
+                value: Arc::new(Mutex::new(Some(value))),
+                ..Self::default()
+            }
+        }
+
+        fn mount(&self, composer: &PersonalUiaComposer) {
+            let (from, to) = (self.clone(), self.clone());
+            composer.keep_checkpoints(
+                Arc::new(move || {
+                    from.loads.fetch_add(1, Ordering::SeqCst);
+                    lock(&from.value).clone()
+                }),
+                Arc::new(move |value| {
+                    to.saves.fetch_add(1, Ordering::SeqCst);
+                    if !to.refuse {
+                        *lock(&to.value) = Some(value);
+                    }
+                    !to.refuse
+                }),
+            );
+        }
+
+        fn stored(&self) -> Result<serde_json::Value> {
+            Ok(lock(&self.value).clone().ok_or("missing checkpoint")?)
         }
     }
 
@@ -1413,7 +1656,7 @@ mod tests {
                 _dir: dir,
                 composer: assembly.new_personal_composer(binding)?,
                 model,
-                transcript: Transcript::long(),
+                transcript: Transcript::with_turns(TURNS),
             })
         }
 
@@ -1582,7 +1825,7 @@ mod tests {
             }
         ));
         assert_eq!(fixture.transcript.stored()?, before);
-        assert!(fixture.composer.checkpoint.is_none());
+        assert!(fixture.composer.view.checkpoint.is_none());
 
         *lock(&model.on_summary) = OnSummary::Answer;
         assert!(matches!(
@@ -1598,6 +1841,8 @@ mod tests {
     #[tokio::test]
     async fn a_revocation_during_the_summary_ends_the_turn() -> Result {
         let mut fixture = Fixture::new(OnSummary::Hold)?;
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
         let before = fixture.transcript.stored()?;
         let model = Arc::clone(&fixture.model);
         let live = Arc::clone(&fixture.transcript.live);
@@ -1609,7 +1854,8 @@ mod tests {
         assert!(outcome.is_err());
         assert_eq!(model.compactions(), [true]);
         assert_eq!(fixture.transcript.stored()?, before);
-        assert!(fixture.composer.checkpoint.is_none());
+        assert!(fixture.composer.view.checkpoint.is_none());
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
@@ -1622,7 +1868,7 @@ mod tests {
             TurnOutcome::Completed
         ));
         assert_eq!(fixture.model.compactions(), [true, false]);
-        assert!(fixture.composer.checkpoint.is_none());
+        assert!(fixture.composer.view.checkpoint.is_none());
         // The provider decides about this request, not an estimate.
         assert!(fixture.composer.session.auto_compact().is_none());
         let stored = fixture.transcript.stored()?;
@@ -1632,7 +1878,7 @@ mod tests {
         *lock(&fixture.model.on_summary) = OnSummary::Answer;
         fixture.send("Second new message").await?;
         assert_eq!(fixture.model.compactions(), [true, false, true, false]);
-        assert!(fixture.composer.checkpoint.is_some());
+        assert!(fixture.composer.view.checkpoint.is_some());
         assert!(fixture.composer.session.auto_compact().is_some());
         Ok(())
     }
@@ -1653,7 +1899,7 @@ mod tests {
             message_digest: ContentDigest::of(b"First new message"),
             lease: &fixture.transcript,
             disclosure_commit_gate: None,
-            view: fixture.composer.checkpoint.as_ref(),
+            view: fixture.composer.view.checkpoint.as_ref(),
         };
         let before = fixture.transcript.stored()?;
         assert!(
@@ -1667,6 +1913,271 @@ mod tests {
         assert!(state.load_history(state.session).await.is_ok());
         lock(&fixture.transcript.rows).remove(0);
         assert!(state.load_history(state.session).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_kept_checkpoint_serves_the_next_process() -> Result {
+        let mut before = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept::default();
+        kept.mount(&before.composer);
+        // A later registration does not replace the first one.
+        let ignored = Kept::default();
+        ignored.mount(&before.composer);
+        before.send("First new message").await?;
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(ignored.saves.load(Ordering::SeqCst), 0);
+        assert_eq!(ignored.loads.load(Ordering::SeqCst), 0);
+
+        let mut after = Fixture::new(OnSummary::Answer)?;
+        after.transcript = before.transcript.clone();
+        kept.mount(&after.composer);
+        after.send("Second new message").await?;
+        assert_eq!(after.model.compactions(), [false]);
+        {
+            let calls = lock(&after.model.calls);
+            for expected in [SUMMARY, "First new message", "Second new message"] {
+                assert!(calls[0].history.contains(expected), "{expected}");
+            }
+            assert!(!calls[0].history.contains("Question number 0 "));
+        }
+        // From here on the copy in memory is enough.
+        after.send("Third new message").await?;
+        assert_eq!(kept.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unusable_kept_checkpoint_is_ignored() -> Result {
+        let mut source = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept::default();
+        kept.mount(&source.composer);
+        source.send("First new message").await?;
+        let good = kept.stored()?;
+        let changed = |field: &str, value: serde_json::Value| {
+            let mut stored = good.clone();
+            stored[field] = value;
+            stored
+        };
+        let foreign = ContentDigest::of(b"another conversation").to_string();
+        for value in [
+            serde_json::json!("damaged"),
+            changed("format", (CHECKPOINT_FORMAT + 1).into()),
+            changed("unknown", true.into()),
+            changed("items", serde_json::json!([])),
+            changed("covered", usize::MAX.into()),
+            changed("digest", foreign.into()),
+        ] {
+            let mut fixture = Fixture::new(OnSummary::Answer)?;
+            fixture.transcript = source.transcript.clone();
+            let kept = Kept::holding(value);
+            kept.mount(&fixture.composer);
+            fixture.send("Next message").await?;
+            assert_eq!(kept.loads.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.model.compactions(), [true, false]);
+        }
+
+        // The same value no longer fits after a change of a covered item.
+        lock(&source.transcript.rows).remove(0);
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = source.transcript.clone();
+        Kept::holding(good).mount(&fixture.composer);
+        fixture.send("Next message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_short_transcript_is_sent_in_full_without_a_lookup() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(20);
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        fixture.send("First new message").await?;
+        assert_eq!(fixture.model.compactions(), [false]);
+        assert_eq!(kept.loads.load(Ordering::SeqCst), 0);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 0);
+        assert!(
+            lock(&fixture.model.calls)[0]
+                .history
+                .contains("Question number 0 ")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_long_backlog_is_folded_in_steps_without_losing_a_part() -> Result {
+        const BACKLOG: usize = 900;
+        let question = |n: usize| format!("Question number {n} ");
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        fixture.transcript = Transcript::with_turns(BACKLOG);
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        fixture.send("First new message").await?;
+        let mut expected = vec![true; MAX_SUMMARIES_PER_TURN];
+        expected.push(false);
+        assert_eq!(fixture.model.compactions(), expected);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), MAX_SUMMARIES_PER_TURN);
+        // Each turn has two items.
+        let covered = fixture
+            .composer
+            .view
+            .checkpoint
+            .as_ref()
+            .ok_or("missing checkpoint")?
+            .covered
+            / 2;
+        assert!(covered > 0 && covered < BACKLOG);
+        {
+            let calls = lock(&fixture.model.calls);
+            let summaries = &calls[..MAX_SUMMARIES_PER_TURN];
+            for n in 0..covered {
+                assert!(
+                    summaries
+                        .iter()
+                        .any(|call| call.history.contains(&question(n))),
+                    "{n}"
+                );
+            }
+            // Core marks the place of a cut with this text.
+            assert!(
+                summaries
+                    .iter()
+                    .all(|call| !call.history.contains("Bytes ausgelassen"))
+            );
+            let reply = &calls[MAX_SUMMARIES_PER_TURN].history;
+            assert!(reply.contains(SUMMARY) && reply.contains(&question(BACKLOG - 1)));
+        }
+
+        fixture.send("Second new message").await?;
+        expected.extend([true, false]);
+        assert_eq!(fixture.model.compactions(), expected);
+        let calls = lock(&fixture.model.calls);
+        let next = &calls[MAX_SUMMARIES_PER_TURN + 1].history;
+        assert!(next.contains(SUMMARY) && next.contains(&question(covered)));
+        assert!((0..covered).all(|n| !next.contains(&question(n))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_later_failed_summary_keeps_the_old_one_and_the_newest_turns() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        fixture.send("First new message").await?;
+        let old = kept.stored()?;
+        fixture.transcript.add_turns(TURNS..2 * TURNS);
+        let before = fixture.transcript.stored()?;
+
+        *lock(&fixture.model.on_summary) = OnSummary::Fail;
+        assert!(matches!(
+            fixture.send("Second new message").await?,
+            TurnOutcome::Completed
+        ));
+        assert_eq!(fixture.model.compactions(), [true, false, true, false]);
+        assert_eq!(kept.stored()?, old);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::to_value(&fixture.composer.view.checkpoint)?,
+            old
+        );
+        {
+            let calls = lock(&fixture.model.calls);
+            let newest = format!("Question number {} ", 2 * TURNS - 1);
+            for expected in [SUMMARY, newest.as_str(), "Second new message"] {
+                assert!(calls[3].history.contains(expected), "{expected}");
+            }
+            let sent: Vec<TurnItem> = serde_json::from_str(&calls[3].history)?;
+            let tokens = TokenCalibration::default().bytes_to_tokens(estimate_history_bytes(&sent));
+            assert!(tokens <= fixture.composer.view.policy.available_input_tokens());
+        }
+        let stored = fixture.transcript.stored()?;
+        assert_eq!(stored.len(), before.len() + 2);
+        assert_eq!(stored[..before.len()], before[..]);
+
+        // The next message starts with the full budget again.
+        *lock(&fixture.model.on_summary) = OnSummary::Answer;
+        fixture.send("Third new message").await?;
+        assert_eq!(
+            fixture.composer.session.context_budget().max_history_bytes,
+            fixture.composer.view.history_bytes
+        );
+        assert!(kept.stored()? != old);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_in_a_later_summary_keeps_the_finished_one() -> Result {
+        let mut fixture = Fixture::new(OnSummary::HoldLater)?;
+        fixture.transcript = Transcript::with_turns(3 * TURNS);
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        let before = fixture.transcript.stored()?;
+        let model = Arc::clone(&fixture.model);
+        let cancel = CancelToken::new();
+        let (outcome, ()) = tokio::join!(
+            fixture.send_as(ItemId::new(), "Stopped message", cancel.clone()),
+            async {
+                model.started.notified().await;
+                cancel.cancel(CancelReason::User);
+            }
+        );
+        assert!(matches!(
+            outcome?,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ));
+        assert_eq!(model.compactions(), [true, true]);
+        assert_eq!(fixture.transcript.stored()?, before);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::to_value(&fixture.composer.view.checkpoint)?,
+            kept.stored()?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_that_cannot_be_stored_still_serves_this_process() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept {
+            refuse: true,
+            ..Kept::default()
+        };
+        kept.mount(&fixture.composer);
+        for text in ["First new message", "Second new message"] {
+            assert!(matches!(
+                fixture.send(text).await?,
+                TurnOutcome::Completed
+            ));
+        }
+        assert_eq!(fixture.model.compactions(), [true, false, false]);
+        assert_eq!(kept.saves.load(Ordering::SeqCst), 1);
+        assert!(lock(&kept.value).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_repeats_no_transcript_item() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        let kept = Kept::default();
+        kept.mount(&fixture.composer);
+        fixture.send("First new message").await?;
+        let stored: PersonalCheckpoint = serde_json::from_value(kept.stored()?)?;
+        assert_eq!(stored.items.len(), 1);
+        assert!(is_pinned_summary(&stored.items[0]));
+
+        // Recent messages next to a summary move out of the stored body.
+        let full = lock(&fixture.transcript.rows).clone();
+        let mut body = stored.items.clone();
+        body.extend_from_slice(&full[6..10]);
+        let checkpoint = PersonalCheckpoint::of(body, &full, 10).ok_or("missing checkpoint")?;
+        assert_eq!((checkpoint.items.len(), checkpoint.covered), (1, 6));
+        let view = checkpoint.view(&full).ok_or("missing view")?;
+        assert_eq!(view.items().len(), 1 + full.len() - 6);
+        assert!(PersonalCheckpoint::of(full[..4].to_vec(), &full, 4).is_none());
         Ok(())
     }
 }

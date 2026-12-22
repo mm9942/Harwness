@@ -82,7 +82,10 @@ class HomeNavigationTest {
     fun discoveryWorksOnEitherTabWithoutPrivateRoomOrChatCreationAccess() {
         for (online in listOf(false, true)) {
             val local = homeShortcuts(online, false, false)
-            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local.single { it.action == HomeAction.LocalAssistant })
+            assertEquals(
+                HomeShortcut(HomeAction.LocalAssistant, enabled = false, mode = AssistantMode.PrivateLocal),
+                local.single { it.action == HomeAction.LocalAssistant },
+            )
             val cloud = homeShortcuts(online, false, false, viewingLocal = false)
             assertFalse(cloud.any { it.action == HomeAction.LocalAssistant })
             for (shortcuts in listOf(local, cloud)) {
@@ -119,6 +122,16 @@ class HomeNavigationTest {
             .single { it.action == HomeAction.PersonalUia }
         assertEquals("Ari", shortcut.displayName)
         assertNull(shortcut.badge)
+    }
+
+    @Test
+    fun thePersonalShortcutNamesItsModeOnlyTogetherWithAVerifiedName() {
+        fun mode(name: String?) = homeShortcuts(
+            true, true, false, viewingLocal = false,
+            selectedPersonalUiaName = name, selectedPersonalUiaMode = AssistantMode.Persistent,
+        ).single { it.action == HomeAction.PersonalUia }.mode
+        assertEquals(AssistantMode.Persistent, mode("Ari"))
+        assertNull(mode(null))
     }
 
     @Test

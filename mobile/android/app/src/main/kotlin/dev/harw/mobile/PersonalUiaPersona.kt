@@ -114,6 +114,12 @@ internal fun PersonalUiaPersonaAction(
             }
         }
     }) { Text(stringResource(R.string.personal_uia_persona_check)) }
+    PersonalUiaPersonaResult(check)
+}
+
+/** The outcome of one read. Only a confirmed zero is the installed original. */
+@Composable
+internal fun PersonalUiaPersonaResult(check: PersonalUiaPersonaCheck) {
     val version = check.revision
     val failure = check.failure
     val message = when {

@@ -403,6 +403,14 @@ reviewed_exchange!(
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(
+    exchange_automation,
+    harw_protocol::uia::AssistantAutomationRequest,
+    harw_protocol::uia::AssistantAutomationReply,
+    connect_assistant_automation,
+    automation
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
     exchange_outreach,
     harw_protocol::uia::AssistantOutreachRequest,
     harw_protocol::uia::AssistantOutreachReply,
@@ -457,6 +465,103 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantLifecycleReply,
     connect_assistant_lifecycle,
     lifecycle
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_defense,
+    harw_protocol::uia::AssistantDefenseRequest,
+    harw_protocol::uia::AssistantDefenseReply,
+    connect_assistant_defense,
+    defense
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_work_list,
+    harw_protocol::uia::AssistantWorkListRequest,
+    harw_protocol::uia::AssistantWorkListReply,
+    connect_assistant_work_list,
+    work_list
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_notices,
+    harw_protocol::uia::AssistantNoticesRequest,
+    harw_protocol::uia::AssistantNoticesReply,
+    connect_assistant_notices,
+    notices
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_devices,
+    harw_protocol::uia::AssistantDevicesRequest,
+    harw_protocol::uia::AssistantDevicesReply,
+    connect_assistant_devices,
+    devices
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_contact,
+    harw_protocol::uia::AssistantContactRequest,
+    harw_protocol::uia::AssistantContactReply,
+    connect_assistant_contact,
+    contact
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_result_decision,
+    harw_protocol::uia::AssistantResultDecisionRequest,
+    harw_protocol::uia::AssistantResultDecisionReply,
+    connect_assistant_result_decision,
+    result_decision
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_provisioning,
+    harw_protocol::uia::AssistantProvisioningRequest,
+    harw_protocol::uia::AssistantProvisioningReply,
+    connect_assistant_provisioning,
+    provisioning
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_topics,
+    harw_protocol::uia::AssistantTopicsRequest,
+    harw_protocol::uia::AssistantTopicsReply,
+    connect_assistant_topics,
+    topics
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_cooperation,
+    harw_protocol::uia::AssistantCooperationRequest,
+    harw_protocol::uia::AssistantCooperationReply,
+    connect_assistant_cooperation,
+    cooperation
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_persona_editor,
+    harw_protocol::uia::AssistantPersonaEditorRequest,
+    harw_protocol::uia::AssistantPersonaEditorReply,
+    connect_assistant_persona_editor,
+    persona_editor
+);
+
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_notebook2,
+    harw_protocol::uia::AssistantNotebook2Request,
+    harw_protocol::uia::AssistantNotebook2Reply,
+    connect_assistant_notebook2,
+    notebook2
 );
 
 #[cfg(all(test, feature = "onion"))]

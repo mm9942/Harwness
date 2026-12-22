@@ -5,24 +5,29 @@ mod response;
 
 pub(crate) use plan_status::PlanSnapshot;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachAck, AttachParams, CatalogGetParams, CatalogLive, ClientCaps,
-    CommandEffect, CommandEntry, CommandRunParams, CommandsListParams, CreateParams,
-    DEFAULT_TAIL_ITEMS, HelloAck, HelloParams, HostedState, InterruptParams,
-    MAX_COMMAND_LINE_BYTES, RespondResult, SESSION_WIRE_MINOR, SessionSummary, SetEffortParams,
-    SetModeParams, SetModelParams, SubmitImage, SubmitParams, SubmitResult, features,
+    CommandEffect, CommandEntry, CommandRunParams, CommandRunResult, CommandsListParams,
+    ConfigEntry, ConfigGetParams, ConfigResetParams, ConfigSetParams, CreateParams,
+    DEFAULT_TAIL_ITEMS, DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1,
+    DisplayedForkV1, ForkFrom, HelloAck, HelloParams, HistoryParams, HostedState, InterruptParams,
+    MAX_COMMAND_LINE_BYTES, ProjectsParams, RenameParams, RespondResult, SESSION_WIRE_MINOR,
+    SessionSummary, SetEffortParams, SetModeParams, SetModelParams, ShareMode, StepUpCancelParams,
+    StepUpChallenge, StepUpConfirmParams, SubmitImage, SubmitParams, SubmitResult,
+    displayed_fork_body_with_files_v1, features,
 };
 use harw_protocol::{
     ApprovalRequest, Cursor, FrameEnvelope, FrameSource, PortError, SessionEvent, SessionFrame,
     SessionPort, StreamProfile, TurnEvent,
 };
 use harw_session_client::{AttachmentGrants, IdempotencyKeys};
-use harw_types::{ApprovalId, ContentDigest, SessionId, TurnId};
+use harw_types::{ApprovalId, ContentDigest, ItemId, SessionId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 
 use super::replay::Replay;
@@ -30,12 +35,17 @@ use super::{ConnectionRenewal, HostedConnection, HostedConnector};
 use crate::app::hosted::attachments::{
     Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
 };
+use crate::app::hosted::session_commands::SessionNote;
+use crate::app::hosted::stepup::{ControlNote, SettingsRequest};
+use crate::export::{PageStep, TranscriptFault, TranscriptPages};
 use crate::mention::OpenedMention;
 
 const ACTION_QUEUE: usize = 16;
 const EVENT_QUEUE: usize = 96;
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RECOVERY_ATTEMPTS: u32 = 6;
+/// Frames of one transcript page. A refused page is asked for again smaller.
+const HISTORY_PAGE: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Visit(Arc<()>);
@@ -117,6 +127,17 @@ pub(crate) enum Action {
     PlanStatus(AttachmentRef, Cursor, std::sync::Weak<()>),
     Commands(AttachmentRef),
     Command(AttachmentRef, String),
+    /// Read or change settings. The line as typed goes to a host that serves
+    /// them only as a command.
+    Settings(AttachmentRef, SettingsRequest, String),
+    /// Confirm or cancel the parked change with this ID, at most once.
+    StepUpConfirm(AttachmentRef, String),
+    StepUpCancel(AttachmentRef, String),
+    Rename(AttachmentRef, String),
+    /// Copy the chat, or only what lies before this own message.
+    Fork(AttachmentRef, Option<ItemId>),
+    /// Read the complete transcript for an export.
+    ReadTranscript(AttachmentRef),
     Reconnect,
 }
 
@@ -149,6 +170,18 @@ pub(crate) enum DriverEvent {
     SubmitRefused(AttachmentRef, String),
     /// Progress and end of an upload or save, for the View to translate.
     Transfer(SessionRef, TransferNote),
+    /// About a rename, a fork or reading the transcript.
+    Session(SessionNote),
+    /// The host confirmed this title.
+    Renamed(SessionRef, String),
+    /// The complete transcript for an export, or why there is none. Every
+    /// [`Action::ReadTranscript`] ends with exactly one of these.
+    Transcript(SessionRef, Result<Vec<TurnItem>, SessionNote>),
+    /// The host parked a change and waits for its confirmation.
+    StepUp(AttachmentRef, Box<StepUpChallenge>),
+    Settings(SessionRef, Vec<ConfigEntry>),
+    /// About the model, the settings or a confirmation.
+    Control(ControlNote),
 }
 
 pub(crate) struct Driver {
@@ -223,6 +256,20 @@ struct Selection {
     frames: Option<Box<dyn FrameSource>>,
 }
 
+impl Selection {
+    fn is_idle(&self) -> bool {
+        self.active.is_none() && matches!(self.state, HostedState::Idle | HostedState::Interrupted)
+    }
+
+    /// The durable part of the observed head.
+    fn durable_head(&self) -> Cursor {
+        Cursor {
+            live: 0,
+            ..self.status_head
+        }
+    }
+}
+
 /// A prompt with what it attaches.
 struct Prompt {
     expect_head: Cursor,
@@ -240,6 +287,88 @@ struct Running {
     draft: Option<(AttachmentRef, Cursor, String)>,
 }
 
+type HistoryStep = harw_protocol::PortFuture<'static, Vec<FrameEnvelope>>;
+
+/// What a complete transcript is read for.
+enum Purpose {
+    Export,
+    Fork(Option<ItemId>),
+}
+
+/// The one running walk through a transcript, bound to the session like a
+/// transfer. A read has no effect, so any page can be asked for again.
+struct Reading {
+    session: SessionRef,
+    purpose: Purpose,
+    /// Durable head at the start.
+    head: Cursor,
+    pages: TranscriptPages,
+    /// The walk is complete; the newest frame is asked for once more.
+    verifying: bool,
+    limit: u32,
+    /// The pending request. It stays here until it answers.
+    step: HistoryStep,
+}
+
+impl Reading {
+    /// Sends the current request on `port`, again if it was sent before.
+    fn ask(&mut self, port: Arc<dyn SessionPort>) {
+        let params = HistoryParams {
+            session_id: self.session.id.clone(),
+            before: Cursor {
+                durable: if self.verifying {
+                    u64::MAX
+                } else {
+                    self.pages.before()
+                },
+                ..self.head
+            },
+            limit: if self.verifying { 1 } else { self.limit },
+        };
+        self.step = Box::pin(async move { call(port.history(params)).await });
+    }
+
+    /// Takes the answer to the current request; `true` when nothing is missing.
+    fn take(&mut self, frames: Vec<FrameEnvelope>) -> Result<bool, TranscriptFault> {
+        if self.verifying {
+            return self.pages.verify(&frames).map(|()| true);
+        }
+        self.verifying = self.pages.page(frames)? == PageStep::Verify;
+        Ok(false)
+    }
+
+    /// Halves the page: it can exceed the largest message of the peer.
+    fn shrink(&mut self) -> bool {
+        let smaller = !self.verifying && self.limit > 1;
+        if smaller {
+            self.limit /= 2;
+        }
+        smaller
+    }
+}
+
+impl Purpose {
+    fn refused(&self, session: SessionRef, note: SessionNote) -> DriverEvent {
+        match self {
+            Self::Export => DriverEvent::Transcript(session, Err(note)),
+            Self::Fork(_) => DriverEvent::Session(note),
+        }
+    }
+}
+
+/// A change the host holds until it is confirmed. It is bound to the
+/// connection and the attachment it was asked on and is used at most once.
+struct ParkedStepUp {
+    reference: AttachmentRef,
+    challenge: StepUpChallenge,
+}
+
+impl ParkedStepUp {
+    fn is_expired(&self) -> bool {
+        self.challenge.expires_at <= jiff::Timestamp::now()
+    }
+}
+
 struct RemoteSessionOps {
     source: Arc<dyn HostedConnector>,
     scope: Visit,
@@ -250,6 +379,8 @@ struct RemoteSessionOps {
     successor: Option<Dial>,
     selected: Option<Selection>,
     transfer: Option<Running>,
+    reading: Option<Reading>,
+    stepup: Option<ParkedStepUp>,
     keys: IdempotencyKeys,
     initial: Option<String>,
     attempts: u32,
@@ -278,6 +409,8 @@ impl RemoteSessionOps {
             successor: None,
             selected: None,
             transfer: None,
+            reading: None,
+            stepup: None,
             keys: IdempotencyKeys::new("harw-tui"),
             initial: None,
             attempts: 0,
@@ -302,6 +435,10 @@ impl RemoteSessionOps {
 
     fn notice(&self, text: impl Into<String>) -> impl Future<Output = ()> + Send + 'static {
         self.emit(DriverEvent::Notice(text.into()))
+    }
+
+    fn control(&self, note: ControlNote) -> impl Future<Output = ()> + Send + 'static {
+        self.emit(DriverEvent::Control(note))
     }
 
     async fn run(
@@ -362,6 +499,12 @@ impl RemoteSessionOps {
                     None => std::future::pending().await,
                 }
             };
+            let read = async {
+                match self.reading.as_mut() {
+                    Some(reading) => (&mut reading.step).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut quit => break,
@@ -400,9 +543,11 @@ impl RemoteSessionOps {
                     Ok(None) => self.lost(Duration::ZERO).await,
                     Err(error) => self.on_stream_error(error).await,
                 },
+                page = read => self.on_page(page).await,
             }
         }
         self.transfer = None;
+        self.reading = None;
         self.detach_selected().await;
     }
 
@@ -435,14 +580,17 @@ impl RemoteSessionOps {
     }
 
     async fn detach_selected(&mut self) {
+        self.stepup = None;
         if let (Some(connection), Some(mut session)) = (&self.connection, self.selected.take()) {
             session.frames = None;
             let _ = call(connection.port.detach(session.reference.session.id)).await;
         }
     }
 
-    /// Drop the connection together with a running dial of its successor.
+    /// Drop the connection together with a running dial of its successor. A
+    /// parked change belongs to the connection and goes with it.
     fn disconnect(&mut self) {
+        self.stepup = None;
         self.connection = None;
         self.successor = None;
     }
@@ -468,8 +616,19 @@ impl RemoteSessionOps {
         self.emit(DriverEvent::Transfer(session, note)).await;
     }
 
+    /// Stop reading the transcript. What was read so far is dropped.
+    async fn end_reading(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            let event = reading
+                .purpose
+                .refused(reading.session, SessionNote::Stopped);
+            self.emit(event).await;
+        }
+    }
+
     async fn revoke(&mut self) {
         self.end_transfer(TransferNote::Interrupted).await;
+        self.end_reading().await;
         self.revoked = true;
         self.dialing = None;
         self.disconnect();
@@ -487,6 +646,7 @@ impl RemoteSessionOps {
             PortError::Revoked | PortError::Denied(_) => self.revoke().await,
             other => {
                 self.end_transfer(TransferNote::Interrupted).await;
+                self.end_reading().await;
                 self.disconnect();
                 self.recover_at = None;
                 if let Some(selected) = self.selected.as_mut() {
@@ -500,6 +660,7 @@ impl RemoteSessionOps {
 
     async fn lost(&mut self, minimum_delay: Duration) {
         self.end_transfer(TransferNote::Interrupted).await;
+        self.end_reading().await;
         self.disconnect();
         if let Some(selected) = self.selected.as_mut() {
             selected.frames = None;
@@ -590,10 +751,15 @@ impl RemoteSessionOps {
             self.connection = previous;
             return false;
         }
+        // The host dropped what was parked on the previous connection.
+        self.stepup = None;
         let port = self
             .connection
             .as_ref()
             .map(|connection| Arc::clone(&connection.port));
+        if let Some((reading, port)) = self.reading.as_mut().zip(port.clone()) {
+            reading.ask(port);
+        }
         let outcome = self
             .transfer
             .as_mut()
@@ -922,6 +1088,10 @@ impl RemoteSessionOps {
                 self.end_transfer(TransferNote::Cancelled).await;
                 return;
             }
+            Action::ReadTranscript(reference) => {
+                self.begin_reading(&reference, Purpose::Export).await;
+                return;
+            }
             action => action,
         };
         if matches!(action, Action::Reconnect) {
@@ -1157,6 +1327,226 @@ impl RemoteSessionOps {
         self.settle(draft, submit_taken, None, result).await;
     }
 
+    /// Whether the transcript of `reference` can be read now, and its head.
+    fn readable(&self, reference: &AttachmentRef) -> Result<Cursor, SessionNote> {
+        let selected = self.current(reference).map_err(|_| SessionNote::Stopped)?;
+        if self.reading.is_some() {
+            Err(SessionNote::Busy)
+        } else if !selected.is_idle() {
+            Err(SessionNote::Running)
+        } else {
+            Ok(selected.durable_head())
+        }
+    }
+
+    async fn begin_reading(&mut self, reference: &AttachmentRef, purpose: Purpose) {
+        let session = reference.session.clone();
+        let port = self.port().map_err(|_| SessionNote::Stopped);
+        let (port, head) = match port.and_then(|port| Ok((port, self.readable(reference)?))) {
+            Ok(ready) => ready,
+            Err(note) => {
+                self.emit(purpose.refused(session, note)).await;
+                return;
+            }
+        };
+        let mut reading = Reading {
+            pages: TranscriptPages::new(session.id.clone(), head.generation),
+            session,
+            purpose,
+            head,
+            verifying: false,
+            limit: HISTORY_PAGE,
+            step: Box::pin(std::future::pending()),
+        };
+        reading.ask(port);
+        self.reading = Some(reading);
+        self.emit(DriverEvent::Session(SessionNote::Reading)).await;
+    }
+
+    /// One page of the transcript arrived. The enrollment is checked again
+    /// before the next one. No failed read but a revocation says anything
+    /// about the attachment, so the connection stays.
+    async fn on_page(&mut self, result: Result<Vec<FrameEnvelope>, PortError>) {
+        if self.source.verify().is_err() || matches!(result, Err(PortError::Revoked)) {
+            self.revoke().await;
+            return;
+        }
+        let Ok(port) = self.port() else {
+            self.end_reading().await;
+            return;
+        };
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let outcome = match result {
+            Ok(frames) => match reading.take(frames) {
+                Ok(complete) => Ok(complete),
+                Err(TranscriptFault::Gap) => Err(SessionNote::Gap),
+                Err(TranscriptFault::TooLarge) => Err(SessionNote::TooLarge),
+            },
+            Err(_) if reading.shrink() => Ok(false),
+            Err(error) => Err(SessionNote::ReadFailed(error.to_string())),
+        };
+        if matches!(outcome, Ok(false)) {
+            reading.ask(port);
+            return;
+        }
+        let Some(Reading {
+            session,
+            purpose,
+            head,
+            pages,
+            ..
+        }) = self.reading.take()
+        else {
+            return;
+        };
+        let items = match outcome {
+            Ok(_) => pages.finish().map_err(|_| SessionNote::Gap),
+            Err(note) => Err(note),
+        };
+        match (purpose, items) {
+            (Purpose::Export, items) => {
+                self.emit(DriverEvent::Transcript(session, items)).await;
+            }
+            (Purpose::Fork(_), Err(note)) => self.emit(DriverEvent::Session(note)).await,
+            (Purpose::Fork(before), Ok(items)) => {
+                let result = self.fork_read(session, head, before, &items).await;
+                self.settle(None, false, None, result).await;
+            }
+        }
+    }
+
+    /// Fork the selected chat. An idle chat is read completely first, so that
+    /// the host can compare every copied message; it takes this form after its
+    /// restart too. While a turn runs only the part before an own message can
+    /// be copied, which the host then checks alone.
+    async fn fork(
+        &mut self,
+        reference: AttachmentRef,
+        before: Option<ItemId>,
+    ) -> Result<(), PortError> {
+        let selected = self.current(&reference)?;
+        let (steer, idle) = (selected.caps.steer, selected.is_idle());
+        let refusal = if !steer {
+            Some(SessionNote::ReadOnly)
+        } else if before.as_ref().is_some_and(|item| !valid_item(item)) {
+            Some(SessionNote::ForkUnverified)
+        } else if idle && self.reading.is_some() {
+            Some(SessionNote::Busy)
+        } else if !idle && before.is_none() {
+            Some(SessionNote::Running)
+        } else {
+            None
+        };
+        if let Some(note) = refusal {
+            self.emit(DriverEvent::Session(note)).await;
+            return Ok(());
+        }
+        let session = reference.session;
+        if let Some(item) = before.as_ref().filter(|_| !idle) {
+            let from = ForkFrom {
+                session_id: session.id.clone(),
+                before_item: item.as_str().to_owned(),
+                displayed: None,
+            };
+            return self.create_fork(session, from).await;
+        }
+        // A finished turn can advance the durable head without a frame, and
+        // the host compares it exactly. Resuming reports the current one.
+        self.open(session, true, None).await?;
+        let resumed = self
+            .selected
+            .as_ref()
+            .map(|selected| selected.reference.clone());
+        if let Some(resumed) = resumed {
+            self.begin_reading(&resumed, Purpose::Fork(before)).await;
+        }
+        Ok(())
+    }
+
+    /// The transcript for a fork is complete. It is only sent when nothing
+    /// changed since its head was observed.
+    async fn fork_read(
+        &mut self,
+        session: SessionRef,
+        head: Cursor,
+        before: Option<ItemId>,
+        items: &[TurnItem],
+    ) -> Result<(), PortError> {
+        let unchanged = self.selected.as_ref().is_some_and(|selected| {
+            selected.reference.session == session
+                && selected.frames.is_some()
+                && selected.caps.steer
+                && selected.is_idle()
+                && selected.durable_head() == head
+        });
+        let rows = if unchanged {
+            fork_rows(items, before.as_ref())
+        } else {
+            Err(SessionNote::Gap)
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(note) => {
+                self.emit(DriverEvent::Session(note)).await;
+                return Ok(());
+            }
+        };
+        let Some(last) = rows.last().map(|row| row.item_id.clone()) else {
+            self.emit(DriverEvent::Session(SessionNote::ForkNothing))
+                .await;
+            return Ok(());
+        };
+        let from = ForkFrom {
+            session_id: session.id.clone(),
+            before_item: last,
+            displayed: Some(DisplayedForkV1 {
+                head,
+                rows,
+                durable_receipt: true,
+            }),
+        };
+        self.create_fork(session, from).await
+    }
+
+    /// Send one fork request and open the new chat. The source is only
+    /// detached. For an unchanged displayed selection the host returns the
+    /// same fork again instead of making a second one.
+    async fn create_fork(&mut self, source: SessionRef, from: ForkFrom) -> Result<(), PortError> {
+        let port = self.port()?;
+        if let Some(note) = profile_refusal(port.as_ref()).await? {
+            self.emit(DriverEvent::Session(note)).await;
+            return Ok(());
+        }
+        let id = self.keys.next_key();
+        let row = self
+            .mutation(&id, "Fork", Some(&source.id), || {
+                port.create(CreateParams {
+                    fork_from: Some(from),
+                    ..Default::default()
+                })
+            })
+            .await?;
+        if row.session_id == source.id {
+            return Err(PortError::Protocol(
+                "the host returned the source chat as its fork".into(),
+            ));
+        }
+        let fork = self.reference(row.session_id.clone());
+        let running = self.transfer.take();
+        self.end_reading().await;
+        let opened = self.open(fork, false, None).await;
+        self.release(running, TransferNote::Cancelled).await;
+        let note = if opened.is_ok() {
+            SessionNote::Forked(row.session_id)
+        } else {
+            SessionNote::ForkNotOpen(row.session_id)
+        };
+        self.emit(DriverEvent::Session(note)).await;
+        opened
+    }
+
     async fn switch_to(&mut self, source: Arc<dyn HostedConnector>) {
         if let Err(error) = source.verify() {
             self.emit(DriverEvent::SwitchRefused(error.to_string()))
@@ -1164,6 +1554,7 @@ impl RemoteSessionOps {
             return;
         }
         self.end_transfer(TransferNote::Cancelled).await;
+        self.end_reading().await;
         // There is no new visit until the previous attachment and its
         // connection are released. A queued effect still carries its old visit.
         self.dialing = None;
@@ -1185,11 +1576,21 @@ impl RemoteSessionOps {
     /// `submit_taken` reports whether a submit RPC was started and the host did
     /// not definitely refuse it. A lost reply therefore leaves it set.
     async fn perform(&mut self, action: Action, submit_taken: &mut bool) -> Result<(), PortError> {
+        // Out of the state before anything can fail, so a parked change is
+        // never sent a second time.
+        let parked = match &action {
+            Action::StepUpConfirm(..) => self.stepup.take(),
+            Action::StepUpCancel(reference, id) => self.stepup.take_if(|parked| {
+                parked.reference.same(reference) && parked.challenge.stepup_id == *id
+            }),
+            _ => None,
+        };
         let port = self.port()?;
         match action {
             Action::Discover => self.discover(false).await?,
             Action::Attach(reference) => {
                 let running = self.transfer.take();
+                self.end_reading().await;
                 let opened = self.open(reference, false, None).await;
                 // The draft follows the new transcript, which replaces the
                 // composer of another session.
@@ -1217,6 +1618,7 @@ impl RemoteSessionOps {
                     .await?;
                 let reference = self.reference(row.session_id.clone());
                 let running = self.transfer.take();
+                self.end_reading().await;
                 let opened = self.open(reference, false, None).await;
                 self.release(running, TransferNote::Cancelled).await;
                 if let Err(error) = opened {
@@ -1294,9 +1696,11 @@ impl RemoteSessionOps {
                 }
             }
             Action::Model(reference, model) => {
-                let selected = self.current(&reference)?;
-                if let Some(model) = model {
-                    require_control(selected)?;
+                let control = self.current(&reference)?.caps.control;
+                if model.is_some() && !control {
+                    self.control(ControlNote::ModelDenied).await;
+                }
+                if let Some(model) = model.filter(|_| control) {
                     let id = self.keys.next_key();
                     self.mutation(&id, "Model change", Some(&reference.session.id), || {
                         port.set_model(SetModelParams {
@@ -1306,20 +1710,20 @@ impl RemoteSessionOps {
                     })
                     .await?;
                 }
-                let catalog = call(port.catalog_get(CatalogGetParams {
+                let catalog = match call(port.catalog_get(CatalogGetParams {
                     session_id: Some(reference.session.id.clone()),
                 }))
-                .await?;
-                self.notice(format!(
-                    "Available models: {}",
-                    catalog
-                        .models
-                        .iter()
-                        .map(|model| model.key.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-                .await;
+                .await
+                {
+                    Ok(catalog) => catalog,
+                    Err(PortError::Denied(_) | PortError::Protocol(_) | PortError::NotFound) => {
+                        self.control(ControlNote::CatalogUnavailable).await;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let models = catalog.models.into_iter().map(|model| model.key).collect();
+                self.control(ControlNote::Models(models)).await;
                 self.emit(DriverEvent::Catalog(reference.session, catalog.live))
                     .await;
             }
@@ -1370,50 +1774,63 @@ impl RemoteSessionOps {
                         .await;
                 }
             }
-            Action::Command(reference, line) => {
-                let _ = self.current(&reference)?;
-                if line.len() > MAX_COMMAND_LINE_BYTES {
-                    return Err(PortError::Denied(
-                        "the command exceeds the hosted command limit".into(),
-                    ));
-                }
-                let entries = call(port.commands_list(CommandsListParams {
-                    session_id: Some(reference.session.id.clone()),
-                }))
-                .await?;
-                if !entries
-                    .commands
-                    .iter()
-                    .any(|entry| allowed_command(entry, &line))
-                {
-                    return Err(PortError::Denied(
-                        "the worker has no available remote command for this action".into(),
-                    ));
-                }
-                // Recheck local enrollment before the effect, after discovery.
-                let _ = self.port()?;
-                let client_msg_id = self.keys.next_key();
-                let result = self
-                    .mutation(
-                        &client_msg_id,
-                        "Command",
-                        Some(&reference.session.id),
-                        || {
-                            port.command_run(CommandRunParams {
-                                session_id: Some(reference.session.id.clone()),
-                                line,
-                                client_msg_id: client_msg_id.clone(),
-                            })
-                        },
-                    )
-                    .await?;
-                if result.effect == CommandEffect::StepupRequired {
-                    self.notice("This action requires confirmation on a client that supports the host's step-up challenge.").await;
-                } else {
-                    self.notice(result.text).await;
-                }
+            Action::Command(reference, line) => self.run_command(port, reference, line).await?,
+            Action::Settings(reference, _, line) if !self.serves_stepup() => {
+                self.run_command(port, reference, line).await?;
             }
+            Action::Settings(reference, request, _) => {
+                self.settings(port, reference, request).await?;
+            }
+            Action::StepUpConfirm(reference, id) => {
+                self.confirm(port, parked, reference, &id).await?;
+            }
+            Action::StepUpCancel(..) => {
+                let note = match parked {
+                    None => ControlNote::Gone,
+                    Some(ParkedStepUp { challenge, .. }) => {
+                        let stepup_id = challenge.stepup_id;
+                        match call(port.stepup_cancel(StepUpCancelParams { stepup_id })).await {
+                            // The host may have dropped it already.
+                            Ok(())
+                            | Err(
+                                PortError::Denied(_) | PortError::NotFound | PortError::Protocol(_),
+                            ) => ControlNote::Cancelled,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                self.control(note).await;
+            }
+            Action::Rename(reference, title) => {
+                if !self.current(&reference)?.caps.steer {
+                    self.emit(DriverEvent::Session(SessionNote::ReadOnly)).await;
+                    return Ok(());
+                }
+                if let Some(note) = profile_refusal(port.as_ref()).await? {
+                    self.emit(DriverEvent::Session(note)).await;
+                    return Ok(());
+                }
+                let session = reference.session;
+                let id = self.keys.next_key();
+                let row = self
+                    .mutation(&id, "Rename", Some(&session.id), || {
+                        port.rename(RenameParams {
+                            session_id: session.id.clone(),
+                            title: title.clone(),
+                        })
+                    })
+                    .await?;
+                if row.session_id != session.id {
+                    return Err(PortError::Protocol(
+                        "the host renamed a different chat".into(),
+                    ));
+                }
+                let title = row.title.unwrap_or(title);
+                self.emit(DriverEvent::Renamed(session, title)).await;
+            }
+            Action::Fork(reference, before) => self.fork(reference, before).await?,
             Action::Reconnect
+            | Action::ReadTranscript(_)
             | Action::PlanStatus(..)
             | Action::Workers
             | Action::Switch(_)
@@ -1423,6 +1840,215 @@ impl RemoteSessionOps {
             | Action::CancelTransfer
             | Action::SaveAttachment(..) => {}
         }
+        Ok(())
+    }
+
+    async fn run_command(
+        &mut self,
+        port: Arc<dyn SessionPort>,
+        reference: AttachmentRef,
+        line: String,
+    ) -> Result<(), PortError> {
+        let _ = self.current(&reference)?;
+        if line.len() > MAX_COMMAND_LINE_BYTES {
+            return Err(PortError::Denied(
+                "the command exceeds the hosted command limit".into(),
+            ));
+        }
+        let entries = call(port.commands_list(CommandsListParams {
+            session_id: Some(reference.session.id.clone()),
+        }))
+        .await?;
+        if !entries
+            .commands
+            .iter()
+            .any(|entry| allowed_command(entry, &line))
+        {
+            return Err(PortError::Denied(
+                "the worker has no available remote command for this action".into(),
+            ));
+        }
+        // Recheck local enrollment before the effect, after discovery.
+        let _ = self.port()?;
+        let client_msg_id = self.keys.next_key();
+        let result = self
+            .mutation(
+                &client_msg_id,
+                "Command",
+                Some(&reference.session.id),
+                || {
+                    port.command_run(CommandRunParams {
+                        session_id: Some(reference.session.id.clone()),
+                        line,
+                        client_msg_id: client_msg_id.clone(),
+                    })
+                },
+            )
+            .await?;
+        if result.effect == CommandEffect::StepupRequired {
+            self.park(reference, result.stepup, None).await;
+        } else {
+            self.notice(result.text).await;
+        }
+        Ok(())
+    }
+
+    /// Whether the host confirms changes on this connection.
+    fn serves_stepup(&self) -> bool {
+        self.connection.as_ref().is_some_and(|connection| {
+            connection
+                .hello
+                .features
+                .iter()
+                .any(|feature| feature == features::STEPUP)
+        })
+    }
+
+    fn may_confirm(&self, reference: &AttachmentRef) -> bool {
+        self.serves_stepup()
+            && self
+                .current(reference)
+                .is_ok_and(|selected| selected.caps.control && selected.caps.approve)
+    }
+
+    /// Keep one challenge and show it. `expected` is the action and target
+    /// that was asked for; a challenge for anything else is not shown.
+    async fn park(
+        &mut self,
+        reference: AttachmentRef,
+        challenge: Option<StepUpChallenge>,
+        expected: Option<(&str, &str)>,
+    ) {
+        if !self.may_confirm(&reference) {
+            self.control(ControlNote::Unsupported).await;
+            return;
+        }
+        let Some(challenge) = challenge.filter(|challenge| usable(challenge, expected)) else {
+            self.control(ControlNote::Invalid).await;
+            return;
+        };
+        self.stepup = Some(ParkedStepUp {
+            reference: reference.clone(),
+            challenge: challenge.clone(),
+        });
+        self.emit(DriverEvent::StepUp(reference, Box::new(challenge)))
+            .await;
+    }
+
+    /// Read the settings, or ask for one change. The host only parks a change,
+    /// so it leaves no receipt.
+    async fn settings(
+        &mut self,
+        port: Arc<dyn SessionPort>,
+        reference: AttachmentRef,
+        request: SettingsRequest,
+    ) -> Result<(), PortError> {
+        let caps = self.current(&reference)?.caps;
+        let (action, key, value) = match request {
+            SettingsRequest::Show(key) => {
+                let keys = key.map(|key| vec![key]);
+                match call(port.config_get(ConfigGetParams { keys })).await {
+                    Ok(settings) => {
+                        self.emit(DriverEvent::Settings(reference.session, settings.entries))
+                            .await;
+                    }
+                    Err(PortError::Denied(_) | PortError::Protocol(_) | PortError::NotFound) => {
+                        self.control(ControlNote::SettingsUnavailable).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+                return Ok(());
+            }
+            SettingsRequest::Set { key, value } => ("config.set", key, Some(value)),
+            SettingsRequest::Reset(key) => ("config.reset", key, None),
+        };
+        if !(caps.control && caps.approve) {
+            self.control(ControlNote::SettingsDenied).await;
+            return Ok(());
+        }
+        if self
+            .stepup
+            .as_ref()
+            .is_some_and(|parked| parked.reference.same(&reference) && !parked.is_expired())
+        {
+            self.control(ControlNote::Pending).await;
+            return Ok(());
+        }
+        self.source.verify_caller().await?;
+        self.source.verify()?;
+        let client_msg_id = self.keys.next_key();
+        let request = match value {
+            Some(value) => port.config_set(ConfigSetParams {
+                key: key.clone(),
+                value,
+                client_msg_id,
+            }),
+            None => port.config_reset(ConfigResetParams {
+                key: key.clone(),
+                client_msg_id,
+            }),
+        };
+        let result = call(request).await?;
+        if let Some(note) = refusal(&result) {
+            self.control(note).await;
+        } else if result.effect == CommandEffect::StepupRequired {
+            self.park(reference, result.stepup, Some((action, key.as_str())))
+                .await;
+        } else {
+            self.control(ControlNote::Invalid).await;
+        }
+        Ok(())
+    }
+
+    /// Send the confirmation of `parked` exactly once. It is already out of
+    /// the state, so nothing repeats it after a lost reply.
+    async fn confirm(
+        &mut self,
+        port: Arc<dyn SessionPort>,
+        parked: Option<ParkedStepUp>,
+        reference: AttachmentRef,
+        id: &str,
+    ) -> Result<(), PortError> {
+        let Some(parked) = parked.filter(|parked| {
+            parked.reference.same(&reference)
+                && parked.challenge.stepup_id == id
+                && self.current(&reference).is_ok()
+        }) else {
+            self.control(ControlNote::Gone).await;
+            return Ok(());
+        };
+        if parked.is_expired() {
+            self.control(ControlNote::Expired).await;
+            return Ok(());
+        }
+        if !self.may_confirm(&reference) {
+            self.control(ControlNote::Unsupported).await;
+            return Ok(());
+        }
+        let params = StepUpConfirmParams {
+            stepup_id: parked.challenge.stepup_id,
+            hash: parked.challenge.hash,
+        };
+        let request = self.keys.next_key();
+        let result = self
+            .mutation(
+                &request,
+                "Confirmation",
+                Some(&reference.session.id),
+                || port.stepup_confirm(params),
+            )
+            .await?;
+        let note = if let Some(note) = refusal(&result) {
+            note
+        } else if result.effect == CommandEffect::StepupRequired {
+            // One confirmation never leads to another one.
+            ControlNote::Invalid
+        } else {
+            ControlNote::Confirmed {
+                next_session: result.effect == CommandEffect::NextSession,
+            }
+        };
+        self.control(note).await;
         Ok(())
     }
 
@@ -1541,6 +2167,8 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
     if plan_status_offered {
         features.push(features::PLAN_STATUS_V1.to_owned());
     }
+    // Only this client can show a challenge and confirm it.
+    features.push(features::STEPUP.to_owned());
     let hello = call(port.hello(HelloParams {
         client_label: "harw attach".into(),
         wire_minor: SESSION_WIRE_MINOR,
@@ -1561,12 +2189,125 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
     })
 }
 
+/// Whether the host can rename and fork at all, `None` when it may. Asked
+/// before the change, because every error of the change itself counts as an
+/// unknown outcome. This is a read, possibly on a side channel, so its failure
+/// does not prove that the chat connection is lost.
+async fn profile_refusal(port: &dyn SessionPort) -> Result<Option<SessionNote>, PortError> {
+    let query = ProjectsParams {
+        limit: Some(1),
+        ..Default::default()
+    };
+    match call(port.projects(query)).await {
+        Ok(page) if page.share.mode == ShareMode::Continue => Ok(None),
+        Ok(_) | Err(PortError::Protocol(_)) => Ok(Some(SessionNote::Unsupported)),
+        // An isolated channel refuses this query locally. Only the host
+        // decides about the change.
+        Err(PortError::Denied(_)) => Ok(None),
+        Err(PortError::Revoked) => Err(PortError::Revoked),
+        Err(_) => Ok(Some(SessionNote::Unasked)),
+    }
+}
+
+/// The item IDs a host accepts in a fork.
+fn valid_item(id: &ItemId) -> bool {
+    let id = id.as_str();
+    (1..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The messages to copy, or those before `before`, each with the proof the
+/// host computes from its own transcript. No message text is sent.
+fn fork_rows(
+    items: &[TurnItem],
+    before: Option<&ItemId>,
+) -> Result<Vec<DisplayedForkRowV1>, SessionNote> {
+    let end = match before {
+        None => items.len(),
+        Some(before) => items
+            .iter()
+            .position(|item| matches!(item, TurnItem::UserMessage(user) if user.id == *before))
+            .ok_or(SessionNote::Gap)?,
+    };
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for item in &items[..end] {
+        let (role, id, content, files) = match item {
+            TurnItem::UserMessage(user) => (
+                DisplayedForkRoleV1::User,
+                &user.id,
+                &user.content,
+                user.files.as_slice(),
+            ),
+            TurnItem::AssistantMessage(answer) => (
+                DisplayedForkRoleV1::Assistant,
+                &answer.id,
+                &answer.content,
+                Default::default(),
+            ),
+            _ => continue,
+        };
+        if rows.len() == DISPLAYED_FORK_MAX_ROWS {
+            return Err(SessionNote::ForkTooLong);
+        }
+        if !valid_item(id) || !seen.insert(id) {
+            return Err(SessionNote::ForkUnverified);
+        }
+        let mut text = Vec::with_capacity(content.len());
+        let mut media = Vec::new();
+        for part in content {
+            match part {
+                ContentPart::Text { text: part } => text.push(part.as_str()),
+                ContentPart::Media { media: image, .. } if role == DisplayedForkRoleV1::User => {
+                    media.push(image.clone());
+                    text.push("[image]");
+                }
+                _ => return Err(SessionNote::ForkUnverified),
+            }
+        }
+        let body = displayed_fork_body_with_files_v1(&text.join("\n"), &media, files)
+            .map_err(|_| SessionNote::ForkUnverified)?;
+        rows.push(DisplayedForkRowV1 {
+            item_id: id.as_str().to_owned(),
+            role,
+            body_digest: *ContentDigest::of(&body).as_bytes(),
+        });
+    }
+    Ok(rows)
+}
+
 fn require_control(selected: &Selection) -> Result<(), PortError> {
     if selected.caps.control {
         Ok(())
     } else {
         Err(PortError::Denied("session control was not granted".into()))
     }
+}
+
+/// A definite refusal of the host.
+fn refusal(result: &CommandRunResult) -> Option<ControlNote> {
+    (!result.ok || result.effect == CommandEffect::Refused).then(|| ControlNote::Refused {
+        code: result.reason_code.clone(),
+        text: result.text.clone(),
+    })
+}
+
+/// Whether a challenge can be shown and answered. The hash is the host's and
+/// goes back unchanged.
+fn usable(challenge: &StepUpChallenge, expected: Option<(&str, &str)>) -> bool {
+    let hex = |text: &str, length: usize| {
+        text.len() == length
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    hex(&challenge.stepup_id, 32)
+        && hex(&challenge.nonce, 64)
+        && hex(&challenge.hash, 64)
+        && !challenge.text.trim().is_empty()
+        && challenge.expires_at > jiff::Timestamp::now()
+        && expected.is_none_or(|(action, target)| {
+            challenge.action == action && challenge.target == target
+        })
 }
 
 fn allowed_command(entry: &CommandEntry, raw: &str) -> bool {
@@ -1638,9 +2379,11 @@ mod renewal_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use harw_protocol::PortFuture;
+    use harw_protocol::items::{AssistantMessageItem, UserMessageItem};
     use harw_protocol::session_wire::{
-        FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState, HistoryParams,
-        SESSION_FILE_CHUNK_BYTES, SessionFileRef,
+        FileBeginParams, FileChunkParams, FileFinishParams, FileUploadState, ProjectsResult,
+        RowOrigin, SESSION_FILE_CHUNK_BYTES, SessionFileRef, SessionRow, SessionRowPurpose,
+        ShareInfo,
     };
     use tokio::sync::Notify;
 
@@ -1649,6 +2392,7 @@ mod renewal_tests {
     use crate::test_support::{TestError, TestResult, ctx};
 
     const SESSION: &str = "s-renewal";
+    const FORK: &str = "s-fork";
     const EPOCH: u64 = 7;
 
     struct OpenStream;
@@ -1699,6 +2443,21 @@ mod renewal_tests {
         answers: usize,
         loses_submit: bool,
         frames: Mutex<Option<mpsc::UnboundedReceiver<FrameEnvelope>>>,
+        /// Answer to `session.projects`; without one it is not served.
+        share: Option<Result<ShareMode, PortError>>,
+        renames: Mutex<Vec<RenameParams>>,
+        creates: Mutex<Vec<CreateParams>>,
+        loses_create: bool,
+        /// The durable transcript, oldest first.
+        transcript: Mutex<Vec<FrameEnvelope>>,
+        /// A larger history page does not fit into one message.
+        largest_page: u32,
+        granted: ClientCaps,
+        /// Every call about models, settings, commands and confirmations.
+        control: Mutex<Vec<String>>,
+        /// What a change of the settings is answered with.
+        challenge: Option<StepUpChallenge>,
+        loses_confirm: bool,
     }
 
     fn bare(epoch: u64, refuses_attach: bool) -> Port {
@@ -1713,6 +2472,16 @@ mod renewal_tests {
             answers: usize::MAX,
             loses_submit: false,
             frames: Mutex::default(),
+            share: Some(Ok(ShareMode::Continue)),
+            renames: Mutex::default(),
+            creates: Mutex::default(),
+            loses_create: false,
+            transcript: Mutex::default(),
+            largest_page: u32::MAX,
+            granted: ClientCaps::OPERATE,
+            control: Mutex::default(),
+            challenge: None,
+            loses_confirm: false,
         }
     }
 
@@ -1735,8 +2504,24 @@ mod renewal_tests {
         fn ack(&self) -> HelloAck {
             HelloAck {
                 features: self.features.clone(),
+                granted: self.granted,
                 ..hello(self.epoch)
             }
+        }
+
+        /// Records one call and answers with `result`.
+        fn controlled<T: Send + 'static>(
+            &self,
+            call: String,
+            result: Result<T, PortError>,
+        ) -> PortFuture<'_, T> {
+            Box::pin(async move {
+                self.control
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(call);
+                result
+            })
         }
 
         fn on_file<T>(
@@ -1773,6 +2558,17 @@ mod renewal_tests {
         }
     }
 
+    fn answered_with(effect: CommandEffect, stepup: Option<StepUpChallenge>) -> CommandRunResult {
+        CommandRunResult {
+            ok: true,
+            text: String::new(),
+            data: None,
+            effect,
+            reason_code: None,
+            stepup,
+        }
+    }
+
     macro_rules! refused {
         ($($name:ident: $params:ty => $reply:ty,)+) => {
             $(fn $name(&self, _: $params) -> PortFuture<'_, $reply> {
@@ -1794,6 +2590,7 @@ mod renewal_tests {
         ) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
             Box::pin(async move {
                 let from = params.from.unwrap_or(Cursor::start(0));
+                let session_id = params.session_id.clone();
                 self.attaches
                     .lock()
                     .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
@@ -1802,8 +2599,11 @@ mod renewal_tests {
                     return Err(PortError::Revoked);
                 }
                 let ack = AttachAck {
-                    session: row(),
-                    granted: ClientCaps::OPERATE,
+                    session: SessionSummary {
+                        session_id,
+                        ..row()
+                    },
+                    granted: self.granted,
                     head: from,
                     replay_from: from,
                     host_epoch: self.epoch,
@@ -1882,14 +2682,171 @@ mod renewal_tests {
             self.responds.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(RespondResult::Resolved) })
         }
+        fn projects(&self, _: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
+            let answer = match &self.share {
+                Some(Ok(mode)) => Ok(ProjectsResult {
+                    projects: Vec::new(),
+                    next_cursor: None,
+                    share: ShareInfo {
+                        mode: *mode,
+                        tier: harw_types::PermissionTier::Owner,
+                    },
+                }),
+                Some(Err(error)) => Err(error.clone()),
+                None => Err(PortError::Protocol("not served by this port".into())),
+            };
+            Box::pin(std::future::ready(answer))
+        }
+        fn rename(&self, params: RenameParams) -> PortFuture<'_, SessionRow> {
+            Box::pin(async move {
+                let row = SessionRow {
+                    session_id: params.session_id.clone(),
+                    title: Some(params.title.trim().to_owned()),
+                    project_key: None,
+                    updated_at: jiff::Timestamp::UNIX_EPOCH,
+                    turns: None,
+                    state: HostedState::Idle,
+                    attached: 1,
+                    model: None,
+                    origin: RowOrigin::Hosted,
+                    purpose: SessionRowPurpose::Unknown,
+                    continuable: true,
+                    reason: None,
+                    holder: None,
+                    last_origin: None,
+                    first_message: None,
+                    memory: None,
+                };
+                self.renames
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(params);
+                Ok(row)
+            })
+        }
+        fn create(&self, params: CreateParams) -> PortFuture<'_, SessionSummary> {
+            Box::pin(async move {
+                self.creates
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(params);
+                if self.loses_create {
+                    return Err(PortError::Transport("reply lost".into()));
+                }
+                Ok(SessionSummary {
+                    session_id: SessionId::from_str(FORK),
+                    ..row()
+                })
+            })
+        }
+        fn history(&self, params: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
+            Box::pin(async move {
+                if params.limit > self.largest_page {
+                    return Err(PortError::Protocol("message too large".into()));
+                }
+                let transcript = self
+                    .transcript
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test transcript poisoned".into()))?;
+                let end = transcript
+                    .iter()
+                    .take_while(|frame| frame.cursor.durable <= params.before.durable)
+                    .count();
+                let start = end.saturating_sub(params.limit as usize);
+                Ok(transcript[start..end].to_vec())
+            })
+        }
+        fn set_model(&self, params: SetModelParams) -> PortFuture<'_, ()> {
+            self.controlled(format!("set_model {}", params.model), Ok(()))
+        }
+        fn catalog_get(
+            &self,
+            _: CatalogGetParams,
+        ) -> PortFuture<'_, harw_protocol::session_wire::CatalogResult> {
+            let catalog = harw_protocol::session_wire::CatalogResult {
+                providers: Vec::new(),
+                models: Vec::new(),
+                roles: Vec::new(),
+                live: CatalogLive {
+                    provider: None,
+                    model: None,
+                },
+                note: String::new(),
+            };
+            self.controlled("catalog_get".into(), Ok(catalog))
+        }
+        fn commands_list(
+            &self,
+            _: CommandsListParams,
+        ) -> PortFuture<'_, harw_protocol::session_wire::CommandsListResult> {
+            let settings = CommandEntry {
+                name: "settings".into(),
+                aliases: Vec::new(),
+                summary: String::new(),
+                usage: String::new(),
+                domain: "session".into(),
+                permission: harw_types::PermissionTier::Observer,
+                busy: "immediate".into(),
+                origin: harw_protocol::session_wire::CommandOrigin::Operation,
+                remote: true,
+                available: true,
+                reason: None,
+                reason_code: None,
+                subcommands: Vec::new(),
+            };
+            Box::pin(std::future::ready(Ok(
+                harw_protocol::session_wire::CommandsListResult {
+                    commands: vec![settings],
+                    rev: String::new(),
+                },
+            )))
+        }
+        fn command_run(&self, params: CommandRunParams) -> PortFuture<'_, CommandRunResult> {
+            self.controlled(
+                format!("command_run {}", params.line),
+                Ok(answered_with(CommandEffect::Applied, None)),
+            )
+        }
+        fn config_set(&self, params: ConfigSetParams) -> PortFuture<'_, CommandRunResult> {
+            self.controlled(
+                format!("config_set {} {}", params.key, params.value),
+                Ok(answered_with(
+                    CommandEffect::StepupRequired,
+                    self.challenge.clone(),
+                )),
+            )
+        }
+        fn config_reset(&self, params: ConfigResetParams) -> PortFuture<'_, CommandRunResult> {
+            self.controlled(
+                format!("config_reset {}", params.key),
+                Ok(answered_with(
+                    CommandEffect::StepupRequired,
+                    self.challenge.clone(),
+                )),
+            )
+        }
+        fn stepup_confirm(
+            &self,
+            params: StepUpConfirmParams,
+        ) -> PortFuture<'_, CommandRunResult> {
+            let result = if self.loses_confirm {
+                Err(PortError::Transport("reply lost".into()))
+            } else {
+                Ok(answered_with(CommandEffect::NextSession, None))
+            };
+            self.controlled(
+                format!("stepup_confirm {} {}", params.stepup_id, params.hash),
+                result,
+            )
+        }
+        fn stepup_cancel(&self, params: StepUpCancelParams) -> PortFuture<'_, ()> {
+            self.controlled(format!("stepup_cancel {}", params.stepup_id), Ok(()))
+        }
         refused! {
-            create: CreateParams => SessionSummary,
             detach: SessionId => (),
-            history: HistoryParams => Vec<FrameEnvelope>,
             interrupt: InterruptParams => (),
             resume: SessionId => (),
             close: SessionId => (),
-            set_model: SetModelParams => (),
             set_mode: SetModeParams => (),
             set_effort: SetEffortParams => (),
         }
@@ -1929,8 +2886,12 @@ mod renewal_tests {
     }
 
     /// Hands out its connections in order; without one left the dial fails.
+    /// Counts the receipts it wrote.
     #[derive(Default)]
-    struct Source(Mutex<std::collections::VecDeque<HostedConnection>>);
+    struct Source(
+        Mutex<std::collections::VecDeque<HostedConnection>>,
+        Arc<AtomicUsize>,
+    );
 
     impl HostedConnector for Source {
         fn alias(&self) -> &str {
@@ -1954,6 +2915,7 @@ mod renewal_tests {
             _: &str,
             _: Option<&str>,
         ) -> Result<Box<dyn HostedMutation>, PortError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Receipt))
         }
         fn receipts(&self) -> Result<Vec<String>, PortError> {
@@ -1991,6 +2953,7 @@ mod renewal_tests {
         renewal: Arc<Schedule>,
         reference: AttachmentRef,
         shown: Cursor,
+        receipts: Arc<AtomicUsize>,
     }
 
     impl Rig {
@@ -2003,7 +2966,9 @@ mod renewal_tests {
     /// Attached on connection 1 with one durable frame delivered.
     async fn rig(first: &Arc<Port>) -> TestResult<Rig> {
         let (updates, mut events) = mpsc::channel(8);
-        let mut ops = RemoteSessionOps::new(Arc::new(Source::default()), Visit::new(), updates);
+        let source = Source::default();
+        let receipts = source.1.clone();
+        let mut ops = RemoteSessionOps::new(Arc::new(source), Visit::new(), updates);
         let renewal = schedule(1);
         ops.connection = Some(connected(first, &renewal));
         let session = ops.reference(SessionId::from_str(SESSION));
@@ -2037,6 +3002,7 @@ mod renewal_tests {
             renewal,
             reference: attached.reference,
             shown,
+            receipts,
         })
     }
 
@@ -2143,19 +3109,22 @@ mod renewal_tests {
     async fn a_due_renewal_moves_new_input_only() -> TestResult {
         let (first, second) = (port(EPOCH, false), port(EPOCH, false));
         let renewal = schedule(1);
-        let source = Source(Mutex::new(
-            [
-                HostedConnection {
-                    port: first.clone(),
-                    renewal: Some(renewal.clone()),
-                },
-                HostedConnection {
-                    port: second.clone(),
-                    renewal: Some(schedule(2)),
-                },
-            ]
-            .into(),
-        ));
+        let source = Source(
+            Mutex::new(
+                [
+                    HostedConnection {
+                        port: first.clone(),
+                        renewal: Some(renewal.clone()),
+                    },
+                    HostedConnection {
+                        port: second.clone(),
+                        renewal: Some(schedule(2)),
+                    },
+                ]
+                .into(),
+            ),
+            Arc::default(),
+        );
         let mut driver = Driver::start(Arc::new(source), Some(SESSION.into()));
         let prior = attached(&mut driver).await?;
         let head = prior
@@ -2492,13 +3461,16 @@ mod renewal_tests {
             frames: Mutex::new(Some(stream)),
             ..offering(&staged)
         });
-        let source = Source(Mutex::new(
-            [HostedConnection {
-                port: first.clone(),
-                renewal: Some(schedule(1)),
-            }]
-            .into(),
-        ));
+        let source = Source(
+            Mutex::new(
+                [HostedConnection {
+                    port: first.clone(),
+                    renewal: Some(schedule(1)),
+                }]
+                .into(),
+            ),
+            Arc::default(),
+        );
         let mut driver = Driver::start(Arc::new(source), Some(SESSION.into()));
         let shown = attached(&mut driver).await?;
         let head = shown
@@ -2551,6 +3523,670 @@ mod renewal_tests {
         driver.finish().await;
         assert_eq!(drafts, [DRAFT]);
         assert!(first.submits.lock().map_err(ctx("submits"))?.is_empty());
+        Ok(())
+    }
+
+    // --- Rename, fork and reading the transcript ---------------------------
+
+    fn recorded(durable: u64, item: TurnItem) -> FrameEnvelope {
+        FrameEnvelope {
+            session_id: SessionId::from_str(SESSION),
+            cursor: Cursor {
+                durable,
+                ..Cursor::start(0)
+            },
+            frame: SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("t"),
+                item,
+            }),
+        }
+    }
+
+    fn text(text: &str) -> Vec<ContentPart> {
+        vec![ContentPart::Text { text: text.into() }]
+    }
+
+    fn asked(durable: u64, words: &str) -> FrameEnvelope {
+        recorded(
+            durable,
+            TurnItem::UserMessage(UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
+                id: ItemId::from_str(format!("m{durable}")),
+                content: text(words),
+            }),
+        )
+    }
+
+    fn answered(durable: u64, words: &str) -> FrameEnvelope {
+        recorded(
+            durable,
+            TurnItem::AssistantMessage(AssistantMessageItem {
+                id: ItemId::from_str(format!("m{durable}")),
+                content: text(words),
+                phase: None,
+            }),
+        )
+    }
+
+    /// Two turns: `m1` asks and `m2` answers, then `m3` and `m4`.
+    fn conversation() -> Vec<FrameEnvelope> {
+        vec![
+            asked(1, "one"),
+            answered(2, "two"),
+            asked(3, "three"),
+            answered(4, "four"),
+        ]
+    }
+
+    fn talking(share: Option<Result<ShareMode, PortError>>) -> Port {
+        Port {
+            share,
+            transcript: Mutex::new(conversation()),
+            ..bare(EPOCH, false)
+        }
+    }
+
+    fn proof(id: &str, role: DisplayedForkRoleV1, words: &str) -> TestResult<DisplayedForkRowV1> {
+        let body = displayed_fork_body_with_files_v1(words, &[], &[]).map_err(ctx("body"))?;
+        Ok(DisplayedForkRowV1 {
+            item_id: id.into(),
+            role,
+            body_digest: *ContentDigest::of(&body).as_bytes(),
+        })
+    }
+
+    impl Rig {
+        /// Answers every page until the walk ends, and returns all events.
+        async fn read(&mut self) -> TestResult<Vec<DriverEvent>> {
+            let mut events = self.drain();
+            while let Some(reading) = self.ops.reading.as_mut() {
+                let page = tokio::time::timeout(Duration::from_secs(3), &mut reading.step)
+                    .await
+                    .map_err(ctx("transcript page"))?;
+                self.ops.on_page(page).await;
+                events.extend(self.drain());
+            }
+            Ok(events)
+        }
+
+        async fn fork(&mut self, before: Option<&str>) -> TestResult<Vec<DriverEvent>> {
+            let action = Action::Fork(self.reference.clone(), before.map(ItemId::from_str));
+            self.ops.on_action(action).await;
+            self.read().await
+        }
+
+        async fn export(&mut self) {
+            let action = Action::ReadTranscript(self.reference.clone());
+            self.ops.on_action(action).await;
+        }
+
+        fn running(&mut self) -> TestResult {
+            self.ops
+                .selected
+                .as_mut()
+                .ok_or(TestError::Missing("selected session"))?
+                .active = Some(TurnId::new());
+            Ok(())
+        }
+    }
+
+    fn notes(events: &[DriverEvent]) -> Vec<&SessionNote> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::Session(note) => Some(note),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The answers to an export: the number of items, or the reason.
+    fn transcripts(events: &[DriverEvent]) -> Vec<Result<usize, &SessionNote>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::Transcript(_, result) => Some(result.as_ref().map(Vec::len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn creates(port: &Port) -> TestResult<Vec<CreateParams>> {
+        Ok(port.creates.lock().map_err(ctx("creates"))?.clone())
+    }
+
+    #[tokio::test]
+    async fn a_host_without_a_shared_profile_gets_no_change_and_leaves_no_receipt() -> TestResult {
+        for (share, expected) in [
+            (None, SessionNote::Unsupported),
+            (Some(Ok(ShareMode::Off)), SessionNote::Unsupported),
+            (Some(Ok(ShareMode::Read)), SessionNote::Unsupported),
+            (
+                Some(Err(PortError::Transport("slow".into()))),
+                SessionNote::Unasked,
+            ),
+        ] {
+            let port = Arc::new(talking(share));
+            let mut rig = rig(&port).await?;
+            let rename = Action::Rename(rig.reference.clone(), "New".into());
+            rig.ops.on_action(rename).await;
+            assert_eq!(notes(&rig.drain()), [&expected]);
+            let events = rig.fork(None).await?;
+            assert_eq!(notes(&events), [&SessionNote::Reading, &expected]);
+            assert!(port.renames.lock().map_err(ctx("renames"))?.is_empty());
+            assert!(creates(&port)?.is_empty());
+            assert_eq!(rig.receipts.load(Ordering::SeqCst), 0);
+            assert_eq!(rig.connection(), Some(1), "the chat stays connected");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_sent_once_also_when_only_the_query_is_refused() -> TestResult {
+        for share in [
+            Ok(ShareMode::Continue),
+            Err(PortError::Denied("not negotiated on this channel".into())),
+        ] {
+            let port = Arc::new(talking(Some(share)));
+            let mut rig = rig(&port).await?;
+            rig.running()?;
+            let rename = Action::Rename(rig.reference.clone(), "New title".into());
+            rig.ops.on_action(rename).await;
+            let events = rig.drain();
+            assert!(matches!(
+                events.as_slice(),
+                [DriverEvent::Renamed(session, title)]
+                    if *session == rig.reference.session && title == "New title"
+            ));
+            assert_eq!(port.renames.lock().map_err(ctx("renames"))?.len(), 1);
+            assert_eq!(rig.receipts.load(Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_idle_fork_proves_every_copied_message_and_opens_the_new_chat() -> TestResult {
+        use DisplayedForkRoleV1::{Assistant, User};
+        let all = [
+            proof("m1", User, "one")?,
+            proof("m2", Assistant, "two")?,
+            proof("m3", User, "three")?,
+            proof("m4", Assistant, "four")?,
+        ];
+        for (before, count) in [(None, 4), (Some("m3"), 2)] {
+            let port = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+            let mut rig = rig(&port).await?;
+            let events = rig.fork(before).await?;
+            let rows = all[..count].to_vec();
+            assert_eq!(
+                creates(&port)?,
+                [CreateParams {
+                    workspace: None,
+                    title: None,
+                    fork_from: Some(ForkFrom {
+                        session_id: SessionId::from_str(SESSION),
+                        before_item: format!("m{count}"),
+                        displayed: Some(DisplayedForkV1 {
+                            head: Cursor {
+                                live: 0,
+                                ..rig.shown
+                            },
+                            rows,
+                            durable_receipt: true,
+                        }),
+                    }),
+                }]
+            );
+            let fork = SessionId::from_str(FORK);
+            assert_eq!(
+                notes(&events),
+                [&SessionNote::Reading, &SessionNote::Forked(fork.clone())]
+            );
+            let opened = events.iter().rev().find_map(|event| match event {
+                DriverEvent::Attached(attached) => Some(&attached.reference.session.id),
+                _ => None,
+            });
+            assert_eq!(opened, Some(&fork));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fork_needs_a_message_and_a_known_boundary() -> TestResult {
+        for (before, expected) in [
+            ("m1", SessionNote::ForkNothing),
+            ("m2", SessionNote::Gap),
+            ("gone", SessionNote::Gap),
+            ("not an id", SessionNote::ForkUnverified),
+        ] {
+            let port = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+            let mut rig = rig(&port).await?;
+            let events = rig.fork(Some(before)).await?;
+            assert_eq!(notes(&events).last(), Some(&&expected), "{before}");
+            assert!(creates(&port)?.is_empty(), "{before}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rows_that_cannot_be_proven_are_never_forked() {
+        let items = |frames: Vec<FrameEnvelope>| {
+            frames
+                .into_iter()
+                .filter_map(|frame| match frame.frame {
+                    SessionFrame::Turn(TurnEvent::ItemAdded { item, .. }) => Some(item),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let long = items((1..=513).map(|durable| asked(durable, "x")).collect());
+        assert_eq!(fork_rows(&long, None), Err(SessionNote::ForkTooLong));
+        assert_eq!(fork_rows(&long[..512], None).map(|rows| rows.len()), Ok(512));
+        let twice = items(vec![asked(1, "x"), answered(1, "y")]);
+        assert_eq!(fork_rows(&twice, None), Err(SessionNote::ForkUnverified));
+        let mut linked = items(vec![asked(1, "x")]);
+        if let Some(TurnItem::UserMessage(user)) = linked.first_mut() {
+            user.content.push(ContentPart::ImageUrl {
+                url: "https://example.org/x.png".into(),
+                detail: None,
+            });
+        }
+        assert_eq!(fork_rows(&linked, None), Err(SessionNote::ForkUnverified));
+    }
+
+    #[tokio::test]
+    async fn a_running_chat_forks_only_before_an_own_message() -> TestResult {
+        let port = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+        let mut rig = rig(&port).await?;
+        rig.running()?;
+        let events = rig.fork(None).await?;
+        assert_eq!(notes(&events), [&SessionNote::Running]);
+        assert!(creates(&port)?.is_empty());
+        rig.fork(Some("m3")).await?;
+        assert_eq!(
+            creates(&port)?,
+            [CreateParams {
+                workspace: None,
+                title: None,
+                fork_from: Some(ForkFrom {
+                    session_id: SessionId::from_str(SESSION),
+                    before_item: "m3".into(),
+                    displayed: None,
+                }),
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_fork_reply_is_reported_and_never_repeated() -> TestResult {
+        let port = Arc::new(Port {
+            loses_create: true,
+            ..talking(Some(Ok(ShareMode::Continue)))
+        });
+        let mut rig = rig(&port).await?;
+        let events = rig.fork(None).await?;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DriverEvent::Notice(text) if text.contains("Fork outcome unknown")
+        )));
+        assert_eq!(notes(&events), [&SessionNote::Reading]);
+        assert_eq!(creates(&port)?.len(), 1);
+        assert!(rig.ops.reading.is_none());
+        Ok(())
+    }
+
+    /// Forty messages, more than one page.
+    fn long_transcript() -> Vec<FrameEnvelope> {
+        (1..=40).map(|durable| asked(durable, "x")).collect()
+    }
+
+    #[tokio::test]
+    async fn an_export_reads_every_page_even_in_small_steps() -> TestResult {
+        for largest_page in [u32::MAX, 3] {
+            let port = Arc::new(Port {
+                transcript: Mutex::new(long_transcript()),
+                largest_page,
+                ..bare(EPOCH, false)
+            });
+            let mut rig = rig(&port).await?;
+            rig.export().await;
+            let events = rig.read().await?;
+            assert_eq!(transcripts(&events), [Ok(40)]);
+            assert_eq!(rig.connection(), Some(1));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_or_changed_transcript_yields_no_items() -> TestResult {
+        let refusing = Arc::new(Port {
+            largest_page: 0,
+            ..bare(EPOCH, false)
+        });
+        let mut unreadable = rig(&refusing).await?;
+        unreadable.export().await;
+        let events = unreadable.read().await?;
+        assert!(matches!(
+            transcripts(&events).as_slice(),
+            [Err(SessionNote::ReadFailed(_))]
+        ));
+        assert_eq!(unreadable.connection(), Some(1));
+
+        let port = Arc::new(Port {
+            transcript: Mutex::new(long_transcript()),
+            ..bare(EPOCH, false)
+        });
+        let mut changed = rig(&port).await?;
+        changed.export().await;
+        let reading = changed
+            .ops
+            .reading
+            .as_mut()
+            .ok_or(TestError::Missing("running walk"))?;
+        let page = (&mut reading.step).await;
+        changed.ops.on_page(page).await;
+        port.transcript
+            .lock()
+            .map_err(ctx("transcript"))?
+            .push(asked(41, "later"));
+        let events = changed.read().await?;
+        assert_eq!(transcripts(&events), [Err(&SessionNote::Gap)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_one_walk_runs_and_only_on_an_idle_chat() -> TestResult {
+        let port = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+        let mut rig = rig(&port).await?;
+        rig.export().await;
+        rig.export().await;
+        assert_eq!(transcripts(&rig.drain()), [Err(&SessionNote::Busy)]);
+        assert_eq!(transcripts(&rig.read().await?), [Ok(4)]);
+        rig.running()?;
+        rig.export().await;
+        assert_eq!(transcripts(&rig.drain()), [Err(&SessionNote::Running)]);
+        assert!(rig.ops.reading.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_walk_ends_with_its_chat() -> TestResult {
+        for case in ["lost", "switch", "attach", "revoked"] {
+            let port = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+            let mut rig = rig(&port).await?;
+            rig.export().await;
+            match case {
+                "lost" => rig.ops.lost(Duration::ZERO).await,
+                "switch" => {
+                    let next = Action::Switch(Arc::new(Source::default()));
+                    rig.ops.on_action(next).await;
+                }
+                "attach" => {
+                    let other = rig.ops.reference(SessionId::from_str("s-other"));
+                    rig.ops.on_action(Action::Attach(other)).await;
+                }
+                _ => rig.ops.on_page(Err(PortError::Revoked)).await,
+            }
+            assert!(rig.ops.reading.is_none(), "{case}");
+            let events = rig.drain();
+            assert_eq!(transcripts(&events), [Err(&SessionNote::Stopped)], "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_asks_for_the_pending_page_on_the_new_connection() -> TestResult {
+        let first = port(EPOCH, false);
+        let second = Arc::new(talking(Some(Ok(ShareMode::Continue))));
+        let mut rig = rig(&first).await?;
+        rig.export().await;
+        rig.ops.renewed(Ok(connected(&second, &schedule(2)))).await;
+        assert_eq!(rig.connection(), Some(2));
+        assert_eq!(transcripts(&rig.read().await?), [Ok(4)]);
+        Ok(())
+    }
+
+    /// A challenge for `/settings set tui.theme dark`.
+    fn challenge(id: char, seconds: i64) -> TestResult<StepUpChallenge> {
+        Ok(StepUpChallenge {
+            stepup_id: id.to_string().repeat(32),
+            action: "config.set".into(),
+            target: "tui.theme".into(),
+            text: "config.set tui.theme: auto -> dark".into(),
+            nonce: "1".repeat(64),
+            hash: "2".repeat(64),
+            expires_at: jiff::Timestamp::now()
+                .checked_add(jiff::SignedDuration::from_secs(seconds))
+                .map_err(ctx("expiry"))?,
+        })
+    }
+
+    /// A host that lets this connection change its settings.
+    fn confirming() -> TestResult<Port> {
+        Ok(Port {
+            features: vec![features::STEPUP.to_owned()],
+            granted: ClientCaps::ALL,
+            challenge: Some(challenge('a', 60)?),
+            ..bare(EPOCH, false)
+        })
+    }
+
+    fn calls(port: &Port) -> TestResult<Vec<String>> {
+        Ok(port.control.lock().map_err(ctx("calls"))?.clone())
+    }
+
+    fn controls(events: &[DriverEvent]) -> Vec<&ControlNote> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::Control(note) => Some(note),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn challenged(events: &[DriverEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event, DriverEvent::StepUp(..)))
+    }
+
+    impl Rig {
+        async fn set_theme(&mut self) -> Vec<DriverEvent> {
+            let request = SettingsRequest::Set {
+                key: "tui.theme".into(),
+                value: "dark".into(),
+            };
+            let line = "/settings set tui.theme dark".to_owned();
+            let action = Action::Settings(self.reference.clone(), request, line);
+            self.ops.on_action(action).await;
+            self.drain()
+        }
+
+        async fn confirm(&mut self, id: char) -> Vec<DriverEvent> {
+            let id = id.to_string().repeat(32);
+            let action = Action::StepUpConfirm(self.reference.clone(), id);
+            self.ops.on_action(action).await;
+            self.drain()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_is_confirmed_once_with_the_hash_of_the_host() -> TestResult {
+        let port = Arc::new(confirming()?);
+        let mut rig = rig(&port).await?;
+        assert!(challenged(&rig.set_theme().await));
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 0);
+        // A second change waits for the first one.
+        assert_eq!(controls(&rig.set_theme().await), [&ControlNote::Pending]);
+
+        let events = rig.confirm('a').await;
+        let done = ControlNote::Confirmed { next_session: true };
+        assert_eq!(controls(&events), [&done]);
+        assert_eq!(controls(&rig.confirm('a').await), [&ControlNote::Gone]);
+        assert_eq!(
+            calls(&port)?,
+            [
+                "config_set tui.theme dark".to_owned(),
+                format!("stepup_confirm {} {}", "a".repeat(32), "2".repeat(64)),
+            ]
+        );
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_confirmation_is_reported_and_never_repeated() -> TestResult {
+        let port = Arc::new(Port {
+            loses_confirm: true,
+            ..confirming()?
+        });
+        let mut rig = rig(&port).await?;
+        rig.set_theme().await;
+        let events = rig.confirm('a').await;
+        assert!(events.iter().any(|event| matches!(event,
+            DriverEvent::Notice(text) if text.contains("Confirmation outcome unknown"))));
+        assert!(controls(&events).is_empty());
+        rig.confirm('a').await;
+        assert_eq!(calls(&port)?.len(), 2);
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_foreign_confirmation_sends_nothing() -> TestResult {
+        for (case, expected) in [
+            ("expired", ControlNote::Expired),
+            ("other id", ControlNote::Gone),
+            ("other attachment", ControlNote::Gone),
+        ] {
+            let port = Arc::new(confirming()?);
+            let mut rig = rig(&port).await?;
+            rig.set_theme().await;
+            let id = if case == "other id" { 'b' } else { 'a' };
+            match case {
+                "expired" => {
+                    let parked = rig.ops.stepup.as_mut().ok_or(TestError::Missing(case))?;
+                    parked.challenge = challenge('a', -1)?;
+                }
+                "other attachment" => {
+                    rig.reference = AttachmentRef::new(rig.reference.session.clone());
+                }
+                _ => {}
+            }
+            assert_eq!(controls(&rig.confirm(id).await), [&expected], "{case}");
+            assert!(rig.ops.stepup.is_none(), "{case}");
+            assert_eq!(calls(&port)?, ["config_set tui.theme dark"], "{case}");
+            assert_eq!(rig.receipts.load(Ordering::SeqCst), 0, "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_parked_change_ends_with_its_connection() -> TestResult {
+        for case in ["lost", "renewed", "cancelled"] {
+            let port = Arc::new(confirming()?);
+            let next = Arc::new(confirming()?);
+            let mut rig = rig(&port).await?;
+            rig.set_theme().await;
+            match case {
+                "lost" => rig.ops.lost(Duration::ZERO).await,
+                "renewed" => rig.ops.renewed(Ok(connected(&next, &schedule(2)))).await,
+                _ => {
+                    let cancel = Action::StepUpCancel(rig.reference.clone(), "a".repeat(32));
+                    rig.ops.on_action(cancel).await;
+                    assert_eq!(controls(&rig.drain()), [&ControlNote::Cancelled]);
+                }
+            }
+            rig.drain();
+            assert!(rig.ops.stepup.is_none(), "{case}");
+            rig.confirm('a').await;
+            for port in [&port, &next] {
+                assert!(
+                    !calls(port)?
+                        .iter()
+                        .any(|call| call.starts_with("stepup_confirm")),
+                    "{case}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_challenge_for_something_else_is_not_shown() -> TestResult {
+        let asked = || challenge('a', 60);
+        for wrong in [
+            StepUpChallenge {
+                action: "config.reset".into(),
+                ..asked()?
+            },
+            StepUpChallenge {
+                target: "mode.default".into(),
+                ..asked()?
+            },
+            StepUpChallenge {
+                text: " ".into(),
+                ..asked()?
+            },
+            StepUpChallenge {
+                hash: "2".repeat(63),
+                ..asked()?
+            },
+            challenge('A', 60)?,
+            challenge('a', -1)?,
+        ] {
+            let port = Arc::new(Port {
+                challenge: Some(wrong),
+                ..confirming()?
+            });
+            let mut rig = rig(&port).await?;
+            let events = rig.set_theme().await;
+            assert!(!challenged(&events));
+            assert_eq!(controls(&events), [&ControlNote::Invalid]);
+            assert!(rig.ops.stepup.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_control_no_change_is_sent() -> TestResult {
+        let port = Arc::new(Port {
+            granted: ClientCaps::OPERATE,
+            ..confirming()?
+        });
+        let mut rig = rig(&port).await?;
+        assert_eq!(
+            controls(&rig.set_theme().await),
+            [&ControlNote::SettingsDenied]
+        );
+        assert!(calls(&port)?.is_empty());
+
+        let model = Action::Model(rig.reference.clone(), Some("other".into()));
+        rig.ops.on_action(model).await;
+        let events = rig.drain();
+        assert_eq!(
+            controls(&events),
+            [&ControlNote::ModelDenied, &ControlNote::Models(Vec::new())]
+        );
+        // The list is still shown.
+        assert_eq!(calls(&port)?, ["catalog_get"]);
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_without_the_feature_still_gets_the_command_line() -> TestResult {
+        let port = Arc::new(Port {
+            features: Vec::new(),
+            ..confirming()?
+        });
+        let mut rig = rig(&port).await?;
+        assert!(controls(&rig.set_theme().await).is_empty());
+        assert_eq!(calls(&port)?, ["command_run /settings set tui.theme dark"]);
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

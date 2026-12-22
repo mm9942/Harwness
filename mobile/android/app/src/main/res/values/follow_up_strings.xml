@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="follow_up_title">Waiting messages (%1$d)</string>
+    <string name="follow_up_waiting">Is sent after the reply</string>
+    <string name="follow_up_paused">Paused</string>
+    <string name="follow_up_sending">Sending</string>
+    <string name="follow_up_uncertain">Delivery is uncertain</string>
+    <string name="follow_up_images">Images: %1$d</string>
+    <string name="follow_up_continue">Continue sending</string>
+    <string name="follow_up_edit">Edit message</string>
+    <string name="follow_up_save">Save</string>
+    <string name="follow_up_remove">Remove</string>
+    <string name="follow_up_check">Check delivery</string>
+    <string name="follow_up_check_hint">Asks the server once more. If it never received the message and the chat has not moved on, it is delivered now.</string>
+    <string name="follow_up_discard">Discard</string>
+    <string name="follow_up_dismiss">Dismiss</string>
+    <string name="follow_up_edit_too_late">This message is already on its way or gone. Your change was not saved.</string>
+    <string name="follow_up_not_saved">The phone could not save this message. It was not sent.</string>
+    <string name="follow_up_queue_not_saved">The waiting messages could not be saved. They are lost when the app ends.</string>
+    <string name="follow_up_unreadable">Saved waiting messages could not be read. They were not sent.</string>
+    <string name="follow_up_previous_rejected">The previous message was rejected with its images. The waiting messages are paused.</string>
+    <string name="follow_up_check_stale">The server has no confirmation of this message and the chat has moved on. Check the history before you write it again.</string>
+    <string name="follow_up_check_open">Delivery is still unconfirmed.</string>
+    <string name="follow_up_needs_text">Write a text with the images. Images alone can be sent after the reply.</string>
+    <string name="follow_up_full">No more messages or images can wait here. Send this one after the reply.</string>
+    <string name="follow_up_files_wait">Files can be sent when the reply has ended and no message is waiting.</string>
+    <string name="follow_up_library_wait">Library images can be sent when the reply has ended and no message is waiting.</string>
+    <string name="follow_up_rewrite_wait">You can change this message when the reply has ended and no message is waiting.</string>
+    <string name="follow_up_stopping">Stopping the reply</string>
+    <string name="follow_up_stop_not_active">The server is not running this reply. The chat is being updated.</string>
+    <string name="follow_up_stop_refused">The server refused to stop this reply.</string>
+    <string name="follow_up_stop_unconfirmed">The stop is not confirmed. The reply may still be running.</string>
+</resources>

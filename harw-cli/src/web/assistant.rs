@@ -139,6 +139,10 @@ struct Session {
     notebook: notebook::Notebook,
     management: manage::Management,
     unread_watch: manage::InboxWatch,
+    defense: slots::DefenseState,
+    teams: slots::TeamsState,
+    provisioning: slots::ProvisioningState,
+    result_decision: slots::ResultDecisionState,
     monitor: Option<endpoint::Monitor>,
 }
 
@@ -196,6 +200,10 @@ impl Bridge {
             notebook: Default::default(),
             management: Default::default(),
             unread_watch: Default::default(),
+            defense: Default::default(),
+            teams: Default::default(),
+            provisioning: Default::default(),
+            result_decision: Default::default(),
             monitor: None,
         };
         session.verify(&self.home).await?;
@@ -380,6 +388,10 @@ impl Session {
         self.notebook = Default::default();
         self.management = Default::default();
         self.unread_watch = Default::default();
+        self.defense = Default::default();
+        self.teams = Default::default();
+        self.provisioning = Default::default();
+        self.result_decision = Default::default();
         self.questions = Default::default();
     }
 
@@ -460,6 +472,37 @@ impl Session {
         }
         if !matches!(command, Command::Manage { .. }) {
             self.management = Default::default();
+        }
+        // The page sends these two in the background. An open form survives them.
+        if !matches!(
+            command,
+            Command::Domain {
+                domain: harw_web::assistant::AssistantDomain::Defense,
+                ..
+            } | Command::History { before: None }
+                | Command::Refresh {}
+        ) {
+            self.defense.withdraw();
+        }
+        if !matches!(
+            command,
+            Command::Domain {
+                domain: harw_web::assistant::AssistantDomain::Teams,
+                ..
+            } | Command::History { before: None }
+                | Command::Refresh {}
+        ) {
+            self.teams.withdraw();
+        }
+        if !matches!(
+            command,
+            Command::Domain {
+                domain: harw_web::assistant::AssistantDomain::Provisioning,
+                ..
+            } | Command::History { before: None }
+                | Command::Refresh {}
+        ) {
+            self.provisioning.withdraw();
         }
         self.unread_watch.clear_alert();
         if matches!(command, Command::Reconnect {} | Command::Resume {}) {

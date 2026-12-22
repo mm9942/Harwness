@@ -730,6 +730,26 @@ fn ended_check(runtime: &Path) -> Option<BudgetEvidence> {
     }))
 }
 
+/// Private job records of this owner's team and peer work. Absent or unsafe
+/// directories are skipped, so their reservations stay held.
+fn private_stores(remote_dir: &Path, scope: &AssistantScope) -> Vec<JobStore> {
+    [
+        ("harw.team.owner/v1", "personal-uia-teams", Some("ledger")),
+        ("harw.peer-work.owner/v1", "personal-uia-peer-v1", None),
+    ]
+    .into_iter()
+    .filter_map(|(domain, root, child)| {
+        let owner = ContentDigest::of(&serde_json::to_vec(&(domain, scope)).ok()?);
+        let mut path = remote_dir.join(root).join(owner.to_string());
+        if let Some(child) = child {
+            path.push(child);
+        }
+        open_private(&path).ok()?;
+        Some(JobStore::new(&path))
+    })
+    .collect()
+}
+
 fn reconcile_abandoned(
     remote_dir: &Path,
     scope: &AssistantScope,
@@ -742,7 +762,11 @@ fn reconcile_abandoned(
         let evidence = if is_check(&lease.request.work) {
             check_runtime(remote_dir, scope, &lease).and_then(|runtime| ended_check(&runtime))
         } else {
-            judge(jobs, &lease, None)
+            judge(jobs, &lease, None).or_else(|| {
+                private_stores(remote_dir, scope)
+                    .iter()
+                    .find_map(|jobs| judge(jobs, &lease, None))
+            })
         };
         let Some(evidence) = evidence else {
             continue;

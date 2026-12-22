@@ -9,6 +9,7 @@ use harw_types::ContentDigest;
 pub mod child_info;
 pub mod context;
 pub mod credential;
+pub mod object;
 pub mod receipt;
 
 /// Draft header version. This is not a negotiated feature.

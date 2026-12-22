@@ -127,6 +127,7 @@ impl ProviderStore {
         keystore: Arc<dyn PlatformKeystore>,
     ) -> Result<Arc<Self>, MobileError> {
         let home = AppHome::open(std::path::Path::new(&files_dir))?;
+        migrate_guessed_windows(&home);
         Ok(Arc::new(Self::from_parts(home, keystore)))
     }
 
@@ -510,7 +511,7 @@ impl ProviderStore {
         let stored = toml::from_str::<ProviderToml>(&rendered)
             .map_err(|_| internal("the rendered provider route is invalid"))?;
         write_private_atomic(&path, rendered.as_bytes())?;
-        let _ = self.ensure_model_files(&route_id, &stored, None);
+        let _ = self.ensure_model_files(&route_id, &stored, WindowChange::Keep);
         Ok(())
     }
 
@@ -548,7 +549,8 @@ impl ProviderStore {
         Ok(())
     }
 
-    /// Kontextfenster (Token) der Modelle dieses Providers; `None`, wenn keines festgelegt ist.
+    /// Festgelegtes Kontextfenster (Token) des Standardmodells dieses Providers; `None`, wenn keines
+    /// gespeichert ist und damit die bekannten Grenzen des Modells gelten.
     pub fn route_context_window(&self, route_id: String) -> Result<Option<u64>, MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
@@ -558,12 +560,14 @@ impl ProviderStore {
                 .ok()?
                 .get("context_window")?
                 .as_integer()
-                .map(|n| n as u64)
+                .and_then(|n| u64::try_from(n).ok())
+                .filter(|n| *n > 0)
         }))
     }
 
-    /// Setzt das Kontextfenster für alle Modelle dieses Providers. Es bestimmt, wann der Chat verdichtet wird; ein
-    /// unbekanntes Modell gilt sonst nur als 32k groß und wird viel zu früh gekürzt.
+    /// Setzt das Kontextfenster für alle Modelle dieses Providers. Es bestimmt, wann der Chat verdichtet wird.
+    /// Ohne festgelegten Wert gelten die bekannten Grenzen des Modells, sonst 128.000 Token bei einem
+    /// Cloud-Modell und 32.768 bei einem eigenen Server.
     pub fn set_route_context_window(
         &self,
         route_id: String,
@@ -577,7 +581,16 @@ impl ProviderStore {
         }
         let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
-        self.ensure_model_files(&route_id, &provider, Some(tokens))
+        self.ensure_model_files(&route_id, &provider, WindowChange::Set(tokens))
+    }
+
+    /// Entfernt das festgelegte Kontextfenster aller Modelle dieses Providers; danach gelten wieder die
+    /// bekannten Grenzen des jeweiligen Modells.
+    pub fn clear_route_context_window(&self, route_id: String) -> Result<(), MobileError> {
+        check_id(&route_id).map_err(|_| unknown_route())?;
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
+        self.ensure_model_files(&route_id, &provider, WindowChange::Clear)
     }
 
     /// Removes the route file and its secret, and deselects it when active.
@@ -882,7 +895,7 @@ impl ProviderStore {
             // reported as a failed update and invite a duplicate write.
             let _ = self.secrets.remove(previous);
         }
-        let _ = self.ensure_model_files(&prepared.id, &prepared.provider, None);
+        let _ = self.ensure_model_files(&prepared.id, &prepared.provider, WindowChange::Keep);
         Ok(())
     }
 }
@@ -1234,6 +1247,267 @@ fn route_image_input(
     })
 }
 
+/// Window of a cloud model that neither the user nor the catalogue describes;
+/// current cloud models have at least this much.
+#[cfg(feature = "local-host")]
+const UNKNOWN_CLOUD_WINDOW: u64 = 128_000;
+
+/// Window of a model on an own server without a typed value. The same as the
+/// runtime's `UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS`; without a value the
+/// session would keep the window of the model it used before.
+#[cfg(feature = "local-host")]
+const UNKNOWN_LOCAL_WINDOW: u64 = 32_768;
+
+/// Limits of `model` on an API route: the value typed by the user, then the
+/// limits of the Foundry deployment (they also cap a typed value), then the
+/// bundled catalogue. `None` only when the route or model is unknown.
+///
+/// Reads settings only. Takes no lock and makes no network call, because the
+/// session asks before every model round.
+#[cfg(feature = "local-host")]
+pub(crate) fn route_model_limits(
+    home: &AppHome,
+    route_id: &str,
+    model: &str,
+) -> Option<harw_core::ActiveModelLimits> {
+    if model.is_empty() {
+        return None;
+    }
+    let config = route_config(home).ok()?;
+    let provider = config.providers.get(route_id)?;
+    // The map has no order of its own. The entry of the model itself wins.
+    let mut listed = config
+        .models
+        .iter()
+        .filter(|(_, entry)| {
+            entry.provider == route_id
+                && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
+        })
+        .collect::<Vec<_>>();
+    listed.sort_by_key(|(key, entry)| (entry.id != model, *key));
+    // The map keeps one entry per model id, also when two routes offer the
+    // same model. The route's own file therefore comes first.
+    let own = own_model_entry(home, route_id, model);
+    let entries = own
+        .iter()
+        .chain(listed.into_iter().map(|(_, entry)| entry))
+        .collect::<Vec<_>>();
+    let typed = entries
+        .iter()
+        .find_map(|entry| entry.context_window.filter(|window| *window > 0));
+    let max_output = entries.iter().find_map(|entry| entry.max_tokens);
+    let reasoning = entries.iter().any(|entry| entry.reasoning);
+    if provider.api == API_OPENAI_CHAT
+        && let Some(limits) =
+            harw_provider_http::azure_foundry_chat_token_limits(route_id, &provider.base_url, model)
+    {
+        let window = u64::from(limits.context_window);
+        let most = u64::from(limits.max_output_tokens);
+        return Some(harw_core::ActiveModelLimits {
+            window_tokens: typed.map_or(window, |typed| typed.min(window)),
+            max_output_tokens: Some(max_output.map_or(most, |own| own.min(most))),
+            thinking: reasoning,
+        });
+    }
+    // An own server has the window it was started with, not the vendor's.
+    let local = provider.is_local();
+    let catalog = if local {
+        None
+    } else {
+        entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .chain([model])
+            .find_map(catalog_limits)
+    };
+    let unknown = if local {
+        UNKNOWN_LOCAL_WINDOW
+    } else {
+        UNKNOWN_CLOUD_WINDOW
+    };
+    Some(harw_core::ActiveModelLimits {
+        window_tokens: typed
+            .or(catalog
+                .map(|entry| entry.window)
+                .filter(|window| *window > 0))
+            .unwrap_or(unknown),
+        max_output_tokens: max_output.or(catalog.and_then(|entry| entry.max_output)),
+        thinking: reasoning || catalog.is_some_and(|entry| entry.thinking),
+    })
+}
+
+/// The model file the app keeps for exactly this route and model. A missing,
+/// unusable or foreign file adds nothing.
+#[cfg(feature = "local-host")]
+fn own_model_entry(home: &AppHome, route_id: &str, model: &str) -> Option<harw_config::ModelToml> {
+    let path = home
+        .home()
+        .join("models")
+        .join(model_file_name(route_id, model));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ROUTE_FILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let entry: harw_config::ModelToml = toml::from_str(&text).ok()?;
+    (entry.id == model && entry.provider == route_id).then_some(entry)
+}
+
+/// Limits of one bundled catalogue model.
+#[cfg(feature = "local-host")]
+#[derive(Clone, Copy)]
+struct CatalogLimits {
+    window: u64,
+    max_output: Option<u64>,
+    thinking: bool,
+}
+
+/// The bundled entry for `model`. The matching below mirrors
+/// `harw-runtime/src/assembly.rs`; this crate has no direct dependency on it.
+#[cfg(feature = "local-host")]
+fn catalog_limits(model: &str) -> Option<CatalogLimits> {
+    use harw_model_catalog::descriptor::{ReasoningSupport, bootstrap_descriptors};
+
+    static CATALOG: std::sync::OnceLock<std::collections::HashMap<String, CatalogLimits>> =
+        std::sync::OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        bootstrap_descriptors()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.model.as_str().to_owned(),
+                    CatalogLimits {
+                        window: u64::from(entry.context_window),
+                        max_output: entry.max_output_tokens.map(u64::from),
+                        thinking: !matches!(entry.capabilities.reasoning, ReasoningSupport::None),
+                    },
+                )
+            })
+            .collect()
+    });
+    let key = match_catalog_key(catalog.keys().map(String::as_str), model)?;
+    catalog.get(key).copied()
+}
+
+/// Lower case, without a provider prefix and without date or `-latest`
+/// suffixes. Mirrors the runtime.
+#[cfg(feature = "local-host")]
+fn normalize_model_id(model_id: &str) -> String {
+    let lowered = model_id.trim().to_ascii_lowercase();
+    let mut id = lowered
+        .rsplit_once('/')
+        .map_or(lowered.as_str(), |(_, tail)| tail)
+        .to_owned();
+    loop {
+        let before = id.len();
+        if let Some(stripped) = id.strip_suffix("-latest") {
+            id = stripped.to_owned();
+        }
+        // `@YYYYMMDD` or any other `@` version.
+        if let Some((head, _)) = id.rsplit_once('@')
+            && !head.is_empty()
+        {
+            id = head.to_owned();
+        }
+        // `-YYYY-MM-DD`. Only ASCII bytes match, so the cut is a character boundary.
+        let bytes = id.as_bytes();
+        let len = bytes.len();
+        if len > 11 {
+            let is_iso_date =
+                bytes[len - 11..]
+                    .iter()
+                    .enumerate()
+                    .all(|(index, byte)| match index {
+                        0 | 5 | 8 => *byte == b'-',
+                        _ => byte.is_ascii_digit(),
+                    });
+            if is_iso_date {
+                id.truncate(len - 11);
+            }
+        }
+        // `-YYYYMMDD` or `-YYMM`.
+        let strip_numeric = id.rsplit_once('-').is_some_and(|(head, tail)| {
+            !head.is_empty()
+                && (tail.len() == 8 || tail.len() == 4)
+                && tail.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if strip_numeric && let Some((head, _)) = id.rsplit_once('-') {
+            id = head.to_owned();
+        }
+        if id.len() == before {
+            return id;
+        }
+    }
+}
+
+/// `4.5` and `4-5` name the same version: every dot between two digits
+/// becomes a dash. Mirrors the runtime.
+#[cfg(feature = "local-host")]
+fn version_dots_to_dashes(id: &str) -> String {
+    let bytes = id.as_bytes();
+    id.char_indices()
+        .map(|(index, character)| {
+            let between_digits = character == '.'
+                && index > 0
+                && bytes.get(index - 1).is_some_and(u8::is_ascii_digit)
+                && bytes.get(index + 1).is_some_and(u8::is_ascii_digit);
+            if between_digits { '-' } else { character }
+        })
+        .collect()
+}
+
+/// The catalogue key for a model id: exact, normalized, with dots as dashes,
+/// then the longest key that is a prefix up to a separator. The smallest key
+/// wins a tie, so the order of the map does not matter. Mirrors the runtime.
+#[cfg(feature = "local-host")]
+fn match_catalog_key<'a>(keys: impl Iterator<Item = &'a str>, model_id: &str) -> Option<&'a str> {
+    let keys: Vec<&'a str> = keys.collect();
+    if let Some(exact) = keys.iter().copied().find(|key| *key == model_id) {
+        return Some(exact);
+    }
+    let wanted = normalize_model_id(model_id);
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_dashed = version_dots_to_dashes(&wanted);
+    let mut normalized_hit: Option<&'a str> = None;
+    let mut dashed_hit: Option<&'a str> = None;
+    let mut prefix_hit: Option<(usize, &'a str)> = None;
+    for key in keys {
+        let normalized = normalize_model_id(key);
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized == wanted {
+            if normalized_hit.is_none_or(|current| key < current) {
+                normalized_hit = Some(key);
+            }
+            continue;
+        }
+        let dashed = version_dots_to_dashes(&normalized);
+        if dashed == wanted_dashed {
+            if dashed_hit.is_none_or(|current| key < current) {
+                dashed_hit = Some(key);
+            }
+            continue;
+        }
+        let at_boundary = wanted_dashed
+            .strip_prefix(dashed.as_str())
+            .is_some_and(|rest| rest.starts_with(['-', '.', ':', '@', '_', '[']));
+        if at_boundary {
+            let better = prefix_hit.is_none_or(|(len, current)| {
+                normalized.len() > len || (normalized.len() == len && key < current)
+            });
+            if better {
+                prefix_hit = Some((normalized.len(), key));
+            }
+        }
+    }
+    normalized_hit
+        .or(dashed_hit)
+        .or(prefix_hit.map(|(_, key)| key))
+}
+
 /// Whether the bundled catalogue lists `model` with image input for this route or for the
 /// official endpoint behind it.
 #[cfg(feature = "local-host")]
@@ -1516,13 +1790,14 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
     ));
 }
 
-/// Replace only the value of the top-level setting. Aliases, transport
-/// options, nested tables and comments in imported profiles stay intact.
+/// Replace only the value of the top-level setting, or remove its line for
+/// `None`. Aliases, transport options, nested tables and other comments in
+/// imported profiles stay intact.
 fn edit_model_context(
     mut source: String,
     route_id: &str,
     model: &str,
-    window: u64,
+    window: Option<u64>,
 ) -> Result<String, MobileError> {
     #[derive(serde::Deserialize)]
     struct Identity {
@@ -1536,11 +1811,36 @@ fn edit_model_context(
     if existing.id != model || existing.provider != route_id {
         return Err(internal("the model file belongs to a different model"));
     }
-    if let Some(value) = existing.context_window {
-        let span = value.span();
-        if source.get(span.clone()).is_none() {
-            return Err(internal("the model context window cannot be edited"));
+    let uneditable = || internal("the model context window cannot be edited");
+    // A byte order mark belongs to no line.
+    let start = if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let span = existing.context_window.map(|value| value.span());
+    if span
+        .as_ref()
+        .is_some_and(|span| source.get(span.clone()).is_none())
+    {
+        return Err(uneditable());
+    }
+    let Some(window) = window else {
+        let Some(span) = span else {
+            return Ok(source);
+        };
+        let line = source[..span.start].rfind('\n').map_or(start, |at| at + 1);
+        let end = source[span.end..]
+            .find('\n')
+            .map_or(source.len(), |at| span.end + at + 1);
+        source.replace_range(line..end, "");
+        let left: Identity = toml::from_str(&source).map_err(|_| uneditable())?;
+        if left.context_window.is_some() || left.id != model || left.provider != route_id {
+            return Err(uneditable());
         }
+        return Ok(source);
+    };
+    if let Some(span) = span {
         source.replace_range(span, &window.to_string());
     } else {
         // Appending at EOF could accidentally write into a nested table.
@@ -1549,80 +1849,93 @@ fn edit_model_context(
         } else {
             "\n"
         };
-        let start = if source.starts_with('\u{feff}') {
-            '\u{feff}'.len_utf8()
-        } else {
-            0
-        };
         source.insert_str(start, &format!("context_window = {window}{newline}"));
     }
     Ok(source)
 }
 
+/// File name of a model below `models/` of the app home.
+fn model_file_name(route_id: &str, model: &str) -> String {
+    let safe: String = format!("{route_id}--{model}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{safe}.toml")
+}
+
+/// What happens to the stored context window of a route's models.
+#[derive(Clone, Copy)]
+enum WindowChange {
+    Keep,
+    Set(u64),
+    Clear,
+}
+
 impl ProviderStore {
     fn model_file(&self, route_id: &str, model: &str) -> std::path::PathBuf {
-        let safe: String = format!("{route_id}--{model}")
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.home.home().join("models").join(format!("{safe}.toml"))
+        self.home
+            .home()
+            .join("models")
+            .join(model_file_name(route_id, model))
     }
 
-    /// Writes missing model files with their known context window (128k
-    /// fallback). Existing windows change only when explicitly overridden.
+    /// Writes missing model files without a context window: a missing value
+    /// means automatic, and the chat then uses the known limits of the model.
+    /// Existing files change only when the window is set or cleared.
     fn ensure_model_files(
         &self,
         route_id: &str,
         provider: &ProviderToml,
-        force: Option<u64>,
+        change: WindowChange,
     ) -> Result<(), MobileError> {
+        let keep = matches!(change, WindowChange::Keep);
+        let window = match change {
+            WindowChange::Set(tokens) => Some(tokens),
+            WindowChange::Keep | WindowChange::Clear => None,
+        };
         crate::home::create_private_dir(&self.home.home().join("models"))?;
+        // The new text of each file; `None` leaves it as it is.
         let mut prepared = std::collections::BTreeMap::new();
         for model in &provider.models {
             let path = self.model_file(route_id, model);
             // Different model IDs can have identical file names after escaping.
             // Preflight every edit before replacing even the first model file.
             if prepared.contains_key(&path) {
-                if force.is_some() {
+                if !keep {
                     return Err(internal("model file names overlap"));
                 }
                 continue;
             }
             match std::fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ if force.is_none() => continue,
+                _ if keep => continue,
                 Ok(meta) if meta.is_file() && meta.len() <= MAX_ROUTE_FILE_BYTES => {
                     let source = std::fs::read_to_string(&path)
                         .map_err(|_| internal("could not read the model file"))?;
-                    let tokens = force.ok_or_else(|| internal("missing model context window"))?;
-                    prepared.insert(path, edit_model_context(source, route_id, model, tokens)?);
+                    let edited = edit_model_context(source.clone(), route_id, model, window)?;
+                    prepared.insert(path, (edited != source).then_some(edited));
                     continue;
                 }
                 _ => return Err(internal("the model file is not accessible")),
             }
-            let window = force.unwrap_or_else(|| {
-                #[cfg(feature = "local-host")]
-                if provider.api == API_OPENAI_CHAT
-                    && let Some(limits) = harw_provider_http::azure_foundry_chat_token_limits(
-                        route_id,
-                        &provider.base_url,
-                        model,
-                    )
-                {
-                    return u64::from(limits.context_window);
-                }
-                128_000
-            });
+            if matches!(change, WindowChange::Clear) {
+                prepared.insert(path, None);
+                continue;
+            }
             let mut table = toml::Table::new();
             table.insert("id".into(), toml::Value::String(model.clone()));
             table.insert("provider".into(), toml::Value::String(route_id.to_owned()));
-            table.insert("context_window".into(), toml::Value::Integer(window as i64));
+            if let Some(tokens) = window {
+                let tokens = i64::try_from(tokens)
+                    .map_err(|_| internal("the model context window is too large"))?;
+                table.insert("context_window".into(), toml::Value::Integer(tokens));
+            }
             #[cfg(feature = "local-host")]
             if provider.api == API_OPENAI_CHAT
                 && harw_provider_http::is_azure_foundry_chat(route_id, &provider.base_url)
@@ -1639,17 +1952,112 @@ impl ProviderStore {
             }
             let rendered =
                 toml::to_string(&table).map_err(|_| internal("could not render the model file"))?;
-            prepared.insert(path, rendered);
+            prepared.insert(path, Some(rendered));
         }
         for (path, text) in prepared {
+            let Some(text) = text else { continue };
             let saved = write_private_atomic(&path, text.as_bytes());
             // Seeding missing model files after a route save is best effort.
-            if force.is_some() {
+            if !keep {
                 saved?;
             }
         }
         Ok(())
     }
+}
+
+/// Marker in the app home: the guessed windows have been removed.
+const WINDOW_MARKER: &str = ".model-windows-v1";
+
+/// The window earlier versions wrote for every new model without knowing it.
+const GUESSED_WINDOW: i64 = 128_000;
+
+/// Removes, once per app home, the windows earlier versions only guessed.
+///
+/// A 128,000 typed by the user into a file that holds nothing else cannot be
+/// told apart and becomes automatic too. The marker also protects a value
+/// typed later. Never waits: a route save holds the lock during its network
+/// check, and the next opening tries again. The caller must not hold
+/// [`ROUTE_WRITES`].
+pub(crate) fn migrate_guessed_windows(home: &AppHome) {
+    let marker = home.home().join(WINDOW_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let _guard = match ROUTE_WRITES.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if !marker.exists() && remove_guessed_windows(home).is_ok() {
+        // Without the marker the next opening looks again.
+        let _ = write_private_atomic(&marker, b"");
+    }
+}
+
+/// Removes [`GUESSED_WINDOW`] from model files that hold nothing but
+/// generated settings. Every other file stays as it is.
+fn remove_guessed_windows(home: &AppHome) -> Result<(), MobileError> {
+    let unreadable = |_: std::io::Error| internal("could not read the model files");
+    let entries = match std::fs::read_dir(home.home().join("models")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(unreadable(error)),
+    };
+    for entry in entries {
+        let path = entry.map_err(unreadable)?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(unreadable)?;
+        if !meta.is_file() || meta.len() > MAX_ROUTE_FILE_BYTES {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(unreadable)?;
+        let Ok(source) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Some((route_id, model)) = guessed_window_owner(&source) else {
+            continue;
+        };
+        let expected = model_file_name(&route_id, &model);
+        if path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
+            continue;
+        }
+        let edited = edit_model_context(source, &route_id, &model, None)?;
+        write_private_atomic(&path, edited.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `(provider, id)` of a model file that only holds generated settings and
+/// the guessed window; `None` for any other file.
+fn guessed_window_owner(source: &str) -> Option<(String, String)> {
+    if source.contains('#') {
+        return None;
+    }
+    let table: toml::Table = toml::from_str(source).ok()?;
+    let generated = table.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "id" | "provider" | "context_window" | "input_types"
+        )
+    });
+    let types = table.get("input_types").is_none_or(|value| {
+        value.as_array().is_some_and(|types| {
+            types
+                .iter()
+                .map(toml::Value::as_str)
+                .eq([Some("text"), Some("image")])
+        })
+    });
+    if !generated || !types || table.get("context_window")?.as_integer() != Some(GUESSED_WINDOW) {
+        return None;
+    }
+    Some((
+        table.get("provider")?.as_str()?.to_owned(),
+        table.get("id")?.as_str()?.to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -1818,9 +2226,19 @@ requests_per_minute = 3
             source.replace("32_768", "128000")
         );
         let missing = source.replace("context_window = 32_768 # local override\n", "");
-        let inserted = edit_model_context(missing.clone(), "xai", model, 128_000)?;
+        let inserted = edit_model_context(missing.clone(), "xai", model, Some(128_000))?;
         assert_eq!(toml::from_str::<toml::Table>(&inserted)?, expected);
         assert!(inserted.ends_with(&missing));
+
+        // Automatic removes exactly that line.
+        store.clear_route_context_window("xai".into())?;
+        assert_eq!(std::fs::read_to_string(&path)?, missing);
+        assert_eq!(store.route_context_window("xai".into())?, None);
+        store.clear_route_context_window("xai".into())?;
+        assert_eq!(std::fs::read_to_string(&path)?, missing);
+        std::fs::remove_file(&path)?;
+        store.clear_route_context_window("xai".into())?;
+        assert!(!path.exists());
 
         for bad in ["invalid =", "id = 'other'\nprovider = 'xai'"] {
             std::fs::write(&path, bad)?;
@@ -1861,9 +2279,218 @@ requests_per_minute = 3
         )?;
         store.set_route_context_window(id.to_owned(), 128_000)?;
         store.set_route_models(id.to_owned(), vec![fresh.to_owned(), legacy.to_owned()])?;
-        assert_eq!(store.route_context_window(id.to_owned())?, Some(1_000_000));
+        assert_eq!(store.route_context_window(id.to_owned())?, None);
         store.set_route_models(id.to_owned(), vec![legacy.to_owned(), fresh.to_owned()])?;
         assert_eq!(store.route_context_window(id.to_owned())?, Some(128_000));
+        let window = |model: &str| {
+            route_model_limits(store.home(), id, model).map(|limits| limits.window_tokens)
+        };
+        assert_eq!(window(fresh), Some(1_000_000));
+
+        // The deployment caps a typed value, a smaller one stays.
+        store.set_route_context_window(id.to_owned(), 2_000_000)?;
+        assert_eq!(window(fresh), Some(1_000_000));
+        store.set_route_context_window(id.to_owned(), 64_000)?;
+        assert_eq!(window(fresh), Some(64_000));
+        Ok(())
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn model_limits_follow_the_typed_value_then_the_catalogue() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        for (id, url, models) in [
+            (
+                "cloud",
+                "https://openrouter.ai/api/v1",
+                [
+                    "anthropic/claude-sonnet-5",
+                    "grok-4.5-foo",
+                    "acme-unknown-1",
+                ],
+            ),
+            (
+                "own",
+                "http://127.0.0.1:9/v1",
+                ["grok-4.5", "typed", "acme-unknown-1"],
+            ),
+        ] {
+            store.import_route(
+                route(id, ProviderKind::OpenAiCompatible, url, models[0]),
+                Vec::new(),
+            )?;
+            store.set_route_models(id.into(), models.map(str::to_owned).to_vec())?;
+        }
+        let limits = |route: &str, model: &str| route_model_limits(store.home(), route, model);
+        let window =
+            |route: &str, model: &str| limits(route, model).map(|limits| limits.window_tokens);
+
+        let sonnet = limits("cloud", "anthropic/claude-sonnet-5").ok_or("no limits")?;
+        assert_eq!(sonnet.window_tokens, 1_000_000);
+        assert_eq!(sonnet.max_output_tokens, Some(128_000));
+        assert!(sonnet.thinking);
+        assert_eq!(window("cloud", "grok-4.5-foo"), Some(500_000));
+        assert_eq!(window("cloud", "acme-unknown-1"), Some(128_000));
+        // An own server never gets the vendor's window.
+        assert_eq!(window("own", "grok-4.5"), Some(32_768));
+        assert_eq!(limits("missing", "grok-4.5"), None);
+        assert_eq!(limits("cloud", ""), None);
+
+        store.set_route_context_window("cloud".into(), 64_000)?;
+        assert_eq!(window("cloud", "anthropic/claude-sonnet-5"), Some(64_000));
+        std::fs::write(
+            store.model_file("own", "typed"),
+            "id = 'typed'\nprovider = 'own'\ncontext_window = 96000\nmax_tokens = 2048\nreasoning = true\naliases = ['mine']\n",
+        )?;
+        let typed = harw_core::ActiveModelLimits {
+            window_tokens: 96_000,
+            max_output_tokens: Some(2_048),
+            thinking: true,
+        };
+        assert_eq!(limits("own", "typed"), Some(typed));
+        assert_eq!(limits("own", "mine"), Some(typed));
+        Ok(())
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn two_routes_with_the_same_model_keep_their_own_limits() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        let model = "qwen3";
+        for (id, url) in [
+            ("cloud", "https://proxy.example.com/v1"),
+            ("own", "http://127.0.0.1:9/v1"),
+        ] {
+            store.import_route(
+                route(id, ProviderKind::OpenAiCompatible, url, model),
+                Vec::new(),
+            )?;
+            store.set_route_models(id.into(), vec![model.into()])?;
+        }
+        let limits = |route: &str| route_model_limits(store.home(), route, model);
+        let window = |route: &str| limits(route).map(|limits| limits.window_tokens);
+
+        // A value typed for one route says nothing about the other one.
+        store.set_route_context_window("own".into(), 96_000)?;
+        assert_eq!(window("own"), Some(96_000));
+        assert_eq!(window("cloud"), Some(128_000));
+        store.clear_route_context_window("own".into())?;
+        store.set_route_context_window("cloud".into(), 32_000)?;
+        assert_eq!(window("cloud"), Some(32_000));
+        assert_eq!(window("own"), Some(32_768));
+
+        store.set_route_context_window("own".into(), 96_000)?;
+        for (id, max_tokens, reasoning) in [("cloud", 1_024, true), ("own", 2_048, false)] {
+            let path = store.model_file(id, model);
+            let source = std::fs::read_to_string(&path)?;
+            std::fs::write(
+                &path,
+                format!("{source}max_tokens = {max_tokens}\nreasoning = {reasoning}\n"),
+            )?;
+        }
+        for (id, window_tokens, max_tokens, thinking) in [
+            ("cloud", 32_000, 1_024, true),
+            ("own", 96_000, 2_048, false),
+        ] {
+            assert_eq!(
+                limits(id),
+                Some(harw_core::ActiveModelLimits {
+                    window_tokens,
+                    max_output_tokens: Some(max_tokens),
+                    thinking,
+                }),
+                "{id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_the_window_keeps_line_endings_and_other_lines() -> TestResult {
+        let clear = |source: &str| edit_model_context(source.to_owned(), "xai", "m", None);
+        assert_eq!(
+            clear("id = 'm'\r\ncontext_window = 9000 # typed\r\nprovider = 'xai'\r\n")?,
+            "id = 'm'\r\nprovider = 'xai'\r\n"
+        );
+        assert_eq!(
+            clear("context_window = 9000\nid = 'm'\nprovider = 'xai'")?,
+            "id = 'm'\nprovider = 'xai'"
+        );
+        assert_eq!(
+            clear("id = 'm'\nprovider = 'xai'\ncontext_window = 9000")?,
+            "id = 'm'\nprovider = 'xai'\n"
+        );
+        // A setting of the same name in a table is not the model's window.
+        let nested = "id = 'm'\nprovider = 'xai'\n[other]\ncontext_window = 9000\n";
+        assert_eq!(clear(nested)?, nested);
+        assert!(clear("id = 'other'\nprovider = 'xai'\ncontext_window = 9000\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_guessed_windows_in_generated_files_are_removed() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        let models = store.home().home().join("models");
+        remove_guessed_windows(store.home())?;
+        std::fs::create_dir_all(&models)?;
+        let generated =
+            |id: &str| format!("context_window = 128000\nid = \"{id}\"\nprovider = \"xai\"\n");
+        let images = "input_types = [\"text\", \"image\"]\n";
+        let cleaned = [
+            ("xai--plain.toml", generated("plain")),
+            ("xai--a_b.toml", generated("a/b")),
+            (
+                "xai--seeing.toml",
+                format!("{images}{}", generated("seeing")),
+            ),
+        ];
+        let kept = [
+            ("xai--extra.toml", generated("extra") + "max_tokens = 128\n"),
+            (
+                "xai--other.toml",
+                generated("other").replace("128000", "64000"),
+            ),
+            ("xai--note.toml", generated("note") + "# mine\n"),
+            (
+                "xai--text.toml",
+                generated("text") + "input_types = [\"text\"]\n",
+            ),
+            ("renamed.toml", generated("renamed")),
+            ("xai--broken.toml", "context_window = 128000\nid =".into()),
+        ];
+        for (name, text) in cleaned.iter().chain(&kept) {
+            std::fs::write(models.join(name), text)?;
+        }
+        remove_guessed_windows(store.home())?;
+        for (name, text) in &cleaned {
+            assert_eq!(
+                std::fs::read_to_string(models.join(name))?,
+                text.replace("context_window = 128000\n", ""),
+                "{name}"
+            );
+        }
+        for (name, text) in &kept {
+            assert_eq!(&std::fs::read_to_string(models.join(name))?, text, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_typed_after_the_migration_stays() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        store.import_route(
+            route(
+                "xai",
+                ProviderKind::OpenAiCompatible,
+                "https://api.x.ai/v1",
+                "grok-4.6",
+            ),
+            Vec::new(),
+        )?;
+        write_private_atomic(&store.home().home().join(WINDOW_MARKER), b"")?;
+        store.set_route_context_window("xai".into(), 128_000)?;
+        migrate_guessed_windows(store.home());
+        assert_eq!(store.route_context_window("xai".into())?, Some(128_000));
         Ok(())
     }
 

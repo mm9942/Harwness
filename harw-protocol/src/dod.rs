@@ -106,6 +106,8 @@ pub enum SensorState {
     Bound,
     Retrying,
     Degraded,
+    /// The hardware does not exist on the reported machine. Not a fault.
+    NotPresent,
     #[serde(other)]
     Unknown,
 }
@@ -146,6 +148,13 @@ pub struct SnapshotRequest {
     /// Look up this exact retained request for the admitted answer actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_request_id: Option<String>,
+    /// Attach the known origin to findings and history entries. Together with
+    /// `history` this needs the separately negotiated `DOD_HISTORY_V1`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_origin: bool,
+    /// Read one page of the server's own history of older incidents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryRequest>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -238,6 +247,11 @@ impl SnapshotRequest {
         {
             return Err(crate::PortError::Protocol(
                 "invalid DoD question or receipt query".into(),
+            ));
+        }
+        if self.receipt_request_id.is_some() && (self.include_origin || self.history.is_some()) {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD history query".into(),
             ));
         }
         Ok(())
@@ -537,7 +551,9 @@ pub struct InboxPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_scope: Option<String>,
     /// Contiguous terminal source position, independent of routing and journal cursors.
-    /// After a coverage gap, exact retained outcomes may be newer than this prefix.
+    /// The prefix stops at an open gap and continues behind it once the gap is
+    /// historic. The gap itself stays visible in [`Snapshot::dispatcher`]. Until
+    /// then exact retained outcomes may be newer than this prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_committed: Option<FeedCursor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -898,17 +914,33 @@ pub struct FindingRow {
     /// attribution is present with empty fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<FindingAttribution>,
+    /// Absent unless requested, and on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<FindingOrigin>,
 }
 
 mod assigned;
 mod attribution;
+mod dispatcher;
+mod history;
 pub mod incident;
+mod origin;
 mod overview;
 mod sensor;
 mod severity;
 mod wake;
 pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
 pub use attribution::{FindingAttribution, FindingCgroup, FindingProcess};
+pub use dispatcher::{
+    DispatcherGap, DispatcherGapReason, DispatcherState, DispatcherStop, DispatcherView,
+};
+pub use history::{
+    HistoryCursor, HistoryPage, HistoryRequest, IncidentEntry, IncidentKind, IncidentOutcome,
+    MAX_ENTRY_FINDINGS, MAX_HISTORY_CURSOR_BYTES, MAX_HISTORY_ROWS,
+};
+pub use origin::{
+    FindingOrigin, MAX_ORIGIN_FACTS, OriginCertainty, OriginFact, OriginKind, OriginReason,
+};
 pub use overview::{
     MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary,
 };
@@ -971,6 +1003,9 @@ pub struct Snapshot {
     /// Gateway owner's current read-only status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_status: Option<String>,
+    /// What the dispatcher does now and its newest gap. Absent on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatcher: Option<DispatcherView>,
     pub findings: Vec<FindingRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdicts: Option<VerdictPage>,
@@ -980,6 +1015,10 @@ pub struct Snapshot {
     pub feed: Option<FeedPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox: Option<InboxPage>,
+    /// One requested page of older incidents. Absent on older hosts and when
+    /// the owner keeps no history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryPage>,
 }
 
 /// Availability and recency of the independent journal projection.
@@ -1028,6 +1067,8 @@ impl Snapshot {
                 .owner_status
                 .as_deref()
                 .is_some_and(|status| !label(status))
+            || self.dispatcher.as_ref().is_some_and(|view| !view.valid())
+            || self.history.as_ref().is_some_and(|page| !page.valid())
             || !self.valid_health()
             || !self.valid_findings()
             || self.verdicts.as_ref().is_some_and(|page| !page.valid())
@@ -1213,7 +1254,11 @@ impl Snapshot {
                         || (row.basis.is_none()
                             && row.sensor.is_none()
                             && row.record_digest.is_none()
-                            && row.attribution.is_none()))
+                            && row.attribution.is_none()
+                            && row
+                                .origin
+                                .as_ref()
+                                .is_none_or(FindingOrigin::claims_nothing)))
             })
     }
 }
@@ -1234,6 +1279,7 @@ impl FindingRow {
                 .attribution
                 .as_ref()
                 .is_none_or(|known| known.valid(self.scope_obfuscated))
+            && self.origin.as_ref().is_none_or(FindingOrigin::valid)
             && match (&self.instance, self.sequence) {
                 (Some(instance), Some(sequence)) => FeedCursor {
                     instance: instance.clone(),
@@ -1357,11 +1403,13 @@ mod tests {
             defense_audit_unreadable: false,
             verified_empty: false,
             owner_status: None,
+            dispatcher: None,
             findings: Vec::new(),
             verdicts: None,
             feed_head: None,
             feed: None,
             inbox: None,
+            history: None,
         }
     }
 
@@ -1472,6 +1520,7 @@ mod tests {
             record_digest: Some("ab".repeat(32)),
             containment: Some(sample),
             attribution: None,
+            origin: None,
         });
         snapshot.validate()?;
         assert_eq!(
@@ -1695,6 +1744,7 @@ mod tests {
             record_digest: None,
             containment: None,
             attribution: None,
+            origin: None,
         };
         let request = FeedRequest {
             after: Some(pos(4)),

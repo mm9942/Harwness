@@ -3,6 +3,41 @@
 //! grants no egress and starts no run. Saving text cannot settle a
 //! hypothesis, and a proposal of the assistant stays one until the owner
 //! reviews it with a reason.
+//!
+//! # Contract
+//! Method `assistant.topics`, feature `assistant.topics.v1`.
+//!
+//! - Access: reading needs the `notebook share` of this device, writing needs
+//!   `share --access edit`, shown as `writable`. Only the first `Page` may
+//!   omit `sharing_revision`. Every other action repeats the one received.
+//! - Create is `Save` with `expected` 0, update is `Save` with the current
+//!   revision. `Save` replaces the whole text. A client therefore sends back
+//!   every field received with `Get`, including the hypothesis ids and
+//!   `row.next_review_at`.
+//! - A hypothesis that was reviewed, has evidence or has a proposal cannot be
+//!   left out of a `Save`. A changed statement keeps the status, sets
+//!   `needs_review` on a reviewed hypothesis and drops its pending proposal.
+//! - Pause, close and reopen are `SetState`. A closed topic accepts nothing
+//!   else. There is no delete. The [`ASSISTANT_TOPICS`] topics include closed
+//!   ones, and each of them can be reopened.
+//! - Every write is a `Preview` and then an `Apply` with the identical change
+//!   and the received `review` and `review_until`, at most 90 seconds later.
+//!   A lost answer to `Apply` is repeated unchanged and returns `replay`.
+//! - `Conflict` means that the client has to read again. `Protected` means
+//!   that this state does not allow the change: the topic is closed or a limit
+//!   is reached, a hypothesis is unknown or was left out, the evidence is a
+//!   duplicate or not available, or the text contains credentials.
+//! - `AddEvidence` names one measured run by schedule and run id, only from
+//!   the schedules of this device. The host adds URL, digest and time.
+//! - A `proposal` is only shown beside the status. The owner confirms or
+//!   declines it with `ReviewHypothesis`, by choosing a status and a reason.
+//!   Keeping the present status declines it.
+//! - Withdrawn or expired evidence keeps its row and counts in `unavailable`.
+//!   It sets `needs_review` on a hypothesis that had been reviewed and raises
+//!   the topic revision without a change by a client. Evidence pages of
+//!   different revisions must not be mixed.
+//! - `next_review_at` schedules nothing. A topic grants no network access and
+//!   no tool.
 
 use std::num::NonZeroU64;
 
@@ -306,6 +341,12 @@ pub struct AssistantHypothesis {
     pub id: String,
     pub statement: String,
     pub status: AssistantHypothesisStatus,
+    /// Reason of the current status. None while it was never reviewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Present exactly with a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<Timestamp>,
     pub supporting: u8,
     pub opposing: u8,
     /// How many of these references were withdrawn or expired.
@@ -326,6 +367,12 @@ impl AssistantHypothesis {
     fn valid(&self, checked_at: Timestamp) -> bool {
         id_valid(&self.id)
             && filled(&self.statement, LINE_BYTES, false)
+            && self.reason.is_some() == self.reviewed_at.is_some()
+            && self.reason.as_deref().is_none_or(reason_valid)
+            && self.reviewed_at.is_none_or(|at| at <= checked_at)
+            // Only the initial status needs no reason.
+            && (self.reason.is_some()
+                || (self.status == AssistantHypothesisStatus::Open && self.history.is_empty()))
             && self.evidence() <= ASSISTANT_TOPIC_EVIDENCE
             && u16::from(self.unavailable) <= self.evidence()
             && self.proposal.as_ref().is_none_or(|proposal| {
@@ -672,6 +719,8 @@ mod tests {
                 id: "h1".into(),
                 statement: "The strike is called off".into(),
                 status: AssistantHypothesisStatus::Open,
+                reason: None,
+                reviewed_at: None,
                 supporting: 2,
                 opposing: 1,
                 unavailable: 1,
@@ -838,19 +887,37 @@ mod tests {
             ("/hypotheses/0/unavailable", json!(4)),
             ("/hypotheses/0/supporting", json!(32)),
             ("/hypotheses/0/proposal/reason", json!("")),
+            ("/hypotheses/0/status", json!("supported")),
         ] {
             let mut wrong = json!(topic());
             *wrong.pointer_mut(pointer).ok_or("field")? = value;
             assert!(!accepted(serde_json::from_value(wrong)?)?, "{pointer}");
         }
+        let plain = json!(topic());
+        assert!(
+            plain["hypotheses"][0].get("reason").is_none()
+                && plain["hypotheses"][0].get("reviewed_at").is_none()
+        );
+        assert!(serde_json::from_value::<AssistantTopic>(plain)? == topic());
         let mut long = topic();
+        long.hypotheses[0].reason = Some("Checked again".into());
+        assert!(!accepted(long.clone())?);
+        long.hypotheses[0].reviewed_at = Some(at(1)?);
+        assert!(!accepted(long.clone())?);
+        long.hypotheses[0].reviewed_at = Some(Timestamp::UNIX_EPOCH);
         let step = AssistantHypothesisStep {
             status: AssistantHypothesisStatus::Open,
             reason: None,
             at: Timestamp::UNIX_EPOCH,
             by: AssistantHypothesisActor::Owner,
         };
-        long.hypotheses[0].history = vec![step; ASSISTANT_TOPIC_HISTORY + 1];
+        long.hypotheses[0].history = vec![step.clone(); ASSISTANT_TOPIC_HISTORY];
+        assert!(accepted(long.clone())?);
+        let mut unexplained = long.clone();
+        unexplained.hypotheses[0].reason = None;
+        unexplained.hypotheses[0].reviewed_at = None;
+        assert!(!accepted(unexplained)?);
+        long.hypotheses[0].history.push(step);
         assert!(!accepted(long)?);
         Ok(())
     }

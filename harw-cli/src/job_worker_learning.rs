@@ -4,7 +4,9 @@
 //! gesetzt ist); dieser Worker claimt ihn wie jede andere Job-Art und ruft den
 //! gemeinsamen Treiber [`harw_ops::learning_job::run_learning_extract_job`]
 //! mit dem Modell-Provider des Workers. Der Modellaufruf trägt weder Tools
-//! noch Kontext: nur den Extraktions-Prompt über dem geschwärzten Digest.
+//! noch Kontext: nur den Extraktions-Prompt über dem geschwärzten Digest. Ob
+//! die Wurzeln der Payload zum Gedächtnis dieses Job-Speichers gehören, prüft
+//! der Treiber vor dem Modellaufruf und vor dem Schreiben.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -88,7 +90,12 @@ pub(super) async fn execute_learning_extract_claim(
     let spec: LearningExtractSpec = match serde_json::from_value(input) {
         Ok(spec) => spec,
         Err(error) => {
-            tracing::warn!(work_id = %work_id.as_str(), %error, "learning_extract payload rejected");
+            // Nur die Art des Fehlers: sein Text kann Werte der Payload zitieren.
+            tracing::warn!(
+                work_id = %work_id.as_str(),
+                category = ?error.classify(),
+                "learning_extract payload rejected"
+            );
             return JobOutcome::Failed {
                 reason: INVALID_PAYLOAD_REASON.to_owned(),
             };

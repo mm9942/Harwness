@@ -660,7 +660,7 @@ fn require_no_alternates(instance: &File, scope: ContentDigest) -> Result<(), Ho
     Ok(())
 }
 
-fn read_private(
+pub(super) fn read_private(
     instance: &File,
     name: &str,
     max_bytes: usize,
@@ -691,7 +691,7 @@ fn read_private(
     Ok(Some(bytes))
 }
 
-fn write_lock(instance: &File) -> Result<File, HostError> {
+pub(super) fn write_lock(instance: &File) -> Result<File, HostError> {
     persona_lock(instance, true)
 }
 
@@ -721,7 +721,7 @@ fn persona_lock(instance: &File, exclusive: bool) -> Result<File, HostError> {
     Ok(lock)
 }
 
-fn write_private(instance: &File, name: &str, bytes: &[u8]) -> Result<(), HostError> {
+pub(super) fn write_private(instance: &File, name: &str, bytes: &[u8]) -> Result<(), HostError> {
     match write_atomic_at_with_outcome(
         instance.as_fd(),
         OsStr::new(name),

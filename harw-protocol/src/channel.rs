@@ -230,6 +230,7 @@ impl ClientChannel {
                     | crate::endpoint::context::METHOD
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
+                    | crate::methods::METHOD_CLOUD_FILES_FRAME
             ),
             Self::Files => {
                 method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method)
@@ -313,7 +314,9 @@ impl ClientChannel {
 pub fn is_files_method(method: &str) -> bool {
     matches!(
         method,
-        crate::methods::METHOD_CLOUD_FILES | crate::methods::METHOD_CLOUD_FILE_CHUNK
+        crate::methods::METHOD_CLOUD_FILES
+            | crate::methods::METHOD_CLOUD_FILE_CHUNK
+            | crate::methods::METHOD_CLOUD_FILES_FRAME
     )
 }
 
@@ -520,6 +523,39 @@ mod tests {
             ] {
                 assert!(!other.session_method_allowed(method), "{method}");
             }
+        }
+    }
+
+    #[test]
+    fn sealed_files_frames_are_admitted_on_the_files_channel_only() {
+        assert!(is_files_method(METHOD_CLOUD_FILES_FRAME));
+        assert!(ClientChannel::Files.session_method_allowed(METHOD_CLOUD_FILES_FRAME));
+        assert!(ClientChannel::Files.admits_on_visit(METHOD_CLOUD_FILES_FRAME, true));
+        assert!(ClientChannel::Files.admits_on_visit(METHOD_CLOUD_FILES_FRAME, false));
+        for other in [
+            ClientChannel::Control,
+            ClientChannel::Session,
+            ClientChannel::SessionQuery,
+            ClientChannel::Attachments,
+            ClientChannel::Terminal,
+            ClientChannel::OperatorCommand,
+            ClientChannel::JobControl,
+            ClientChannel::JobEvents,
+            ClientChannel::Dod,
+            ClientChannel::DodAction,
+            ClientChannel::Assistant,
+            ClientChannel::Endpoint,
+            ClientChannel::Library,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_CLOUD_FILES_FRAME));
+            assert!(!other.admits_on_visit(METHOD_CLOUD_FILES_FRAME, true));
+            assert!(!other.admits_on_visit(METHOD_CLOUD_FILES_FRAME, false));
+        }
+        // The v1 methods keep their place on an older, unmanaged Session.
+        for v1 in [METHOD_CLOUD_FILES, METHOD_CLOUD_FILE_CHUNK] {
+            assert!(ClientChannel::Session.session_method_allowed(v1));
+            assert!(ClientChannel::Session.admits_on_visit(v1, false));
+            assert!(!ClientChannel::Session.admits_on_visit(v1, true));
         }
     }
 

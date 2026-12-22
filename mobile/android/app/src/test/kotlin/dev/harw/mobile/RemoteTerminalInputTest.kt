@@ -217,4 +217,67 @@ class RemoteTerminalInputTest {
         assertArrayEquals((composing + '\r').toByteArray(), terminalImeEnter(composing, TerminalModifiers()))
         assertNull(terminalImeEnter(composing + "x", TerminalModifiers()))
     }
+
+    @Test fun aQuickSecondTapLocksAModifierUntilTheNextTap() {
+        for (modifier in TerminalModifier.entries) {
+            val once = TerminalModifierLatch().tapped(modifier, 1_000L)
+            assertEquals(TerminalModifierState.Once, once.state(modifier))
+            for (other in TerminalModifier.entries - modifier) assertEquals(TerminalModifierState.Off, once.state(other))
+            val locked = once.tapped(modifier, 1_000L + TerminalModifierLockMillis)
+            assertEquals(TerminalModifierState.Locked, locked.state(modifier))
+            assertEquals(TerminalModifierState.Off, locked.tapped(modifier, 1_600L).state(modifier))
+            assertEquals(
+                TerminalModifierState.Off,
+                once.tapped(modifier, 1_001L + TerminalModifierLockMillis).state(modifier),
+            )
+        }
+    }
+
+    @Test fun anotherTapOrKeyBetweenTwoTapsDoesNotLock() {
+        val interrupted = TerminalModifierLatch()
+            .tapped(TerminalModifier.Ctrl, 1_000L)
+            .tapped(TerminalModifier.Alt, 1_100L)
+            .tapped(TerminalModifier.Ctrl, 1_200L)
+        assertEquals(TerminalModifierState.Off, interrupted.ctrl)
+        assertEquals(TerminalModifierState.Once, interrupted.alt)
+
+        val typed = TerminalModifierLatch().tapped(TerminalModifier.Ctrl, 1_000L).consumed()
+            .tapped(TerminalModifier.Ctrl, 1_100L)
+        assertEquals(TerminalModifierState.Once, typed.ctrl)
+    }
+
+    @Test fun anAcceptedKeyUsesUpOnlyThePendingModifier() {
+        val latch = TerminalModifierLatch().locked(TerminalModifier.Ctrl).tapped(TerminalModifier.Shift, 1_000L)
+        assertEquals(TerminalModifiers(ctrl = true, shift = true), latch.keys)
+        assertEquals(TerminalModifiers(ctrl = true), latch.consumed().keys)
+        assertEquals(TerminalModifierState.Locked, latch.consumed().consumed().ctrl)
+        assertEquals(TerminalModifiers(), TerminalModifierLatch().keys)
+    }
+
+    @Test fun lockedModifiersApplyToEveryKeyOfAnImeEdit() {
+        val ctrl = TerminalModifiers(ctrl = true)
+        assertArrayEquals("\b\b\u001b[3;5~".toByteArray(), terminalImeDeletion(2, 1, ctrl, held = ctrl))
+        assertArrayEquals("\u001b[3;5~\u001b[3;5~".toByteArray(), terminalImeDeletion(0, 2, ctrl, held = ctrl))
+        val both = TerminalModifiers(ctrl = true, alt = true)
+        assertArrayEquals("\u001b\b\b".toByteArray(), terminalImeDeletion(2, 0, both, held = ctrl))
+        val alt = TerminalModifiers(alt = true)
+        assertArrayEquals("\u001bx\u001b\r".toByteArray(), terminalImeEnter("x", alt, held = alt))
+    }
+
+    @Test fun aLongerLockedReturnStillFitsTheInputLimit() {
+        val alt = TerminalModifiers(alt = true)
+        val fits = "x".repeat(16_382)
+        assertArrayEquals((fits + "\u001b\r").toByteArray(), terminalImeEnter(fits, TerminalModifiers(), held = alt))
+        assertNull(terminalImeEnter(fits + "x", TerminalModifiers(), held = alt))
+    }
+
+    @Test fun onlyMovementAndDeletionKeysRepeatWhileHeld() {
+        assertEquals(
+            setOf(
+                TerminalKey.Up, TerminalKey.Down, TerminalKey.Left, TerminalKey.Right,
+                TerminalKey.Backspace, TerminalKey.Delete, TerminalKey.PageUp, TerminalKey.PageDown,
+            ),
+            TerminalKey.entries.filter { it.repeats }.toSet(),
+        )
+    }
 }

@@ -7,10 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use harw_protocol::channel::ClientChannel;
+use harw_protocol::cloud_files_v2::{
+    CLOUD_FILES_V2_FEATURE, MAX_FILE_FRAMES_IN_FLIGHT, MAX_SEALED_FILE_FRAME, SealedFileFrame,
+};
 use harw_protocol::methods::{
     METHOD_GATEWAY_STATUS, METHOD_SESSION_ATTACH, METHOD_SESSION_HELLO, METHOD_SESSION_LIST,
     METHOD_TOOL_CALL, METHOD_TURN_SUBMIT,
 };
+use harw_protocol::session_wire::features::CLOUD_FILES_V1;
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachAck, AttachParams, CreateParams, GatewayConnectionsResult,
     GatewayDrainParams, GatewayListenerInfo, GatewayListenerSetParams, GatewayListenersResult,
@@ -86,6 +91,7 @@ impl SessionPort for FakePort {
                     .filter(|f| {
                         use harw_protocol::session_wire::features;
                         f == features::CLOUD_FILES_V1
+                            || f == CLOUD_FILES_V2_FEATURE
                             || (f == features::PLAN_STATUS_V1 && self.hello_caps.observe)
                             || (f == features::BACKGROUND_RESULTS_V1 && self.hello_caps.observe)
                     })
@@ -126,6 +132,20 @@ impl SessionPort for FakePort {
                 bytes: vec![0, 255],
                 final_sha256: Some([42; 32]),
             })
+        })
+    }
+    /// The first payload byte decides: 0 refuses, `n` echoes the frame after
+    /// `n` times 10 ms.
+    fn cloud_files_frame(&self, frame: SealedFileFrame) -> PortFuture<'_, SealedFileFrame> {
+        self.file_pulls.fetch_add(1, Ordering::Release);
+        Box::pin(async move {
+            match frame.as_bytes().first().copied() {
+                None | Some(0) => Err(PortError::Busy("fixture refusal".into())),
+                Some(delay) => {
+                    tokio::time::sleep(Duration::from_millis(u64::from(delay) * 10)).await;
+                    Ok(frame)
+                }
+            }
         })
     }
     fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
@@ -361,6 +381,295 @@ async fn file_bytes_use_one_correlated_binary_frame_only_after_negotiation() -> 
             );
         }
     }
+    Ok(())
+}
+
+type Client = WebSocketStream<tokio::io::DuplexStream>;
+
+struct SealedRig {
+    client: Client,
+    server: tokio::task::JoinHandle<ConnectionEnd>,
+    port: Arc<FakePort>,
+}
+
+impl SealedRig {
+    /// A connection without hello, limited to the methods `allowed` admits.
+    async fn new(allowed: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let port = Arc::new(FakePort {
+            sources: Mutex::new(Vec::new()),
+            history: Vec::new(),
+            release: Arc::new(Notify::new()),
+            hello_caps: ClientCaps::NONE,
+            hellos: AtomicUsize::new(0),
+            creates: AtomicUsize::new(0),
+            file_pulls: AtomicUsize::new(0),
+        });
+        let server = tokio::spawn(super::serve_scoped_connection_until(
+            server,
+            Ports::session_only(port.clone()),
+            WsLimits::default(),
+            std::future::pending::<CloseReason>(),
+            allowed,
+        ));
+        Self {
+            client,
+            server,
+            port,
+        }
+    }
+
+    /// An open connection with v1 and v2 granted.
+    async fn negotiated() -> TestResult<Self> {
+        let mut rig = Self::new(|_| true).await;
+        say_files_hello(&mut rig.client, &[CLOUD_FILES_V1, CLOUD_FILES_V2_FEATURE]).await?;
+        Ok(rig)
+    }
+
+    async fn send(&mut self, id: &str, payload: Vec<u8>) -> TestResult {
+        self.client.send(sealed(id, payload)?).await?;
+        Ok(())
+    }
+
+    async fn list(&mut self, id: &str) -> TestResult {
+        self.client
+            .send(request(id, METHOD_SESSION_LIST, serde_json::Value::Null)?)
+            .await?;
+        Ok(())
+    }
+
+    async fn expect_close(&mut self, reason: CloseReason) -> TestResult {
+        match receive(&mut self.client).await? {
+            Received::Closed(Some(code)) if code == reason.code() => Ok(()),
+            Received::Closed(code) => Err(format!("closed as {code:?}").into()),
+            Received::Response(_) | Received::Frame(_) => Err("expected a close".into()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.port.file_pulls.load(Ordering::Acquire)
+    }
+}
+
+fn sealed(id: &str, payload: Vec<u8>) -> TestResult<Message> {
+    Ok(crate::file_chunk::encode_sealed(
+        id,
+        &SealedFileFrame::new(payload)?,
+    )?)
+}
+
+/// Says hello for `features` and requires that all of them are granted.
+async fn say_files_hello(client: &mut Client, features: &[&str]) -> TestResult {
+    client
+        .send(request(
+            "h",
+            METHOD_SESSION_HELLO,
+            serde_json::json!({
+                "client_label": "files",
+                "wire_minor": harw_protocol::cloud_files::WIRE_MINOR,
+                "features": features,
+            }),
+        )?)
+        .await?;
+    let ack = response(client).await?.result.ok_or("hello refused")?;
+    let ack: HelloAck = serde_json::from_value(ack)?;
+    assert_eq!(ack.features, features);
+    Ok(())
+}
+
+/// The next application message, binary ones included.
+async fn next_message(client: &mut Client) -> TestResult<Message> {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await?
+            .ok_or("stream ended")??;
+        if !matches!(message, Message::Ping(_) | Message::Pong(_)) {
+            return Ok(message);
+        }
+    }
+}
+
+async fn next_sealed(client: &mut Client) -> TestResult<(String, Vec<u8>)> {
+    let Message::Binary(data) = next_message(client).await? else {
+        return Err("expected a sealed answer".into());
+    };
+    let (id, frame) = crate::file_chunk::decode_sealed(&data)?;
+    Ok((id, frame.into_bytes()))
+}
+
+#[tokio::test]
+async fn sealed_frames_need_negotiation_and_the_files_channel() -> TestResult {
+    let both = [CLOUD_FILES_V1, CLOUD_FILES_V2_FEATURE];
+    let mut early = SealedRig::new(|_| true).await;
+    early.send("early", vec![1]).await?;
+    early.expect_close(CloseReason::BinaryRefused).await?;
+    assert_eq!(early.calls(), 0);
+
+    let mut only_v1 = SealedRig::new(|_| true).await;
+    say_files_hello(&mut only_v1.client, &both[..1]).await?;
+    only_v1.send("v1", vec![1]).await?;
+    only_v1.expect_close(CloseReason::BinaryRefused).await?;
+    assert_eq!(only_v1.calls(), 0);
+
+    // The grant alone is not enough on another channel.
+    for channel in [ClientChannel::Session, ClientChannel::Dod] {
+        let mut other = SealedRig::new(move |method| channel.admits_on_visit(method, false)).await;
+        say_files_hello(&mut other.client, &both).await?;
+        other.send("other", vec![1]).await?;
+        other.expect_close(CloseReason::BinaryRefused).await?;
+        assert_eq!(other.calls(), 0);
+    }
+
+    let mut files =
+        SealedRig::new(|method| ClientChannel::Files.admits_on_visit(method, true)).await;
+    say_files_hello(&mut files.client, &both).await?;
+    files.send("files", vec![1, 9]).await?;
+    assert_eq!(
+        next_sealed(&mut files.client).await?,
+        ("files".to_owned(), vec![1, 9])
+    );
+    assert_eq!(files.calls(), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_sealed_frames_are_answered_in_the_order_they_finish() -> TestResult {
+    let mut rig = SealedRig::negotiated().await?;
+    let mut sent = Vec::new();
+    for delay in (1..=8_u8).rev() {
+        let (id, payload) = (format!("f{delay}"), vec![delay, 100 + delay]);
+        rig.send(&id, payload.clone()).await?;
+        sent.push((id, payload));
+    }
+    assert_eq!(sent.len(), MAX_FILE_FRAMES_IN_FLIGHT);
+    for expected in sent.iter().rev() {
+        assert_eq!(&next_sealed(&mut rig.client).await?, expected);
+    }
+    assert_eq!(rig.calls(), MAX_FILE_FRAMES_IN_FLIGHT);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn excess_duplicate_malformed_and_oversized_frames_end_the_connection() -> TestResult {
+    let mut excess = SealedRig::negotiated().await?;
+    for n in 0..=MAX_FILE_FRAMES_IN_FLIGHT {
+        excess.send(&format!("f{n}"), vec![255]).await?;
+    }
+    excess.expect_close(CloseReason::ProtocolError).await?;
+    assert!(excess.calls() <= MAX_FILE_FRAMES_IN_FLIGHT);
+
+    let mut duplicate = SealedRig::negotiated().await?;
+    duplicate.send("same", vec![255]).await?;
+    duplicate.send("same", vec![255]).await?;
+    duplicate.expect_close(CloseReason::ProtocolError).await?;
+    assert!(duplicate.calls() <= 1);
+
+    let mut oversized = b"HCF2\x01f".to_vec();
+    oversized.resize(oversized.len() + MAX_SEALED_FILE_FRAME + 1, 1);
+    for (data, reason) in [
+        (
+            b"HCF1\x01c\0\0\0\0\0\0\0\0\0x".to_vec(),
+            CloseReason::ProtocolError,
+        ),
+        (vec![1, 2, 3], CloseReason::ProtocolError),
+        (oversized, CloseReason::MessageTooBig),
+    ] {
+        let mut rig = SealedRig::negotiated().await?;
+        rig.client.send(Message::binary(data)).await?;
+        rig.expect_close(reason).await?;
+        assert_eq!(rig.calls(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_sealed_frame_is_a_json_error_and_frees_its_slot() -> TestResult {
+    let mut rig = SealedRig::negotiated().await?;
+    rig.send("refused", vec![0]).await?;
+    let refused = response(&mut rig.client).await?;
+    assert_eq!(refused.id, "refused");
+    assert_eq!(
+        refused.error.map(|error| error.code),
+        Some(error_codes::BUSY)
+    );
+    // The id and all eight slots are free again.
+    rig.send("refused", vec![9]).await?;
+    for n in 1..MAX_FILE_FRAMES_IN_FLIGHT {
+        rig.send(&format!("f{n}"), vec![9]).await?;
+    }
+    for _ in 0..MAX_FILE_FRAMES_IN_FLIGHT {
+        next_sealed(&mut rig.client).await?;
+    }
+    rig.list("after").await?;
+    assert_eq!(response(&mut rig.client).await?.id, "after");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slowly_read_part_restarts_the_idle_clock_but_an_unread_one_ends() -> TestResult {
+    let mut part = vec![1; 64 * 1024];
+    let mut rig = SealedRig::negotiated().await?;
+    rig.send("slow", part.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(next_sealed(&mut rig.client).await?.1, part);
+    // 65 seconds after the last message of the client, 25 after the write.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    rig.list("alive").await?;
+    let alive = response(&mut rig.client).await?;
+    assert_eq!(alive.id, "alive");
+    assert!(alive.error.is_none());
+
+    part[1] = 2;
+    let started = tokio::time::Instant::now();
+    rig.send("unread", part).await?;
+    let end = tokio::time::timeout(Duration::from_secs(55), &mut rig.server).await??;
+    assert!(matches!(end, ConnectionEnd::Transport(_)), "{end:?}");
+    assert!(started.elapsed() >= super::SEALED_FILE_WRITE_TIMEOUT);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_overtakes_sealed_answers_that_are_ready() -> TestResult {
+    let mut rig = SealedRig::negotiated().await?;
+    for n in 0..MAX_FILE_FRAMES_IN_FLIGHT {
+        rig.send(&format!("f{n}"), vec![100; 64 * 1024]).await?;
+    }
+    // All answers are ready and the first one blocks on the unread socket.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    rig.list("control").await?;
+    let mut parts = 0;
+    let mut parts_before_reply = None;
+    while parts < MAX_FILE_FRAMES_IN_FLIGHT || parts_before_reply.is_none() {
+        match next_message(&mut rig.client).await? {
+            Message::Binary(_) => parts += 1,
+            Message::Text(_) => parts_before_reply = Some(parts),
+            other => return Err(format!("unexpected message {other:?}").into()),
+        }
+    }
+    assert!(parts_before_reply.is_some_and(|parts| parts <= 2));
+    assert_eq!(parts, MAX_FILE_FRAMES_IN_FLIGHT);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_client_ends_the_connection_without_repeating_its_frame() -> TestResult {
+    let SealedRig {
+        mut client,
+        server,
+        port,
+    } = SealedRig::negotiated().await?;
+    client.send(sealed("lost", vec![1; 64 * 1024])?).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(client);
+    let end = tokio::time::timeout(Duration::from_secs(5), server).await??;
+    assert!(matches!(
+        end,
+        ConnectionEnd::PeerClosed | ConnectionEnd::Transport(_)
+    ));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(port.file_pulls.load(Ordering::Acquire), 1);
     Ok(())
 }
 

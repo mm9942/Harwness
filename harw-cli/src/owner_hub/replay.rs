@@ -95,6 +95,7 @@ fn enroll(home: &Path) -> TestResult<[u8; 32]> {
             generation: 9,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         })?;
     }
     Ok(fingerprint)

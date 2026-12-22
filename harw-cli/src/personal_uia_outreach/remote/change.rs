@@ -2,17 +2,9 @@
 //! no way to change the source, deadline, time zone or delivery audience.
 
 use super::*;
+use crate::personal_uia_outreach::policy::{clock, minutes};
 use harw_protocol::uia::ASSISTANT_OUTREACH_PAUSE_HOURS;
 use jiff::civil::Time;
-
-fn minutes(time: Time) -> u16 {
-    (time.hour() as u16) * 60 + time.minute() as u16
-}
-
-fn clock(minute: u16) -> Result<Time, HostError> {
-    let hour = i8::try_from(minute / 60).map_err(|_| invalid())?;
-    Time::new(hour, (minute % 60) as i8, 0, 0).map_err(|_| invalid())
-}
 
 impl Share {
     /// The v1 wire format shows at most one day ahead. The stored deadline is

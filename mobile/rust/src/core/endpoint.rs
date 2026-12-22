@@ -3,10 +3,15 @@
 //! terminates it without retry. A separate foreground visit can be a viewer.
 //! Pausing or withdrawing a share removes the local window at once. A v2 relay
 //! is then told why in one bounded notice that is never retried.
+//!
+//! A standing share is the exception. The owner grants it on this phone to one
+//! exact owner device. It continues while the app is connected, also in the
+//! background, until it is withdrawn. Its leases stay short. A lost connection
+//! ends the lease and never the grant, and no sleeping app is woken for it.
 
 use std::{
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,18 +26,26 @@ use harw_protocol::{
         EndpointDescriptor, EndpointDescriptorV2, EndpointFeature, EndpointKind, EndpointPresence,
         EndpointRef, EndpointRequest as Request, EndpointResponse as Response, GrantTerms,
         MAX_LEASE_SECS, Observed, PendingApproval, ProviderClass, SessionInspect, SessionOwner,
-        WorkCounts, valid_code,
+        StandingEnd, StandingGrant, WorkCounts, valid_code,
     },
 };
 use harw_session_remote::EndpointConnection;
-use tokio::{runtime::Handle, sync::OwnedSemaphorePermit, time::Instant};
+use harw_types::NodeId;
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
-    ConnectionPhase, ConnectionRoute, Domain, Link, MobileCore, MobileError, ServerProfile, Shared,
-    route::OptionalOnionRoute,
+    ConnectionPhase, ConnectionRoute, Domain, Link, LocalNode, MobileCore, MobileError,
+    ServerProfile, Shared, ValidatedProfile, route::OptionalOnionRoute,
 };
-use crate::MobileSessionState;
+use crate::{
+    MobileSessionState,
+    diagnostics::standing::{Access, AccessKind, Ended, StandingDocument},
+};
 
 /// Upper bound for the final notice, including a reverse poll still in flight.
 const FAREWELL: Duration = Duration::from_secs(8);
@@ -218,6 +231,19 @@ pub struct MobileEndpointReview {
     pub device: String,
     pub key_fingerprint: String,
     pub membership_revision: u64,
+}
+
+impl MobileEndpointReview {
+    fn new(review_id: u64, viewer: &DiagnosticViewer) -> Self {
+        Self {
+            review_id,
+            tenant: viewer.tenant.to_string(),
+            node: viewer.node.to_string(),
+            device: viewer.device.to_string(),
+            key_fingerprint: hex::encode(viewer.key_fingerprint),
+            membership_revision: viewer.membership_revision,
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -518,7 +544,7 @@ struct Carrier {
     link: Arc<Link>,
     profile: ServerProfile,
     route: OptionalOnionRoute,
-    local: harw_types::NodeId,
+    local: NodeId,
     local_key: [u8; 32],
     stop: CancellationToken,
     connection: EndpointConnection,
@@ -528,7 +554,61 @@ struct Carrier {
     leaving: OnceLock<Farewell>,
     /// Independent of `stop`, so that saying goodbye does not cut the carrier.
     parting: CancellationToken,
-    _permit: OwnedSemaphorePermit,
+    /// The relay has answered a poll.
+    polled: AtomicBool,
+    /// The two visits of the dialog are counted. A standing share is not.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// Dial on the already selected and verified cloud route.
+async fn dial(
+    shared: Arc<Shared>,
+    local: LocalNode,
+    runtime: Handle,
+    link: Arc<Link>,
+    profile: ValidatedProfile,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<Arc<Carrier>, MobileError> {
+    let route = shared
+        .dialer
+        .auxiliary_onion_route(&profile)
+        .map_err(|_| MobileError::Disconnected)?;
+    let stop = link.stop.child_token();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let connection = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(MobileError::Disconnected),
+        () = route.lifetime.retired() => return Err(MobileError::Disconnected),
+        () = tokio::time::sleep_until(deadline) => return Err(MobileError::Disconnected),
+        connection = shared.dialer.connect_endpoint(
+            &route, &profile, &local, link.backend.managed_rollover(), deadline, &stop,
+        ) => connection.map_err(|_| MobileError::Disconnected)?,
+    };
+    let candidate = nonce()?;
+    let epoch = *shared.endpoint_epoch.get_or_init(|| candidate);
+    let carrier = Arc::new(Carrier {
+        runtime,
+        shared,
+        link,
+        profile: profile.profile,
+        route,
+        local: local.node_id().clone(),
+        local_key: harw_node_transport::node_key_fingerprint(&local.identity.public_key)
+            .ok_or(MobileError::Disconnected)?,
+        stop,
+        connection,
+        revision: nonce()?,
+        epoch,
+        serving: AtomicBool::new(false),
+        leaving: OnceLock::new(),
+        parting: CancellationToken::new(),
+        polled: AtomicBool::new(false),
+        _permit: permit,
+    });
+    if !carrier.current() {
+        return Err(MobileError::Disconnected);
+    }
+    Ok(carrier)
 }
 
 impl Carrier {
@@ -588,32 +668,73 @@ impl Carrier {
     }
 
     async fn rpc(self: &Arc<Self>, request: Request) -> Result<Response, MobileError> {
+        self.attempt(request).await.map_err(|error| match error {
+            PortError::Revoked => MobileError::Revoked,
+            _ => MobileError::Disconnected,
+        })
+    }
+
+    /// Like [`Self::rpc`], for requests which an older server may not know.
+    async fn attempt(self: &Arc<Self>, request: Request) -> Result<Response, PortError> {
         if self.leaving.get().is_some() {
-            return Err(MobileError::Revoked);
+            return Err(PortError::Revoked);
         }
+        let lost = || PortError::Transport("endpoint visit lost".into());
         let carrier = Arc::clone(self);
         let task = self
             .runtime
             .spawn(async move { carrier.exchange(request).await });
-        let response = AbortOnDropHandle::new(task)
-            .await
-            .map_err(|_| MobileError::Disconnected)?
-            .map_err(|error| match error {
-                PortError::Revoked => MobileError::Revoked,
-                _ => MobileError::Disconnected,
-            })?;
+        let response = AbortOnDropHandle::new(task).await.map_err(|_| lost())??;
         if !self.current() {
-            return Err(MobileError::Disconnected);
+            return Err(lost());
         }
         Ok(response)
     }
 
+    fn activity(&self) -> Option<MobileEndpointActivity> {
+        if !self.current() {
+            return None;
+        }
+        let (remaining_secs, captures, subscriptions, purposes) =
+            self.shared.diagnostics.remote_activity(self.revision)?;
+        Some(MobileEndpointActivity {
+            remaining_secs,
+            captures,
+            subscriptions,
+            purposes: purposes.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    /// Serve until the visit ends for any reason.
+    async fn hold(
+        &self,
+        target: EndpointRef,
+        viewer: DiagnosticViewer,
+        window: &CancellationToken,
+        standing: Option<u64>,
+    ) -> Option<StandingEnd> {
+        tokio::select! {
+            biased;
+            ()=self.stop.cancelled()=>None,
+            ()=self.route.lifetime.retired()=>None,
+            ()=async {
+                self.parting.cancelled().await;
+                tokio::time::sleep(FAREWELL).await;
+            }=>None,
+            end=self.serve(target,viewer,window,standing)=>end,
+        }
+    }
+
+    /// `standing` is the id of the grant behind a standing share. Each served
+    /// poll renews its lease. Only a definite end of that grant is returned.
     async fn serve(
         &self,
         target: EndpointRef,
         viewer: DiagnosticViewer,
         window: &CancellationToken,
-    ) {
+        standing: Option<u64>,
+    ) -> Option<StandingEnd> {
+        let diagnostics = &self.shared.diagnostics;
         if self.connection.supports_v2() {
             let announced = self
                 .exchange(Request::Announce {
@@ -622,7 +743,7 @@ impl Carrier {
                 })
                 .await;
             if !matches!(announced, Ok(Response::Announced { .. })) {
-                return;
+                return None;
             }
         }
         let mut completed = None;
@@ -654,8 +775,25 @@ impl Carrier {
             if !self.current() {
                 break;
             }
+            if matches!(
+                response,
+                Ok(Response::Idle { .. } | Response::Command { .. })
+            ) {
+                self.polled.store(true, Ordering::Release);
+                if standing.is_some() && !diagnostics.remote_renew(self.revision) {
+                    // Withdrawn meanwhile. The next turn says so and leaves.
+                    if self.leaving.get().is_some() {
+                        continue;
+                    }
+                    break;
+                }
+            }
             match response {
                 Ok(Response::Idle { .. }) => {}
+                Ok(Response::StandingEnded { id, reason }) if standing == Some(id) => {
+                    diagnostics.remote_stop(self.revision);
+                    return Some(reason);
+                }
                 Ok(Response::Command {
                     viewer: requester,
                     sequence,
@@ -663,15 +801,13 @@ impl Carrier {
                     ..
                 }) if requester == viewer && previous.checked_add(1) == Some(sequence) => {
                     previous = sequence;
-                    let result = self
-                        .shared
-                        .diagnostics
-                        .remote_query(self.revision, operation);
+                    let result = diagnostics.remote_query(self.revision, operation, clock());
                     completed = Some(EndpointDelivery { sequence, result });
                 }
                 _ => break,
             }
         }
+        None
     }
 }
 
@@ -728,16 +864,11 @@ impl MobileCore {
         let permit = Arc::clone(
             shared
                 .endpoint_visits
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))),
+                .get_or_init(|| Arc::new(Semaphore::new(2))),
         )
         .try_acquire_owned()
         .map_err(|_| MobileError::Disconnected)?;
-        let route = shared
-            .dialer
-            .auxiliary_onion_route(&profile)
-            .map_err(|_| MobileError::Disconnected)?;
         let local = self.local.clone();
-        let stop = link.stop.child_token();
         let runtime = self
             .runtime
             .as_ref()
@@ -745,39 +876,7 @@ impl MobileCore {
             .handle()
             .clone();
         let task = runtime.clone().spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(45);
-            let connection = tokio::select! {
-                biased;
-                () = stop.cancelled() => return Err(MobileError::Disconnected),
-                () = route.lifetime.retired() => return Err(MobileError::Disconnected),
-                () = tokio::time::sleep_until(deadline) => return Err(MobileError::Disconnected),
-                connection = shared.dialer.connect_endpoint(
-                    &route, &profile, &local, link.backend.managed_rollover(), deadline, &stop,
-                ) => connection.map_err(|_| MobileError::Disconnected)?,
-            };
-            let candidate = nonce()?;
-            let epoch = *shared.endpoint_epoch.get_or_init(|| candidate);
-            let carrier = Arc::new(Carrier {
-                runtime,
-                shared,
-                link,
-                profile: expected_profile,
-                route,
-                local: local.node_id().clone(),
-                local_key: harw_node_transport::node_key_fingerprint(&local.identity.public_key)
-                    .ok_or(MobileError::Disconnected)?,
-                stop,
-                connection,
-                revision: nonce()?,
-                epoch,
-                serving: AtomicBool::new(false),
-                leaving: OnceLock::new(),
-                parting: CancellationToken::new(),
-                _permit: permit,
-            });
-            if !carrier.current() {
-                return Err(MobileError::Disconnected);
-            }
+            let carrier = dial(shared, local, runtime, link, profile, Some(permit)).await?;
             Ok(Arc::new(MobileEndpointVisit {
                 carrier,
                 viewer: OnceLock::new(),
@@ -807,20 +906,7 @@ impl MobileEndpointVisit {
     }
 
     pub fn activity(&self) -> Option<MobileEndpointActivity> {
-        if !self.carrier.current() {
-            return None;
-        }
-        let (remaining_secs, captures, subscriptions, purposes) =
-            self.carrier
-                .shared
-                .diagnostics
-                .remote_activity(self.carrier.revision)?;
-        Some(MobileEndpointActivity {
-            remaining_secs,
-            captures,
-            subscriptions,
-            purposes: purposes.into_iter().map(Into::into).collect(),
-        })
+        self.carrier.activity()
     }
 
     /// End all recordings on this phone. Live views and the share stay.
@@ -863,14 +949,7 @@ impl MobileEndpointVisit {
             return Err(MobileError::Disconnected);
         }
         let id = nonce()?;
-        let review = MobileEndpointReview {
-            review_id: id,
-            tenant: viewer.tenant.to_string(),
-            node: viewer.node.to_string(),
-            device: viewer.device.to_string(),
-            key_fingerprint: hex::encode(viewer.key_fingerprint),
-            membership_revision: viewer.membership_revision,
-        };
+        let review = MobileEndpointReview::new(id, &viewer);
         *self.pending.lock().map_err(|_| MobileError::Disconnected)? =
             Some(Pending { id, code, viewer });
         Ok(review)
@@ -885,6 +964,10 @@ impl MobileEndpointVisit {
         allow_subscribe: bool,
     ) -> Result<(), MobileError> {
         let carrier = Arc::clone(&self.carrier);
+        // One share per phone. The relay would refuse a second one anyway.
+        if carrier.shared.diagnostics.remote_sharing() {
+            return Err(MobileError::Disconnected);
+        }
         let pending = self
             .pending
             .lock()
@@ -932,10 +1015,14 @@ impl MobileEndpointVisit {
         if target.node != carrier.local
             || !carrier.current()
             || Instant::now() >= deadline
-            || !carrier
-                .shared
-                .diagnostics
-                .remote_start(endpoint, terms, milestones, window.clone())
+            || !carrier.shared.diagnostics.remote_start(
+                endpoint,
+                terms,
+                milestones,
+                window.clone(),
+                pending.viewer.device.to_string(),
+                false,
+            )
         {
             carrier.stop();
             return Err(MobileError::Disconnected);
@@ -945,14 +1032,8 @@ impl MobileEndpointVisit {
         runtime.spawn(async move {
             tokio::select! {
                 biased;
-                ()=carrier.stop.cancelled()=>{},
-                ()=carrier.route.lifetime.retired()=>{},
                 ()=tokio::time::sleep_until(deadline)=>{},
-                ()=async {
-                    carrier.parting.cancelled().await;
-                    tokio::time::sleep(FAREWELL).await;
-                }=>{},
-                ()=carrier.serve(target,pending.viewer,&window)=>{},
+                _=carrier.hold(target,pending.viewer,&window,None)=>{},
             }
             carrier.stop();
         });
@@ -990,13 +1071,7 @@ impl MobileEndpointVisit {
                 .collect();
             (viewer, rows, false)
         };
-        if viewer.node != self.carrier.local
-            || viewer.key_fingerprint != self.carrier.local_key
-            || self.viewer.get_or_init(|| viewer.clone()) != &viewer
-        {
-            self.carrier.stop();
-            return Err(MobileError::Revoked);
-        }
+        self.confirm(&viewer)?;
         let endpoints = rows
             .iter()
             .map(|row| MobileEndpoint::visible(row, &viewer))
@@ -1079,9 +1154,63 @@ impl MobileEndpointVisit {
         };
         self.send(row, operation).await
     }
+
+    /// The standing grants which this phone holds as a viewer. `Denied` means
+    /// that the server does not offer them.
+    pub async fn standing_grants(&self) -> Result<MobileStandingShares, MobileError> {
+        let Response::StandingGrants {
+            viewer,
+            grants,
+            truncated,
+        } = self
+            .carrier
+            .attempt(Request::StandingGrants)
+            .await
+            .map_err(unoffered)?
+        else {
+            return Err(MobileError::Disconnected);
+        };
+        self.confirm(&viewer)?;
+        let shares = grants
+            .into_iter()
+            .map(|row| MobileStandingShare {
+                id: row.id,
+                node: row.node.to_string(),
+                device: row.device.to_string(),
+                domain: row.domain.into(),
+                since_ms: row.since,
+                connected: row.target.is_some(),
+            })
+            .collect();
+        Ok(MobileStandingShares { shares, truncated })
+    }
+
+    /// Give up a grant which this phone holds as a viewer. Repeating it is
+    /// harmless and needed after an unconfirmed answer.
+    pub async fn withdraw_standing(&self, id: u64) -> MobileStandingWithdrawal {
+        match self.carrier.attempt(Request::WithdrawStanding { id }).await {
+            Ok(Response::StandingWithdrawn {
+                confirmed: true, ..
+            }) => MobileStandingWithdrawal::Confirmed,
+            Err(PortError::NotFound) => MobileStandingWithdrawal::Unavailable,
+            _ => MobileStandingWithdrawal::Unconfirmed,
+        }
+    }
 }
 
 impl MobileEndpointVisit {
+    /// The server must name this phone, and always the same membership.
+    fn confirm(&self, viewer: &DiagnosticViewer) -> Result<(), MobileError> {
+        if viewer.node != self.carrier.local
+            || viewer.key_fingerprint != self.carrier.local_key
+            || self.viewer.get_or_init(|| viewer.clone()) != viewer
+        {
+            self.carrier.stop();
+            return Err(MobileError::Revoked);
+        }
+        Ok(())
+    }
+
     /// The row of the last directory of this visit behind a shown endpoint.
     fn known(&self, source: &MobileEndpoint) -> Option<Row> {
         let viewer = self.viewer.get()?;
@@ -1118,6 +1247,858 @@ impl MobileEndpointVisit {
             Ok(Response::Result { result, .. }) => MobileEndpointReply::from_reply(result),
             _ if mutating => MobileEndpointReply::empty(Status::Unconfirmed),
             _ => unavailable(),
+        }
+    }
+}
+
+/// The first and the longest wait before a standing share is offered again.
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// A changed access journal is stored at most this often.
+const FLUSH: Duration = Duration::from_secs(15);
+/// How long a shown device can be confirmed, including the lock screen.
+const REVIEW: Duration = Duration::from_secs(300);
+const MAX_CANDIDATES: usize = 32;
+
+/// Grants which this process has ended. A file that could not be replaced
+/// must not bring them back.
+static OVER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Keeps the one document of this phone. The platform must not back it up.
+#[uniffi::export(with_foreign)]
+pub trait MobileStandingStore: Send + Sync {
+    /// None if there is no readable document.
+    fn load(&self) -> Option<String>;
+    /// True only after the document is durably stored.
+    fn save(&self, document: String) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileStandingPhase {
+    /// There is no grant.
+    None,
+    /// The grant is kept and nothing is shared, because the server, the Onion
+    /// route or the only share of this phone is not available.
+    Waiting,
+    Sharing,
+    /// The server does not know standing grants or refuses this one for now.
+    Unavailable,
+}
+
+/// How the other side ended a grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileStandingEnd {
+    Withdrawn,
+    DeviceRevoked,
+    NotOwnerDevice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileStandingGrant {
+    pub device: String,
+    pub node: String,
+    pub key_fingerprint: String,
+    pub domain: Domain,
+    pub allow_subscribe: bool,
+    pub allow_capture: bool,
+    pub since_ms: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileStandingStatus {
+    pub phase: MobileStandingPhase,
+    pub grant: Option<MobileStandingGrant>,
+    pub activity: Option<MobileEndpointActivity>,
+    /// Why the last grant is over, unless it was withdrawn on this phone.
+    pub ended: Option<MobileStandingEnd>,
+    pub ended_device: Option<String>,
+    /// The end of a grant is not stored yet. It is tried again.
+    pub unsaved: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileStandingViewers {
+    pub viewers: Vec<MobileEndpointReview>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileEndpointAccessKind {
+    Status,
+    Events,
+    LiveView,
+    Recording,
+}
+
+/// Repeated reads of one device and kind are one entry. A missing time means
+/// that the clock of this phone was not readable.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEndpointAccess {
+    pub viewer: String,
+    pub kind: MobileEndpointAccessKind,
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+    pub count: u32,
+}
+
+/// The latest access comes last. `dropped` counts removed older entries.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEndpointAccesses {
+    pub rows: Vec<MobileEndpointAccess>,
+    pub dropped: u64,
+}
+
+/// A standing grant which this phone holds as a viewer.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileStandingShare {
+    pub id: u64,
+    pub node: String,
+    pub device: String,
+    pub domain: Domain,
+    /// Unix milliseconds on the clock of the sharing phone.
+    pub since_ms: u64,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileStandingShares {
+    pub shares: Vec<MobileStandingShare>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileStandingWithdrawal {
+    /// The sharing phone has removed the grant.
+    Confirmed,
+    /// Repeat it while the sharing phone is connected.
+    Unconfirmed,
+    Unavailable,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The wall clock, if it is readable.
+fn clock() -> Option<u64> {
+    Some(super::now_ms()).filter(|now| *now != 0)
+}
+
+/// `NotFound` is also the answer of a server without standing grants.
+fn unoffered(error: PortError) -> MobileError {
+    match error {
+        PortError::NotFound => MobileError::Denied {
+            detail: "standing diagnosis is not available".into(),
+        },
+        PortError::Revoked => MobileError::Revoked,
+        _ => MobileError::Disconnected,
+    }
+}
+
+/// Stops its carrier however the visit ends.
+struct Closing(Arc<Carrier>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+struct Candidate {
+    id: u64,
+    viewer: DiagnosticViewer,
+    server: NodeId,
+    until: Instant,
+}
+
+struct Held {
+    /// Its accesses stay empty. The journal is added when it is stored.
+    document: StandingDocument,
+    phase: MobileStandingPhase,
+    /// Registered before the offer, so that a withdrawal also stops that.
+    carrier: Option<Arc<Carrier>>,
+    unsaved: bool,
+}
+
+impl Held {
+    fn holds(&self, id: u64) -> bool {
+        self.document
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.id == id)
+    }
+}
+
+struct Saving {
+    closed: bool,
+    /// Change number of the last stored journal.
+    journal: u64,
+}
+
+enum Visited {
+    /// The other side ended the grant.
+    Ended,
+    Lost {
+        served: bool,
+    },
+    Unavailable,
+}
+
+/// Lock order: `saving`, `held`, then the diagnostic log or the core state.
+/// The store is called with `saving` only.
+struct Standing {
+    shared: Arc<Shared>,
+    local: LocalNode,
+    runtime: Handle,
+    store: Arc<dyn MobileStandingStore>,
+    stop: CancellationToken,
+    /// The grant was chosen or withdrawn on this phone.
+    changed: Notify,
+    /// Something important could not be stored.
+    dirty: Notify,
+    held: Mutex<Held>,
+    saving: Mutex<Saving>,
+    candidates: Mutex<Vec<Candidate>>,
+    /// One lookup of own devices at a time.
+    lookup: Arc<Semaphore>,
+}
+
+impl Standing {
+    /// The current verified Onion link, never another or a newly chosen one.
+    fn connected(&self) -> Option<(Arc<Link>, ValidatedProfile)> {
+        let state = self.shared.state();
+        if state.phase != ConnectionPhase::Connected || state.route != Some(ConnectionRoute::Onion)
+        {
+            return None;
+        }
+        let link = state.active().ok()?;
+        let profile = state
+            .profile
+            .as_ref()
+            .filter(|profile| profile.onion.is_some())?
+            .clone();
+        Some((link, profile))
+    }
+
+    async fn dial(
+        &self,
+        link: Arc<Link>,
+        profile: ValidatedProfile,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Closing, MobileError> {
+        let shared = Arc::clone(&self.shared);
+        let (local, runtime) = (self.local.clone(), self.runtime.clone());
+        dial(shared, local, runtime, link, profile, permit)
+            .await
+            .map(Closing)
+    }
+
+    async fn peers(self: Arc<Self>) -> Result<MobileStandingViewers, MobileError> {
+        let permit = Arc::clone(&self.lookup)
+            .acquire_owned()
+            .await
+            .map_err(|_| MobileError::Disconnected)?;
+        let (link, profile) = self.connected().ok_or(MobileError::Disconnected)?;
+        let server = profile.expected_node.clone();
+        let visit = self.dial(link, profile, Some(permit)).await?;
+        let Response::StandingPeers {
+            phone,
+            peers,
+            truncated,
+        } = visit
+            .0
+            .exchange(Request::StandingPeers)
+            .await
+            .map_err(unoffered)?
+        else {
+            return Err(MobileError::Disconnected);
+        };
+        if phone.node != visit.0.local || phone.key_fingerprint != visit.0.local_key {
+            return Err(MobileError::Revoked);
+        }
+        let now = Instant::now();
+        let mut viewers = Vec::new();
+        let mut found = Vec::new();
+        for viewer in peers {
+            // The server already checks this. The phone does not rely on it.
+            if viewer.tenant != phone.tenant
+                || viewer.device == phone.device
+                || viewer.node == phone.node
+                || viewer.key_fingerprint == phone.key_fingerprint
+            {
+                continue;
+            }
+            let id = nonce()?;
+            viewers.push(MobileEndpointReview::new(id, &viewer));
+            found.push(Candidate {
+                id,
+                viewer,
+                server: server.clone(),
+                until: now + REVIEW,
+            });
+        }
+        let mut candidates = locked(&self.candidates);
+        candidates.retain(|candidate| candidate.until > now);
+        candidates.extend(found);
+        let excess = candidates.len().saturating_sub(MAX_CANDIDATES);
+        candidates.drain(..excess);
+        Ok(MobileStandingViewers { viewers, truncated })
+    }
+
+    fn write(&self, saving: &mut Saving, mut document: StandingDocument) -> bool {
+        if saving.closed {
+            return false;
+        }
+        let (accesses, dropped, change) = self.shared.diagnostics.accesses();
+        document.accesses = accesses;
+        document.dropped = dropped;
+        let stored = document
+            .encode()
+            .is_some_and(|document| self.store.save(document));
+        if stored {
+            saving.journal = change;
+        }
+        stored
+    }
+
+    /// The copy is taken under `saving`, so an older one never comes later.
+    /// Without `important` nothing is written if nothing has changed.
+    fn save(&self, important: bool) -> bool {
+        let mut saving = locked(&self.saving);
+        let (document, unsaved) = {
+            let held = locked(&self.held);
+            (held.document.clone(), held.unsaved)
+        };
+        let (_, _, change) = self.shared.diagnostics.accesses();
+        if !important && !unsaved && change == saving.journal {
+            return true;
+        }
+        let stored = self.write(&mut saving, document);
+        if stored {
+            locked(&self.held).unsaved = false;
+        } else if important {
+            locked(&self.held).unsaved = true;
+            self.dirty.notify_one();
+        }
+        stored
+    }
+
+    async fn save_blocking(self: &Arc<Self>, important: bool) -> bool {
+        let standing = Arc::clone(self);
+        tokio::task::spawn_blocking(move || standing.save(important))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Stored first. The grant takes effect only after that has succeeded.
+    fn install(&self, grant: StandingGrant, server: NodeId) -> Result<(), MobileError> {
+        let mut saving = locked(&self.saving);
+        let mut document = {
+            let held = locked(&self.held);
+            if held.document.grant.is_some() {
+                return Err(MobileError::Denied {
+                    detail: "a standing diagnosis grant already exists".into(),
+                });
+            }
+            held.document.clone()
+        };
+        let id = grant.id;
+        document.grant = Some(grant);
+        document.server = Some(server);
+        document.ended = None;
+        let stored = self.write(&mut saving, document.clone());
+        {
+            let mut held = locked(&self.held);
+            if stored {
+                held.document = document;
+                held.phase = MobileStandingPhase::Waiting;
+            }
+            held.unsaved = !stored;
+        }
+        if stored {
+            self.changed.notify_one();
+            return Ok(());
+        }
+        // The refused document may have reached the disk. Replace it.
+        locked(&OVER).push(id);
+        self.dirty.notify_one();
+        Err(MobileError::Internal {
+            detail: "the standing diagnosis grant could not be stored".into(),
+        })
+    }
+
+    /// Local access ends first, then the end is stored. The relay is told only
+    /// while it serves the share, and is not waited for. Otherwise the grant is
+    /// just never offered again, and the relay drops its row by itself.
+    fn withdraw(&self) -> bool {
+        let carrier = {
+            let mut held = locked(&self.held);
+            held.document.grant.take().map(|grant| {
+                locked(&OVER).push(grant.id);
+                held.document.ended = None;
+                held.phase = MobileStandingPhase::None;
+                held.unsaved = true;
+                held.carrier.take()
+            })
+        };
+        let Some(carrier) = carrier else {
+            return self.save(false);
+        };
+        if let Some(carrier) = carrier {
+            carrier.leave(Farewell::Withdrawn);
+        }
+        self.changed.notify_one();
+        self.save(true)
+    }
+
+    /// The other side ended the grant. True if this phone has stored that.
+    async fn finish(self: &Arc<Self>, id: u64, reason: StandingEnd) -> bool {
+        {
+            let mut held = locked(&self.held);
+            let Some(grant) = held.document.grant.take_if(|grant| grant.id == id) else {
+                // Withdrawn on this phone at the same time.
+                return !held.unsaved;
+            };
+            held.document.ended = Some(Ended {
+                reason,
+                device: grant.viewer.device,
+                at_ms: clock(),
+            });
+            held.phase = MobileStandingPhase::None;
+            held.carrier = None;
+            held.unsaved = true;
+        }
+        locked(&OVER).push(id);
+        self.save_blocking(true).await
+    }
+
+    /// Ends the visit, never the grant.
+    fn settle(&self, id: u64, phase: MobileStandingPhase) {
+        let mut held = locked(&self.held);
+        held.carrier = None;
+        if held.holds(id) {
+            held.phase = phase;
+        }
+    }
+
+    /// One offer and everything served under it.
+    async fn visit(
+        self: &Arc<Self>,
+        grant: &StandingGrant,
+        link: Arc<Link>,
+        profile: ValidatedProfile,
+    ) -> Visited {
+        let lost = Visited::Lost { served: false };
+        let Ok(visit) = self.dial(link, profile, None).await else {
+            return lost;
+        };
+        let carrier = &visit.0;
+        if !carrier.connection.supports_v2() {
+            return Visited::Unavailable;
+        }
+        {
+            let mut held = locked(&self.held);
+            if !held.holds(grant.id) {
+                return lost;
+            }
+            held.carrier = Some(Arc::clone(carrier));
+        }
+        let answer = carrier
+            .exchange(Request::OfferStanding {
+                runtime_epoch: carrier.epoch,
+                grant_revision: carrier.revision,
+                grant: grant.clone(),
+            })
+            .await;
+        let endpoint = match answer {
+            Ok(Response::Offered { endpoint }) => endpoint,
+            Ok(Response::StandingEnded { reason, .. }) => {
+                self.finish(grant.id, reason).await;
+                return Visited::Ended;
+            }
+            Err(PortError::NotFound) => return Visited::Unavailable,
+            _ => return lost,
+        };
+        let target = endpoint.target.clone();
+        let window = carrier.stop.child_token();
+        let started = {
+            let mut held = locked(&self.held);
+            let started = held.holds(grant.id)
+                && target.node == carrier.local
+                && self.shared.diagnostics.remote_start(
+                    endpoint,
+                    grant.terms.clone(),
+                    true,
+                    window.clone(),
+                    grant.viewer.device.to_string(),
+                    true,
+                );
+            if started {
+                carrier.serving.store(true, Ordering::Release);
+                held.phase = MobileStandingPhase::Sharing;
+            }
+            started
+        };
+        if !started {
+            return lost;
+        }
+        let end = carrier
+            .hold(
+                target.clone(),
+                grant.viewer.clone(),
+                &window,
+                Some(grant.id),
+            )
+            .await;
+        let Some(reason) = end else {
+            return Visited::Lost {
+                served: carrier.polled.load(Ordering::Acquire),
+            };
+        };
+        // Only a stored end is acknowledged. Otherwise the relay repeats it.
+        if self.finish(grant.id, reason).await {
+            let farewell = carrier.exchange(Request::Withdraw { target });
+            let _ = tokio::time::timeout(FAREWELL, farewell).await;
+        }
+        Visited::Ended
+    }
+
+    /// Offers the grant again and again while it exists. Without a grant this
+    /// waits without any timer.
+    async fn keep(self: Arc<Self>) {
+        let mut wait = RETRY;
+        loop {
+            let wanted = {
+                let held = locked(&self.held);
+                let document = &held.document;
+                document.grant.clone().zip(document.server.clone())
+            };
+            let pause = if let Some((grant, server)) = wanted {
+                let ready = self.connected().filter(|(_, profile)| {
+                    profile.expected_node == server && !self.shared.diagnostics.remote_sharing()
+                });
+                let visited = match ready {
+                    Some((link, profile)) => tokio::select! {
+                        biased;
+                        ()=self.stop.cancelled()=>return,
+                        visited=self.visit(&grant,link,profile)=>Some(visited),
+                    },
+                    None => None,
+                };
+                match visited {
+                    None => {
+                        self.settle(grant.id, MobileStandingPhase::Waiting);
+                        wait = RETRY;
+                        Some(RETRY)
+                    }
+                    Some(Visited::Ended) => continue,
+                    Some(Visited::Unavailable) => {
+                        self.settle(grant.id, MobileStandingPhase::Unavailable);
+                        wait = RETRY;
+                        Some(RETRY_MAX)
+                    }
+                    Some(Visited::Lost { served }) => {
+                        self.settle(grant.id, MobileStandingPhase::Waiting);
+                        if served {
+                            wait = RETRY;
+                        }
+                        let pause = wait;
+                        wait = (wait * 2).min(RETRY_MAX);
+                        Some(pause)
+                    }
+                }
+            } else {
+                None
+            };
+            let elapsed = async {
+                match pause {
+                    Some(pause) => tokio::time::sleep(pause).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                ()=self.stop.cancelled()=>return,
+                ()=self.changed.notified()=>wait=RETRY,
+                ()=elapsed=>{},
+            }
+        }
+    }
+
+    /// Stores the access journal, and repeats whatever could not be stored.
+    async fn flush(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                biased;
+                ()=self.stop.cancelled()=>return,
+                ()=self.shared.diagnostics.access_recorded()=>{},
+                ()=self.dirty.notified()=>{},
+            }
+            let mut pause = FLUSH;
+            loop {
+                tokio::select! {
+                    biased;
+                    ()=self.stop.cancelled()=>return,
+                    ()=tokio::time::sleep(pause)=>{},
+                }
+                if self.save_blocking(false).await {
+                    break;
+                }
+                pause = (pause * 2).min(RETRY_MAX);
+            }
+        }
+    }
+
+    fn halt(&self) {
+        self.stop.cancel();
+        let carrier = locked(&self.held).carrier.take();
+        if let Some(carrier) = carrier {
+            carrier.stop();
+        }
+    }
+}
+
+/// The owner's standing diagnosis grant on this phone. It is chosen here only,
+/// for one exact device from the server's list of own owner devices.
+#[derive(uniffi::Object)]
+pub struct MobileStandingDiagnosis {
+    inner: Arc<Standing>,
+}
+
+impl Drop for MobileStandingDiagnosis {
+    fn drop(&mut self) {
+        self.inner.halt();
+        self.inner.shared.diagnostics.release_standing();
+    }
+}
+
+#[uniffi::export]
+impl MobileCore {
+    /// One per core. A stored grant continues as soon as its server is
+    /// connected over Onion.
+    pub fn standing_diagnosis(
+        &self,
+        store: Arc<dyn MobileStandingStore>,
+    ) -> Result<Arc<MobileStandingDiagnosis>, MobileError> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or(MobileError::Disconnected)?
+            .handle()
+            .clone();
+        let local = self.local.clone();
+        let phone = local.node_id().clone();
+        let key = harw_node_transport::node_key_fingerprint(&local.identity.public_key)
+            .ok_or(MobileError::Disconnected)?;
+        let shared = Arc::clone(&self.shared);
+        if !shared.diagnostics.claim_standing() {
+            return Err(MobileError::Busy {
+                detail: "the standing diagnosis grant is already open".into(),
+            });
+        }
+        let mut document = store
+            .load()
+            .and_then(|text| StandingDocument::decode(&text, &phone, &key))
+            .unwrap_or_else(|| StandingDocument::new(phone, key));
+        shared.diagnostics.restore_accesses(
+            std::mem::take(&mut document.accesses),
+            std::mem::take(&mut document.dropped),
+        );
+        let revived = document
+            .grant
+            .take_if(|grant| locked(&OVER).contains(&grant.id))
+            .is_some();
+        let phase = if document.grant.is_some() {
+            MobileStandingPhase::Waiting
+        } else {
+            MobileStandingPhase::None
+        };
+        let inner = Arc::new(Standing {
+            shared,
+            local,
+            runtime: runtime.clone(),
+            store,
+            stop: CancellationToken::new(),
+            changed: Notify::new(),
+            dirty: Notify::new(),
+            held: Mutex::new(Held {
+                document,
+                phase,
+                carrier: None,
+                unsaved: revived,
+            }),
+            saving: Mutex::new(Saving {
+                closed: false,
+                journal: 0,
+            }),
+            candidates: Mutex::default(),
+            lookup: Arc::new(Semaphore::new(1)),
+        });
+        if revived {
+            inner.dirty.notify_one();
+        }
+        runtime.spawn(Arc::clone(&inner).keep());
+        runtime.spawn(Arc::clone(&inner).flush());
+        Ok(Arc::new(MobileStandingDiagnosis { inner }))
+    }
+}
+
+#[uniffi::export]
+impl MobileStandingDiagnosis {
+    /// Other owner devices of the same owner. `Denied` means that the server
+    /// does not offer standing grants. A result can be confirmed for five
+    /// minutes, also after the dialog was closed by the lock screen.
+    pub async fn viewers(&self) -> Result<MobileStandingViewers, MobileError> {
+        let task = self.inner.runtime.spawn(Arc::clone(&self.inner).peers());
+        AbortOnDropHandle::new(task)
+            .await
+            .map_err(|_| MobileError::Disconnected)?
+    }
+
+    /// Call only after a fresh app PIN or device lock. Export and actions are
+    /// never included. This blocks until the grant is stored.
+    pub fn grant(
+        &self,
+        review_id: u64,
+        domain: Domain,
+        allow_capture: bool,
+        allow_subscribe: bool,
+    ) -> Result<(), MobileError> {
+        let candidate = {
+            let mut candidates = locked(&self.inner.candidates);
+            let index = candidates
+                .iter()
+                .position(|candidate| candidate.id == review_id)
+                .ok_or(MobileError::Disconnected)?;
+            candidates.swap_remove(index)
+        };
+        if candidate.until <= Instant::now() {
+            return Err(MobileError::Disconnected);
+        }
+        let grant = StandingGrant {
+            id: nonce()?,
+            viewer: candidate.viewer,
+            domain: domain.into(),
+            terms: StandingGrant::terms(allow_capture, allow_subscribe),
+            since: clock().ok_or(MobileError::Disconnected)?,
+        };
+        if !grant.valid() {
+            return Err(MobileError::Disconnected);
+        }
+        self.inner.install(grant, candidate.server)
+    }
+
+    /// Local access has ended when this returns. False means that the end is
+    /// not stored yet. It is tried again while the app runs.
+    pub fn withdraw(&self) -> bool {
+        self.inner.withdraw()
+    }
+
+    /// End all recordings on this phone. Live views and the grant stay.
+    pub fn stop_captures(&self) {
+        let carrier = locked(&self.inner.held).carrier.clone();
+        if let Some(carrier) = carrier {
+            self.inner
+                .shared
+                .diagnostics
+                .remote_stop_captures(carrier.revision);
+        }
+    }
+
+    pub fn status(&self) -> MobileStandingStatus {
+        let (document, phase, carrier, unsaved) = {
+            let held = locked(&self.inner.held);
+            (
+                held.document.clone(),
+                held.phase,
+                held.carrier.clone(),
+                held.unsaved,
+            )
+        };
+        let activity = carrier
+            .filter(|_| phase == MobileStandingPhase::Sharing)
+            .and_then(|carrier| carrier.activity());
+        let phase = if phase == MobileStandingPhase::Sharing && activity.is_none() {
+            MobileStandingPhase::Waiting
+        } else {
+            phase
+        };
+        let (ended, ended_device) = document
+            .ended
+            .map(|ended| (ended.reason.into(), ended.device.to_string()))
+            .unzip();
+        MobileStandingStatus {
+            phase,
+            grant: document.grant.map(Into::into),
+            activity,
+            ended,
+            ended_device,
+            unsaved,
+        }
+    }
+
+    /// Every read over a share of this phone, also over a timed one.
+    pub fn accesses(&self) -> MobileEndpointAccesses {
+        let (rows, dropped, _) = self.inner.shared.diagnostics.accesses();
+        MobileEndpointAccesses {
+            rows: rows.into_iter().map(Into::into).collect(),
+            dropped,
+        }
+    }
+
+    /// Before the core or its storage goes away. The grant stays stored and
+    /// nothing is written after this returns.
+    pub fn retire(&self) {
+        self.inner.halt();
+        self.inner.save(false);
+        locked(&self.inner.saving).closed = true;
+    }
+}
+
+impl From<StandingGrant> for MobileStandingGrant {
+    fn from(grant: StandingGrant) -> Self {
+        Self {
+            device: grant.viewer.device.to_string(),
+            node: grant.viewer.node.to_string(),
+            key_fingerprint: hex::encode(grant.viewer.key_fingerprint),
+            domain: grant.domain.into(),
+            allow_subscribe: grant.terms.rights.subscribe,
+            allow_capture: grant.terms.rights.capture,
+            since_ms: grant.since,
+        }
+    }
+}
+
+impl From<StandingEnd> for MobileStandingEnd {
+    fn from(end: StandingEnd) -> Self {
+        match end {
+            StandingEnd::Withdrawn => Self::Withdrawn,
+            StandingEnd::DeviceRevoked => Self::DeviceRevoked,
+            StandingEnd::NotOwnerDevice => Self::NotOwnerDevice,
+        }
+    }
+}
+
+impl From<Access> for MobileEndpointAccess {
+    fn from(access: Access) -> Self {
+        let Access {
+            viewer,
+            kind,
+            first_ms,
+            last_ms,
+            count,
+        } = access;
+        Self {
+            viewer,
+            kind: match kind {
+                AccessKind::Status => MobileEndpointAccessKind::Status,
+                AccessKind::Events => MobileEndpointAccessKind::Events,
+                AccessKind::LiveView => MobileEndpointAccessKind::LiveView,
+                AccessKind::Recording => MobileEndpointAccessKind::Recording,
+            },
+            first_ms,
+            last_ms,
+            count,
         }
     }
 }
@@ -1359,7 +2340,7 @@ impl From<SessionInspect> for MobileEndpointInspection {
 mod tests {
     use super::*;
     use harw_protocol::{endpoint::DiagnosticDomain, session_wire::HostedState};
-    use harw_types::{ApprovalId, DeviceId, NodeId, SessionId, TenantId};
+    use harw_types::{ApprovalId, DeviceId, SessionId, TenantId};
 
     fn viewer() -> Result<DiagnosticViewer, Box<dyn std::error::Error>> {
         Ok(DiagnosticViewer {
@@ -1685,5 +2666,142 @@ mod tests {
         }
         assert!(MobileEndpointPurpose::from(None) == MobileEndpointPurpose::Unstated);
         assert_eq!(MobileEndpointPurpose::Unstated.stated(), None);
+    }
+
+    #[derive(Default)]
+    struct Memory {
+        document: Mutex<Option<String>>,
+        broken: AtomicBool,
+    }
+
+    impl Memory {
+        fn grant(&self, core: &MobileCore) -> Option<StandingGrant> {
+            let key = harw_node_transport::node_key_fingerprint(&core.local.identity.public_key)?;
+            let text = locked(&self.document).clone()?;
+            StandingDocument::decode(&text, core.local.node_id(), &key)?.grant
+        }
+    }
+
+    impl MobileStandingStore for Memory {
+        fn load(&self) -> Option<String> {
+            locked(&self.document).clone()
+        }
+
+        fn save(&self, document: String) -> bool {
+            if self.broken.load(Ordering::Acquire) {
+                return false;
+            }
+            *locked(&self.document) = Some(document);
+            true
+        }
+    }
+
+    fn phone() -> Result<Arc<MobileCore>, Box<dyn std::error::Error>> {
+        let material = crate::generate_identity("Phone".into())?;
+        Ok(MobileCore::new(material.private_key, "Phone".into())?)
+    }
+
+    fn reviewed(
+        standing: &MobileStandingDiagnosis,
+        id: u64,
+        until: Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        locked(&standing.inner.candidates).push(Candidate {
+            id,
+            viewer: viewer()?,
+            server: NodeId::try_from_str("server")?,
+            until,
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_grant_never_returns_from_a_file_that_was_not_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let core = phone()?;
+        let store = Arc::new(Memory::default());
+        let standing = core.standing_diagnosis(store.clone())?;
+        assert!(core.standing_diagnosis(store.clone()).is_err());
+        assert!(standing.status().phase == MobileStandingPhase::None);
+        let later = Instant::now() + REVIEW;
+        reviewed(&standing, 1, later)?;
+        reviewed(&standing, 2, later)?;
+        standing.grant(1, Domain::Stream, true, false)?;
+        let stored = store.grant(&core).ok_or("grant")?;
+        assert!(stored.viewer == viewer()? && stored.terms == StandingGrant::terms(true, false));
+        let status = standing.status();
+        assert!(status.phase == MobileStandingPhase::Waiting && status.activity.is_none());
+        let shown = status.grant.ok_or("grant")?;
+        assert!(shown.device == "viewer-device" && shown.allow_capture && !shown.allow_subscribe);
+        // One grant only, and a review is used once.
+        assert!(standing.grant(2, Domain::Stream, false, false).is_err());
+
+        store.broken.store(true, Ordering::Release);
+        assert!(!standing.withdraw());
+        let status = standing.status();
+        assert!(status.grant.is_none() && status.unsaved && status.ended.is_none());
+        assert_eq!(store.grant(&core), Some(stored));
+        drop(standing);
+
+        let standing = core.standing_diagnosis(store.clone())?;
+        let status = standing.status();
+        assert!(status.grant.is_none() && status.unsaved);
+        store.broken.store(false, Ordering::Release);
+        assert!(standing.withdraw());
+        assert!(!standing.status().unsaved && store.grant(&core).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_needs_a_fresh_review_and_a_stored_document() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let core = phone()?;
+        let store = Arc::new(Memory::default());
+        let standing = core.standing_diagnosis(store.clone())?;
+        let now = Instant::now();
+        reviewed(&standing, 1, now)?;
+        reviewed(&standing, 2, now + REVIEW)?;
+        reviewed(&standing, 3, now + REVIEW)?;
+        for id in [0, 1, 4] {
+            assert!(standing.grant(id, Domain::Chat, false, true).is_err());
+        }
+        store.broken.store(true, Ordering::Release);
+        assert!(standing.grant(2, Domain::Chat, false, true).is_err());
+        let status = standing.status();
+        assert!(status.grant.is_none() && status.unsaved);
+        store.broken.store(false, Ordering::Release);
+        assert!(standing.grant(2, Domain::Chat, false, true).is_err());
+        standing.grant(3, Domain::Chat, false, true)?;
+        assert!(!standing.status().unsaved);
+
+        // Storage is not touched after the end of this owner.
+        standing.retire();
+        *locked(&store.document) = None;
+        assert!(!standing.withdraw() && store.load().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_definite_end_removes_the_grant() -> Result<(), Box<dyn std::error::Error>> {
+        let core = phone()?;
+        let store = Arc::new(Memory::default());
+        let standing = core.standing_diagnosis(store.clone())?;
+        reviewed(&standing, 1, Instant::now() + REVIEW)?;
+        standing.grant(1, Domain::Onion, false, true)?;
+        let id = store.grant(&core).ok_or("grant")?.id;
+        standing.inner.settle(id, MobileStandingPhase::Waiting);
+        assert!(standing.status().grant.is_some());
+
+        let runtime = core.runtime.as_ref().ok_or("runtime")?;
+        let end = |id| runtime.block_on(standing.inner.finish(id, StandingEnd::DeviceRevoked));
+        end(id.wrapping_add(1));
+        assert!(standing.status().grant.is_some() && store.grant(&core).is_some());
+        assert!(end(id));
+        let status = standing.status();
+        assert!(status.grant.is_none() && status.phase == MobileStandingPhase::None);
+        assert_eq!(status.ended, Some(MobileStandingEnd::DeviceRevoked));
+        assert_eq!(status.ended_device.as_deref(), Some("viewer-device"));
+        assert!(store.grant(&core).is_none());
+        Ok(())
     }
 }

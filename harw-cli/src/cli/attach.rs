@@ -12,7 +12,7 @@ pub struct AttachArgs {
     #[arg(value_name = "SESSION", value_hint = ValueHint::Other)]
     pub session: Option<String>,
     /// Sitzungen des aktuellen Arbeitsverzeichnisses ohne Socket im lokalen Prozess öffnen.
-    #[arg(long, conflicts_with_all = ["socket", "host", "rollover_preflight", "rollover_recover"])]
+    #[arg(long, conflicts_with_all = ["socket", "host", "rollover_preflight", "rollover_recover", "rollover_fetch"])]
     pub in_process: bool,
     /// Lokalen Host-Socket (AF_UNIX) statt des Standard-Sockets verwenden.
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, conflicts_with = "host")]
@@ -26,4 +26,7 @@ pub struct AttachArgs {
     /// Übernimmt signierte Onion-Rotationsschritte aus einer lokalen Datei.
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, requires = "host", conflicts_with_all = ["session", "rollover_preflight"])]
     pub rollover_recover: Option<PathBuf>,
+    /// Holt signierte Onion-Rotationsschritte vom fest hinterlegten Wiederherstellungsdienst.
+    #[arg(long, requires = "host", conflicts_with_all = ["session", "rollover_preflight", "rollover_recover"])]
+    pub rollover_fetch: bool,
 }

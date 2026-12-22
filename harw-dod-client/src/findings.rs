@@ -29,6 +29,11 @@
 //! newer writer: an enum value or an `evidence_card` key this reader does not
 //! know is then ignored instead of rejecting the line or the card.
 //!
+//! Any version may carry `origin` ([`ExportOrigin`]): sensor, listener
+//! endpoint and process that all events behind the finding share. It is
+//! display evidence, never changes `schema_version`, and is dropped alone when
+//! malformed.
+//!
 //! # Untrusted input
 //! The export is written by the unprivileged sentinel from
 //! attacker-influenced observations. The reader is bounded (tail of at most
@@ -39,7 +44,9 @@
 //! `record_digest`, `dedup_key`) reject the line when malformed; values that
 //! come from observations (`scope`, the `evidence_card` strings) are dropped
 //! or escaped instead, so a hostile observation can never hide a finding. A
-//! finding is evidence, never an instruction.
+//! finding is evidence, never an instruction. The verified reader also reports
+//! every finished line it skips in [`VerifiedExportTail::damaged`], so there a
+//! skipped line is never silent.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -61,6 +68,7 @@ use crate::evidence::EvidenceCard;
 use crate::fsio::{
     OpenedFile, is_clean, is_unsafe_char, open_regular_nofollow, open_sentinel_file, sanitize,
 };
+use crate::origin::ExportOrigin;
 
 /// Hard ceiling of the findings tail read, in bytes (256 KiB).
 pub const MAX_TAIL_BYTES: u64 = 256 * 1024;
@@ -367,6 +375,13 @@ pub struct FindingLine {
     /// v4 complete trigger-set attribution; never synthesized for v1-v3.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchOrigin>,
+    /// Where the finding comes from, for display only. `record_digest` is the
+    /// digest of the stored record and does not cover this field: its trust is
+    /// only that of the verified export file (owner and pinned directory).
+    /// Never use it for dispatch, scope or process identity. `None` on older
+    /// lines and when malformed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ExportOrigin>,
 }
 
 /// Exact v4 dispatch attribution from the Sentinel; not a Warden record.
@@ -382,13 +397,18 @@ pub struct DispatchOrigin {
 impl DispatchOrigin {
     #[must_use]
     pub fn valid(&self) -> bool {
-        !self.sensor.is_empty()
-            && self.sensor.len() <= 64
-            && self
-                .sensor
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        is_sensor_name(&self.sensor)
     }
+}
+
+/// `true` for a sensor name the export may carry: 1 to 64 ASCII letters,
+/// digits, `-`, `_` or `.`.
+pub(crate) fn is_sensor_name(sensor: &str) -> bool {
+    !sensor.is_empty()
+        && sensor.len() <= 64
+        && sensor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 impl FindingLine {
@@ -538,6 +558,8 @@ struct RawFindingLine {
     evidence_card: Option<serde_json::Value>,
     #[serde(default)]
     dispatch: Option<serde_json::Value>,
+    #[serde(default)]
+    origin: Option<serde_json::Value>,
 }
 
 /// Why a raw line was rejected.
@@ -702,6 +724,8 @@ impl TryFrom<RawFindingLine> for FindingLine {
             scope_obfuscated,
             evidence_card,
             dispatch,
+            // A malformed origin drops only itself, never the finding.
+            origin: raw.origin.and_then(ExportOrigin::from_export_value),
         })
     }
 }
@@ -759,7 +783,8 @@ pub struct FindingsTail {
     /// (`<path>.2`, ...) exists, `<path>.1` could not be read, or the export
     /// kept rotating while it was read (a newer current file may then hold
     /// findings that are missing here). Counts over such a tail are lower
-    /// bounds (see [`FindingsTail::summarize`]).
+    /// bounds (see [`FindingsTail::summarize`]). A verified read also sets it
+    /// for a line it skipped or that is not finished yet.
     pub truncated: bool,
 }
 
@@ -803,8 +828,13 @@ pub struct VerifiedFindingsExport {
 pub struct VerifiedExportTail {
     /// Accepted finding rows and historical coverage information.
     pub tail: FindingsTail,
-    /// Unsealed, invalid, shortened, or unresolved rotating export data.
+    /// A short read or an unresolved rotation. Nothing about the rows is certain.
     pub unstable: bool,
+    /// The current file ends in a line without a newline. It is still being written.
+    pub unsealed: bool,
+    /// One entry per finished line that cannot be accepted: the number of
+    /// accepted rows before it in `tail.lines`.
+    pub damaged: Vec<usize>,
 }
 
 impl VerifiedExportTail {
@@ -859,7 +889,12 @@ impl VerifiedFindingsExport {
                 truncated: true,
             });
         }
-        Ok(crate::lines_after(capture.tail, cursor))
+        // A damaged line behind the cursor is a loss, not a clean result.
+        let total = capture.tail.lines.len();
+        let mut since = crate::lines_after(capture.tail, cursor);
+        let start = total.saturating_sub(since.lines.len());
+        since.gap |= capture.damaged.iter().any(|at| *at >= start);
+        Ok(since)
     }
 
     /// Read the verified current and rotated generations in file order.
@@ -872,7 +907,8 @@ impl VerifiedFindingsExport {
             .map(|capture| capture.tail)
     }
 
-    /// Read a verified capture with explicit live coverage information.
+    /// Read a verified capture with explicit live coverage information. Good
+    /// rows around a damaged line are kept and the line is counted.
     pub fn read_checked(
         &self,
         max_bytes: u64,
@@ -952,7 +988,12 @@ impl VerifiedFindingsExport {
         }
     }
 
-    fn open_file(&self, path: &Path) -> Result<Option<OpenedFile>, DodClientError> {
+    /// Path of the current findings file.
+    pub(crate) fn findings_path(&self) -> PathBuf {
+        self.path.join(crate::paths::FINDINGS_FILE)
+    }
+
+    pub(crate) fn open_file(&self, path: &Path) -> Result<Option<OpenedFile>, DodClientError> {
         let name = path
             .file_name()
             .ok_or_else(|| DodClientError::io(path, std::io::ErrorKind::InvalidInput.into()))?;
@@ -962,7 +1003,7 @@ impl VerifiedFindingsExport {
 
 /// How often [`read_findings_tail`] reads the export when it rotates during
 /// the read; the last attempt is returned as truncated.
-const ROTATION_ATTEMPTS: u32 = 2;
+pub(crate) const ROTATION_ATTEMPTS: u32 = 2;
 
 /// Reads the tail of the findings export.
 ///
@@ -1001,7 +1042,7 @@ pub fn read_findings_tail(
 /// Points inside one read pass where [`read_findings_tail_with`] runs its
 /// hook (tests inject rotations there).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadStage {
+pub(crate) enum ReadStage {
     /// After the current file was read, before `<path>.1` is opened.
     BetweenOpens,
     /// After all reads of the pass, before the identity of `<path>` is
@@ -1085,7 +1126,7 @@ fn read_once(
     let current_size = current.size;
     let newest = read_tail(path, current, limit)?;
     let started_mid_file = newest.started_mid_file;
-    let newest = parse_capture(&newest, now, verified.is_some());
+    let newest = parse_capture(&newest, now, verified.is_some(), false);
     if started_mid_file {
         hook(ReadStage::BeforeStability);
         return Ok(stability(path, current_identity, newest));
@@ -1111,7 +1152,7 @@ fn read_once(
                 lines: Vec::new(),
                 truncated: older_exists()?,
             },
-            unstable: false,
+            ..VerifiedExportTail::default()
         },
         // The sentinel rotated between the two opens: `<path>.1` is the file
         // just read, and `<path>` now names a newer file that was not read.
@@ -1121,7 +1162,7 @@ fn read_once(
         }
         Ok(Some(older)) => match read_tail(&rotated, older, budget) {
             Ok(older) => {
-                let mut older = parse_capture(&older, now, verified.is_some());
+                let mut older = parse_capture(&older, now, verified.is_some(), true);
                 older.tail.truncated |= older_exists()?;
                 older
             }
@@ -1131,6 +1172,11 @@ fn read_once(
         Err(error) if verified.is_some() => return Err(error),
         Err(_) => VerifiedExportTail::default().mark_unstable(),
     };
+    let offset = previous.tail.lines.len();
+    previous
+        .damaged
+        .extend(newest.damaged.into_iter().map(|at| at.saturating_add(offset)));
+    previous.unsealed = newest.unsealed;
     previous.tail.lines.extend(newest.tail.lines);
     previous.tail.truncated |= newest.tail.truncated;
     previous.unstable |= newest.unstable;
@@ -1138,34 +1184,51 @@ fn read_once(
     Ok(stability(path, current_identity, previous))
 }
 
-fn parse_capture(tail: &TailBytes, now: OffsetDateTime, verified: bool) -> VerifiedExportTail {
+fn parse_capture(
+    tail: &TailBytes,
+    now: OffsetDateTime,
+    verified: bool,
+    rotated: bool,
+) -> VerifiedExportTail {
     if !verified {
         return VerifiedExportTail {
             tail: FindingsTail {
                 lines: parse_lines(&tail.body, now),
                 truncated: tail.started_mid_file,
             },
-            unstable: false,
+            ..VerifiedExportTail::default()
         };
     }
-    let sealed_len = tail
-        .body
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let sealed = &tail.body[..sealed_len];
-    let lines = parse_lines(sealed, now);
-    let record_count = sealed
+    // No writer continues a rotated file, so its last line is finished.
+    let sealed_len = if rotated {
+        tail.body.len()
+    } else {
+        tail.body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1)
+    };
+    let latest = latest_plausible(now);
+    let mut lines = Vec::new();
+    let mut damaged = Vec::new();
+    for raw in tail.body[..sealed_len]
         .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .count();
-    let unstable = tail.short_read || sealed_len != tail.body.len() || lines.len() != record_count;
+        .filter(|raw| !raw.is_empty())
+    {
+        match parse_record(raw, latest) {
+            Some(line) => lines.push(line),
+            None => damaged.push(lines.len()),
+        }
+    }
+    let unsealed = sealed_len != tail.body.len();
     VerifiedExportTail {
         tail: FindingsTail {
-            truncated: tail.started_mid_file || unstable,
+            truncated: tail.started_mid_file || tail.short_read || unsealed || !damaged.is_empty(),
             lines,
         },
-        unstable,
+        unstable: tail.short_read,
+        unsealed,
+        damaged,
     }
 }
 
@@ -1183,7 +1246,7 @@ fn stability(path: &Path, identity: (u64, u64), tail: VerifiedExportTail) -> Rea
 }
 
 /// `<path>.<generation>`, the sentinel's rotation naming.
-fn generation_path(path: &Path, generation: u32) -> PathBuf {
+pub(crate) fn generation_path(path: &Path, generation: u32) -> PathBuf {
     let mut name = OsString::from(path.as_os_str());
     name.push(format!(".{generation}"));
     PathBuf::from(name)
@@ -1233,17 +1296,25 @@ fn read_tail(path: &Path, opened: OpenedFile, limit: u64) -> Result<TailBytes, D
 /// Parses export bytes line by line (see [`read_findings_tail`]).
 #[must_use]
 pub fn parse_lines(bytes: &[u8], now: OffsetDateTime) -> Vec<FindingLine> {
-    let latest_plausible = latest_plausible(now);
+    let latest = latest_plausible(now);
     bytes
         .split(|byte| *byte == b'\n')
-        .filter(|raw| !raw.is_empty() && raw.len() <= MAX_LINE_BYTES)
-        .filter_map(|raw| std::str::from_utf8(raw).ok())
-        .filter_map(|text| parse_finding_line(text.strip_suffix('\r').unwrap_or(text)))
-        .filter(|line| latest_plausible.is_none_or(|bound| line.observed_at <= bound))
+        .filter(|raw| !raw.is_empty())
+        .filter_map(|raw| parse_record(raw, latest))
         .collect()
 }
 
-fn latest_plausible(now: OffsetDateTime) -> Option<OffsetDateTime> {
+/// One export line with every check of the reader. `None`: not acceptable.
+pub(crate) fn parse_record(raw: &[u8], latest: Option<OffsetDateTime>) -> Option<FindingLine> {
+    if raw.len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    parse_finding_line(text.strip_suffix('\r').unwrap_or(text))
+        .filter(|line| latest.is_none_or(|bound| line.observed_at <= bound))
+}
+
+pub(crate) fn latest_plausible(now: OffsetDateTime) -> Option<OffsetDateTime> {
     time::Duration::try_from(MAX_CLOCK_SKEW)
         .ok()
         .and_then(|skew| now.checked_add(skew))
@@ -2405,6 +2476,66 @@ mod tests {
             json!(0),
         );
         assert!(parse_finding_line(&bad.to_string()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn origin_is_optional_and_never_rejects_the_line() -> TestResult {
+        let old = parse_finding_line(&v3_value().to_string()).ok_or("old line")?;
+        assert_eq!(old.origin, None);
+        assert!(!serde_json::to_string(&old)?.contains("\"origin\""));
+
+        let value = json!({
+            "sensor": "listener-0",
+            "listener": {
+                "protocol": "tcp",
+                "address": "::",
+                "port": 8080,
+                "socket_uid": 0,
+                "owner": "no_permission"
+            },
+            "process": {"pid": 4711, "name": "curl\u{202e}"},
+            "several_sources": true
+        });
+        for version in [3, 4, 5] {
+            let row = with(
+                with(v3_value(), "schema_version", json!(version)),
+                "origin",
+                value.clone(),
+            );
+            let line = parse_finding_line(&row.to_string()).ok_or("new line")?;
+            let origin = line.origin.as_ref().ok_or("origin")?;
+            assert_eq!(origin.sensor.as_deref(), Some("listener-0"));
+            assert!(origin.several_sources);
+            // It is display evidence and feeds no identity.
+            assert_eq!(line.dispatch, None);
+            assert_eq!(line.scope_identity(), None);
+            assert_eq!(line.attributed_uid(), None);
+
+            // The dispatcher stores pending rows through the same form.
+            let stored = serde_json::to_string(&line)?;
+            let loaded: FindingLine = serde_json::from_str(&stored)?;
+            assert_eq!(loaded, line);
+            assert_eq!(serde_json::to_string(&loaded)?, stored);
+            // State written before the field existed.
+            let before = without(serde_json::from_str(&stored)?, "origin");
+            let loaded: FindingLine = serde_json::from_value(before)?;
+            assert_eq!(loaded.origin, None);
+            assert!(!serde_json::to_string(&loaded)?.contains("\"origin\""));
+        }
+
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!("listener-0"),
+            json!({"sensor": "bad sensor"}),
+            json!({"process": {"name": "curl"}}),
+            json!({"later": "x".repeat(crate::origin::MAX_ORIGIN_BYTES)}),
+        ] {
+            let row = with(v3_value(), "origin", bad);
+            let line = parse_finding_line(&row.to_string()).ok_or("line kept")?;
+            assert_eq!(line, old, "{row}");
+        }
         Ok(())
     }
 

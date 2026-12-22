@@ -506,18 +506,45 @@ fn a_roster_change_is_either_an_addition_or_a_removal() -> TestResult {
     Ok(())
 }
 
+/// Enroll one peer on the current route, then restart it with its retained
+/// checkpoint and compare it with the primary.
+fn joins_at(fixture: &Fixture, active: u64, floor: u64) -> TestResult {
+    let known = fixture.enroll(&[2])?;
+    let commitment = fixture.scope(2)?.commitment()?;
+    let role: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture
+            .path("exchange", 2)
+            .join(format!("agent-role-{}.json", HEXLOWER.encode(&commitment))),
+    )?)?;
+    assert_eq!(role["genesis"]["generation"], active);
+    assert_eq!(role["genesis_high_water"], floor);
+    let (primary, group) = fixture.open(&known)?;
+    assert_eq!(group.members.len(), 1);
+    let main = primary.current()?;
+    let view = group.members[0].journal.current()?;
+    assert!(view.active == main.active);
+    assert_eq!(view.active.generation, active);
+    assert!(view.pending.is_none());
+    assert_eq!(view.next_generation()?, floor + 1);
+    assert_eq!(main.next_generation()?, floor + 1);
+    // A peer that joined on this route had no part in its Commit.
+    assert_eq!(group.progress()?, (0, 0, 0));
+    assert!(fixture.roster().exists());
+    Ok(())
+}
+
 #[test]
-fn a_peer_that_could_not_mount_its_role_is_not_enrolled() -> TestResult {
+fn a_peer_joins_at_the_reserved_floor_after_an_abort() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.primary()?.fixture_abort_at(&SECOND.parse()?, 100)?;
-    let error = fixture
-        .open(&[(2, None)])
-        .err()
-        .ok_or("enrolled too early")?;
-    assert_eq!(error.to_string(), TOO_EARLY);
-    assert!(!fixture.path("journal", 2).join("controller.lock").exists());
-    assert!(!fixture.roster().exists());
-    Ok(())
+    joins_at(&fixture, 1, 2)
+}
+
+#[test]
+fn a_peer_joins_at_the_reserved_floor_after_a_committed_cutover() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.primary()?.backup_fixture_cutover(&THIRD.parse()?)?;
+    joins_at(&fixture, 3, 3)
 }
 
 #[test]

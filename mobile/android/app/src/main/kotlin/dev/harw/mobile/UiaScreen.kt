@@ -231,7 +231,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
         HarwHeader(
             title = stringResource(R.string.personal_uia_local_definitions),
             onBack = { if (editId == null) onBack() else cancelEdit() },
-        ) {}
+        ) { AssistantModeBadge(AssistantMode.PrivateLocal) }
         // Each mode has its own scroll position.
         key(editId) {
             Column(

@@ -23,6 +23,13 @@ pub(super) struct Owner<'a> {
     device_grant: Option<(NonZeroU64, Timestamp)>,
 }
 
+/// Whether a grant still counts in this epoch of its coordinator. After a
+/// restart only one that lasts until revoked may start something new.
+pub(super) fn admits_epoch(grant: &Grant, side: Side, epoch: NonZeroU64, fresh: bool) -> bool {
+    let approved = grant.party(side).instance.coordinator.epoch;
+    approved == epoch || (approved < epoch && (!fresh || grant.survives_restart()))
+}
+
 impl<'a> Owner<'a> {
     pub fn new(home: &'a Path, target: &'a Target, epoch: NonZeroU64) -> Self {
         let member = target.member();
@@ -66,8 +73,7 @@ impl<'a> Owner<'a> {
         self.live()
             && self.target.record().is_active()
             && matches_record(local, self.target.record())
-            && local.instance.coordinator.epoch <= self.epoch
-            && (!fresh || local.instance.coordinator.epoch == self.epoch)
+            && admits_epoch(grant, side, self.epoch, fresh)
             && self.device_grant.is_some_and(|(revision, expiry)| {
                 grant.revision(side) == revision
                     && now < grant.expires_at
@@ -76,9 +82,14 @@ impl<'a> Owner<'a> {
     }
 
     pub fn check(&self, row: &Entry, fresh: bool) -> TeamResult<()> {
+        let authorized = if row.grant.survives_restart() {
+            row.authorized_epoch <= self.epoch
+        } else {
+            row.authorized_epoch == self.epoch
+        };
         if row.revoked
             || row.owner != self.binding
-            || row.authorized_epoch != self.epoch
+            || !authorized
             || !self.permits(&row.grant, row.side, fresh)
         {
             return Err(TeamError::Denied);
@@ -90,12 +101,23 @@ impl<'a> Owner<'a> {
     /// work. A placed or settled occurrence is only reported again. The caller
     /// runs inside `with_owner`, which holds the catalog lock.
     pub fn check_new_work(&self, row: &Entry, action: Action) -> TeamResult<()> {
-        if action == Action::Admit && matches!(row.status(), State::Unseen | State::Reserved) {
+        if action == Action::Admit
+            && matches!(
+                row.status(),
+                State::Unseen | State::Waiting | State::Reserved
+            )
+        {
             self.target
                 .require_new_work()
                 .map_err(|_| TeamError::Denied)?;
         }
         Ok(())
+    }
+
+    /// Whether the owner pauses new work. An unreadable state counts as
+    /// paused. The same lock is required as for [`Self::check_new_work`].
+    pub fn paused(&self) -> bool {
+        self.target.require_new_work().is_err()
     }
 }
 

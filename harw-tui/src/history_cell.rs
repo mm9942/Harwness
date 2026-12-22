@@ -1916,27 +1916,18 @@ impl ToolLabelPresentation {
                 english: "Job(unnamed)",
                 args: vec![],
             },
-            "agents.delegate"
-                if call
-                    .arguments
-                    .get("agent")
-                    .and_then(|v| v.as_str())
-                    .is_some() =>
-            {
-                single(
-                    "tool_chrome.agent",
-                    "Agent({role})",
-                    "role",
-                    arg("agent").to_owned(),
-                )
-            }
+            "agents.delegate" => match arg("agent").trim() {
+                // Ohne Namen wählt der Kern; den Gewählten nennt erst das
+                // Startergebnis ([`started_agent`]).
+                "" => Self::Template {
+                    key: "tool_chrome.agent_automatic",
+                    english: "Agent(automatic choice)",
+                    args: vec![],
+                },
+                agent => Self::agent(agent.to_owned()),
+            },
             name if name.starts_with("transfer_to_") && name.len() > "transfer_to_".len() => {
-                single(
-                    "tool_chrome.agent",
-                    "Agent({role})",
-                    "role",
-                    name["transfer_to_".len()..].to_owned(),
-                )
+                Self::agent(name["transfer_to_".len()..].to_owned())
             }
             "doc.read_pdf" => {
                 let target = harw_registry_defaults::remote_ocr_target();
@@ -1953,6 +1944,15 @@ impl ToolLabelPresentation {
             }
             _ => return None,
         })
+    }
+
+    /// `Agent(<rolle>)`.
+    fn agent(role: String) -> Self {
+        Self::Template {
+            key: "tool_chrome.agent",
+            english: "Agent({role})",
+            args: vec![("role", role)],
+        }
     }
 
     fn render(&self) -> String {
@@ -2003,7 +2003,9 @@ impl ToolLabelPresentation {
 ///   geht die Datei an einen Remote-OCR-Dienst, folgt
 ///   `→ remote OCR (<Host>)`.
 /// - `transfer_to_<rolle>` → `Agent(<rolle>)`, ebenso
-///   `agents.delegate {agent: <rolle>}` (Plan R9, Teil C).
+///   `agents.delegate {agent: <rolle>}` (Plan R9, Teil C). Ohne `agent`
+///   steht dort die automatische Wahl; den Namen liefert dann das
+///   Startergebnis ([`started_agent`]).
 /// - alles andere → `name(schlüssel: wert, …)` mit den ersten bis zu drei
 ///   **skalaren** Argumenten (Zeichenketten in Anführungszeichen, auf 40
 ///   Zeichen gekürzt); verschachtelte Objekte/Arrays werden übersprungen,
@@ -2042,6 +2044,32 @@ pub(crate) fn tool_label(call: &ToolCall) -> String {
         "plan" if str_arg("action").is_some() => plan_tool_label(call),
         _ => unknown_tool_label(call),
     }
+}
+
+/// Der Agent, den ein Startergebnis von `agents.delegate` nennt.
+///
+/// # Beschreibung
+/// Ein Startergebnis trägt `child_id` und `status` `started` (Kern) oder
+/// `running` (Hintergrund-Start der TUI). `selection.agent` geht vor, sonst
+/// zählt `role`. Jede andere Form ergibt `None`: ein fremdes Ergebnis kann ein
+/// eigenes `role` tragen.
+fn started_agent(result: &ToolCallResult) -> Option<&str> {
+    let ToolCallResult::Success { value } = result else {
+        return None;
+    };
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str());
+    if text("child_id").is_none() || !matches!(text("status"), Some("started" | "running")) {
+        return None;
+    }
+    let selected = value
+        .get("selection")
+        .and_then(|selection| selection.get("agent"))
+        .and_then(|v| v.as_str());
+    [selected, text("role")]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|agent| !agent.is_empty())
 }
 
 /// Höchstlänge der ersten Befehlszeile im `Shell(…)`-Label.
@@ -2543,6 +2571,11 @@ impl ToolCell {
         self.placement = placement.cloned().or_else(|| placement_from_result(result));
         self.duration_ms = Some(duration_ms);
         self.live_label = None;
+        if self.tool_name == "agents.delegate"
+            && let Some(agent) = started_agent(result)
+        {
+            self.label = ToolLabelPresentation::agent(agent.to_owned()).render();
+        }
         match result {
             ToolCallResult::Error { message } => self.apply_error(message),
             ToolCallResult::Success { .. } => self.apply_success(result),
@@ -5280,6 +5313,55 @@ mod tests {
             harw_tools::serde_json::json!({ "agent": "evidence-critic", "task": "prüfe" }),
         );
         assert_eq!(tool_label(&call), "Agent(evidence-critic)");
+        // Ohne (nicht leeren) Namen wählt der Kern.
+        for arguments in [
+            harw_tools::serde_json::json!({ "task": "prüfe" }),
+            harw_tools::serde_json::json!({ "agent": "  ", "task": "prüfe" }),
+        ] {
+            let call = make_tool_call("agents.delegate", arguments);
+            assert_eq!(tool_label(&call), "Agent(automatic choice)");
+        }
+    }
+
+    /// Ein `agents.delegate` ohne Namen zeigt nach dem Start den gewählten
+    /// Agenten; Fehler und andere Ergebnisse ändern das Label nicht, und nur
+    /// `agents.delegate` wird umbenannt.
+    #[test]
+    fn test_delegate_cell_shows_the_agent_from_the_start_result() {
+        let completed = |tool: &str, result: ToolCallResult| {
+            let call = make_tool_call(tool, harw_tools::serde_json::json!({ "task": "prüfe" }));
+            let mut cell = ToolCell::started(&call);
+            cell.complete(&result, 5);
+            cell.label
+        };
+        let started = ToolCallResult::success(harw_tools::serde_json::json!({
+            "child_id": "child-1",
+            "role": "worker",
+            "status": "started",
+            "selection": { "agent": "explorer" },
+        }));
+        assert_eq!(
+            completed("agents.delegate", started.clone()),
+            "Agent(explorer)"
+        );
+        let running = ToolCallResult::success(harw_tools::serde_json::json!({
+            "child_id": "child-1",
+            "role": "explorer",
+            "status": "running",
+        }));
+        assert_eq!(completed("agents.delegate", running), "Agent(explorer)");
+
+        let without_child = ToolCallResult::success(harw_tools::serde_json::json!({
+            "role": "explorer",
+            "status": "started",
+        }));
+        for result in [ToolCallResult::error("kein Agent passt"), without_child] {
+            assert_eq!(
+                completed("agents.delegate", result),
+                "Agent(automatic choice)"
+            );
+        }
+        assert_eq!(completed("transfer_to_x", started), "Agent(x)");
     }
 
     /// Unbekannte Werkzeuge zeigen niemals eine rohe JSON-Klammer — auch

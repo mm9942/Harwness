@@ -69,6 +69,8 @@ use harw_types::ContentDigest;
 
 /// Private, encrypted instance notebooks use a separate typed owner scope.
 pub mod assistant;
+/// Research topics kept inside the same private notebook.
+pub mod topic;
 
 /// Serialisiert die Read-Modify-Write-Zyklen dieses Moduls prozessweit.
 static WORKBENCH_LOCK: Mutex<()> = Mutex::new(());

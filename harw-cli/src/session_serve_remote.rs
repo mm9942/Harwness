@@ -1767,6 +1767,7 @@ async fn start_remote_composed(
                 &authenticated_local_node,
                 server.local_public_key(),
                 resolver,
+                config.dod_watch.as_ref(),
             ) {
                 Ok(Some(mount)) => {
                     personal_uia_submit = mount.submit;
@@ -3517,6 +3518,7 @@ mod tests {
             generation: 0,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         })?;
         let sessions = remote_dir.join("sessions");
         std::fs::create_dir_all(&sessions)?;

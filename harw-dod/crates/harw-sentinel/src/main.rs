@@ -1216,6 +1216,10 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // PL-100 WP0.7: das Ergebnis samt ABI-Stufen steht in jedem
     // `health.json` (Host-Verifikation).
     health = health.map(|health| health.with_landlock(sandbox_proof.report()));
+    // Nur Begründung für fehlende Hardware (`not_present`); gelesen wird erst
+    // unter Landlock, mit den ohnehin erlaubten Wurzeln.
+    health =
+        health.map(|health| health.with_virtual_machine(runs_in_virtual_machine(&cli.proc_root)));
 
     // PL-100 Owner-Review: Annahme- und Empfangsthreads erst jetzt, mit dem
     // Landlock-Beleg — so erben sie die Selbstbeschränkung.
@@ -1841,6 +1845,8 @@ fn write_sandbox_report(
 ///   Einträge gehen in `health.json` (WP0.13).
 /// - `exporter` (`Option<&mut export::FindingsExporter>`): der optionale
 ///   JSON-Lines-Befundexport (`--findings-export`); `None` exportiert nichts.
+///   Seine Zähler (geschrieben, verloren, gescheitert) gehen in
+///   `health.json`; ohne Export fehlt das Objekt dort.
 /// - `health` (`Option<&mut health_export::HealthExporter>`): the optional
 ///   health document (`--health-export`); rewritten at the end of the cycle
 ///   from health snapshots taken around `poll_all`. `None` writes nothing
@@ -1860,7 +1866,7 @@ fn poll_once(
     inbox: Option<&IpcInboxHandle>,
     sink: &dyn TelemetrySink,
     rules: &mut findings::RuleCycle,
-    exporter: Option<&mut export::FindingsExporter>,
+    mut exporter: Option<&mut export::FindingsExporter>,
     mut health: Option<&mut health_export::HealthExporter>,
     resolver: Option<&mut cgroup_resolve::CgroupResolver>,
 ) {
@@ -1881,7 +1887,13 @@ fn poll_once(
 
     let cgroup_kids = drain_external_events(sentinel, inbox, resolver, health.as_deref_mut());
 
-    let reported = rules.evaluate(sentinel.buffer(), sink, now, &cgroup_kids, exporter);
+    let reported = rules.evaluate(
+        sentinel.buffer(),
+        sink,
+        now,
+        &cgroup_kids,
+        exporter.as_deref_mut(),
+    );
     tracing::debug!(
         reported,
         "security rules evaluated against this cycle's evidence delta"
@@ -1892,6 +1904,14 @@ fn poll_once(
         // PL-100 WP1.6: Stand der Listener-Historie nach diesem Zyklus.
         health.note_listener_history(rules.listener_health());
         health.note_listener_baseline(rules.listener_baseline());
+        // Ohne Befundexport fehlt das Objekt; null hieße „nichts verloren“.
+        health.note_findings_export(exporter.as_deref().map(|exporter| {
+            health_export::FindingsExportCounters {
+                written_total: exporter.written(),
+                lost_total: exporter.lost(),
+                failures_total: exporter.failures(),
+            }
+        }));
         health.record_cycle(
             sink,
             &before,
@@ -1933,6 +1953,18 @@ fn build_health_exporter(
         "health export enabled"
     );
     Some(health_export::HealthExporter::new(path, identity))
+}
+
+/// DMI-Kennung des Geräts (unter `/sys/devices`, weltlesbar).
+const DMI_DIR: &str = "/sys/devices/virtual/dmi/id";
+
+/// Ob `/sys` oder `/proc` eine virtuelle Maschine belegen. Jeder Lesefehler
+/// heißt nur: kein Beleg.
+fn runs_in_virtual_machine(proc_root: &Path) -> bool {
+    let dmi_dir = Path::new(DMI_DIR);
+    let cpuinfo = proc_root.join("cpuinfo");
+    let scope = harw_dod_cap::ReadScope::from_roots([cpuinfo.clone(), dmi_dir.to_path_buf()]);
+    harw_dod_thermal::machine::is_virtual_machine(&scope, dmi_dir, &cpuinfo)
 }
 
 /// Checks every destination this process writes before any writer starts.
@@ -2536,6 +2568,58 @@ mod tests {
             1,
             "twelve cycles over the same ring export exactly one finding"
         );
+        Ok(())
+    }
+
+    /// Eine verlorene Befundzeile steht schon im `health.json` desselben
+    /// Zyklus, und `harw-dod-client` liest sie.
+    #[test]
+    fn test_poll_once_reports_lost_finding_rows_in_health_for_the_client() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        // Ein Verzeichnis am Zielpfad: jeder Schreibversuch scheitert.
+        let findings_path = dir.path().join("is-a-dir");
+        std::fs::create_dir(&findings_path).map_err(ctx("mkdir"))?;
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = export::FindingsExporter::new(findings_path, host);
+        let health_path = dir.path().join(health_export::DEFAULT_HEALTH_FILE_NAME);
+        let mut health = health_export::HealthExporter::new(
+            health_path.clone(),
+            health_export::ConfigIdentity::default(),
+        );
+        let mut sentinel = Sentinel::new(
+            Vec::new(),
+            Arc::new(harw_observe::NullSink),
+            SentinelConfig::default(),
+        );
+        sentinel.record_external_event(harw_dod_signals::SecurityEvent {
+            sensor: harw_types::SensorId::from_str("probe-bpf-0"),
+            observed_at: Timestamp::UNIX_EPOCH,
+            actor: None,
+            kind: harw_dod_signals::EventKind::EgressFlow {
+                destination: "198.51.100.5".to_owned(),
+                port: 443,
+            },
+        });
+        let mut rules = rule_cycle();
+
+        poll_once(
+            &mut sentinel,
+            None,
+            &harw_observe::NullSink,
+            &mut rules,
+            Some(&mut exporter),
+            Some(&mut health),
+            None,
+        );
+
+        let counters = harw_dod_client::health::read_health(&health_path)
+            .map_err(ctx("harw-dod-client reads the health document"))?
+            .ok_or(TestError::Missing("health document"))?
+            .findings_export
+            .ok_or(TestError::Missing("findings export counters"))?;
+        assert_eq!(counters.written_total, Some(0));
+        assert_eq!(counters.lost_total, Some(1));
+        assert_eq!(counters.failures_total, Some(1));
         Ok(())
     }
 
@@ -4188,7 +4272,10 @@ egress_allow_cidrs = []
             sensor: harw_types::SensorId::from_str("listener-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: harw_dod_signals::EventKind::ListenerOpened { port },
+            kind: harw_dod_signals::EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -4579,6 +4666,7 @@ egress_allow_cidrs = []
             Some(u32::from(sandbox::REQUESTED_ABI))
         );
         assert_eq!(landlock.effective_abi, Some(4));
+        assert_eq!(report.findings_export, None);
 
         let document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).map_err(ctx("read health"))?)

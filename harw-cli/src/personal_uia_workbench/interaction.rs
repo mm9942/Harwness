@@ -211,7 +211,15 @@ fn deleting_the_source_of_a_reserved_occurrence_cannot_publish_after_restart() -
     invoke(
         &owner,
         &origin,
-        &["delete", "--id", "trip", "--revision", "1"],
+        &[
+            "delete",
+            "--id",
+            "trip",
+            "--revision",
+            "1",
+            "--linked",
+            "cancel",
+        ],
         b"",
     )?;
     for _ in 0..2 {

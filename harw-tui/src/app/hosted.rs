@@ -4,8 +4,11 @@ pub(crate) mod attachments;
 mod plan;
 mod plan_status;
 mod question;
+pub(crate) mod session_commands;
+pub(crate) mod stepup;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use harw_core::model::{ModelRetryWait, begin_rate_limit_wait};
 use harw_protocol::items::BackgroundResultItem;
@@ -26,7 +29,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 const SERVER_VISIBILITY: &str = "The server decrypts, processes and stores this session; the selected model provider receives what is sent to the model. Onion/TLS protects transport only, not against the server or provider.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
@@ -303,6 +306,13 @@ struct View {
     /// by `approvals`.
     deciding: Option<ApprovalId>,
     attachments: attachments::Attachments,
+    /// The displayed own messages with a preview, for `/fork <n>`.
+    own_messages: Vec<(ItemId, String)>,
+    /// An export that waits for the complete transcript. Bound to the session,
+    /// because a renewed connection issues a new attachment.
+    export: Option<(SessionRef, session_export::ExportRequest)>,
+    /// A change of the settings that waits for its confirmation.
+    stepup: Option<Rc<stepup::Panel>>,
     /// Drafts refused while a worker switch is pending. The switch replaces
     /// both the composer and the transcript, so they are placed afterwards.
     refused: Vec<(AttachmentRef, String)>,
@@ -344,6 +354,9 @@ impl View {
             question: None,
             deciding: None,
             attachments: attachments::Attachments::new(),
+            own_messages: Vec::new(),
+            export: None,
+            stepup: None,
             refused: Vec::new(),
         }
     }
@@ -399,6 +412,7 @@ impl View {
                 if state != "connected" {
                     self.head = None;
                     self.target = None;
+                    self.close_stepup(app, Some(stepup::ControlNote::Gone));
                     self.clear_approvals(app);
                     self.set_rate_limit(app, None);
                 }
@@ -465,6 +479,32 @@ impl View {
             {
                 self.transfer_note(app, &note)
             }
+            DriverEvent::Session(note) if !self.switching => self.session_note(app, &note),
+            DriverEvent::Renamed(reference, title)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.renamed(app, title)
+            }
+            DriverEvent::Transcript(reference, transcript)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.finish_export(app, &reference, transcript)
+            }
+            DriverEvent::StepUp(reference, challenge)
+                if !self.switching
+                    && self
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.same(&reference)) =>
+            {
+                self.open_stepup(app, reference, *challenge)
+            }
+            DriverEvent::Settings(reference, entries)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.settings_rows(app, &entries)
+            }
+            DriverEvent::Control(note) if !self.switching => self.control_note(app, &note),
             DriverEvent::Catalog(reference, live) if self.selected.as_ref() == Some(&reference) => {
                 Self::model(app, live)
             }
@@ -497,6 +537,11 @@ impl View {
 
     fn attach(&mut self, app: &mut ChatApp, attached: Attached) {
         let same = self.selected.as_ref() == Some(&attached.reference.session);
+        if !same {
+            self.export = None;
+        }
+        // It belongs to the previous attachment, even after a resume.
+        self.close_stepup(app, Some(stepup::ControlNote::Gone));
         self.selected = Some(attached.reference.session.clone());
         self.target = Some(attached.reference);
         self.head = attached.ready_head;
@@ -525,6 +570,7 @@ impl View {
             self.workers.clear();
             self.turns = TurnEventState::default();
             self.items.clear();
+            self.own_messages.clear();
             self.plans = plan::History::default();
             self.completed_tools.clear();
             self.usages = TranscriptUsage::default();
@@ -648,6 +694,7 @@ impl View {
         source: Arc<dyn HostedConnector>,
     ) {
         if self.send(app, driver, Action::Switch(source)) {
+            self.close_stepup(app, None);
             app.session_ui.overlay = None;
             self.switching = true;
             self.input_after = None;
@@ -685,6 +732,7 @@ impl View {
         let notes = std::mem::take(&mut self.retired_aux);
         let refused = std::mem::take(&mut self.refused);
         let root = self.attachments.root();
+        self.close_stepup(app, None);
         *self = Self::new(source_label(source.as_ref()), visit);
         self.attachments = attachments::Attachments::at(root);
         #[cfg(any(
@@ -818,6 +866,7 @@ impl View {
                 self.active = None;
                 self.caps = ClientCaps::OBSERVE;
                 self.target = None;
+                self.close_stepup(app, Some(stepup::ControlNote::Gone));
                 self.clear_approvals(app);
                 let closed = reason.map_or_else(
                     || "Session closed.".to_owned(),
@@ -915,6 +964,8 @@ impl View {
             {
                 app.push_line(Role::User, visible_message_text(&message.content));
                 self.show_attachments(app, &message);
+                let preview = session_commands::message_preview(&message);
+                self.own_messages.push((message.id, preview));
             }
             TurnItem::AssistantMessage(message)
                 if self
@@ -996,6 +1047,15 @@ impl View {
             all(unix, feature = "onion-fleet")
         )))]
         let _ = input_time;
+        // Before any shared routing: nothing typed there may reach the composer.
+        if self.stepup_visible()
+            && matches!(
+                &event,
+                TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)
+            )
+        {
+            return self.stepup_event(app, event, input_time, driver);
+        }
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
@@ -1103,6 +1163,7 @@ impl View {
                     view.invalidate_draw();
                 }
                 self.approval_shown = None;
+                self.stepup_resized();
                 app.viewport.full_redraw.set(true);
                 app.refresh_cell_aspect();
                 true
@@ -1209,6 +1270,18 @@ impl View {
                 self.attachments_command(app, driver, arg.as_deref().unwrap_or_default());
                 return false;
             }
+            "/rename" => {
+                self.rename_command(app, driver, arg.as_deref().unwrap_or_default());
+                return false;
+            }
+            "/fork" => {
+                self.fork_command(app, driver, arg.as_deref().unwrap_or_default());
+                return false;
+            }
+            "/export" => {
+                self.export_command(app, driver, arg.as_deref().unwrap_or_default());
+                return false;
+            }
             "/sessions" => Action::Discover,
             "/workers" => Action::Workers,
             "/receipts" => {
@@ -1287,6 +1360,13 @@ impl View {
                     ("/effort", Some(effort)) => Action::Effort(reference, effort),
                     ("/continue", None) => Action::Resume(reference),
                     ("/commands", None) => Action::Commands(reference),
+                    ("/settings", arg) => {
+                        let argument = arg.as_deref().unwrap_or_default();
+                        match self.settings_command(app, reference, argument, line) {
+                            Some(action) => action,
+                            None => return false,
+                        }
+                    }
                     _ if command.starts_with('/') => Action::Command(reference, line.to_owned()),
                     _ => {
                         Self::notice(
@@ -1555,6 +1635,7 @@ impl View {
         if let Some(Overlay::HostedFleet(view)) = app.session_ui.overlay.as_mut() {
             view.did_draw();
         }
+        self.stepup_drawn();
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1634,6 +1715,7 @@ impl View {
     fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner, driver: &Driver) -> bool {
         let _ = driver;
         let mut redraw = self.dismiss_stale_status(app);
+        redraw |= self.stepup_tick(app);
         #[cfg(feature = "onion-dod")]
         if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {
             redraw |= view.poll();

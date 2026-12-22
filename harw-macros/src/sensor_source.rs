@@ -621,7 +621,7 @@ pub(crate) fn expand_sensor_source(input: &DeriveInput) -> syn::Result<TokenStre
                 POLLS_TOTAL: counter, unit = count, labels = [], cardinality = single,
                     name = #polls_name;
                 /// Wie oft ein Abruf scheiterte, aufgeschlüsselt nach Fehlerart.
-                ERRORS_TOTAL: counter, unit = count, labels = ["kind"], cardinality = bounded(5),
+                ERRORS_TOTAL: counter, unit = count, labels = ["kind"], cardinality = bounded(6),
                     name = #errors_name;
             }
 
@@ -665,6 +665,7 @@ pub(crate) fn expand_sensor_source(input: &DeriveInput) -> syn::Result<TokenStre
                 match err {
                     ::harw_dod_cap::SensorError::OutsideScope => "outside_scope",
                     ::harw_dod_cap::SensorError::SourceUnavailable => "source_unavailable",
+                    ::harw_dod_cap::SensorError::NotPresent => "not_present",
                     ::harw_dod_cap::SensorError::MalformedSource => "malformed_source",
                     ::harw_dod_cap::SensorError::ToolFault => "tool_fault",
                     ::harw_dod_cap::SensorError::Io(_) => "io",

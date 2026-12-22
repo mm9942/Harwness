@@ -27,6 +27,8 @@ fn invoke(owner: &OwnerFixture, target: &Target, tail: &[&str], body: &[u8]) -> 
 
 #[path = "interaction.rs"]
 mod interaction;
+#[path = "remote_automation.rs"]
+mod remote_automation;
 #[path = "remote_notebook.rs"]
 mod remote_notebook;
 #[path = "remote_planning.rs"]

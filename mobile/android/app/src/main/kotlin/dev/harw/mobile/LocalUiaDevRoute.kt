@@ -1131,10 +1131,14 @@ internal fun LocalUiaDevScreen(
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
-            Text(
-                stringResource(if (uia == null) R.string.local_uia_room_local_only else R.string.local_uia_room_private),
-                Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelLarge,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(if (uia == null) R.string.local_uia_room_local_only else R.string.local_uia_room_private),
+                    Modifier.weight(1f, fill = false).padding(vertical = 14.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                AssistantModeBadge(AssistantMode.PrivateLocal)
+            }
         }
         when (val showing = view) {
             DevUiaView.Authorized -> Unit
@@ -1231,6 +1235,8 @@ internal fun LocalUiaDevScreen(
                 // in Android saved state or across a retired lease.
                 var chosenModel by remember(showing.chat, lease) { mutableStateOf<uniffi.harw_mobile_ffi.LocalModel?>(null) }
                 var choosingModel by remember(showing.chat, lease) { mutableStateOf(false) }
+                val followUps by showing.chat.followUps.collectAsState()
+                var followUpEdit by remember(showing.chat) { mutableStateOf<AssistantFollowUpEdit?>(null) }
                 showing.biometricNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
                 if (libraryOpen) {
                     // Only explicit Library navigation obtains its port. Opening
@@ -1305,6 +1311,41 @@ internal fun LocalUiaDevScreen(
                         TextButton(onClick = closeLibrary) { Text(stringResource(R.string.common_back)) }
                     }
                     return@Column
+                }
+                // The same checks for a message sent by hand and for the next one of the queue.
+                fun submitRoom(request: UiaRoomSend, followUp: String? = null): Boolean {
+                    val current = ownerStillCurrent() && session.allowsLocalAction() &&
+                        (request.image == null || imageDraft.value === request.image)
+                    val model = setup?.model
+                    val choice = (model as? LocalUiaModelState.Chosen)?.choice
+                    val photo = request.image?.selection
+                    return when {
+                        !current -> false
+                        uia == null -> showing.chat.submit(request, activity, session.profile, chosenModel?.id, followUp)
+                        setup?.missing == true -> {
+                            setupVersion += 1
+                            false
+                        }
+                        model == null || !model.sendable -> {
+                            choosingUiaModel = true
+                            false
+                        }
+                        // Attaching is not consent to send this photo to a provider.
+                        photo != null && choice != null && !choice.onDevice &&
+                            photoConsent?.covers(photo, choice.destination) != true -> {
+                            photoQuestion = RoomPhotoConsent(photo, choice)
+                            false
+                        }
+                        else -> showing.chat.submit(request, activity, session.profile, model.sentModel, followUp)
+                            .also { if (it && followUp == null) photoAgain = false }
+                    }
+                }
+                LaunchedEffect(showing.chat, roomState, followUps, setup, followUpEdit) {
+                    // A model that is still being read is no reason to pause.
+                    val reading = uia != null && (setup?.model ?: LocalUiaModelState.Loading) === LocalUiaModelState.Loading
+                    if (followUpEdit != null || reading) return@LaunchedEffect
+                    val (id, request) = showing.chat.nextFollowUp() ?: return@LaunchedEffect
+                    if (!submitRoom(request, id)) showing.chat.pauseFollowUps()
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = { libraryOpen = true }) { Text(stringResource(R.string.local_uia_room_library)) }
@@ -1444,33 +1485,7 @@ internal fun LocalUiaDevScreen(
                     roomState ?: UiaRoomState.Locked,
                     onRequestUnlock = session::requestReauth,
                     onRetryOpen = { if (session.allowsLocalAction()) showing.chat.reload() },
-                    onSubmit = { request ->
-                        val current = ownerStillCurrent() && session.allowsLocalAction() &&
-                            (request.image == null || imageDraft.value === request.image)
-                        val model = setup?.model
-                        val choice = (model as? LocalUiaModelState.Chosen)?.choice
-                        val photo = request.image?.selection
-                        when {
-                            !current -> false
-                            uia == null -> showing.chat.submit(request, activity, session.profile, chosenModel?.id)
-                            setup?.missing == true -> {
-                                setupVersion += 1
-                                false
-                            }
-                            model == null || !model.sendable -> {
-                                choosingUiaModel = true
-                                false
-                            }
-                            // Attaching is not consent to send this photo to a provider.
-                            photo != null && choice != null && !choice.onDevice &&
-                                photoConsent?.covers(photo, choice.destination) != true -> {
-                                photoQuestion = RoomPhotoConsent(photo, choice)
-                                false
-                            }
-                            else -> showing.chat.submit(request, activity, session.profile, model.sentModel)
-                                .also { if (it) photoAgain = false }
-                        }
-                    },
+                    onSubmit = { request -> submitRoom(request) },
                     onRequestCancel = showing.chat::cancel,
                     onDismissIssue = showing.chat::dismissIssue,
                     modifier = Modifier.weight(1f),
@@ -1497,6 +1512,21 @@ internal fun LocalUiaDevScreen(
                         if (!ownerStillCurrent() || session.view.value !== showing) null
                         else showing.chat.earlierPart(lease, segment)
                     }),
+                    followUps = followUps,
+                    followUpEdit = followUpEdit,
+                    onFollowUpEdit = { followUpEdit = it },
+                    onEnqueue = { text ->
+                        ownerStillCurrent() && session.allowsLocalAction() && showing.chat.enqueueFollowUp(text)
+                    },
+                    onSaveFollowUp = showing.chat::editFollowUp,
+                    onRemoveFollowUp = showing.chat::removeFollowUp,
+                    onResumeFollowUps = {
+                        // An open failure message would hold back what the user just released.
+                        val open = showing.chat.states.value as? UiaRoomState.Open
+                        val issue = open?.work as? UiaRoomWork.Failed
+                        if (open != null && issue != null) showing.chat.dismissIssue(open.snapshot.lease, issue)
+                        showing.chat.resumeFollowUps()
+                    },
                     linkedWorkCard = {
                         RoomWorkArea(uia != null, workAreaOpen, { workAreaOpen = !workAreaOpen }) {
                             if (cloudTarget != null && cloudPort != null) {

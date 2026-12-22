@@ -4,8 +4,10 @@ use crate::i18n::tr_for;
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
     AssistantPresenceReason as Reason, AssistantPresenceState as Presence,
-    AssistantWorkCause as Cause, AssistantWorkFilter as Filter, AssistantWorkGap as Gap,
-    AssistantWorkKind as Kind, AssistantWorkState as State, AssistantWorkWaiting as Waiting,
+    AssistantWorkAttribution, AssistantWorkCause as Cause, AssistantWorkFilter as Filter,
+    AssistantWorkGap as Gap, AssistantWorkKind as Kind, AssistantWorkParty as Party,
+    AssistantWorkResultRef, AssistantWorkState as State, AssistantWorkUsage,
+    AssistantWorkWaiting as Waiting,
 };
 
 /// Typed inputs of this function. The driver checks each one against its
@@ -180,6 +182,146 @@ pub fn reason(language: UiLanguage, reason: Reason) -> &'static str {
     tr_for(language, key, english)
 }
 
+/// None for a word that this version does not know.
+#[must_use]
+pub fn purpose(language: UiLanguage, word: &str) -> Option<&'static str> {
+    let (key, english) = match word {
+        "analysis" => ("uia_work_list.purpose_analysis", "Analysis"),
+        "review" => ("uia_work_list.purpose_review", "Review"),
+        "verify_artifact" => ("uia_work_list.purpose_verify_artifact", "Check a checksum"),
+        "text_review" => ("uia_work_list.purpose_text_review", "Text check"),
+        _ => return None,
+    };
+    Some(tr_for(language, key, english))
+}
+
+fn unknown(language: UiLanguage) -> &'static str {
+    tr_for(language, "uia_work_list.unknown", "not known")
+}
+
+fn party(language: UiLanguage, party: &Party) -> String {
+    let (label, parts) = match party {
+        Party::Device { label } => (
+            tr_for(language, "uia_work_list.party_device", "Device"),
+            [label.as_deref(), None, None],
+        ),
+        Party::Assistant {
+            instance,
+            name,
+            node,
+        } => (
+            tr_for(language, "uia_work_list.party_assistant", "Assistant"),
+            [
+                name.as_deref(),
+                instance.as_ref().map(|id| id.as_str()),
+                node.as_ref().map(|node| node.as_str()),
+            ],
+        ),
+    };
+    std::iter::once(label)
+        .chain(parts.into_iter().flatten())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Exact to the last recorded digit, so a small price does not read as free.
+fn dollars(micro: u64) -> String {
+    let text = format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000);
+    format!("{} USD", text.trim_end_matches('0').trim_end_matches('.'))
+}
+
+fn usage(language: UiLanguage, label: &str, found: Option<&AssistantWorkUsage>) -> Vec<String> {
+    let unknown = unknown(language);
+    let Some(found) = found else {
+        return vec![format!("{label}  ·  {unknown}")];
+    };
+    [
+        (
+            "uia_work_list.tokens",
+            "Tokens",
+            found.tokens.map(|count| count.to_string()),
+        ),
+        (
+            "uia_work_list.cost",
+            "Cost",
+            found.cost_micro_usd.map(dollars),
+        ),
+        (
+            "uia_work_list.duration",
+            "Duration",
+            found.wall_seconds.map(|seconds| format!("{seconds} s")),
+        ),
+        (
+            "uia_work_list.web_requests",
+            "Web requests",
+            found.web_requests.map(|count| count.to_string()),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, english, value)| {
+        format!(
+            "{label}: {}  ·  {}",
+            tr_for(language, key, english),
+            value.as_deref().unwrap_or(unknown)
+        )
+    })
+    .collect()
+}
+
+/// Who did the work, who asked for it and what it used. A missing fact is
+/// shown as not known, never as zero.
+#[must_use]
+pub fn attribution(language: UiLanguage, found: Option<&AssistantWorkAttribution>) -> Vec<String> {
+    let field = |key, english, value: Option<String>| {
+        let value = value.unwrap_or_else(|| unknown(language).into());
+        format!("{}  ·  {value}", tr_for(language, key, english))
+    };
+    let Some(found) = found else {
+        return vec![field("uia_work_list.origin", "Origin and use", None)];
+    };
+    let name = |found: Option<&Party>| found.map(|found| party(language, found));
+    let mut rows = vec![
+        field(
+            "uia_work_list.executor",
+            "Carried out by",
+            name(found.executor.as_ref()),
+        ),
+        field(
+            "uia_work_list.initiator",
+            "Requested by",
+            name(found.initiator.as_ref()),
+        ),
+        field(
+            "uia_work_list.purpose",
+            "Purpose",
+            found
+                .purpose
+                .as_deref()
+                .map(|word| purpose(language, word).unwrap_or(word).to_owned()),
+        ),
+    ];
+    let budget = tr_for(language, "uia_work_list.budget", "Budget");
+    rows.extend(usage(language, budget, found.budget.as_ref()));
+    let used = tr_for(language, "uia_work_list.usage", "Use");
+    rows.extend(usage(language, used, found.usage.as_ref()));
+    if found.parent_work.is_some() {
+        rows.push(tr_for(language, "uia_work_list.parent", "Part of other work").into());
+    }
+    rows
+}
+
+/// Names the stored result. Its text is not part of the list.
+#[must_use]
+pub fn result(language: UiLanguage, result: &AssistantWorkResultRef) -> String {
+    format!(
+        "{}  ·  {}  ·  {} {}",
+        tr_for(language, "uia_work_list.result", "Result"),
+        result.digest,
+        tr_for(language, "personal.job_revision", "Revision"),
+        result.revision
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +440,48 @@ mod tests {
                 Reason::RecordsUnreadable,
             ],
         );
+        for word in ["analysis", "review", "verify_artifact", "text_review"] {
+            let english = purpose(UiLanguage::English, word);
+            assert!(english.is_some(), "{word}");
+            assert_ne!(english, purpose(UiLanguage::Japanese, word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_missing_fact_reads_as_not_known_and_never_as_zero() {
+        let language = UiLanguage::English;
+        assert_eq!(attribution(language, None), ["Origin and use  ·  not known"]);
+        let rows = attribution(
+            language,
+            Some(&AssistantWorkAttribution {
+                executor: Some(Party::Device { label: None }),
+                initiator: None,
+                purpose: Some("later_word".into()),
+                budget: None,
+                usage: Some(AssistantWorkUsage {
+                    tokens: Some(0),
+                    cost_micro_usd: Some(1_020_000),
+                    ..AssistantWorkUsage::default()
+                }),
+                parent_work: Some("w-1".into()),
+            }),
+        );
+        assert_eq!(
+            rows,
+            [
+                "Carried out by  ·  Device",
+                "Requested by  ·  not known",
+                "Purpose  ·  later_word",
+                "Budget  ·  not known",
+                "Use: Tokens  ·  0",
+                "Use: Cost  ·  1.02 USD",
+                "Use: Duration  ·  not known",
+                "Use: Web requests  ·  not known",
+                "Part of other work",
+            ]
+        );
+        assert_eq!(dollars(1), "0.000001 USD");
+        assert_eq!(dollars(20_000_000), "20 USD");
+        assert_eq!(dollars(0), "0 USD");
     }
 }

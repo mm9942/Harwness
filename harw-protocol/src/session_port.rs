@@ -28,27 +28,27 @@ use crate::session_wire::{
 };
 
 use crate::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN,
-    METHOD_COMMANDS_LIST, METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET,
-    METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY, METHOD_MEDIA_GET,
-    METHOD_SECRET_PUT, METHOD_SESSION_ADOPT, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CREATE_IN,
-    METHOD_SESSION_PAGE, METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME,
+    METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_CATALOG_GET,
+    METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET, METHOD_CONFIG_RESET,
+    METHOD_CONFIG_SET, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST, METHOD_JOBS_RETRY,
+    METHOD_MEDIA_GET, METHOD_SECRET_PUT, METHOD_SESSION_ADOPT, METHOD_SESSION_ARCHIVE,
+    METHOD_SESSION_CREATE_IN, METHOD_SESSION_PAGE, METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME,
     METHOD_SESSION_SET_PROJECT, METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
 };
 use crate::session_wire::{
-    AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams, ArchiveParams,
-    AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandRunParams, CommandRunResult,
-    CommandsListParams, CommandsListResult, ConfigGetParams, ConfigGetResult, ConfigResetParams,
-    ConfigSetParams, CreateInParams, CreateParams, FrameEnvelope, GatewayConnectionsResult,
-    GatewayDrainParams, GatewayListenerInfo, GatewayListenerSetParams, GatewayListenersResult,
-    GatewayRevokeParams, GatewayRevokeResult, GatewayStatus, GatewayToolRights,
-    GatewayToolRightsParams, GatewayToolsResult, HelloAck, HelloParams, HistoryParams,
-    InterruptParams, JobDetail, JobTargetParams, JobsListParams, JobsListResult, MediaGetParams,
-    MediaGetResult, PageParams, PageResult, ProjectsParams, ProjectsResult, RenameParams,
-    RespondResult, SecretPutParams, SecretPutResult, SessionRow, SessionSummary, SetEffortParams,
-    SetModeParams, SetModelParams, SetProjectParams, StepUpCancelParams, StepUpConfirmParams,
-    SubmitParams, SubmitResult, ToolCallParams, ToolCallResultFrame, ToolCancelParams,
-    ToolListParams, ToolListResult,
+    AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult, ApprovalRespondParams,
+    ArchiveParams, AttachAck, AttachParams, CatalogGetParams, CatalogResult, CommandRunParams,
+    CommandRunResult, CommandsListParams, CommandsListResult, ConfigGetParams, ConfigGetResult,
+    ConfigResetParams, ConfigSetParams, CreateInParams, CreateParams, FrameEnvelope,
+    GatewayConnectionsResult, GatewayDrainParams, GatewayListenerInfo, GatewayListenerSetParams,
+    GatewayListenersResult, GatewayRevokeParams, GatewayRevokeResult, GatewayStatus,
+    GatewayToolRights, GatewayToolRightsParams, GatewayToolsResult, HelloAck, HelloParams,
+    HistoryParams, InterruptParams, JobDetail, JobTargetParams, JobsListParams, JobsListResult,
+    MediaGetParams, MediaGetResult, PageParams, PageResult, ProjectsParams, ProjectsResult,
+    RenameParams, RespondResult, SecretPutParams, SecretPutResult, SessionRow, SessionSummary,
+    SetEffortParams, SetModeParams, SetModelParams, SetProjectParams, StepUpCancelParams,
+    StepUpConfirmParams, SubmitParams, SubmitResult, ToolCallParams, ToolCallResultFrame,
+    ToolCancelParams, ToolListParams, ToolListResult,
 };
 
 /// Boxed future returned by every port method.
@@ -299,6 +299,14 @@ pub trait SessionPort: Send + Sync {
         _request: crate::cloud_files::ChunkRequest,
     ) -> PortFuture<'_, crate::cloud_files::FileChunk> {
         unsupported(crate::methods::METHOD_CLOUD_FILE_CHUNK)
+    }
+
+    /// One opaque sealed Files frame (feature cloud_files.v2), on the Files channel only.
+    fn cloud_files_frame(
+        &self,
+        _frame: crate::cloud_files_v2::SealedFileFrame,
+    ) -> PortFuture<'_, crate::cloud_files_v2::SealedFileFrame> {
+        unsupported(crate::methods::METHOD_CLOUD_FILES_FRAME)
     }
 
     /// Explicit Cloud Library operations, never implicit session-media access.
@@ -568,6 +576,10 @@ pub trait SessionPort: Send + Sync {
     /// `agents.stop` (steer): stops a running child agent of a session.
     fn agents_stop(&self, _params: AgentStopParams) -> PortFuture<'_, CommandRunResult> {
         unsupported(METHOD_AGENTS_STOP)
+    }
+    /// `agents.select` (steer): chooses the agent of a session from its next turn on.
+    fn agents_select(&self, _params: AgentSelectParams) -> PortFuture<'_, CommandRunResult> {
+        unsupported(METHOD_AGENTS_SELECT)
     }
 }
 
@@ -919,6 +931,32 @@ mod tests {
         };
         let err = ready(Bare.project_memory(target)).err();
         assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("project.memory.get")));
+    }
+
+    #[test]
+    fn agents_select_default_body_answers_protocol_error() {
+        use super::SessionPort;
+        let session = harw_types::SessionId::try_from_str("s-synthetic").ok();
+        if let Some(session_id) = session {
+            let params = crate::session_wire::AgentSelectParams {
+                session_id,
+                agent: None,
+                client_msg_id: String::new(),
+            };
+            let err = ready(Bare.agents_select(params)).err();
+            assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("agents.select")));
+        }
+    }
+
+    #[test]
+    fn cloud_files_frame_default_body_answers_protocol_error() {
+        use super::SessionPort;
+        let frame = crate::cloud_files_v2::SealedFileFrame::new(vec![1]);
+        assert!(frame.is_ok());
+        if let Ok(frame) = frame {
+            let err = ready(Bare.cloud_files_frame(frame)).err();
+            assert!(matches!(err, Some(PortError::Protocol(m)) if m.contains("cloud.files.frame")));
+        }
     }
 
     #[test]

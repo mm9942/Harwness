@@ -100,7 +100,7 @@ function Progress({ job }: { job: Activity }) {
       <p><bdi>{job.id}</bdi> · Revision {job.revision} · <time>{job.updated_at}</time></p>
       {job.attempt && <p>Versuch {job.attempt}</p>}
       {job.result && <p>Versuch {job.result.attempt} · {job.result.verified} Kriterien geprüft
-        {job.result.owner_acceptance && " · Abnahme durch den Eigentümer erforderlich"}</p>}
+        {job.result.owner_acceptance && " · Deine Entscheidung steht unter „Ergebnisse“"}</p>}
     </article>
   );
 }

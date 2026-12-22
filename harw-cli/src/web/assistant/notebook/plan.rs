@@ -87,7 +87,11 @@ impl Notebook {
         // data, a wrong handle or an interrupted transmission.
         let proposed = self.review.take();
         let (action, step) = match operation {
-            Op::Suggest { .. } | Op::ConfirmSuggestion { .. } => return Err(Failure::Review),
+            Op::Suggest { .. }
+            | Op::ConfirmSuggestion { .. }
+            | Op::PreviewFullCreate { .. }
+            | Op::PreviewFull { .. }
+            | Op::ApplyFull { .. } => return Err(Failure::Review),
             Op::List { query, archived } => (
                 Action::List {
                     query,

@@ -9,15 +9,19 @@ use std::{
 use harw_protocol::endpoint::{
     CaptureBudget, CapturePurpose, CaptureState, DiagnosticDomain, DiagnosticEvent as Event,
     DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticStage as Stage,
-    EndpointDescriptor, EndpointKind, GrantTerms, MAX_PAGE_EVENTS,
+    EndpointDescriptor, EndpointKind, GrantTerms, MAX_LEASE_SECS, MAX_PAGE_EVENTS,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
     DiagnosticEvent, DiagnosticLog, Domain, MAX_EVENTS, OnionEvent, StreamEvent, StreamSignal,
+    standing::AccessKind,
 };
 
 const MAX_KEYS: usize = 16;
+/// A standing window drops old keys, but may see more of them in ten minutes.
+const MAX_STANDING_KEYS: usize = 64;
+const LEASE: Duration = Duration::from_secs(MAX_LEASE_SECS as u64);
 const MAX_CONCURRENT: usize = 4;
 
 impl From<Domain> for DiagnosticDomain {
@@ -144,7 +148,7 @@ fn milliseconds(value: Duration) -> u64 {
 }
 
 /// A known id is never restarted or extended, however it ended.
-fn begin(rows: &mut Vec<Lease>, now: Duration, lease: Lease) -> Result<(), Reply> {
+fn begin(rows: &mut Vec<Lease>, now: Duration, keys: usize, lease: Lease) -> Result<(), Reply> {
     if let Some(known) = rows.iter().find(|row| row.id == lease.id) {
         return if known.duration == lease.duration
             && known.after == lease.after
@@ -156,7 +160,7 @@ fn begin(rows: &mut Vec<Lease>, now: Duration, lease: Lease) -> Result<(), Reply
             Err(Reply::Conflict)
         };
     }
-    if rows.len() >= MAX_KEYS
+    if rows.len() >= keys
         || rows.iter().filter(|row| row.remaining(now) > 0).count() >= MAX_CONCURRENT
     {
         return Err(Reply::Busy);
@@ -180,6 +184,11 @@ pub(super) struct Window {
     budget: CaptureBudget,
     captures: Vec<Lease>,
     subscribers: Vec<Lease>,
+    /// The device id of the viewer, for the access journal only.
+    viewer: Option<String>,
+    /// Belongs to a standing grant. Only such a window can be renewed.
+    standing: bool,
+    budget_since: Duration,
 }
 
 impl Window {
@@ -203,7 +212,37 @@ impl Window {
             dropped: 0,
             captures: Vec::new(),
             subscribers: Vec::new(),
+            viewer: None,
+            standing: false,
+            budget_since: origin,
         }
+    }
+
+    fn keys(&self) -> usize {
+        if self.standing {
+            MAX_STANDING_KEYS
+        } else {
+            MAX_KEYS
+        }
+    }
+
+    /// Extend the lease under a standing grant by one served poll. The limits
+    /// of a grant then hold for each lease length instead of forever.
+    fn renew(&mut self, now: Duration) -> bool {
+        if !self.standing || !self.live(now) {
+            return false;
+        }
+        self.deadline = now.saturating_add(LEASE);
+        let recent = |row: &Lease| now < row.deadline.saturating_add(LEASE);
+        self.captures.retain(recent);
+        self.subscribers.retain(recent);
+        if now.saturating_sub(self.budget_since) >= LEASE
+            && self.captures.iter().all(|row| row.remaining(now) == 0)
+        {
+            self.budget = CaptureBudget::new(self.terms.max_events, self.terms.max_bytes);
+            self.budget_since = now;
+        }
+        true
     }
 
     fn live(&self, now: Duration) -> bool {
@@ -332,7 +371,8 @@ impl Window {
         if self.budget.spent() || lease.left.spent() {
             lease.end(now, CaptureState::Exhausted);
         }
-        if let Err(failure) = begin(&mut self.captures, now, lease) {
+        let keys = self.keys();
+        if let Err(failure) = begin(&mut self.captures, now, keys, lease) {
             return failure;
         }
         self.capture(now, id, false)
@@ -382,7 +422,8 @@ impl Window {
                     return Reply::Unavailable;
                 }
                 let lease = Lease::new(now, id, duration_secs, after);
-                if let Err(failure) = begin(&mut self.subscribers, now, lease) {
+                let keys = self.keys();
+                if let Err(failure) = begin(&mut self.subscribers, now, keys, lease) {
                     return failure;
                 }
                 self.query(now, Op::Next { id, after })
@@ -434,6 +475,8 @@ impl DiagnosticLog {
         terms: GrantTerms,
         milestones: bool,
         stop: CancellationToken,
+        viewer: String,
+        standing: bool,
     ) -> bool {
         let mut state = self.state();
         let now = self.origin.elapsed();
@@ -450,8 +493,34 @@ impl DiagnosticLog {
         {
             return false;
         }
-        state.ring.remote = Some(Window::new(source, terms, milestones, now, stop));
+        let mut window = Window::new(source, terms, milestones, now, stop);
+        window.viewer = Some(viewer);
+        window.standing = standing;
+        state.ring.remote = Some(window);
         true
+    }
+
+    /// Whether any share of this phone is live.
+    pub(crate) fn remote_sharing(&self) -> bool {
+        let state = self.state();
+        let now = self.origin.elapsed();
+        state
+            .ring
+            .remote
+            .as_ref()
+            .is_some_and(|window| window.live(now))
+    }
+
+    /// False if the window is gone, over or not part of a standing grant.
+    pub(crate) fn remote_renew(&self, revision: u64) -> bool {
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        state
+            .ring
+            .remote
+            .as_mut()
+            .filter(|window| window.source.target.grant_revision == revision)
+            .is_some_and(|window| window.renew(now))
     }
 
     pub(crate) fn remote_stop(&self, revision: u64) {
@@ -479,7 +548,8 @@ impl DiagnosticLog {
         }
     }
 
-    pub(crate) fn remote_query(&self, revision: u64, operation: Op) -> Reply {
+    /// `at_ms` is the wall clock for the access journal, if it is readable.
+    pub(crate) fn remote_query(&self, revision: u64, operation: Op, at_ms: Option<u64>) -> Reply {
         let mut state = self.state();
         let Some(window) = state
             .ring
@@ -489,7 +559,14 @@ impl DiagnosticLog {
         else {
             return Reply::Unavailable;
         };
-        window.query(self.origin.elapsed(), operation)
+        let access = AccessKind::of(&operation).zip(window.viewer.clone());
+        let reply = window.query(self.origin.elapsed(), operation);
+        if let Some((kind, viewer)) = access
+            && !matches!(reply, Reply::Unavailable | Reply::Busy | Reply::Conflict)
+        {
+            self.note_access(&mut state.journal, viewer, kind, at_ms);
+        }
+        reply
     }
 
     /// Remaining seconds, captures, subscriptions and the capture purposes.
@@ -920,6 +997,123 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_live_standing_window_is_renewed() -> Result<(), Box<dyn std::error::Error>> {
+        let second = Duration::from_secs(1);
+        let mut timed = fixture(true)?;
+        assert!(!timed.renew(second));
+        assert!(!timed.live(LEASE));
+        let mut window = fixture(true)?;
+        window.standing = true;
+        assert!(window.renew(LEASE - second));
+        assert!(window.live(LEASE * 2 - second * 2));
+        // A lapsed lease stays lapsed. Only a new offer starts another one.
+        assert!(!window.renew(LEASE * 2 - second));
+        let mut stopped = fixture(true)?;
+        stopped.standing = true;
+        stopped.stop.cancel();
+        assert!(!stopped.renew(second));
+        Ok(())
+    }
+
+    #[test]
+    fn a_spent_budget_returns_after_ten_minutes_without_a_running_capture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut window = fixture(true)?;
+        window.standing = true;
+        let start = Duration::from_secs(1);
+        window.query(
+            start,
+            Op::StartCapture {
+                id: 1,
+                duration_secs: 300,
+            },
+        );
+        for _ in 0..MAX_CAPTURE_EVENTS {
+            window.record(start, signal(StreamSignal::AnswerDelta));
+        }
+        assert!(window.budget.spent());
+        assert!(window.renew(LEASE - start) && window.budget.spent());
+        assert!(window.renew(LEASE) && !window.budget.spent());
+
+        // A running capture keeps the budget it started with.
+        window.query(LEASE, limited(2, CapturePurpose::Slow, 1));
+        window.budget_since = Duration::ZERO;
+        window.budget = CaptureBudget::new(1, MAX_CAPTURE_BYTES);
+        assert!(window.renew(LEASE));
+        assert_eq!(window.budget, CaptureBudget::new(1, MAX_CAPTURE_BYTES));
+        Ok(())
+    }
+
+    #[test]
+    fn old_keys_of_a_standing_window_make_room() -> Result<(), Box<dyn std::error::Error>> {
+        let fill = |window: &mut Window, now: Duration, first: u64, count: usize| {
+            (first..)
+                .take(count)
+                .filter(|id| {
+                    let capture = limited(*id, CapturePurpose::Other, 1);
+                    let started = state(window.query(now, capture)).is_some();
+                    window.query(now, Op::StopCapture { id: *id });
+                    started
+                })
+                .count()
+        };
+        let mut timed = fixture(true)?;
+        assert_eq!(fill(&mut timed, Duration::ZERO, 1, MAX_KEYS + 1), MAX_KEYS);
+        let mut window = fixture(true)?;
+        window.standing = true;
+        assert_eq!(
+            fill(&mut window, Duration::ZERO, 1, MAX_STANDING_KEYS + 1),
+            MAX_STANDING_KEYS
+        );
+        let minute = Duration::from_secs(60);
+        assert!(window.renew(minute * 5));
+        assert_eq!(fill(&mut window, minute * 5, 100, 1), 0);
+        // A capture of one minute, kept for ten more minutes.
+        assert!(window.renew(minute * 11));
+        assert!(window.captures.is_empty());
+        assert_eq!(fill(&mut window, minute * 11, 100, 1), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_journal_keeps_reads_through_a_clear_and_skips_refused_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let log = DiagnosticLog::default();
+        let window = fixture(false)?;
+        assert!(!log.remote_sharing());
+        assert!(log.remote_start(
+            window.source,
+            window.terms,
+            true,
+            CancellationToken::new(),
+            "laptop".into(),
+            false,
+        ));
+        assert!(log.remote_sharing() && !log.remote_renew(2));
+        for operation in [
+            Op::Status,
+            Op::Snapshot { after: 0 },
+            // Not granted, unknown, and never a read.
+            limited(1, CapturePurpose::Slow, 1),
+            Op::Next { id: 4, after: 0 },
+            Op::Unsubscribe { id: 4 },
+        ] {
+            log.remote_query(2, operation, Some(1_000));
+        }
+        // Another grant has no window here.
+        assert_eq!(log.remote_query(3, Op::Status, None), Reply::Unavailable);
+        log.clear();
+        log.set_level(Domain::Stream, BaseLevel::Off);
+        let (rows, dropped, change) = log.accesses();
+        let kinds: Vec<_> = rows.iter().map(|row| (row.kind, row.count)).collect();
+        assert_eq!(kinds, [(AccessKind::Status, 1), (AccessKind::Events, 1)]);
+        assert!(rows.iter().all(|row| row.viewer == "laptop"));
+        assert_eq!((dropped, change), (0, 2));
+        assert!(!log.snapshot().text.contains("laptop"));
         Ok(())
     }
 }

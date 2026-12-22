@@ -6,8 +6,11 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-use super::{ActivityUpdate, Screen, clean};
-use crate::i18n::tr;
+use super::{
+    ActivityUpdate, Screen, clean,
+    slots::live::{self, LiveLine},
+};
+use crate::i18n::{current_language, tr};
 
 fn paragraph(lines: Vec<Line<'_>>) -> Paragraph<'_> {
     Paragraph::new(lines).wrap(Wrap { trim: false })
@@ -78,8 +81,9 @@ pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, em
         return;
     }
     let view = &screen.view;
-    let composing =
-        (view.submit_review.is_some() || screen.editor.is_some()) && screen.confirmation.is_none();
+    let sending = screen.sending();
+    let composing = (view.submit_review.is_some() || screen.editor.is_some() || sending)
+        && screen.confirmation.is_none();
     let input_height = if composing && screen.editor.is_some() {
         (area.height / 2).clamp(4, 16)
     } else if composing {
@@ -150,6 +154,21 @@ pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, em
             }
         }
         lines.push(Line::raw(""));
+    }
+    if let Some(update) = &screen.live {
+        // Already cleaned. Saved messages above are the only transcript.
+        for (kind, text) in live::lines(current_language(), update, sending) {
+            let style = match kind {
+                LiveLine::Label => accent,
+                LiveLine::Text => Style::default(),
+                LiveLine::State => Style::default().fg(Color::Yellow),
+                LiveLine::Gap | LiveLine::Key => muted,
+            };
+            lines.extend(
+                text.split('\n')
+                    .map(|line| Line::styled(line.to_owned(), style)),
+            );
+        }
     }
     let mut focus = None;
     for (index, item) in view.options.iter().enumerate() {
@@ -256,7 +275,12 @@ pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, em
     );
 
     if composing {
-        let label = if let Some(picker) = &screen.picker {
+        let label = if sending {
+            tr(
+                "uia_live.draft_kept",
+                "Your draft stays here until the reply has ended.",
+            )
+        } else if let Some(picker) = &screen.picker {
             picker.label()
         } else if let Some(editor) = &screen.editor {
             editor.prompt()

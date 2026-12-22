@@ -182,6 +182,39 @@ describe("Sicherheits-Operationen", () => {
     });
   });
 
+  it.each<readonly [string, Readonly<Record<string, unknown>>, string]>([
+    [
+      "mit Beleg",
+      { state: "not_present", reason: "virtual_machine" },
+      "auf diesem Gerät nicht vorhanden (virtuelle Maschine)",
+    ],
+    ["ohne Grund", { state: "not_present" }, "auf diesem Gerät nicht vorhanden"],
+    ["Grund null", { state: "not_present", reason: null }, "auf diesem Gerät nicht vorhanden"],
+    [
+      "Grund mit falschem Typ",
+      { state: "not_present", reason: 5 },
+      "auf diesem Gerät nicht vorhanden",
+    ],
+    ["anderer Zustand", { state: "bound" }, "bound"],
+  ])("liest den Sensorzustand: %s", async (_name, fields, state) => {
+    respond(
+      envelope({
+        items: [
+          {
+            sensor: "thermal-0",
+            observedAt: "2026-09-27T12:00:00Z",
+            actor: null,
+            kind: { kind: "sensor-state", sensor: "thermal-0", ...fields },
+          },
+        ],
+      }),
+    );
+    expect(await fetchSecurityEvents()).toMatchObject({
+      status: "ok",
+      items: [{ kind: { kind: "sensor-state", sensor: "thermal-0", state } }],
+    });
+  });
+
   it("weist Text ab, der kein JSON ist", async () => {
     fetchSpy.mockResolvedValue(Response.json({ text: "keine Befunde" }));
     expect((await fetchFindings()).status).toBe("error");

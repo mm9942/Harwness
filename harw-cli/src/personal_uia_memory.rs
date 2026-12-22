@@ -46,6 +46,7 @@ pub(crate) use persona::{
 };
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use spaces::MemorySource;
+pub(crate) use spaces::ending;
 pub(crate) use spaces::install_memory;
 pub(crate) use spaces::{SetupSpace, setup_space};
 pub(crate) use spaces::{SpaceSelection, with_outreach_fact};

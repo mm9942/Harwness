@@ -259,6 +259,7 @@ const EVENT_BUS_CAPACITY: usize = 64;
 /// Ein `String`, wenn `home` fehlt, der Listener-Plan ungültig ist (z. B.
 /// `--system` ohne `/run/harw/infra`, ungültige Socket-Aktivierung,
 /// unbekannte `--socket-group`), das Arbeitsverzeichnis nicht lesbar ist,
+/// sein Projekt ein eigenes Gedächtnis hat oder nicht benutzbar ist,
 /// die Konfiguration nicht vertrauensbewusst geladen werden kann, die
 /// Planungsfläche nicht öffnet, die Montage oder die Web-Wurzel-Sandbox
 /// scheitert, die Routentabelle einen Fehler meldet oder der Server nicht
@@ -283,6 +284,8 @@ pub(crate) fn serve_web(
         Path::new(SYSTEM_RUNTIME_DIR),
     )?)?;
     let cwd = std::env::current_dir().map_err(|error| format!("cwd: {error}"))?;
+    // Vor jedem Speicher; `web_assembly` prüft es erst nach den Plan-Diensten.
+    crate::runtime_entry::refuse_isolated(&home, &cwd, "harw web")?;
     let uid = rustix::process::getuid().as_raw();
 
     // Dieselbe Spec, aus der `web_assembly` montiert: die Plan-Dienste sind
@@ -297,16 +300,19 @@ pub(crate) fn serve_web(
     );
 
     let plan_config = crate::plan_tool_config_from_section(&config.harness.tools.plan)?;
-    let project =
-        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
-    let plan = crate::build_plan_services(
-        &project_home,
-        &plan_config,
-        crate::DEFAULT_PLAN_SPACE,
-        crate::DEFAULT_GOAL_SPACE,
-    )?
-    .to_runtime();
+    let context = crate::runtime_entry::profile_memory_context(&home, &cwd)?;
+    // Ohne Schreibwurzel (beschädigte Registry) gibt es keine Pläne.
+    let plan = if context.memory.write_root().is_some() {
+        crate::build_plan_services(
+            &context.project_home,
+            &plan_config,
+            crate::DEFAULT_PLAN_SPACE,
+            crate::DEFAULT_GOAL_SPACE,
+        )?
+        .to_runtime()
+    } else {
+        None
+    };
 
     // `ApprovalStore::new` hängt sein eigenes `approvals`-Unterverzeichnis an
     // (siehe Moduldoc, Abschnitt „Der Genehmigungsspeicher").

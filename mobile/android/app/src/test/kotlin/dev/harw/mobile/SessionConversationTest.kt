@@ -9,7 +9,9 @@ import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileHolderKind
+import uniffi.harw_mobile_ffi.MobileInterruptOutcome
 import uniffi.harw_mobile_ffi.MobileSessionState
+import uniffi.harw_mobile_ffi.SessionSnapshot
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 
@@ -242,5 +244,58 @@ class SessionConversationTest {
     fun switchableModelsDropRetired() {
         val result = switchableModels(listOf("a" to "active", "b" to "retired")) { it.second }
         assertEquals(listOf("a" to "active"), result)
+    }
+
+    @Test
+    fun aGatewayHolderBlocksOnlyWhileATurnRuns() {
+        val gateway = holder(MobileHolderKind.GATEWAY)
+        assertNull(blockingHolder(null, turnRunning = false))
+        assertNull(blockingHolder(gateway, turnRunning = false))
+        assertEquals(gateway, blockingHolder(gateway, turnRunning = true))
+        for (kind in listOf(MobileHolderKind.TUI, MobileHolderKind.JOB, MobileHolderKind.UNKNOWN)) {
+            assertEquals(holder(kind), blockingHolder(holder(kind), turnRunning = false))
+        }
+    }
+
+    @Test
+    fun aRunningReplyQueuesTextButNeitherFilesNorLibraryImages() {
+        assertEquals(ComposerSend.Direct, composerSend(replyPending = false, hasFiles = true, hasLibraryImage = true))
+        assertEquals(ComposerSend.Queue, composerSend(replyPending = true, hasFiles = false, hasLibraryImage = false))
+        assertEquals(ComposerSend.FilesWait, composerSend(replyPending = true, hasFiles = true, hasLibraryImage = false))
+        assertEquals(ComposerSend.LibraryWait, composerSend(replyPending = true, hasFiles = false, hasLibraryImage = true))
+    }
+
+    @Test
+    fun onlyAnAcceptedStopKeepsWaiting() {
+        val window = WindowState(error = "Earlier", stoppingTurnId = "turn")
+        assertEquals(window, window.afterStop("turn", accepted = true, error = null))
+        assertEquals(window, window.afterStop("other", accepted = false, error = "Refused"))
+        assertEquals(WindowState(error = "Refused"), window.afterStop("turn", accepted = false, error = "Refused"))
+        assertEquals(WindowState(error = "Earlier"), window.afterStop("turn", accepted = false, error = null))
+        assertNull(stopNotice(MobileInterruptOutcome.ACCEPTED))
+        assertNull(stopNotice(MobileInterruptOutcome.ALREADY_FINISHED))
+        assertEquals(R.string.follow_up_stop_not_active, stopNotice(MobileInterruptOutcome.NOT_ACTIVE))
+        assertEquals(R.string.follow_up_stop_refused, stopNotice(MobileInterruptOutcome.REFUSED))
+    }
+
+    @Test
+    fun aRequestedStopEndsWithItsTurn() {
+        fun snapshot(turn: String?) = SessionSnapshot(
+            approvalVisit = "attachment-1", sessionId = "session-a", head = null, online = true,
+            canSubmit = true, canApprove = false, canInterrupt = turn != null, runningTurnId = turn,
+            lastTurnInterrupted = false, turnContext = null, transcript = emptyList(), liveText = null,
+            liveReasoning = null, approvals = emptyList(), lastFailure = null, lastSyncMillis = null,
+            detail = null, agents = emptyList(), jobs = emptyList(), reasoning = emptyList(), finished = emptyList(),
+        )
+        val stopping = WindowState(snapshot("turn"), 5L, stoppingTurnId = "turn")
+        assertEquals("turn", stopping.withCurrentAttachment(snapshot("turn"), 5L, null).stoppingTurnId)
+        assertNull(stopping.withCurrentAttachment(snapshot("next"), 5L, null).stoppingTurnId)
+        assertNull(stopping.withCurrentAttachment(snapshot(null), 5L, null).stoppingTurnId)
+
+        // The link closed before the stop was answered; the same reply still runs after the reconnect.
+        val lost = stopping.copy(generation = null).afterStop("turn", accepted = false, error = "Lost")
+        assertNull(lost.stoppingTurnId)
+        assertEquals("Lost", lost.error)
+        assertNull(lost.withCurrentAttachment(snapshot("turn"), 6L, null).stoppingTurnId)
     }
 }

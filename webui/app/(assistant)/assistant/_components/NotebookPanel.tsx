@@ -1,8 +1,9 @@
 import { useState, type JSX } from "react";
 
 import {
-  noteId, noteText, scheduleKinds, scheduleStates,
-  type Notebook, type NotebookCommand, type Notes, type Opened, type Schedule,
+  linkedKinds, linkedStates, noteContent, noteId, noteText, scheduleKinds, scheduleStates,
+  type ChecklistItem, type LinkedSchedule, type Notebook, type NotebookCommand, type NoteContent,
+  type NoteEdit, type Notes, type Opened, type Schedule,
 } from "@/lib/assistantNotebook";
 import type { Run } from "./useAssistant";
 import { CodeForm } from "./CodeForm";
@@ -83,6 +84,198 @@ function Editor({ page, invoke, busy, cancel, host }: {
   </article>;
 }
 
+function LinkedList({ rows }: { rows: LinkedSchedule[] }) {
+  return <ul className="assistant-list">
+    {rows.map(row => <li key={row.id}>
+      <strong>{linkedKinds[row.kind]} · <bdi>{row.id}</bdi></strong>
+      <small>{linkedStates[row.status]} · {row.next_due ? when(row.next_due) : "Kein Termin"}
+        {row.busy && " · Ausführung läuft"}</small>
+    </li>)}
+  </ul>;
+}
+
+function Checklist({ items }: { items: ChecklistItem[] }) {
+  return <ul className="assistant-list">
+    {items.map((item, index) => <li key={index}>
+      <span aria-hidden="true">{item.done ? "☑" : "☐"}</span>{" "}
+      <bdi>{item.text}</bdi>{item.done && <small> · Erledigt</small>}
+    </li>)}
+  </ul>;
+}
+
+function Content({ content }: { content: NoteContent }) {
+  return <>
+    {content.title && <p><strong><bdi>{content.title}</bdi></strong></p>}
+    {!!content.tags?.length && <p>Tags: <bdi>{content.tags.join(", ")}</bdi></p>}
+    {!!content.checklist?.length && <Checklist items={content.checklist} />}
+    <pre className="assistant-note-body">{content.text}</pre>
+  </>;
+}
+
+const keepNotice = "Behaltene Termine verwenden den geprüften Text bis zu ihrem Ende, auch wenn die Notiz gelöscht wird.";
+
+function editTitle(edit: NoteEdit, items: ChecklistItem[]) {
+  switch (edit.kind) {
+    case "save": return "Notiz speichern";
+    case "check": return (edit.done ? "Abhaken: " : "Wieder öffnen: ") + (items[edit.index]?.text ?? "");
+    case "archive": return edit.archived ? "Notiz archivieren" : "Notiz aus dem Archiv holen";
+    case "pin": return edit.pinned ? "Notiz anheften" : "Notiz lösen";
+    case "delete": return "Notiz löschen";
+  }
+}
+
+function FullReview({ page, invoke, busy, host }: {
+  page: Notes | Opened; invoke: Invoke; busy: boolean; host: string;
+}): JSX.Element | null {
+  const review = page.review;
+  const change = review?.edit;
+  if (!review || !change) return null;
+  const items = page.status === "note" ? page.checklist ?? [] : [];
+  return <article>
+    <h3>{editTitle(change, items)} · Prüfung</h3>
+    <p><bdi>{review.id}</bdi> · {review.expected === "0" ? "Neue Notiz" : "Revision " + review.expected}</p>
+    {change.kind === "save" && <Content content={change.content} />}
+    {change.kind === "delete" && page.status === "note" && <>
+      <pre className="assistant-note-body">{page.text}</pre>
+      <p>Die Kennung bleibt nach dem Löschen gesperrt.</p>
+    </>}
+    {!!review.schedules?.length && <>
+      <p>{review.choice === "cancel" ? "Diese Termine werden mit der Änderung beendet."
+        : "Diese Termine bleiben bestehen. " + keepNotice}</p>
+      <LinkedList rows={review.schedules} />
+    </>}
+    <p>Diese Vorschau läuft nach spätestens 90 Sekunden ab.</p>
+    <div className="assistant-bar">
+      {review.delete
+        ? <CodeForm key={review.review} host={host} label="Löschen bestätigen" review={review.review}
+            disabled={busy} onCode={code => invoke({ op: "delete", review: review.review }, code)} />
+        : <button disabled={busy} onClick={() => invoke({ op: "apply_full", review: review.review, edit: change })}>
+            Änderung bestätigen
+          </button>}
+      <button disabled={busy} onClick={() => invoke({ op: "renew" })}>Zurück</button>
+    </div>
+  </article>;
+}
+
+function FullChoice({ page, invoke, busy, dismiss }: {
+  page: Opened; invoke: Invoke; busy: boolean; dismiss: () => void;
+}): JSX.Element | null {
+  const choice = page.choice;
+  if (!choice) return null;
+  const decide = (schedules: "cancel" | "detach") => invoke({
+    op: "preview_full", note: page.note.handle, edit: choice.edit, schedules,
+  });
+  return <article>
+    <h3>{editTitle(choice.edit, page.checklist ?? [])} · Termine</h3>
+    <p role="status">An dieser Notiz hängen laufende Termine. Bisher wurde nichts geändert.</p>
+    <LinkedList rows={choice.schedules} />
+    <p>{keepNotice}</p>
+    <div className="assistant-bar">
+      <button disabled={busy} onClick={() => decide("cancel")}>Termine beenden</button>
+      <button disabled={busy} onClick={() => decide("detach")}>Termine behalten</button>
+      <button disabled={busy} onClick={dismiss}>Änderung verwerfen</button>
+    </div>
+  </article>;
+}
+
+function FullEditor({ page, invoke, busy, cancel }: {
+  page: Notes | Opened; invoke: Invoke; busy: boolean; cancel: () => void;
+}): JSX.Element {
+  const existing = page.status === "note" ? page : undefined;
+  const [id, setId] = useState(existing?.note.id ?? "");
+  const [title, setTitle] = useState(existing?.note.title ?? "");
+  // One line per tag keeps tags with commas intact.
+  const [tags, setTags] = useState((existing?.note.tags ?? []).join("\n"));
+  const [items, setItems] = useState<ChecklistItem[]>(existing?.checklist ?? []);
+  const [text, setText] = useState(existing?.text ?? "");
+  const list = tags.split("\n").filter(tag => tag.trim());
+  const content: NoteContent = {
+    text, tags: list, checklist: items, ...(title.trim() ? { title } : {}),
+  };
+  const valid = noteId(id) && noteContent(content);
+  const unchanged = !!existing && text === existing.text && title === (existing.note.title ?? "")
+    && JSON.stringify(list) === JSON.stringify(existing.note.tags ?? [])
+    && JSON.stringify(items.map(item => [item.text, item.done]))
+      === JSON.stringify((existing.checklist ?? []).map(item => [item.text, item.done]));
+  const change = (index: number, item: ChecklistItem) =>
+    setItems(items.map((row, position) => position === index ? item : row));
+  return <article>
+    <h3>{existing ? "Notiz bearbeiten" : "Neue Notiz"}</h3>
+    {!existing && <label>Kennung
+      <input value={id} disabled={busy} autoComplete="off" maxLength={80}
+        onChange={event => setId(event.currentTarget.value)} />
+      <small>Beginne mit einem Buchstaben oder einer Ziffer. Erlaubt sind A–Z, a–z, 0–9, Bindestrich und Unterstrich.</small>
+    </label>}
+    <label>Titel
+      <input value={title} disabled={busy} autoComplete="off" maxLength={256}
+        onChange={event => setTitle(event.currentTarget.value)} />
+    </label>
+    <label>Tags
+      <textarea rows={2} value={tags} disabled={busy} autoComplete="off" spellCheck={false}
+        onChange={event => setTags(event.currentTarget.value)} />
+      <small>Ein Tag je Zeile, höchstens 16 verschiedene.</small>
+    </label>
+    <fieldset disabled={busy}>
+      <legend>Checkliste</legend>
+      {items.map((item, index) => <div className="assistant-bar" key={index}>
+        <input type="checkbox" checked={item.done} aria-label={"Eintrag " + (index + 1) + " erledigt"}
+          onChange={event => change(index, { ...item, done: event.currentTarget.checked })} />
+        <input value={item.text} autoComplete="off" maxLength={256} aria-label={"Eintrag " + (index + 1)}
+          onChange={event => change(index, { ...item, text: event.currentTarget.value })} />
+        <button type="button" aria-label={"Eintrag " + (index + 1) + " entfernen"}
+          onClick={() => setItems(items.filter((_, position) => position !== index))}>Entfernen</button>
+      </div>)}
+      <button type="button" disabled={items.length >= 64}
+        onClick={() => setItems([...items, { text: "", done: false }])}>Eintrag hinzufügen</button>
+    </fieldset>
+    <label>Inhalt
+      <textarea rows={7} value={text} disabled={busy} autoComplete="off" spellCheck={false}
+        onChange={event => setText(event.currentTarget.value)} />
+      <small>{new TextEncoder().encode(text).length} von 16.384 Bytes</small>
+    </label>
+    {text && !noteContent(content)
+      && <p role="alert">Prüfe Titel, Tags, Checkliste und Inhalt auf leere, doppelte, zu lange oder ungültige Eingaben.</p>}
+    <p>Der Entwurf wird beim Verlassen oder bei einem Zugriffswechsel verworfen.</p>
+    <div className="assistant-bar">
+      <button disabled={!valid || unchanged || busy} onClick={() => invoke(existing
+        ? { op: "preview_full", note: existing.note.handle, edit: { kind: "save", content } }
+        : { op: "preview_full_create", id, content })}>Speichern prüfen</button>
+      <button disabled={busy} onClick={cancel}>Entwurf verwerfen</button>
+    </div>
+  </article>;
+}
+
+function FullNote({ page, invoke, busy, editable }: {
+  page: Opened; invoke: Invoke; busy: boolean; editable: boolean;
+}): JSX.Element {
+  const { note } = page;
+  const items = page.checklist ?? [];
+  const preview = (edit: NoteEdit) => invoke({ op: "preview_full", note: note.handle, edit });
+  return <>
+    {(note.pinned || note.archived) && <p>
+      {[note.pinned && "Angeheftet", note.archived && "Archiviert"].filter(Boolean).join(" · ")}
+    </p>}
+    {!!note.tags?.length && <p>Tags: <bdi>{note.tags.join(", ")}</bdi></p>}
+    {editable ? items.map((item, index) => <label className="assistant-recovery" key={index}>
+      <input type="checkbox" checked={item.done} disabled={busy}
+        onChange={() => preview({ kind: "check", index, done: !item.done })} />
+      <bdi>{item.text}</bdi>
+    </label>) : !!items.length && <Checklist items={items} />}
+    <pre className="assistant-note-body">{page.text}</pre>
+    {!!page.schedules?.length && <>
+      <h4>Verknüpfte Termine</h4>
+      <LinkedList rows={page.schedules} />
+    </>}
+    {editable && <div className="assistant-bar">
+      <button disabled={busy} onClick={() => preview({ kind: "pin", pinned: !note.pinned })}>
+        {note.pinned ? "Lösen" : "Anheften"}</button>
+      <button disabled={busy} onClick={() => preview({ kind: "archive", archived: !note.archived })}>
+        {note.archived ? "Aus dem Archiv holen" : "Archivieren"}</button>
+      <button disabled={busy} onClick={() => invoke({ op: "preview_delete", note: note.handle })}>Löschen prüfen</button>
+    </div>}
+  </>;
+}
+
 function Result({ view }: { view: Notebook }) {
   switch (view.status) {
     case "saved": return <p role="status"><bdi>{view.id}</bdi>
@@ -108,11 +301,20 @@ export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss 
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
   const [edit, setEdit] = useState(false);
+  const [dropped, setDropped] = useState<Opened["choice"]>();
   const invoke: Invoke = (operation, code) => { void run({ action: "notebook", operation }, code); };
   const page = view && (view.status === "notes" || view.status === "note") ? view : undefined;
   const editable = page?.writable && !pending && (page.status === "notes" || !page.note.protected);
   const editing = edit && editable;
   const blocked = busy || !!editing;
+  const full = page?.full === true;
+  const opened = page?.status === "note" ? page : undefined;
+  // A complete note stays below its open review or choice, so a draft survives.
+  const deciding = full && !!page?.review;
+  const choosing = full && !page?.review && !!opened?.choice && opened.choice !== dropped;
+  // Reminders still require a plain note without schedules.
+  const plain = !opened?.full || (!opened.note.archived && !opened.note.title && !opened.note.tags?.length
+    && !opened.checklist?.length && !opened.schedules?.length);
   return <section className="assistant-details">
     <h2>Notizbuch</h2>
     <p>Für dieses Gerät ist eine eigene Freigabe am Eigentümergerät erforderlich.</p>
@@ -158,13 +360,21 @@ export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss 
         <h3><bdi>{page.note.title || page.note.id}</bdi></h3>
         <p><bdi>{page.note.id}</bdi> · Revision {page.note.revision} · {when(page.note.updated_at)}</p>
         {page.note.protected && <p>Geschützte Notiz · nur lokal bearbeitbar</p>}
-        {!editing && <pre className="assistant-note-body">{page.text}</pre>}
-        {!editing && !page.review && !page.note.protected && page.note.author === "owner"
+        {!editing && !full && <pre className="assistant-note-body">{page.text}</pre>}
+        {!editing && full && !deciding && !choosing
+          && <FullNote page={page} busy={busy} invoke={invoke} editable={!!editable} />}
+        {!editing && !page.review && plain && !choosing && !page.note.protected && page.note.author === "owner"
           && !page.note.id.startsWith("setup-") && new TextEncoder().encode(page.text).length <= 4096
           && <button disabled={busy || pending} onClick={() => remind(page.note.handle)}>Als Erinnerung planen</button>}
       </>}
-      {editing ? <Editor host={host} page={page} busy={busy} invoke={invoke} cancel={() => setEdit(false)} />
-        : editable && <button disabled={busy} onClick={() => setEdit(true)}>
+      {deciding && !pending && <FullReview page={page} busy={busy} invoke={invoke} host={host} />}
+      {choosing && !pending && opened
+        && <FullChoice page={opened} busy={busy} invoke={invoke} dismiss={() => setDropped(opened.choice)} />}
+      {editing ? full ? <div hidden={deciding || choosing}>
+          <FullEditor page={page} busy={busy} invoke={invoke} cancel={() => setEdit(false)} />
+        </div>
+        : <Editor host={host} page={page} busy={busy} invoke={invoke} cancel={() => setEdit(false)} />
+        : editable && !deciding && !choosing && <button disabled={busy} onClick={() => setEdit(true)}>
           {page.status === "note" ? "Bearbeiten" : "Neue Notiz"}
         </button>}
       {page.status === "notes" && !editing && (page.rows.length ? <ul className="assistant-list">
@@ -173,7 +383,10 @@ export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss 
             <strong><bdi>{row.title || row.id}</bdi></strong>
             <span>{row.author === "owner" ? "Eigene Notiz" : "UIA"}</span>
             <small><bdi>{row.id}</bdi> · Revision {row.revision} · {when(row.updated_at)}
-              {row.pinned && " · Angeheftet"}{row.archived && " · Archiviert"}{row.protected && " · Geschützt"}</small>
+              {row.pinned && " · Angeheftet"}{row.archived && " · Archiviert"}{row.protected && " · Geschützt"}
+              {!!row.checklist_total && " · " + row.checklist_done + " von " + row.checklist_total + " erledigt"}
+              {!!row.schedules && " · Termine: " + row.schedules}</small>
+            {!!row.tags?.length && <small>Tags: <bdi>{row.tags.join(", ")}</bdi></small>}
             <small>{row.excerpt}</small>
           </button>
         </li>)}

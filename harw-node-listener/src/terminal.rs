@@ -91,14 +91,14 @@ impl TerminalRoute {
         {
             return status(StatusCode::FORBIDDEN, "");
         }
-        let version = if upgrade::validate_upgrade_for(
-            &request,
-            TERMINAL_WS_PATH,
-            TerminalVersion::V2.subprotocol(),
-        )
-        .is_ok()
-        {
-            TerminalVersion::V2
+        let newest = [TerminalVersion::V3, TerminalVersion::V2]
+            .into_iter()
+            .find(|version| {
+                upgrade::validate_upgrade_for(&request, TERMINAL_WS_PATH, version.subprotocol())
+                    .is_ok()
+            });
+        let version = if let Some(version) = newest {
+            version
         } else {
             if let Err(error) = upgrade::validate_upgrade_for(
                 &request,
@@ -421,7 +421,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 prefer_output = true;
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
-                        Ok(control @ Client::Open { .. }) if access.requires_owner() => {
+                        Ok(control) if access.requires_owner() && opens(&control) => {
                             let Some(result) = open_while_current(
                                 &mut socket,
                                 &mut closed,
@@ -585,6 +585,17 @@ fn terminal_event(response: &Result<Server, Refusal>, close: bool) -> Option<App
     })
 }
 
+/// Every control that can start a shell. The protected launch decision and the
+/// lifecycle audit both depend on this one list.
+fn opens(control: &Client) -> bool {
+    matches!(control, Client::Open { .. } | Client::OpenIn { .. })
+}
+
+/// A start folder exists only since v3. Older versions refuse the control.
+fn supported(control: &Client, version: TerminalVersion) -> bool {
+    !matches!(control, Client::OpenIn { .. }) || version.at_least(TerminalVersion::V3)
+}
+
 async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     closed: &mut watch::Receiver<bool>,
@@ -621,10 +632,11 @@ async fn dispatch(
     version: TerminalVersion,
     audit: &ApplicationAudit,
 ) -> Result<Server, Refusal> {
-    let lifecycle = matches!(
-        &control,
-        Client::Open { .. } | Client::Close { .. } | Client::Attach { .. } | Client::Detach
-    );
+    let lifecycle = opens(&control)
+        || matches!(
+            &control,
+            Client::Close { .. } | Client::Attach { .. } | Client::Detach
+        );
     let close = matches!(&control, Client::Close { .. });
     let mut observation = None;
     let result = dispatch_control(
@@ -650,6 +662,9 @@ async fn dispatch_control(
     observe: bool,
     observation: &mut Option<ContentDigest>,
 ) -> Result<Server, Refusal> {
+    if !supported(&control, version) {
+        return Err(Refusal::Invalid);
+    }
     match control {
         Client::Hello { .. } => Err(Refusal::Invalid),
         Client::List => blocking(move || access.list())
@@ -660,23 +675,21 @@ async fn dispatch_control(
             profile,
             size,
         } => {
-            if attached.is_some() {
-                return Err(Refusal::Busy);
-            }
-            let (terminal, session, sample) = blocking(move || {
-                let (terminal, session) = access.open(&request_id, &profile, size)?;
-                let sample = start_observation(observe && terminal.is_some(), &session, |handle| {
-                    access.session_observation(handle)
-                });
-                Ok((terminal, session, sample))
+            open_terminal(access, attached, observe, observation, move |access| {
+                access.open(&request_id, &profile, size)
             })
-            .await?;
-            let Some(terminal) = terminal else {
-                return Ok(Server::Status { session });
-            };
-            *attached = Some(Attachment::new(terminal, 0).await?);
-            *observation = sample;
-            Ok(Server::Opened { session })
+            .await
+        }
+        Client::OpenIn {
+            request_id,
+            profile,
+            size,
+            directory,
+        } => {
+            open_terminal(access, attached, observe, observation, move |access| {
+                access.open_in(&request_id, &profile, size, &directory)
+            })
+            .await
         }
         Client::Attach {
             handle,
@@ -701,7 +714,9 @@ async fn dispatch_control(
             let terminal = Arc::clone(&attached.as_ref().ok_or(Refusal::Invalid)?.terminal);
             match blocking(move || terminal.resize_with_outcome(size)).await? {
                 TerminalResizeOutcome::Applied(size) => Ok(Server::Resized { size }),
-                TerminalResizeOutcome::Unchanged(unchanged) if version == TerminalVersion::V2 => {
+                TerminalResizeOutcome::Unchanged(unchanged)
+                    if version.at_least(TerminalVersion::V2) =>
+                {
                     Ok(Server::ResizeRefused {
                         requested: size,
                         unchanged,
@@ -723,6 +738,36 @@ async fn dispatch_control(
             .await
             .map(|session| Server::Status { session }),
     }
+}
+
+async fn open_terminal(
+    access: TerminalAccess,
+    attached: &mut Option<Attachment>,
+    observe: bool,
+    observation: &mut Option<ContentDigest>,
+    start: impl FnOnce(
+        &TerminalAccess,
+    ) -> Result<(Option<TerminalAttachment>, TerminalSnapshot), Refusal>
+    + Send
+    + 'static,
+) -> Result<Server, Refusal> {
+    if attached.is_some() {
+        return Err(Refusal::Busy);
+    }
+    let (terminal, session, sample) = blocking(move || {
+        let (terminal, session) = start(&access)?;
+        let sample = start_observation(observe && terminal.is_some(), &session, |handle| {
+            access.session_observation(handle)
+        });
+        Ok((terminal, session, sample))
+    })
+    .await?;
+    let Some(terminal) = terminal else {
+        return Ok(Server::Status { session });
+    };
+    *attached = Some(Attachment::new(terminal, 0).await?);
+    *observation = sample;
+    Ok(Server::Opened { session })
 }
 
 async fn input(attached: &Option<Attachment>, bytes: &[u8]) -> Result<Server, Refusal> {
@@ -885,6 +930,61 @@ mod tests {
             terminal_event(&Ok(Server::OutputGap { from: 1, to: 8 }), false),
             None
         );
+    }
+
+    #[test]
+    fn a_start_folder_takes_the_protected_open_path_and_needs_v3() {
+        use harw_protocol::terminal::TerminalSize;
+
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let handle = snapshot().handle;
+        let open = Client::Open {
+            request_id: "cd".repeat(16),
+            profile: "private-profile".into(),
+            size,
+        };
+        let open_in = Client::OpenIn {
+            request_id: "cd".repeat(16),
+            profile: "private-profile".into(),
+            size,
+            directory: "/srv/project".into(),
+        };
+        let versions = [
+            TerminalVersion::V1,
+            TerminalVersion::V2,
+            TerminalVersion::V3,
+        ];
+        assert!(opens(&open) && opens(&open_in));
+        assert_eq!(
+            versions.map(|version| supported(&open_in, version)),
+            [false, false, true]
+        );
+        assert_eq!(versions.map(|version| supported(&open, version)), [true; 3]);
+        for control in [
+            Client::Hello {
+                feature: TerminalVersion::V3.feature().into(),
+            },
+            Client::List,
+            Client::Attach {
+                handle: handle.clone(),
+                output_offset: 0,
+            },
+            Client::Resize { size },
+            Client::Detach,
+            Client::Close {
+                handle: handle.clone(),
+            },
+            Client::Status { handle },
+        ] {
+            assert!(!opens(&control));
+            assert!(supported(&control, TerminalVersion::V1));
+        }
+        for refusal in [Refusal::DirectoryUnavailable, Refusal::UpdateRequired] {
+            assert_eq!(
+                terminal_event(&Err(refusal), false),
+                Some(ApplicationEvent::TerminalControlRefused)
+            );
+        }
     }
 
     #[tokio::test]

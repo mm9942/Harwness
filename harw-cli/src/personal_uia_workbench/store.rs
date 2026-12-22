@@ -1,8 +1,8 @@
-//! Single commit point for private notes, reviewed calendar and publication
-//! receipts. The small cleartext routing prefix contains only a revision,
-//! device ID and next UTC wake. It is authenticated with the encrypted body
-//! and never grants authority. A sweep can skip idle notebooks without
-//! decrypting notes or touching AuthHub.
+//! Single commit point for private notes, research topics, reviewed calendar
+//! and publication receipts. The small cleartext routing prefix contains only
+//! a revision, device ID and next UTC wake. It is authenticated with the
+//! encrypted body and never grants authority. A sweep can skip idle notebooks
+//! without decrypting notes or touching AuthHub.
 
 use std::{
     collections::BTreeSet,
@@ -18,7 +18,10 @@ use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, atomic::write_atomic_at_checked,
     ensure_private_regular, entry_type_at, open_beneath, same_file_at,
 };
-use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
+use harw_knowledge::workbench::{
+    assistant::{AssistantScope, Notebook},
+    topic::Availability,
+};
 use harw_ops::workbench::agenda::{
     Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
 };
@@ -126,6 +129,24 @@ impl State {
                 })
             })
             .collect()
+    }
+
+    /// Follow withdrawn and removed runs in the research topics. Running in
+    /// every save, it puts the mark into the same commit as its cause. A
+    /// revoked schedule or an ended grant does not withdraw a measurement.
+    pub(super) fn settle_topics(&mut self, now: Timestamp) {
+        let Self { notes, agenda, .. } = self;
+        notes.settle_topic_evidence(now, |schedule, run| {
+            let inbox = agenda
+                .find(schedule)
+                .and_then(|entry| entry.runs.iter().find(|row| &row.work_id == run))
+                .map(|row| row.inbox);
+            match inbox {
+                None => Availability::Expired,
+                Some(Notification::Withdrawn) => Availability::Withdrawn,
+                Some(_) => Availability::Available,
+            }
+        });
     }
 
     /// Keep room for results and tombstones on already admitted work. An
@@ -441,6 +462,7 @@ impl<'a> Session<'a> {
     ) -> Result<(), HostError> {
         let now = Timestamp::now();
         self.state.diagnosis.prune(now);
+        self.state.settle_topics(now);
         if self
             .state
             .setup_proposal

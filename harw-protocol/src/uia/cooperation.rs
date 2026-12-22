@@ -5,8 +5,12 @@
 //! authenticated request. Membership grants no right, and there is no action
 //! that creates a grant.
 //!
-//! Groups, grants, contributions and one receipt are separate reads. All of
-//! them together would exceed the shared envelope of one review message.
+//! A proposal for a plan step is data and grants nothing. It is approved by the
+//! same `RequestContribution` that a hand-written request uses.
+//!
+//! Groups, grants, contributions, proposals, evidence and one receipt are
+//! separate reads. All of them together would exceed the shared envelope of
+//! one review message.
 
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -23,6 +27,8 @@ use super::{
 
 pub const ASSISTANT_GROUP_MEMBERS: usize = 8;
 pub const ASSISTANT_COOPERATION_PAGE: usize = 8;
+/// A proposal carries the whole assignment, so fewer of them fit one message.
+pub const ASSISTANT_PROPOSAL_PAGE: usize = 4;
 pub const ASSISTANT_BRIEF_BYTES: usize = 4096;
 pub const ASSISTANT_CONTRIBUTION_CRITERIA: usize = 8;
 pub const ASSISTANT_CONTRIBUTION_DEPENDENCIES: usize = 8;
@@ -317,6 +323,124 @@ impl AssistantContribution {
     }
 }
 
+/// The existing owner grant that a proposal would use.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantProposalGrant {
+    pub id: String,
+    pub revision: NonZeroU64,
+}
+
+/// A plan step suggested for one member of a group. It grants and starts
+/// nothing. The owner approves it with exactly the change of
+/// [`Self::approval`], over the assistant that coordinates the group.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantStepProposal {
+    pub group: String,
+    pub project: String,
+    pub plan: String,
+    pub plan_revision: u64,
+    pub step: String,
+    pub revision: NonZeroU64,
+    /// Commits to the whole proposal.
+    pub request_id: String,
+    pub participant: AssistantInstanceId,
+    pub kind: AssistantContributionKind,
+    pub spec: AssistantContributionSpec,
+    /// None if no grant covers the step. Then it cannot be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<AssistantProposalGrant>,
+    /// The contribution that this proposal became.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<String>,
+    /// Present exactly while the proposal is open and not stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<AssistantBlockedReason>,
+    /// Whether the plan or the group moved on. None if the plan is unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+}
+
+impl AssistantStepProposal {
+    /// The exact change that approves this proposal. None without a grant.
+    #[must_use]
+    pub fn approval(&self) -> Option<AssistantCooperationChange> {
+        let grant = self.grant.as_ref()?;
+        Some(AssistantCooperationChange::RequestContribution {
+            request_id: self.request_id.clone(),
+            group: self.group.clone(),
+            grant: grant.id.clone(),
+            grant_revision: grant.revision,
+            recipient: self.participant.clone(),
+            kind: self.kind,
+            spec: Box::new(self.spec.clone()),
+        })
+    }
+
+    fn valid(&self) -> bool {
+        label(&self.group)
+            && label(&self.project)
+            && scope_id(&self.plan)
+            && label(&self.step)
+            && id_valid(&self.request_id)
+            && self.kind != AssistantContributionKind::VerifyArtifact
+            && self.spec.valid(self.kind)
+            && self.grant.as_ref().is_none_or(|grant| token(&grant.id))
+            && self.contribution.as_deref().is_none_or(token)
+            && self.blocked.is_some() == (self.contribution.is_none() && self.stale == Some(false))
+            && (self.blocked != Some(AssistantBlockedReason::AwaitingApproval)
+                || self.grant.is_some())
+    }
+
+    fn same_step(&self, other: &Self) -> bool {
+        self.group == other.group
+            && self.project == other.project
+            && self.plan == other.plan
+            && self.step == other.step
+    }
+}
+
+/// A finished contribution as evidence for its plan step. It never completes
+/// the step, because the checks in a result are untrusted model output.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantStepEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub contribution: String,
+    pub work: WorkId,
+    pub project: String,
+    pub plan: String,
+    /// Plan revision that the result was made from.
+    pub plan_revision: u64,
+    pub step: String,
+    pub result: ContentDigest,
+    /// Content of the step and its dependencies at that revision. None if it
+    /// was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ContentDigest>,
+    /// Whether the plan names this result. None if the plan is unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
+    /// Whether the step or its sources changed since. None if not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+}
+
+impl AssistantStepEvidence {
+    fn valid(&self) -> bool {
+        self.group.as_deref().is_none_or(label)
+            && token(&self.contribution)
+            && activity_work_id(self.work.as_str())
+            && label(&self.project)
+            && scope_id(&self.plan)
+            && label(&self.step)
+            && digest_set(&self.result)
+            && self.source.as_ref().is_none_or(digest_set)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantCheckOutcome {
@@ -351,7 +475,7 @@ pub struct AssistantContributionResult {
 }
 
 impl AssistantContributionResult {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         texts_valid(&self.findings, ASSISTANT_CONTRIBUTION_FINDINGS, 1024)
             && texts_valid(&self.limitations, 8, 512)
             && texts_valid(&self.open_questions, 8, 512)
@@ -429,6 +553,19 @@ pub enum AssistantCooperationChange {
         kind: AssistantContributionKind,
         spec: Box<AssistantContributionSpec>,
     },
+    /// Suggest the ready steps of the group's plan. It creates proposals only,
+    /// neither a grant nor work.
+    ProposeSteps {
+        group: String,
+        plan_revision: u64,
+    },
+    /// Attach every finished result of this plan revision to its step. This
+    /// raises the plan revision and so ends its open grants. No step changes
+    /// its status.
+    LinkEvidence {
+        group: String,
+        plan_revision: u64,
+    },
 }
 
 impl AssistantCooperationChange {
@@ -461,6 +598,14 @@ impl AssistantCooperationChange {
                 spec,
                 ..
             } => id_valid(request_id) && label(group) && token(grant) && spec.valid(*kind),
+            Self::ProposeSteps {
+                group,
+                plan_revision,
+            }
+            | Self::LinkEvidence {
+                group,
+                plan_revision,
+            } => label(group) && current(plan_revision),
         }
     }
 
@@ -474,6 +619,8 @@ impl AssistantCooperationChange {
             | Self::ArchiveGroup { expected, .. }
             | Self::RevokeGrant { expected, .. }
             | Self::CancelContribution { expected, .. } => expected.saturating_add(1),
+            // These are answered with a count, not with a revised object.
+            Self::ProposeSteps { .. } | Self::LinkEvidence { .. } => return false,
         };
         revision.get() == written || (replay && revision.get() > written)
     }
@@ -558,6 +705,18 @@ pub enum AssistantCooperationAction {
     Receipt {
         contribution: String,
     },
+    /// Suggested plan steps, the open ones first.
+    Proposals {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        offset: u16,
+    },
+    /// Finished contributions with their plan steps.
+    Evidence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        offset: u16,
+    },
     Preview {
         change: AssistantCooperationChange,
     },
@@ -598,9 +757,10 @@ impl AssistantCooperationRequest {
         let start = |offset: u16| offset <= ASSISTANT_COOPERATION_ROWS && (offset == 0 || bound);
         let valid = match &self.action {
             A::Groups { offset, .. } => start(*offset),
-            A::Grants { group, offset } | A::Contributions { group, offset } => {
-                start(*offset) && group.as_deref().is_none_or(label)
-            }
+            A::Grants { group, offset }
+            | A::Contributions { group, offset }
+            | A::Proposals { group, offset }
+            | A::Evidence { group, offset } => start(*offset) && group.as_deref().is_none_or(label),
             A::Receipt { contribution } => bound && token(contribution),
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
@@ -654,6 +814,16 @@ pub enum AssistantCooperationResult {
     Receipt {
         receipt: Box<AssistantContributionReceipt>,
     },
+    Proposals {
+        rows: Vec<AssistantStepProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
+    Evidence {
+        rows: Vec<AssistantStepEvidence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+    },
     Review {
         review: String,
         review_until: Timestamp,
@@ -673,6 +843,18 @@ pub enum AssistantCooperationResult {
     ContributionSaved {
         contribution: AssistantContribution,
         replay: bool,
+    },
+    StepsProposed {
+        group: String,
+        plan_revision: u64,
+        /// Open proposals of the group for this plan revision.
+        proposals: u16,
+    },
+    EvidenceLinked {
+        group: String,
+        /// The new revision of the plan.
+        plan_revision: u64,
+        linked: u16,
     },
     Conflict {
         /// None if the object does not exist.
@@ -706,9 +888,12 @@ impl AssistantCooperationReply {
     fn snapshot_valid(&self) -> bool {
         use AssistantCooperationResult as R;
         match self.result {
-            R::Groups { .. } | R::Grants { .. } | R::Contributions { .. } | R::Receipt { .. } => {
-                self.snapshot.as_ref().is_some_and(digest_set)
-            }
+            R::Groups { .. }
+            | R::Grants { .. }
+            | R::Contributions { .. }
+            | R::Receipt { .. }
+            | R::Proposals { .. }
+            | R::Evidence { .. } => self.snapshot.as_ref().is_some_and(digest_set),
             _ => self.snapshot.is_none(),
         }
     }
@@ -744,6 +929,7 @@ impl AssistantCooperationReply {
             )
         };
         let reviewed = |until: Timestamp, replay: bool| replay || fresh(until, self.checked_at);
+        let counted = |rows: u16| (1..=ASSISTANT_COOPERATION_ROWS).contains(&rows);
         let valid = match (&request.action, &self.result) {
             (A::Groups { archived, offset }, R::Groups { rows, next_offset }) => {
                 paged(*offset, rows.len(), *next_offset)
@@ -775,6 +961,31 @@ impl AssistantCooperationReply {
                     && row.valid(self.checked_at, self.writable)
                     && receipt.output.as_ref().is_none_or(|output| {
                         row.state == AssistantContributionState::Completed && output.valid()
+                    })
+            }
+            (A::Proposals { group, offset }, R::Proposals { rows, next_offset }) => {
+                page(
+                    *offset,
+                    rows.len(),
+                    *next_offset,
+                    ASSISTANT_PROPOSAL_PAGE,
+                    ASSISTANT_COOPERATION_ROWS,
+                ) && rows.iter().enumerate().all(|(index, row)| {
+                    row.valid()
+                        && group.as_ref().is_none_or(|group| row.group == *group)
+                        && !rows[..index]
+                            .iter()
+                            .any(|other| other.request_id == row.request_id || other.same_step(row))
+                })
+            }
+            (A::Evidence { group, offset }, R::Evidence { rows, next_offset }) => {
+                paged(*offset, rows.len(), *next_offset)
+                    && rows.iter().enumerate().all(|(index, row)| {
+                        row.valid()
+                            && (group.is_none() || row.group == *group)
+                            && !rows[..index]
+                                .iter()
+                                .any(|other| other.contribution == row.contribution)
                     })
             }
             (
@@ -835,6 +1046,48 @@ impl AssistantCooperationReply {
                     && change.saved_contribution(contribution, *replay)
                     && reviewed(*review_until, *replay)
             }
+            (
+                A::Apply {
+                    change:
+                        C::ProposeSteps {
+                            group: asked,
+                            plan_revision: expected,
+                        },
+                    review_until,
+                    ..
+                },
+                R::StepsProposed {
+                    group,
+                    plan_revision,
+                    proposals,
+                },
+            ) => {
+                group == asked
+                    && plan_revision == expected
+                    && counted(*proposals)
+                    && reviewed(*review_until, false)
+            }
+            (
+                A::Apply {
+                    change:
+                        C::LinkEvidence {
+                            group: asked,
+                            plan_revision: expected,
+                        },
+                    review_until,
+                    ..
+                },
+                R::EvidenceLinked {
+                    group,
+                    plan_revision,
+                    linked,
+                },
+            ) => {
+                group == asked
+                    && plan_revision > expected
+                    && counted(*linked)
+                    && reviewed(*review_until, false)
+            }
             (A::Preview { .. } | A::Apply { .. }, R::Conflict { current_revision }) => {
                 current_revision.is_none_or(|revision| revision > 0)
             }
@@ -874,7 +1127,12 @@ mod tests {
         use AssistantCooperationResult as R;
         let snapshot = matches!(
             result,
-            R::Groups { .. } | R::Grants { .. } | R::Contributions { .. } | R::Receipt { .. }
+            R::Groups { .. }
+                | R::Grants { .. }
+                | R::Contributions { .. }
+                | R::Receipt { .. }
+                | R::Proposals { .. }
+                | R::Evidence { .. }
         )
         .then(|| ContentDigest::of(b"state"));
         Ok(AssistantCooperationReply {
@@ -1390,6 +1648,226 @@ mod tests {
         let mut create = json!(request.action);
         create["change"]["kind"] = json!("create_grant");
         assert!(serde_json::from_value::<AssistantCooperationAction>(create).is_err());
+        Ok(())
+    }
+
+    /// An open proposal with a grant, for the step `step-<index>`.
+    fn proposal(index: usize) -> TestResult<AssistantStepProposal> {
+        Ok(serde_json::from_value(json!({
+            "group":"travel",
+            "project":"trip",
+            "plan":"p-1",
+            "plan_revision":4,
+            "step":format!("step-{index}"),
+            "revision":2,
+            "request_id":format!("proposal-{index}"),
+            "participant":"two",
+            "kind":"analysis",
+            "spec":{
+                "brief":"Compare both routes", "criteria":["Names the faster route"],
+                "artifacts":[ContentDigest::of(b"route")],
+                "max_tokens":100, "wall_secs":60, "deadline":at(5000)?
+            },
+            "grant":{"id":"ef".repeat(32),"revision":3},
+            "blocked":"awaiting_approval",
+            "stale":false
+        }))?)
+    }
+
+    fn step_evidence(id: &str) -> TestResult<AssistantStepEvidence> {
+        Ok(serde_json::from_value(json!({
+            "group":"travel", "contribution":id.repeat(32), "work":"work:1", "project":"trip",
+            "plan":"p-1", "plan_revision":4, "step":"routes",
+            "result":ContentDigest::of(b"result"), "source":ContentDigest::of(b"source"),
+            "linked":true, "stale":false
+        }))?)
+    }
+
+    #[test]
+    fn proposals_and_evidence_are_paged_sections_of_one_state() -> TestResult {
+        let ask = |offset| {
+            select(AssistantCooperationAction::Proposals {
+                group: Some("travel".into()),
+                offset,
+            })
+        };
+        let page = |rows, next_offset| AssistantCooperationResult::Proposals { rows, next_offset };
+        let rows = (0..ASSISTANT_PROPOSAL_PAGE)
+            .map(proposal)
+            .collect::<TestResult<Vec<_>>>()?;
+        let request = ask(0)?;
+        let answer = result(&request, page(rows.clone(), Some(4)))?;
+        answer.validate_for(&request)?;
+        let copy: AssistantCooperationReply =
+            serde_json::from_str(&serde_json::to_string(&answer)?)?;
+        assert!(copy == answer);
+        let mut unbound = answer;
+        unbound.snapshot = None;
+        assert!(unbound.validate_for(&request).is_err());
+        let accepted = |rows, next| -> TestResult<bool> {
+            Ok(result(&request, page(rows, next))?
+                .validate_for(&request)
+                .is_ok())
+        };
+        assert!(!accepted(rows.clone(), Some(8))?);
+        assert!(!accepted(rows[..3].to_vec(), Some(3))?);
+        assert!(!accepted(vec![proposal(0)?, proposal(0)?], None)?);
+        let mut more = rows;
+        more.push(proposal(4)?);
+        assert!(!accepted(more, None)?);
+        let mut foreign = proposal(0)?;
+        foreign.group = "other".into();
+        assert!(!accepted(vec![foreign], None)?);
+        let mut unbound = ask(4)?;
+        unbound.validate()?;
+        unbound.sharing_revision = None;
+        assert!(unbound.validate().is_err());
+
+        let request = select(AssistantCooperationAction::Evidence {
+            group: None,
+            offset: 0,
+        })?;
+        let accepted = |rows| -> TestResult<bool> {
+            let section = AssistantCooperationResult::Evidence {
+                rows,
+                next_offset: None,
+            };
+            let answer = result(&request, section)?;
+            let copy: AssistantCooperationReply =
+                serde_json::from_str(&serde_json::to_string(&answer)?)?;
+            Ok(copy == answer && answer.validate_for(&request).is_ok())
+        };
+        assert!(accepted(vec![step_evidence("12")?, step_evidence("34")?])?);
+        assert!(!accepted(vec![step_evidence("12")?, step_evidence("12")?])?);
+        let mut unknown = step_evidence("12")?;
+        (unknown.linked, unknown.stale, unknown.source) = (None, None, None);
+        let wire = json!(unknown);
+        for field in ["linked", "stale", "source"] {
+            assert!(wire.get(field).is_none());
+        }
+        assert!(accepted(vec![unknown])?);
+
+        for (row, name) in [(json!(proposal(0)?), "proposal"), (wire, "evidence")] {
+            let mut injected = row;
+            injected["owner"] = json!("other");
+            let refused = if name == "proposal" {
+                serde_json::from_value::<AssistantStepProposal>(injected).is_err()
+            } else {
+                serde_json::from_value::<AssistantStepEvidence>(injected).is_err()
+            };
+            assert!(refused, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_open_proposal_names_what_blocks_it() -> TestResult {
+        let valid = |change: fn(&mut AssistantStepProposal)| -> TestResult<bool> {
+            let mut row = proposal(0)?;
+            change(&mut row);
+            Ok(row.valid())
+        };
+        assert!(valid(|_| {})?);
+        assert!(valid(|row| {
+            row.grant = None;
+            row.blocked = Some(AssistantBlockedReason::GrantMissing);
+        })?);
+        assert!(valid(|row| (row.stale, row.blocked) = (Some(true), None))?);
+        assert!(valid(|row| (row.stale, row.blocked) = (None, None))?);
+        assert!(valid(|row| {
+            row.contribution = Some("12".repeat(32));
+            row.blocked = None;
+        })?);
+        let refused: [fn(&mut AssistantStepProposal); 8] = [
+            |row| row.blocked = None,
+            |row| row.stale = Some(true),
+            |row| row.stale = None,
+            |row| row.contribution = Some("12".repeat(32)),
+            |row| row.grant = None,
+            |row| row.kind = AssistantContributionKind::VerifyArtifact,
+            |row| row.spec.brief.clear(),
+            |row| row.step = "two words".into(),
+        ];
+        for change in refused {
+            assert!(!valid(change)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_is_approved_by_the_ordinary_request() -> TestResult {
+        let row = proposal(7)?;
+        let change = row.approval().ok_or("approval")?;
+        change.validate()?;
+        let expected = AssistantCooperationChange::RequestContribution {
+            request_id: "proposal-7".into(),
+            group: "travel".into(),
+            grant: "ef".repeat(32),
+            grant_revision: NonZeroU64::new(3).ok_or("revision")?,
+            recipient: AssistantInstanceId::parse("two")?,
+            kind: AssistantContributionKind::Analysis,
+            spec: Box::new(row.spec.clone()),
+        };
+        assert!(change == expected);
+        let mut ungranted = row;
+        ungranted.grant = None;
+        assert!(ungranted.approval().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_changes_answer_for_their_group_and_revision() -> TestResult {
+        let propose = |group: &str, plan_revision| AssistantCooperationChange::ProposeSteps {
+            group: group.into(),
+            plan_revision,
+        };
+        let link = |group: &str, plan_revision| AssistantCooperationChange::LinkEvidence {
+            group: group.into(),
+            plan_revision,
+        };
+        for change in [
+            propose("travel", 0),
+            propose("two words", 4),
+            link("travel", u64::MAX),
+        ] {
+            assert!(change.validate().is_err());
+        }
+        let proposed =
+            |group: &str, plan_revision, proposals| AssistantCooperationResult::StepsProposed {
+                group: group.into(),
+                plan_revision,
+                proposals,
+            };
+        let linked =
+            |group: &str, plan_revision, linked| AssistantCooperationResult::EvidenceLinked {
+                group: group.into(),
+                plan_revision,
+                linked,
+            };
+        for (change, answer, accepted) in [
+            (propose("travel", 4), proposed("travel", 4, 2), true),
+            (propose("travel", 4), proposed("other", 4, 2), false),
+            (propose("travel", 4), proposed("travel", 5, 2), false),
+            (propose("travel", 4), proposed("travel", 4, 0), false),
+            (propose("travel", 4), proposed("travel", 4, 257), false),
+            (propose("travel", 4), linked("travel", 5, 1), false),
+            (link("travel", 4), linked("travel", 6, 2), true),
+            (link("travel", 4), linked("other", 6, 2), false),
+            (link("travel", 4), linked("travel", 4, 2), false),
+            (link("travel", 4), linked("travel", 6, 0), false),
+            (link("travel", 4), proposed("travel", 4, 2), false),
+        ] {
+            let request = apply(change)?;
+            let mut reply = result(&request, answer)?;
+            assert_eq!(reply.validate_for(&request).is_ok(), accepted);
+            let copy: AssistantCooperationReply =
+                serde_json::from_str(&serde_json::to_string(&reply)?)?;
+            assert!(copy == reply);
+            // Neither write is answered after its review has ended.
+            reply.checked_at = at(500)?;
+            reply.expires_at = at(590)?;
+            assert!(reply.validate_for(&request).is_err());
+        }
         Ok(())
     }
 }

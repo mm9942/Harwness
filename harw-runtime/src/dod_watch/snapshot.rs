@@ -40,13 +40,17 @@ pub(super) fn snapshot(
             reason: "pinned health unavailable".into(),
         };
     }
+    let mut damaged = Vec::new();
     if let Some((source, capture, empty)) = checked {
         source_unstable = capture.as_ref().is_some_and(|capture| capture.unstable);
         verified_empty = empty
             && capture
                 .as_ref()
                 .is_none_or(|capture| !capture.unstable && capture.tail.lines.is_empty());
-        snapshot.findings = capture.map(|capture| capture.tail);
+        snapshot.findings = capture.map(|capture| {
+            damaged = capture.damaged;
+            capture.tail
+        });
         snapshot.status.findings_export = if snapshot.findings.is_some() {
             ExportState::Readable
         } else {
@@ -187,7 +191,12 @@ pub(super) fn snapshot(
                 instance: cursor.instance.clone(),
                 seq: cursor.sequence,
             });
-        let page = harw_dod_client::cursor::replay_page(tail, after.as_ref(), wire::MAX_FINDINGS);
+        let page = harw_dod_client::cursor::replay_checked(
+            tail,
+            &damaged,
+            after.as_ref(),
+            wire::MAX_FINDINGS,
+        );
         Some(wire::FeedPage {
             gap: page.gap,
             more: page.more,
@@ -255,6 +264,21 @@ pub(super) fn snapshot(
             Ok(report) => (Some(report), false),
             Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
         };
+    // Owner state belongs to the inbox right. A stopped owner has no inbox to
+    // show, but the reader must still learn that and why it stopped.
+    let follow = owner
+        .filter(|_| request.include_inbox)
+        .map(super::DodWatch::follow);
+    let halted = follow.as_ref().is_some_and(|follow| {
+        matches!(
+            follow.state,
+            super::DispatcherState::Stopped {
+                reason: super::DispatcherStop::StateNotDurable
+                    | super::DispatcherStop::RunUnsettled,
+                ..
+            }
+        )
+    });
     let result = wire::Snapshot {
         assignments: Vec::new(),
         defense_audit,
@@ -267,6 +291,7 @@ pub(super) fn snapshot(
         },
         verified_empty,
         owner_status: Some(owner_status.to_owned()),
+        dispatcher: follow.map(dispatcher_view),
         installed: status.suite_installed(),
         warden: match status.warden {
             harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
@@ -326,7 +351,7 @@ pub(super) fn snapshot(
         verdicts,
         feed_head,
         feed,
-        inbox: if request.include_inbox {
+        inbox: if request.include_inbox && !halted {
             Some(
                 owner
                     .ok_or_else(|| {
@@ -344,6 +369,7 @@ pub(super) fn snapshot(
         } else {
             None
         },
+        history: None,
     };
     result.validate()?;
     result.validate_replay(request.feed.as_ref())?;
@@ -420,6 +446,7 @@ pub(super) fn project_finding(
         record_digest: row.record_digest.clone().filter(|_| known),
         containment,
         attribution: verified.then(|| attribution(row)),
+        origin: None,
     }
 }
 
@@ -457,6 +484,47 @@ fn sensor_state(state: harw_dod_client::SensorHealthState) -> harw_protocol::dod
         S::Degraded => SensorState::Degraded,
         S::NotPresent => SensorState::NotPresent,
         S::Unknown => SensorState::Unknown,
+    }
+}
+
+/// Project the owner's own account one to one. An unknown value stays absent.
+fn dispatcher_view(follow: super::DispatcherFollow) -> harw_protocol::dod::DispatcherView {
+    use super::{DispatcherState as State, DispatcherStop as Stop, GapReason as Reason};
+    use harw_protocol::dod as wire;
+    let (state, stop, since_unix) = match follow.state {
+        State::Following => (wire::DispatcherState::Following, None, None),
+        State::WaitingForSource { since_unix } => {
+            (wire::DispatcherState::WaitingForSource, None, since_unix)
+        }
+        State::Stopped { reason, since_unix } => {
+            let stop = match reason {
+                Stop::StateNotDurable => wire::DispatcherStop::StateNotDurable,
+                Stop::RunUnsettled => wire::DispatcherStop::RunUnsettled,
+                Stop::SourceRefused => wire::DispatcherStop::SourceRefused,
+            };
+            (wire::DispatcherState::Stopped, Some(stop), since_unix)
+        }
+    };
+    wire::DispatcherView {
+        state,
+        since_unix,
+        stop,
+        gap: follow.gap.map(|gap| wire::DispatcherGap {
+            at_unix: gap.at_unix,
+            reason: match gap.reason {
+                Reason::MissingRows => wire::DispatcherGapReason::MissingRows,
+                Reason::UnreadableLine => wire::DispatcherGapReason::UnreadableLine,
+                Reason::LegacyCoverage => wire::DispatcherGapReason::LegacyCoverage,
+                Reason::Unrecorded => wire::DispatcherGapReason::Unrecorded,
+            },
+            skipped_lines: gap.skipped_lines,
+            missing_rows: gap.missing_rows,
+            after: gap.after.as_ref().map(super::progress::wire_cursor),
+            before: gap.before.as_ref().map(super::progress::wire_cursor),
+            closed_unix: gap.closed_unix,
+        }),
+        gaps_total: follow.gaps_total,
+        skipped_lines_total: follow.skipped_lines_total,
     }
 }
 
@@ -553,8 +621,11 @@ fn health_coverage(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{line, tail};
-    use super::{project_finding, retained_counts, sensor_detail, sensor_state};
+    use super::super::tests::{fixture, line, tail};
+    use super::super::{
+        DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason,
+    };
+    use super::{dispatcher_view, project_finding, retained_counts, sensor_detail, sensor_state};
     use harw_protocol::dod::{self as wire, MAX_FINDINGS, SeverityCounts};
     use harw_types::ImpactSeverity;
 
@@ -668,6 +739,135 @@ mod tests {
             rows.first().map(|row| (row.state, row.reason.as_deref())),
             Some((wire::SensorState::NotPresent, Some("virtual_machine")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatcher_view_maps_every_state_and_keeps_unknown_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let check = |state, gap| -> Result<wire::DispatcherView, harw_protocol::PortError> {
+            let view = dispatcher_view(DispatcherFollow {
+                state,
+                gap,
+                gaps_total: 7,
+                skipped_lines_total: 9,
+            });
+            let mut snapshot = wire::Snapshot::no_assignments();
+            snapshot.dispatcher = Some(view.clone());
+            snapshot.validate()?;
+            Ok(view)
+        };
+        let following = check(DispatcherState::Following, None)?;
+        assert_eq!(following.state, wire::DispatcherState::Following);
+        assert_eq!((following.stop, following.since_unix), (None, None));
+        assert_eq!(following.gap, None);
+        assert_eq!(
+            (following.gaps_total, following.skipped_lines_total),
+            (7, 9)
+        );
+        for since_unix in [None, Some(5)] {
+            let waiting = check(DispatcherState::WaitingForSource { since_unix }, None)?;
+            assert_eq!(waiting.state, wire::DispatcherState::WaitingForSource);
+            assert_eq!((waiting.stop, waiting.since_unix), (None, since_unix));
+        }
+        for (reason, expected) in [
+            (
+                DispatcherStop::StateNotDurable,
+                wire::DispatcherStop::StateNotDurable,
+            ),
+            (
+                DispatcherStop::RunUnsettled,
+                wire::DispatcherStop::RunUnsettled,
+            ),
+            (
+                DispatcherStop::SourceRefused,
+                wire::DispatcherStop::SourceRefused,
+            ),
+        ] {
+            let stopped = check(
+                DispatcherState::Stopped {
+                    reason,
+                    since_unix: Some(5),
+                },
+                None,
+            )?;
+            assert_eq!(stopped.state, wire::DispatcherState::Stopped);
+            assert_eq!(
+                (stopped.stop, stopped.since_unix),
+                (Some(expected), Some(5))
+            );
+        }
+        for (reason, expected) in [
+            (
+                GapReason::MissingRows,
+                wire::DispatcherGapReason::MissingRows,
+            ),
+            (
+                GapReason::UnreadableLine,
+                wire::DispatcherGapReason::UnreadableLine,
+            ),
+            (
+                GapReason::LegacyCoverage,
+                wire::DispatcherGapReason::LegacyCoverage,
+            ),
+            (GapReason::Unrecorded, wire::DispatcherGapReason::Unrecorded),
+        ] {
+            let after = harw_dod_client::FindingsCursor::of(&line(3, 4)?);
+            let gap = DispatcherGap {
+                at_unix: Some(5),
+                reason,
+                skipped_lines: 2,
+                missing_rows: None,
+                after: after.clone(),
+                before: None,
+                through: None,
+                closed_unix: Some(6),
+            };
+            let shown = check(DispatcherState::Following, Some(gap))?
+                .gap
+                .ok_or("gap")?;
+            assert_eq!(shown.reason, expected);
+            assert_eq!((shown.at_unix, shown.closed_unix), (Some(5), Some(6)));
+            assert_eq!((shown.skipped_lines, shown.missing_rows), (2, None));
+            assert_eq!(
+                shown.after.map(|at| (at.instance, at.sequence)),
+                after.map(|at| (at.instance, at.seq))
+            );
+            assert_eq!(shown.before, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_owner_shows_why_but_no_inbox() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let read = |include_inbox| {
+            super::snapshot(
+                temp.path(),
+                wire::SnapshotRequest {
+                    include_inbox,
+                    ..Default::default()
+                },
+                Default::default(),
+                Some(&owner),
+            )
+        };
+        let fresh = read(true)?;
+        assert!(fresh.inbox.is_some());
+        assert_eq!(
+            fresh.dispatcher.map(|view| (view.state, view.since_unix)),
+            Some((wire::DispatcherState::WaitingForSource, None))
+        );
+
+        owner.invalidate();
+        let stopped = read(true)?;
+        assert_eq!(stopped.inbox, None);
+        let view = stopped.dispatcher.ok_or("dispatcher")?;
+        assert_eq!(view.state, wire::DispatcherState::Stopped);
+        assert_eq!(view.stop, Some(wire::DispatcherStop::RunUnsettled));
+        assert!(view.since_unix.is_some());
+        assert_eq!(read(false)?.dispatcher, None);
         Ok(())
     }
 

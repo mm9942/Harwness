@@ -26,13 +26,13 @@ use harw_job_linux::{
 };
 use harw_protocol::terminal::TerminalSize;
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fcntl_getfl, fcntl_setfl, openat, openat2};
 use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 use serde::Deserialize;
 
 use crate::{ExecutionScope, local, state};
-use cgroup::{Cgroups, OwnedCgroup};
+use cgroup::{Cgroups, OwnedCgroup, directory_flags};
 use leases::Leases;
 
 const MAX_WORKERS: usize = 12;
@@ -222,6 +222,7 @@ impl Launcher {
             id,
             TerminalSize { rows: 24, cols: 80 },
             &self.config.probe_args,
+            None,
         )?;
         trace.confirm_exec(Duration::from_secs(1))?;
         self.cgroups.check_state_path()?;
@@ -275,6 +276,12 @@ impl Launcher {
         }
         let mut authority = [0; 32];
         socket.read_exact(&mut authority)?;
+        let chooses_directory = opcode == [local::PREPARE_IN];
+        if chooses_directory {
+            // Confirm the operation before any check can fail. FAILED in place
+            // of this byte then only comes from a launcher without it.
+            socket.write_all(&[local::READY])?;
+        }
         if authority != self.authority {
             return Err(io::Error::other("terminal launcher custody changed"));
         }
@@ -298,7 +305,7 @@ impl Launcher {
             let cleaned = !active && self.cgroups.retry_cleanup(id)?;
             return socket.write_all(&[if cleaned { local::READY } else { local::FAILED }]);
         }
-        if opcode != [local::PREPARE] {
+        if opcode != [local::PREPARE] && !chooses_directory {
             return Err(io::Error::other("invalid terminal launcher request"));
         }
         self.check_ready()?;
@@ -310,16 +317,33 @@ impl Launcher {
         }
         .validate()
         .map_err(other)?;
+        // Open the folder before reserving a lease. Every created lease leaves a
+        // journal tombstone, and a mistyped folder must not use one up.
+        let directory = if chooses_directory {
+            let path = local::receive_directory(socket)?;
+            match open_start_directory(self.config.execution_scope, path) {
+                Ok(directory) => Some(directory),
+                Err(_) => return socket.write_all(&[local::DIRECTORY_REFUSED]),
+            }
+        } else {
+            None
+        };
         let id = self.leases.lock().map_err(other)?.prepare(socket)?;
-        let result = self.run_lease(socket, &id, size);
+        let result = self.run_lease(socket, &id, size, directory);
         let mut leases = self.leases.lock().map_err(other)?;
         leases.retire(&id);
         self.queue_unresolved(&id);
         result
     }
 
-    fn run_lease(&self, mut socket: &UnixStream, id: &str, size: TerminalSize) -> io::Result<()> {
-        let (mut process, trace, master) = self.prepare(id, size, &self.config.args)?;
+    fn run_lease(
+        &self,
+        mut socket: &UnixStream,
+        id: &str,
+        size: TerminalSize,
+        directory: Option<StartDirectory>,
+    ) -> io::Result<()> {
+        let (mut process, trace, master) = self.prepare(id, size, &self.config.args, directory)?;
         let readiness = process.child()?.readiness_fd().map_err(other)?;
         local::send_prepared(socket, id)?;
         let mut decision = [0];
@@ -383,10 +407,11 @@ impl Launcher {
         id: &str,
         size: TerminalSize,
         args: &[String],
+        directory: Option<StartDirectory>,
     ) -> io::Result<(Process<'_>, TerminalTrace, OwnedFd)> {
         let group = self.cgroups.create(id)?;
         let (master, slave) = open_pty(size)?;
-        let (plan, cwd) = launch_plan(
+        let (mut plan, cwd) = launch_plan(
             self.config.execution_scope,
             OwnerHostStdio::Pty,
             &self.cgroups,
@@ -395,6 +420,12 @@ impl Launcher {
             &self.config.program,
             shell_arguments(&self.config.program, args),
         )?;
+        if let Some(StartDirectory { path, pinned }) = &directory {
+            let setup = plan.owner_host.as_mut().ok_or_else(|| {
+                io::Error::other("only an owner host terminal can start in a chosen folder")
+            })?;
+            setup.directory = Some((path.clone(), TerminalDirectoryIdentity::from_fd(pinned)?));
+        }
         let (process, trace) = spawn_traced(
             group,
             &self.cgroups,
@@ -411,8 +442,41 @@ impl Launcher {
                 Ok(())
             },
         )?;
+        // Held until the child has compared its working directory, so that the
+        // pinned inode number cannot be reused before then.
+        drop(directory);
         Ok((process, trace, master))
     }
+}
+
+/// A start folder that the owner chose, opened before the lease exists.
+struct StartDirectory {
+    path: PathBuf,
+    pinned: OwnedFd,
+}
+
+/// Pin the exact folder without following a link in any part of its path.
+/// There is no fallback to another folder.
+fn open_start_directory(scope: ExecutionScope, path: PathBuf) -> io::Result<StartDirectory> {
+    if scope == ExecutionScope::Isolated {
+        // Every contained lease gets a new, empty workspace whose name no client
+        // can know, so no existing folder can be below it. The other folders
+        // under the workspace root belong to other leases or are verified-empty
+        // tombstones. Starting there would cross sessions and break cleanup.
+        return Err(io::Error::other(
+            "contained terminals start in their own workspace",
+        ));
+    }
+    let pinned = openat2(
+        CWD,
+        &path,
+        directory_flags(),
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    // Reading a folder does not prove that it can be entered.
+    openat(&pinned, ".", directory_flags(), Mode::empty())?;
+    Ok(StartDirectory { path, pinned })
 }
 
 fn workspace_config_valid(
@@ -508,6 +572,7 @@ fn launch_plan(
             cgroup: group.placement.clone(),
             cwd_identity: cgroups.owner_cwd_identity()?,
             stdio,
+            directory: None,
         });
         return Ok((plan, PathBuf::from(OWNER_HOST_CWD)));
     }
@@ -565,6 +630,13 @@ fn spawn_traced<'a>(
 ) -> io::Result<(Process<'a>, TerminalTrace)> {
     let mut launch =
         TrampolineCommand::new(trampoline, plan, &cgroups.state_dir()).map_err(other)?;
+    // Only the working directory follows a chosen start folder. HOME and TMPDIR
+    // stay as they are, and the child verifies where it really started.
+    let start = plan
+        .owner_host
+        .as_ref()
+        .and_then(|setup| setup.directory.as_ref())
+        .map_or(workspace, |(path, _)| path.as_path());
     let result = (|| {
         let command = launch.command_mut();
         command
@@ -585,7 +657,7 @@ fn spawn_traced<'a>(
             .env("HISTFILESIZE", "0")
             .env("USER", account)
             .env("LOGNAME", account)
-            .current_dir(workspace);
+            .current_dir(start);
         configure(command)?;
         group.arm_child()?;
         let (child, _) = match LinuxProcess::spawn(command) {
@@ -733,4 +805,47 @@ pub(crate) fn terminal_size(fd: impl std::os::fd::AsFd) -> io::Result<TerminalSi
 
 fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_start_folder_is_an_existing_directory_without_links_in_its_path() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let project = base.join("parent/project");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(base.join("file"), b"")?;
+        symlink(&project, base.join("link"))?;
+        symlink(base.join("parent"), base.join("linked-parent"))?;
+
+        let open = |path: PathBuf| open_start_directory(ExecutionScope::OwnerHost, path);
+        let opened = open(project.clone())?;
+        assert_eq!(opened.path, project);
+        assert_eq!(
+            TerminalDirectoryIdentity::from_fd(&opened.pinned)?,
+            TerminalDirectoryIdentity::from_fd(std::fs::File::open(&project)?)?
+        );
+        for refused in ["missing", "file", "link", "linked-parent/project"] {
+            assert!(open(base.join(refused)).is_err(), "{refused}");
+        }
+        std::fs::remove_dir(&project)?;
+        assert!(open(project).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn contained_profiles_refuse_every_chosen_folder() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let lease = base.join("workspaces/terminal-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&lease)?;
+        for path in [base.join("workspaces"), lease, base] {
+            assert!(open_start_directory(ExecutionScope::Isolated, path).is_err());
+        }
+        Ok(())
+    }
 }

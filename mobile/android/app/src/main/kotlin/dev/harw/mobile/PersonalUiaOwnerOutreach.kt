@@ -128,7 +128,10 @@ internal fun OutreachView(result: Outcome.Outreach, actions: OwnerActions) {
             Text(stringResource(if (result.watching) R.string.outreach_watch_off else R.string.outreach_watch_on))
         }
     }
-    if (!result.enabled) return
+    if (!result.enabled) {
+        Text(stringResource(R.string.uia_contact_enable_hint))
+        return
+    }
     if (result.writable) {
         OutlinedButton(enabled = actions.canChange, onClick = { pausing = true }) {
             Text(stringResource(R.string.outreach_pause))

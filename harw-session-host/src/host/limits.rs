@@ -330,7 +330,10 @@ impl EventSink for CompactionSink {
             DriverEvent::DurableAdvanced
             | DriverEvent::RateLimit { .. }
             | DriverEvent::Child { .. }
-            | DriverEvent::Job { .. } => self.0.emit(event),
+            | DriverEvent::Job { .. }
+            | DriverEvent::ChildApprovalRequested(_)
+            | DriverEvent::ChildApprovalClosed { .. }
+            | DriverEvent::BackgroundResultsReady => self.0.emit(event),
             _ => {}
         }
     }
@@ -428,12 +431,7 @@ impl HostConnection {
             state.last_compact = Some(request);
             cancel
         };
-        tokio::spawn(maintain(
-            Arc::clone(&self.host),
-            slot,
-            Job::Compact,
-            cancel,
-        ));
+        tokio::spawn(maintain(Arc::clone(&self.host), slot, Job::Compact, cancel));
         Ok(started())
     }
 
@@ -696,8 +694,7 @@ fn limits_text(limits: Option<&SessionLimits>, view: Option<&SessionLimitsView>)
         (Some(limit), Some(used)) => format!(", übrig {}", limit.saturating_sub(used)),
         _ => String::new(),
     };
-    let chosen =
-        |value: Option<u64>| value.map_or_else(|| "Vorgabe".to_owned(), |n| n.to_string());
+    let chosen = |value: Option<u64>| value.map_or_else(|| "Vorgabe".to_owned(), |n| n.to_string());
     let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

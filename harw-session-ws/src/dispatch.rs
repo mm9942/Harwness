@@ -50,7 +50,7 @@ use harw_protocol::methods::{
     METHOD_TURN_INTERRUPT, METHOD_TURN_SUBMIT, TOOL_METHODS,
 };
 use harw_protocol::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
+    METHOD_AGENTS_LIST, METHOD_AGENTS_SELECT, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY,
 };
 use harw_protocol::methods::{
@@ -72,7 +72,7 @@ use harw_protocol::methods::{
     METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME, METHOD_SESSION_SET_PROJECT,
 };
 use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, JobTargetParams, JobsListParams,
+    AgentSelectParams, AgentStopParams, AgentsListParams, JobTargetParams, JobsListParams,
 };
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachParams, CreateParams, GatewayDrainParams,
@@ -631,6 +631,7 @@ struct AssistantFeatures {
     setup_proposal: bool,
     workbench: bool,
     review: Option<harw_protocol::channel::AssistantReview>,
+    memory_spaces: bool,
     settings: bool,
     lifecycle: bool,
     cycle_start: bool,
@@ -1082,6 +1083,7 @@ async fn dispatch_assistant(
                     setup_proposal: false,
                     workbench: false,
                     review: None,
+                    memory_spaces: false,
                     settings: false,
                     lifecycle: false,
                     historical_receipt: false,
@@ -1942,6 +1944,17 @@ async fn dispatch_with_background_results(
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL => {
             dispatch_cloud_assistant(port, &method, id, params).await
         }
+        harw_protocol::device_access::METHOD => {
+            match serde_json::from_value::<harw_protocol::device_access::Command>(params) {
+                Ok(command) => encode(id, port.device_access(command).await),
+                // Never echo the rejected request, it can carry a public key.
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid device access request",
+                ),
+            }
+        }
         METHOD_SESSION_LIST => {
             if is_empty_params(&params) {
                 encode(
@@ -2363,6 +2376,12 @@ async fn dispatch_with_background_results(
             })
             .await
         }
+        METHOD_AGENTS_SELECT => {
+            decoded_call(id, params, |params: AgentSelectParams| {
+                port.agents_select(params)
+            })
+            .await
+        }
         _ => error_response(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -2632,6 +2651,19 @@ fn port_error(id: String, error: &PortError) -> ResponseEnvelope {
     }
 }
 
+/// One sealed file frame: the binary answer, or a JSON error response with the
+/// same id. The driver admits the frame, no JSON request reaches this call.
+pub(crate) async fn file_frame(
+    port: &dyn SessionPort,
+    id: &str,
+    frame: harw_protocol::cloud_files_v2::SealedFileFrame,
+) -> Result<crate::Message, crate::codec::CodecError> {
+    match port.cloud_files_frame(frame).await {
+        Ok(reply) => crate::file_chunk::encode_sealed(id, &reply),
+        Err(error) => crate::codec::encode_response(&port_error(id.to_owned(), &error)),
+    }
+}
+
 fn internal(id: String, error: &serde_json::Error) -> ResponseEnvelope {
     error_response(
         id,
@@ -2876,6 +2908,12 @@ mod tests {
             params: harw_protocol::session_wire::CloudAssistantCancelV1,
         ) -> PortFuture<'_, bool> {
             self.answer("cloud_assistant_cancel", params.shared)
+        }
+        fn cloud_files_frame(
+            &self,
+            frame: harw_protocol::cloud_files_v2::SealedFileFrame,
+        ) -> PortFuture<'_, harw_protocol::cloud_files_v2::SealedFileFrame> {
+            self.answer("cloud_files_frame", frame)
         }
     }
 
@@ -4286,6 +4324,19 @@ mod tests {
         let response = plain(dispatch(&port, request("session.exec", json!({}))).await)?;
         assert_eq!(error_code(&response), Some(error_codes::METHOD_NOT_FOUND));
         assert_eq!(response.id, "r-1");
+        assert!(port.calls().is_empty());
+        Ok(())
+    }
+
+    /// The Files channel admits the name for binary frames only.
+    #[tokio::test]
+    async fn a_json_request_for_a_sealed_file_frame_is_method_not_found() -> TestResult {
+        let port = FakePort::new(false)?;
+        let method = harw_protocol::methods::METHOD_CLOUD_FILES_FRAME;
+        for params in [json!({}), json!(null), json!([1, 2, 3])] {
+            let response = plain(dispatch(&port, request(method, params)).await)?;
+            assert_eq!(error_code(&response), Some(error_codes::METHOD_NOT_FOUND));
+        }
         assert!(port.calls().is_empty());
         Ok(())
     }

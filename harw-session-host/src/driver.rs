@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_protocol::{ApprovalRequest, SessionEvent, TurnEvent};
-use harw_types::{ApprovalActor, PermissionTier, Principal, SessionId};
+use harw_types::{ApprovalActor, ApprovalId, PermissionTier, Principal, ReviewDecision, SessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
@@ -53,6 +53,16 @@ pub enum DriverEvent {
     RateLimit { retry_after_ms: Option<u64> },
     /// The turn parked on an approval.
     ApprovalRequested(ApprovalRequest),
+    /// A child agent waits for an approval; the root turn does not park. The
+    /// waiter is registered, and the durable approval row is issued and marked
+    /// as a hosted-turn row, before this is emitted.
+    ChildApprovalRequested(ApprovalRequest),
+    /// The child agent no longer waits for this approval: it timed out there,
+    /// ended or was stopped. Also allowed after an answer, then without effect.
+    ChildApprovalClosed { request: ApprovalId },
+    /// Results of finished child agents wait for the root. The host starts a
+    /// background turn once the session is idle.
+    BackgroundResultsReady,
     /// The selected prompt and its replacement committed atomically.
     HistoryReplaced,
     /// The durable transcript advanced; the host re-reads the head.
@@ -66,6 +76,11 @@ pub trait EventSink: Send + Sync {
     fn work_audit(&self, _input: &TurnInput) -> Option<harw_tools::executor::WorkAudit> {
         None
     }
+
+    /// The model call of the running turn starts now. Must not block. `None`
+    /// means that the kind of provider is not known. No name, address or
+    /// account is passed.
+    fn provider_requested(&self, _class: Option<harw_protocol::endpoint::ProviderClass>) {}
 
     /// Record one event. Must not block and must not fail.
     fn emit(&self, event: DriverEvent);
@@ -261,11 +276,13 @@ impl SessionLimits {
         let bad = [
             (
                 "rounds",
-                self.turn_rounds.is_some_and(|value| value < MIN_TURN_ROUNDS),
+                self.turn_rounds
+                    .is_some_and(|value| value < MIN_TURN_ROUNDS),
             ),
             (
                 "tokens",
-                self.turn_tokens.is_some_and(|value| value < MIN_TURN_TOKENS),
+                self.turn_tokens
+                    .is_some_and(|value| value < MIN_TURN_TOKENS),
             ),
             (
                 "minutes",
@@ -686,6 +703,74 @@ pub trait TurnDriver: Send + Sync + 'static {
                 "driver does not support stopping agents".into(),
             ))
         })
+    }
+
+    // The synchronous methods below may be called under the session's slot
+    // lock and must never call an event sink. Lock order: the slot, then the
+    // driver's table of child agents.
+
+    /// Whether [`Self::select_agent`] can start sessions with a definition.
+    fn supports_agent_selection(&self) -> bool {
+        false
+    }
+
+    /// Use this agent definition for the session from the next turn on, `None`
+    /// for the host default. The same value has no effect: this is called again
+    /// before every turn, compaction and approval resume. It also works before
+    /// the session's core exists, and never changes the execution admission.
+    ///
+    /// # Errors
+    /// Refuses a change that is not possible now; the earlier choice stays.
+    fn select_agent(&self, _session_id: &SessionId, agent: Option<&str>) -> Result<(), HostError> {
+        match agent {
+            None => Ok(()),
+            Some(_) => Err(HostError::NotImplemented("agent selection")),
+        }
+    }
+
+    /// Continue the session with the results of finished child agents, without
+    /// a user message. Ends like [`Self::run_turn`]. `Completed` without any
+    /// event when nothing is waiting any more.
+    fn run_background_turn(
+        &self,
+        _session_id: &SessionId,
+        _cancel: CancelSignal,
+        _sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, TurnOutcome> {
+        Box::pin(async { Ok(TurnOutcome::Completed) })
+    }
+
+    /// Results of finished child agents that no turn has delivered yet.
+    fn has_background_results(&self, _session_id: &SessionId) -> bool {
+        false
+    }
+
+    /// Whether child agents of the session still run.
+    fn has_running_agents(&self, _session_id: &SessionId) -> bool {
+        false
+    }
+
+    /// Request cancellation of every child agent of the session, also of
+    /// nested ones; returns how many were signalled.
+    fn stop_all_agents(&self, _session_id: &SessionId) -> usize {
+        0
+    }
+
+    /// Whether a live child agent of the session waits for exactly this request.
+    fn child_approval_waiting(&self, _session_id: &SessionId, _request: &ApprovalId) -> bool {
+        false
+    }
+
+    /// Hand the recorded decision to the waiting child agent, at most once.
+    /// `false`: it no longer waits, nothing runs.
+    fn resolve_child_approval(
+        &self,
+        _session_id: &SessionId,
+        _request: &ApprovalId,
+        _decision: ReviewDecision,
+        _reason: Option<&str>,
+    ) -> bool {
+        false
     }
 }
 

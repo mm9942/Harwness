@@ -1,13 +1,17 @@
 //! Durable teams of the owner's assistants, with their existing grants and
 //! contributions. Receipts and result texts are untrusted data of another
 //! assistant. They never accept a result, start work or grant a right.
+//!
+//! A proposed plan step is approved by sending its `approval()` through a
+//! preview and an apply over the assistant that coordinates the team.
 
 use std::{num::NonZeroU64, time::Duration};
 
 use harw_protocol::uia::{
     ASSISTANT_COOPERATION_ROWS, AssistantContribution, AssistantContributionReceipt,
     AssistantCooperationAction, AssistantCooperationGrant, AssistantCooperationReply,
-    AssistantCooperationRequest, AssistantCooperationResult, AssistantGroup,
+    AssistantCooperationRequest, AssistantCooperationResult, AssistantGroup, AssistantStepEvidence,
+    AssistantStepProposal,
 };
 use harw_session_remote::ConnectCancellation;
 use harw_types::ContentDigest;
@@ -25,6 +29,10 @@ pub struct AssistantCooperationView {
     pub grants: Vec<AssistantCooperationGrant>,
     /// Contributions of every team, the latest first.
     pub contributions: Vec<AssistantContribution>,
+    /// Suggested plan steps of every team, open ones first. They grant nothing.
+    pub proposals: Vec<AssistantStepProposal>,
+    /// Finished contributions with the plan steps they belong to.
+    pub evidence: Vec<AssistantStepEvidence>,
     /// Only if a receipt was asked for.
     pub receipt: Option<AssistantContributionReceipt>,
     /// Binds a later preview or change to this release of the device.
@@ -148,7 +156,13 @@ impl AssistantPresentationClient {
         current: impl Fn() -> bool,
     ) -> crate::Result<AssistantCooperationView> {
         let mut assembly = Assembly::default();
-        for section in [Section::Groups, Section::Grants, Section::Contributions] {
+        for section in [
+            Section::Groups,
+            Section::Grants,
+            Section::Contributions,
+            Section::Proposals,
+            Section::Evidence,
+        ] {
             let mut next = Some(0);
             while let Some(offset) = next {
                 let action = section.action(archived, offset);
@@ -185,6 +199,8 @@ enum Section {
     Groups,
     Grants,
     Contributions,
+    Proposals,
+    Evidence,
 }
 
 impl Section {
@@ -196,6 +212,14 @@ impl Section {
                 offset,
             },
             Self::Contributions => AssistantCooperationAction::Contributions {
+                group: None,
+                offset,
+            },
+            Self::Proposals => AssistantCooperationAction::Proposals {
+                group: None,
+                offset,
+            },
+            Self::Evidence => AssistantCooperationAction::Evidence {
                 group: None,
                 offset,
             },
@@ -221,6 +245,8 @@ impl Assembly {
             groups: Vec::new(),
             grants: Vec::new(),
             contributions: Vec::new(),
+            proposals: Vec::new(),
+            evidence: Vec::new(),
             receipt: None,
             sharing_revision: reply.sharing_revision,
             snapshot,
@@ -249,6 +275,14 @@ impl Assembly {
             AssistantCooperationResult::Contributions { rows, next_offset } => {
                 view.contributions.extend(rows);
                 (view.contributions.len(), next_offset)
+            }
+            AssistantCooperationResult::Proposals { rows, next_offset } => {
+                view.proposals.extend(rows);
+                (view.proposals.len(), next_offset)
+            }
+            AssistantCooperationResult::Evidence { rows, next_offset } => {
+                view.evidence.extend(rows);
+                (view.evidence.len(), next_offset)
             }
             AssistantCooperationResult::Receipt { receipt } => {
                 view.receipt = Some(*receipt);
@@ -323,6 +357,37 @@ mod tests {
         json!({"kind": "grants", "rows": []})
     }
 
+    fn proposals(first: u16, count: u16, next: Option<u16>) -> TestResult<serde_json::Value> {
+        let deadline = at(5000)?;
+        let rows: Vec<_> = (first..first + count)
+            .map(|index| {
+                json!({
+                    "group": "travel", "project": "trip", "plan": "p-1", "plan_revision": 4,
+                    "step": format!("step-{index}"), "revision": 1,
+                    "request_id": format!("proposal-{index}"), "participant": "two",
+                    "kind": "analysis", "blocked": "grant_missing", "stale": false,
+                    "spec": {
+                        "brief": "Compare", "max_tokens": 1, "wall_secs": 1,
+                        "deadline": deadline,
+                    },
+                })
+            })
+            .collect();
+        let mut result = json!({"kind": "proposals", "rows": rows});
+        if let Some(next) = next {
+            result["next_offset"] = json!(next);
+        }
+        Ok(result)
+    }
+
+    fn evidence() -> serde_json::Value {
+        json!({"kind": "evidence", "rows": [{
+            "contribution": "12".repeat(32), "work": "work:1", "project": "trip",
+            "plan": "p-1", "plan_revision": 4, "step": "step-0",
+            "result": ContentDigest::of(b"result"),
+        }]})
+    }
+
     #[test]
     fn pages_join_in_order_and_the_earliest_expiry_counts() -> TestResult {
         let mut assembly = Assembly::default();
@@ -331,11 +396,26 @@ mod tests {
         assert_eq!(assembly.sharing_revision(), NonZeroU64::new(7));
         assert_eq!(assembly.add(reply(10, groups(8, 1, None)?)?)?, None);
         assert_eq!(assembly.add(reply(30, grants())?)?, None);
+        assert_eq!(
+            assembly.add(reply(40, proposals(0, 4, Some(4))?)?)?,
+            Some(4)
+        );
+        assert_eq!(assembly.add(reply(50, proposals(4, 1, None)?)?)?, None);
+        assert_eq!(assembly.add(reply(60, evidence())?)?, None);
         let view = assembly.finish(at(99)?)?;
         let ids: Vec<_> = view.groups.iter().map(|row| row.id.clone()).collect();
         let expected: Vec<_> = (0..9).map(|index| format!("team-{index}")).collect();
         assert_eq!(ids, expected);
         assert!(view.grants.is_empty() && view.receipt.is_none());
+        let steps: Vec<_> = view.proposals.iter().map(|row| row.step.clone()).collect();
+        let expected: Vec<_> = (0..5).map(|index| format!("step-{index}")).collect();
+        assert_eq!(steps, expected);
+        assert!(view.proposals.iter().all(|row| row.approval().is_none()));
+        // An unknown state of the plan is not reported as unlinked or fresh.
+        let [found] = view.evidence.as_slice() else {
+            return Err("one piece of evidence".into());
+        };
+        assert_eq!((found.linked, found.stale), (None, None));
         assert!(view.writable && !view.limited);
         assert_eq!((view.checked_at, view.expires_at), (at(10)?, at(100)?));
         Ok(())

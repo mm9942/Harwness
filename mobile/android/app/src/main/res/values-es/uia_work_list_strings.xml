@@ -81,6 +81,12 @@
     <string name="uia_work_list_executor">Realizado por: %1$s</string>
     <string name="uia_work_list_initiator">Iniciado por: %1$s</string>
     <string name="uia_work_list_purpose">Propósito: %1$s</string>
+    <string name="uia_work_list_purpose_analysis">Análisis</string>
+    <string name="uia_work_list_purpose_review">Revisión</string>
+    <string name="uia_work_list_purpose_verify_artifact">Comprobar una suma de verificación</string>
+    <string name="uia_work_list_purpose_text_review">Comprobación de texto</string>
+    <string name="uia_work_list_parent">Parte de otro trabajo</string>
+    <string name="uia_work_list_parent_open">Abrir el trabajo principal</string>
     <string name="uia_work_list_budget">Presupuesto</string>
     <string name="uia_work_list_usage">Consumo</string>
     <string name="uia_work_list_tokens">Tokens: %1$s</string>

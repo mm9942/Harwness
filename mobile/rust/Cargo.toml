@@ -123,3 +123,8 @@ harw-session-store = { path = "../../harw-session-store" }
 harw-session-ws = { path = "../../harw-session-ws" }
 tempfile = "3.27.0"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+
+# vt100 0.15.2 relies on a wrapping subtraction when the scrollback offset
+# exceeds the screen height.
+[profile.dev.package.vt100]
+overflow-checks = false

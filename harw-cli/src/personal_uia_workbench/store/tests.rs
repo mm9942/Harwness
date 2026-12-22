@@ -195,6 +195,7 @@ fn row(
         reservation: None,
         runs: Vec::new(),
         anchor: None,
+        detached: None,
     })
 }
 
@@ -287,6 +288,8 @@ fn a_full_calendar_drops_only_the_oldest_settled_rows_and_their_grant_references
                 .map(WorkId::try_from_str)
                 .collect::<Result<_, _>>()?,
             key: [7; 32],
+            automation_reminders: false,
+            automation_research: false,
         });
     store.revision = 3;
 

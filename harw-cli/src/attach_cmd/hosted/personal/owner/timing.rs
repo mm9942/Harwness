@@ -17,7 +17,7 @@ pub(in super::super) struct Outreach {
 }
 
 #[derive(Debug, Args)]
-struct Check {
+pub(super) struct Check {
     /// Wert für diese Zeile oder die aktuelle Vorschau.
     #[arg(long)]
     review: String,
@@ -28,14 +28,14 @@ struct Check {
     until: Option<String>,
 }
 
-fn timestamp(value: &str) -> Result<Timestamp, String> {
+pub(super) fn timestamp(value: &str) -> Result<Timestamp, String> {
     value
         .parse()
         .map_err(|_| "Zeitpunkt mit UTC-Versatz in RFC 3339 angeben.".to_owned())
 }
 
 impl Check {
-    fn approved(self) -> Result<(String, Option<(String, Timestamp)>), String> {
+    pub(super) fn approved(self) -> Result<(String, Option<(String, Timestamp)>), String> {
         Ok((
             self.review,
             match (self.confirm, self.until) {

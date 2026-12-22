@@ -1,6 +1,10 @@
 //! Explicit local operator provisioning of the read-only Personal UIA route.
 
+pub(crate) mod access;
 pub(crate) mod device_list;
+mod files;
+mod operations;
+pub(crate) mod remote;
 
 use std::{
     ffi::OsStr,
@@ -162,6 +166,15 @@ impl SetupProvision {
         &self.0.profile_name
     }
 
+    pub(crate) fn record(&self) -> &PersonalUiaRecord {
+        &self.0.record
+    }
+
+    /// Display name of the installed definition.
+    pub(crate) fn display_name(&self) -> &str {
+        &self.0.display_name
+    }
+
     /// Publishes exactly the approved plan. No device grant is created.
     pub(crate) fn apply(&self, approved: &str) -> Result<(), String> {
         if self.confirmation()? != approved {
@@ -173,20 +186,21 @@ impl SetupProvision {
     /// Whether the catalog holds no record of this plan. After a refusal
     /// this separates an untouched store from an interrupted publication.
     pub(crate) fn unrecorded(&self) -> bool {
-        let read = || -> Result<bool, HostError> {
-            let mut directory = self.0.remote.try_clone()?;
-            for name in [STORE, "catalog"] {
-                directory = match open_dir_at(directory.as_fd(), Path::new(name)) {
-                    Ok(next) => next,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-                    Err(error) => return Err(error.into()),
-                };
-            }
-            let catalog = PersonalUiaCatalog::from_directory(directory)?;
-            Ok(catalog.read(&self.0.record.instance)?.is_none())
-        };
-        read().unwrap_or(false)
+        unrecorded(&self.0.remote, &self.0.record.instance).unwrap_or(false)
     }
+}
+
+fn unrecorded(remote: &File, instance: &AssistantInstanceKey) -> Result<bool, HostError> {
+    let mut directory = remote.try_clone()?;
+    for name in [STORE, "catalog"] {
+        directory = match open_dir_at(directory.as_fd(), Path::new(name)) {
+            Ok(next) => next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+    }
+    let catalog = PersonalUiaCatalog::from_directory(directory)?;
+    Ok(catalog.read(instance)?.is_none())
 }
 
 /// One instance of the owner as stored locally.
@@ -213,6 +227,20 @@ fn read_assistants(
     remote: &File,
     member: &VerifiedUserMembership,
 ) -> Result<Vec<LocalAssistant>, HostError> {
+    Ok(read_records(remote, member)?
+        .into_iter()
+        .map(|record| LocalAssistant {
+            instance: record.instance.instance_id.as_str().to_owned(),
+            active: record.is_active(),
+            definition: record.definition,
+        })
+        .collect())
+}
+
+fn read_records(
+    remote: &File,
+    member: &VerifiedUserMembership,
+) -> Result<Vec<PersonalUiaRecord>, HostError> {
     let profile = load_profile(remote)?;
     let mut keys = profile
         .entries()
@@ -226,15 +254,8 @@ fn read_assistants(
     require_private_directory(&state)?;
     let catalog =
         PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
-    keys.map(|key| {
-        let record = catalog.read(key)?.ok_or(HostError::Revoked)?;
-        Ok(LocalAssistant {
-            instance: key.instance_id.as_str().to_owned(),
-            active: record.is_active(),
-            definition: record.definition,
-        })
-    })
-    .collect()
+    keys.map(|key| catalog.read(key)?.ok_or(HostError::Revoked))
+        .collect()
 }
 
 /// The installed UIA definition and its display name, without the AuthHub.

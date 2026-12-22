@@ -112,6 +112,11 @@ impl Enrollment {
             && self.permitted_sources(state)
     }
 
+    /// Device, revision and end, for a listing without contents.
+    pub(super) fn held(&self) -> (&DeviceId, NonZeroU64, Timestamp) {
+        (self.identity.device(), self.revision, self.expires_at)
+    }
+
     fn includes(&self, space: &str) -> bool {
         self.spaces.iter().any(|name| name == space)
     }

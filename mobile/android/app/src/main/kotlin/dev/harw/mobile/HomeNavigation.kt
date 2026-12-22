@@ -36,6 +36,7 @@ internal data class HomeShortcut(
     val cloudState: CloudShortcutState? = null,
     val displayName: String? = null,
     val badge: PersonalUiaBadge? = null,
+    val mode: AssistantMode? = null,
 )
 
 private fun cloudShortcut(action: HomeAction, online: Boolean, supported: Boolean): HomeShortcut {
@@ -56,16 +57,18 @@ internal fun homeShortcuts(
     localAssistant: Boolean = false, canPrepareLocalChat: Boolean = false,
     selectedPersonalUiaName: String? = null,
     selectedPersonalUiaBadge: PersonalUiaBadge? = null,
+    selectedPersonalUiaMode: AssistantMode? = null,
 ): List<HomeShortcut> = buildList {
     // Opens the configured UIA of the phone or the server, even without an enrolled server.
     add(HomeShortcut(
         HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName,
         badge = selectedPersonalUiaBadge.takeIf { selectedPersonalUiaName != null },
+        mode = selectedPersonalUiaMode.takeIf { selectedPersonalUiaName != null },
     ))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) {
         // The library opens the same private room.
-        add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
+        add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant, mode = AssistantMode.PrivateLocal))
         add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
     } else {
         add(cloudShortcut(HomeAction.CloudLibrary, online, cloudLibrary))

@@ -271,7 +271,10 @@ fn bind_request(
 ) -> Result<Request, PortError> {
     let binding = composer.binding();
     let supports_purpose = if matches!(name, PERSONA_DISCLOSURE_SLOT | PERSONA_STANDING_SLOT) {
-        crate::personal_uia_persona::purpose(&message.text) == message.purpose
+        // A directive in the text fixes the purpose. Otherwise the requested one
+        // counts, and the approval stays bound to exactly that purpose.
+        !message.text.starts_with("/persona --purpose=")
+            || crate::personal_uia_persona::checked_purpose(&message.text) == Some(message.purpose)
     } else {
         message.purpose == PersonalTurnPurpose::Converse
     };

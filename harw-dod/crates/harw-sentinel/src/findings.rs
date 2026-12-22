@@ -49,7 +49,13 @@
 //! die alle Einzelläufe mit seiner Signatur gemeinsam haben. Stammt nicht
 //! jeder Befund dieser Signatur aus einem Einzelereignis, bleiben `uid` und
 //! `cgroup_kid` leer; ohne jedes Einzelereignis ist das Subjekt der Digest
-//! der Zusammenfassung. Die Kernel-ID einer Cgroup stammt aus der
+//! der Zusammenfassung. Für `listener-new` zählt dabei je Signatur die Zahl
+//! verschiedener [`ListenerKey`]s statt der Ereignisse: ein Dienst auf IPv4
+//! und IPv6 ist ein Schlüssel und ein Befund aus zwei Ereignissen. Der
+//! Sammelbefund eines Besitzers über seine überzähligen Listener hat keinen
+//! passenden Einzellauf; seine Herkunft ist das, was diese Listener
+//! gemeinsam haben. Wo sich die auslösenden Ereignisse unterscheiden, sagt
+//! es [`FindingOrigin::several_sources`]. Die Kernel-ID einer Cgroup stammt aus der
 //! [`crate::cgroup_resolve::CgroupKids`] des Zyklus, in dem die Sonde sie
 //! geliefert hat.
 //!
@@ -67,7 +73,10 @@
 //! trägt außerdem den Throttle-Stempel, `cgroup_kid`, Art und Härte und
 //! eine [`crate::export::EvidenceCard`] der auslösenden Ereignisse (siehe
 //! `crate::export`, Schema v3). Unterdrückte Wiederholungen erzeugen weder
-//! Record noch Zeile.
+//! Record noch Zeile. Jede Zeile mit passendem Einzelereignis nennt außerdem
+//! ihre Herkunft ([`crate::export::ExportOrigin`]): was **alle** passenden
+//! Ereignisse gemeinsam haben, auch jenseits von [`MAX_TRIGGER_EVENTS`] und
+//! ohne `dispatch`. Sie steht weder im Record noch in einer Logzeile.
 //!
 //! # Journal-Hygiene (PL-100 WP0.6, WP1.6)
 //! Auf `warn` stehen je Regel und Schwere der erste gemeldete Befund und
@@ -227,14 +236,17 @@
 //! meldet nur
 //! — sie bricht bei keiner Befundzahl ab.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use harw_authority::{EgressTarget, NetworkScope};
 use harw_dod_config::ResolvedObservationProfile;
-use harw_dod_rules::rule::RuleContext;
-use harw_dod_rules::{FindingKind, ListenerHistory, RuleConfig, run_rules, run_rules_checked};
+use harw_dod_rules::rule::{Rule, RuleContext};
+use harw_dod_rules::{
+    FindingKind, ListenerHistory, ListenerKey, ListenerNewRule, ListenerOwner, RuleConfig,
+    run_rules, run_rules_checked,
+};
 use harw_dod_sentinel::spool::{MAX_CONTEXT_EVENTS, slice_record_with_trigger_coverage};
 use harw_dod_sentinel::{BufferMark, EvidenceBuffer};
 use harw_dod_signals::{
@@ -245,7 +257,7 @@ use harw_types::ContentDigest;
 use jiff::Timestamp;
 
 use crate::cgroup_resolve::CgroupKids;
-use crate::export::{DispatchOrigin, EvidenceCard, FindingsExporter, LineFields};
+use crate::export::{DispatchOrigin, EvidenceCard, ExportOrigin, FindingsExporter, LineFields};
 use crate::health_export::RingCounters;
 use crate::listener_state::{ListenerHistoryHealth, ListenerState};
 use crate::log_gate::{LogGate, LogStep};
@@ -352,6 +364,10 @@ pub struct FindingOrigin {
     pub cgroup_kid: Option<u64>,
     /// Das grobe Subjekt für den `dedup_key`.
     pub subject: CoarseSubject,
+    /// Ob sich die auslösenden Ereignisse in `uid`, Cgroup oder Subjekt
+    /// unterscheiden. Trennt „mehrere Quellen" von „Quelle unbekannt"; geht
+    /// nicht in den `dedup_key` ein.
+    pub several_sources: bool,
 }
 
 impl FindingOrigin {
@@ -373,6 +389,7 @@ impl FindingOrigin {
             uid: actor.map(|actor| actor.uid),
             cgroup_kid,
             subject: CoarseSubject::of_event(event),
+            several_sources: false,
         }
     }
 
@@ -382,20 +399,26 @@ impl FindingOrigin {
             uid: None,
             cgroup_kid: None,
             subject: CoarseSubject::of_summary(summary),
+            several_sources: false,
         }
     }
 
     /// Behält nur, was `self` und `other` gemeinsam haben; ein
-    /// abweichendes Subjekt fällt auf den Digest von `summary` zurück.
+    /// abweichendes Subjekt fällt auf den Digest von `summary` zurück. Jede
+    /// Abweichung setzt `several_sources` dauerhaft.
     fn merge(&mut self, other: &Self, summary: &str) {
+        self.several_sources |= other.several_sources;
         if self.uid != other.uid {
             self.uid = None;
+            self.several_sources = true;
         }
         if self.cgroup_kid != other.cgroup_kid {
             self.cgroup_kid = None;
+            self.several_sources = true;
         }
         if self.subject != other.subject {
             self.subject = CoarseSubject::of_summary(summary);
+            self.several_sources = true;
         }
     }
 
@@ -1153,6 +1176,7 @@ fn report_findings_with_coverage(
             origin,
             triggers,
             complete,
+            facts,
         },
     ) in findings.iter().zip(&scopes).zip(&provenance)
     {
@@ -1216,6 +1240,7 @@ fn report_findings_with_coverage(
             scope = ?finding_scope.as_deref(),
             uid = ?origin.uid,
             cgroup_kid = ?origin.cgroup_kid,
+            several_sources = origin.several_sources,
             "security rule finding detail"
         );
         let trigger_events: Vec<&SecurityEvent> = triggers
@@ -1244,12 +1269,16 @@ fn report_findings_with_coverage(
             let dispatch = complete
                 .then(|| DispatchOrigin::from_events(&trigger_events))
                 .flatten();
+            let origin_facts = facts
+                .clone()
+                .map(|facts| facts.with_several_sources(origin.several_sources));
             let fields = LineFields {
                 scope: finding_scope.as_deref(),
                 cgroup_kid: origin.cgroup_kid,
                 record_digest,
                 evidence_card: card.as_ref(),
                 dispatch: dispatch.as_ref(),
+                origin: origin_facts.as_ref(),
                 ..LineFields::of(finding, stamp)
             };
             if attested {
@@ -1391,6 +1420,96 @@ struct Provenance {
     triggers: Vec<usize>,
     /// Whether this bounded trigger list covers the whole unambiguous set.
     complete: bool,
+    /// What ALL matching events share for the exported `origin`, also beyond
+    /// [`MAX_TRIGGER_EVENTS`]; `None` without a matching event.
+    facts: Option<ExportOrigin>,
+}
+
+impl Provenance {
+    /// What one triggering event contributes.
+    fn of_event(origin: &FindingOrigin, facts: &ExportOrigin, index: usize) -> Self {
+        Self {
+            origin: origin.clone(),
+            triggers: vec![index],
+            complete: true,
+            facts: Some(facts.clone()),
+        }
+    }
+
+    /// Merges a further triggering event at delta `index`. Beyond
+    /// [`MAX_TRIGGER_EVENTS`] it only counts into the origin and the facts,
+    /// and the set is no longer complete.
+    fn add_event(
+        &mut self,
+        origin: &FindingOrigin,
+        facts: &ExportOrigin,
+        index: usize,
+        summary: &str,
+    ) {
+        self.origin.merge(origin, summary);
+        if let Some(shared) = self.facts.as_mut() {
+            shared.merge(facts);
+        }
+        if self.triggers.last() == Some(&index) {
+            return;
+        }
+        if self.triggers.len() < MAX_TRIGGER_EVENTS {
+            self.triggers.push(index);
+        } else {
+            self.complete = false;
+        }
+    }
+}
+
+/// The single-event matches of one signature.
+struct Matches {
+    /// How often the full run is expected to produce the signature: every
+    /// matching event, for listeners every distinct key.
+    count: usize,
+    /// The listener keys already counted.
+    listeners: BTreeSet<ListenerKey>,
+    /// What the matching events share.
+    provenance: Provenance,
+}
+
+/// Splits the new listeners of one owner the way [`ListenerNewRule`] does.
+#[derive(Default)]
+struct OwnerListeners {
+    /// The first [`ListenerNewRule::MAX_FINDINGS_PER_OWNER`] distinct keys;
+    /// each has its own finding.
+    individual: BTreeSet<ListenerKey>,
+    /// The events of every later key, behind the owner's collective finding.
+    collective: Option<Provenance>,
+}
+
+impl OwnerListeners {
+    /// Records the new listener `key` seen at delta `index`.
+    fn add(
+        &mut self,
+        key: ListenerKey,
+        origin: &FindingOrigin,
+        facts: &ExportOrigin,
+        index: usize,
+    ) {
+        if self.individual.contains(&key) {
+            return;
+        }
+        if self.individual.len() < ListenerNewRule::MAX_FINDINGS_PER_OWNER {
+            self.individual.insert(key);
+            return;
+        }
+        match self.collective.as_mut() {
+            Some(pooled) => {
+                pooled.add_event(
+                    origin,
+                    facts,
+                    index,
+                    &ListenerNewRule::collective_summary(key.owner),
+                );
+            }
+            None => self.collective = Some(Provenance::of_event(origin, facts, index)),
+        }
+    }
 }
 
 /// Derives the [`Provenance`] of each finding (see the module
@@ -1405,9 +1524,17 @@ struct Provenance {
 /// A finding of the full run takes the pooled origin and triggers of its
 /// signature; when the full run produces that signature more often or less
 /// often than the single-event runs do (a sample finding, or a rule
-/// combining several events), its `uid` and `cgroup_kid` stay empty.
-/// Without any single-event match the subject is the digest of the summary
-/// and there are no triggering events.
+/// combining several events), its `uid` and `cgroup_kid` stay empty. The
+/// facts of the exported `origin` are pooled the same way over every matching
+/// event and withheld when the full run has findings beyond those events.
+/// Listener events count once per distinct [`ListenerKey`], as the rule
+/// reports them; all of them are still triggering events.
+///
+/// The collective `listener-new` finding of an owner matches no single
+/// event. It takes the pooled origin and triggers of the events the rule
+/// folded into it, and keeps the digest of its summary as subject. Any other
+/// finding without a single-event match has that subject too, and no
+/// triggering events.
 ///
 /// # Returns
 /// One entry per element of `findings`, in the same order.
@@ -1418,7 +1545,9 @@ fn attribute_provenance(
     inputs: RuleInputs<'_>,
     cgroup_kids: &CgroupKids,
 ) -> Vec<Provenance> {
-    let mut pool: BTreeMap<FindingSignature, (usize, Provenance)> = BTreeMap::new();
+    let listener_rule = ListenerNewRule.id();
+    let mut pool: BTreeMap<FindingSignature, Matches> = BTreeMap::new();
+    let mut owners: BTreeMap<ListenerOwner, OwnerListeners> = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         let ctx = inputs.context(now, &[], std::slice::from_ref(event));
         let raws = run_rules(&ctx);
@@ -1426,33 +1555,49 @@ fn attribute_provenance(
             continue;
         }
         let origin = FindingOrigin::of_event(event, cgroup_kids);
+        let facts = ExportOrigin::of_event(event);
+        // The same key the rule and the learning step derive.
+        let listener = ListenerKey::from_event(event, inputs.rule_config);
+        if let Some(key) = listener
+            && raws.iter().any(|raw| raw.rule_id() == listener_rule)
+        {
+            owners
+                .entry(key.owner)
+                .or_default()
+                .add(key, &origin, &facts, index);
+        }
         for raw in &raws {
             match pool.entry(signature_of!(raw)) {
                 Entry::Occupied(mut slot) => {
-                    let (count, pooled) = slot.get_mut();
-                    *count = count.saturating_add(1);
-                    pooled.origin.merge(&origin, raw.summary());
-                    if pooled.triggers.last() != Some(&index) {
-                        if pooled.triggers.len() < MAX_TRIGGER_EVENTS {
-                            pooled.triggers.push(index);
-                        } else {
-                            pooled.complete = false;
-                        }
+                    let matches = slot.get_mut();
+                    if listener.is_none_or(|key| matches.listeners.insert(key)) {
+                        matches.count = matches.count.saturating_add(1);
                     }
+                    matches
+                        .provenance
+                        .add_event(&origin, &facts, index, raw.summary());
                 }
                 Entry::Vacant(slot) => {
-                    slot.insert((
-                        1,
-                        Provenance {
-                            origin: origin.clone(),
-                            triggers: vec![index],
-                            complete: true,
-                        },
-                    ));
+                    slot.insert(Matches {
+                        count: 1,
+                        listeners: listener.into_iter().collect(),
+                        provenance: Provenance::of_event(&origin, &facts, index),
+                    });
                 }
             }
         }
     }
+    // The members were compared by their own subjects; the finding itself is
+    // about the owner, so its subject is the digest of its summary.
+    let collectives: BTreeMap<String, Provenance> = owners
+        .into_iter()
+        .filter_map(|(owner, listeners)| {
+            let mut provenance = listeners.collective?;
+            let summary = ListenerNewRule::collective_summary(owner);
+            provenance.origin.subject = CoarseSubject::of_summary(&summary);
+            Some((summary, provenance))
+        })
+        .collect();
 
     let signatures: Vec<FindingSignature> = findings
         .iter()
@@ -1467,20 +1612,31 @@ fn attribute_provenance(
         .iter()
         .zip(findings)
         .map(|(signature, finding)| match pool.get(signature) {
-            Some((count, pooled)) => {
-                let mut provenance = pooled.clone();
-                if in_full_run.get(signature) != Some(count) {
+            Some(matches) => {
+                let mut provenance = matches.provenance.clone();
+                let in_full_run = in_full_run.get(signature).copied().unwrap_or(0);
+                if in_full_run != matches.count {
                     provenance.origin.uid = None;
                     provenance.origin.cgroup_kid = None;
                     provenance.complete = false;
                 }
+                // Some of these findings have a source outside the matching
+                // events; with fewer findings the shared facts stay true.
+                if in_full_run > matches.count {
+                    provenance.facts = None;
+                }
                 provenance
             }
-            None => Provenance {
-                origin: FindingOrigin::unattributed(finding.summary()),
-                triggers: Vec::new(),
-                complete: false,
-            },
+            None => collectives
+                .get(finding.summary())
+                .filter(|_| finding.rule_id() == listener_rule)
+                .cloned()
+                .unwrap_or_else(|| Provenance {
+                    origin: FindingOrigin::unattributed(finding.summary()),
+                    triggers: Vec::new(),
+                    complete: false,
+                    facts: None,
+                }),
         })
         .collect()
 }
@@ -1658,6 +1814,48 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(line).map_err(ctx("decode export"))?;
             assert_eq!(row["schema_version"], 3);
             assert!(row.get("dispatch").is_none());
+            // Ereignis 65 stammt von einem anderen Sensor.
+            assert!(row["origin"].get("sensor").is_none());
+            assert_eq!(row["origin"]["several_sources"], true);
+        }
+        Ok(())
+    }
+
+    /// Mehr Auslöser, als gemerkt werden: keine Dispatch-Zuordnung, aber der
+    /// gemeinsame Sensor steht in der Zeile.
+    #[test]
+    fn a_truncated_trigger_set_from_one_sensor_still_names_the_sensor() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(path.clone(), host);
+        let events = vec![structure_drift_event(); MAX_TRIGGER_EVENTS + 1];
+        let evidence = SecurityEvidence::capture(vec![], events, Timestamp::UNIX_EPOCH)
+            .map_err(ctx("capture trigger set"))?;
+        let reported = report_findings(
+            &harw_observe::NullSink,
+            &evidence,
+            &[],
+            Timestamp::UNIX_EPOCH,
+            RuleInputs::scope_only(&NetworkScope::empty()),
+            &CgroupKids::default(),
+            None,
+            ReportOutputs {
+                exporter: Some(&mut exporter),
+                ..ReportOutputs::default()
+            },
+        );
+        assert_eq!(reported, MAX_TRIGGER_EVENTS + 1);
+        let contents = std::fs::read_to_string(path).map_err(ctx("read export"))?;
+        assert_eq!(contents.lines().count(), reported);
+        for line in contents.lines() {
+            let row =
+                serde_json::from_str::<serde_json::Value>(line).map_err(ctx("decode export"))?;
+            assert!(row.get("dispatch").is_none());
+            assert_eq!(
+                row["origin"],
+                serde_json::json!({"sensor": "workspace-drift-0"})
+            );
         }
         Ok(())
     }
@@ -2357,6 +2555,7 @@ mod tests {
             uid: None,
             cgroup_kid: None,
             subject: CoarseSubject::of_event(first_event),
+            several_sources: true,
         };
         assert_eq!(origins, vec![expected.clone(), expected]);
         Ok(())
@@ -2379,6 +2578,7 @@ mod tests {
                 uid: None,
                 cgroup_kid: None,
                 subject: CoarseSubject::of_summary(finding.summary()),
+                several_sources: false,
             }]
         );
         Ok(())
@@ -2597,7 +2797,10 @@ mod tests {
             sensor: SensorId::from_str("listener-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -3147,6 +3350,303 @@ mod tests {
         let first = provenance.first().ok_or(TestError::Missing("provenance"))?;
         assert_eq!(first.triggers, vec![1]);
         assert_eq!(first.origin.uid, Some(1000));
+        Ok(())
+    }
+
+    /// Ein Listener mit Endpunkt und auflösbarem Benutzer.
+    fn bound_listener(port: u16, address: &str, uid: u32) -> TestResult<SecurityEvent> {
+        Ok(SecurityEvent {
+            actor: Some(harw_dod_signals::Actor {
+                uid,
+                auid: None,
+                cgroup: None,
+                process: None,
+            }),
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: Some(harw_dod_signals::ListenerEndpoint {
+                    protocol: harw_dod_signals::ListenerTransport::Tcp,
+                    address: address.parse().map_err(ctx("test address"))?,
+                    socket_uid: uid,
+                    owner: harw_dod_signals::ListenerOwner::Resolved,
+                }),
+            },
+            ..listener_event(port)
+        })
+    }
+
+    /// Zusammenfassung und Herkunft je Befund über `events`, ausgewertet mit
+    /// einer vorbereiteten, leeren Historie.
+    fn listener_provenance(
+        events: &[SecurityEvent],
+        kids: &CgroupKids,
+    ) -> TestResult<Vec<(String, Provenance)>> {
+        let mut history = ListenerHistory::new();
+        history.observe(&[], Timestamp::UNIX_EPOCH);
+        let scope = NetworkScope::empty();
+        let inputs = RuleInputs {
+            listener_history: Some(&history),
+            ..RuleInputs::scope_only(&scope)
+        };
+        let findings = run_rules_checked(&inputs.context(Timestamp::UNIX_EPOCH, &[], events));
+        let provenance =
+            attribute_provenance(&findings, events, Timestamp::UNIX_EPOCH, inputs, kids);
+        assert_eq!(findings.len(), provenance.len());
+        Ok(findings
+            .iter()
+            .map(|finding| finding.summary().to_owned())
+            .zip(provenance)
+            .collect())
+    }
+
+    /// Ein Dienst auf IPv4 und IPv6 ist ein Befund aus zwei Ereignissen; er
+    /// behält Benutzer, Auslöser und Sensorherkunft im Export.
+    #[test]
+    fn test_ipv4_and_ipv6_listener_is_one_finding_with_its_origin() -> TestResult {
+        let events = vec![
+            bound_listener(8080, "0.0.0.0", 1000)?,
+            bound_listener(8080, "::", 1000)?,
+        ];
+        let found = listener_provenance(&events, &CgroupKids::default())?;
+        assert_eq!(found.len(), 1);
+        let (_, provenance) = found.first().ok_or(TestError::Missing("provenance"))?;
+        assert_eq!(provenance.triggers, vec![0, 1]);
+        assert!(provenance.complete);
+        assert_eq!(provenance.origin.uid, Some(1000));
+        assert!(!provenance.origin.several_sources);
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(path.clone(), host);
+        let mut rules = listener_cycle();
+        let mut buffer = EvidenceBuffer::new(16, 16);
+        assert_eq!(
+            rules.evaluate(
+                &buffer,
+                &harw_observe::NullSink,
+                at(0)?,
+                &CgroupKids::default(),
+                Some(&mut exporter),
+            ),
+            0,
+            "the learning cycle"
+        );
+        for event in events {
+            buffer.push_event(event);
+        }
+        assert_eq!(
+            rules.evaluate(
+                &buffer,
+                &harw_observe::NullSink,
+                at(5)?,
+                &CgroupKids::default(),
+                Some(&mut exporter),
+            ),
+            1
+        );
+        let line = only_line(&path)?;
+        assert_eq!(line["rule_id"], "listener-new");
+        assert_eq!(line["dispatch"]["sensor"], "listener-0");
+        assert_eq!(line["dispatch"]["uid"], 1000);
+        assert_eq!(
+            line["origin"],
+            serde_json::json!({
+                "sensor": "listener-0",
+                "listener": {
+                    "protocol": "tcp",
+                    "address": "::",
+                    "port": 8080,
+                    "socket_uid": 1000,
+                    "owner": "resolved"
+                }
+            }),
+            "one service on every address is one source"
+        );
+        Ok(())
+    }
+
+    /// Hat der volle Lauf mehr Befunde einer Signatur, als Einzelereignisse
+    /// sie erklären, stammt mindestens einer anderswoher.
+    #[test]
+    fn origin_facts_need_a_matching_event_for_every_finding() -> TestResult {
+        let events = [drift_in(None, "same"), drift_in(None, "same")];
+        let findings = checked_findings(&events)?;
+        let facts_over = |events: &[SecurityEvent],
+                          findings: &[harw_dod_rules::Finding<harw_dod_rules::RuleChecked>]|
+         -> Vec<bool> {
+            attribute_provenance(
+                findings,
+                events,
+                Timestamp::UNIX_EPOCH,
+                RuleInputs::scope_only(&NetworkScope::empty()),
+                &CgroupKids::default(),
+            )
+            .into_iter()
+            .map(|provenance| provenance.facts.is_some())
+            .collect()
+        };
+        assert_eq!(facts_over(&events, &findings), [true, true]);
+        assert_eq!(facts_over(&events[..1], &findings), [false, false]);
+        assert_eq!(facts_over(&events, &findings[..1]), [true]);
+        assert_eq!(facts_over(&[], &findings), [false, false]);
+        Ok(())
+    }
+
+    /// Adresse und Programm eines Listeners stehen in der Exportzeile, aber
+    /// auf keiner Stufe im Journal.
+    #[test]
+    fn origin_values_reach_the_export_but_no_log_level() -> TestResult {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(path.clone(), host);
+        let mut event = bound_listener(8080, "198.51.100.77", 1000)?;
+        if let Some(actor) = event.actor.as_mut() {
+            actor.process = Some(harw_dod_signals::ProcessContext {
+                pid: 4_711,
+                ppid: None,
+                comm: Some("zebra-daemon".to_owned()),
+                euid: None,
+                start_boottime_ns: None,
+            });
+        }
+        let (learned, now) = (at(0)?, at(5)?);
+        let mut rules = listener_cycle();
+        let mut buffer = EvidenceBuffer::new(16, 16);
+        let reported = tracing::subscriber::with_default(subscriber, || {
+            let kids = CgroupKids::default();
+            let sink = harw_observe::NullSink;
+            rules.evaluate(&buffer, &sink, learned, &kids, Some(&mut exporter));
+            buffer.push_event(event);
+            rules.evaluate(&buffer, &sink, now, &kids, Some(&mut exporter))
+        });
+        assert_eq!(reported, 1);
+
+        let line = only_line(&path)?;
+        assert_eq!(line["origin"]["listener"]["address"], "198.51.100.77");
+        assert_eq!(line["origin"]["process"]["name"], "zebra-daemon");
+        let text = captured.text()?;
+        assert!(text.contains("security rule finding detail"), "{text}");
+        for leaked in ["198.51.100.77", "zebra-daemon"] {
+            assert!(!text.contains(leaked), "{leaked} reached the log: {text}");
+        }
+        Ok(())
+    }
+
+    /// Derselbe Port und Benutzer aus zwei Cgroups: der Benutzer steht fest,
+    /// die Cgroup nicht.
+    #[test]
+    fn test_one_listener_from_two_cgroups_keeps_only_the_shared_uid() -> TestResult {
+        let mut kids = CgroupKids::default();
+        let mut events = Vec::new();
+        for (path, kid, address) in [
+            ("/sys/fs/cgroup/a.scope", 41, "0.0.0.0"),
+            ("/sys/fs/cgroup/b.scope", 42, "::"),
+        ] {
+            kids.record(path, kid);
+            let mut event = bound_listener(8080, address, 1000)?;
+            if let Some(actor) = event.actor.as_mut() {
+                actor.cgroup = Some(harw_types::CgroupId::from_str(path));
+            }
+            events.push(event);
+        }
+        let found = listener_provenance(&events, &kids)?;
+        assert_eq!(found.len(), 1);
+        let (_, provenance) = found.first().ok_or(TestError::Missing("provenance"))?;
+        assert_eq!(provenance.origin.uid, Some(1000));
+        assert_eq!(provenance.origin.cgroup_kid, None);
+        assert!(provenance.origin.several_sources);
+        Ok(())
+    }
+
+    #[test]
+    fn test_two_different_listeners_keep_their_own_origin() -> TestResult {
+        let events = [
+            bound_listener(8080, "0.0.0.0", 1000)?,
+            bound_listener(8080, "127.0.0.1", 1001)?,
+        ];
+        let found = listener_provenance(&events, &CgroupKids::default())?;
+        let origins: Vec<(Option<u32>, Vec<usize>, bool)> = found
+            .into_iter()
+            .map(|(_, provenance)| {
+                (
+                    provenance.origin.uid,
+                    provenance.triggers,
+                    provenance.origin.several_sources,
+                )
+            })
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                (Some(1000), vec![0], false),
+                (Some(1001), vec![1], false)
+            ]
+        );
+        Ok(())
+    }
+
+    /// Der Sammelbefund behält, was seine Mitglieder gemeinsam haben. Die
+    /// ersten 32 Listener gehören nicht zu ihm, auch nicht ihre
+    /// Wiederholungen; über [`MAX_TRIGGER_EVENTS`] ist er nicht vollständig.
+    #[test]
+    fn test_collective_listener_finding_keeps_the_shared_origin() -> TestResult {
+        let individual = ListenerNewRule::MAX_FINDINGS_PER_OWNER;
+        let burst = |extra: usize| -> TestResult<Vec<SecurityEvent>> {
+            let mut events = Vec::new();
+            for port in (2_000_u16..).take(individual.saturating_add(extra)) {
+                events.push(bound_listener(port, "0.0.0.0", 1000)?);
+            }
+            events.push(bound_listener(2_000, "::", 1000)?);
+            Ok(events)
+        };
+        let collective = |events: &[SecurityEvent]| -> TestResult<Provenance> {
+            let summary = ListenerNewRule::collective_summary(ListenerOwner::Uid(1000));
+            listener_provenance(events, &CgroupKids::default())?
+                .into_iter()
+                .find(|(text, _)| *text == summary)
+                .map(|(_, provenance)| provenance)
+                .ok_or(TestError::Missing("collective finding"))
+        };
+        let subject = CoarseSubject::of_summary(&ListenerNewRule::collective_summary(
+            ListenerOwner::Uid(1000),
+        ));
+
+        // Ein einziger überzähliger Port auf IPv4 und IPv6 ist eine Quelle.
+        let mut events = burst(1)?;
+        events.push(bound_listener(2_032, "::", 1000)?);
+        let one = collective(&events)?;
+        assert_eq!(one.triggers, vec![32, 34]);
+        assert!(one.complete);
+        assert_eq!(
+            one.origin,
+            FindingOrigin {
+                uid: Some(1000),
+                cgroup_kid: None,
+                subject: subject.clone(),
+                several_sources: false,
+            }
+        );
+
+        let several = collective(&burst(3)?)?;
+        assert_eq!(several.triggers, vec![32, 33, 34]);
+        assert!(several.complete);
+        assert_eq!(several.origin.uid, Some(1000));
+        assert_eq!(several.origin.subject, subject);
+        assert!(several.origin.several_sources);
+
+        let truncated = collective(&burst(MAX_TRIGGER_EVENTS + 1)?)?;
+        assert_eq!(truncated.triggers.len(), MAX_TRIGGER_EVENTS);
+        assert!(!truncated.complete);
+        assert_eq!(truncated.origin.uid, Some(1000));
         Ok(())
     }
 

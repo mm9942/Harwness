@@ -22,6 +22,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -63,6 +64,7 @@ import uniffi.harw_mobile_ffi.MobileUiaModelAccess
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.MobileFleetHubWorker
+import uniffi.harw_mobile_ffi.MobileInterruptOutcome
 import uniffi.harw_mobile_ffi.MobileOwnerStatus
 import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.MobileSession
@@ -210,6 +212,8 @@ internal data class WorkspaceState(
     val sessions: List<MobileSession> = emptyList(),
     val sessionsLoaded: Boolean = false,
     val sessionSummariesGeneration: Long? = null,
+    /** Which request of this connection returned [sessions]; later requests have higher numbers. */
+    val sessionSummariesRequest: Long = 0L,
     val listError: String? = null,
     val creating: Boolean = false,
     val generation: Long? = null,
@@ -273,6 +277,7 @@ internal data class WorkspaceState(
         sessions = emptyList(),
         sessionsLoaded = false,
         sessionSummariesGeneration = null,
+        sessionSummariesRequest = 0L,
         listError = null,
         projectsSupported = false,
         projects = emptyList(),
@@ -371,6 +376,8 @@ internal data class WindowState(
     val holder: MobileHolder? = null,
     val answerReloadPending: Boolean = false,
     val preserveAnswerWhileReloading: Boolean = false,
+    /** The turn whose stop was requested; it runs on until the host reports its end. */
+    val stoppingTurnId: String? = null,
 )
 
 internal fun WindowState.withCurrentAttachment(
@@ -396,7 +403,20 @@ internal fun WindowState.withCurrentAttachment(
         // A current read cannot be accepted until that detach has finished.
         answerReloadPending = false,
         preserveAnswerWhileReloading = keepStale,
+        stoppingTurnId = stoppingTurnId?.takeIf { it == shown.runningTurnId },
     )
+}
+
+/** Only an accepted stop waits for the end of the turn; every other answer frees the button. */
+internal fun WindowState.afterStop(turnId: String, accepted: Boolean, error: String?): WindowState =
+    if (accepted || stoppingTurnId != turnId) this
+    else copy(stoppingTurnId = null, error = error ?: this.error)
+
+@StringRes
+internal fun stopNotice(outcome: MobileInterruptOutcome): Int? = when (outcome) {
+    MobileInterruptOutcome.ACCEPTED, MobileInterruptOutcome.ALREADY_FINISHED -> null
+    MobileInterruptOutcome.NOT_ACTIVE -> R.string.follow_up_stop_not_active
+    MobileInterruptOutcome.REFUSED -> R.string.follow_up_stop_refused
 }
 
 /** Main-thread tickets for native attachment reads; reload invalidates only its own session. */
@@ -507,7 +527,12 @@ internal sealed interface DraftResult {
     data object Accepted : DraftResult
     /** Exact host-issued future canonical item identity; queue admission by itself is not a commit. */
     data class ExactAccepted(val replacementItemId: String) : DraftResult
-    data class Rejected(val error: String, val ambiguous: Boolean = false) : DraftResult
+    data class Rejected(
+        val error: String,
+        val ambiguous: Boolean = false,
+        /** Never queued, and the reason can pass by itself. */
+        val retryable: Boolean = false,
+    ) : DraftResult
 }
 
 /** Process owner. Public commands and state transitions run on Main; storage and UniFFI calls run on IO. */
@@ -653,10 +678,16 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val gate = SessionActionGate()
     private val observers = mutableMapOf<String, Int>()
     private val opened = mutableSetOf<String>()
+    /** Generation in which the reader of a chat was last opened. */
+    private val readers = mutableMapOf<String, Long>()
+    private val openedAt = mutableMapOf<String, Long>()
     private val detachJobs = mutableMapOf<String, Job>()
     private val detaching = mutableSetOf<String>()
     private val attachmentReadEpochs = AttachmentReadEpochs()
     private val events = CoreEvents()
+    /** Never reset, so an old list can not look newer than an accepted message. */
+    private var summaryRequests = 0L
+    val followUps: FollowUps = FollowUps(scope, FollowUpLink())
 
     init {
         if (localBackend) {
@@ -1135,6 +1166,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         // A callback that already captured the old core can only reach that
         // disconnected source. The Fleet role may still hold it during JNI
         // startup, so let its last reference close it after native cleanup.
+        if (!localBackend) endpointAccess.standing.detach().join()
         val retired = coreLock.withLock { core.also { core = null } }
         withContext(Dispatchers.IO) { retired?.clearListener() }
     }
@@ -1828,6 +1860,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         // A reload never races a pending first open for this session.
         attachmentReadEpochs.invalidate(sessionId)
         opened.remove(sessionId)
+        readers.remove(sessionId)
+        openedAt.remove(sessionId)
         change {
             it.copy(windows = it.windows + (sessionId to previous.copy(
                 snapshot = previous.snapshot.copy(planUpdates = emptyList()),
@@ -1860,6 +1894,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private fun detachSession(sessionId: String) {
+        readers.remove(sessionId)
+        openedAt.remove(sessionId)
         if (!opened.remove(sessionId) || !detaching.add(sessionId)) return
         val native = core
         val generation = gate.generation
@@ -1877,15 +1913,27 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    /** The system can end a reader in the background without a new connection. */
+    fun recheckReaders() {
+        readers.clear()
+        events.statusChanged()
+    }
+
     fun refreshSessions() {
         val generation = gate.generation ?: return
         val native = core ?: return
         if (refreshJob?.isActive == true) return
+        val request = ++summaryRequests
         refreshJob = scope.launch {
             try {
                 val sessions = withContext(Dispatchers.IO) { native.listSessions() }
                 if (generation == gate.generation) {
-                    change { it.copy(sessions = sessions, sessionsLoaded = true, sessionSummariesGeneration = generation, listError = null) }
+                    change {
+                        it.copy(
+                            sessions = sessions, sessionsLoaded = true, sessionSummariesGeneration = generation,
+                            sessionSummariesRequest = request, listError = null,
+                        )
+                    }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -2535,9 +2583,21 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    /** The waiting messages of an archived session. A failure must not hide the successful archive. */
+    private suspend fun forgetFollowUps(key: FollowUpKey?) {
+        if (key == null) return
+        try {
+            withContext(Dispatchers.Main.immediate) { followUps.forget(key) }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+        }
+    }
+
     fun archiveSession(sessionId: String) {
+        val followUpKey = FollowUpKey.of(ChatFileSlot(ChatFileOwner.of(state.value), sessionId))
         projectMutation(statusText(R.string.connection_status_label_archive)) { native, link ->
             native.archiveSessionOnLink(sessionId, true, link)
+            forgetFollowUps(followUpKey)
             ProjectChange.Remove(sessionId)
         }
     }
@@ -2881,6 +2941,15 @@ internal class HarwConnection(private val context: Context, private val localBac
         val entry = personalUiaSelections.value.selected ?: return null
         if (!watch.current(this) || !personalUiaActivityCurrent(watch.source, entry)) return null
         return native.readPersonalUiaAlert(watch.source.profile, entry.reference).takeIf {
+            native === core && watch.current(this) && personalUiaActivityCurrent(watch.source, entry)
+        }
+    }
+
+    suspend fun readPersonalUiaNoticeAlert(watch: PersonalUiaAlertWatch): uniffi.harw_mobile_ffi.MobilePersonalUiaNoticeAlert? {
+        val native = core ?: return null
+        val entry = personalUiaSelections.value.selected ?: return null
+        if (!watch.current(this) || !personalUiaActivityCurrent(watch.source, entry)) return null
+        return native.readPersonalUiaNoticeAlert(watch.source.profile, entry.reference).takeIf {
             native === core && watch.current(this) && personalUiaActivityCurrent(watch.source, entry)
         }
     }
@@ -3251,6 +3320,22 @@ internal class HarwConnection(private val context: Context, private val localBac
         return models
     }
 
+    suspend fun cloudAssistantCancelSupported(target: CloudAssistantTarget): Boolean {
+        val native = core ?: return false
+        if (!cloudAssistantSelected(target.profile, target.generation)) return false
+        val supported = withContext(Dispatchers.IO) { native.cloudAssistantCancelSupported(target.access) }
+        return supported && core === native && cloudAssistantSelected(target.profile, target.generation)
+    }
+
+    /** `true`: the host found and stopped this reply. A lost answer is [MobileException.Ambiguous]. */
+    suspend fun cloudAssistantCancel(target: CloudAssistantTarget, clientMessageId: String, shared: Boolean): Boolean {
+        val native = core ?: throw MobileException.Disconnected()
+        if (!cloudAssistantSelected(target.profile, target.generation)) throw MobileException.Disconnected()
+        val stopped = withContext(Dispatchers.IO) { native.cloudAssistantCancel(target.access, clientMessageId, shared) }
+        if (core !== native || !cloudAssistantSelected(target.profile, target.generation)) throw MobileException.Disconnected()
+        return stopped
+    }
+
     /** Explicit specialist RPC only. Never falls through to the normal session composer. */
     suspend fun cloudAssistantCall(
         target: CloudAssistantTarget,
@@ -3377,10 +3462,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (change is AssistantSessionChange.AssignProject &&
             change.destination !in assistantProjectChoices(before, target.generation)
         ) throw MobileException.Denied("Project selection changed")
+        val followUpKey = FollowUpKey.of(ChatFileSlot(ChatFileOwner.of(before), change.id))
         withContext(Dispatchers.IO) {
             when (change) {
                 is AssistantSessionChange.Rename -> native.cloudAssistantRenameSession(target.access, change.id, change.title)
-                is AssistantSessionChange.Archive -> native.cloudAssistantArchiveSession(target.access, change.id)
+                is AssistantSessionChange.Archive -> {
+                    native.cloudAssistantArchiveSession(target.access, change.id)
+                    forgetFollowUps(followUpKey)
+                }
                 is AssistantSessionChange.AssignProject ->
                     native.cloudAssistantAssignExistingProject(target.access, change.id, change.destination.key)
             }
@@ -3909,7 +3998,13 @@ internal class HarwConnection(private val context: Context, private val localBac
         result: (DraftResult) -> Unit,
     ): Boolean =
         runAction(sessionId, generation, SessionActionKind.Send, failure = { error ->
-            result(DraftResult.Rejected(error.displayMessage(), error is MobileException.Ambiguous))
+            result(DraftResult.Rejected(
+                error.displayMessage(),
+                // After these the host may have the message all the same.
+                ambiguous = error is MobileException.Ambiguous || error is MobileException.Revoked ||
+                    error is MobileException.Internal,
+                retryable = error is MobileException.Disconnected,
+            ))
         }) { native ->
             val receipt = if (files.isNotEmpty()) {
                 val slot = requireNotNull(fileSlot)
@@ -3955,12 +4050,36 @@ internal class HarwConnection(private val context: Context, private val localBac
                 SubmitOutcome.ACCEPTED -> receipt.replacementItemId
                     ?.takeIf { attempt.rewindBefore != null && isDurableRewriteItemId(it) }
                     ?.let { DraftResult.ExactAccepted(it) } ?: DraftResult.Accepted
-                SubmitOutcome.STALE -> DraftResult.Rejected(statusText(R.string.connection_status_draft_stale))
-                SubmitOutcome.QUEUE_FULL -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_queue_full))
+                SubmitOutcome.STALE -> DraftResult.Rejected(statusText(R.string.connection_status_draft_stale), retryable = true)
+                SubmitOutcome.QUEUE_FULL -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_queue_full), retryable = true)
                 SubmitOutcome.DENIED -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_denied))
-                SubmitOutcome.BUSY -> DraftResult.Rejected(busyDraftMessage(receipt.detail, statusText(R.string.connection_status_session_busy)))
+                SubmitOutcome.BUSY -> DraftResult.Rejected(busyDraftMessage(receipt.detail, statusText(R.string.connection_status_session_busy)), retryable = true)
                 SubmitOutcome.IN_FLIGHT -> DraftResult.Rejected(receipt.detail ?: statusText(R.string.connection_status_draft_in_flight), ambiguous = true)
             }
+            if (receipt.outcome == SubmitOutcome.ACCEPTED) followUps.accepted(sessionId)
+            result(outcome)
+        }
+
+    /**
+     * Asks about a message whose delivery is unknown, with its original head. Only an acceptance is an
+     * answer; everything else leaves the delivery unknown.
+     */
+    fun recheck(
+        sessionId: String, generation: Long, attempt: DraftAttempt, result: (DraftResult) -> Unit,
+    ): Boolean =
+        runAction(sessionId, generation, SessionActionKind.Send, failure = { error ->
+            result(DraftResult.Rejected(error.displayMessage(), ambiguous = true))
+        }) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                native.recheckSubmit(sessionId, attempt.text, attempt.head, attempt.id, attempt.images)
+            }
+            val outcome = when (receipt.outcome) {
+                SubmitOutcome.ACCEPTED -> DraftResult.Accepted
+                SubmitOutcome.STALE -> DraftResult.Rejected(statusText(R.string.follow_up_check_stale), ambiguous = true)
+                SubmitOutcome.QUEUE_FULL, SubmitOutcome.DENIED, SubmitOutcome.BUSY, SubmitOutcome.IN_FLIGHT ->
+                    DraftResult.Rejected(receipt.detail ?: statusText(R.string.follow_up_check_open), ambiguous = true)
+            }
+            if (receipt.outcome == SubmitOutcome.ACCEPTED) followUps.accepted(sessionId)
             result(outcome)
         }
 
@@ -4265,10 +4384,37 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun interrupt(sessionId: String, generation: Long, turnId: String) {
-        if (state.value.windows[sessionId]?.snapshot?.runningTurnId != turnId) return
-        runAction(sessionId, generation, SessionActionKind.Interrupt) {
-            withContext(Dispatchers.IO) { it.interrupt(sessionId, turnId) }
+        val window = state.value.windows[sessionId] ?: return
+        if (window.snapshot?.runningTurnId != turnId || window.stoppingTurnId == turnId) return
+        // Also after the link closed: a retained window would otherwise keep "Stopping" for this turn.
+        fun answered(accepted: Boolean, error: String?) {
+            change { current ->
+                val shown = current.windows[sessionId] ?: return@change current
+                current.copy(windows = current.windows + (sessionId to shown.afterStop(turnId, accepted, error)))
+            }
         }
+        val admitted = runAction(sessionId, generation, SessionActionKind.Interrupt, failure = { error ->
+            answered(
+                accepted = false,
+                if (error is MobileException.Ambiguous) statusText(R.string.follow_up_stop_unconfirmed)
+                else error.displayMessage(),
+            )
+        }) { native ->
+            val outcome = withContext(Dispatchers.IO) { native.interruptTurn(sessionId, turnId) }
+            answered(outcome == MobileInterruptOutcome.ACCEPTED, stopNotice(outcome)?.let { statusText(it) })
+            if (outcome != MobileInterruptOutcome.ACCEPTED && gate.generation == generation) {
+                // The shown turn may be out of date.
+                events.statusChanged()
+                refreshSessions()
+            }
+        }
+        if (!admitted) return
+        change { current ->
+            val shown = current.windows[sessionId] ?: return@change current
+            current.copy(windows = current.windows + (sessionId to shown.copy(stoppingTurnId = turnId)))
+        }
+        // Whoever stops a reply wants to decide what comes next, whatever the host answers.
+        followUps.pause(sessionId)
     }
 
     fun decide(
@@ -4526,8 +4672,14 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     private suspend fun refreshWindows(native: MobileCore, request: Long) {
         val generation = gate.generation ?: return
+        val now = SystemClock.elapsedRealtime()
         val windows = observers.keys.filterNot { it in detaching }.map { id ->
-            Triple(id, id in opened, attachmentReadEpochs.begin(id))
+            // Opening again starts a reader that has ended and changes nothing for a live one. It also
+            // wakes this loop, so a chat that stays offline is opened at most once per second.
+            val attached = id in opened && readers[id] == generation &&
+                (state.value.windows[id]?.snapshot?.online == true || openedAt[id]?.let { now - it < 1_000L } == true)
+            if (!attached) openedAt[id] = now
+            Triple(id, attached, attachmentReadEpochs.begin(id))
         }
         if (windows.isEmpty()) return
         val results = try {
@@ -4552,11 +4704,19 @@ internal class HarwConnection(private val context: Context, private val localBac
         val current = results.filter { (id, ticket, _) -> attachmentReadEpochs.finish(id, ticket) }
         if (request != lifecycle || gate.generation != generation || current.isEmpty()) return
         val updates = state.value.windows.toMutableMap()
+        val read = windows.filter { it.second }.map { it.first }.toSet()
         for ((id, _, result) in current) {
             if (id in detaching) continue
             val snapshot = result.getOrNull()?.first
             val holder = result.getOrNull()?.second
-            if (snapshot != null && id !in detaching) opened.add(id)
+            if (snapshot != null) {
+                opened.add(id)
+                if (id !in read) readers[id] = generation
+            } else if (id in read) {
+                // The core no longer knows this reader, so the next pass opens it.
+                opened.remove(id)
+                readers.remove(id)
+            }
             if (id !in observers) {
                 if (id !in detachJobs) detachSession(id)
                 continue
@@ -4631,16 +4791,21 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private fun clearSessionActions() {
+        followUps.reset()
         ++lifecycle
         gate.close()
         accountJob?.cancel()
         opened.clear()
+        readers.clear()
+        openedAt.clear()
         detachJobs.values.forEach(Job::cancel)
         detachJobs.clear()
     }
 
     private fun purgeSetup() {
         scope.launch {
+            // The standing diagnosis uses the identity that is erased below.
+            if (!localBackend) endpointAccess.standing.detach().join()
             // Setup erasure can only wait on local storage writes before erasing the
             // identity. Native RPCs and Android document providers can finish later.
             val storageFailed = setupRemovalFailed {
@@ -4747,6 +4912,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
         }.let { (native, nodeId) ->
             core = native
+            if (!localBackend) endpointAccess.standing.attach(native, context.noBackupFilesDir)
             change { it.copy(deviceNodeId = nodeId, hasSavedSetup = true) }
             native
         }
@@ -4773,6 +4939,48 @@ internal class HarwConnection(private val context: Context, private val localBac
                 change { it.copy(setupPending = false) }
             }
             if (succeeded) onSuccess?.invoke()
+        }
+    }
+
+    /** Storage takes the shared lock, which is never held during a network call. */
+    private inner class FollowUpLink : FollowUpPort {
+        override val state: StateFlow<WorkspaceState> get() = this@HarwConnection.state
+        override val summaryRequests: Long get() = this@HarwConnection.summaryRequests
+
+        override fun submit(
+            sessionId: String, generation: Long, attempt: DraftAttempt, result: (DraftResult) -> Unit,
+        ): Boolean = this@HarwConnection.submit(sessionId, generation, attempt, result = result)
+
+        override fun recheck(
+            sessionId: String, generation: Long, attempt: DraftAttempt, result: (DraftResult) -> Unit,
+        ): Boolean = this@HarwConnection.recheck(sessionId, generation, attempt, result)
+
+        override fun retain(sessionId: String, epoch: Long) {
+            retainSession(sessionId, epoch)
+            events.statusChanged()
+        }
+
+        override fun release(sessionId: String, epoch: Long) = releaseSession(sessionId, epoch)
+
+        override fun text(id: Int): String = statusText(id)
+
+        override suspend fun load(key: FollowUpKey): FollowUpLoad = withContext(Dispatchers.IO) {
+            storageLock.withLock { store.followUps.load(key) }
+        }
+
+        override suspend fun save(key: FollowUpKey, queue: FollowUpQueue) {
+            val reset = followUps.resets
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    // A write that waited here must not bring back what a removed profile left behind.
+                    check(reset == followUps.resets && !store.hasPendingReset())
+                    store.followUps.save(key, queue)
+                }
+            }
+        }
+
+        override suspend fun delete(key: FollowUpKey) = withContext(Dispatchers.IO) {
+            storageLock.withLock { store.followUps.delete(key) }
         }
     }
 

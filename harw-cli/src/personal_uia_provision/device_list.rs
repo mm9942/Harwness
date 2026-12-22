@@ -206,11 +206,13 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
             let lifetimes: Vec<bool> = first
                 .slots
                 .iter()
-                .map(|(_, grant)| {
+                .map(|(record, grant)| {
                     grant.as_ref().is_none_or(|row| {
-                        crate::personal_uia_grant::require_permanent_owner(
+                        crate::device_access::permanent_access_current(
                             &path,
                             &member,
+                            &record.instance,
+                            row.revision,
                             row.expires_at,
                         )
                         .is_ok()

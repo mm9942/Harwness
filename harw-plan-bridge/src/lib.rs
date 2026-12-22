@@ -117,6 +117,7 @@ pub mod metrics;
 pub mod plan_context;
 pub mod security_bridge;
 pub mod team_contribution;
+pub mod team_plan;
 pub mod trigger_cycle;
 pub mod verify_exec;
 pub mod work_driver;

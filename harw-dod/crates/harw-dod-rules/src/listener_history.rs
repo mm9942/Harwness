@@ -33,7 +33,12 @@
 //! Listener-Sensor darf deren `/proc/<pid>/fd` nicht lesen und meldet sie ohne
 //! Akteur. Solche Ereignisse zu verwerfen, machte die Regel genau für
 //! root-Dienste und fremde Konten blind; sie zählen deshalb mit unbekanntem
-//! Besitzer.
+//! Besitzer. Zwei Benutzer auf demselben Port sind dann **ein** Schlüssel:
+//! ohne auflösbaren Prozess unterscheidet die Historie sie nicht.
+//!
+//! Protokoll und Bind-Klasse stammen aus dem Endpunkt des Ereignisses
+//! (`harw_dod_signals::ListenerEndpoint`). Er lebt nur im Speicher; fehlt er
+//! (ein dekodiertes Ereignis, eine unlesbare Zeile), sind beide `Unknown`.
 //!
 //! # Flüchtige Ports
 //! Der Listener-Sensor meldet auch nicht verbundene UDP-Sockets, und die
@@ -46,7 +51,7 @@
 //! behält seinen genauen Port; bekannte und registrierte Ports außerhalb des
 //! Bereichs ebenso.
 //!
-//! Ein Listener mit **unbekanntem** Protokoll (heute: jeder, siehe unten)
+//! Ein Listener mit **unbekanntem** Protokoll (ein Ereignis ohne Endpunkt)
 //! behält ebenfalls seinen genauen Port. Ein grober Schlüssel machte die
 //! Regel sonst nach dem ersten zufälligen Port eines Besitzers blind für
 //! **jeden** weiteren Listener dieses Besitzers im ganzen flüchtigen Bereich —
@@ -63,14 +68,20 @@
 //! ([`ListenerHistory::observe_with_config`] mit der `rule_config` des
 //! Kontexts), sonst passen gelernte und geprüfte Schlüssel nicht zusammen.
 //!
-//! **Bekannte Grenze:** `EventKind::ListenerOpened` trägt heute nur den
-//! Port. Protokoll und Bind-Adresse erfasst der Sensor (noch) nicht; bis er
-//! es tut, ist beides [`ListenerProtocol::Unknown`] bzw.
-//! [`BindClass::Unknown`]. Sobald das Ereignis die Felder trägt, liefert
-//! [`ListenerKey::from_event`] andere Schlüssel — dann steigt
-//! [`ListenerHistory::FORMAT_VERSION`], damit eine alte Historie abgelehnt
-//! und neu gelernt wird, statt jeden bekannten Listener einmal als neu zu
-//! melden.
+//! # Alte Schlüssel ohne Protokoll und Bind-Klasse
+//! Frühere Dateien tragen Schlüssel mit [`ListenerProtocol::Unknown`],
+//! genauem Port und [`BindClass::Unknown`]. Die Regel nimmt einen Listener
+//! als bekannt, wenn sein genauer **oder** sein alter Schlüssel gemerkt ist;
+//! das gilt den ganzen Zyklus, weil sich TCP und UDP oder IPv4 und IPv6 einen
+//! alten Schlüssel teilen. Erst [`ListenerHistory::observe_with_config`]
+//! ersetzt einen alten Schlüssel durch die genauen, sobald ein Zyklus ihn mit
+//! Endpunkt gesehen hat. Ab dann ist etwa der Wechsel von Loopback auf alle
+//! Adressen ein neuer Listener. Ein alter Schlüssel eines gerade
+//! geschlossenen Ports bleibt stehen.
+//!
+//! [`ListenerHistory::FORMAT_VERSION`] bleibt dabei unverändert: das Format
+//! ist dasselbe, und eine höhere Version verwürfe die Datei und meldete jeden
+//! offenen Port als neu.
 //!
 //! # Grenze und Verdrängung
 //! Höchstens [`ListenerHistory::MAX_KEYS`] Schlüssel. Wird die Grenze
@@ -132,7 +143,7 @@
 //!     sensor: SensorId::from_str("listener-0"),
 //!     observed_at: jiff::Timestamp::UNIX_EPOCH,
 //!     actor: Some(Actor { uid: 1000, auid: None, cgroup: None, process: None }),
-//!     kind: EventKind::ListenerOpened { port: 8080 },
+//!     kind: EventKind::ListenerOpened { port: 8080, endpoint: None },
 //! };
 //! let mut history = ListenerHistory::new();
 //! assert!(!history.is_primed());
@@ -150,10 +161,11 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::IpAddr;
 
-use harw_dod_signals::{EventKind, SecurityEvent};
+use harw_dod_signals::{EventKind, ListenerTransport, SecurityEvent};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -186,8 +198,8 @@ pub enum ListenerOwner {
 /// Transportprotokoll eines Listeners.
 ///
 /// # Description
-/// Heute immer [`Self::Unknown`], weil `EventKind::ListenerOpened` das
-/// Protokoll nicht trägt (siehe Moduldoku, „Bekannte Grenze").
+/// [`Self::Unknown`], wenn das Ereignis keinen Endpunkt trägt, und in
+/// Schlüsseln aus früheren Dateien (siehe Moduldoku, „Alte Schlüssel").
 ///
 /// # Examples
 /// ```rust
@@ -226,7 +238,8 @@ impl ListenerProtocol {
 /// # Description
 /// `Loopback` (nur vom Host erreichbar), `Any` (`0.0.0.0`/`::`, alle
 /// Schnittstellen), `Specific` (eine bestimmte, nicht-Loopback-Adresse).
-/// Heute immer [`Self::Unknown`] (siehe Moduldoku, „Bekannte Grenze").
+/// [`Self::Unknown`], wenn das Ereignis keinen Endpunkt trägt, und in
+/// Schlüsseln aus früheren Dateien (siehe Moduldoku, „Alte Schlüssel").
 ///
 /// # Examples
 /// ```rust
@@ -248,6 +261,35 @@ pub enum BindClass {
 }
 
 impl BindClass {
+    /// Die Bind-Klasse einer lokalen Adresse.
+    ///
+    /// # Arguments
+    /// - `address` (`IpAddr`): die gebundene Adresse; eine IPv4-gemappte
+    ///   IPv6-Adresse zählt als IPv4.
+    ///
+    /// # Returns
+    /// `Loopback`, `Any` oder `Specific`, nie `Unknown`.
+    ///
+    /// # Examples
+    /// ```rust
+    /// use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    /// use harw_dod_rules::BindClass;
+    ///
+    /// assert_eq!(BindClass::of(IpAddr::V6(Ipv6Addr::LOCALHOST)), BindClass::Loopback);
+    /// assert_eq!(BindClass::of(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), BindClass::Any);
+    /// ```
+    #[must_use]
+    pub fn of(address: IpAddr) -> Self {
+        let address = address.to_canonical();
+        if address.is_loopback() {
+            Self::Loopback
+        } else if address.is_unspecified() {
+            Self::Any
+        } else {
+            Self::Specific
+        }
+    }
+
     /// Feste, kleingeschriebene Kennung für Zusammenfassungen.
     ///
     /// # Returns
@@ -328,10 +370,10 @@ impl ListenerKey {
     /// # Returns
     /// `Some` für `EventKind::ListenerOpened`, sonst `None`. Der Besitzer ist
     /// die rohe cgroup-ID des Akteurs, sonst seine UID, ohne Akteur
-    /// [`ListenerOwner::Unknown`]; Protokoll und Bind-Klasse sind
-    /// `Unknown` (siehe Moduldoku). Ein Port im flüchtigen Bereich wird nur
-    /// für ein als UDP bekanntes Protokoll zu [`ListenerPort::Ephemeral`] —
-    /// heute also nie: der genaue Port bleibt erhalten.
+    /// [`ListenerOwner::Unknown`] — die Socket-UID des Endpunkts zählt nicht
+    /// als Besitzer. Protokoll und Bind-Klasse kommen aus dem Endpunkt, ohne
+    /// ihn sind beide `Unknown`. Ein Port im flüchtigen Bereich wird nur für
+    /// ein als UDP bekanntes Protokoll zu [`ListenerPort::Ephemeral`].
     ///
     /// # Examples
     /// ```rust
@@ -343,7 +385,7 @@ impl ListenerKey {
     ///     sensor: SensorId::from_str("listener-0"),
     ///     observed_at: jiff::Timestamp::UNIX_EPOCH,
     ///     actor: Some(Actor { uid: 0, auid: None, cgroup: Actor::raw_cgroup(77), process: None }),
-    ///     kind: EventKind::ListenerOpened { port },
+    ///     kind: EventKind::ListenerOpened { port, endpoint: None },
     /// };
     /// let key = ListenerKey::from_event(&listener(22), None);
     /// assert_eq!(key.map(|key| key.owner), Some(ListenerOwner::CgroupKid(77)));
@@ -354,27 +396,55 @@ impl ListenerKey {
     /// ```
     #[must_use]
     pub fn from_event(event: &SecurityEvent, config: Option<&RuleConfig>) -> Option<Self> {
-        let EventKind::ListenerOpened { port } = &event.kind else {
+        let EventKind::ListenerOpened { port, endpoint } = &event.kind else {
             return None;
         };
-        let owner = event
-            .actor
-            .as_ref()
-            .map_or(ListenerOwner::Unknown, |actor| {
-                actor
-                    .raw_cgroup_id()
-                    .map_or(ListenerOwner::Uid(actor.uid), ListenerOwner::CgroupKid)
-            });
-        // Heute liefert das Ereignis weder Protokoll noch Bind-Adresse.
-        let protocol = ListenerProtocol::Unknown;
-        let bind = BindClass::Unknown;
+        let (protocol, bind) = match endpoint {
+            Some(endpoint) => (
+                match endpoint.protocol {
+                    ListenerTransport::Tcp => ListenerProtocol::Tcp,
+                    ListenerTransport::Udp => ListenerProtocol::Udp,
+                },
+                BindClass::of(endpoint.address),
+            ),
+            None => (ListenerProtocol::Unknown, BindClass::Unknown),
+        };
         Some(Self {
-            owner,
+            owner: owner_of(event),
             protocol,
             port: port_part(*port, protocol, config),
             bind,
         })
     }
+
+    // Der Schlüssel, unter dem eine frühere Datei diesen Listener führt:
+    // Protokoll und Bind-Klasse unbekannt, der Port immer genau — auch für
+    // einen heute groben flüchtigen UDP-Port (siehe Moduldoku, „Alte
+    // Schlüssel"). Ohne Endpunkt gleich `from_event`.
+    fn legacy_of(event: &SecurityEvent) -> Option<Self> {
+        let EventKind::ListenerOpened { port, .. } = &event.kind else {
+            return None;
+        };
+        Some(Self {
+            owner: owner_of(event),
+            protocol: ListenerProtocol::Unknown,
+            port: ListenerPort::Exact(*port),
+            bind: BindClass::Unknown,
+        })
+    }
+}
+
+// Der Besitzer eines Ereignisses, allein aus dem Akteur (siehe Moduldoku,
+// „Schlüssel").
+fn owner_of(event: &SecurityEvent) -> ListenerOwner {
+    event
+        .actor
+        .as_ref()
+        .map_or(ListenerOwner::Unknown, |actor| {
+            actor
+                .raw_cgroup_id()
+                .map_or(ListenerOwner::Uid(actor.uid), ListenerOwner::CgroupKid)
+        })
 }
 
 // Der Port-Teil eines Schlüssels: grob nur für einen flüchtigen Port eines
@@ -642,7 +712,10 @@ impl ListenerHistory {
     /// erste Aufruf markiert die Historie als vorbereitet (siehe Moduldoku,
     /// „Erster Start"). Über [`Self::MAX_KEYS`] hinausgehende Schlüssel werden
     /// nach LRU verdrängt — am Ende des Aufrufs und, bei sehr vielen neuen
-    /// Schlüsseln, schon zwischendurch (siehe Moduldoku, „Aufwand").
+    /// Schlüsseln, schon zwischendurch (siehe Moduldoku, „Aufwand"). Davor
+    /// fallen die alten Schlüssel heraus, die dieser Zyklus durch genaue
+    /// ersetzt hat (siehe Moduldoku, „Alte Schlüssel"); ein alter Schlüssel,
+    /// den ein Ereignis ohne Endpunkt selbst gemeldet hat, bleibt.
     ///
     /// # Arguments
     /// - `events` (`&[SecurityEvent]`): die Ereignisse des gerade
@@ -667,10 +740,18 @@ impl ListenerHistory {
         for entry in &mut self.entries {
             entry.last_seen = entry.last_seen.min(now);
         }
+        // Alte Schlüssel, die dieser Zyklus durch genaue ersetzt.
+        let mut superseded: HashSet<ListenerKey> = HashSet::new();
         for event in events {
             let Some(key) = ListenerKey::from_event(event, config) else {
                 continue;
             };
+            if let Some(legacy) = ListenerKey::legacy_of(event)
+                && legacy != key
+                && self.index.contains_key(&legacy)
+            {
+                superseded.insert(legacy);
+            }
             let seen = event.observed_at.min(now);
             match self.index.get(&key).copied() {
                 Some(position) => {
@@ -694,7 +775,32 @@ impl ListenerHistory {
         if self.primed_at.is_none() {
             self.primed_at = Some(now);
         }
+        self.drop_superseded(superseded, events, config);
         self.evict_to_bound();
+    }
+
+    // Entfernt `superseded`, außer ein Ereignis dieses Aufrufs hat genau
+    // diesen Schlüssel selbst beobachtet.
+    fn drop_superseded(
+        &mut self,
+        mut superseded: HashSet<ListenerKey>,
+        events: &[SecurityEvent],
+        config: Option<&RuleConfig>,
+    ) {
+        if superseded.is_empty() {
+            return;
+        }
+        for event in events {
+            if let Some(key) = ListenerKey::from_event(event, config) {
+                superseded.remove(&key);
+            }
+        }
+        if superseded.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|entry| !superseded.contains(&entry.key));
+        self.rebuild_index();
     }
 
     /// Ob der Lernzyklus stattgefunden hat.
@@ -722,10 +828,23 @@ impl ListenerHistory {
     /// - `key` (`&ListenerKey`): der gesuchte Schlüssel.
     ///
     /// # Returns
-    /// `true`, wenn `key` gemerkt ist. O(1) über den Index.
+    /// `true`, wenn genau `key` gemerkt ist. O(1) über den Index.
     #[must_use]
     pub fn contains(&self, key: &ListenerKey) -> bool {
         self.index.contains_key(key)
+    }
+
+    /// Ob der Listener dieses Ereignisses bekannt ist: unter seinem genauen
+    /// Schlüssel oder unter dem einer früheren Datei (siehe Moduldoku, „Alte
+    /// Schlüssel").
+    pub(crate) fn knows(&self, event: &SecurityEvent, config: Option<&RuleConfig>) -> bool {
+        [
+            ListenerKey::from_event(event, config),
+            ListenerKey::legacy_of(event),
+        ]
+        .iter()
+        .flatten()
+        .any(|key| self.contains(key))
     }
 
     /// Zahl gemerkter Schlüssel.
@@ -760,6 +879,11 @@ impl ListenerHistory {
             .into_iter()
             .skip(excess)
             .collect();
+        self.rebuild_index();
+    }
+
+    // Baut den Index nach einer Änderung der Positionen neu auf.
+    fn rebuild_index(&mut self) {
         self.index = self
             .entries
             .iter()
@@ -862,7 +986,7 @@ impl std::error::Error for ListenerHistoryError {}
 mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx, missing};
-    use harw_dod_signals::{Actor, AuthOutcome};
+    use harw_dod_signals::{Actor, AuthOutcome, ListenerEndpoint};
     use harw_types::SensorId;
 
     fn at(second: i64) -> TestResult<Timestamp> {
@@ -883,7 +1007,10 @@ mod tests {
             sensor: SensorId::from_str("listener-0"),
             observed_at,
             actor,
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -988,6 +1115,218 @@ mod tests {
             },
         };
         assert_eq!(ListenerKey::from_event(&event, None), None);
+    }
+
+    fn bound_event(
+        port: u16,
+        protocol: ListenerTransport,
+        address: &str,
+        observed_at: Timestamp,
+    ) -> TestResult<SecurityEvent> {
+        let mut event = listener_event(port, uid_actor(1000), observed_at);
+        event.kind = EventKind::ListenerOpened {
+            port,
+            endpoint: Some(ListenerEndpoint {
+                protocol,
+                address: address.parse().map_err(ctx("Testadresse"))?,
+                socket_uid: 1000,
+                owner: harw_dod_signals::ListenerOwner::Resolved,
+            }),
+        };
+        Ok(event)
+    }
+
+    fn exact_key(protocol: ListenerProtocol, port: u16, bind: BindClass) -> ListenerKey {
+        ListenerKey {
+            owner: ListenerOwner::Uid(1000),
+            protocol,
+            port: ListenerPort::Exact(port),
+            bind,
+        }
+    }
+
+    // Eine geladene Datei mit alten Schlüsseln des Besitzers 1000.
+    fn legacy_file(ports: impl IntoIterator<Item = u16>) -> TestResult<ListenerHistory> {
+        let entries = ports
+            .into_iter()
+            .map(|port| ListenerEntry {
+                key: key(ListenerOwner::Uid(1000), port),
+                last_seen: Timestamp::UNIX_EPOCH,
+            })
+            .collect();
+        let bytes = raw_history(ListenerHistory::FORMAT_VERSION, entries)
+            .to_json()
+            .map_err(ctx("alte Historie serialisiert"))?;
+        ListenerHistory::from_json(&bytes).map_err(ctx("alte Historie gelesen"))
+    }
+
+    #[test]
+    fn test_bind_class_of_an_address() -> TestResult {
+        for (address, expected) in [
+            ("127.0.0.1", BindClass::Loopback),
+            ("127.8.9.10", BindClass::Loopback),
+            ("::1", BindClass::Loopback),
+            ("::ffff:127.0.0.1", BindClass::Loopback),
+            ("0.0.0.0", BindClass::Any),
+            ("::", BindClass::Any),
+            ("::ffff:0.0.0.0", BindClass::Any),
+            ("192.0.2.7", BindClass::Specific),
+            ("2001:db8::1", BindClass::Specific),
+        ] {
+            let parsed: IpAddr = address.parse().map_err(ctx("Testadresse"))?;
+            assert_eq!(BindClass::of(parsed), expected, "{address}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_event_uses_protocol_and_bind_of_the_endpoint() -> TestResult {
+        let t = at(1)?;
+        assert_eq!(
+            ListenerKey::from_event(&bound_event(8080, ListenerTransport::Tcp, "::", t)?, None),
+            Some(exact_key(ListenerProtocol::Tcp, 8080, BindClass::Any))
+        );
+        // Nur UDP im flüchtigen Bereich wird grob.
+        assert_eq!(
+            ListenerKey::from_event(
+                &bound_event(41_234, ListenerTransport::Tcp, "127.0.0.1", t)?,
+                None
+            ),
+            Some(exact_key(
+                ListenerProtocol::Tcp,
+                41_234,
+                BindClass::Loopback
+            ))
+        );
+        let random = bound_event(41_234, ListenerTransport::Udp, "192.0.2.7", t)?;
+        assert_eq!(
+            ListenerKey::from_event(&random, None),
+            Some(ListenerKey {
+                port: ListenerPort::Ephemeral,
+                ..exact_key(ListenerProtocol::Udp, 41_234, BindClass::Specific)
+            })
+        );
+        // Der alte Schlüssel behält auch dann den genauen Port.
+        assert_eq!(
+            ListenerKey::legacy_of(&random),
+            Some(key(ListenerOwner::Uid(1000), 41_234))
+        );
+
+        // Die Socket-UID macht aus einem unbekannten Besitzer keinen bekannten.
+        let mut unresolved = random;
+        unresolved.actor = None;
+        assert_eq!(
+            ListenerKey::from_event(&unresolved, None).map(|key| key.owner),
+            Some(ListenerOwner::Unknown)
+        );
+        Ok(())
+    }
+
+    /// TCP und UDP teilen sich einen alten Schlüssel: beide bleiben im ersten
+    /// Zyklus bekannt, danach stehen beide genau in der Historie.
+    #[test]
+    fn test_observe_replaces_a_legacy_key_by_the_exact_ones() -> TestResult {
+        let mut history = legacy_file([53, 8080])?;
+        let now = at(10)?;
+        let events = [
+            bound_event(53, ListenerTransport::Tcp, "0.0.0.0", now)?,
+            bound_event(53, ListenerTransport::Udp, "0.0.0.0", now)?,
+        ];
+        assert!(events.iter().all(|event| history.knows(event, None)));
+
+        history.observe(&events, now);
+
+        assert!(history.contains(&exact_key(ListenerProtocol::Tcp, 53, BindClass::Any)));
+        assert!(history.contains(&exact_key(ListenerProtocol::Udp, 53, BindClass::Any)));
+        assert!(!history.contains(&key(ListenerOwner::Uid(1000), 53)));
+        // 8080 war in diesem Zyklus nicht offen.
+        assert!(history.contains(&key(ListenerOwner::Uid(1000), 8080)));
+        assert_eq!(history.len(), 3);
+        assert_index_consistent(&history);
+
+        // Nach der Ablösung ist eine weitere Bind-Klasse neu.
+        let wider = bound_event(8080, ListenerTransport::Tcp, "0.0.0.0", at(20)?)?;
+        let local = bound_event(8080, ListenerTransport::Tcp, "127.0.0.1", at(20)?)?;
+        assert!(history.knows(&wider, None));
+        history.observe(std::slice::from_ref(&local), at(20)?);
+        assert!(history.knows(&local, None));
+        assert!(!history.knows(&wider, None));
+        Ok(())
+    }
+
+    /// Ein auch ohne Endpunkt beobachteter alter Schlüssel ist selbst eine
+    /// genaue Beobachtung und bleibt — in beiden Reihenfolgen.
+    #[test]
+    fn test_a_legacy_key_observed_without_an_endpoint_stays() -> TestResult {
+        let now = at(10)?;
+        let with = bound_event(53, ListenerTransport::Tcp, "0.0.0.0", now)?;
+        let without = listener_event(53, uid_actor(1000), now);
+        for events in [
+            [with.clone(), without.clone()],
+            [without.clone(), with.clone()],
+        ] {
+            let mut history = legacy_file([53])?;
+            history.observe(&events, now);
+            assert!(history.contains(&key(ListenerOwner::Uid(1000), 53)));
+            assert!(history.contains(&exact_key(ListenerProtocol::Tcp, 53, BindClass::Any)));
+            assert_index_consistent(&history);
+        }
+        Ok(())
+    }
+
+    /// Eine volle alte Datei bleibt beim Ablösen begrenzt; ein einzelner
+    /// abgelöster Schlüssel verdrängt keinen anderen.
+    #[test]
+    fn test_a_full_legacy_history_stays_bounded_while_it_is_replaced() -> TestResult {
+        let now = at(10)?;
+        let mut history = legacy_file(1..=4096)?;
+        history.observe(
+            &[bound_event(4096, ListenerTransport::Tcp, "0.0.0.0", now)?],
+            now,
+        );
+        assert_eq!(history.len(), ListenerHistory::MAX_KEYS);
+        assert!(history.contains(&key(ListenerOwner::Uid(1000), 1)));
+        assert_index_consistent(&history);
+
+        let mut events = Vec::with_capacity(ListenerHistory::MAX_KEYS);
+        for port in 1..=4096_u16 {
+            events.push(bound_event(port, ListenerTransport::Tcp, "0.0.0.0", now)?);
+        }
+        let mut history = legacy_file(1..=4096)?;
+        history.observe(&events, now);
+        assert_eq!(history.len(), ListenerHistory::MAX_KEYS);
+        assert!(events.iter().all(|event| {
+            ListenerKey::from_event(event, None).is_some_and(|key| history.contains(&key))
+        }));
+        assert_index_consistent(&history);
+        Ok(())
+    }
+
+    /// Eine neue Datei bleibt Version 1 und nutzt nur Wörter, die ein
+    /// früherer Leser kennt.
+    #[test]
+    fn test_a_history_with_endpoints_keeps_the_version_one_format() -> TestResult {
+        let mut history = ListenerHistory::new();
+        history.observe(
+            &[
+                bound_event(8080, ListenerTransport::Tcp, "::", at(1)?)?,
+                bound_event(41_234, ListenerTransport::Udp, "127.0.0.1", at(1)?)?,
+            ],
+            at(1)?,
+        );
+        let bytes = history.to_json().map_err(ctx("Historie serialisiert"))?;
+        let json = String::from_utf8(bytes).map_err(ctx("Historie ist UTF-8"))?;
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"version":1,"primed_at":"1970-01-01T00:00:01Z","entries":["#,
+                r#"{"key":{"owner":{"uid":1000},"protocol":"tcp","port":{"exact":8080},"bind":"any"},"#,
+                r#""last_seen":"1970-01-01T00:00:01Z"},"#,
+                r#"{"key":{"owner":{"uid":1000},"protocol":"udp","port":"ephemeral","bind":"loopback"},"#,
+                r#""last_seen":"1970-01-01T00:00:01Z"}]}"#,
+            )
+        );
+        Ok(())
     }
 
     /// Review-Befund (Runde 2, hoch): der grobe Schlüssel galt für jedes

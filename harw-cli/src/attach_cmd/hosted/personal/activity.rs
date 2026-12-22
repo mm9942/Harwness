@@ -185,12 +185,16 @@ impl Chat {
 
     async fn observe(&mut self, mut watch: Watch) -> Result<Report, String> {
         let next = self.read_observation(&watch).await?;
-        let report = next.report(self)?;
+        let finished = matches!(&next, Observation::Cycle(reply) if reply.result.is_some());
+        let mut report = next.report(self)?;
         watch.last = Some(next);
         self.store.edit(|state| {
             state.current_mut()?.watch = Some(watch);
             Ok(())
         })?;
+        if finished && let Some(row) = self.decision_row() {
+            report.view.options.push(row);
+        }
         Ok(report)
     }
 

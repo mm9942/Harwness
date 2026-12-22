@@ -233,6 +233,60 @@ Check its membership and active Discover grants on the gateway. If the
 command fails, check the selected profile, alias, pin and gateway support for
 `assistant.discovery.v1`. A failed page discards the entire list.
 
+### Use a personal instance from an enrolled client
+
+Run these after `harw uia chat --host ALIAS --instance UIA`. The gateway checks
+the permission of the device for each one. The [chat guide](setup/personal-uia-chat.md)
+covers messages, notes and the remaining views.
+
+| Command | Effect |
+| --- | --- |
+| `tasks [--state running\|waiting\|finished] [--after CURSOR]` | List what the assistant works on, what waits and what has finished. |
+| `tasks --work HANDLE` | Show one entry of that list. |
+| `activity --follow` | Read the running work every 30 seconds for at most one hour and print only changes. |
+| `contact` | Show when the assistant may write first. Change one setting with `--contact-mode off\|follow-ups\|personal`, `--research on\|off` or `--interval-hours N`, together with `--review` from `data.review`. Less contact applies at once. More contact returns a preview. Repeat the same change with the new `data.review` to apply it. |
+| `results list\|show\|decide` | Read verified results and store a decision after a preview. A decision starts nothing. |
+| `automation inspect\|remind\|research\|edit\|resume` | Manage reminders and page checks with a timing rule. |
+
+`tasks` and `activity --follow` only read. They need an Owner device with the
+`Discover`, `ReadConversation`, `SendMessage` and `ObserveActivity` permissions.
+
+`automation` needs a release on the gateway. The two rights are separate and
+off by default. Both require the base release. Repeat each command with the
+`--confirm` value of its preview.
+
+```sh
+harw uia notebook --device D --instance UIA scheduling --access on
+harw uia notebook --device D --instance UIA scheduling --enrollment automation-reminders --access on
+harw uia notebook --device D --instance UIA scheduling --enrollment automation-research --access on
+```
+
+Switching one right off revokes only the schedules that depended on it. The
+preview lists them under `revokes_now`. One-time reminders stay under the base
+release.
+
+`remind`, `research` and `edit` take `--time-zone ZONE` and one `--timing` value:
+
+| Timing | Use |
+| --- | --- |
+| `once DUE EXPIRES` | Reminders only. |
+| `every:SECONDS FIRST xRUNS EXPIRES` | Page checks only, at least 300 seconds apart, 2 to 64 runs. |
+| `daily HH:MM END EXPIRES` | Every day at this local time. `END` is `xRUNS` with 2 to 366 runs or a last date `YYYY-MM-DD`. |
+| `mon,fri HH:MM END EXPIRES` | On these weekdays, listed from `mon` to `sun`. |
+| `monthly:15 HH:MM END EXPIRES` | On this day of the month. |
+
+`DUE`, `FIRST` and `EXPIRES` are RFC 3339 times with an offset.
+
+1. Run `automation inspect` with `--json`. Use `data.create_review` for a new
+   schedule and the `review` of the matching row in `data.targets` for `edit`
+   or `resume`.
+2. Run the change with that value as `--review`. This is a preview and saves
+   nothing.
+3. Repeat the same change with `--review` from `data.apply_review`, `--confirm`
+   from `data.result.review` and `--until` from `data.result.review_until`. A
+   calendar rule also needs `--starts-at` from `data.change`. The text output
+   of the preview prints these arguments.
+
 ### List installed definitions on the gateway
 
 Run `harw --json uia list` on the server under the gateway account with its
@@ -287,7 +341,7 @@ the same absolute expiry when confirming.
 | `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
 | `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
 | `grant-personal --device A --instance I [--until-revoked]` | Grant the selected permissions to the registered Owner device `A` on this exact instance until you revoke them. This is the default without `--expires-at`. Every permission flag is allowed. The grant replaces the previous one. |
-| `grant-personal --device A [--instance I] --expires-at TIME` | Grant access until an absolute RFC 3339 timestamp within 24 hours. Devices that are not Owner devices require this form. Without further flags it covers discovery only. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
+| `grant-personal --device A [--instance I] --expires-at TIME` | Grant access to a device that is not an Owner device until an absolute RFC 3339 timestamp. Such devices require this form. Choose any end up to 366 days ahead. For an Owner device `--expires-at` is refused. Without further flags it covers discovery only. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
@@ -298,14 +352,22 @@ Omit the flags you do not need.
 ```sh
 harw uia grant-personal --device A --instance I \
   --read-conversation --send-messages --observe-activity --delegate-tasks \
-  --read-persona-revision --configure --manage-lifecycle
+  --read-persona-revision --configure --manage-lifecycle \
+  --allow-manage-devices
 ```
 
-`--configure`, `--manage-lifecycle` and `--delegate-tasks` still require an
-Owner device with `approve`. The CLI checks this at preview and commit. Check
+`--configure`, `--manage-lifecycle`, `--delegate-tasks` and
+`--allow-manage-devices` still require an Owner device with `approve`. The CLI
+checks this at preview and commit. Check
 `"until_revoked": true` and `"expires_at": null` in the JSON preview and
 confirmed output. Verify the same fields under `grant` with
 `harw --json uia list --device A --instance I`.
+
+`--allow-manage-devices` lets the device list all devices with access to this
+instance and withdraw the access of another one. It can never grant access or
+withdraw its own. It needs `--instance`, `--read-conversation` and
+`--send-messages`, lasts until you revoke it and cannot be combined with
+`--expires-at`.
 
 To end access, preview and confirm `revoke-personal` for the same device and
 instance. A grant until revocation gives no access while the device is not an
@@ -419,6 +481,17 @@ The `*_unmeasured` fields count such jobs.
 The budget covers personal cycles, WorkDriver jobs and [scheduled research and
 setup checks](setup/personal-uia-lifecycle.md#limit-background-work-with-a-shared-budget).
 Team contributions are not covered yet. Work larger than a limit does not start.
+
+### Share a plan between personal assistants
+
+`harw uia team --device D plan show|propose|approve|link` works on one shared
+team plan. A proposal is stored data and starts nothing.
+
+- `approve` runs in the project directory. It needs an existing grant for the
+  step at the current plan revision and submits the work once.
+- `link` attaches a finished contribution to its step as evidence and raises
+  the plan revision. It never completes a step. Afterwards the team goal and
+  the grants must name the new revision.
 
 `status` shows today's use, `held` reservations and `waiting` jobs.
 `uncertain: true` marks a reservation whose process is gone. It stays charged
@@ -655,7 +728,7 @@ agree.
 | Action | Effect |
 | --- | --- |
 | `status` | Install state, system config and active profile, the six units, Warden state, sentinel health and the high/critical finding counts of the `[dod] findings_window_hours` window. Counts are prefixed `≥` and marked "partial" when older export data was not read (`lower_bound: true` in `--json`). |
-| `doctor` | Read-only prerequisites: cgroup v2, kernel BTF, tracefs, Landlock, `systemctl`/`systemd-sysusers`/`systemd-tmpfiles`, the daemons, the unit files, the config and both exports, plus three warning-only cgroup-root checks (`cgroup-root`, `profile-root`, `allowed-prefixes`, see [DoD setup](setup/dod.md#observe-harw-jobs-pl-97-e3)), the triage lines (`triage-model`, `triage-provider`, `triage-limits`, `triage-egress`, `watch-mode`, `watch-connect`, `approve-tty`, see [Triage model](#triage-model-harw-dod-model-dod-model)) and the execution chain table (below). Exit 1 when a prerequisite is missing. The build toolchain checks stay with `make -C harw-dod doctor`. |
+| `doctor` | Read-only prerequisites: cgroup v2, kernel BTF, Landlock, `systemctl`/`systemd-sysusers`/`systemd-tmpfiles`, the daemons, the unit files, the config and both exports, plus three warning-only cgroup-root checks (`cgroup-root`, `profile-root`, `allowed-prefixes`, see [DoD setup](setup/dod.md#observe-harw-jobs-pl-97-e3)), the triage lines (`triage-model`, `triage-provider`, `triage-limits`, `triage-egress`, `watch-mode`, `watch-connect`, `approve-tty`, see [Triage model](#triage-model-harw-dod-model-dod-model)) and the execution chain table (below). Exit 1 when a prerequisite is missing. The build toolchain checks stay with `make -C harw-dod doctor`. |
 | `findings [-n N] [--severity S] [--rule ID] [--since SPAN] [--job ID]` | The newest findings of the bounded export tail (default 50, at most 200), at or above severity `S`, of one rule, observed within `SPAN` (`90m`, `24h`, `7d`). `--job ID` keeps only findings whose `scope` lies within that job's own cgroup (path-component prefix, read from the job records of the project in the working directory); a job without a dedicated cgroup (no delegated cgroup root) gets none. |
 | `sensors` | The sentinel health report (`health.json`): per-sensor state, readings, errors, last success, IPC counters; flagged stale after 2 minutes without an update. |
 | `config check [--config PATH]` | Validates `/etc/harw-dod/config.toml` (or `PATH`) exactly like the daemons do (no symlinks, root-owned, not group/world-writable). Exit 0 only for a valid config that selects an `active_profile`. |

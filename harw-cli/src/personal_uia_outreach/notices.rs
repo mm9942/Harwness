@@ -28,7 +28,7 @@ use harw_session_host::{
     AssistantNoticesProvider, HostError, SessionHost,
     membership::{UserMembershipResolver as _, VerifiedUserMembership},
     uia_catalog::PersonalUiaRecord,
-    uia_grants::{PersonalUiaGrantStore, UNTIL_REVOKED},
+    uia_grants::{PersonalUiaGrantState, PersonalUiaGrantStore, UNTIL_REVOKED},
 };
 use harw_types::{ContentDigest, PermissionTier, WorkId};
 use jiff::{SignedDuration, Timestamp};
@@ -46,6 +46,8 @@ use crate::{
     personal_uia_lifecycle::hosted_here,
     personal_uia_workbench::setup::{Source, identity},
 };
+
+pub(crate) use super::work::tick as report_work;
 
 /// Bound into every stored notice release. Never change it.
 pub(super) const RELEASE: &str = "harw.personal-uia.notices.release/v1";
@@ -231,9 +233,20 @@ fn enrollment(
 }
 
 /// Current grant revision of every device that may still write for this owner.
+fn writers(source: &Source, record: &PersonalUiaRecord) -> Result<Writers, HostError> {
+    authorized_writers(source, record)?
+        .into_iter()
+        .map(|(member, grant)| Ok((owner(record, &member)?, grant.revision)))
+        .collect()
+}
+
+/// Every device that may currently write for this owner, with its grant.
 /// It takes no grant lock, because the host guard already holds that one. A
 /// failed read ends the visit and never looks like a withdrawn source.
-fn writers(source: &Source, record: &PersonalUiaRecord) -> Result<Writers, HostError> {
+pub(super) fn authorized_writers(
+    source: &Source,
+    record: &PersonalUiaRecord,
+) -> Result<Vec<(VerifiedUserMembership, PersonalUiaGrantState)>, HostError> {
     let scan = DeviceRegistry::new(&source.remote)
         .scan_bounded(1024 * 1024)
         .map_err(|_| invalid())?;
@@ -250,7 +263,7 @@ fn writers(source: &Source, record: &PersonalUiaRecord) -> Result<Writers, HostE
     )?;
     let scope = &record.instance.scope;
     let now = Timestamp::now();
-    let mut writers = Writers::new();
+    let mut writers = Vec::new();
     for row in &scan.records {
         if row.revoked || row.tenant != scope.tenant {
             continue;
@@ -275,12 +288,12 @@ fn writers(source: &Source, record: &PersonalUiaRecord) -> Result<Writers, HostE
             user_id: scope.user_id.clone(),
             tenant: scope.tenant.clone(),
             device: row.device.clone(),
-            node: grant.node,
+            node: grant.node.clone(),
             key_fingerprint: grant.key_fingerprint,
             issued_revision: grant.membership_revision,
         };
         if registry.binding_is_current(&member)? {
-            writers.insert(owner(record, &member)?, grant.revision);
+            writers.push((member, grant));
         }
     }
     Ok(writers)

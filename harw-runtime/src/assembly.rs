@@ -106,12 +106,12 @@ use harw_protocol::{
     events::{SessionEvent, TurnEvent},
 };
 use harw_provider_http::{ProviderLoadRegistry, SecretResolver};
-use harw_registry_defaults::ConfigAgents;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{
     HostPermitWiring, IdentityOverrides, InstructionSource, NamedInstruction, RegistryProfile,
     role_names,
 };
+use harw_registry_defaults::{AgentNameLookup, AgentRoster, ConfigAgents, RosterSource};
 use harw_sandbox::{ExtraRootsCell, HostPermitSessionRegistry, ProcessPermitLedger};
 use harw_session_store::{ApprovalStore, ChildLeaseStore, JobStore};
 use harw_tool_shell::host_permit_prompt::{
@@ -838,6 +838,87 @@ fn compiled_workspace_root(
         });
     }
     Ok(canonical)
+}
+
+/// Die Child-Orchestratoren, die die Wurzel starten darf (Plan 25, AS2).
+///
+/// # Beschreibung
+/// Eine UIA, die `child_orchestrators` nicht nennt, darf jeden starten (`*`),
+/// ebenso eine gehostete Sitzung ohne Definition: sie handelt als
+/// Root-Orchestrator. Eine genannte leere Liste heißt keiner. Jede andere
+/// Definition gilt, wie sie dasteht, auch die nicht leere Liste eines älteren
+/// Artefakts ohne `child_orchestrators_stated`. `*` gibt es nur mit einem
+/// Spawner; er löst es in genaue Namen auf und schneidet die Freigaben jedes
+/// Kindes mit denen seines Elternteils.
+fn root_child_orchestrators(
+    spawner: SpawnerPolicy,
+    hosted: bool,
+    definition: Option<&ExecutableAgentIr>,
+) -> Vec<String> {
+    let stated = definition
+        .map(|ir| ir.spawn_contract().child_orchestrators().to_vec())
+        .unwrap_or_default();
+    let any = match definition {
+        Some(ir) => {
+            ir.role() == AgentRoleId::UserInterface
+                && !ir.spawn_contract().child_orchestrators_stated()
+                && stated.is_empty()
+        }
+        None => hosted,
+    };
+    if any && spawner == SpawnerPolicy::BuiltinRoles {
+        vec![harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR.to_owned()]
+    } else {
+        stated
+    }
+}
+
+/// Übernimmt aus der Definition der UIA allein ihre Zielverbote
+/// (`forbidden = ["transfer_to_<name>"]`) in die Wurzelaktivierung.
+///
+/// # Beschreibung
+/// Der Spawner macht daraus Verbote für den ganzen Baum. Der Rest ihrer
+/// Werkzeugtabelle bleibt unangewandt: er ergäbe eine Decke, gegen die jedes
+/// Kind auf null Werkzeuge geschnitten würde.
+fn with_root_target_denials(
+    mut activation: SessionActivation,
+    uia: Option<&ExecutableAgentIr>,
+) -> SessionActivation {
+    for name in uia
+        .into_iter()
+        .flat_map(|ir| ir.tool_surface().forbidden())
+        .filter(|name| name.starts_with(harw_core::turn_loop::HANDOFF_PREFIX))
+    {
+        activation.disable_tool(ToolName::new(name.clone()));
+    }
+    activation
+}
+
+/// Die Urheber-Decke der UIA-Wurzel für `agents.write_definition`.
+///
+/// # Beschreibung
+/// Eine UIA gibt nur weiter, was sie selbst hält; deshalb begrenzt dieselbe
+/// Menge `tools` und `pass_on_tools` (wie die Decke eines Kindes in
+/// `children.rs`). `child_orchestrators` sind ihre eigenen Freigaben, samt
+/// `*`.
+fn uia_author_ceiling(
+    tools: std::collections::BTreeSet<String>,
+    child_orchestrators: &[String],
+    permissions: PermissionSet,
+    max_depth: u32,
+    budget_tokens: u64,
+    effort_cap: String,
+) -> harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
+    harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
+        role: AgentRoleId::UserInterface,
+        pass_on_tools: tools.clone(),
+        child_orchestrators: child_orchestrators.iter().cloned().collect(),
+        tools,
+        permissions,
+        max_depth,
+        budget_tokens,
+        effort_cap: Some(effort_cap),
+    }
 }
 
 fn root_activation(ir: Option<&ExecutableAgentIr>) -> SessionActivation {
@@ -2492,6 +2573,7 @@ impl RuntimeAssemblyBuilder {
                 spec.active_agent.as_deref(),
                 &config_agents,
                 &agent_definitions,
+                &agent_roster,
             )?
         };
         // #22 Welle 3: eine native, personalisierte harw bringt ihre UIA
@@ -2530,7 +2612,13 @@ impl RuntimeAssemblyBuilder {
         {
             Some(resolve_embedded_uia(embedded.root_ir())?)
         } else {
-            resolve_active_uia(spec.entry, &config, &config_agents, &agent_definitions)?
+            resolve_active_uia(
+                spec.entry,
+                &config,
+                &config_agents,
+                &agent_definitions,
+                &agent_roster,
+            )?
         };
 
         // 4b. Das Projektgedächtnis, genau einmal aufgelöst: Projekt-Home,
@@ -2546,7 +2634,11 @@ impl RuntimeAssemblyBuilder {
             profile_dir(&home, &profile_name).map_err(|error| RuntimeError::Config {
                 detail: error.to_string(),
             })?;
-        let sessions_root = crate::dream_run::transcript_root_for_profile(&part_base, &config);
+        let sessions_root = if spec.embedded.is_some() && !isolated_context {
+            embedded_transcript_root(&home, &part_base)
+        } else {
+            crate::dream_run::transcript_root_for_profile(&part_base, &config)
+        };
         let memory_principal = match uia_ir
             .as_ref()
             .filter(|_| matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot))
@@ -2710,8 +2802,9 @@ impl RuntimeAssemblyBuilder {
             )))
         });
         // Die Kind-Decke ist die *tatsächliche* Aktivierung der Root-Session:
-        // `new_root_session` wendet ausschließlich `agent_ir` an (bei aktiver
-        // UIA `None` → `SessionActivation::default()`), nie `uia_ir`. Früher
+        // `new_root_session` wendet `agent_ir` an, bei aktiver UIA
+        // `SessionActivation::default()` samt ihrer `transfer_to_*`-Verbote
+        // ([`with_root_target_denials`]), nie ihre übrige Werkzeugtabelle. Früher
         // stand hier `uia_ir.or(agent_ir)`; eine UIA-Definition ohne
         // `[tools]`-Abschnitt ergab damit eine leere `Minimal`-Decke, gegen
         // die jedes Kind auf null Werkzeuge geschnitten wurde, während die
@@ -2721,7 +2814,7 @@ impl RuntimeAssemblyBuilder {
         let activation = if personal_compose {
             SessionActivation::new(ToolProfile::Minimal)
         } else {
-            root_activation(agent_ir.as_ref())
+            with_root_target_denials(root_activation(agent_ir.as_ref()), uia_ir.as_ref())
         };
         // #22 Welle 1B: die Wurzel (explizit gewählter Agent, sonst die UIA)
         // bringt ihr Kontextprogramm mit wie jedes Kind — geprüft gegen die
@@ -2753,32 +2846,17 @@ impl RuntimeAssemblyBuilder {
             .as_ref()
             .map(|dispatch| dispatch.actor())
             .or(approval_actor);
-        // The root can delegate a child orchestrator only when a definition
-        // lists that exact role. Normally this is its frozen active one, and
-        // no active definition means no such grant. A hosted session without
-        // a UIA or an explicit agent acts as the built-in root orchestrator,
-        // so that definition's list applies there.
-        let allowed_child_orchestrators = if spec.entry == EntryKind::SessionHost
-            && spawner_policy == SpawnerPolicy::BuiltinRoles
-            && uia_ir.is_none()
-            && agent_ir.is_none()
-        {
-            match agent_definitions.get(role_names::ROOT_ORCHESTRATOR) {
-                Some(ir) => ir.spawn_contract().child_orchestrators().to_vec(),
-                None => {
-                    tracing::warn!(
-                        role = role_names::ROOT_ORCHESTRATOR,
-                        "runtime.hosted_root.builtin_definition_missing"
-                    );
-                    Vec::new()
-                }
-            }
+        // The child orchestrators the root may start: its definition decides,
+        // with `*` as the default of a UIA and of a hosted session without a
+        // definition. A personal turn delegates nothing.
+        let allowed_child_orchestrators = if personal_compose {
+            Vec::new()
         } else {
-            uia_ir
-                .as_ref()
-                .or(agent_ir.as_ref())
-                .map(|ir| ir.spawn_contract().child_orchestrators().to_vec())
-                .unwrap_or_default()
+            root_child_orchestrators(
+                spawner_policy,
+                spec.entry == EntryKind::SessionHost,
+                uia_ir.as_ref().or(agent_ir.as_ref()),
+            )
         };
         let spawn_context = SpawnContext {
             sandbox: sandbox.clone(),
@@ -2848,6 +2926,13 @@ impl RuntimeAssemblyBuilder {
         // 7. Registry: ein Projektkontext, eine Kette. Der Modellkontext folgt
         //    `profile.project_context` und einem gebundenen `workspace_root`.
         let mut overrides = root_identity(&spec, narrowing.as_ref());
+        // Tagebuch und Skills hängen am Agentennamen: ein Kurzname trägt
+        // dieselbe Identität wie die volle ID.
+        if let Some(name) = spec.active_agent.as_deref()
+            && let AgentNameLookup::Unique(id) = config_agents.definition_id_for(name)
+        {
+            overrides.agent_name = Some(id.to_owned());
+        }
         let mut named_context = Vec::new();
         // Addendum F+G: die organisatorische Rolle der Wurzel-Identität folgt
         // exakt derselben Regel wie `spawn_context.organizational_role` oben
@@ -3177,15 +3262,12 @@ impl RuntimeAssemblyBuilder {
                 });
         let assembled = if !personal_compose && uia_ir.is_some() {
             let default_model_id = config.harness.default_model.as_deref().unwrap_or_default();
-            let ceiling = harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
-                role: AgentRoleId::UserInterface,
-                pass_on_tools: std::collections::BTreeSet::new(),
-                child_orchestrators: std::collections::BTreeSet::new(),
+            let ceiling = uia_author_ceiling(
                 // Plan Teil D: die lesenden Wissenswerkzeuge trägt die UIA
                 // selbst (Schritt 12a–12a'''), also darf sie sie auch in
                 // Definitionen vergeben — nur mit `ReadWorkspace` in der
                 // Sandbox. Kanban bleibt außen vor (nur auf Nutzerwunsch).
-                tools: registry_profile
+                registry_profile
                     .tool_names_for(sandbox.permissions())
                     .into_iter()
                     .chain(
@@ -3206,11 +3288,12 @@ impl RuntimeAssemblyBuilder {
                     )
                     .map(str::to_owned)
                     .collect(),
-                permissions: sandbox.permissions().clone(),
-                max_depth: child_limits(&config, default_model_id).max_depth,
-                budget_tokens: RootBudget::from_config(&config, spec.entry).max_total_tokens,
-                effort_cap: Some(role_effort_weights.uia.to_string()),
-            };
+                &spawn_context.allowed_child_orchestrators,
+                sandbox.permissions().clone(),
+                child_limits(&config, default_model_id).max_depth,
+                RootBudget::from_config(&config, spec.entry).max_total_tokens,
+                role_effort_weights.uia.to_string(),
+            );
             let access = harw_registry_defaults::profile::AgentDefinitionAccess {
                 project_agents_dir: Some(
                     project
@@ -3221,6 +3304,7 @@ impl RuntimeAssemblyBuilder {
                 profile_agents_dir: profile_agents_dir.clone(),
                 mode: harw_registry_defaults::agent_definition_tools::DefinitionWriteMode::Commit,
                 ceiling: Some(ceiling),
+                memory: tool_memory.clone(),
             };
             {
                 // Fuer die UIA-Wurzel: Profil weiterreichen.
@@ -3618,7 +3702,7 @@ impl RuntimeAssemblyBuilder {
                 // Welle 8: dieselbe aufgelöste Config, aus der auch
                 // `resolve_internal_models_for_children` gespeist wird — ohne
                 // diesen Aufruf liefern beide Kind-Fabriken für jede Rolle
-                // `(None, None)` an `reasoning_effort_defaults_for_role_task`
+                // `(None, None)` an `reasoning_effort_defaults_for_request`
                 // (Kompatibilitäts-Default, siehe
                 // `RuntimeChildRegistryFactory::with_reasoning_effort_config`).
                 reasoning_effort_config: Arc::clone(&config),
@@ -3638,6 +3722,7 @@ impl RuntimeAssemblyBuilder {
                 skill_roots: trust_report.layers.clone(),
                 // Plan Teil D: lesende Wissenswerkzeuge der Kinder.
                 knowledge: child_knowledge,
+                tool_memory: tool_memory.clone(),
                 // Derselbe Root-Space wie `RuntimeServices::with_home_context`
                 // in Schritt 11 (Matrix-Speicher des Game Masters).
                 home_context: Arc::clone(&home_context),
@@ -3901,12 +3986,23 @@ impl RuntimeAssemblyBuilder {
             services.knowledge_store().cloned(),
         ) {
             (true, Some(knowledge)) => {
+                // Ein gewöhnliches Projekt träumt über der Session-Wurzel aus
+                // der Konfiguration des Laufs, wie bisher; ein isoliertes über
+                // der, in der seine Sitzungen gebunden sind.
+                let dream_transcripts = if isolated_project {
+                    sessions_root.clone()
+                } else {
+                    crate::dream_run::transcript_root_for_profile(
+                        &home_context.profile_dir,
+                        &config,
+                    )
+                };
                 services.with_dream_launcher(Arc::new(
                     crate::dream_run::RuntimeDreamLauncher::for_scope(
                         Arc::clone(&model),
                         knowledge,
                         stores.job_store.clone(),
-                        sessions_root.clone(),
+                        dream_transcripts,
                         Arc::clone(&config),
                         crate::dream_run::DreamScope::for_context(&home_context),
                     ),
@@ -5630,6 +5726,7 @@ fn resolve_active_uia(
     config: &ResolvedConfig,
     agents: &ConfigAgents,
     builtin: &HashMap<String, ExecutableAgentIr>,
+    roster: &AgentRoster,
 ) -> RuntimeResult<Option<ExecutableAgentIr>> {
     if !matches!(entry, EntryKind::Tui | EntryKind::OneShot) {
         return Ok(None);
@@ -5637,7 +5734,7 @@ fn resolve_active_uia(
     let name = config.harness.active_uia_definition.as_deref().ok_or_else(|| RuntimeError::Registry {
         detail: "no active UIA is configured; set harness.active_uia_definition to a user-interface agent definition".to_owned(),
     })?;
-    let ir = resolve_active_agent(Some(name), agents, builtin)?.ok_or_else(|| {
+    let ir = resolve_active_agent(Some(name), agents, builtin, roster)?.ok_or_else(|| {
         RuntimeError::Registry {
             detail: format!("UIA '{name}' did not resolve"),
         }
@@ -5702,13 +5799,14 @@ fn resolve_embedded_uia(
 /// # Argumente
 /// - `name` (`Option<&str>`): der explizit gewählte Agent; `None` heißt
 ///   „keiner“.
-/// - `agents` / `builtin`: wie [`resolve_active_agent`].
+/// - `agents` / `builtin` / `roster`: wie [`resolve_active_agent`].
 ///
 /// # Rückgabe
 /// `Ok(None)` ohne Namen, sonst `Ok(Some(ir))`.
 ///
 /// # Fehler
-/// - [`RuntimeError::Registry`], wenn der Name unbekannt ist (siehe
+/// - [`RuntimeError::Registry`], wenn der Name unbekannt oder mehrdeutig ist
+///   oder der Roster die Definition nicht aufgenommen hat (siehe
 ///   [`resolve_active_agent`]).
 /// - [`RuntimeError::Config`], wenn der Agent eine nicht zugelassene Rolle
 ///   trägt.
@@ -5716,8 +5814,9 @@ fn resolve_explicit_root_agent(
     name: Option<&str>,
     agents: &ConfigAgents,
     builtin: &HashMap<String, ExecutableAgentIr>,
+    roster: &AgentRoster,
 ) -> RuntimeResult<Option<ExecutableAgentIr>> {
-    let Some(ir) = resolve_active_agent(name, agents, builtin)? else {
+    let Some(ir) = resolve_active_agent(name, agents, builtin, roster)? else {
         return Ok(None);
     };
     match ir.role() {
@@ -5882,39 +5981,84 @@ fn split_root_and_uia_worker_models(
 
 /// Löst den benannten Wurzel-Agenten zu seiner gesenkten IR auf.
 ///
+/// # Beschreibung
+/// Der Name ist die volle ID, ein eingebauter Rollenname oder der eindeutige
+/// Kurzname (`specialization`) einer eigenen Definition; die Vorrangregeln
+/// stehen in [`ConfigAgents::definition_id_for`]. Eine eigene Definition gilt
+/// in der geklemmten Fassung des Rosters, wie als Kind.
+///
 /// # Argumente
 /// - `name` (`Option<&str>`): der Wert von `--agent`; `None` heißt „keiner".
 /// - `agents` (`&ConfigAgents`): die gesenkten Definitionen der
-///   Konfiguration. Ihre `executable_agents` haben **Vorrang** vor den
-///   eingebauten Rollen: wer
-///   eine Rolle in `[agents]` konfiguriert, startet sonst nicht (Befund
-///   Z2c-05). Die Vorrangrichtung ist dieselbe, die
-///   [`builtin_agent_definitions`] selbst anwendet.
+///   Konfiguration.
 /// - `builtin` (`&HashMap<String, ExecutableAgentIr>`): das Ergebnis von
 ///   [`lower_agent_definitions`].
+/// - `roster` (`&AgentRoster`): der Roster über denselben Definitionen.
 ///
 /// # Fehler
 /// [`RuntimeError::Registry`], wenn der Name weder konfiguriert noch eingebaut
-/// ist. **Fail-closed:** ein unbekannter `--agent`-Name startet nicht mit dem
-/// vollen Werkzeugsatz, er startet gar nicht.
+/// ist, wenn er mehrdeutig ist oder wenn der Roster einen Orchestrator oder
+/// Worker nicht aufgenommen hat. **Fail-closed:** ein unbekannter
+/// `--agent`-Name startet nicht mit dem vollen Werkzeugsatz und eine
+/// übersprungene Definition nicht ungeklemmt; beide starten gar nicht.
 fn resolve_active_agent(
     name: Option<&str>,
     agents: &ConfigAgents,
     builtin: &HashMap<String, ExecutableAgentIr>,
+    roster: &AgentRoster,
 ) -> RuntimeResult<Option<ExecutableAgentIr>> {
     let Some(name) = name else {
         return Ok(None);
     };
-    if let Some(ir) = agents.executable_agents.get(name) {
+    let id = match agents.definition_id_for(name) {
+        AgentNameLookup::Unique(id) => id,
+        AgentNameLookup::BuiltIn | AgentNameLookup::Unknown => {
+            return builtin
+                .get(name)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| RuntimeError::Registry {
+                    detail: format!("no agent definition is registered under the name '{name}'"),
+                });
+        }
+        AgentNameLookup::Ambiguous(ids) => {
+            return Err(RuntimeError::Registry {
+                detail: format!(
+                    "the agent name '{name}' is ambiguous; use one of the ids: {}",
+                    ids.join(", ")
+                ),
+            });
+        }
+    };
+    let clamped = roster
+        .entries()
+        .find(|entry| {
+            matches!(
+                &entry.source,
+                RosterSource::Custom { definition_id, .. } if definition_id == id
+            )
+        })
+        .and_then(|entry| roster.definitions().get(&entry.name));
+    if let Some(ir) = clamped {
         return Ok(Some(ir.clone()));
     }
-    builtin
-        .get(name)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| RuntimeError::Registry {
-            detail: format!("no agent definition is registered under the name '{name}'"),
-        })
+    // Eine UIA steht nie im Roster und gilt, wie sie ist. Ob die Rolle an
+    // dieser Stelle zulässig ist, prüfen die Aufrufer.
+    match agents.executable_agents.get(id) {
+        Some(ir)
+            if matches!(
+                ir.role(),
+                AgentRoleId::UserInterface | AgentRoleId::AgentSteward | AgentRoleId::UiaWorker
+            ) =>
+        {
+            Ok(Some(ir.clone()))
+        }
+        _ => Err(RuntimeError::Registry {
+            detail: format!(
+                "the agent definition '{id}' was not admitted to the agent roster and cannot start"
+            ),
+        }),
+    }
 }
 
 /// Baut die Operations-Registry eines Laufs nach seiner [`OperationSurface`].
@@ -7672,6 +7816,25 @@ impl OrchestrationObserver for StateStoreOrchestrationObserver {
     }
 }
 
+/// Session-Wurzel eines eingebetteten Laufs (`spec.embedded`).
+///
+/// # Beschreibung
+/// Seine Konfiguration kommt nicht aus dem Home und kennt deshalb nur den
+/// Default von `[session].store_dir`. Die Transkripte legt der Aufrufer
+/// (`harw-cli`, `harwness-sdk`) trotzdem dort ab, wo Home- und Profil-Layer es
+/// sagen. Gebunden wird an derselben Stelle, sonst läge das Transkript einer
+/// gebundenen Sitzung außerhalb ihres Teils. Übernommen wird nur dieser Ort,
+/// keine andere Einstellung. Nicht ladbare Layer ergeben wie beim Aufrufer den
+/// Default.
+fn embedded_transcript_root(home: &Path, profile_dir: &Path) -> PathBuf {
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile_dir.to_path_buf()])
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "runtime.embedded_session_store.config_unreadable");
+            ResolvedConfig::default()
+        });
+    crate::dream_run::transcript_root_for_profile(profile_dir, &config)
+}
+
 /// Was die Wurzelsitzung selbst über ihr Gedächtnis sagt.
 ///
 /// # Beschreibung
@@ -8095,6 +8258,10 @@ struct SpawnerInputs<'a> {
     /// [`RuntimeChildRegistryFactory::with_knowledge`] an `factory` **und**
     /// `uia_worker_factory`. `None` → kein Kind bekommt sie.
     knowledge: Option<crate::children::ChildKnowledgeSource>,
+    /// Das Projektgedächtnis der Wurzelwerkzeuge; reicht über
+    /// [`RuntimeChildRegistryFactory::with_project_memory`] an `factory`
+    /// **und** `uia_worker_factory`.
+    tool_memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
     /// Der gebundene Root-Space der Sitzung — dieselbe Instanz, die die
     /// Montage an [`crate::RuntimeServices::with_home_context`] übergibt.
     /// Reicht über [`RuntimeChildRegistryFactory::with_home_context`] an
@@ -8169,6 +8336,7 @@ fn build_spawner(
         agent_events,
         skill_roots,
         knowledge,
+        tool_memory,
         home_context,
         sessions_root,
         root_definition,
@@ -8256,6 +8424,7 @@ fn build_spawner(
         .with_home_context(Arc::clone(&home_context))
         .with_skill_catalog(config, skill_roots.clone())?
         .with_optional_knowledge(knowledge.clone())
+        .with_project_memory(tool_memory.clone())
         // Runde 5, Teil C: Diary der Kind-Agenten.
         .with_child_diary(child_diary.clone()),
     );
@@ -8316,6 +8485,7 @@ fn build_spawner(
         .with_home_context(Arc::clone(&home_context))
         .with_skill_catalog(config, skill_roots.clone())?
         .with_optional_knowledge(knowledge)
+        .with_project_memory(tool_memory)
         // Runde 5, Teil C: Diary der Kind-Agenten.
         .with_child_diary(child_diary),
     );
@@ -9107,7 +9277,8 @@ impl RuntimeAssembly {
     /// [`ManagedAgentSpawner::with_external_root_parent`] registriert wurde
     /// (W2A-02). Er entspricht der Basis-Aktivierung, die
     /// [`Self::new_root_session`] aus derselben `agent_ir` ableitet (bei
-    /// aktiver UIA: `SessionActivation::default()`). Er ist hier lesbar, weil die Anzeige den
+    /// aktiver UIA: `SessionActivation::default()` samt ihrer
+    /// `transfer_to_*`-Verbote). Er ist hier lesbar, weil die Anzeige den
     /// Unterschied „vom Modus verengt" gegen „von der Agent-Definition
     /// verboten" braucht — `harw-tui`s `/tools` (W2A-01, „noch kein
     /// Aufrufer") ist der benannte Verbraucher in Welle W2d.
@@ -9679,6 +9850,10 @@ impl RuntimeAssembly {
         }
         if let Some(ir) = self.agent_ir.as_ref() {
             session = session.with_executable_agent_ir(ir);
+        } else {
+            // W2A-02: dieselbe Basis, die der Spawner für die Wurzel führt —
+            // hier trägt sie die Zielverbote der UIA.
+            session = session.with_activation(self.activation.clone());
         }
         // #22 Welle 1B: wie ein Kind (`ManagedAgentSpawner::admit`) trägt die
         // Wurzel das Programm ihrer Definition; ohne Programm bleibt die
@@ -9891,16 +10066,24 @@ mod tests {
     #[test]
     fn an_explicit_root_agent_must_be_an_orchestrator_or_worker() -> TestResult {
         let (config, definitions) = builtin()?;
-        assert!(resolve_explicit_root_agent(None, &config, &definitions)?.is_none());
+        let roster = roster_of(&config, &definitions)?;
+        assert!(resolve_explicit_root_agent(None, &config, &definitions, &roster)?.is_none());
 
-        let explorer =
-            resolve_explicit_root_agent(Some(role_names::EXPLORER), &config, &definitions)?
-                .ok_or(TestError::Missing("explorer"))?;
+        let explorer = resolve_explicit_root_agent(
+            Some(role_names::EXPLORER),
+            &config,
+            &definitions,
+            &roster,
+        )?
+        .ok_or(TestError::Missing("explorer"))?;
         assert_eq!(explorer.role(), AgentRoleId::Worker);
 
-        let Err(unknown) =
-            resolve_explicit_root_agent(Some("definitely-not-a-role"), &config, &definitions)
-        else {
+        let Err(unknown) = resolve_explicit_root_agent(
+            Some("definitely-not-a-role"),
+            &config,
+            &definitions,
+            &roster,
+        ) else {
             return Err(TestError::Unexpected(
                 "unbekannter Agent muss scheitern".into(),
             ));
@@ -9921,7 +10104,7 @@ mod tests {
                     | AgentRoleId::ChildOrchestrator
                     | AgentRoleId::Worker
             );
-            let result = resolve_explicit_root_agent(Some(name), &config, &definitions);
+            let result = resolve_explicit_root_agent(Some(name), &config, &definitions, &roster);
             if allowed {
                 assert!(result.is_ok(), "{name}");
             } else {
@@ -9960,25 +10143,31 @@ mod tests {
         Ok((agents, definitions))
     }
 
+    /// Der Roster über genau diesen Definitionen, wie ihn die Montage baut.
+    fn roster_of(
+        agents: &ConfigAgents,
+        definitions: &HashMap<String, ExecutableAgentIr>,
+    ) -> TestResult<AgentRoster> {
+        AgentRoster::from_config(definitions, agents).map_err(ctx("Roster"))
+    }
+
     #[test]
     fn interactive_entries_require_a_configured_user_interface_agent() -> TestResult {
         let (agents, definitions) = builtin()?;
+        let roster = roster_of(&agents, &definitions)?;
         let mut config = ResolvedConfig::default();
-        let Err(error) = resolve_active_uia(EntryKind::Tui, &config, &agents, &definitions) else {
+        let Err(error) =
+            resolve_active_uia(EntryKind::Tui, &config, &agents, &definitions, &roster)
+        else {
             return Err(TestError::Unexpected("Err erwartet".into()));
         };
         assert!(matches!(error, RuntimeError::Registry { .. }));
 
-        let explorer = definitions
-            .get(role_names::EXPLORER)
-            .ok_or(TestError::Missing("explorer"))?
-            .clone();
-        let mut agents = agents;
-        config.harness.active_uia_definition = Some("not-a-uia".to_owned());
-        agents
-            .executable_agents
-            .insert("not-a-uia".to_owned(), explorer);
-        let Err(error) = resolve_active_uia(EntryKind::Tui, &config, &agents, &definitions) else {
+        // Ein auflösbarer Agent mit der falschen Rolle.
+        config.harness.active_uia_definition = Some(role_names::EXPLORER.to_owned());
+        let Err(error) =
+            resolve_active_uia(EntryKind::Tui, &config, &agents, &definitions, &roster)
+        else {
             return Err(TestError::Unexpected("Err erwartet".into()));
         };
         assert!(matches!(error, RuntimeError::Registry { .. }));
@@ -9988,9 +10177,10 @@ mod tests {
     #[test]
     fn non_interactive_entries_do_not_require_a_uia() -> TestResult {
         let (agents, definitions) = builtin()?;
+        let roster = roster_of(&agents, &definitions)?;
         let config = ResolvedConfig::default();
         assert!(
-            resolve_active_uia(EntryKind::Doctor, &config, &agents, &definitions)
+            resolve_active_uia(EntryKind::Doctor, &config, &agents, &definitions, &roster)
                 .map_err(ctx("doctor has no UIA requirement"))?
                 .is_none()
         );
@@ -10016,18 +10206,13 @@ mod tests {
             .map_err(|diagnostics| TestError::Unexpected(format!("compile: {diagnostics}")))
     }
 
-    #[test]
-    fn compiled_assembly_applies_manifest_tools_network_and_budget() -> TestResult {
-        let fixture = build_fixture()?;
-        let ir = compile_ir(
-            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.manifest@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"manifest\"\n[tools]\nadmitted = [\"fs.read\", \"fs.write\", \"web.fetch\"]\n[network]\nhosts = [\"example.com\"]\n[spawn.budget]\nmax_tokens = 71\n",
-            "acme.agent.manifest@1",
-        )?;
+    /// Das eingebettete Artefakt eines einzelnen Agenten ohne Kinder.
+    fn embedded_agent(ir: &harw_agent_dsl::ir_v2::AgentIr) -> TestResult<crate::EmbeddedAgent> {
         let artifact =
             harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::bundle::AgentInput {
                 id: ir.id.to_string(),
                 name: "manifest".to_owned(),
-                ir: serde_json::to_value(&ir).map_err(ctx("serialize IR"))?,
+                ir: serde_json::to_value(ir).map_err(ctx("serialize IR"))?,
                 files: Vec::new(),
                 children: Vec::new(),
             })
@@ -10035,8 +10220,17 @@ mod tests {
             .map_err(ctx("bundle"))?;
         let bundle =
             harw_agent_artifact::Bundle::from_artifact(&artifact).map_err(ctx("read bundle"))?;
-        let embedded =
-            crate::EmbeddedAgent::from_bundle(bundle, &artifact).map_err(ctx("embedded"))?;
+        crate::EmbeddedAgent::from_bundle(bundle, &artifact).map_err(ctx("embedded"))
+    }
+
+    #[test]
+    fn compiled_assembly_applies_manifest_tools_network_and_budget() -> TestResult {
+        let fixture = build_fixture()?;
+        let ir = compile_ir(
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.manifest@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"manifest\"\n[tools]\nadmitted = [\"fs.read\", \"fs.write\", \"web.fetch\"]\n[network]\nhosts = [\"example.com\"]\n[spawn.budget]\nmax_tokens = 71\n",
+            "acme.agent.manifest@1",
+        )?;
+        let embedded = embedded_agent(&ir)?;
         let rights = embedded.rights().clone().narrowed_by(&crate::RightsFlags {
             deny_tools: vec!["fs.write".to_owned()],
             full_access: true,
@@ -10822,8 +11016,13 @@ mod tests {
     #[test]
     fn an_unknown_agent_name_fails_closed() -> TestResult {
         let (config, definitions) = builtin()?;
-        let Err(error) = resolve_active_agent(Some("definitely-not-a-role"), &config, &definitions)
-        else {
+        let roster = roster_of(&config, &definitions)?;
+        let Err(error) = resolve_active_agent(
+            Some("definitely-not-a-role"),
+            &config,
+            &definitions,
+            &roster,
+        ) else {
             return Err(TestError::Unexpected("Err erwartet".into()));
         };
         assert!(matches!(error, RuntimeError::Registry { .. }));
@@ -10833,7 +11032,8 @@ mod tests {
     #[test]
     fn a_known_agent_name_resolves_and_narrows_the_activation() -> TestResult {
         let (config, definitions) = builtin()?;
-        let ir = resolve_active_agent(Some(role_names::EXPLORER), &config, &definitions)
+        let roster = roster_of(&config, &definitions)?;
+        let ir = resolve_active_agent(Some(role_names::EXPLORER), &config, &definitions, &roster)
             .map_err(ctx("explorer resolves"))?
             .ok_or(TestError::Missing("explorer exists"))?;
         let activation = root_activation(Some(&ir));
@@ -10861,8 +11061,9 @@ mod tests {
     #[test]
     fn without_an_agent_the_activation_cuts_nothing() -> TestResult {
         let (config, definitions) = builtin()?;
+        let roster = roster_of(&config, &definitions)?;
         assert!(
-            resolve_active_agent(None, &config, &definitions)
+            resolve_active_agent(None, &config, &definitions, &roster)
                 .map_err(ctx("none"))?
                 .is_none()
         );
@@ -10870,30 +11071,170 @@ mod tests {
         Ok(())
     }
 
-    /// Z2c-05: Eine in `[agents]` konfigurierte Rolle löst auf — und geht der
-    /// gleichnamigen eingebauten vor.
-    #[test]
-    fn a_configured_agent_wins_over_the_builtin_one() -> TestResult {
-        let (mut config, definitions) = builtin()?;
-        let explorer = definitions
-            .get(role_names::EXPLORER)
-            .ok_or(TestError::Missing("explorer exists"))?
-            .clone();
-        config
-            .executable_agents
-            .insert("hausrolle".to_owned(), explorer);
+    /// Legt eigene Definitionen (`id`, Kurzname, Rolle) in einem Home ab und
+    /// senkt sie. Jede verlangt mit `shell.exec` mehr, als ihre Basis hergibt.
+    fn own_agents(definitions: &[(&str, &str, &str)]) -> TestResult<ConfigAgents> {
+        let home = tempfile::tempdir()?;
+        for (index, (id, name, role)) in definitions.iter().enumerate() {
+            let dir = home.path().join("agents").join(format!("own-{index}"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("definition.toml"),
+                format!(
+                    "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"{role}\"\nspecialization = \"{name}\"\n[tools]\nadmitted = [\"fs.read\", \"shell.exec\"]\n"
+                ),
+            )?;
+        }
+        let config = harw_config::discover_config(&[home.path().to_path_buf()])
+            .map_err(ctx("Discovery"))?;
+        ConfigAgents::from_config(&config).map_err(ctx("Agenten senken"))
+    }
 
-        let expected = definitions
-            .get(role_names::EXPLORER)
-            .ok_or(TestError::Missing("explorer"))?
-            .tool_surface()
-            .admitted()
-            .to_vec();
-        let ir = resolve_active_agent(Some("hausrolle"), &config, &definitions)
-            .map_err(ctx("konfigurierte Rolle löst auf"))?
-            .ok_or(TestError::Missing("sie existiert"))?;
-        assert_eq!(ir.tool_surface().admitted(), expected.as_slice());
+    /// Z2c-05: Eine konfigurierte Rolle löst über ID und eindeutigen Kurznamen
+    /// auf, und zwar zur geklemmten Fassung des Rosters.
+    #[test]
+    fn a_configured_agent_resolves_by_id_and_short_name_to_its_clamped_definition() -> TestResult {
+        let id = "user.agent.own-lead@1";
+        let agents = own_agents(&[(id, "own-lead", "child-orchestrator")])?;
+        let definitions = lower_agent_definitions(&agents)?;
+        let roster = roster_of(&agents, &definitions)?;
+        let raw = agents
+            .executable_agents
+            .get(id)
+            .ok_or(TestError::Missing("own-lead"))?;
+        assert!(
+            raw.tool_surface()
+                .admitted()
+                .iter()
+                .any(|tool| tool == "shell.exec")
+        );
+        for name in [id, "own-lead"] {
+            let ir = resolve_explicit_root_agent(Some(name), &agents, &definitions, &roster)?
+                .ok_or(TestError::Missing("aufgelöster Agent"))?;
+            assert_eq!(ir.id().to_string(), id, "{name}");
+            let admitted = ir.tool_surface().admitted();
+            assert!(admitted.iter().any(|tool| tool == "fs.read"), "{name}");
+            assert!(!admitted.iter().any(|tool| tool == "shell.exec"), "{name}");
+        }
         Ok(())
+    }
+
+    #[test]
+    fn an_ambiguous_or_skipped_agent_never_starts() -> TestResult {
+        let agents = own_agents(&[
+            ("user.agent.twin-a@1", "twin", "worker"),
+            ("user.agent.twin-b@1", "twin", "worker"),
+            // Der Roster überspringt eine Definition mit eingebautem Namen.
+            ("user.agent.shadow@1", role_names::EXPLORER, "worker"),
+            ("user.agent.front@1", "front", "user-interface"),
+        ])?;
+        let definitions = lower_agent_definitions(&agents)?;
+        let roster = roster_of(&agents, &definitions)?;
+        let resolve = |name| resolve_active_agent(Some(name), &agents, &definitions, &roster);
+
+        let Err(RuntimeError::Registry { detail }) = resolve("twin") else {
+            return Err(TestError::Unexpected("mehrdeutiger Name startet".into()));
+        };
+        for id in ["user.agent.twin-a@1", "user.agent.twin-b@1"] {
+            assert!(detail.contains(id), "{detail}");
+        }
+        assert!(matches!(
+            resolve("user.agent.shadow@1"),
+            Err(RuntimeError::Registry { .. })
+        ));
+        // Der eingebaute Name behält Vorrang vor der eigenen Definition.
+        let explorer = resolve(role_names::EXPLORER)?.ok_or(TestError::Missing("explorer"))?;
+        assert_ne!(explorer.id().to_string(), "user.agent.shadow@1");
+
+        // Eine UIA steht nie im Roster und löst trotzdem auf — nur nicht als
+        // `--agent`.
+        let front = resolve("user.agent.front@1")?.ok_or(TestError::Missing("front"))?;
+        assert_eq!(front.role(), AgentRoleId::UserInterface);
+        assert!(matches!(
+            resolve_explicit_root_agent(Some("front"), &agents, &definitions, &roster),
+            Err(RuntimeError::Config { .. })
+        ));
+        Ok(())
+    }
+
+    /// Die Laufzeitsicht einer Wurzeldefinition mit der Rolle `role`.
+    fn root_ir(role: &str, tables: &str) -> TestResult<harw_agent_dsl::ir_v2::AgentIr> {
+        compile_ir(
+            &format!(
+                "schema = \"harwness.agent/v1\"\nid = \"acme.agent.root@1\"\nversion = \"1.0.0\"\nrole = \"{role}\"\nspecialization = \"root\"\n{tables}"
+            ),
+            "acme.agent.root@1",
+        )
+    }
+
+    #[test]
+    fn only_an_unstated_uia_or_a_hosted_root_may_start_every_child_orchestrator() -> TestResult {
+        let spawning = SpawnerPolicy::BuiltinRoles;
+        let grants = |spawner, hosted, ir: &harw_agent_dsl::ir_v2::AgentIr| {
+            root_child_orchestrators(spawner, hosted, Some(&ExecutableAgentIr::from(ir)))
+        };
+        let unstated = root_ir("user-interface", "")?;
+        let none = root_ir("user-interface", "[spawn]\nchild_orchestrators = []\n")?;
+        let named = ["research-orchestrator"];
+        let list = "[spawn]\nchild_orchestrators = [\"research-orchestrator\"]\n";
+        let mut listed = root_ir("user-interface", list)?;
+        let orchestrator = root_ir("root-orchestrator", list)?;
+        let silent = root_ir("root-orchestrator", "")?;
+
+        for hosted in [false, true] {
+            assert_eq!(grants(spawning, hosted, &unstated), ["*"]);
+            assert!(grants(spawning, hosted, &none).is_empty());
+            assert_eq!(grants(spawning, hosted, &listed), named);
+            assert_eq!(grants(spawning, hosted, &orchestrator), named);
+            assert!(grants(spawning, hosted, &silent).is_empty());
+            assert!(grants(SpawnerPolicy::None, hosted, &unstated).is_empty());
+            assert!(root_child_orchestrators(SpawnerPolicy::None, hosted, None).is_empty());
+        }
+        // Ein älteres Artefakt nennt die Liste, aber nicht das Kennzeichen.
+        listed.spawn.child_orchestrators_stated = false;
+        assert_eq!(grants(spawning, false, &listed), named);
+
+        assert_eq!(root_child_orchestrators(spawning, true, None), ["*"]);
+        assert!(root_child_orchestrators(spawning, false, None).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_target_denials_of_a_uia_reach_the_root_activation() -> TestResult {
+        let uia = ExecutableAgentIr::from(&root_ir(
+            "user-interface",
+            "[tools]\nforbidden = [\"transfer_to_research-orchestrator\", \"fs.write\"]\n",
+        )?);
+        let activation = with_root_target_denials(root_activation(None), Some(&uia));
+        assert!(!activation.is_tool_enabled(&ToolName::new("transfer_to_research-orchestrator")));
+        for tool in ["transfer_to_coding-orchestrator", "fs.write"] {
+            assert!(activation.is_tool_enabled(&ToolName::new(tool)), "{tool}");
+        }
+        assert_eq!(
+            with_root_target_denials(root_activation(None), None),
+            SessionActivation::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_uia_authors_only_what_it_holds_and_may_start() {
+        let tools = std::collections::BTreeSet::from(["fs.read".to_owned()]);
+        let ceiling = uia_author_ceiling(
+            tools.clone(),
+            &["*".to_owned()],
+            PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
+            2,
+            10,
+            "high".to_owned(),
+        );
+        assert_eq!(ceiling.role, AgentRoleId::UserInterface);
+        assert_eq!(ceiling.tools, tools);
+        assert_eq!(ceiling.pass_on_tools, tools);
+        assert_eq!(
+            ceiling.child_orchestrators,
+            std::collections::BTreeSet::from(["*".to_owned()])
+        );
     }
 
     /// Z2c-01: Die drei Operations-Flächen sind wirklich drei.
@@ -11351,6 +11692,12 @@ mod tests {
         assert_eq!(assembly.profile().operations, OperationSurface::None);
         assert!(assembly.sandbox().permissions().iter().next().is_none());
         assert!(assembly.spawner().is_none());
+        assert!(
+            assembly
+                .spawn_context()
+                .allowed_child_orchestrators
+                .is_empty()
+        );
         let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(matches!(
@@ -14902,6 +15249,47 @@ mod tests {
         let context = registry_model_context(&assembly)?;
         assert!(!context.iter().any(|text| text.contains("PROFILE-MARKER")));
         assert_eq!(files(&memories)?, in_profile);
+        Ok(())
+    }
+
+    /// Ein eingebetteter Lauf liest seine Konfiguration nicht aus dem Home,
+    /// bindet aber dort, wo der Aufrufer die Transkripte ablegt.
+    #[test]
+    fn an_embedded_run_binds_in_the_configured_session_store() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        std::fs::write(
+            world.profile_dir().join("config.toml"),
+            "[session]\nstore_dir = \"journal\"\n",
+        )?;
+        let ir = compile_ir(
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.manifest@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"manifest\"\n[tools]\nadmitted = [\"fs.read\"]\n",
+            "acme.agent.manifest@1",
+        )?;
+        let mut builder = builder_at(EntryKind::CompiledAgent, &world.home, &folder);
+        builder.spec.embedded = Some(Arc::new(embedded_agent(&ir)?));
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let assembly = builder.session_events(events).build()?;
+
+        let binding = |root: &Path| {
+            crate::project_memory::session_binding(root, assembly.root_session_id())
+        };
+        assert!(matches!(
+            binding(&world.profile_dir().join("journal")),
+            harw_home::SessionBinding::Part(_)
+        ));
+        assert!(!matches!(
+            binding(&world.sessions()),
+            harw_home::SessionBinding::Part(_)
+        ));
+
+        // Nicht ladbare Layer: der Default, wie beim Aufrufer.
+        std::fs::write(world.profile_dir().join("config.toml"), "[session\n")?;
+        assert_eq!(
+            embedded_transcript_root(&world.home, &world.profile_dir()),
+            world.sessions()
+        );
         Ok(())
     }
 

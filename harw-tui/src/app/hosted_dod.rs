@@ -1006,10 +1006,24 @@ impl HostedDod {
             lines.push("Configured sensor inventory unavailable.".to_owned());
         }
         if let Some(sensor) = view.sensors.get(self.selected) {
+            let position = format!("Sensor {} of {}", self.selected + 1, view.sensors.len());
+            if sensor.state == "not_present" {
+                use harw_protocol::dod::SensorFamily;
+                let family = match sensor.detail.as_ref().and_then(|detail| detail.family) {
+                    Some(SensorFamily::Thermal) => Some("thermal"),
+                    Some(SensorFamily::Gpu) => Some("gpu"),
+                    _ => None,
+                };
+                lines.push(position);
+                lines.push(crate::dod_view::not_present_line(
+                    family,
+                    &sensor.id,
+                    sensor.reason.as_deref() == Some("virtual_machine"),
+                ));
+                return lines.join("\n");
+            }
             lines.push(format!(
-                "Sensor {} of {} · {} · {}",
-                self.selected + 1,
-                view.sensors.len(),
+                "{position} · {} · {}",
                 clean(&sensor.id),
                 clean(&sensor.state),
             ));

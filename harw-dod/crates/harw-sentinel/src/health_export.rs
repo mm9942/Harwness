@@ -43,15 +43,20 @@
 //!             "removed_total": 0, "dropped_last_60s": 0, "rejected_last_60s": 1},
 //!   "landlock": {"outcome": "partially_enforced", "requested_abi": 1,
 //!                "effective_abi": 3},
-//!   "listener_history": {"state": "ok", "keys": 12, "primed": true}
+//!   "listener_history": {"state": "ok", "keys": 12, "primed": true},
+//!   "findings_export": {"written_total": 12, "lost_total": 0, "failures_total": 0}
 //! }
 //! ```
 //!
 //! - `config_digest`/`profile` are `null` when the sentinel runs on built-in
 //!   defaults (no system configuration, see `crate::main`).
 //! - `health` is one of [`health_label`]'s values (`bound`, `retrying`,
-//!   `degraded`); `degrade_reason` (`permanent`, `retries_exhausted`) is
-//!   present only for `degraded`; `last_ok_at` only after a successful poll.
+//!   `degraded`, `not_present`). `not_present` is hardware that does not
+//!   exist on this machine: thermal and GPU sensors only, neither a reading
+//!   nor an error, checked again hourly. `degrade_reason` is present for
+//!   `degraded` (`permanent`, `retries_exhausted`) and, only with evidence,
+//!   as `virtual_machine` for `not_present`; `last_ok_at` only after a
+//!   successful poll.
 //! - `readings_total`/`errors_total` count successful and failed polls of
 //!   that sensor since process start ([`SensorTracker`]). For the opt-in
 //!   `audit-auth-ipc` row, they count verified-source authentication
@@ -122,6 +127,14 @@
 //!   unchecked; otherwise `write_failed`), the number of learned `keys` and
 //!   whether the history is `primed`. `null` when the rules run without a
 //!   history.
+//! - `findings_export` (additive) reports the findings file
+//!   (`crate::export::FindingsExporter`), cumulative since process start:
+//!   `written_total` counts the rows in the file, `lost_total` the rows that
+//!   took a `seq` but are not in the file, `failures_total` the failed rows
+//!   plus a failed open at startup. The key is absent, not `null` and not
+//!   zero, when no findings export runs: none is configured
+//!   (`--findings-export`), or it was switched off at startup because the
+//!   host name is unknown.
 //! - The document carries no evidence, no raw events, no paths, no secrets.
 //!
 //! # Atomic replacement
@@ -229,6 +242,23 @@ pub struct RingCounters {
     pub overflow_samples_total: u64,
     /// Events evicted before evaluation.
     pub overflow_events_total: u64,
+}
+
+/// Counters of the findings file (`findings_export` object), cumulative
+/// since process start.
+///
+/// # Description
+/// Read from `crate::export::FindingsExporter` after the rules of a cycle
+/// ran. There is deliberately no `Default`: without a findings export the
+/// object is absent, never zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FindingsExportCounters {
+    /// Rows written to the file.
+    pub written_total: u64,
+    /// Rows that took a `seq` but are not in the file.
+    pub lost_total: u64,
+    /// Failed rows plus a failed open at startup.
+    pub failures_total: u64,
 }
 
 /// The counters that get windowed deltas, as one value.
@@ -386,6 +416,7 @@ pub const fn health_label(health: &SensorHealth) -> &'static str {
         SensorHealth::Bound => "bound",
         SensorHealth::Retrying { .. } => "retrying",
         SensorHealth::Degraded { .. } => "degraded",
+        SensorHealth::NotPresent { .. } => "not_present",
     }
 }
 
@@ -398,11 +429,15 @@ pub const fn degrade_reason_label(reason: DegradeReason) -> &'static str {
     }
 }
 
-/// The degrade reason of a [`SensorHealth`] state, only when degraded.
-const fn degrade_reason_of(health: &SensorHealth) -> Option<&'static str> {
+/// The reason of a [`SensorHealth`] state: why it degraded, or a proven
+/// explanation for missing hardware.
+const fn degrade_reason_of(health: &SensorHealth, virtual_machine: bool) -> Option<&'static str> {
     match health {
         SensorHealth::Degraded { reason } => Some(degrade_reason_label(*reason)),
-        SensorHealth::Bound | SensorHealth::Retrying { .. } => None,
+        SensorHealth::NotPresent { .. } if virtual_machine => Some("virtual_machine"),
+        SensorHealth::Bound | SensorHealth::Retrying { .. } | SensorHealth::NotPresent { .. } => {
+            None
+        }
     }
 }
 
@@ -477,13 +512,18 @@ struct SensorCounters {
 
 impl SensorCounters {
     /// Accounts one poll at `now` that left the sensor in `health`.
-    fn note_poll(&mut self, health: &SensorHealth, now: Timestamp) {
+    fn note_poll(&mut self, health: &SensorHealth, now: Timestamp, virtual_machine: bool) {
         self.last_poll_at = Some(now);
-        if matches!(health, SensorHealth::Bound) {
-            self.readings_total = self.readings_total.saturating_add(1);
-            self.last_ok_at = Some(now);
-        } else {
-            self.errors_total = self.errors_total.saturating_add(1);
+        match health {
+            SensorHealth::Bound => {
+                self.readings_total = self.readings_total.saturating_add(1);
+                self.last_ok_at = Some(now);
+            }
+            // Missing hardware is neither a reading nor an error.
+            SensorHealth::NotPresent { .. } => {}
+            SensorHealth::Retrying { .. } | SensorHealth::Degraded { .. } => {
+                self.errors_total = self.errors_total.saturating_add(1);
+            }
         }
         let label = health_label(health);
         if self
@@ -497,7 +537,7 @@ impl SensorCounters {
             self.history.push_back(SensorTransition {
                 at: now,
                 health: label,
-                degrade_reason: degrade_reason_of(health),
+                degrade_reason: degrade_reason_of(health, virtual_machine),
             });
         }
     }
@@ -513,11 +553,15 @@ impl SensorCounters {
 /// previous state [`SensorHealth::is_due`] at `now` (the very check
 /// `poll_all` makes), and the poll succeeded iff the new state is
 /// [`SensorHealth::Bound`] (`SensorHealth::advance` maps `Ok` to `Bound` and
-/// every `Err` to `Retrying`/`Degraded`). Snapshots are positional
-/// (registration order, fixed after `Sentinel::new`).
+/// every `Err` to `Retrying`/`Degraded`, or to `NotPresent` for proven
+/// missing hardware, which counts as neither success nor failure).
+/// Snapshots are positional (registration order, fixed after
+/// `Sentinel::new`).
 #[derive(Debug, Default)]
 pub struct SensorTracker {
     counters: Vec<SensorCounters>,
+    /// Whether this machine is proven to be a virtual machine.
+    virtual_machine: bool,
 }
 
 impl SensorTracker {
@@ -537,6 +581,7 @@ impl SensorTracker {
             self.counters
                 .resize_with(after.len(), SensorCounters::default);
         }
+        let virtual_machine = self.virtual_machine;
         for ((_, previous), (counters, (_, next))) in before
             .iter()
             .zip(self.counters.iter_mut().zip(after.iter()))
@@ -544,7 +589,7 @@ impl SensorTracker {
             if !previous.is_due(now) {
                 continue;
             }
-            counters.note_poll(next, now);
+            counters.note_poll(next, now, virtual_machine);
         }
     }
 
@@ -879,6 +924,8 @@ struct HealthDocument<'a> {
     listener_history: Option<ListenerHistoryLine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    findings_export: Option<FindingsExportCounters>,
 }
 
 /// Identity of the resolved DoD configuration, as reported in the document.
@@ -923,13 +970,16 @@ pub struct DocumentInputs<'a> {
     pub listener_history: Option<ListenerHistoryHealth>,
     /// Optional source coverage, independent of findings and sample counts.
     pub coverage: Option<Coverage>,
+    /// Counters of the findings file (`findings_export`); `None` when no
+    /// findings export runs (the key is absent).
+    pub findings_export: Option<FindingsExportCounters>,
     /// Reported as `written_at`.
     pub now: Timestamp,
 }
 
 impl<'a> DocumentInputs<'a> {
     /// Inputs with everything optional absent (no spool, no Landlock
-    /// report, no listener history) and zero counters.
+    /// report, no listener history, no findings export) and zero counters.
     ///
     /// # Arguments
     /// - `identity`, `snapshot`, `tracker`, `windows`: see the fields.
@@ -964,6 +1014,7 @@ impl<'a> DocumentInputs<'a> {
             landlock: None,
             listener_history: None,
             coverage: None,
+            findings_export: None,
             now,
         }
     }
@@ -991,6 +1042,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         landlock,
         listener_history,
         coverage,
+        findings_export,
         now,
     } = *inputs;
     let history_limit = MAX_HISTORY_ENTRIES
@@ -1005,7 +1057,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
             SensorLine {
                 id: id.as_str(),
                 health: health_label(health),
-                degrade_reason: degrade_reason_of(health),
+                degrade_reason: degrade_reason_of(health, tracker.virtual_machine),
                 last_ok_at: counters.last_ok_at,
                 readings_total: counters.readings_total,
                 errors_total: counters.errors_total,
@@ -1062,6 +1114,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         landlock: landlock.map(LandlockLine::of),
         listener_history: listener_history.map(ListenerHistoryLine::of),
         coverage,
+        findings_export,
     };
     let mut encoded = serde_json::to_string_pretty(&document)?;
     encoded.push('\n');
@@ -1261,6 +1314,9 @@ pub struct HealthExporter {
     /// The listener history as of the latest cycle (`listener_history`).
     listener_history: Option<ListenerHistoryHealth>,
     coverage: Option<Coverage>,
+    /// Counters of the findings file as of the latest cycle
+    /// (`findings_export`); `None` when no findings export runs.
+    findings_export: Option<FindingsExportCounters>,
     written: u64,
     failures: u64,
     /// Limits the lines about failed writes.
@@ -1282,6 +1338,7 @@ impl HealthExporter {
             landlock: None,
             listener_history: None,
             coverage: None,
+            findings_export: None,
             written: 0,
             failures: 0,
             log: LogGate::new(),
@@ -1350,6 +1407,14 @@ impl HealthExporter {
         self
     }
 
+    /// Records whether this machine is proven to be a virtual machine. Used
+    /// only as the reason of a `not_present` row.
+    #[must_use]
+    pub fn with_virtual_machine(mut self, virtual_machine: bool) -> Self {
+        self.tracker.virtual_machine = virtual_machine;
+        self
+    }
+
     /// Sets the listener history state the next document reports
     /// (`listener_history` object, PL-100 WP1.6); `crate::poll_once` calls
     /// it every cycle before [`Self::record_cycle`].
@@ -1360,6 +1425,18 @@ impl HealthExporter {
     ///   `"listener_history": null`.
     pub fn note_listener_history(&mut self, health: Option<ListenerHistoryHealth>) {
         self.listener_history = health;
+    }
+
+    /// Sets the counters of the findings file the next document reports
+    /// (`findings_export` object); `crate::poll_once` calls it every cycle
+    /// after the rules ran and before [`Self::record_cycle`].
+    ///
+    /// # Arguments
+    /// - `counters` (`Option<FindingsExportCounters>`): from
+    ///   `crate::export::FindingsExporter`; `None` when no findings export
+    ///   runs, which leaves the key out.
+    pub fn note_findings_export(&mut self, counters: Option<FindingsExportCounters>) {
+        self.findings_export = counters;
     }
 
     pub(crate) fn note_listener_baseline(
@@ -1448,6 +1525,7 @@ impl HealthExporter {
             landlock: self.landlock,
             listener_history: self.listener_history,
             coverage: self.coverage,
+            findings_export: self.findings_export,
             expected_sensors: self.expected_sensors.as_deref(),
             ..DocumentInputs::new(&self.identity, after, &self.tracker, &windows, now)
         })
@@ -1525,6 +1603,15 @@ mod tests {
         spool: Option<Spool>,
         landlock: Option<Landlock>,
         listener_history: Option<ListenerHistory>,
+        findings_export: Option<FindingsExport>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct FindingsExport {
+        written_total: u64,
+        lost_total: u64,
+        failures_total: u64,
     }
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -1910,6 +1997,54 @@ mod tests {
             .ok_or(TestError::Missing("client report"))?;
         assert_eq!(report.sensors.len(), 64);
         assert!(report.sensors.iter().all(|row| row.detail.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_missing_hardware_is_neither_a_reading_nor_an_error() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        for (virtual_machine, reason) in [(true, Some("virtual_machine")), (false, None)] {
+            let mut exporter =
+                HealthExporter::new(path.clone(), identity()).with_virtual_machine(virtual_machine);
+            let before = vec![(id("thermal-0"), SensorHealth::Bound)];
+            let after = vec![(
+                id("thermal-0"),
+                SensorHealth::NotPresent {
+                    next_check: at(3610)?,
+                },
+            )];
+            assert!(exporter.record_cycle(
+                &NullSink,
+                &before,
+                &after,
+                IpcCounters::default(),
+                RingCounters::default(),
+                at(10)?,
+            ));
+            let document = read_document(&path)?;
+            let [row] = document.sensors.as_slice() else {
+                return Err(TestError::Missing("one sensor row"));
+            };
+            assert_eq!(row.health, "not_present");
+            assert_eq!(row.degrade_reason.as_deref(), reason);
+            assert_eq!((row.readings_total, row.errors_total), (0, 0));
+            assert_eq!(row.last_ok_at, None);
+            assert_eq!(row.detail.last_poll_at, Some(at(10)?));
+            let Some([change]) = row.detail.history.as_deref() else {
+                return Err(TestError::Missing("one history entry"));
+            };
+            assert_eq!(change.health, "not_present");
+            assert_eq!(change.degrade_reason.as_deref(), reason);
+
+            let report = harw_dod_client::read_health(&path)
+                .map_err(ctx("client reader"))?
+                .ok_or(TestError::Missing("client report"))?;
+            let [read] = report.sensors.as_slice() else {
+                return Err(TestError::Missing("one client row"));
+            };
+            assert_eq!(read.health, harw_dod_client::SensorHealthState::NotPresent);
+        }
         Ok(())
     }
 
@@ -2618,6 +2753,74 @@ mod tests {
 
         let without = cycle(None, 25)?;
         assert_eq!(without.listener_history, None);
+        Ok(())
+    }
+
+    /// The findings file counters are reported as given; without a findings
+    /// export the key is missing, which differs from an export that lost
+    /// nothing.
+    #[test]
+    fn test_findings_export_counters_are_reported_and_absent_without_an_export() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        let mut exporter = HealthExporter::new(path.clone(), identity());
+        let mut cycle = |counters: Option<FindingsExportCounters>, second: i64| -> TestResult {
+            exporter.note_findings_export(counters);
+            assert!(exporter.record_cycle(
+                &NullSink,
+                &[],
+                &[],
+                IpcCounters::default(),
+                RingCounters::default(),
+                at(second)?,
+            ));
+            Ok(())
+        };
+
+        cycle(
+            Some(FindingsExportCounters {
+                written_total: 12,
+                lost_total: 1,
+                failures_total: 2,
+            }),
+            10,
+        )?;
+        assert_eq!(
+            read_document(&path)?.findings_export,
+            Some(FindingsExport {
+                written_total: 12,
+                lost_total: 1,
+                failures_total: 2,
+            })
+        );
+
+        cycle(None, 15)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).map_err(ctx("read health export"))?)
+                .map_err(ctx("parse health export"))?;
+        assert!(value.is_object());
+        assert!(
+            value.get("findings_export").is_none(),
+            "the key is missing, not null"
+        );
+
+        cycle(
+            Some(FindingsExportCounters {
+                written_total: 0,
+                lost_total: 0,
+                failures_total: 0,
+            }),
+            20,
+        )?;
+        assert_eq!(
+            read_document(&path)?.findings_export,
+            Some(FindingsExport {
+                written_total: 0,
+                lost_total: 0,
+                failures_total: 0,
+            }),
+            "real zeros of a running export are reported"
+        );
         Ok(())
     }
 

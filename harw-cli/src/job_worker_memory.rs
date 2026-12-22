@@ -18,7 +18,9 @@
 //! Die Frist kommt aus der Job-Payload (`deadline_secs`). Ablauf bricht ohne
 //! Teilzustand ab; der Job endet typisiert als `timed_out`
 //! (`JobOutcome::timed_out`, Drahtform `failed` + `timed_out: …`). Eine
-//! fehlerhafte Payload endet als `Failed`, ohne etwas zu berühren.
+//! fehlerhafte Payload endet als `Failed`, ohne etwas zu berühren. Ob die
+//! Wurzeln der Payload zum Gedächtnis dieses Job-Speichers gehören, prüft der
+//! Treiber.
 //!
 //! Abbruch ist kooperativ und unterscheidbar: der gemeinsame Treiber
 //! (`harw_ops::memory_job::run_memory_maintenance_job`) setzt ein
@@ -70,7 +72,12 @@ pub(super) async fn execute_memory_maintenance_claim(
     let spec: MemoryMaintenanceSpec = match serde_json::from_value(input) {
         Ok(spec) => spec,
         Err(error) => {
-            tracing::warn!(work_id = %work_id.as_str(), %error, "memory_maintenance payload rejected");
+            // Nur die Art des Fehlers: sein Text kann Werte der Payload zitieren.
+            tracing::warn!(
+                work_id = %work_id.as_str(),
+                category = ?error.classify(),
+                "memory_maintenance payload rejected"
+            );
             return JobOutcome::Failed {
                 reason: INVALID_PAYLOAD_REASON.to_owned(),
             };

@@ -20,7 +20,7 @@ pub(super) fn manage_notices(
     args: &Args,
 ) -> Result<Value, HostError> {
     match args.access {
-        Access::Restrict => Err(HostError::Protocol(
+        Access::Restrict | Access::Manage => Err(HostError::Protocol(
             "--notices erfordert --access read oder off.".into(),
         )),
         Access::Off => withdraw(target, args),

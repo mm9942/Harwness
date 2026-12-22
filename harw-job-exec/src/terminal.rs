@@ -1,6 +1,6 @@
 //! Additional controls for the fixed terminal and command launchers.
 
-use rustix::fs::{Mode, OFlags, fstat, open, openat};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fstat, open, openat, openat2};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -293,6 +293,11 @@ pub struct OwnerHostSetup {
     pub cgroup: TerminalCgroup,
     pub cwd_identity: TerminalDirectoryIdentity,
     pub stdio: OwnerHostStdio,
+    /// The start folder that the owner chose, pinned by the launcher. Absent
+    /// means [`OWNER_HOST_CWD`]. An ordinary start omits the field, so an older
+    /// trampoline still accepts its plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<(PathBuf, TerminalDirectoryIdentity)>,
 }
 
 impl OwnerHostSetup {
@@ -311,6 +316,10 @@ impl OwnerHostSetup {
             || plan.sandbox_requirement != SandboxRequirement::None
             || !plan.rlimits.is_empty()
             || plan.process_count.is_some()
+            // Fixed commands never run in a chosen folder.
+            || self.directory.as_ref().is_some_and(|(path, identity)| {
+                !path.is_absolute() || identity.inode == 0 || self.stdio != OwnerHostStdio::Pty
+            })
         {
             return Err(ExecError::InvalidPlan {
                 reason: "invalid owner host execution plan".into(),
@@ -339,16 +348,22 @@ impl OwnerHostSetup {
             return Err(refused("owner host process inherited no_new_privs"));
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let root = open(OWNER_HOST_CWD, flags, Mode::empty()).map_err(refused)?;
-        let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
-        let metadata = fstat(&root).map_err(refused)?;
-        if metadata.st_uid != 0
-            || metadata.st_mode & 0o077 != 0
-            || TerminalDirectoryIdentity::from_fd(&root).map_err(refused)? != self.cwd_identity
-            || TerminalDirectoryIdentity::from_fd(&cwd).map_err(refused)? != self.cwd_identity
-            || std::env::current_dir().map_err(refused)? != Path::new(OWNER_HOST_CWD)
-        {
-            return Err(refused("owner host working directory changed"));
+        if let Some((path, identity)) = &self.directory {
+            let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
+            let current = std::env::current_dir().map_err(refused)?;
+            verify_start_directory(path, *identity, &cwd, &current).map_err(refused)?;
+        } else {
+            let root = open(OWNER_HOST_CWD, flags, Mode::empty()).map_err(refused)?;
+            let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
+            let metadata = fstat(&root).map_err(refused)?;
+            if metadata.st_uid != 0
+                || metadata.st_mode & 0o077 != 0
+                || TerminalDirectoryIdentity::from_fd(&root).map_err(refused)? != self.cwd_identity
+                || TerminalDirectoryIdentity::from_fd(&cwd).map_err(refused)? != self.cwd_identity
+                || std::env::current_dir().map_err(refused)? != Path::new(OWNER_HOST_CWD)
+            {
+                return Err(refused("owner host working directory changed"));
+            }
         }
         verify_stdio_isolation()?;
         match self.stdio {
@@ -356,6 +371,31 @@ impl OwnerHostSetup {
             OwnerHostStdio::Pipes => apply_command_stdio(),
         }
     }
+}
+
+/// Prove that this process stands in the folder the launcher pinned and that
+/// its link-free name still leads there. Owner and mode are deliberately not
+/// restricted: this is a root shell, and the owner may choose any user's project.
+fn verify_start_directory(
+    path: &Path,
+    expected: TerminalDirectoryIdentity,
+    cwd: impl AsFd,
+    current: &Path,
+) -> io::Result<()> {
+    let named = openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    if TerminalDirectoryIdentity::from_fd(&named)? != expected
+        || TerminalDirectoryIdentity::from_fd(cwd)? != expected
+        || current != path
+    {
+        return Err(io::Error::other("owner host start folder changed"));
+    }
+    Ok(())
 }
 
 fn apply_pty() -> Result<(), ExecError> {

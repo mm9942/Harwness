@@ -5,9 +5,14 @@ use std::num::{NonZeroU32, NonZeroU64};
 use harw_core::admission::{IdempotencyKey, idempotent_work_id};
 use harw_plan::PlanId;
 use harw_plan_bridge::team_contribution::{
-    ContributionRequest, MAX_ARTIFACT_BYTES, MAX_TEAM_BYTES, TeamError, TeamPeer, TeamResult,
+    ContributionRequest, ContributionSpec, MAX_ARTIFACT_BYTES, MAX_TEAM_BYTES, MAX_WORK_TOKENS,
+    MAX_WORK_WALL_SECS, ReturnSchema, TeamError, TeamPeer, TeamResult,
 };
-use harw_protocol::internal_probe::peer_work::Ticket;
+use harw_protocol::internal_probe::peer_work::{
+    Action, Command, PeerAncestor, PeerEgress, PeerResource, PeerWorkTerms, Ticket, Wire,
+    assistant_commitment,
+};
+use harw_session_host::uia_grants::UNTIL_REVOKED;
 use harw_types::{ApprovalActor, ChannelId, ContentDigest, PeerId, WorkspaceId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -21,11 +26,32 @@ pub(super) const MAX_LEASE_SECS: i64 = 300;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Purpose {
     TextReviewV1,
+    /// One analysis or review by the recipient's own model.
+    AssistantWorkV1,
 }
 
 pub(crate) use harw_protocol::internal_probe::{
     InternalDestination as Destination, InternalEndpoint as Endpoint,
 };
+
+fn until_revoked() -> Timestamp {
+    UNTIL_REVOKED
+}
+
+/// What `request.work` does not say about an analysis or review.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkLimits {
+    pub egress: PeerEgress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micro_usd: Option<NonZeroU64>,
+    /// How many further delegations the recipient may start for this work.
+    #[serde(default)]
+    pub depth: u8,
+    /// The requests that led to this one, root first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestry: Vec<PeerAncestor>,
+}
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,10 +61,15 @@ pub(super) struct Grant {
     pub source: Endpoint,
     pub destination: Destination,
     pub recipient_grant_revision: NonZeroU64,
+    /// The owner chooses the end. Without one the grant lasts until revoked.
+    #[serde(default = "until_revoked")]
     pub expires_at: Timestamp,
     pub team_bytes: NonZeroU64,
     pub team_parallel: NonZeroU32,
     pub allow_origin_cancel: bool,
+    /// Present exactly for an analysis or review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<WorkLimits>,
 }
 
 fn label(value: &str) -> bool {
@@ -114,7 +145,124 @@ impl Grant {
                 return Err(TeamError::Denied);
             }
         }
+        match self.purpose {
+            Purpose::TextReviewV1 if r.work.is_none() && self.limits.is_none() => Ok(()),
+            Purpose::TextReviewV1 => Err(TeamError::Denied),
+            Purpose::AssistantWorkV1 => self.validate_work(),
+        }
+    }
+
+    fn validate_work(&self) -> TeamResult<()> {
+        let r = &self.request;
+        let spec = r.work.as_deref().ok_or(TeamError::Denied)?;
+        let terms = self.terms()?.ok_or(TeamError::Denied)?;
+        let issuer = assistant_commitment(&r.issuer.instance.key)?;
+        let recipient = assistant_commitment(&r.recipient.instance.key)?;
+        let bytes = r
+            .artifacts()
+            .map(|artifact| u64::from(artifact.max_bytes.get()))
+            .try_fold(0_u64, u64::checked_add);
+        if spec.return_schema != ReturnSchema::FindingsV1
+            // They name local work, which means nothing on another gateway.
+            || !spec.dependencies.is_empty()
+            || !label(&spec.request_id)
+            || r.artifacts()
+                .any(|artifact| artifact.max_bytes.get() > MAX_ARTIFACT_BYTES)
+            || bytes.is_none_or(|bytes| bytes > self.team_bytes.get())
+            || spec.max_tokens.get() > MAX_WORK_TOKENS
+            || spec.wall_secs.get() > MAX_WORK_WALL_SECS
+            || spec.deadline > self.expires_at
+            || !terms.valid()
+            || terms.refusal(&recipient).is_some()
+            || terms.ancestry.iter().any(|step| step.requester == issuer)
+        {
+            return Err(TeamError::Denied);
+        }
         Ok(())
+    }
+
+    /// The assignment of an analysis or review.
+    pub fn work(&self) -> Option<&ContributionSpec> {
+        match self.purpose {
+            Purpose::TextReviewV1 => None,
+            Purpose::AssistantWorkV1 => self.request.work.as_deref(),
+        }
+    }
+
+    pub fn wire(&self) -> Wire {
+        match self.purpose {
+            Purpose::TextReviewV1 => Wire::TextReview,
+            Purpose::AssistantWorkV1 => Wire::AssistantWork,
+        }
+    }
+
+    /// The terms as every command has to repeat them. None for a text review.
+    pub fn terms(&self) -> TeamResult<Option<PeerWorkTerms>> {
+        match (self.purpose, &self.request.work, &self.limits) {
+            (Purpose::TextReviewV1, None, None) => Ok(None),
+            (Purpose::AssistantWorkV1, Some(spec), Some(limits)) => Ok(Some(PeerWorkTerms {
+                purpose: spec.kind,
+                brief: spec.brief.clone(),
+                acceptance: spec.criteria.clone(),
+                resources: self
+                    .request
+                    .artifacts()
+                    .map(|artifact| PeerResource {
+                        digest: artifact.digest,
+                        max_bytes: artifact.max_bytes,
+                    })
+                    .collect(),
+                egress: limits.egress,
+                max_tokens: spec.max_tokens,
+                max_cost_micro_usd: limits.max_cost_micro_usd,
+                wall_secs: spec.wall_secs,
+                deadline: spec.deadline,
+                depth: limits.depth,
+                ancestry: limits.ancestry.clone(),
+            })),
+            _ => Err(TeamError::Denied),
+        }
+    }
+
+    pub fn command(&self, operation: Action) -> TeamResult<Command> {
+        Ok(Command {
+            ticket: self.ticket()?,
+            operation,
+            terms: self.terms()?.map(Box::new),
+        })
+    }
+
+    /// The bytes that this work reserves.
+    pub fn allowance(&self) -> u32 {
+        self.request.artifacts().fold(0, |sum, artifact| {
+            sum.saturating_add(artifact.max_bytes.get())
+        })
+    }
+
+    pub fn ancestry(&self) -> &[PeerAncestor] {
+        self.limits
+            .as_ref()
+            .map(|limits| limits.ancestry.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// This request as the last step in the ancestry of a delegated one.
+    pub fn as_ancestor(&self) -> TeamResult<PeerAncestor> {
+        let terms = self.terms()?.ok_or(TeamError::Denied)?;
+        Ok(PeerAncestor {
+            requester: assistant_commitment(&self.request.issuer.instance.key)?,
+            operation: self.ticket()?.operation,
+            depth: terms.depth,
+            max_tokens: terms.max_tokens,
+            max_cost_micro_usd: terms.max_cost_micro_usd,
+            wall_secs: terms.wall_secs,
+            deadline: terms.deadline,
+        })
+    }
+
+    /// Approved until revoked, so a restarted coordinator does not end it.
+    pub fn survives_restart(&self) -> bool {
+        self.purpose == Purpose::AssistantWorkV1 && self.expires_at == UNTIL_REVOKED
     }
 
     // No target, epoch, pin, artifact or retry parameter can create a second

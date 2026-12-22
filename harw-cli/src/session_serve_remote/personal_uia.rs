@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::membership::Registry,
-    personal_uia_grant::require_permanent_owner,
+    device_access::permanent_access_current,
     personal_uia_provision::{STORE, lock_current_remote, private_child},
 };
 
@@ -100,6 +100,7 @@ pub(super) fn mount_services(
     node: &NodeId,
     public_key: &[u8],
     membership: Arc<Registry>,
+    dod_watch: Option<&harw_runtime::dod_watch::DodOwnerHandle>,
 ) -> Result<Option<MountedServices>, HostError> {
     let remote = File::from(open_dir_nofollow(remote_dir)?);
     ensure_owned_directory(&remote)?;
@@ -239,6 +240,7 @@ pub(super) fn mount_services(
         catalog: &catalog,
         membership: &membership,
         instances: &instances,
+        dod_watch,
     };
     if history_available && activity::install(mount.host, mount.instances, mount.profile).is_err() {
         tracing::warn!("Personal UIA activity could not be mounted");
@@ -451,15 +453,18 @@ struct FleetGrants {
 }
 
 impl FleetGrants {
-    /// A grant until revocation works only while its device is an Owner
-    /// device. This takes no lock, so it can run inside the membership and
+    /// A grant until revocation works only for an Owner device, or with a
+    /// stored permanent approval for exactly this device, key, assistant, grant
+    /// revision and role. This takes no lock, so it can run inside the membership and
     /// grant guards. An unreadable registry is an error, not a missing grant.
     fn check_permanent_owner(
         &self,
+        instance: &AssistantInstanceRef,
         member: &VerifiedUserMembership,
+        revision: NonZeroU64,
         expires_at: Timestamp,
     ) -> Result<(), HostError> {
-        match require_permanent_owner(&self.remote, member, expires_at) {
+        match permanent_access_current(&self.remote, member, &instance.key, revision, expires_at) {
             Err(HostError::Revoked) if !self.registry_readable() => Err(HostError::Storage(
                 "personal UIA device registry is unavailable".into(),
             )),
@@ -496,7 +501,7 @@ impl AssistantGrantAuthority for FleetGrants {
             return Ok(None);
         };
         // A downgraded device has no grant. Every delivery checks again.
-        match self.check_permanent_owner(member, grant.expires_at) {
+        match self.check_permanent_owner(instance, member, grant.revision, grant.expires_at) {
             Ok(()) => Ok(Some(grant)),
             Err(HostError::Revoked) => Ok(None),
             Err(error) => Err(error),
@@ -515,7 +520,7 @@ impl AssistantGrantAuthority for FleetGrants {
             .get(instance)
             .ok_or(HostError::Revoked)?
             .with_current_send(instance, member, revision, expires_at, &mut || {
-                self.check_permanent_owner(member, expires_at)?;
+                self.check_permanent_owner(instance, member, revision, expires_at)?;
                 commit()
             })
     }
@@ -539,7 +544,7 @@ impl AssistantGrantAuthority for FleetGrants {
                 expires_at,
                 capability,
                 &mut || {
-                    self.check_permanent_owner(member, expires_at)?;
+                    self.check_permanent_owner(instance, member, revision, expires_at)?;
                     deliver()
                 },
             )
@@ -557,7 +562,7 @@ impl AssistantGrantAuthority for FleetGrants {
             .get(instance)
             .ok_or(HostError::Revoked)?
             .with_current_notebook_delivery(instance, member, revision, expires_at, &mut || {
-                self.check_permanent_owner(member, expires_at)?;
+                self.check_permanent_owner(instance, member, revision, expires_at)?;
                 deliver()
             })
     }
@@ -756,7 +761,14 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
                 learn: true,
             };
             let end = submission
-                .compose(connection, admission, horizon, turn, message, cancel.clone())
+                .compose(
+                    connection,
+                    admission,
+                    horizon,
+                    turn,
+                    message,
+                    cancel.clone(),
+                )
                 .await?;
             // After a stop, `RefreshRequired` promises that no reply was
             // committed. An uncertain end must not confirm it.

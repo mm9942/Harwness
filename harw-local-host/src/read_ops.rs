@@ -50,7 +50,7 @@ const SESSION_ROUTES: &[&str] = &["/compact", "/budget"];
 
 pub(crate) struct PhoneReadOps {
     owner: ApprovalActor,
-    spec: RuntimeSpec,
+    pub(crate) spec: RuntimeSpec,
     session_cwd: Option<SessionCwdResolver>,
     /// Transcript root; its metadata says whether a session names a folder.
     sessions_root: PathBuf,
@@ -83,11 +83,8 @@ impl PhoneReadOps {
         }
     }
 
-    fn admit(
-        &self,
-        caller: &OpsCaller,
-        session: Option<OpsSession>,
-    ) -> Result<OpsSession, HostError> {
+    /// The connection of the local owner itself, with at least `observe`.
+    pub(crate) fn admit_owner(&self, caller: &OpsCaller) -> Result<(), HostError> {
         let identity = &caller.identity;
         if !caller.granted.observe
             || identity.zone != TrustZone::Local
@@ -100,9 +97,37 @@ impl PhoneReadOps {
         {
             return Err(unavailable());
         }
+        Ok(())
+    }
+
+    pub(crate) fn admit(
+        &self,
+        caller: &OpsCaller,
+        session: Option<OpsSession>,
+    ) -> Result<OpsSession, HostError> {
+        self.admit_owner(caller)?;
         session
             .filter(|session| session.hosted)
             .ok_or(HostError::NotFound)
+    }
+
+    /// The runtime of `session`: the folder the core itself would run in, or
+    /// the same refusal.
+    pub(crate) fn session_spec(&self, session: &OpsSession) -> Result<RuntimeSpec, HostError> {
+        let mut spec = self.spec.clone();
+        spec.cwd = session_workdir(
+            &self.sessions_root,
+            &session.session_id,
+            self.session_cwd
+                .as_ref()
+                .and_then(|cwd| cwd(&session.session_id)),
+            &self.spec.cwd,
+        )
+        .map_err(|error| match error {
+            DriverBridgeError::Runtime(reason) => HostError::Denied(reason),
+            _ => unavailable(),
+        })?;
+        Ok(spec)
     }
 
     fn resolve_read(&self, line: &str) -> Option<RemoteResolved<'_>> {
@@ -193,7 +218,7 @@ fn observe_grant() -> RemoteGrant {
     }
 }
 
-fn unavailable() -> HostError {
+pub(crate) fn unavailable() -> HostError {
     HostError::Denied("Only scoped read commands are available on this device".to_owned())
 }
 
@@ -339,20 +364,7 @@ impl OpsPort for PhoneReadOps {
                 ));
             };
             let verb = resolved.verb;
-            let mut spec = self.spec.clone();
-            // The folder the core itself would run in, or the same refusal.
-            spec.cwd = session_workdir(
-                &self.sessions_root,
-                &session.session_id,
-                self.session_cwd
-                    .as_ref()
-                    .and_then(|cwd| cwd(&session.session_id)),
-                &self.spec.cwd,
-            )
-            .map_err(|error| match error {
-                DriverBridgeError::Runtime(reason) => HostError::Denied(reason),
-                _ => unavailable(),
-            })?;
+            let spec = self.session_spec(&session)?;
             let (config, _) = harw_runtime::load_config(&spec).map_err(|_| {
                 HostError::Storage("Cannot load the attached session configuration".to_owned())
             })?;

@@ -1,9 +1,12 @@
 //! Explicit Linux composition for the provisioned Onion fleet control plane.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::os::fd::AsFd as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use harw_cloud_gateway::fleet::{
@@ -19,7 +22,13 @@ use harw_node_transport::{
     TranscriptWrappedVerifier, node_key_fingerprint,
 };
 use harw_onion::{OnionClient, OnionClientConfig, OnionLocator, OnionServer, OnionServerConfig};
+use harw_protocol::onion_rollover::{
+    self, HubAddressReply, HubAddressRequest, fleet_hub_authority_id, fleet_hub_scope,
+};
 use harw_session_host::membership::{UserMembershipResolver, VerifiedUserMembership};
+use harw_session_remote::rollover::{
+    CheckpointOwner, HubAddressPins, LocatorAuthority, PinMount, RolloverEnrollment, RolloverError,
+};
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde::Deserialize;
 
@@ -65,6 +74,9 @@ struct Config {
     service_nickname: Option<String>,
     outbound_state: PathBuf,
     outbound_cache: PathBuf,
+    // Only for peers with an address key. Older configurations have neither.
+    #[serde(default)]
+    address_state: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +87,17 @@ struct Service {
     key_blake3: String,
     onion: String,
     surrender_key: Option<SurrenderKey>,
+    /// Lets this Hub move its Onion address by a signed change. `onion` stays
+    /// its paired identity.
+    #[serde(default)]
+    address_key: Option<AddressKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddressKey {
+    version: NonZeroU32,
+    public_key_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +122,59 @@ impl Service {
                 "every fleet hub role requires one versioned ML-DSA-87 surrender key pin".into(),
             ),
         }
+    }
+
+    /// The pinned address key as a locator authority, with its raw bytes.
+    fn address_authority(&self) -> Result<Option<(LocatorAuthority, Vec<u8>)>, String> {
+        let Some(key) = &self.address_key else {
+            return Ok(None);
+        };
+        let invalid = "a fleet hub address key needs its own versioned ML-DSA-87 pin";
+        let bytes = decode_hex(&key.public_key_hex).ok_or(invalid)?;
+        let surrender = self.surrender_verifier()?;
+        if self.role != Role::HubCandidate
+            || surrender.is_some_and(|pin| pin.public_key() == bytes.as_slice())
+        {
+            return Err(invalid.into());
+        }
+        let authority = LocatorAuthority::from_trusted_key(
+            fleet_hub_authority_id(&bytes),
+            key.version.get(),
+            bytes.clone(),
+        )
+        .map_err(|_| invalid)?;
+        Ok(Some((authority, bytes)))
+    }
+
+    /// Enroll this Hub's address chain at its paired genesis address.
+    fn address_enrollment(
+        &self,
+        fleet: &str,
+        binding: &PeerBinding,
+        transport: Option<&Vec<u8>>,
+    ) -> Result<Option<RolloverEnrollment>, String> {
+        let (Some(key), Some((authority, bytes))) = (&self.address_key, self.address_authority()?)
+        else {
+            return Ok(None);
+        };
+        let invalid = "the fleet hub address key does not fit its independently enrolled pin";
+        let hub = NodeIdentity {
+            node_id: NodeId::try_from_str(&binding.node).map_err(|_| invalid)?,
+            public_key: transport.ok_or(invalid)?.clone(),
+            key_ref: String::new(),
+        };
+        let genesis: OnionLocator = binding.onion.parse().map_err(|_| invalid)?;
+        fleet_hub_scope(
+            fleet,
+            &binding.node,
+            binding.fingerprint,
+            &fleet_hub_authority_id(&bytes),
+            key.version.get(),
+        )
+        .map_err(RolloverError::from)
+        .and_then(|scope| RolloverEnrollment::for_fleet_hub(scope, &hub, &genesis, authority))
+        .map(Some)
+        .map_err(|_| invalid.into())
     }
 
     fn binding(&self) -> Result<PeerBinding, String> {
@@ -132,6 +208,83 @@ struct TrustedService {
     role: Role,
     binding: PeerBinding,
     surrender_verifier: Option<SurrenderVerifier>,
+    address: Option<RolloverEnrollment>,
+}
+
+impl TrustedService {
+    /// The paired binding, with the onion replaced by the address that the
+    /// pinned chain names. A chain that cannot be read leaves no target.
+    fn dial_endpoint(&self, pins: Option<&HubAddressPins>) -> Option<PeerBinding> {
+        let mut target = self.binding.clone();
+        if self.address.is_some() {
+            target.onion = pins?.active_locator().ok()?.to_string();
+        }
+        Some(target)
+    }
+}
+
+/// Mount one Hub's pins with an independent floor. New state is created only
+/// when neither of the two exists. One without the other is never repaired.
+fn mount_address(
+    state: &Path,
+    binding: &PeerBinding,
+    enrollment: RolloverEnrollment,
+    current: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<HubAddressPins, String> {
+    let unavailable = "the retained fleet hub address state is unavailable or inconsistent";
+    let peer = onion_rollover::digest(
+        &[
+            b"harw:fleet-hub-address:peer:v1\0".as_slice(),
+            &binding.fingerprint,
+            binding.node.as_bytes(),
+        ]
+        .concat(),
+    );
+    let directory = |parent: &Path, name: &str| -> Option<PathBuf> {
+        let handle = private_directory(parent)?;
+        if harw_fsutil::mkdir_at(handle.as_fd(), Path::new(name), 0o700).ok()? {
+            handle.sync_all().ok()?;
+        }
+        let path = parent.join(name);
+        private_directory(&path).map(|_| path)
+    };
+    let root = directory(state, blake3::Hash::from_bytes(peer).to_hex().as_str())
+        .ok_or(unavailable)?;
+    let floor = directory(&root, "floor").ok_or(unavailable)?;
+    let journal = root.join("pins");
+    let retained = match std::fs::symlink_metadata(&journal) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(unavailable.into()),
+    };
+    let floor = crate::attach_cmd::hosted::FileCheckpointOwner::open(
+        &floor,
+        enrollment.scope(),
+        !retained,
+        current,
+    )
+    .map_err(|_| unavailable)?;
+    let known = floor.current(enrollment.scope()).map_err(|_| unavailable)?;
+    let mode = match (retained, known) {
+        (true, Some(_)) => PinMount::ReconcileExisting,
+        (false, None) => PinMount::ProvisionIfAbsent,
+        _ => return Err(unavailable.into()),
+    };
+    HubAddressPins::mount(&journal, enrollment, Arc::new(floor), mode)
+        .map_err(|_| unavailable.into())
+}
+
+/// The peer learns only what decides about a retry.
+fn address_error(error: RolloverError) -> FleetError {
+    match error {
+        RolloverError::Scope | RolloverError::Signature => FleetError::Denied,
+        RolloverError::Invalid => FleetError::Invalid,
+        RolloverError::Conflict => FleetError::Conflict,
+        RolloverError::Stale => FleetError::Stale,
+        RolloverError::Capacity => FleetError::Capacity,
+        RolloverError::OutcomeUncertain => FleetError::DurabilityUncertain,
+        _ => FleetError::Unavailable,
+    }
 }
 
 struct AuthHubSurrender {
@@ -156,7 +309,7 @@ impl SurrenderSigner for AuthHubSurrender {
 }
 
 struct Trust {
-    role_policy: policy::RolePolicy,
+    role_policy: Arc<policy::RolePolicy>,
     registry: Registry,
     peers_path: PathBuf,
     local: NodeIdentity,
@@ -164,7 +317,33 @@ struct Trust {
     local_role: Role,
     local_surrender: Option<SurrenderVerifier>,
     services: BTreeMap<String, TrustedService>,
+    // Leased by the one serving process. Other commands never dial a peer.
+    addresses: OnceLock<BTreeMap<String, Arc<HubAddressPins>>>,
     netsec: NetsecOwnerLifecycle,
+}
+
+impl Trust {
+    fn mount_addresses(&self, state: Option<&Path>) -> Result<(), String> {
+        let mut mounted = BTreeMap::new();
+        for (node, service) in &self.services {
+            let Some(enrollment) = &service.address else {
+                continue;
+            };
+            let state = state.ok_or("fleet hub address state is not configured")?;
+            let policy = Arc::clone(&self.role_policy);
+            let pins = mount_address(state, &service.binding, enrollment.clone(), move || {
+                policy.current()
+            })?;
+            mounted.insert(node.clone(), Arc::new(pins));
+        }
+        self.addresses
+            .set(mounted)
+            .map_err(|_| "fleet hub address state is already mounted".into())
+    }
+
+    fn address_pins(&self, node: &str) -> Option<&Arc<HubAddressPins>> {
+        self.addresses.get()?.get(node)
+    }
 }
 
 impl FleetTrust for Trust {
@@ -282,6 +461,57 @@ impl FleetTrust for Trust {
             .get(&binding.node)
             .filter(|service| &service.binding == binding)?;
         service.surrender_verifier.clone()
+    }
+
+    fn dial_endpoint(&self, binding: &PeerBinding) -> Option<PeerBinding> {
+        match self.services.get(&binding.node) {
+            Some(service) if &service.binding == binding => {
+                service.dial_endpoint(self.address_pins(&binding.node).map(AsRef::as_ref))
+            }
+            // Every other binding keeps meeting the identity checks alone.
+            _ => Some(binding.clone()),
+        }
+    }
+
+    fn address_change<'a>(
+        &'a self,
+        hub: &'a PeerBinding,
+        request: HubAddressRequest,
+        dialer: &'a FleetDialer,
+    ) -> Pin<Box<dyn Future<Output = Result<HubAddressReply, FleetError>> + Send + 'a>> {
+        Box::pin(async move {
+            let identity = self
+                .service_identity(hub, Role::HubCandidate)
+                .ok_or(FleetError::Denied)?;
+            let pins = self.address_pins(&hub.node).ok_or(FleetError::Denied)?;
+            if matches!(pins.state(), Err(RolloverError::OutcomeUncertain)) {
+                let pins = Arc::clone(pins);
+                tokio::task::spawn_blocking(move || pins.reconcile())
+                    .await
+                    .map_err(|_| FleetError::Unavailable)?
+                    .map_err(address_error)?;
+            }
+            let identity = &identity;
+            // This service reaches the candidate itself. Neither the address
+            // in the request nor its signature makes the candidate ready.
+            let reply = pins
+                .receive(request, move |locator, challenge| async move {
+                    let candidate = PeerBinding {
+                        onion: locator.to_string(),
+                        ..hub.clone()
+                    };
+                    dialer
+                        .call(&candidate, identity, onion_rollover::PROBE_PATH, &challenge)
+                        .await
+                        .map_err(|_| RolloverError::Probe)
+                })
+                .await
+                .map_err(address_error)?;
+            if !self.role_is_current() {
+                return Err(FleetError::Denied);
+            }
+            Ok(reply)
+        })
     }
 }
 
@@ -495,6 +725,8 @@ impl PreparedFleet {
         #[cfg(feature = "onion-fleet-compile")]
         let compile_registration = self.config.compile_registration.clone();
         self.trust.role_policy.require_current()?;
+        self.trust
+            .mount_addresses(self.config.address_state.as_deref())?;
         let tor = OnionClient::launch(&OnionClientConfig::new(
             self.config.outbound_state,
             self.config.outbound_cache,
@@ -548,12 +780,13 @@ fn read_service(
 ) -> Result<(Config, PeerBinding, OnionServerConfig), String> {
     let (policy, source) = policy::RolePolicy::load(path)
         .ok_or("select a bounded owner-private fleet configuration")?;
-    let validated = parse_service(&source, static_client)?;
+    let validated = parse_service(path, &source, static_client)?;
     policy.require_current()?;
     Ok(validated)
 }
 
 fn parse_service(
+    path: &std::path::Path,
     source: &str,
     static_client: bool,
 ) -> Result<(Config, PeerBinding, OnionServerConfig), String> {
@@ -600,6 +833,32 @@ fn parse_service(
             "use distinct private directories for the fleet publisher, client and journal".into(),
         );
     }
+    let mut addressed = false;
+    for service in &config.service_peers {
+        addressed |= service.address_authority()?.is_some();
+    }
+    let separate = |state: &Path| {
+        private_directory(state).is_some()
+            && service_paths
+                .iter()
+                .map(|path| path.as_path())
+                .chain([config.journal.as_path()])
+                .chain(path.parent())
+                .all(|other| !other.starts_with(state) && !state.starts_with(other))
+    };
+    if config.local.address_key.is_some()
+        || addressed != config.address_state.is_some()
+        || config
+            .address_state
+            .as_deref()
+            .is_some_and(|state| !separate(state))
+    {
+        return Err(concat!(
+            "select address_state as a separate private directory exactly when a fleet hub peer ",
+            "has an address key",
+        )
+        .into());
+    }
     let local_binding = config.local.binding()?;
     let locator: OnionLocator = local_binding
         .onion
@@ -644,7 +903,7 @@ async fn prepare(
 ) -> Result<PreparedFleet, String> {
     let (role_policy, source) = policy::RolePolicy::load(path)
         .ok_or("select a bounded owner-private fleet configuration")?;
-    let (config, local_binding, service_config) = parse_service(&source, static_client)?;
+    let (config, local_binding, service_config) = parse_service(path, &source, static_client)?;
     role_policy.require_current()?;
     let local_surrender = config.local.surrender_verifier()?;
     let local_id =
@@ -667,6 +926,9 @@ async fn prepare(
     for service in &config.service_peers {
         let binding = service.binding()?;
         let surrender_verifier = service.surrender_verifier()?;
+        let address_key = service.address_authority()?.map(|(_, bytes)| bytes);
+        let address =
+            service.address_enrollment(&config.fleet, &binding, keys.get(&binding.node))?;
         if binding.node == local_binding.node
             || binding.fingerprint == local_binding.fingerprint
             || !locators.insert(binding.onion.clone())
@@ -677,6 +939,7 @@ async fn prepare(
             || surrender_verifier
                 .as_ref()
                 .is_some_and(|pin| !surrender_keys.insert(pin.public_key().to_vec()))
+            || address_key.is_some_and(|key| !surrender_keys.insert(key))
             || services
                 .insert(
                     binding.node.clone(),
@@ -684,6 +947,7 @@ async fn prepare(
                         role: service.role,
                         binding,
                         surrender_verifier,
+                        address,
                     },
                 )
                 .is_some()
@@ -769,7 +1033,7 @@ async fn prepare(
     };
     role_policy.require_current()?;
     let trust = Arc::new(Trust {
-        role_policy,
+        role_policy: Arc::new(role_policy),
         registry,
         peers_path,
         local: identity,
@@ -777,6 +1041,7 @@ async fn prepare(
         local_role: config.local.role,
         local_surrender,
         services,
+        addresses: OnceLock::new(),
         netsec: NetsecOwnerLifecycle::new(netsec),
     });
     Ok(PreparedFleet {
@@ -1108,6 +1373,159 @@ onion = "{locator}"
         fs::write(&path, fixture(&legacy))?;
         assert!(read_service(&path, true).is_err());
         assert_eq!(OnionServer::stored_identity(&managed)?, Some(legacy));
+        Ok(())
+    }
+
+    fn address_key() -> TestResult<Vec<u8>> {
+        use aws_lc_rs::signature::{KeyPair as _, ML_DSA_87_SIGNING, PqdsaKeyPair};
+        let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+        Ok(key.public_key().as_ref().to_vec())
+    }
+
+    #[test]
+    fn an_address_key_needs_a_hub_peer_its_own_key_and_separate_state() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("role");
+        let state = base.join("addresses");
+        for dir in ["", "state", "cache", "outbound", "outbound-cache"] {
+            private_dir(&root.join(dir))?;
+        }
+        private_dir(&state)?;
+        let service = OnionServerConfig::new(root.join("state"), root.join("cache"));
+        let locator = OnionServer::provision_identity(&service)?;
+        let address = hex_text(&address_key()?);
+        let surrender = hex_text(&address_key()?);
+        let path = root.join("worker.toml");
+        let read = |top: &str, peer: &str| -> TestResult<Result<Config, String>> {
+            let source = format!(
+                r#"{top}version = 1
+profile = "fixture"
+fleet = "fixture"
+journal = "{root}/worker.json"
+auth_socket = "{root}/auth.sock"
+auth_peer_uid = 1
+netsec_socket = "{root}/netsec.sock"
+netsec_peer_uid = 1
+service_state = "{root}/state"
+service_cache = "{root}/cache"
+outbound_state = "{root}/outbound"
+outbound_cache = "{root}/outbound-cache"
+[local]
+role = "worker"
+node = "fixture-worker"
+key_blake3 = "{pin}"
+onion = "{locator}"
+{peer}"#,
+                root = root.display(),
+                pin = "11".repeat(32),
+            );
+            fs::write(&path, source)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(read_service(&path, false).map(|(config, _, _)| config))
+        };
+        let peer = |role: &str, surrender: &str, address: &str| {
+            format!(
+                "[[service_peers]]\nrole = \"{role}\"\nnode = \"fixture-hub\"\n\
+                 key_blake3 = \"{}\"\nonion = \"{locator}\"\n{surrender}{address}",
+                "22".repeat(32),
+            )
+        };
+        let key = |table: &str, text: &str| {
+            format!("[service_peers.{table}]\nversion = 1\npublic_key_hex = \"{text}\"\n")
+        };
+        let top = |state: &Path| format!("address_state = \"{}\"\n", state.display());
+        let surrender_key = key("surrender_key", &surrender);
+        let addressed = peer("hub_candidate", &surrender_key, &key("address_key", &address));
+
+        // An earlier configuration keeps its exact meaning.
+        let old = read("", &peer("hub_candidate", &surrender_key, ""))??;
+        assert!(old.address_state.is_none() && old.service_peers[0].address_key.is_none());
+        let new = read(&top(&state), &addressed)??;
+        assert!(new.service_peers[0].address_authority()?.is_some());
+
+        assert!(read("", &addressed)?.is_err());
+        assert!(read(&top(&state), &peer("hub_candidate", &surrender_key, ""))?.is_err());
+        for overlapping in [&base, &root, &root.join("state"), &state.join("missing")] {
+            assert!(read(&top(overlapping), &addressed)?.is_err());
+        }
+        for refused in [
+            peer("worker", "", &key("address_key", &address)),
+            peer(
+                "hub_candidate",
+                &surrender_key,
+                &key("address_key", &surrender),
+            ),
+            peer(
+                "hub_candidate",
+                &surrender_key,
+                &key("address_key", &address[2..]),
+            ),
+        ] {
+            assert!(read(&top(&state), &refused)?.is_err());
+        }
+        Ok(())
+    }
+
+    fn hex_text(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn a_dial_follows_the_pinned_chain_and_never_a_damaged_one() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path().canonicalize()?;
+        private_dir(&state)?;
+        let onion = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+        let transport = vec![7; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let service = Service {
+            role: Role::HubCandidate,
+            node: "fixture-hub".into(),
+            key_blake3: hex_text(&node_key_fingerprint(&transport).ok_or("transport key")?),
+            onion: onion.into(),
+            surrender_key: Some(SurrenderKey {
+                version: NonZeroU32::MIN,
+                public_key_hex: hex_text(&address_key()?),
+            }),
+            address_key: Some(AddressKey {
+                version: NonZeroU32::MIN,
+                public_key_hex: hex_text(&address_key()?),
+            }),
+        };
+        let binding = service.binding()?;
+        let enroll = || service.address_enrollment("fixture", &binding, Some(&transport));
+        assert!(
+            service
+                .address_enrollment("fixture", &binding, None)
+                .is_err()
+        );
+        let trusted = |address| TrustedService {
+            role: Role::HubCandidate,
+            binding: binding.clone(),
+            surrender_verifier: None,
+            address,
+        };
+        // Without a key the paired address stays the only target.
+        assert!(trusted(None).dial_endpoint(None).as_ref() == Some(&binding));
+
+        let enrollment = enroll()?.ok_or("address enrollment")?;
+        let hub = trusted(Some(enrollment.clone()));
+        assert!(hub.dial_endpoint(None).is_none());
+        let pins = mount_address(&state, &binding, enrollment.clone(), || true)?;
+        assert!(hub.dial_endpoint(Some(&pins)).as_ref() == Some(&binding));
+        drop(pins);
+        let pins = mount_address(&state, &binding, enrollment.clone(), || true)?;
+        assert_eq!(pins.state()?.active_generation, 1);
+
+        let root = fs::read_dir(&state)?.next().ok_or("peer state")??.path();
+        let journal = root.join("pins/routes-v1.json");
+        fs::write(&journal, b"{}")?;
+        assert!(hub.dial_endpoint(Some(&pins)).is_none());
+        drop(pins);
+        assert!(mount_address(&state, &binding, enrollment.clone(), || true).is_err());
+        // A floor without its journal is a loss and never a fresh start.
+        fs::rename(root.join("pins"), root.join("lost"))?;
+        assert!(mount_address(&state, &binding, enrollment, || true).is_err());
         Ok(())
     }
 

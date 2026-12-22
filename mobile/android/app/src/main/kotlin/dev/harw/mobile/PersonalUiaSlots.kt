@@ -20,6 +20,10 @@ internal class PersonalUiaSlotProps(
     val canChange: () -> Boolean,
     val onProtect: () -> Unit,
     val onRetire: (Int) -> Unit,
+    /** Opens a session of this coordinator. False means it is not available here. */
+    val onOpenSession: ((String) -> Boolean)? = null,
+    /** Puts text in the empty chat draft. It never sends. False means the draft is not free. */
+    val onDraft: ((String) -> Boolean)? = null,
 )
 
 /** The panel of one function. It fills only the places it needs. */
@@ -38,26 +42,26 @@ internal class PersonalUiaSlot(
 // PersonalUia<Name>.kt. A function without a panel stays hidden even when offered.
 private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.LIVE -> null
-    Function.NOTICES -> null
+    Function.NOTICES -> personalUiaNoticesSlot
     Function.APPROVALS -> null
-    Function.WORK_LIST -> null
+    Function.WORK_LIST -> personalUiaWorkListSlot
     Function.WORK_CONTROL -> null
     Function.POLICY -> null
     Function.CHAT_SETTINGS -> null
-    Function.PERSONA_EDITOR -> null
+    Function.PERSONA_EDITOR -> personalUiaPersonaEditorSlot
     Function.LEARNING_CONTROL -> null
     Function.PROPOSALS -> null
     Function.THREADS -> null
     Function.TRANSCRIPT -> null
     Function.ATTACHMENTS -> null
-    Function.TOPICS -> null
+    Function.TOPICS -> personalUiaTopicsSlot
     Function.WATCHES -> null
-    Function.CONTACT -> null
-    Function.DEVICES -> null
+    Function.CONTACT -> personalUiaContactSlot
+    Function.DEVICES -> personalUiaDevicesSlot
     Function.MEMORY_PROFILE -> null
     Function.REMEMBER -> null
-    Function.RESULT_DECISION -> null
-    Function.PROVISIONING -> null
+    Function.RESULT_DECISION -> personalUiaResultDecisionSlot
+    Function.PROVISIONING -> personalUiaProvisioningSlot
     Function.TEAMS -> null
     Function.DEFENSE -> null
 }

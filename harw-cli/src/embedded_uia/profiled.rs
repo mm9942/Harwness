@@ -58,7 +58,8 @@ pub(super) fn run(
             if args.host.as_ref() == Some(alias)
                 && args.socket.is_none()
                 && !args.rollover_preflight
-                && args.rollover_recover.is_none() =>
+                && args.rollover_recover.is_none()
+                && !args.rollover_fetch =>
         {
             (*peers, None)
         }

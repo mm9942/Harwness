@@ -175,7 +175,10 @@ use super::{
     check_input_declared_scope, diff_snapshots, job_state_store, last_assistant_text,
     paused_turn_outcome, sanitize_failure, snapshot_workspace,
 };
-use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox};
+use crate::runtime_jobs::{
+    JobAssemblyInputs, JobEntry, LedgerMemory, is_part_ledger, job_assembly, job_principal,
+    job_sandbox, ledger_memory, withhold_part,
+};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Konstanten
@@ -1117,6 +1120,7 @@ async fn run_target_rounds(
             }
             Ok(_) => {}
             Err(error) => {
+                let error = withhold_part(job_store, error);
                 tracing::warn!(work_id = %work_id.as_str(), error = %error, "work-driver approval sidecar unreadable");
             }
         }
@@ -1165,6 +1169,7 @@ async fn run_target_rounds(
             Err(error) => Err(std::io::Error::other(error)),
         };
         if let Err(error) = written {
+            let error = withhold_part(job_store, error);
             tracing::error!(work_id = %work_id.as_str(), error = %error, "work-driver state could not be written");
             return RoundsEnd::Finished(JobOutcome::Failed {
                 reason: format!("work-driver state not written: {error}"),
@@ -2617,7 +2622,7 @@ pub(super) async fn execute_work_driver_claim(
                 tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver input rejected");
                 return JobOutcome::Failed { reason };
             }
-            let goals = match open_goal_store(&runtime_root.cwd, &input.goal_id, &record) {
+            let goals = match open_goal_store(runtime_root, &job_store, &input.goal_id, &record) {
                 Ok(goals) => goals,
                 Err(reason) => {
                     tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver goal store unavailable");
@@ -2636,7 +2641,7 @@ pub(super) async fn execute_work_driver_claim(
             )
         }
         WorkDriverRunInput::Plan(input) => {
-            let goals = match project_goals_directory(&runtime_root.cwd) {
+            let goals = match project_goals_directory(runtime_root, &job_store) {
                 Ok(directory) => {
                     GoalStoreSource::PlanOnly(directory.join(crate::DEFAULT_GOAL_SPACE))
                 }
@@ -3055,21 +3060,40 @@ fn judge_model_selection(
     Ok(None)
 }
 
-fn project_goals_directory(cwd: &Path) -> Result<PathBuf, String> {
-    let project = harw_home::project::discover_project(cwd, &[])
+// Goals liegen dort, wo auch der Job-Speicher liegt: im Teil des isolierten
+// Projekts, sonst im Ordner des Projekts.
+fn project_goals_directory(root: &JobRuntimeRoot, jobs: &JobStore) -> Result<PathBuf, String> {
+    if let LedgerMemory::Part(part) = ledger_memory(&root.home, &root.cwd, jobs)? {
+        return Ok(part.context.project_home.goals_dir());
+    }
+    if crate::runtime_entry::profile_memory_context(&root.home, &root.cwd).is_ok_and(|context| {
+        context.memory.state() == harw_home::ProjectMemoryState::Isolated
+    }) {
+        return Err("the project has its own memory; this job is not part of it".to_owned());
+    }
+    let project = harw_home::project::discover_project(&root.cwd, &[])
         .map_err(|error| format!("no project for the goal store: {error}"))?;
     Ok(harw_home::project::ProjectHome::at(&project).goals_dir())
 }
 
 fn open_goal_store(
-    cwd: &Path,
+    runtime_root: &JobRuntimeRoot,
+    jobs: &JobStore,
     goal_id: &str,
     record: &harw_job_runtime::StoredJob,
 ) -> Result<Arc<dyn GoalStore>, String> {
     let prepared = has_admitted_launch(record);
-    let root = worker_goal_root(&project_goals_directory(cwd)?, goal_id, prepared);
+    let goals_dir = project_goals_directory(runtime_root, jobs)?;
+    let root = worker_goal_root(&goals_dir, goal_id, prepared);
     let store = FileGoalStore::new(&root)
-        .map_err(|error| format!("goal store unusable: {error}"))?
+        .map_err(|error| {
+            // Der Fehler nennt den Pfad und damit den Teil.
+            if is_part_ledger(jobs) {
+                "goal store unusable".to_owned()
+            } else {
+                format!("goal store unusable: {error}")
+            }
+        })?
         .with_live_reads();
     if prepared && !prepared_goal_is_current(record, &store) {
         return Err(
@@ -3163,6 +3187,14 @@ impl StoreGoalAccess {
             goal_revision: Mutex::new(None),
         });
         self
+    }
+
+    // Ein Speicherfehler, der geloggt wird, nennt keinen Teil.
+    fn without_part(&self, error: String) -> String {
+        match self.parent.as_ref() {
+            Some(parent) => withhold_part(&parent.jobs, error),
+            None => error,
+        }
     }
 
     fn checked_parent(&self, input: &WorkDriverJobInput) -> Result<&ParentClaimAccess, String> {
@@ -3379,7 +3411,9 @@ impl GoalAccess for StoreGoalAccess {
         let goals = self.bound_goals()?;
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         for item in evidence {
-            let current = self.goal(goal_id)?;
+            let current = self
+                .goal(goal_id)
+                .map_err(|error| self.without_part(error))?;
             let held = self
                 .parent
                 .as_ref()
@@ -3410,7 +3444,7 @@ impl GoalAccess for StoreGoalAccess {
                         Ok(())
                     },
                 )
-                .map_err(|error| format!("evidence not attached: {error}"))?;
+                .map_err(|error| self.without_part(format!("evidence not attached: {error}")))?;
             if let Some(parent) = self.parent.as_ref() {
                 *parent
                     .goal_revision
@@ -4329,6 +4363,42 @@ mod tests {
     use harw_session_store::{ClaimRequest, CompleteRequest};
     use harw_types::WorkspaceId;
     use std::collections::VecDeque;
+
+    /// Ein Job-Speicher bestimmt den Ort der Goals; ein Speicher des Profils
+    /// kommt an die Goals eines isolierten Projekts nicht heran.
+    #[test]
+    fn goals_lie_beside_the_ledger_of_an_isolated_project() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let root_of = |cwd: PathBuf| JobRuntimeRoot {
+            home: world.home.clone(),
+            cwd,
+        };
+        let profile = JobStore::new(&world.profile_dir());
+
+        let shop = root_of(world.folder("shop")?);
+        let project = harw_home::project::discover_project(&shop.cwd, &[])
+            .map_err(ctx("discover project"))?;
+        assert_eq!(
+            project_goals_directory(&shop, &profile).map_err(ctx("ordinary goals"))?,
+            harw_home::project::ProjectHome::at(&project).goals_dir()
+        );
+
+        let garden = root_of(world.isolated("garden")?);
+        let context = crate::runtime_entry::profile_memory_context(&world.home, &garden.cwd)
+            .map_err(ctx("resolve project"))?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let layout = some_or(context.memory.part_layout(), "isolated part")?;
+        let jobs = JobStore::new(&layout.root);
+
+        let goals = project_goals_directory(&garden, &jobs).map_err(ctx("goals of the part"))?;
+        assert_eq!(goals, context.project_home.goals_dir());
+        assert!(goals.starts_with(&layout.root));
+        assert!(project_goals_directory(&garden, &profile).is_err());
+        assert!(project_goals_directory(&shop, &jobs).is_err());
+        Ok(())
+    }
 
     #[test]
     fn named_driver_refuses_a_different_explicit_judge_and_reuses_the_approved_backend() {

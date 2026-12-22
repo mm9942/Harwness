@@ -83,6 +83,8 @@ enum Operation {
     Planning(owner::Planning),
     /// Prüft den Terminplan oder bestätigt eine Änderung nach Vorschau.
     Scheduling(owner::Scheduling),
+    /// Legt Erinnerungen und Seitenprüfungen an, bearbeitet sie oder setzt sie fort.
+    Automation(owner::Automation),
     /// Prüft die Kontaktregeln der aktuellen Assistenz.
     Outreach(owner::Outreach),
     /// Zeigt den gemeinsamen Lesestand mit der neuesten Seite.
@@ -110,6 +112,10 @@ enum Operation {
         #[arg(long)]
         review: String,
     },
+    /// Zeigt oder ändert, wann der Assistent sich von selbst melden darf.
+    Contact(slots::ContactArguments),
+    /// Liest geprüfte Ergebnisse und entscheidet nach Vorschau darüber.
+    Results(slots::ResultArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
     History {
         #[arg(long, value_name = "MESSAGE", conflicts_with = "item")]
@@ -198,7 +204,13 @@ enum Operation {
         reference: PathBuf,
     },
     /// Aktualisiert den Status des zuletzt ausgewählten Hintergrundauftrags.
-    Activity,
+    Activity {
+        /// Zeigt stattdessen bis zu eine Stunde lang jede Änderung der laufenden Arbeit.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Zeigt, woran die Assistenz arbeitet, was wartet und was beendet ist.
+    Tasks(activity::TasksArgs),
     /// Entfernt lokale Auswahl, Leseposition, offenen Beleg und Statusbezug.
     Forget {
         #[arg(long)]
@@ -239,6 +251,9 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
         let Some(operation) = operation else {
             return chat.interactive().await;
         };
+        if matches!(operation, Operation::Activity { follow: true }) {
+            return chat.follow_activity(&printer).await;
+        }
         let mut report = chat.cli(operation).await?;
         report.view.rows.append(&mut report.cli_notes);
         chat.verify().await?;
@@ -493,6 +508,9 @@ struct Chat {
     preview: Option<AssistantCycleConfirmation>,
     /// Read-only tracking is opt-in and limited to this interactive session.
     following: Option<String>,
+    /// Last known work state and the entry followed in this session.
+    work: activity::WorkView,
+    defense: slots::DefenseState,
     /// The caller manages several servers and takes over a server change.
     servers: bool,
 }
@@ -565,6 +583,8 @@ impl Chat {
             completed: None,
             preview: None,
             following: None,
+            work: activity::WorkView::default(),
+            defense: slots::DefenseState::default(),
             servers: false,
         })
     }
@@ -631,6 +651,8 @@ impl Chat {
         self.completed = None;
         self.preview = None;
         self.following = None;
+        self.work = activity::WorkView::default();
+        self.defense = slots::DefenseState::default();
     }
 
     async fn directory(&self) -> Result<Vec<Snapshot>, String> {
@@ -912,7 +934,15 @@ impl Chat {
                     .await
             }
             Operation::Watch { kind, reference } => self.watch(kind, &reference).await,
-            Operation::Activity => self.activity().await,
+            Operation::Activity { .. } => self.activity().await,
+            Operation::Tasks(args) => self.work(args.action()).await,
+            Operation::Contact(arguments) => {
+                self.domain(Domain::Contact(arguments.action()?)).await
+            }
+            Operation::Results(arguments) => {
+                self.domain(Domain::ResultDecision(arguments.action()?))
+                    .await
+            }
             Operation::Assigned => self.assigned().await,
             Operation::Endpoints { review } => self.endpoints(review.as_deref()).await,
             Operation::Learning(args) => self.learning(args.command(), None).await,
@@ -924,6 +954,10 @@ impl Chat {
             Operation::Scheduling(args) => {
                 let (action, review) = args.command()?;
                 self.scheduling(action, review.as_deref(), None).await
+            }
+            Operation::Automation(args) => {
+                let (action, review) = args.command()?;
+                self.automation(action, review.as_deref(), None).await
             }
             Operation::Outreach(args) => {
                 let (action, review) = args.command()?;
@@ -1041,6 +1075,10 @@ impl Chat {
             self.retire();
             return Ok(self.chooser(&rows)?.view);
         }
+        // The list reads its own state. A slow probe would refuse the command.
+        if !matches!(command, Command::Domain(Domain::WorkList(_))) {
+            self.probe_work().await?;
+        }
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {
                 if self.require(Capability::ReadConversation).is_ok() {
@@ -1079,6 +1117,11 @@ impl Chat {
                 review,
                 source,
             } => self.scheduling(action, review.as_deref(), source).await?,
+            Command::Automation {
+                action,
+                review,
+                source,
+            } => self.automation(action, review.as_deref(), source).await?,
             Command::Outreach { action, review } => {
                 self.outreach(action, review.as_deref()).await?
             }
@@ -1373,6 +1416,38 @@ mod notice_command_tests {
         ] {
             assert!(parse(args).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn work_contact_results_and_automation_have_their_own_commands() -> TestResult {
+        assert!(matches!(
+            operation(&["activity"])?,
+            Operation::Activity { follow: false }
+        ));
+        assert!(matches!(
+            operation(&["activity", "--follow"])?,
+            Operation::Activity { follow: true }
+        ));
+        assert!(matches!(
+            operation(&["tasks", "--state", "waiting"])?,
+            Operation::Tasks(_)
+        ));
+        assert!(parse(&["tasks", "--work", "h", "--state", "running"]).is_err());
+        assert!(matches!(operation(&["contact"])?, Operation::Contact(_)));
+        // A change always names the page or preview it was decided on.
+        assert!(parse(&["contact", "--contact-mode", "personal"]).is_err());
+        // Its value must not reach the global option --mode.
+        let change = ["contact", "--contact-mode", "personal", "--review", "t"];
+        assert!(matches!(operation(&change)?, Operation::Contact(_)));
+        assert!(matches!(
+            operation(&["results", "list"])?,
+            Operation::Results(_)
+        ));
+        assert!(matches!(
+            operation(&["automation", "inspect"])?,
+            Operation::Automation(_)
+        ));
         Ok(())
     }
 }

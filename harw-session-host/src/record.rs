@@ -143,6 +143,10 @@ pub struct HostedSessionRecord {
     /// explicitly (`SessionHost::bind_tool_agent`), each with its delegates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_agents: Vec<String>,
+    /// Agent definition chosen for the session (`None`: the host default). It
+    /// gives no rights; tier and creator authority stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1015,6 +1019,7 @@ mod tests {
             generation: 1,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         })
     }
 
@@ -1164,6 +1169,21 @@ mod tests {
                 .and_then(|r| r.creator_execution),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_agent_is_kept_and_a_record_without_one_keeps_its_shape() -> TestResult {
+        let plain = record("s-8", HostedState::Idle, 100)?;
+        let json = serde_json::to_value(&plain)?;
+        assert!(json.get("agent").is_none());
+        assert_eq!(serde_json::from_value::<HostedSessionRecord>(json)?, plain);
+        let mut chosen = plain;
+        chosen.agent = Some("root-orchestrator".into());
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        store.save(&chosen)?;
+        assert_eq!(store.load(&chosen.session_id)?, Some(chosen));
         Ok(())
     }
 

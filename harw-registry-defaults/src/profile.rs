@@ -1371,6 +1371,7 @@ pub fn known_tool_specs() -> &'static [ToolSpec] {
                 profile_agents_dir: None,
                 mode: DefinitionWriteMode::ProposalOnly,
                 ceiling: None,
+                memory: None,
             };
             let providers = profile_tool_providers(
                 *profile,
@@ -3075,6 +3076,11 @@ pub struct AgentDefinitionAccess {
     /// `SkillProposalToolProvider` nur `skills.validate`/
     /// `skills.list_proposals`).
     pub ceiling: Option<DefinitionAuthorCeiling>,
+    /// Das aufgelöste Projektgedächtnis der Sitzung für den daneben
+    /// montierten `SkillProposalToolProvider`: ein isoliertes Projekt behält
+    /// seine Skill-Vorschläge im eigenen Anteil. `None` ⇒ wie ohne
+    /// Projektgedächtnis.
+    pub memory: Option<crate::memory_tools::ToolMemory>,
 }
 
 /// Die Agentendefinitions-Werkzeuge, die `AgentDefinitionToolProvider`
@@ -3763,23 +3769,27 @@ fn profile_tool_providers(
             // Skill-Vorschläge liegen neben `<profil>/agents` unter
             // `<profil>/skills`; die Decke übernimmt Rolle und Werkzeuge der
             // Agentendefinitions-Decke (MCPs kennt dieser Pfad nicht —
-            // fail-closed leer).
-            let skill_proposals: Arc<dyn ToolProvider> = Arc::new(SkillProposalToolProvider::new(
-                agent_definition_access
-                    .profile_agents_dir
-                    .as_ref()
-                    .and_then(|dir| dir.parent())
-                    .map(|profile| profile.join("skills")),
-                agent_definition_access.mode,
-                agent_definition_access
-                    .ceiling
-                    .as_ref()
-                    .map(|ceiling| SkillAuthorCeiling {
-                        role: ceiling.role,
-                        tools: ceiling.tools.clone(),
-                        mcps: Default::default(),
-                    }),
-            ));
+            // fail-closed leer). In einem isolierten Projekt verlegt das
+            // Projektgedächtnis die Ablage in dessen Anteil.
+            let skill_proposals: Arc<dyn ToolProvider> = Arc::new(
+                SkillProposalToolProvider::new(
+                    agent_definition_access
+                        .profile_agents_dir
+                        .as_ref()
+                        .and_then(|dir| dir.parent())
+                        .map(|profile| profile.join("skills")),
+                    agent_definition_access.mode,
+                    agent_definition_access
+                        .ceiling
+                        .as_ref()
+                        .map(|ceiling| SkillAuthorCeiling {
+                            role: ceiling.role,
+                            tools: ceiling.tools.clone(),
+                            mcps: Default::default(),
+                        }),
+                )
+                .with_project_memory(agent_definition_access.memory),
+            );
             let agent_definitions: Arc<dyn ToolProvider> = Arc::new(
                 crate::agent_definition_tools::AgentDefinitionToolProvider::new(
                     agent_definition_access.project_agents_dir,
@@ -4585,6 +4595,7 @@ pub fn assemble_registry_with_named_context(
         profile_agents_dir: None,
         mode: DefinitionWriteMode::ProposalOnly,
         ceiling: None,
+        memory: None,
     });
     // `AgentStewardship` bewirbt/registriert genau die Werkzeuge, die
     // `AgentDefinitionToolProvider` unter `agent_definition_access`
@@ -4865,6 +4876,7 @@ mod tests {
                 pass_on_tools: std::collections::BTreeSet::new(),
                 child_orchestrators: std::collections::BTreeSet::new(),
             }),
+            memory: None,
         };
         let assembled = assemble_registry_for_project_with_definition_access(
             RegistryProfile::AgentStewardship,
@@ -4883,6 +4895,101 @@ mod tests {
         expected.extend(AGENT_DEFINITION_TOOLS.iter().map(|name| (*name).to_owned()));
         assert_eq!(registered_names(&assembled), expected);
         assert_eq!(assembled.identity.tools_available, expected);
+        Ok(())
+    }
+
+    /// Der Steward eines isolierten Projekts legt Skill-Vorschläge in dessen
+    /// Anteil ab, nie unter `<profil>/skills`.
+    #[tokio::test]
+    async fn test_a_steward_of_an_isolated_project_proposes_skills_into_its_part() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World};
+        use harw_agent_dsl::roles::AgentRoleId;
+        use harw_authority::{SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
+        use harw_tools::{ToolCall, ToolExecutionContext, ToolOutput};
+        use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+
+        let world = World::new()?;
+        let record = world.isolate("garden", Reads::default(), false)?;
+        let folder = world.folder("garden")?;
+        let project = ProjectContext {
+            cwd: folder.clone(),
+            project_root: folder,
+            docs: Vec::new(),
+        };
+        let access = AgentDefinitionAccess {
+            project_agents_dir: None,
+            profile_agents_dir: Some(world.profile().join("agents")),
+            mode: DefinitionWriteMode::ProposalOnly,
+            ceiling: Some(DefinitionAuthorCeiling {
+                role: AgentRoleId::UserInterface,
+                tools: ["fs.read", "shell.exec"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                permissions: PermissionSet::empty(),
+                max_depth: 0,
+                budget_tokens: 0,
+                effort_cap: None,
+                pass_on_tools: std::collections::BTreeSet::new(),
+                child_orchestrators: std::collections::BTreeSet::new(),
+            }),
+            memory: Some(world.memory("garden")?),
+        };
+        let assembled = assemble_registry_for_project_with_definition_access(
+            RegistryProfile::AgentStewardship,
+            &project,
+            IdentityOverrides::default(),
+            ApprovalModeCell::default(),
+            Some(access),
+        )
+        .map_err(ctx("assemble"))?;
+        let name = ToolName::new("skills.propose");
+        let executor = assembled
+            .registry
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&name))
+            .ok_or(TestError::Missing("skills.propose"))?;
+
+        let base = world.folder("sandbox")?;
+        let tenant = TenantId::from_str("test-tenant");
+        let workspace = WorkspaceId::from_str("project");
+        let registration = WorkspaceRegistration {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            root: world.folder("sandbox/project")?,
+        };
+        let binding = WorkspaceRegistry::build(&base, [registration])
+            .map_err(ctx("workspace registry"))?
+            .resolve(&tenant, &workspace)
+            .map_err(ctx("resolve workspace"))?;
+        let execution = ToolExecutionContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            SandboxSpec::from_resolved(binding, PermissionSet::empty()),
+        );
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name,
+            arguments: serde_json::json!({
+                "skill_toml": "name = \"release-notes\"\ndescription = \"Schreibt Release-Notes \
+                               aus Commit-Historie, wenn nach einem Changelog gefragt wird\"\n\
+                               tools = [\"fs.read\", \"shell.exec\"]\n",
+                "instructions": "Fasse Commits zusammen.",
+            }),
+        };
+        match executor
+            .execute(&execution, &call)
+            .await
+            .map_err(ctx("execute"))?
+        {
+            ToolOutput::Json { content } => {
+                assert_eq!(content["ok"], serde_json::json!(true), "{content}");
+            }
+            other => return Err(TestError::Unexpected(format!("kein JSON: {other:?}"))),
+        }
+        assert!(world.part_dir(&record)?.join("skills").is_dir());
+        assert!(!world.profile().join("skills").exists());
         Ok(())
     }
 
@@ -7643,6 +7750,7 @@ mod tests {
                 profile_agents_dir: None,
                 mode: DefinitionWriteMode::ProposalOnly,
                 ceiling: None,
+                memory: None,
             };
 
             FULL_SYS_SCOPE.set(None);

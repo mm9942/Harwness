@@ -11,9 +11,13 @@ use std::{
 
 use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath};
 use harw_job_store::{RecordLock, RecordStore};
-use harw_plan_bridge::team_contribution::{MAX_TEAM_BYTES, TeamError, TeamResult};
+use harw_plan_bridge::team_contribution::{
+    ContributionResult, MAX_TEAM_BYTES, TeamError, TeamResult, check_result,
+};
 use harw_protocol::{
-    internal_probe::peer_work::{Action, Command, Receipt, State, TextReview, Ticket},
+    internal_probe::peer_work::{
+        Action, PeerAncestor, Receipt, State, TextReview, Ticket, WorkUse,
+    },
     uia::{AssistantInstanceKey, AssistantScope},
 };
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
@@ -40,6 +44,11 @@ const CHECKPOINTS: &str = "personal-uia-peer-checkpoints-v1";
 const LOCK: &str = "reservations";
 const MAX_ENTRIES: usize = 256;
 const MAX_JOURNAL: usize = 2 * 1024 * 1024;
+/// A new analysis or review leaves this much room, so that every open entry
+/// can still be settled.
+const JOURNAL_RESERVE: usize = 256 * 1024;
+/// Results received as origin. The ledger only keeps their digest.
+const RESULTS: &str = "results";
 // Keep capacity available for another local instance, even when a
 // coordinator attempts to reserve its maximum across several teams.
 const MAX_INSTANCE_PARALLEL: usize = MAX_PARALLEL / 2;
@@ -80,15 +89,76 @@ impl Entry {
             return 0;
         }
         match self.status() {
-            State::CancelledBeforeAdmission | State::Cancelled { started: false, .. } => 0,
+            State::CancelledBeforeAdmission
+            | State::Cancelled { started: false, .. }
+            | State::Declined { .. } => 0,
             State::Reviewed { review, .. } => u64::from(review.bytes),
-            _ => u64::from(self.grant.request.artifact.max_bytes.get()),
+            _ => u64::from(self.grant.allowance()),
+        }
+    }
+
+    /// Whether an analysis or review may have used, or may still use, its
+    /// limits.
+    fn holds_limits(&self) -> bool {
+        self.reserved
+            && self.grant.work().is_some()
+            && !matches!(
+                self.status(),
+                State::CancelledBeforeAdmission
+                    | State::Cancelled { started: false, .. }
+                    | State::Declined { .. }
+            )
+    }
+
+    /// Tokens that count against the request that this one came from. Open,
+    /// uncertain and unmeasured work counts with its whole limit. A failure
+    /// that used more than that counts no further, so that recording it can
+    /// never make the ledger invalid.
+    pub fn reserved_tokens(&self) -> u64 {
+        let Some(spec) = self.grant.work().filter(|_| self.holds_limits()) else {
+            return 0;
+        };
+        let limit = spec.max_tokens.get();
+        match self.status() {
+            State::Completed { used, .. }
+            | State::Failed {
+                used: Some(used), ..
+            } => used.tokens.unwrap_or(limit).min(limit),
+            _ => limit,
+        }
+    }
+
+    /// Nobody measures the cost, so the whole limit stays reserved.
+    fn reserved_cost(&self) -> u64 {
+        self.grant
+            .limits
+            .as_ref()
+            .filter(|_| self.holds_limits())
+            .and_then(|limits| limits.max_cost_micro_usd)
+            .map_or(0, NonZeroU64::get)
+    }
+
+    /// The use of an analysis or review. None while it is not known, which is
+    /// distinct from zero for work that never started.
+    pub fn used(&self) -> Option<WorkUse> {
+        self.grant.work()?;
+        match self.status() {
+            State::Completed { used, .. } => Some(used),
+            State::Failed { used, .. } => used,
+            State::CancelledBeforeAdmission
+            | State::Cancelled { started: false, .. }
+            | State::Declined { .. } => Some(WorkUse {
+                tokens: Some(0),
+                wall_secs: 0,
+            }),
+            _ => None,
         }
     }
 
     fn validate(&self, owner: &AssistantScope) -> TeamResult<()> {
         let local = &self.grant.party(self.side).instance;
         let state = self.status();
+        let work = self.grant.work();
         if &local.key.scope != owner
             || self.authorized_epoch < local.coordinator.epoch
             || self.ticket != self.grant.ticket()?
@@ -96,8 +166,10 @@ impl Entry {
             || self.owner.device_key == [0; 32]
             || (self.side == Side::Recipient
                 && (self.execution_requested || self.awaiting_receipt.is_some()))
-            || (self.execution_requested && (!self.reserved || state.placement().is_none()))
+            || (self.execution_requested
+                && (work.is_some() || !self.reserved || state.placement().is_none()))
             || (self.side == Side::Origin
+                && work.is_none()
                 && matches!(state, State::Reviewed { .. } | State::Failed { .. })
                 && !self.execution_requested)
             || self.awaiting_receipt.is_some_and(|action| {
@@ -113,13 +185,25 @@ impl Entry {
                         Action::Cancel => !self.cancel_requested || !self.grant.allow_origin_cancel,
                     }
             })
-            || (!self.reserved && !matches!(state, State::Unseen | State::CancelledBeforeAdmission))
+            || (!self.reserved
+                && !matches!(
+                    state,
+                    State::Unseen
+                        | State::CancelledBeforeAdmission
+                        | State::Waiting
+                        | State::Declined { .. }
+                ))
             || self.receipt.as_ref().is_some_and(|receipt| {
-                !receipt.matches(&Command {
-                    ticket: self.ticket.clone(),
-                    operation: Action::Inspect,
-                })
+                receipt.ticket != self.ticket
+                    || !receipt.authentic()
+                    || receipt.output.is_some()
+                    || !receipt.status.speaks(self.grant.wire())
             })
+            || matches!(
+                (state, work),
+                (State::Completed { used, .. }, Some(spec))
+                    if used.tokens.is_some_and(|tokens| tokens > spec.max_tokens.get())
+            )
             || state.placement().is_some_and(|p| {
                 p.lease_epoch != NonZeroU64::MIN
                     || p.lease_commitment.as_bytes() == &[0u8; 32]
@@ -164,7 +248,15 @@ impl Entry {
         }
         match prior {
             State::Unseen => true,
-            State::Reserved => !matches!(next, State::Unseen),
+            State::Waiting => !matches!(next, State::Unseen),
+            State::Reserved => !matches!(
+                next,
+                State::Unseen | State::Waiting | State::Declined { .. }
+            ),
+            State::Running { .. } => {
+                matches!(next, State::Uncertain { .. })
+                    || (next.terminal() && !matches!(next, State::Cancelled { started: false, .. }))
+            }
             State::Placed { .. } => true,
             State::Uncertain { .. } => {
                 next.terminal() && !matches!(next, State::Cancelled { started: false, .. })
@@ -236,6 +328,59 @@ impl Ledger {
                 .or_insert_with(Usage::default)
                 .add(entry, MAX_TEAM_BYTES, MAX_INSTANCE_PARALLEL)?;
             total.add(entry, MAX_TEAM_BYTES, MAX_PARALLEL)?;
+        }
+        self.validate_lineage()
+    }
+
+    /// The accepted request that this step of an ancestry names.
+    fn parent(&self, step: &PeerAncestor) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|row| row.side == Side::Recipient && row.ticket.operation == step.operation)
+    }
+
+    /// An ancestry is only a claim. What this owner delegates further must
+    /// come from exactly the request that it accepted, and everything that
+    /// came from one request stays within the limits of that request.
+    fn validate_lineage(&self) -> TeamResult<()> {
+        let mut children = HashMap::new();
+        for entry in &self.entries {
+            if entry.side != Side::Origin {
+                continue;
+            }
+            let Some((last, earlier)) = entry.grant.ancestry().split_last() else {
+                continue;
+            };
+            let parent = self.parent(last).ok_or(TeamError::Conflict)?;
+            if parent.grant.request.recipient.instance.key
+                != entry.grant.request.issuer.instance.key
+                || parent.grant.as_ancestor()? != *last
+                || parent.grant.ancestry() != earlier
+            {
+                return Err(TeamError::Conflict);
+            }
+            let (_, tokens, cost) = children.entry(last.operation).or_insert((
+                parent,
+                parent.reserved_tokens(),
+                parent.reserved_cost(),
+            ));
+            *tokens = tokens.saturating_add(entry.reserved_tokens());
+            *cost = cost.saturating_add(entry.reserved_cost());
+        }
+        for (parent, tokens, cost) in children.values() {
+            let tokens_left = parent
+                .grant
+                .work()
+                .is_some_and(|spec| *tokens <= spec.max_tokens.get());
+            let cost_left = parent
+                .grant
+                .limits
+                .as_ref()
+                .and_then(|limits| limits.max_cost_micro_usd)
+                .is_none_or(|limit| *cost <= limit.get());
+            if !tokens_left || !cost_left {
+                return Err(TeamError::Budget);
+            }
         }
         Ok(())
     }
@@ -336,8 +481,8 @@ fn open_state(entry: &Entry) -> Option<OpenWorkState> {
         return Some(OpenWorkState::Uncertain);
     }
     Some(match status {
-        State::Reserved => OpenWorkState::Queued,
-        State::Placed { .. } => OpenWorkState::Running,
+        State::Waiting | State::Reserved => OpenWorkState::Queued,
+        State::Placed { .. } | State::Running { .. } => OpenWorkState::Running,
         _ => OpenWorkState::Uncertain,
     })
 }
@@ -372,15 +517,18 @@ fn holdings(ledger: &Ledger, instance: &AssistantInstanceKey) -> Found {
 
 fn outcome(status: State) -> Option<Outcome> {
     Some(match status {
-        State::CancelledBeforeAdmission | State::Cancelled { started: false, .. } => {
-            Outcome::Cancelled
-        }
+        State::CancelledBeforeAdmission
+        | State::Cancelled { started: false, .. }
+        | State::Declined { .. } => Outcome::Cancelled,
         State::Cancelled { started: true, .. } => Outcome::Stopped,
-        State::Reviewed { .. } => Outcome::Completed,
+        State::Reviewed { .. } | State::Completed { .. } => Outcome::Completed,
         State::Failed { .. } => Outcome::Failed,
-        State::Unseen | State::Reserved | State::Placed { .. } | State::Uncertain { .. } => {
-            return None;
-        }
+        State::Unseen
+        | State::Waiting
+        | State::Reserved
+        | State::Placed { .. }
+        | State::Running { .. }
+        | State::Uncertain { .. } => return None,
     })
 }
 
@@ -582,6 +730,21 @@ impl Journal {
         self.ledger.entries.get(index).ok_or(TeamError::Denied)
     }
 
+    /// Admitted analyses and reviews of this assistant that are not done.
+    pub fn active_work(&self, instance: &AssistantInstanceKey) -> usize {
+        self.ledger
+            .entries
+            .iter()
+            .filter(|row| {
+                row.side == Side::Recipient
+                    && belongs(row, instance)
+                    && row.grant.work().is_some()
+                    && row.reserved
+                    && !row.status().terminal()
+            })
+            .count()
+    }
+
     pub fn for_work(&self, work: &WorkId) -> TeamResult<&Entry> {
         let mut matches = self
             .ledger
@@ -599,15 +762,20 @@ impl Journal {
         self.ledger.entries.get_mut(index).ok_or(TeamError::Denied)
     }
 
+    /// Approve one grant. `sources` names one local file for each artifact, in
+    /// the order of the request.
     pub fn authorize(
         &mut self,
         grant: Grant,
         side: Side,
         owner: Binding,
-        source: &Path,
+        sources: &[PathBuf],
         current: &dyn Fn() -> bool,
     ) -> TeamResult<usize> {
         let ticket = grant.ticket()?;
+        if sources.len() != grant.request.artifacts().count() {
+            return Err(TeamError::Evidence);
+        }
         if let Some(index) = self
             .ledger
             .entries
@@ -638,12 +806,16 @@ impl Journal {
             receipt: None,
         });
         self.ledger.validate()?;
+        if self.entry(index)?.grant.work().is_some()
+            && serde_json::to_vec(&self.ledger)?.len() > MAX_JOURNAL - JOURNAL_RESERVE
+        {
+            return Err(TeamError::Budget);
+        }
         let evidence = self.evidence(index, true)?;
-        EvidenceDirectory::new(&evidence)?.publish(
-            &self.entry(index)?.grant.request.artifact,
-            source,
-            current,
-        )?;
+        let evidence = EvidenceDirectory::new(&evidence)?;
+        for (artifact, source) in self.entry(index)?.grant.request.artifacts().zip(sources) {
+            evidence.publish(artifact, source, current)?;
+        }
         self.save(current)?;
         Ok(index)
     }
@@ -655,7 +827,32 @@ impl Journal {
         }
         if !entry.reserved {
             entry.reserved = true;
+            if let Err(error) = self.ledger.validate() {
+                // Nothing was stored, so the caller may still answer the request.
+                self.entry_mut(index)?.reserved = false;
+                return Err(error);
+            }
             self.save(current)?;
+        }
+        Ok(())
+    }
+
+    /// Work can only be delegated further while the request that it came from
+    /// is approved and admitted.
+    fn check_parent(&self, index: usize) -> TeamResult<()> {
+        let Some(step) = self.entry(index)?.grant.ancestry().last() else {
+            return Ok(());
+        };
+        let parent = self.ledger.parent(step).ok_or(TeamError::Conflict)?;
+        if !parent.reserved
+            || parent.revoked
+            || parent.cancel_requested
+            || !matches!(
+                parent.status(),
+                State::Reserved | State::Running { .. } | State::Completed { .. }
+            )
+        {
+            return Err(TeamError::Denied);
         }
         Ok(())
     }
@@ -668,6 +865,9 @@ impl Journal {
         action: Action,
         current: &dyn Fn() -> bool,
     ) -> TeamResult<()> {
+        if action == Action::Admit {
+            self.check_parent(index)?;
+        }
         let row = self.entry_mut(index)?;
         if row.side != Side::Origin || row.revoked || !current() {
             return Err(TeamError::Denied);
@@ -681,12 +881,16 @@ impl Journal {
         match action {
             Action::Admit
                 if !row.cancel_requested
-                    && matches!(row.status(), State::Unseen | State::Reserved) =>
+                    && matches!(
+                        row.status(),
+                        State::Unseen | State::Waiting | State::Reserved
+                    ) =>
             {
                 row.reserved = true;
             }
             Action::Execute { placement }
-                if row.reserved
+                if row.grant.work().is_none()
+                    && row.reserved
                     && !row.cancel_requested
                     && row.status() == (State::Placed { placement })
                     && jiff::Timestamp::now() < placement.expires_at =>
@@ -703,20 +907,50 @@ impl Journal {
     pub fn record(
         &mut self,
         index: usize,
-        receipt: Receipt,
+        mut receipt: Receipt,
         current: &dyn Fn() -> bool,
     ) -> TeamResult<()> {
         let entry = self.entry(index)?;
-        if receipt.ticket != entry.ticket || !entry.accepts(receipt.status) {
+        if receipt.ticket != entry.ticket
+            || !receipt.authentic()
+            || !receipt.status.speaks(entry.grant.wire())
+            || !entry.accepts(receipt.status)
+        {
             return Err(TeamError::Conflict);
         }
+        // The job of the recipient keeps the text. The origin has no job.
+        let output = receipt.output.take();
         if entry.side == Side::Origin {
-            if matches!(
-                receipt.status,
-                State::Reviewed { .. } | State::Failed { .. }
-            ) && !entry.execution_requested
+            if entry.grant.work().is_none()
+                && matches!(
+                    receipt.status,
+                    State::Reviewed { .. } | State::Failed { .. }
+                )
+                && !entry.execution_requested
             {
                 return Err(TeamError::Conflict);
+            }
+            if matches!(receipt.status, State::Completed { .. }) {
+                let spec = entry.grant.work().ok_or(TeamError::Conflict)?;
+                let output = output
+                    .filter(|output| check_result(spec, output))
+                    .ok_or(TeamError::Conflict)?;
+                if entry.receipt.as_ref() != Some(&receipt) {
+                    let commit = || {
+                        if current() && same_directory(&self.root, &self.directory) {
+                            Ok(())
+                        } else {
+                            Err(TeamError::Denied)
+                        }
+                    };
+                    // Written first, so that a stored receipt has its text.
+                    self.store.write_sidecar_checked(
+                        RESULTS,
+                        &entry.ticket.operation.to_string(),
+                        &serde_json::to_vec(&output)?,
+                        commit,
+                    )?;
+                }
             }
             if let State::Reviewed { review, .. } = receipt.status
                 && self.review(index)? != review
@@ -738,7 +972,26 @@ impl Journal {
         Ok(())
     }
 
-    fn evidence(&self, index: usize, create: bool) -> TeamResult<File> {
+    /// The untrusted text that the origin received. None if there is none.
+    pub fn result(&self, index: usize) -> TeamResult<Option<ContributionResult>> {
+        let entry = self.entry(index)?;
+        let State::Completed { result, bytes, .. } = entry.status() else {
+            return Ok(None);
+        };
+        if entry.side != Side::Origin {
+            return Err(TeamError::Denied);
+        }
+        let text = self
+            .store
+            .read_sidecar(RESULTS, &entry.ticket.operation.to_string())?
+            .filter(|text| {
+                u32::try_from(text.len()) == Ok(bytes) && ContentDigest::of(text) == result
+            })
+            .ok_or(TeamError::Evidence)?;
+        Ok(Some(serde_json::from_slice(&text)?))
+    }
+
+    pub fn evidence(&self, index: usize, create: bool) -> TeamResult<File> {
         let key = self.entry(index)?.ticket.operation.to_string();
         let root = directory(&self.directory, "evidence", create)?;
         let pinned = directory(&root, &key, create)?;

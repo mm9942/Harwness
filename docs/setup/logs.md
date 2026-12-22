@@ -21,8 +21,10 @@ Paths are relative to the harw home (`~/.harw`, or `HARW_HOME`).
 
 `harw-gateway.log` and `work-driver.log` are checked every 30 seconds by a
 running gateway, and `harw-gateway.log` also when a detached gateway starts.
-An older generation (`.1` is the newest) normally holds up to 16 MiB. Between
-two checks a log can be larger than 8 MiB.
+Both are also checked when the interactive chat starts with background work
+drivers enabled, and before each worker launch from it. An older generation
+(`.1` is the newest) normally holds up to 16 MiB. Between two checks a log can
+be larger than 8 MiB.
 
 The launchd agent on macOS writes no log file: launchd cannot rotate one.
 
@@ -87,8 +89,9 @@ limits above do not depend on it.
 
 These limits never delete session transcripts, evidence, audit logs,
 journals or state files. The one exception is `input_history`: it is not a
-log, but it is shortened as described above. Files you create yourself by redirecting output, for
-example `sentinel-serve.log`, are not managed by harw either.
+log, but it is shortened as described above. Files you create yourself by
+redirecting output, for example `sentinel-serve.log`, are not managed by harw
+either.
 
 ## Limit syslog and journald on the host
 

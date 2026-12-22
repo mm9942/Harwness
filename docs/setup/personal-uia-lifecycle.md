@@ -25,8 +25,8 @@ Pausing fences new messages and work. Authorized readers can still consult
 retained history. Drain any active work separately before moving storage.
 Use the same two-step procedure with `resume` to activate this instance.
 Reopen clients that hold an older selection. `retire` permanently closes a
-paused instance and keeps its records. Review device grants separately and
-withdraw access using the existing revocation procedure.
+paused instance and keeps its records. See
+[Retire an assistant](#retire-an-assistant).
 
 The catalog stores each instance independently. A profile has a bounded
 roster of 64 installed entries and paginated discovery. Device grants filter
@@ -49,6 +49,44 @@ revision stay unchanged. Plain reminders and anniversaries continue because
 pausing contact is a separate setting. `status` shows `work_paused` and
 `work_revision`. Revision 0 means the setting was never changed. A value of
 `null` means the state is unreadable. New work is then refused.
+
+## Retire an assistant
+
+Pause the instance first. Then review and confirm the retirement.
+
+```bash
+harw uia lifecycle retire "${selection[@]}"
+harw uia lifecycle retire "${selection[@]}" --confirm "$RETIRE_REVIEW"
+```
+
+The preview changes nothing. `inventory` lists what ends and what stays,
+`open_work` the unfinished work and its decision, and `unreadable` every area
+that could not be read. Such an area is `unknown`, never empty, and blocks the
+retirement. Files of other assistants do not block it unless they are
+unreadable. A confirmation is shown only when `ready` is true.
+
+Decide open work with `--open-work settle` or `--open-work keep`. Use
+`--settle-work ID` and `--keep-work ID` for single items. Keeping work does
+not stop a running process. Settling does not undo effects that have already
+happened. Repeat the same options when confirming.
+
+Confirming withdraws the device, peer and team grants of this assistant and
+stops its schedules and outreach. It also ends its DoD assignments together
+with their device access, all rights on its hosted memory and its own rights
+on shared spaces. The receipt names each right that ended.
+
+These stay:
+
+* Records in shared spaces, whoever wrote them
+* Transcripts, notes, receipts and exports
+* All assignments, grants and rights of other assistants
+
+Local and private memory on a device is not listed and stays there.
+
+After an interruption, repeat the same command with the same confirmation.
+This is harmless after a completed retirement too. New open work needs a new
+preview. `harw dod assistant ... unassign` also works for a paused, retired
+or released assistant.
 
 ## Limit background work with a shared budget
 

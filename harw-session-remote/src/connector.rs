@@ -966,6 +966,8 @@ impl OnionConnector {
         AssistantConversationV2Connection
     );
 
+    assistant_connect!(connect_assistant_live, AssistantLiveConnection);
+
     /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
     pub async fn connect_assistant_persona_revision(
         &self,
@@ -2275,6 +2277,8 @@ assistant_connect_over!(
     AssistantConversationV2Connection
 );
 
+assistant_connect_over!(connect_assistant_live_over, AssistantLiveConnection);
+
 /// Authenticate a platform's sealed stream for one Persona revision read.
 #[cfg(feature = "onion-files")]
 pub async fn connect_assistant_persona_revision_over(
@@ -2498,6 +2502,11 @@ async fn finish(
         bounded.limits.max_frame_bytes = bytes.min(options.limits.max_frame_bytes);
         bounded.limits.max_in_flight = items.min(options.limits.max_in_flight);
         bounded.limits.response_buffer = (items + 1).min(options.limits.response_buffer);
+        &bounded
+    } else if channel == ClientChannel::Files {
+        // Only here: channel keys were made from the caller's own options.
+        bounded = options.clone();
+        crate::conn::settle_files_offer(&mut bounded, channel);
         &bounded
     } else {
         options

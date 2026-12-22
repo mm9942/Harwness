@@ -147,6 +147,9 @@ pub mod features {
     /// Global jobs and agents views (`jobs.list`, `jobs.get`, `jobs.cancel`, `jobs.retry`,
     /// `agents.list`, `agents.stop`). Additive; needs no session.
     pub const OVERVIEW: &str = "overview";
+    /// Choose the agent of a chat (`agents.select`; `startable` and `selected` in
+    /// `agents.list`). Additive; needs `overview`.
+    pub const AGENT_SELECT_V1: &str = "agent_select_v1";
     /// Host-owned exact archive checkpoint, verified pages and inclusive fork (minor >= 5).
     pub const ARCHIVE_CHECKPOINT_V1: &str = "archive_checkpoint_v1";
     /// Explicit reassignment to a pre-existing project; never creates a directory.
@@ -199,6 +202,8 @@ pub mod features {
     pub const DOD_OVERVIEW_V1: &str = "dod_overview_v1";
     /// Dedicated registration visit. No inbox, read or answer features.
     pub const DOD_WAKE_V1: &str = "dod_wake_v1";
+    /// Origin of findings and pages of older incidents on the ordinary DoD read visit.
+    pub const DOD_HISTORY_V1: &str = "dod_history_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.
@@ -2398,11 +2403,24 @@ pub struct AgentDefinition {
     pub active: bool,
 }
 
+/// The agent definition chosen for one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedAgent {
+    pub session_id: SessionId,
+    pub agent: String,
+}
+
 /// `agents.list` result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsListResult {
     pub running: Vec<RunningAgent>,
     pub library: Vec<AgentDefinition>,
+    /// Names `agents.select` accepts, best first. Only with feature `agent_select_v1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startable: Vec<String>,
+    /// Sessions with a chosen agent. Only with feature `agent_select_v1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<SelectedAgent>,
 }
 
 /// `agents.stop` parameters.
@@ -2411,6 +2429,18 @@ pub struct AgentsListResult {
 pub struct AgentStopParams {
     pub session_id: SessionId,
     pub agent_id: String,
+    #[serde(default)]
+    pub client_msg_id: String,
+}
+
+/// `agents.select` parameters (feature `agent_select_v1`). Result: [`CommandRunResult`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSelectParams {
+    pub session_id: SessionId,
+    /// A name from [`AgentsListResult::startable`]; `None` = host default.
+    #[serde(default)]
+    pub agent: Option<String>,
     #[serde(default)]
     pub client_msg_id: String,
 }
@@ -2948,6 +2978,37 @@ mod tests {
                 "future purpose"
             )?,
             SessionRowPurpose::Unknown,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_choice_is_invisible_to_old_peers() -> TestResult {
+        let old = r#"{"running":[],"library":[]}"#;
+        let mut list: AgentsListResult = ctx(serde_json::from_str(old), "old agents.list")?;
+        assert!(list.startable.is_empty() && list.selected.is_empty());
+        assert_eq!(ctx(serde_json::to_string(&list), "encode empty")?, old);
+        list.startable.push("root".into());
+        list.selected.push(SelectedAgent {
+            session_id: sid("sess-a1")?,
+            agent: "root".into(),
+        });
+        let value = ctx(serde_json::to_value(&list), "encode choice")?;
+        assert_eq!(value["startable"][0], "root");
+        assert_eq!(value["selected"][0]["session_id"], "sess-a1");
+        let back: AgentsListResult = ctx(serde_json::from_value(value), "decode choice")?;
+        assert_eq!(back, list);
+
+        let default: AgentSelectParams = ctx(
+            serde_json::from_str(r#"{"session_id":"sess-a1"}"#),
+            "host default",
+        )?;
+        assert!(default.agent.is_none() && default.client_msg_id.is_empty());
+        assert!(
+            serde_json::from_str::<AgentSelectParams>(
+                r#"{"session_id":"sess-a1","agent":"root","tier":"owner"}"#
+            )
+            .is_err()
         );
         Ok(())
     }

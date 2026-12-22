@@ -338,7 +338,56 @@ impl CoreSessionFactory for GatewayCoreFactory {
     }
 }
 
+/// A session bound to a project with its own memory names no folder.
+const BOUND_FOLDER_UNKNOWN: &str =
+    "the folder of this session is unknown; it belongs to a project with its own memory";
+
+/// The binding of a session cannot be read.
+const BINDING_UNREADABLE: &str = "the project of this session cannot be verified";
+
+/// This host keeps its sessions outside the profile.
+const FOREIGN_SESSION_STORE: &str =
+    "a project with its own memory needs the session store of the profile";
+
 impl GatewayCoreFactory {
+    /// Refuses a session of an isolated project that names no folder: the
+    /// default folder of the host is another project.
+    fn check_bound_folder(
+        &self,
+        session_id: &SessionId,
+        resolved: Option<&Path>,
+    ) -> Result<(), String> {
+        let bound = harw_session_store::session_part(&self.sessions_root, session_id)
+            .map_err(|_| BINDING_UNREADABLE.to_owned())?;
+        if bound.is_none() || resolved.is_some() {
+            return Ok(());
+        }
+        // An unreadable assignment is refused by `session_workdir`.
+        match harw_session_store::meta::assigned_folder(&self.sessions_root, session_id) {
+            Ok(None) => Err(BOUND_FOLDER_UNKNOWN.to_owned()),
+            Ok(Some(_)) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Refuses an isolated project if this host keeps its sessions elsewhere
+    /// than the profile: the assembly binds a session in the profile's store,
+    /// and the transcript of this host would not follow it.
+    fn check_project_store(&self, cwd: &Path) -> Result<(), String> {
+        // A project that cannot be resolved is refused by the assembly.
+        let isolated = crate::runtime_entry::profile_memory_context(&self.home, cwd)
+            .is_ok_and(|context| context.memory.state() == harw_home::ProjectMemoryState::Isolated);
+        if !isolated {
+            return Ok(());
+        }
+        let profile = crate::runtime_entry::profile_sessions_root(&self.home)
+            .and_then(|root| std::fs::canonicalize(root).map_err(|error| error.to_string()));
+        let own = std::fs::canonicalize(&self.sessions_root);
+        match (profile, own) {
+            (Ok(profile), Ok(own)) if profile == own => Ok(()),
+            _ => Err(FOREIGN_SESSION_STORE.to_owned()),
+        }
+    }
+
     fn build_authorized(
         &self,
         session_id: &SessionId,
@@ -347,14 +396,15 @@ impl GatewayCoreFactory {
         admission: Option<&harw_session_host::driver::ExecutionAdmission>,
     ) -> Result<CoreSession, DriverBridgeError> {
         let runtime = |error: String| DriverBridgeError::Runtime(error);
-        let cwd = harw_local_host::session_workdir(
-            &self.sessions_root,
-            session_id,
-            self.session_cwd
-                .as_ref()
-                .and_then(|resolve| resolve(session_id)),
-            &self.cwd,
-        )?;
+        let resolved = self
+            .session_cwd
+            .as_ref()
+            .and_then(|resolve| resolve(session_id));
+        self.check_bound_folder(session_id, resolved.as_deref())
+            .map_err(runtime)?;
+        let cwd =
+            harw_local_host::session_workdir(&self.sessions_root, session_id, resolved, &self.cwd)?;
+        self.check_project_store(&cwd).map_err(runtime)?;
         let spec = crate::runtime_entry::runtime_spec(
             EntryKind::SessionHost,
             &self.home,
@@ -404,10 +454,10 @@ impl GatewayCoreFactory {
                 workspace_root: None,
             })
             .build()
-            .map_err(|error| runtime(error.to_string()))?;
+            .map_err(|error| runtime(crate::runtime_jobs::withhold_parts(error)))?;
         let root = assembly
             .new_root_session(session_id.clone(), wiring.event_tx, wiring.turn_tx, None)
-            .map_err(|error| runtime(error.to_string()))?;
+            .map_err(|error| runtime(crate::runtime_jobs::withhold_parts(error)))?;
         // A configured designated approver is host policy (remote ingress).
         // Otherwise bind approvals to the authenticated creator actor.
         let actor = self
@@ -783,6 +833,54 @@ mod tests {
         );
         // A session without metadata never named a folder.
         factory.build(&SessionId::new(), None, wiring())?;
+        Ok(())
+    }
+
+    fn factory_of(home: &Path, sessions: &Path, cwd: &Path) -> GatewayCoreFactory {
+        GatewayCoreFactory::new(
+            Arc::new(harw_core::EchoModelProvider::new("hello from the core")),
+            sessions,
+            home.to_path_buf(),
+            cwd.to_path_buf(),
+            4242,
+        )
+    }
+
+    #[test]
+    fn a_bound_session_without_a_folder_is_refused_and_an_ordinary_one_builds() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let sessions = world.sessions()?;
+        let bound = SessionId::from_str("bound");
+        harw_runtime::bind_new_session(world.memory(&garden)?.context(), &sessions, &bound)?;
+        let factory = factory_of(&world.home, &sessions, &shop);
+
+        let text = refusal(factory.build(&bound, None, wiring()))?;
+        assert!(text.contains(BOUND_FOLDER_UNKNOWN), "{text}");
+
+        factory.build(&SessionId::new(), None, wiring())?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_is_refused_with_a_session_store_of_its_own() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, tree};
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let parts = world.profile_dir().join("project-parts");
+        let before = tree(&parts)?;
+        let own = world.folder("host-sessions")?;
+
+        let factory = factory_of(&world.home, &own, &garden);
+        let text = refusal(factory.build(&SessionId::new(), None, wiring()))?;
+        assert!(text.contains(FOREIGN_SESSION_STORE), "{text}");
+        assert_eq!(tree(&parts)?, before);
+
+        // An ordinary project does not care where its sessions lie.
+        let shop = world.folder("shop")?;
+        factory_of(&world.home, &own, &shop).build(&SessionId::new(), None, wiring())?;
         Ok(())
     }
 

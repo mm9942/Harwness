@@ -6,11 +6,13 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use harw_job_core::ExitOutcome;
-use harw_protocol::terminal::TerminalSize;
+use harw_protocol::terminal::{
+    MAX_TERMINAL_DIRECTORY_BYTES, TerminalErrorCode as Refusal, TerminalSize, validate_directory,
+};
 use harw_types::ContentDigest;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -21,7 +23,10 @@ use crate::{ExecutionScope, state};
 
 pub(crate) const PROBE: u8 = b'P';
 pub(crate) const PREPARE: u8 = b'T';
+/// Prepare in a start folder. The header is confirmed before the path follows.
+pub(crate) const PREPARE_IN: u8 = b'I';
 pub(crate) const PREPARED: u8 = b'W';
+pub(crate) const DIRECTORY_REFUSED: u8 = b'D';
 pub(crate) const COMMIT: u8 = b'M';
 pub(crate) const RELEASE: u8 = b'L';
 pub(crate) const CANCEL: u8 = b'X';
@@ -183,6 +188,59 @@ impl PreparedLease {
         Ok(Self { id, socket })
     }
 
+    /// Prepare a lease that starts in `directory`. Every failure happens
+    /// before COMMIT. Only the two definite answers of a launcher are reported
+    /// as such, everything else stays unavailable.
+    pub(crate) fn prepare_in(
+        path: &Path,
+        uid: u32,
+        scope: ExecutionScope,
+        authority: &LauncherIdentity,
+        size: TerminalSize,
+        directory: &str,
+    ) -> Result<Self, Refusal> {
+        let socket = connect(path, uid, scope).map_err(|_| Refusal::Unavailable)?;
+        Self::request_in(socket, authority, size, directory)
+    }
+
+    fn request_in(
+        mut socket: UnixStream,
+        authority: &LauncherIdentity,
+        size: TerminalSize,
+        directory: &str,
+    ) -> Result<Self, Refusal> {
+        let unavailable = |_| Refusal::Unavailable;
+        let length = u16::try_from(directory.len()).map_err(|_| Refusal::Invalid)?;
+        // An older launcher reads exactly this header and answers FAILED. Any
+        // further bytes would stay unread there and could reset the connection
+        // before that answer arrives.
+        let mut header = Vec::with_capacity(33);
+        header.push(PREPARE_IN);
+        header.extend_from_slice(authority);
+        socket.write_all(&header).map_err(unavailable)?;
+        match receive_marker(&mut socket).map_err(unavailable)? {
+            READY => {}
+            FAILED => return Err(Refusal::UpdateRequired),
+            _ => return Err(Refusal::Unavailable),
+        }
+        let mut request = Vec::with_capacity(6 + directory.len());
+        request.extend_from_slice(&size.rows.to_be_bytes());
+        request.extend_from_slice(&size.cols.to_be_bytes());
+        request.extend_from_slice(&length.to_be_bytes());
+        request.extend_from_slice(directory.as_bytes());
+        socket.write_all(&request).map_err(unavailable)?;
+        match receive_marker(&mut socket).map_err(unavailable)? {
+            PREPARED => {}
+            DIRECTORY_REFUSED => return Err(Refusal::DirectoryUnavailable),
+            _ => return Err(Refusal::Unavailable),
+        }
+        let id = receive_id(&mut socket).map_err(unavailable)?;
+        if !state::valid_id(&id) {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(Self { id, socket })
+    }
+
     /// Write only the commit byte, at the caller's live authority decision.
     pub(crate) fn commit(&self) -> io::Result<()> {
         send_decision(&self.socket, COMMIT)
@@ -240,17 +298,40 @@ fn send_decision(socket: &UnixStream, decision: u8) -> io::Result<()> {
 }
 
 pub(crate) fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
-    let mut marker = [0];
-    socket.read_exact(&mut marker)?;
-    if marker != [PREPARED] {
+    let marker = receive_marker(socket)?;
+    if marker != PREPARED {
         return Err(io::Error::other("terminal launcher refused prepare"));
     }
+    Ok((marker, receive_id(socket)?))
+}
+
+fn receive_marker(socket: &mut UnixStream) -> io::Result<u8> {
+    let mut marker = [0];
+    socket.read_exact(&mut marker)?;
+    Ok(marker[0])
+}
+
+fn receive_id(socket: &mut UnixStream) -> io::Result<String> {
     let mut id = [0; 32];
     socket.read_exact(&mut id)?;
-    Ok((
-        marker[0],
-        String::from_utf8(id.to_vec()).map_err(io::Error::other)?,
-    ))
+    String::from_utf8(id.to_vec()).map_err(io::Error::other)
+}
+
+/// Read the length-prefixed start folder of PREPARE_IN. The launcher checks its
+/// spelling again and does not rely on the gateway.
+pub(crate) fn receive_directory(mut socket: &UnixStream) -> io::Result<PathBuf> {
+    let mut length = [0; 2];
+    socket.read_exact(&mut length)?;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length == 0 || length > MAX_TERMINAL_DIRECTORY_BYTES {
+        return Err(io::Error::other("invalid terminal start folder length"));
+    }
+    let mut bytes = vec![0; length];
+    socket.read_exact(&mut bytes)?;
+    let directory = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    Ok(validate_directory(directory)
+        .map_err(io::Error::other)?
+        .into())
 }
 
 pub(crate) fn send_prepared(mut socket: &UnixStream, id: &str) -> io::Result<()> {
@@ -473,4 +554,118 @@ fn activity_observation_is_optional_and_bound_to_the_requested_lease() -> io::Re
     // The pre-extension reader takes just READY and the original descriptor.
     let _legacy = receive_descriptor(&b)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod start_folder_tests {
+    use super::*;
+
+    const AUTHORITY: LauncherIdentity = [7; 32];
+    const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Ask a scripted launcher. `None` means that it closes before an answer.
+    /// It returns the folder it was sent, if the exchange came that far.
+    fn ask(
+        first: Option<u8>,
+        then: &'static [u8],
+    ) -> io::Result<(Result<String, Refusal>, Option<PathBuf>)> {
+        let (gateway, mut launcher) = UnixStream::pair()?;
+        for socket in [&gateway, &launcher] {
+            socket.set_read_timeout(Some(OPEN_TIMEOUT))?;
+        }
+        let served = std::thread::spawn(move || -> io::Result<Option<PathBuf>> {
+            let mut header = [0; 33];
+            launcher.read_exact(&mut header)?;
+            assert_eq!(header[0], PREPARE_IN);
+            assert_eq!(header[1..], AUTHORITY);
+            let Some(first) = first else {
+                return Ok(None);
+            };
+            launcher.write_all(&[first])?;
+            if first != READY {
+                // Nothing may follow the header without READY.
+                let mut rest = Vec::new();
+                launcher.read_to_end(&mut rest)?;
+                assert!(rest.is_empty());
+                return Ok(None);
+            }
+            let mut dimensions = [0; 4];
+            launcher.read_exact(&mut dimensions)?;
+            assert_eq!(dimensions, [0, 24, 0, 80]);
+            let directory = receive_directory(&launcher)?;
+            launcher.write_all(then)?;
+            Ok(Some(directory))
+        });
+        let answer = PreparedLease::request_in(gateway, &AUTHORITY, SIZE, "/srv/project")
+            .map(|lease| lease.id);
+        Ok((answer, served.join().expect("scripted launcher")?))
+    }
+
+    #[test]
+    fn an_older_launcher_asks_for_an_update_and_never_sees_the_folder() -> io::Result<()> {
+        assert_eq!(
+            ask(Some(FAILED), &[])?,
+            (Err(Refusal::UpdateRequired), None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_definite_folder_refusal_is_reported_as_one() -> io::Result<()> {
+        let cases: [(Option<u8>, &'static [u8], Refusal); 6] = [
+            (None, &[], Refusal::Unavailable),
+            (Some(PREPARED), &[], Refusal::Unavailable),
+            (
+                Some(READY),
+                &[DIRECTORY_REFUSED],
+                Refusal::DirectoryUnavailable,
+            ),
+            (Some(READY), &[FAILED], Refusal::Unavailable),
+            (Some(READY), &[], Refusal::Unavailable),
+            (
+                Some(READY),
+                b"WNOT-A-LAUNCHER-ASSIGNED-LEASE-ID",
+                Refusal::Unavailable,
+            ),
+        ];
+        for (first, then, expected) in cases {
+            assert_eq!(ask(first, then)?.0, Err(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_folder_lease_returns_the_launcher_id() -> io::Result<()> {
+        assert_eq!(
+            ask(Some(READY), b"W0123456789abcdef0123456789abcdef")?,
+            (Ok(ID.into()), Some("/srv/project".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_launcher_checks_the_folder_spelling_itself() -> io::Result<()> {
+        let receive = |bytes: &[u8]| -> io::Result<io::Result<PathBuf>> {
+            let (mut gateway, launcher) = UnixStream::pair()?;
+            let length = u16::try_from(bytes.len()).map_err(io::Error::other)?;
+            gateway.write_all(&length.to_be_bytes())?;
+            gateway.write_all(bytes)?;
+            drop(gateway);
+            Ok(receive_directory(&launcher))
+        };
+        let longest = format!("/{}", "a".repeat(MAX_TERMINAL_DIRECTORY_BYTES - 1));
+        assert_eq!(receive(longest.as_bytes())??, Path::new(&longest));
+        let oversized = format!("{longest}a");
+        for refused in [
+            &b""[..],
+            oversized.as_bytes(),
+            b"/srv/\xff",
+            b"/srv/../etc",
+            b"srv",
+        ] {
+            assert!(receive(refused)?.is_err());
+        }
+        Ok(())
+    }
 }

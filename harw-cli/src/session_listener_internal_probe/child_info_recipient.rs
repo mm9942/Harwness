@@ -43,6 +43,9 @@ pub(super) mod broker;
 mod deadline;
 #[path = "child_info_recipient/ingress.rs"]
 mod ingress;
+#[allow(dead_code, reason = "no reviewed transport carries sealed objects yet")]
+#[path = "child_info_recipient/object.rs"]
+mod object;
 use deadline::GrantDeadline;
 use ingress::{
     SealedChildInfoDeliveryError, SealedChildInfoIngress, SealedChildInfoIntake,
