@@ -1,9 +1,7 @@
-//! Netzisolation für [`harw_dod_warden::NetworkIsolator`]: Zielauflösung
-//! ([`NftNetworkIsolator`]), ein austauschbarer Transport für nftables
-//! ([`NetfilterBackend`], PL-100 Entscheidung O10) mit dem `nft`-Kindprozess
-//! als heutigem Backend ([`NftCommandBackend`]) und der abgeschaltete
-//! Isolator ([`DisabledNetworkIsolator`]), solange die Policy keine
-//! Netzaktion erlaubt.
+//! [`NativeNetworkIsolator`] setzt signierte Kernelziele direkt über
+//! `harw_dod_nft` durch. Solange die Policy keine Netzaktion erlaubt,
+//! verwendet der Warden [`DisabledNetworkIsolator`].
+//! Das frühere Kommando-Backend bleibt für Tests und Rustdoc verfügbar.
 //!
 //! # Entscheidung O10: Bewertung der Rust-nftables-Crates (2026-11-08)
 //! O10 verlangt nftables „über eine Rust-Crate statt des `nft`-Subprozesses“,
@@ -26,19 +24,11 @@
 //! | `nftables-nl` | 0.2.0 (2026-11-05) | MIT | reines Rust, schreibt nur Tabellen/Ketten, keine Regeln; drei Tage alt |
 //! | `crabtables` | 0.1.0 (2026-10-24) | MIT OR Apache-2.0 | reines Rust, kennt `socket cgroupv2`; aber 35 Downloads, rund 32 000 Zeilen für den TCB-Review, eigenes `unsafe` samt libc-FFI, zieht `netlink-sys` 0.9 (`*-sys`-Name, neu in der Hülle) und verlangt `libc` ≥ 0.2.191 (Workspace-Lock: 0.2.190) |
 //!
-//! **Ergebnis:** Keine Crate besteht heute das Review. Die einzige
-//! funktional passende (`crabtables`) ist zwei Wochen alt und für einen
-//! privilegierten Prozess nicht prüfbar groß. Deshalb bleibt der
-//! `nft`-Kindprozess das produktive Backend, jetzt hinter
-//! [`NetfilterBackend`], und es kommt **keine** nftables-Abhängigkeit hinzu.
-//! Ein späteres Netlink-Backend (eine gereifte Crate oder eine eigene,
-//! kleine Kodierung über `rustix` und `NETLINK_NETFILTER`) ersetzt nur
-//! [`NftCommandBackend`]: Eingabeprüfung, Zielauflösung und Fehlerbilder
-//! bleiben in [`NftNetworkIsolator`], der Sandbox-Bedarf wandert über
-//! [`SandboxNeeds`] mit. Der seccomp-Filter (Teil 2 von O10) ist davon
-//! unabhängig umgesetzt (`crate::seccomp`).
+//! Keine der geprüften Crates bestand das damalige Review.
+//! Die native Implementierung und das Kommando-Backend der Tests
+//! teilen sich die Zielprüfung in [`NftCgroupTarget::resolve`].
 //!
-//! # Der heutige Weg: `nft` als Kindprozess
+//! # Testbackend mit `nft` als Kindprozess
 //! [`NftCommandBackend`] ruft das System-Werkzeug `nft` per
 //! [`std::process::Command`] auf. `nft` kann eine cgroup-v2 direkt matchen
 //! (`socket cgroupv2 level N "<pfad>"`, Kernel ≥ 5.13, `nft` ≥ 0.9.4) — genau
@@ -248,7 +238,7 @@ pub enum NftOperation<'a> {
 /// # Description
 /// Bekommt nur bereits geprüfte Ziele ([`NftCgroupTarget`]); jede
 /// Operation muss als **eine** nftables-Transaktion wirken (ganz oder gar
-/// nicht). Implementierungen: [`NftCommandBackend`] (produktiv) und das
+/// nicht). Implementierungen: [`NftCommandBackend`] und das
 /// aufzeichnende Backend der Tests.
 ///
 /// # Concurrency
@@ -572,10 +562,10 @@ pub fn classify_nft_failure(status: Option<i32>, stderr: &str) -> io::Error {
     io::Error::other(format!("nft failed with {status}"))
 }
 
-/// Produktives Netfilter-Backend: das `nft`-Programm als Kindprozess.
+/// Netfilter-Testbackend mit dem `nft`-Programm als Kindprozess.
 ///
 /// # Description
-/// Siehe Moduldoku, Abschnitt „Der heutige Weg“. Hält nur den Pfad zum
+/// Siehe Moduldoku, Abschnitt „Testbackend“. Hält nur den Pfad zum
 /// `nft`-Binary. Der Kindprozess erbt Landlock und seccomp; sein Bedarf
 /// steht in [`NetfilterBackend::sandbox_needs`].
 #[cfg(any(test, doc))]
