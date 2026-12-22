@@ -8,6 +8,12 @@ owns enrollment, user consent, grants, revocation, rate limits and the durable
 inbox. Direct delivery over the authenticated connection remains available
 without this relay.
 
+Wake registration requires a dedicated non-root gateway running its own
+local DoD dispatcher. The installed Owner profile uses a root gateway with
+`HARW_DOD_OWNER_CONFIG`. It keeps direct notifications for connected phones
+and skips FCM registration. Leave the three wake variables unset there.
+Keep the socket and gateway UID checks in place.
+
 ## Trust and privacy
 
 The gateway must check the current grant and registration at dispatch and

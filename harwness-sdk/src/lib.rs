@@ -165,7 +165,7 @@ pub use dod::{
     AssignedIncident, AssignmentAdvice, DodAnswerIntent, DodAssignmentOverview, DodChoice,
     DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding, DodInbox,
     DodOverviewSource, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery,
-    DodSensor, DodSnapshot, DodSourceIdentity, DodVerdict, DodWakeState,
+    DodSensor, DodSeverityCounts, DodSnapshot, DodSourceIdentity, DodVerdict, DodWakeState,
 };
 pub use error::{Result, SdkError};
 pub use event::{

@@ -354,6 +354,9 @@ See the [local owner prerequisites](../planning/dod-onion-terminal/07-dod-watch-
 - The separate installed Owner profile uses `HARW_DOD_OWNER_CONFIG` on
   its root gateway and a private socket to the independent service account.
   Its notify-only service cannot generate a new answerable question.
+  Connected phones can still receive direct notifications. Optional
+  [FCM wakes](../planning/dod-onion-terminal/07-dod-watch-deployment.md#optional-background-wake-notifications-m6)
+  require a dedicated non-root gateway running the local dispatcher.
   Choose one supported setup and retain the original socket permissions.
 - `[dod.approve] tui_tty` is a parsed preference. It does not create an
   approval requester or give a TUI, model or assistant control over a

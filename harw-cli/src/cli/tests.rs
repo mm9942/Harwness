@@ -3054,16 +3054,6 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "harw __local-intent-cycle",
         "interner Prozess für einen angenommenen Intent Cycle",
     ),
-    #[cfg(all(target_os = "linux", feature = "onion"))]
-    (
-        "harw uia work",
-        "interaktive Arbeitssitzung mit lokalen Freigaben",
-    ),
-    #[cfg(all(target_os = "linux", feature = "onion"))]
-    (
-        "harw diagnose",
-        "interaktive Einladungen, Freigaben, Erfassungen und Terminalansicht",
-    ),
     ("harw web", "Dienst im Vordergrund"),
     #[cfg(all(unix, feature = "onion-terminal-client"))]
     (
@@ -3103,6 +3093,23 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "harw install",
         "ältere Schreibweise von `harw dod install --print-systemd`; \
          die JSON-Form hat nur der neue Name",
+    ),
+];
+
+/// Der Quellscanner liest auch cfg-inaktive Aufrufe von require_text.
+/// Der Befehlsbaum enthält diese Pfade nur im Linux-Build mit Onion.
+const ONION_TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
+    (
+        "harw session allow-plan-status",
+        "zeitlich begrenzte Freigabe im Vordergrund",
+    ),
+    (
+        "harw uia work",
+        "interaktive Arbeitssitzung mit lokalen Freigaben",
+    ),
+    (
+        "harw diagnose",
+        "interaktive Einladungen, Freigaben, Erfassungen und Terminalansicht",
     ),
 ];
 
@@ -3275,6 +3282,10 @@ fn append_probe_arguments(
     path: &[String],
     leaf: bool,
 ) {
+    // Diese Auswahl muss vor dem jeweiligen Unterbefehl stehen.
+    if path == ["admin", "child-info-journal"] {
+        argv.extend(["--sender-config", "sender.toml"].map(str::to_owned));
+    }
     for arg in command.get_arguments() {
         if !(arg.is_required_set() || leaf && arg.is_positional()) {
             continue;
@@ -3295,7 +3306,15 @@ fn append_probe_arguments(
 fn probe_argv(node: &CommandNode) -> Vec<String> {
     let mut argv = vec!["harw".to_owned(), "--json".to_owned()];
     argv.extend_from_slice(&node.probe_prefix);
-    if node.path == ["uia", "configure-personal-model"] {
+    if node.path == ["session", "allow-plan-status"] {
+        argv.extend(["--goal", "goal-1"].map(str::to_owned));
+    } else if node.path == ["node", "rollover-recipient"] {
+        argv.push("--refresh-roster".to_owned());
+    } else if node.path == ["uia", "avatar"] {
+        argv.push("--clear".to_owned());
+    } else if node.path == ["uia", "notebook", "research"] {
+        argv.extend(["--source", "turn.json"].map(str::to_owned));
+    } else if node.path == ["uia", "configure-personal-model"] {
         argv.push("--from-profile".to_owned());
     } else if node.path == ["uia", "grant-personal"] {
         argv.extend(["--expires-at", "2027-01-01T10:00:00Z"].map(str::to_owned));
@@ -3328,7 +3347,9 @@ fn covering_entry(entries: &[(&'static str, &'static str)], label: &str) -> Opti
 
 /// Der Eintrag aus `TEXT_ONLY_COMMANDS`, der `label` abdeckt.
 fn text_only_entry(label: &str) -> Option<&'static str> {
-    match covering_entry(TEXT_ONLY_COMMANDS, label) {
+    match covering_entry(TEXT_ONLY_COMMANDS, label)
+        .or_else(|| covering_entry(ONION_TEXT_ONLY_COMMANDS, label))
+    {
         Some("harw diagnose")
             if matches!(
                 label,
@@ -3460,6 +3481,11 @@ fn every_command_supports_json_or_is_listed_as_text_only() -> TestResult {
     );
     let stale: Vec<&str> = TEXT_ONLY_COMMANDS
         .iter()
+        .chain(
+            ONION_TEXT_ONLY_COMMANDS
+                .iter()
+                .filter(|_| cfg!(all(target_os = "linux", feature = "onion"))),
+        )
         .map(|(path, _)| *path)
         .filter(|path| !used.contains(path))
         .collect();

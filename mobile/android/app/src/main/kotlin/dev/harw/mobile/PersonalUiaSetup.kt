@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -18,6 +19,7 @@ import java.time.format.FormatStyle
 import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetup
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealth
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupProposal
 
 @Composable
 internal fun personalUiaTimestamp(value: String): String {
@@ -33,6 +35,25 @@ internal fun MobilePersonalUiaSetupHealth.observations() = listOf(
     R.string.uia_setup_model to configuredModelAvailable,
     R.string.uia_setup_assistant to configuredUiaInstalled,
 )
+
+internal fun MobilePersonalUiaSetupProposal.effects() = listOf(
+    R.string.uia_setup_proposal_replaces to replacesSelection,
+    R.string.uia_setup_proposal_context to personalContextOnNextStart,
+)
+
+@Composable
+private fun ProfileSelectionProposal(value: MobilePersonalUiaSetupProposal) {
+    Text(stringResource(R.string.uia_setup_proposal_title), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.personal_uia_settings_revision, value.configRevision.toString()))
+    value.effects().forEach { (label, enabled) ->
+        Text(stringResource(if (enabled) R.string.uia_setup_yes else R.string.uia_setup_no, stringResource(label)))
+    }
+    Text(stringResource(R.string.uia_setup_proposal_operator), style = MaterialTheme.typography.bodySmall)
+    // Keep the command template and the two display values separate.
+    Text(stringResource(R.string.uia_setup_proposal_plan), fontFamily = FontFamily.Monospace)
+    Text(stringResource(R.string.uia_setup_proposal_definition, value.definitionId), fontFamily = FontFamily.Monospace)
+    Text(stringResource(R.string.uia_setup_proposal_reference, value.reviewKey), fontFamily = FontFamily.Monospace)
+}
 
 /** Foreground single-use view. The enclosing dialog releases the whole
  * projection on pause or selection change. No continuous health assumption. */
@@ -59,6 +80,7 @@ internal fun PersonalUiaSetup(value: MobilePersonalUiaSetup, requestedAt: Long) 
         return
     }
     Text(stringResource(R.string.uia_setup_handoff, personalUiaTimestamp(handedOff)))
+    value.proposal?.let { ProfileSelectionProposal(it) }
     val health = value.health
     if (health == null) {
         Text(stringResource(R.string.uia_setup_no_health))

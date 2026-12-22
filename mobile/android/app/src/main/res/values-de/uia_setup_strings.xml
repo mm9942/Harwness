@@ -14,4 +14,8 @@
     <string name="uia_setup_yes">%1$s · ja</string>
     <string name="uia_setup_no">%1$s · nein</string>
     <string name="uia_setup_boundary">Die Prüfungen gelten für die lokale Einrichtung zum angegebenen Zeitpunkt. Die Verbindung zu Anbieter und Gateway wird getrennt geprüft.</string>
+    <string name="uia_setup_proposal_title">Diesen Assistenten ab dem nächsten Start als Profilstandard verwenden?</string>
+    <string name="uia_setup_proposal_replaces">Bisherige Auswahl ersetzen</string>
+    <string name="uia_setup_proposal_context">Persönlichen Kontext beim nächsten Start laden</string>
+    <string name="uia_setup_proposal_operator">Der lokale Operator muss einen neuen Plan mit beiden Werten prüfen und die Änderung gesondert freigeben. Die App kann dieses Profil nicht ändern.</string>
 </resources>

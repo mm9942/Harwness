@@ -3,6 +3,7 @@ use std::time::Instant;
 use harw_protocol::dod as wire;
 pub use harw_protocol::dod::DefenseAuditState as DodDefenseAuditState;
 pub use harw_protocol::dod::LiveContainment;
+pub use harw_protocol::dod::SeverityCounts as DodSeverityCounts;
 pub use harw_protocol::dod::{AssignedIncident, AssignmentAdvice};
 use harw_types::dod_audit::DefenseAudit;
 use serde_json::{Value, json};
@@ -264,6 +265,8 @@ pub struct DodSnapshot {
     pub findings_complete: bool,
     /// Exact count on full, verified export coverage, independent of page size.
     pub findings_retained_total: Option<u64>,
+    /// Severity counts for the full verified export, when reported by the host.
+    pub findings_retained_severity: Option<DodSeverityCounts>,
     /// Availability and recency of the independently verified Escalator journal.
     pub defense_audit_state: DodDefenseAuditState,
     /// Bounded historical outcomes when the journal could be read.
@@ -360,6 +363,7 @@ impl DodSnapshot {
                 as_of_unix: inbox.as_of_unix,
                 coverage_gap: inbox.coverage_gap,
                 pending_total: inbox.pending_total,
+                open_incidents: inbox.open_incidents,
                 answered: inbox
                     .recent_answers
                     .into_iter()
@@ -454,6 +458,7 @@ impl DodSnapshot {
             findings_state: status(view.findings_state),
             findings_complete: view.findings_complete,
             findings_retained_total: view.findings_retained_total,
+            findings_retained_severity: view.findings_retained_severity,
             defense_audit_state,
             defense_audit: view.defense_audit,
             verified_empty: view.verified_empty,
@@ -515,6 +520,8 @@ pub struct DodInbox {
     pub coverage_gap: bool,
     /// Total pending questions reported by this inbox.
     pub pending_total: u32,
+    /// Distinct open triage groups reported by the current dispatcher owner.
+    pub open_incidents: Option<u32>,
     /// Exact occurrence references from this view.
     pub questions: Vec<DodQuestion>,
     /// Recent human routing receipts.

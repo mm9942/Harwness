@@ -455,7 +455,7 @@ internal fun DodScreen(
                     if (key != null && scope != null) item(key = "dod-alert-controls") {
                         DodCard { DodAlertControls(connection, scope, key) }
                     }
-                    overview(snapshot, reportedSensors)
+                    overview(snapshot, reportedSensors, inboxCurrent)
                 }
                 DodSection.Sensors -> sensors(snapshot) { id ->
                     if (current()) {
@@ -472,7 +472,7 @@ internal fun DodScreen(
                     history = replay
                     findingAfter = after
                 }
-                DodSection.Incidents -> incidents(snapshot, audit) { journalAfter = it }
+                DodSection.Incidents -> incidents(snapshot, audit, inboxCurrent) { journalAfter = it }
                 DodSection.Decisions -> decisions(snapshot, audit, verdictBefore, { verdictBefore = it },
                     (destination as? DodAlertDestination.Enforcement)?.row) { journalAfter = it }
                 DodSection.Inbox -> operatorInbox(
@@ -633,7 +633,9 @@ private fun DodSourceNotice(snapshot: MobileDodSnapshot) {
     }
 }
 
-private fun LazyListScope.overview(snapshot: MobileDodSnapshot, sensors: DodReportedSensors?) {
+private fun LazyListScope.overview(
+    snapshot: MobileDodSnapshot, sensors: DodReportedSensors?, inboxCurrent: Boolean,
+) {
     item {
         DodCard {
             Text(stringResource(if (snapshot.installed) R.string.dod_status_installed else R.string.dod_status_not_installed))
@@ -674,7 +676,7 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot, sensors: DodRepo
         DodCard {
             val journal = snapshot.inbox?.journal
             val memberships = dodIncidentMemberships(journal)
-            Text(stringResource(R.string.dod_health_open_incidents_unknown))
+            DodOpenIncidents(snapshot, inboxCurrent)
             if (memberships == null) {
                 Text(stringResource(R.string.dod_health_journal_unavailable))
             } else {
@@ -697,9 +699,38 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot, sensors: DodRepo
 }
 
 @Composable
+private fun DodOpenIncidents(snapshot: MobileDodSnapshot, inboxCurrent: Boolean) {
+    val count = snapshot.openIncidentTotal(inboxCurrent)
+    DodHeading(
+        if (count == null) stringResource(R.string.dod_health_open_incidents_unknown)
+        else stringResource(R.string.dod_health_open_incidents, count.toString()),
+    )
+}
+
+@Composable
+private fun DodRetainedFindings(snapshot: MobileDodSnapshot) {
+    val total = snapshot.findingsRetainedTotal.takeIf {
+        snapshot.source == "system" && snapshot.findingsState == "readable"
+    }
+    DodHeading(
+        if (total == null) stringResource(R.string.dod_total_unknown)
+        else stringResource(R.string.dod_total_retained, total.toString()),
+    )
+    val counts = snapshot.retainedSeverity()
+    if (counts == null) {
+        Text(stringResource(R.string.dod_health_retained_severity_unknown))
+    } else {
+        Text(stringResource(R.string.dod_health_severity_high, counts.critical.toString(), counts.high.toString()))
+        Text(stringResource(
+            R.string.dod_health_severity_rest, counts.medium.toString(), counts.low.toString(), counts.info.toString(),
+        ))
+        Text(stringResource(R.string.dod_health_severity_other, counts.other.toString()))
+    }
+}
+
+@Composable
 private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
-    val total = snapshot.findingsRetainedTotal.takeIf { snapshot.source == "system" }
-    Text(if (total == null) stringResource(R.string.dod_total_unknown) else stringResource(R.string.dod_total_retained, total.toString()))
+    DodRetainedFindings(snapshot)
     val page = dodFindingSummary(
         snapshot.source, snapshot.findingsState, snapshot.findingsComplete, snapshot.verifiedEmpty,
         snapshot.findings.map { it.severity },
@@ -715,9 +746,16 @@ private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
             }
             DodHeading(stringResource(label, page.size))
             if (page.size > 0) {
-                Text(stringResource(R.string.dod_health_severity_high, page["critical"], page["high"]))
-                Text(stringResource(R.string.dod_health_severity_rest, page["medium"], page["low"], page["info"]))
-                if (page["other"] > 0) Text(stringResource(R.string.dod_health_severity_other, page["other"]))
+                Text(stringResource(
+                    R.string.dod_health_severity_high, page["critical"].toString(), page["high"].toString(),
+                ))
+                Text(stringResource(
+                    R.string.dod_health_severity_rest, page["medium"].toString(),
+                    page["low"].toString(), page["info"].toString(),
+                ))
+                if (page["other"] > 0) {
+                    Text(stringResource(R.string.dod_health_severity_other, page["other"].toString()))
+                }
             }
         }
     }
@@ -813,11 +851,16 @@ private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCur
 }
 
 private fun LazyListScope.incidents(
-    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView, onPage: (MobileDodJournalCursor?) -> Unit,
+    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView, inboxCurrent: Boolean,
+    onPage: (MobileDodJournalCursor?) -> Unit,
 ) {
     val inbox = snapshot.inbox
     val journal = inbox?.journal
     val groups = dodIncidentMemberships(journal).orEmpty()
+    item { DodCard {
+        DodOpenIncidents(snapshot, inboxCurrent)
+        DodRetainedFindings(snapshot)
+    } }
     item { DodCard {
         val membershipLabel = if (journal == null) {
             stringResource(R.string.dod_health_journal_unavailable)
@@ -825,7 +868,6 @@ private fun LazyListScope.incidents(
             stringResource(R.string.dod_health_journal_incidents, groups.size)
         }
         DodHeading(membershipLabel)
-        Text(stringResource(R.string.dod_health_open_incidents_unknown))
         if (inbox != null) DodJournalPaging(inbox, onPage)
     } }
     items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->

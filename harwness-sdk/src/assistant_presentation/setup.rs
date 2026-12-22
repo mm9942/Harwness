@@ -24,11 +24,13 @@ impl AssistantPresentationClient {
         self.read_setup(selection, false).await
     }
 
-    /// Include the operator-reviewed next step if this enrollment holds it.
+    /// Include the operator-reviewed next step if negotiated and this
+    /// enrollment holds it. A v1-only host receives the historical query.
     /// Its comparison key cannot approve or execute any local change.
     ///
     /// # Errors
-    /// Refuses older peers, stale epochs, changed grants and foreign selections.
+    /// Refuses an unsupported setup carrier, stale epochs, changed grants
+    /// and foreign selections.
     pub async fn setup_with_proposal(
         &self,
         selection: &PersonalUiaSelection,

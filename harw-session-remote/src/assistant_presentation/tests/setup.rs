@@ -2,7 +2,10 @@
 use super::*;
 use crate::{AssistantSetupConnection, ChannelLiveness, assistant_setup};
 use harw_protocol::{
-    channel::ASSISTANT_SETUP_FEATURE,
+    channel::{
+        ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE as PROPOSAL,
+        ASSISTANT_SETUP_PROPOSAL_MINOR as PROPOSAL_MINOR,
+    },
     methods::{METHOD_ASSISTANT_SETUP, METHOD_SESSION_HELLO},
     uia::{
         AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply, AssistantSetupRequest,
@@ -63,6 +66,16 @@ fn setup_negotiates_only_a_single_observe_visit() {
     assert!(negotiated(&ack(), &options));
     assert_eq!(options.limits.max_in_flight, 1);
     assert!(!negotiated(&ack(), &connect_options()));
+    let mut extended = ack();
+    extended.features.push(PROPOSAL.into());
+    assert!(!negotiated(&extended, &options));
+    extended.wire_minor = PROPOSAL_MINOR;
+    assert!(negotiated(&extended, &options));
+    let mut original = assistant_setup::connect_options();
+    original.features.truncate(1);
+    assert!(!negotiated(&extended, &original));
+    extended.features.reverse();
+    assert!(!negotiated(&extended, &options));
     let mut wrong = ack();
     wrong.granted.steer = true;
     assert!(!negotiated(&wrong, &options));
@@ -129,8 +142,22 @@ async fn setup_rejects_projection_substitution_and_denies_another_read() -> Test
     future["handoff"]["health"]["observed_at"] = json!("2030-01-01T00:00:00Z");
     let mut extra = valid.clone();
     extra["handoff"]["health"]["receipt"] = json!("must not cross");
-    for answer in [wrong, future, extra, valid.clone()] {
+    for (answer, capable, opted_in) in [
+        (wrong, false, false),
+        (future, false, false),
+        (extra, false, false),
+        (valid.clone(), false, true),
+        (valid.clone(), true, false),
+        (valid.clone(), true, true),
+    ] {
         let options = assistant_setup::connect_options();
+        let mut granted = ack();
+        if capable {
+            granted.wire_minor = PROPOSAL_MINOR;
+            granted.features.push(PROPOSAL.into());
+        }
+        let mut requested = target.clone();
+        requested.include_proposal = opted_in;
         let host = &target.instance.coordinator;
         let (a, b) = tokio::io::duplex(16 * 1024);
         let mut server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
@@ -144,9 +171,10 @@ async fn setup_rejects_projection_substitution_and_denies_another_read() -> Test
             assert_eq!(req.method, METHOD_SESSION_HELLO);
             let hello: HelloParams = serde_json::from_value(req.params)?;
             assert_eq!(hello.features, ack().features);
+            assert_eq!(hello.wire_minor, PROPOSAL_MINOR);
             assert_eq!(hello.requested_caps, Some(ClientCaps::OBSERVE));
             server
-                .send(encode_response(&ok_response(req.id, json!(ack())))?)
+                .send(encode_response(&ok_response(req.id, json!(granted)))?)
                 .await?;
             TestResult::Ok(())
         };
@@ -168,13 +196,15 @@ async fn setup_rejects_projection_substitution_and_denies_another_read() -> Test
             AssistantReceiptSource::fixture(),
         );
         let connection = AssistantSetupConnection::new(lane);
-        let (result, sent) = tokio::join!(connection.setup(target.clone(), &cancel), async {
+        let (result, sent) = tokio::join!(connection.setup(requested.clone(), &cancel), async {
             let frame = server.next().await.ok_or("no query")??;
             let Inbound::Request(req) = decode(frame, &options.limits)? else {
                 return Err("expected query".into());
             };
             assert_eq!(req.method, METHOD_ASSISTANT_SETUP);
-            assert_eq!(req.params, json!(target));
+            let mut effective = target.clone();
+            effective.include_proposal = capable && opted_in;
+            assert_eq!(req.params, json!(effective));
             assert!(matches!(
                 connection.setup(target.clone(), &cancel).await,
                 Err(PortError::Denied(_))

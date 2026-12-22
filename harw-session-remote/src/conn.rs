@@ -1172,7 +1172,7 @@ where
         max_pending: limits.max_in_flight.clamp(1, 256),
         lifetime,
     };
-    let params = HelloParams {
+    let mut params = HelloParams {
         client_label: options.client_label.clone(),
         wire_minor: SESSION_WIRE_MINOR,
         features: options
@@ -1183,6 +1183,18 @@ where
             .collect(),
         requested_caps: options.requested_caps,
     };
+    // Older setup carriers reject a second offered name before negotiation.
+    // Encode just this exact pair as the setup-specific minor offer.
+    use harw_protocol::channel::{
+        ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_PROPOSAL_MINOR,
+    };
+    if matches!(options.features.as_slice(), [base, extra]
+        if base == ASSISTANT_SETUP_FEATURE && extra == ASSISTANT_SETUP_PROPOSAL_FEATURE)
+        && params.requested_caps == Some(ClientCaps::OBSERVE)
+    {
+        params.features.truncate(1);
+        params.wire_minor = ASSISTANT_SETUP_PROPOSAL_MINOR;
+    }
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
         .await

@@ -325,6 +325,19 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let mut legacy_features = None;
     let mut without_observations = None;
     let required = match offered.features.as_slice() {
+        [base, extra]
+            if base == harw_protocol::channel::ASSISTANT_SETUP_FEATURE
+                && extra == harw_protocol::channel::ASSISTANT_SETUP_PROPOSAL_FEATURE =>
+        {
+            let minor = harw_protocol::channel::ASSISTANT_SETUP_PROPOSAL_MINOR;
+            if !(1..=minor).contains(&ack.wire_minor)
+                || (ack.features.len() > 1 && ack.wire_minor != minor)
+            {
+                return false;
+            }
+            legacy_features = Some(&offered.features[..1]);
+            ClientCaps::OBSERVE
+        }
         [feature]
             if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE
                 || feature == harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE

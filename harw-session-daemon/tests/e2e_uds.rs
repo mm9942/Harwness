@@ -229,6 +229,7 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
                     findings_state: wire::ReadState::Missing,
                     findings_complete: false,
                     findings_retained_total: None,
+                    findings_retained_severity: None,
                     application: None,
                     verified_empty: true,
                     owner_status: None,

@@ -1,6 +1,6 @@
 //! Mobile DoD projection and separately granted exact operator answers.
 //! No generic command, local fallback, or privileged execution path.
-use crate::{MobileCore, MobileError};
+use crate::{MobileCore, MobileDodSeverityCounts, MobileError};
 use harw_protocol::{dod, session_wire::features};
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -285,6 +285,8 @@ pub struct MobileDodInbox {
     pub answer_scope: Option<String>,
     pub terminal_committed: Option<MobileDodCursor>,
     pub terminal: Vec<MobileDodTerminalRow>,
+    #[uniffi(default = None)]
+    pub open_incidents: Option<u32>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -388,6 +390,7 @@ impl From<dod::InboxPage> for MobileDodInbox {
             queued: v.queued,
             in_flight: v.in_flight,
             pending_total: v.pending_total,
+            open_incidents: v.open_incidents,
             as_of_unix: v.as_of_unix,
             questions: v
                 .questions
@@ -558,6 +561,8 @@ pub struct MobileDodSnapshot {
     pub expected_sensors: Option<Vec<String>>,
     #[uniffi(default = None)]
     pub assignments: Option<Vec<MobileDodAssignedIncident>>,
+    #[uniffi(default = None)]
+    pub findings_retained_severity: Option<MobileDodSeverityCounts>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -691,6 +696,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             verified_empty: value.verified_empty,
             owner_status: value.owner_status,
             findings_retained_total: value.findings_retained_total,
+            findings_retained_severity: value.findings_retained_severity.map(Into::into),
             expected_sensors: value.expected_sensors,
             assignments: Some(value.assignments.into_iter().map(Into::into).collect()),
             findings: value.findings.into_iter().map(finding).collect(),

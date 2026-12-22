@@ -353,18 +353,24 @@ impl Journal {
     }
 
     #[cfg(test)]
-    pub(super) fn backup_fixture_cutover(&mut self, target: &OnionLocator) -> Result<View> {
-        let aborted = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443"
-            .parse()
-            .map_err(|_| "fixture locator")?;
-        self.reserve_at(self.current()?.revision, &aborted, 100, 100, |_| Ok(()))?;
+    pub(super) fn fixture_abort_at(&mut self, target: &OnionLocator, start: u64) -> Result<()> {
+        self.reserve_at(self.current()?.revision, target, start, 100, |_| Ok(()))?;
         self.finish(
             self.current()?.revision,
-            250,
+            start + 150,
             DecisionKind::Abort,
             None,
             || {},
         )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn backup_fixture_cutover(&mut self, target: &OnionLocator) -> Result<View> {
+        let aborted = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443"
+            .parse()
+            .map_err(|_| "fixture locator")?;
+        self.fixture_abort_at(&aborted, 100)?;
         let next = self.reserve_at(self.current()?.revision, target, 300, 100, |_| Ok(()))?;
         let stage = StageReceipt {
             publication: 1,
@@ -746,7 +752,7 @@ impl Journal {
     }
 
     #[cfg(test)]
-    fn confirm_committed(&mut self, ack: &CommittedAck) -> Result<CommittedAck> {
+    pub(super) fn confirm_committed(&mut self, ack: &CommittedAck) -> Result<CommittedAck> {
         self.confirm_committed_checked(ack, || Ok(()))
     }
 

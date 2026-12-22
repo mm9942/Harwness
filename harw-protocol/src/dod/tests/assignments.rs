@@ -40,6 +40,7 @@ fn example() -> Snapshot {
         source_current: true,
         coverage_gap: false,
         skipped_unattributed: 0,
+        open_incidents: None,
         queued: 7,
         in_flight: 3,
         pending_total: 12,

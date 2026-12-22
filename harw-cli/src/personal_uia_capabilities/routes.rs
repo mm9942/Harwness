@@ -216,6 +216,7 @@ pub(super) fn inventory(
     for command in [
         "harw uia notebook diagnose inspect",
         "harw uia notebook anniversary",
+        "harw uia notebook research",
     ] {
         add(
             command,
@@ -233,17 +234,31 @@ pub(super) fn inventory(
         "harw setup plan --step check-device",
         before.send_access(true, NeedsReview),
     );
-    add(
+    for command in [
+        "harw uia notebook research --source",
         "harw setup plan --step handoff",
-        before.send_access(
-            true,
-            if notebook_read == ReadOnly {
-                NeedsReceipt
-            } else {
-                notebook_read
-            },
-        ),
+    ] {
+        add(
+            command,
+            before.send_access(
+                true,
+                if notebook_read == ReadOnly {
+                    NeedsReceipt
+                } else {
+                    notebook_read
+                },
+            ),
+        );
+    }
+    // Local profile selection uses the setup journal and fresh operator
+    // confirmation. The conversation grant cannot authorize a profile edit.
+    add("harw setup status", ReadOnly);
+    add("harw setup plan --step select-uia", NeedsReview);
+    add(
+        "harw setup plan --step select-uia --expect-proposal",
+        NeedsReceipt,
     );
+    add("harw setup plan --step restore-selection", NeedsReceipt);
     add(
         "harw uia persona show",
         if learning.as_ref().is_ok_and(|r| r.persona) {

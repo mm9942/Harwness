@@ -28,6 +28,7 @@ pub enum DodPreferenceValue {
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct DodPreferenceControl {
+    /// Feld, für das die Änderung gelten soll.
     #[arg(long, value_enum)]
     pub field: DodPreferenceField,
     #[command(flatten)]
@@ -40,6 +41,7 @@ pub enum DodPreferenceAction {
     Show,
     /// Erlaubt dieses Feld bis zum angegebenen Zeitpunkt innerhalb der Lernfreigabe.
     Enable {
+        /// Ende der Feldfreigabe als RFC-3339-Zeitstempel.
         #[arg(long)]
         expires_at: String,
         #[command(flatten)]
@@ -47,8 +49,10 @@ pub enum DodPreferenceAction {
     },
     /// Prüft den gespeicherten Operatorbeleg erneut. Die Antwort bleibt unverändert.
     Record {
+        /// Freigegebenes Feld für die neue Beobachtung.
         #[arg(long, value_enum)]
         field: DodPreferenceField,
+        /// Passender Beobachtungswert für dieses Feld.
         #[arg(long, value_enum)]
         value: DodPreferenceValue,
         /// Request-UUID aus einem bereits geprüften Lernbeleg.

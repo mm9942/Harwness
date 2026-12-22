@@ -97,7 +97,7 @@ private class DodAlertObservation(
     private var journal = DodJournalTracker(saved?.journal)
     private var ownerCurrent: Boolean? = null
     private var defense = DodDefenseTracker(saved?.defense)
-    private var activeTicket: MobileDodTicket? = null
+    private var activeQuestion: DodAlertDestination? = null
     private var questionDeadline = 0L
     private var lastPolicy = -1L
 
@@ -111,7 +111,7 @@ private class DodAlertObservation(
         notifications.bind(scope, policy, revision)
         if (policy?.allows(DodNotificationKind.Question) != true) {
             questions.invalidateDelivery()
-            activeTicket = null
+            activeQuestion = null
         }
         if (policy != null) lastPolicy = revision
     }
@@ -206,7 +206,7 @@ private class DodAlertObservation(
                 findings = DodAlertTracker()
                 journal = DodJournalTracker()
                 defense = DodDefenseTracker()
-                activeTicket = null
+                activeQuestion = null
                 persistCheckpoint(null)
                 false
             }
@@ -215,7 +215,7 @@ private class DodAlertObservation(
                     clearPendingQuestions()
                     notifications.cancel(scope, DodNotificationKind.Question)
                     questions.invalidateDelivery()
-                    activeTicket = null
+                    activeQuestion = null
                 }
                 false
             }
@@ -282,32 +282,72 @@ private class DodAlertObservation(
             dodSampleRemaining(maxOf(observed, live.asOfUnix), minOf(observed, live.asOfUnix),
                 transit, plannedEnd = it.expiresUnix) > 0L
         }.orEmpty()
-        if (activeTicket != null && candidates.none { it.ticket == activeTicket }) {
+        val page = live?.let {
+            DodQuestionFrame(it.ownerEpoch, true, it.pendingTotal, candidates.map { row -> row.ticket.revision }.toSet())
+        }
+        val active = activeQuestion
+        if (active is DodAlertDestination.Question && candidates.none { it.ticket == active.ticket }) {
             notifications.cancel(scope, DodNotificationKind.Question)
             questions.invalidateDelivery()
-            activeTicket = null
+            activeQuestion = null
+        } else if (active is DodPendingPage && active.page != page) {
+            notifications.cancel(scope, DodNotificationKind.Question)
+            activeQuestion = null
         }
-        val question = questions.update(live?.let {
-            DodQuestionFrame(it.ownerEpoch, true, it.pendingTotal, candidates.map { row -> row.ticket.revision }.toSet())
-        })
+        val question = questions.update(page)
         if (question.cancel) notifications.cancel(scope, DodNotificationKind.Question)
         val next = candidates.maxByOrNull { it.ticket.revision }
-        if (next != null && live != null && (question.post || update.questionOpened)) {
-            val ticket = next.ticket
-            // A stale notification must never outlive the original question,
-            // including while a later request is busy. Opening rechecks it.
+        if (next != null && live != null && page != null) {
+            val destination = dodQuestionDestination(page, next.ticket, question.post, update.questionOpened)
+                ?: return update.more
+            // A summary only has the sample's lifetime. A direct link is
+            // bounded by its ticket deadline. Opening rechecks either one.
             val seconds = next.expiresUnix - maxOf(observed, live.asOfUnix)
-            val timeout = minOf(seconds, Long.MAX_VALUE / 1_000L) * 1_000L - transit
+            val timeout = if (destination is DodPendingPage) {
+                remaining
+            } else minOf(seconds, Long.MAX_VALUE / 1_000L) * 1_000L - transit
             if (timeout > 0L && current() && notifications.post(scope, DodNotificationKind.Question,
-                    DodAlertDestination.Question(ticket), timeout = timeout)) {
-                activeTicket = ticket
+                    destination, timeout = timeout)) {
+                activeQuestion = destination
             } else {
                 notifications.cancel(scope, DodNotificationKind.Question)
                 questions.invalidateDelivery()
-                activeTicket = null
+                activeQuestion = null
             }
         }
         return update.more
+    }
+}
+
+// Pending questions are sorted oldest first. An opening on another page
+// must never focus the last visible ticket. Recheck the summary after unlock.
+internal data class DodPendingPage(val page: DodQuestionFrame) : DodAlertDestination {
+    override val section = DodSection.Inbox
+    override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean {
+        val inbox = snapshot.inbox ?: return false
+        if (!snapshot.currentHealth(0L) || !inbox.sourceCurrent || inbox.questionGap ||
+            inbox.ownerEpoch != page.epoch || inbox.pendingTotal != page.pending) return false
+        val observed = maxOf(snapshot.asOfUnix, inbox.asOfUnix)
+        val sampled = minOf(snapshot.asOfUnix, inbox.asOfUnix)
+        return inbox.questions.size == page.revisions.size &&
+            inbox.questions.map { it.ticket.revision }.toSet() == page.revisions &&
+            inbox.questions.all {
+                it.ticket.ownerEpoch == page.epoch &&
+                    dodSampleRemaining(observed, sampled, 0L, plannedEnd = it.expiresUnix) > 0L
+            }
+    }
+}
+
+internal fun dodQuestionDestination(
+    page: DodQuestionFrame, ticket: MobileDodTicket, changed: Boolean, opened: Boolean,
+): DodAlertDestination? {
+    if (!page.current || ticket.ownerEpoch != page.epoch || ticket.revision !in page.revisions ||
+        (!changed && !opened)) return null
+    val visible = page.revisions.size.toUInt()
+    return when {
+        page.pending > visible -> DodPendingPage(page)
+        page.pending == visible && changed -> DodAlertDestination.Question(ticket)
+        else -> null // A delayed journal row alone cannot reopen an unchanged ticket.
     }
 }
 

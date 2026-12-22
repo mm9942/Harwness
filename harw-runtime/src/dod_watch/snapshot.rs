@@ -138,6 +138,8 @@ pub(super) fn snapshot(
                 .and_then(|collector| collector.sample(row, now)),
         )
     };
+    let (findings_retained_total, findings_retained_severity) =
+        retained_counts(snapshot.findings.as_ref(), verified, source_unstable).unzip();
     let findings = snapshot
         .findings
         .as_ref()
@@ -321,11 +323,8 @@ pub(super) fn snapshot(
             .as_ref()
             .is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
         application: None,
-        findings_retained_total: snapshot
-            .findings
-            .as_ref()
-            .filter(|tail| verified && !source_unstable && !tail.truncated)
-            .map(|tail| tail.lines.len() as u64),
+        findings_retained_total,
+        findings_retained_severity,
         findings,
         verdicts,
         feed_head,
@@ -336,12 +335,13 @@ pub(super) fn snapshot(
                     .ok_or_else(|| {
                         harw_protocol::PortError::Denied("DoD inbox unavailable".into())
                     })?
-                    .inbox_query(
+                    .inbox_at_capture(
                         time::OffsetDateTime::now_utc().unix_timestamp(),
                         &request,
                         options.question_paging,
                         options.actor.as_deref(),
                         verified_current_capture,
+                        snapshot.findings.as_ref(),
                     )?,
             )
         } else {
@@ -352,6 +352,21 @@ pub(super) fn snapshot(
     result.validate_replay(request.feed.as_ref())?;
     result.validate_verdict_page(request.verdict_before.as_ref())?;
     Ok(result)
+}
+
+// Both counts describe the same verified export, including rows older than
+// the recent page. A partial read cannot establish even a zero count.
+fn retained_counts(
+    tail: Option<&harw_dod_client::FindingsTail>,
+    verified: bool,
+    source_unstable: bool,
+) -> Option<(u64, harw_protocol::dod::SeverityCounts)> {
+    let tail = tail.filter(|tail| verified && !source_unstable && !tail.truncated)?;
+    let mut counts = harw_protocol::dod::SeverityCounts::default();
+    for row in &tail.lines {
+        counts.observe(&row.severity.to_string());
+    }
+    Some((tail.lines.len() as u64, counts))
 }
 
 fn bounded(raw: &str, max: usize) -> String {
@@ -446,4 +461,50 @@ fn health_coverage(
         landlock_requested_abi: landlock.and_then(|value| value.requested_abi),
         landlock_effective_abi: landlock.and_then(|value| value.effective_abi),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{line, tail};
+    use super::retained_counts;
+    use harw_protocol::dod::{MAX_FINDINGS, SeverityCounts};
+    use harw_types::ImpactSeverity;
+
+    #[test]
+    fn retained_severity_includes_findings_before_the_recent_page() -> std::io::Result<()> {
+        let mut first = line(1, 4)?;
+        first.severity = ImpactSeverity::Critical;
+        let mut export = tail(vec![first]);
+        for seq in 2..=MAX_FINDINGS as u64 + 1 {
+            export.lines.push(line(seq, 4)?);
+        }
+        assert_eq!(
+            retained_counts(Some(&export), true, false),
+            Some((
+                MAX_FINDINGS as u64 + 1,
+                SeverityCounts {
+                    critical: 1,
+                    medium: MAX_FINDINGS as u64,
+                    ..Default::default()
+                }
+            ))
+        );
+        export.truncated = true;
+        assert!(retained_counts(Some(&export), true, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_counts_distinguish_verified_empty_from_incomplete_or_untrusted() {
+        let mut export = tail(Vec::new());
+        assert_eq!(
+            retained_counts(Some(&export), true, false),
+            Some((0, SeverityCounts::default()))
+        );
+        assert!(retained_counts(None, true, false).is_none());
+        assert!(retained_counts(Some(&export), false, false).is_none());
+        assert!(retained_counts(Some(&export), true, true).is_none());
+        export.truncated = true;
+        assert!(retained_counts(Some(&export), true, false).is_none());
+    }
 }

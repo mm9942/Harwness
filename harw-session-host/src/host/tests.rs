@@ -2895,6 +2895,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                     findings_complete: false,
                     verified_empty: false,
                     findings_retained_total: None,
+                    findings_retained_severity: None,
                     application: Some(dod::ApplicationWindow {
                         host_epoch: 7,
                         dropped: 0,
@@ -2919,6 +2920,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                         source_current: current,
                         coverage_gap: false,
                         skipped_unattributed: 0,
+                        open_incidents: None,
                         queued: 0,
                         in_flight: 0,
                         pending_total: 0,

@@ -14,4 +14,8 @@
     <string name="uia_setup_yes">%1$s · sí</string>
     <string name="uia_setup_no">%1$s · no</string>
     <string name="uia_setup_boundary">Estas comprobaciones describen la configuración local en el momento indicado. La conexión al proveedor y a la puerta de enlace se verifica por separado.</string>
+    <string name="uia_setup_proposal_title">¿Usar este asistente como predeterminado del perfil en el próximo inicio?</string>
+    <string name="uia_setup_proposal_replaces">Sustituir la selección actual</string>
+    <string name="uia_setup_proposal_context">Cargar el contexto personal en el próximo inicio</string>
+    <string name="uia_setup_proposal_operator">El operador local debe revisar un plan nuevo con ambos valores y aprobar el cambio por separado. La aplicación no puede cambiar este perfil.</string>
 </resources>

@@ -11,6 +11,7 @@ mod device;
 mod device_tools;
 pub mod diagnostics;
 mod dod;
+mod dod_counts;
 #[cfg(all(unix, feature = "fleet-hub-custody"))]
 mod fleet_hub_custody;
 #[cfg(all(unix, feature = "fleet-hub-publisher"))]
@@ -115,10 +116,11 @@ pub use core::personal_uia::{
     MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind, MobilePersonalUiaScheduleStatus,
     MobilePersonalUiaSelection, MobilePersonalUiaSettings, MobilePersonalUiaSettingsReview,
     MobilePersonalUiaSettingsStatus, MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth,
-    MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit, MobilePersonalUiaWorkDriverObservation,
-    MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
-    MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview, MobilePlanningItem,
-    MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange,
+    MobilePersonalUiaSetupProposal, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
+    MobilePersonalUiaWorkDriverObservation, MobilePersonalUiaWorkbench,
+    MobilePersonalUiaWorkbenchCommand, MobilePersonalUiaWorkbenchResult,
+    MobilePersonalUiaWorkbenchReview, MobilePlanningItem, MobilePlanningSummary,
+    MobileReviewedSchedule, MobileScheduleChange,
 };
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{
@@ -185,6 +187,7 @@ pub use dod::{
     MobileDodTerminalRow, MobileDodTicket, MobileDodVerdict, MobileDodVerdictCursor,
     MobileDodVerdictPage,
 };
+pub use dod_counts::MobileDodSeverityCounts;
 #[cfg(all(unix, feature = "fleet-hub-custody"))]
 pub use fleet_hub_custody::{
     FleetHubRoleInputs, MobileFleetHubCustody, MobileFleetHubCustodyError,

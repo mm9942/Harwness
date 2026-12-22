@@ -21,6 +21,7 @@ import uniffi.harw_mobile_ffi.MobileDodFinding
 import uniffi.harw_mobile_ffi.MobileDodInbox
 import uniffi.harw_mobile_ffi.MobileDodJournal
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
+import uniffi.harw_mobile_ffi.MobileDodSeverityCounts
 import uniffi.harw_mobile_ffi.MobileDodTicket
 import uniffi.harw_mobile_ffi.MobileDodVerdict
 import uniffi.harw_mobile_ffi.MobileDodVerdictPage
@@ -53,6 +54,51 @@ class DodIncidentTimelineTest {
         "readable", true, listOf(finding), verdicts, MobileDodDefenseAuditState.VERIFIED, history,
         null, null, inbox, false, null,
     )
+
+    @Test
+    fun openIncidentsRequireTheCurrentOwnerAndAreIndependentOfPageCounts() {
+        val page = inbox.copy(openIncidents = 3u, queued = 7u, pendingTotal = 5u,
+            questionGap = true, journal = journal.copy(gap = true))
+        val current = snapshot.copy(inbox = page)
+        assertEquals(1, dodIncidentMemberships(page.journal)?.size)
+        assertEquals(3u, current.openIncidentTotal(true))
+        assertEquals(3u, snapshot.copy(inbox = page.copy(journal = null)).openIncidentTotal(true))
+        assertEquals(0u, snapshot.copy(inbox = page.copy(openIncidents = 0u)).openIncidentTotal(true))
+        assertNull(snapshot.openIncidentTotal(true)) // Legacy owner.
+        assertNull(current.openIncidentTotal(false))
+        assertNull(current.copy(source = "unverified").openIncidentTotal(true))
+        for (invalid in listOf(null, page.copy(coverageGap = true), page.copy(sourceCurrent = false),
+            page.copy(ownerEpoch = ""))
+        ) {
+            assertNull(snapshot.copy(inbox = invalid).openIncidentTotal(true))
+        }
+    }
+
+    @Test
+    fun retainedSeverityRequiresTheVerifiedExportAndPreservesUnsignedCounts() {
+        val counts = MobileDodSeverityCounts(
+            critical = 4_294_967_296uL, high = 2uL, medium = 3uL, low = 4uL, info = 5uL, other = 6uL,
+        )
+        val export = snapshot.copy(
+            findingsComplete = false, findingsRetainedTotal = 4_294_967_316uL,
+            findingsRetainedSeverity = counts, inbox = null,
+        )
+        assertEquals(counts, export.retainedSeverity())
+        assertNull(export.copy(findingsRetainedSeverity = null).retainedSeverity())
+        assertNull(export.copy(findingsRetainedTotal = null).retainedSeverity())
+        assertNull(export.copy(findingsRetainedTotal = 4_294_967_317uL).retainedSeverity())
+        assertNull(export.copy(findingsState = "unreadable").retainedSeverity())
+        assertNull(export.copy(source = "unverified").retainedSeverity())
+        val zeros = MobileDodSeverityCounts(0uL, 0uL, 0uL, 0uL, 0uL, 0uL)
+        val empty = snapshot.copy(
+            findings = emptyList(), verifiedEmpty = true, findingsRetainedTotal = 0uL,
+            findingsRetainedSeverity = zeros,
+        )
+        assertEquals(zeros, empty.retainedSeverity())
+        assertNull(empty.copy(findingsRetainedSeverity = null).retainedSeverity())
+        val overflow = zeros.copy(critical = ULong.MAX_VALUE, other = 1uL)
+        assertNull(empty.copy(findingsRetainedSeverity = overflow).retainedSeverity())
+    }
 
     @Test
     fun onlyExactRecordsFromTheCurrentEpochAndVerifiedSourcesAreLinked() {

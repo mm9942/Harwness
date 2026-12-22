@@ -91,6 +91,13 @@ authority to approve a defense.
 
 ## Optional background wake notifications (M6)
 
+Use a dedicated non-root gateway with the local dispatcher described under
+[Explicit opt-in](#explicit-opt-in). The installed Owner profile connects
+its root gateway to a separate service through `HARW_DOD_OWNER_CONFIG`.
+That profile retains direct notifications over the pinned connection and
+skips FCM registration even if the wake variables are set. Keep the existing
+Owner socket permissions and relay account restrictions.
+
 Leave all three wake variables unset for direct-only DoD notifications.
 Enabling Firebase Cloud Messaging (FCM) permits Google traffic outside Tor.
 Google receives the target token, project, timing and a random wake hint.

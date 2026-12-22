@@ -102,6 +102,10 @@ fn source() -> Snapshot {
     view.findings_state = ReadState::Readable;
     view.findings_complete = true;
     view.findings_retained_total = Some(2);
+    view.findings_retained_severity = Some(dod::SeverityCounts {
+        medium: 2,
+        ..Default::default()
+    });
     view.sensors.push(dod::SensorRow {
         id: "sensor".into(),
         state: dod::SensorState::Bound,
@@ -155,6 +159,7 @@ fn source() -> Snapshot {
         skipped_unattributed: 0,
         queued: 3,
         in_flight: 1,
+        open_incidents: Some(3),
         pending_total: 1,
         as_of_unix: 49,
         questions: vec![dod::QuestionRow {
@@ -217,9 +222,25 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
                 .into_display(only)
                 .is_err()
         );
-        let display = summary.into_display(only)?;
+        if only {
+            for absent in [
+                "queued",
+                "in_flight",
+                "open_incidents",
+                "findings_retained_severity",
+            ] {
+                assert!(!wire.contains(absent));
+            }
+        }
+        let display = serde_json::from_str::<OverviewSummary>(&wire)?.into_display(only)?;
         assert_eq!(display.sensors.len(), usize::from(!only));
         assert_eq!(display.findings_retained_total, (!only).then_some(2));
+        assert_eq!(
+            display
+                .findings_retained_severity
+                .map(|counts| counts.medium),
+            (!only).then_some(2)
+        );
         assert_eq!(display.findings.len(), 1);
         assert!(display.findings[0].summary.is_empty());
         assert_eq!(
@@ -228,11 +249,102 @@ fn assignment_evidence_survives_without_action_or_sensor_detail() -> TestResult 
         );
         assert!(display.assignments[0].ticket.is_none());
         let inbox = display.inbox.as_ref().ok_or("missing count")?;
+        assert_eq!(
+            (inbox.queued, inbox.in_flight),
+            if only { (0, 0) } else { (3, 1) }
+        );
+        assert_eq!(inbox.open_incidents, (!only).then_some(3));
         assert!(
             inbox.questions.is_empty() && inbox.receipt.is_none() && inbox.answer_scope.is_none()
         );
         // Ordinary alerts retain the stricter contract for actionable advice.
         assert!(display.validate().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn full_totals_require_checked_counts_and_cover_each_disclosed_assignment() -> TestResult {
+    let wire = serde_json::to_value(OverviewSummary::from_snapshot(source(), false)?)?;
+    for mutation in 0..6 {
+        let mut bad = wire.clone();
+        match mutation {
+            0 => bad["findings_retained_total"] = json!(null),
+            1 => bad["findings_retained_severity"]["medium"] = json!(1),
+            2 => bad["findings_retained_severity"]["critical"] = json!(u64::MAX),
+            3 => {
+                bad["findings_retained_severity"]["medium"] = json!(0);
+                bad["findings_retained_severity"]["high"] = json!(2);
+            }
+            4 => bad["inbox"]["open_incidents"] = json!(6),
+            _ => bad["inbox"]["queued"] = json!(null),
+        }
+        assert!(
+            serde_json::from_value::<OverviewSummary>(bad)?
+                .into_display(false)
+                .is_err()
+        );
+    }
+    let mut legacy = wire;
+    legacy
+        .as_object_mut()
+        .ok_or("summary")?
+        .remove("findings_retained_severity")
+        .ok_or("missing severity")?;
+    for key in ["queued", "in_flight", "open_incidents"] {
+        legacy["inbox"]
+            .as_object_mut()
+            .ok_or("inbox")?
+            .remove(key)
+            .ok_or("missing counter")?;
+    }
+    let display = serde_json::from_value::<OverviewSummary>(legacy)?.into_display(false)?;
+    assert_eq!(display.findings_retained_total, Some(2));
+    assert!(display.findings_retained_severity.is_none());
+    assert!(display.inbox.ok_or("inbox")?.open_incidents.is_none());
+    Ok(())
+}
+
+#[test]
+fn assigned_reads_reject_owner_counters_and_full_reads_preserve_absent_inbox() -> TestResult {
+    let original = source();
+    let full = serde_json::to_value(OverviewSummary::from_snapshot(original.clone(), false)?)?;
+    let assigned = serde_json::to_value(OverviewSummary::from_snapshot(original, true)?)?;
+    for field in [
+        "open_incidents",
+        "queued",
+        "in_flight",
+        "findings_retained_severity",
+    ] {
+        let mut bad = assigned.clone();
+        if field == "findings_retained_severity" {
+            bad[field] = full[field].clone();
+        } else {
+            bad["inbox"][field] = json!(0);
+        }
+        assert!(
+            serde_json::from_value::<OverviewSummary>(bad)?
+                .into_display(true)
+                .is_err()
+        );
+    }
+    let mut injected = assigned;
+    injected["inbox"] = full["inbox"].clone();
+    assert!(
+        serde_json::from_value::<OverviewSummary>(injected)?
+            .into_display(true)
+            .is_err()
+    );
+    let mut no_inbox = source();
+    no_inbox.inbox = None;
+    no_inbox.assignments.clear();
+    let summary = OverviewSummary::from_snapshot(no_inbox, false)?;
+    assert!(summary.negotiated(false, false));
+    let display = summary.into_display(false)?;
+    assert!(display.inbox.is_none());
+    assert_eq!(
+        display.findings_retained_severity.ok_or("counts")?.total(),
+        Some(2)
+    );
     Ok(())
 }

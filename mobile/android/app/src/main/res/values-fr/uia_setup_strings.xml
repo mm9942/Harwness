@@ -14,4 +14,8 @@
     <string name="uia_setup_yes">%1$s · oui</string>
     <string name="uia_setup_no">%1$s · non</string>
     <string name="uia_setup_boundary">Ces vérifications décrivent la configuration locale au moment indiqué. La connexion au fournisseur et à la passerelle se vérifie séparément.</string>
+    <string name="uia_setup_proposal_title">Utiliser cet assistant par défaut pour ce profil au prochain démarrage ?</string>
+    <string name="uia_setup_proposal_replaces">Remplacer la sélection actuelle</string>
+    <string name="uia_setup_proposal_context">Charger le contexte personnel au prochain démarrage</string>
+    <string name="uia_setup_proposal_operator">L’opérateur local doit examiner un nouveau plan avec les deux valeurs et approuver la modification séparément. L’application ne peut pas modifier ce profil.</string>
 </resources>

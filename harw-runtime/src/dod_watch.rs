@@ -1605,6 +1605,39 @@ impl DodWatch {
         verified_current_capture: bool,
     ) -> Result<wire::InboxPage, PortError> {
         query.validate()?;
+        let capture = self
+            .source
+            .as_ref()
+            .filter(|_| verified_current_capture)
+            .and_then(|source| {
+                let sampled = OffsetDateTime::now_utc();
+                source.health(sampled).ok().flatten()?;
+                source
+                    .tail(sampled)
+                    .ok()
+                    .flatten()
+                    .filter(|capture| !capture.unstable)
+            });
+        self.inbox_at_capture(
+            now,
+            query,
+            question_paging,
+            actor,
+            verified_current_capture,
+            capture.as_ref().map(|capture| &capture.tail),
+        )
+    }
+
+    fn inbox_at_capture(
+        &self,
+        now: i64,
+        query: &wire::SnapshotRequest,
+        question_paging: bool,
+        actor: Option<&str>,
+        verified_current_capture: bool,
+        capture: Option<&FindingsTail>,
+    ) -> Result<wire::InboxPage, PortError> {
+        query.validate()?;
         self.ns.confirm().map_err(|_| unavailable())?;
         let live = self.live.lock().map_err(|_| unavailable())?;
         if live.poisoned {
@@ -1668,9 +1701,37 @@ impl DodWatch {
                         })
                         .map(|row| row.result.clone())
                 });
+        let journal = live.header.journal_page(query.journal_after.as_ref());
+        let question_gap = after.is_some() && valid_after.is_none();
+        // A fresh poll can still have an ingestion backlog. Compare the
+        // complete capture against the durable frontier under the same lock
+        // as the dispatcher read. No visible page establishes this count.
+        let caught_up = capture.is_some_and(|tail| {
+            !tail.truncated
+                && match (tail.lines.last(), live.header.ingest.as_ref()) {
+                    (Some(last), Some(frontier)) => {
+                        FindingsCursor::of(last).as_ref() == Some(frontier)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        let open_incidents = if source_current
+            && live.header.initialized
+            && caught_up
+            && !live.header.coverage_gap
+            && live.header.skipped_unattributed == 0
+            && !journal.gap
+            && !question_gap
+        {
+            live.dispatcher.open_incidents(now)
+        } else {
+            None
+        };
         let page = wire::InboxPage {
             owner_epoch: live.header.epoch.clone(),
             source_current,
+            open_incidents,
             coverage_gap: live.header.coverage_gap,
             skipped_unattributed: live.header.skipped_unattributed,
             queued: live.dispatcher.queue_len() as u32,
@@ -1687,9 +1748,9 @@ impl DodWatch {
                 .take(wire::MAX_RECENT_ANSWERS)
                 .map(|row| row.result.clone())
                 .collect(),
-            journal: Some(live.header.journal_page(query.journal_after.as_ref())),
+            journal: Some(journal),
             question_next,
-            question_gap: after.is_some() && valid_after.is_none(),
+            question_gap,
             receipt,
             answer_scope: None,
             terminal_committed: if question_paging {
@@ -2075,6 +2136,61 @@ mod tests {
     }
 
     #[test]
+    fn open_incidents_require_a_current_complete_dispatcher_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            ..Default::default()
+        };
+        let inbox = |query: &wire::SnapshotRequest, capture: &FindingsTail, current| {
+            owner.inbox_at_capture(101, query, true, None, current, Some(capture))
+        };
+        let empty = tail(Vec::new());
+        assert_eq!(inbox(&query, &empty, true)?.open_incidents, None);
+        owner.ingest(empty.clone(), 100)?;
+        assert_eq!(inbox(&query, &empty, true)?.open_incidents, Some(0));
+        let observed = tail(vec![line(1, 4)?]);
+        assert_eq!(inbox(&query, &observed, true)?.open_incidents, None);
+        owner.ingest(observed.clone(), 101)?;
+        let page = inbox(&query, &observed, true)?;
+        assert_eq!(page.open_incidents, Some(1));
+        let next = wire::SnapshotRequest {
+            question_after: Some(wire::DodQuestionCursor {
+                owner_epoch: page.owner_epoch,
+                revision: page.questions.first().ok_or_else(invalid)?.ticket.revision,
+            }),
+            ..query.clone()
+        };
+        let later = inbox(&next, &observed, true)?;
+        assert!(later.questions.is_empty());
+        assert_eq!(later.open_incidents, Some(1));
+        assert_eq!(inbox(&query, &observed, false)?.open_incidents, None);
+        let truncated = FindingsTail {
+            truncated: true,
+            ..observed.clone()
+        };
+        assert_eq!(inbox(&query, &truncated, true)?.open_incidents, None);
+        let lost = wire::SnapshotRequest {
+            journal_after: Some(wire::DispatchJournalCursor {
+                owner_epoch: INSTANCE.to_owned(),
+                sequence: u64::MAX,
+            }),
+            ..query.clone()
+        };
+        assert_eq!(inbox(&lost, &observed, true)?.open_incidents, None);
+        let mut notice = line(2, 4)?;
+        notice.dispatch = None;
+        let incomplete = tail(vec![line(1, 4)?, notice]);
+        owner.ingest(incomplete.clone(), 101)?;
+        let page = inbox(&query, &incomplete, true)?;
+        assert_eq!(page.skipped_unattributed, 1);
+        assert_eq!(page.open_incidents, None);
+        Ok(())
+    }
+
+    #[test]
     fn gap_preserves_new_rows_and_does_not_readmit_a_rolled_back_position()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -2084,6 +2200,17 @@ mod tests {
         owner.ingest(tail(vec![line(3, 4)?]), 101)?;
         let page = owner.inbox(101)?;
         assert!(page.coverage_gap);
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            ..Default::default()
+        };
+        let capture = tail(vec![line(3, 4)?]);
+        assert_eq!(
+            owner
+                .inbox_at_capture(101, &query, true, None, true, Some(&capture))?
+                .open_incidents,
+            None
+        );
         assert_eq!(page.questions.len(), 1);
         let ticket = page.questions[0].ticket.clone();
         owner.ingest(tail(vec![line(1, 4)?]), 102)?;

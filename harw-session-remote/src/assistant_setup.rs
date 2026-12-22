@@ -4,7 +4,10 @@ use std::sync::Mutex;
 
 use harw_protocol::{
     PortError,
-    channel::{ASSISTANT_SETUP_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES},
+    channel::{
+        ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE,
+        MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    },
     methods::METHOD_ASSISTANT_SETUP,
     uia::{AssistantSetupReply, AssistantSetupRequest},
 };
@@ -14,11 +17,15 @@ use crate::{
 };
 
 pub(crate) fn connect_options() -> ConnectOptions {
-    assistant_presentation::read_connect_options(
+    let mut options = assistant_presentation::read_connect_options(
         "Harwness Assistant setup",
         ASSISTANT_SETUP_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    )
+    );
+    options
+        .features
+        .push(ASSISTANT_SETUP_PROPOSAL_FEATURE.into());
+    options
 }
 
 /// One authenticated, read-only visit for a single selected Personal UIA.
@@ -48,7 +55,7 @@ impl AssistantSetupConnection {
     /// coordinator, instance, configuration or definition cannot be substituted.
     pub async fn setup(
         &self,
-        request: AssistantSetupRequest,
+        mut request: AssistantSetupRequest,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantSetupReply, PortError> {
         // Own the visit before awaiting. Dropping this future also retires the
@@ -59,6 +66,9 @@ impl AssistantSetupConnection {
             .map_err(|_| PortError::Transport("setup visit unavailable".into()))?
             .take()
             .ok_or_else(|| PortError::Denied("setup visit already used".into()))?;
+        // Adapt before the only query. A refusal or a malformed response
+        // never opens a second connection or triggers a historical retry.
+        request.include_proposal &= channel.has_feature(ASSISTANT_SETUP_PROPOSAL_FEATURE);
         request
             .validate()
             .map_err(|error| PortError::Protocol(error.to_string()))?;

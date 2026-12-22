@@ -353,6 +353,14 @@ fn member_cmp(a: &JobMember, b: &JobMember) -> Ordering {
         .then(b.observed_at_unix.cmp(&a.observed_at_unix))
 }
 
+// The role and input of an already dispatched standalone job stay fixed
+// even when its finding subsequently becomes part of an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum StandaloneMembership {
+    Single,
+    Grouped(IncidentId),
+}
+
 // Ein Auftrag in Warteschlange oder in Arbeit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QueuedTriage {
@@ -360,6 +368,10 @@ pub(crate) struct QueuedTriage {
     pub(crate) job_id: TriageJobId,
     // Vorfall, falls gruppiert.
     pub(crate) incident_id: Option<IncidentId>,
+    // Observation only. A legacy standalone checkpoint cannot prove that
+    // no grouping happened while the worker was running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) standalone: Option<StandaloneMembership>,
     // Rolle des Vorfalls (schwerster Befund des ganzen Vorfalls); nur bei
     // `incident_id`.
     pub(crate) incident_role: Option<TriageRole>,
@@ -487,9 +499,18 @@ impl QueuedTriage {
         let incident_ok = self
             .incident_id
             .is_none_or(|incident| incident.as_u64() >= 1 && incident.as_u64() < next_incident);
+        let standalone_ok = self.standalone.is_none_or(|membership| {
+            self.incident_id.is_none()
+                && self.members.len() == 1
+                && match membership {
+                    StandaloneMembership::Single => true,
+                    StandaloneMembership::Grouped(id) => (1..next_incident).contains(&id.as_u64()),
+                }
+        });
         job >= 1
             && job < next_job
             && incident_ok
+            && standalone_ok
             && (self.incident_role.is_none() || self.incident_id.is_some())
             && !self.members.is_empty()
             && self.members.len() <= MAX_JOB_MEMBERS
@@ -526,6 +547,7 @@ mod tests {
         QueuedTriage {
             job_id: TriageJobId::from_u64(5),
             incident_id: incident,
+            standalone: None,
             incident_role: None,
             members,
             novel: true,

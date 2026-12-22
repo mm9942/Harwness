@@ -297,6 +297,64 @@ fn crash_after_primary_cas_completes_exact_secondary_only_and_reopens_idempotent
 }
 
 #[test]
+fn late_ack_after_signed_abort_tracks_only_the_original_commit() -> TestResult {
+    use harw_protocol::onion_rollover::CommittedAck;
+
+    let fixture = Fixture::new()?;
+    fixture.commit_primary()?;
+    let target: OnionLocator =
+        "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443".parse()?;
+    let receipt = |journal: &Journal| -> TestResult<CommittedAck> {
+        let view = journal.current()?;
+        let row = view.active_handover().ok_or("missing commit")?;
+        Ok(CommittedAck::from_transition(
+            &row.offer.offer,
+            &row.decision.as_ref().ok_or("missing decision")?.decision,
+            journal.anchor()?,
+        )?)
+    };
+    let (primary_ack, peer_ack) = {
+        let (mut main, group) = fixture.reopen()?;
+        let receipts = (receipt(&main)?, receipt(&group.members[0].journal)?);
+        // Crash before the additional recipient reserves generation three.
+        main.fixture_abort_at(&target, 300)?;
+        receipts
+    };
+    {
+        let (_main, mut group) = fixture.reopen()?;
+        assert_eq!(group.members[0].skipped_aborts.len(), 1);
+        assert_eq!(group.progress()?, (1, 1, 0));
+        group.members[0].journal.fixture_abort_at(&target, 300)?;
+    }
+    {
+        let (_main, mut group) = fixture.reopen()?;
+        assert!(group.members[0].skipped_aborts.is_empty());
+        let peer = &mut group.members[0].journal;
+        let before = peer.current()?;
+        assert_eq!(before.active.generation, 2);
+        assert_eq!(before.next_generation()?, 4);
+        assert!(
+            before
+                .completed
+                .last()
+                .and_then(|row| row.decision.as_ref())
+                .is_some_and(|row| row.decision.kind == DecisionKind::Abort)
+        );
+        assert!(peer.confirm_committed(&primary_ack).is_err());
+        assert!(peer.confirm_committed(&peer_ack)? == peer_ack);
+        assert_eq!(peer.current()?.checkpoint, before.checkpoint);
+        assert_eq!(group.progress()?, (1, 1, 1));
+    }
+    let (_main, group) = fixture.reopen()?;
+    let peer = &group.members[0].journal;
+    assert!(peer.read_confirmation(peer_ack.commitment()?)? == Some(peer_ack));
+    assert_eq!(group.progress_for(Some(2))?, (1, 1, 1));
+    assert_eq!(group.progress_for(Some(3))?, (1, 0, 0));
+    assert_eq!(group.progress_for(Some(4))?, (1, 0, 0));
+    Ok(())
+}
+
+#[test]
 fn unchanged_members_can_review_a_new_policy_revision_without_touching_a_prepared_commit()
 -> TestResult {
     let fixture = Fixture::new()?;

@@ -77,6 +77,12 @@ pub const ASSISTANT_INBOX_FEATURE: &str = "assistant.inbox.v1";
 pub const ASSISTANT_PERMISSIONS_FEATURE: &str = "assistant.permissions.v1";
 /// A separate read of a locally approved, redacted historical setup handoff.
 pub const ASSISTANT_SETUP_FEATURE: &str = "assistant.setup.v1";
+/// Setup v1 accepts exactly one feature in hello. Offer the optional
+/// comparison on that carrier using minor 6 and the original singleton.
+/// Only an ACK with this minor and both ordered features enables the field.
+/// General Session and other dedicated carriers retain their own minors.
+pub const ASSISTANT_SETUP_PROPOSAL_MINOR: u32 = 6;
+pub const ASSISTANT_SETUP_PROPOSAL_FEATURE: &str = "assistant.setup.proposal.v1";
 /// A separate human notebook read or exact revision edit.
 pub const ASSISTANT_WORKBENCH_FEATURE: &str = "assistant.workbench.v1";
 pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;

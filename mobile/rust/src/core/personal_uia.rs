@@ -69,7 +69,9 @@ pub use reviews::{
     MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange,
 };
 mod workbench;
-pub use setup::{MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth};
+pub use setup::{
+    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal,
+};
 pub use workbench::{
     MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
     MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,

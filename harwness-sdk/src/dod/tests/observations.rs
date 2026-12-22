@@ -2,6 +2,40 @@ use super::*;
 use harw_types::dod_audit::DefenseAudit;
 
 #[test]
+fn owner_incidents_and_retained_severity_are_independent_of_page_counts() -> TestResult {
+    let visit = DodSourceIdentity(harw_types::SessionId::new());
+    let mut raw = inbox(&recovery()?)?;
+    let legacy = DodSnapshot::from_wire(raw.clone(), &visit, None, None, false);
+    assert!(legacy.findings_retained_severity.is_none());
+    assert_eq!(legacy.inbox.ok_or("missing inbox")?.open_incidents, None);
+
+    raw.inbox.as_mut().ok_or("missing inbox")?.open_incidents = Some(0);
+    raw.findings_retained_total = Some(15);
+    raw.findings_retained_severity = Some(serde_json::from_value(json!({
+        "critical": 1, "high": 2, "medium": 3, "low": 4, "info": 5, "other": 0
+    }))?);
+    let view = DodSnapshot::from_wire(raw, &visit, None, None, false);
+    let page = view.inbox.ok_or("missing inbox")?;
+    assert_eq!(page.pending_total, 1);
+    assert_eq!(page.open_incidents, Some(0));
+    assert!(view.findings.is_empty());
+    let counts: crate::DodSeverityCounts =
+        view.findings_retained_severity.ok_or("missing severity")?;
+    assert_eq!(
+        [
+            counts.critical,
+            counts.high,
+            counts.medium,
+            counts.low,
+            counts.info,
+            counts.other
+        ],
+        [1, 2, 3, 4, 5, 0],
+    );
+    Ok(())
+}
+
+#[test]
 fn time_spent_reading_or_saving_can_retire_the_original_question() -> TestResult {
     let saved = recovery()?;
     let raw = inbox(&saved)?;

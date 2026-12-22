@@ -107,10 +107,19 @@ Inspect the local selection preview and the fields approved for sharing.
 Use the two local handoff confirmations with these same arguments. This
 stores a comparison in the encrypted notebook and leaves the profile
 unchanged. In the named UIA, open Setup on that same enrolled owner device
-or use the SDK's `setup_with_proposal`. The view shows whether this would
+in the terminal or Android app, or use the SDK's `setup_with_proposal`.
+The view shows whether this would
 replace a selection, whether personal context would load on next start,
 the expiration and a comparison key. Other enrolled devices retain their
 ordinary historical view. The proposal grants no model or health access.
+
+The setup carrier keeps its single `assistant.setup.v1` hello feature for
+compatibility. Only this carrier offers minor 6. The optional read requires
+an ACK at that minor with both `assistant.setup.v1` and
+`assistant.setup.proposal.v1`. A historical peer receives the original query
+without `include_proposal`. A refusal never triggers a retry. Android hides
+the view on expiry, pause or a change of selection. There is no mobile
+approval or profile write.
 
 Before the ten-minute handoff plan deadline the local operator can compare
 the proposal against the live profile and review a new plan.

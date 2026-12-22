@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import uniffi.harw_mobile_ffi.MobileDodJournal
 import uniffi.harw_mobile_ffi.MobileDodSensor
+import uniffi.harw_mobile_ffi.MobileDodSeverityCounts
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 
 /** Match the producer's two-minute publication window. Transit and time
@@ -53,6 +54,29 @@ internal fun dodFindingSummary(
         }
     }.eachCount()
     return DodFindingSummary(if (complete) DodFindingPageScope.Recent else DodFindingPageScope.Partial, counts)
+}
+
+/** The owner reports a distinct count for its whole current triage queue.
+ * Page resets affect journal membership and question rows independently. */
+internal fun MobileDodSnapshot.openIncidentTotal(inboxCurrent: Boolean): UInt? {
+    val owner = inbox ?: return null
+    if (source != "system" || !inboxCurrent || !owner.sourceCurrent || owner.coverageGap ||
+        owner.ownerEpoch.isBlank()
+    ) return null
+    return owner.openIncidents
+}
+
+/** A recent page can be partial even when the host verified the full export.
+ * Subtract from the declared total so unsigned addition cannot wrap to zero. */
+internal fun MobileDodSnapshot.retainedSeverity(): MobileDodSeverityCounts? {
+    if (source != "system" || findingsState != "readable") return null
+    val counts = findingsRetainedSeverity ?: return null
+    var remaining = findingsRetainedTotal ?: return null
+    for (count in listOf(counts.critical, counts.high, counts.medium, counts.low, counts.info, counts.other)) {
+        if (count > remaining) return null
+        remaining -= count
+    }
+    return counts.takeIf { remaining == 0uL }
 }
 
 /** Missing history differs from a page without membership events. Grouping provides no open/closed state. */

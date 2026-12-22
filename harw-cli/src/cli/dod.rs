@@ -122,13 +122,16 @@ pub struct DodAssistantArgs {
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct DodOccurrence {
+    /// UUID des konkreten Befunds aus dem Export.
     #[arg(long)]
     pub finding_id: String,
     /// UUID der Sentinel-Instanz aus dem Export.
     #[arg(long)]
     pub sentinel: String,
+    /// Positive Sequenznummer des Befunds in dieser Sentinel-Instanz.
     #[arg(long)]
     pub sequence: u64,
+    /// Unveränderter Digest des exportierten Befunddatensatzes.
     #[arg(long)]
     pub record_digest: String,
 }
@@ -169,14 +172,19 @@ pub enum DodAssistantAction {
         /// RFC 3339, höchstens bis zum Ende der Zuweisung.
         #[arg(long)]
         expires_at: String,
+        /// Triage- und Schutzverlauf zum Befund einordnen.
         #[arg(long)]
         orient: bool,
+        /// Vorschläge zur manuellen Prüfung vorbereiten.
         #[arg(long)]
         recommend: bool,
+        /// Normalisierte Metadaten in einem isolierten Auftrag analysieren.
         #[arg(long)]
         analyze: bool,
+        /// Offene Schritte zur Wiederherstellung ermitteln.
         #[arg(long)]
         recover: bool,
+        /// Bestätigte menschliche Entscheidungen als lokale Hinweise aufnehmen.
         #[arg(long)]
         learn: bool,
         #[command(flatten)]
@@ -190,8 +198,10 @@ pub enum DodAssistantAction {
     Forget(DodReview),
     /// Korrigiert nur die Verwendung eines Hinweises. Der Originalentscheid bleibt unverändert.
     Decision {
+        /// Request-UUID des bereits bestätigten Entscheids.
         #[arg(long)]
         receipt: String,
+        /// Künftige Verwendung des lokalen Hinweises.
         #[arg(long, value_enum)]
         usage: DodDecisionUse,
         #[command(flatten)]

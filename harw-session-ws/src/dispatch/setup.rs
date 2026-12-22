@@ -1,6 +1,9 @@
 //! One exact setup query on an independently negotiated read carrier.
 
-use harw_protocol::session_wire::HelloAck;
+use harw_protocol::{
+    channel::{ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_PROPOSAL_MINOR},
+    session_wire::{HelloAck, SESSION_WIRE_MINOR},
+};
 
 use super::*;
 
@@ -31,18 +34,27 @@ pub(super) async fn hello(
         return Err(denied());
     }
     params.features.clear();
+    let offered = params.wire_minor >= ASSISTANT_SETUP_PROPOSAL_MINOR;
+    params.wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
     let mut ack = session.hello(params).await?;
     if ack.granted != ClientCaps::OBSERVE || !carrier.reader.setup_available() {
         return Err(denied());
     }
+    let setup_proposal = offered && ack.wire_minor == SESSION_WIRE_MINOR;
     carrier
         .features
         .set(AssistantFeatures {
             setup: true,
+            setup_proposal,
             ..AssistantFeatures::default()
         })
         .map_err(|_| denied())?;
     ack.features = vec![ASSISTANT_SETUP_FEATURE.to_owned()];
+    if setup_proposal {
+        ack.wire_minor = ASSISTANT_SETUP_PROPOSAL_MINOR;
+        ack.features
+            .push(ASSISTANT_SETUP_PROPOSAL_FEATURE.to_owned());
+    }
     Ok(ack)
 }
 
@@ -59,6 +71,14 @@ pub(super) async fn read(carrier: &AssistantCarrier, id: String, params: Value) 
             "invalid Assistant setup request",
         ))
     };
+    if params.get("include_proposal").is_some()
+        && !carrier
+            .features
+            .get()
+            .is_some_and(|features| features.setup_proposal)
+    {
+        return invalid(id);
+    }
     let Ok(request) = serde_json::from_value::<AssistantSetupRequest>(params) else {
         return invalid(id);
     };

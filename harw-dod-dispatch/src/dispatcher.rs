@@ -191,7 +191,10 @@ use crate::finding::{
 use crate::group::{
     GroupInput, GrouperState, Grouping, IncidentGrouper, IncidentId, MAX_ENTRIES_PER_CGROUP,
 };
-use crate::job::{JobMember, MAX_JOB_MEMBERS, QueuedTriage, TriageJob, TriageJobId, TriageOutcome};
+use crate::job::{
+    JobMember, MAX_JOB_MEMBERS, QueuedTriage, StandaloneMembership, TriageJob, TriageJobId,
+    TriageOutcome,
+};
 use crate::queue::{PriorityQueue, PushOutcome, QueueState};
 use crate::retriage::{KnownKeys, KnownKeysState, ReTriagePolicy};
 use crate::route::{
@@ -1209,6 +1212,51 @@ impl Dispatcher {
         self.pending_asks.len()
     }
 
+    /// Count live incidents across the complete bounded dispatcher state.
+    /// Multiple jobs in one incident count once. Unassigned findings and
+    /// unexpired loopback questions are singletons until actually grouped.
+    /// Older incomplete checkpoints and clock regressions yield no count.
+    #[must_use]
+    pub fn open_incidents(&self, now_unix: i64) -> Option<u32> {
+        if self
+            .in_flight
+            .iter()
+            .any(|flight| flight.dispatched_at_unix > now_unix)
+        {
+            return None;
+        }
+        let mut groups = std::collections::BTreeSet::new();
+        let mut singles = std::collections::BTreeSet::new();
+        for job in self
+            .queue
+            .iter()
+            .chain(self.in_flight.iter().map(|flight| &flight.job))
+        {
+            match (job.incident_id, job.standalone) {
+                (Some(id), None) | (None, Some(StandaloneMembership::Grouped(id))) => {
+                    groups.insert(id);
+                }
+                (None, Some(StandaloneMembership::Single)) => {
+                    singles.insert(job.members.first()?.finding_id.as_str());
+                }
+                _ => return None,
+            }
+        }
+        for (id, ask) in &self.pending_asks {
+            if now_unix < ask.asked_at_unix {
+                return None;
+            }
+            if now_unix.saturating_sub(ask.asked_at_unix)
+                <= i64::from(self.config.known_key_ttl_secs)
+            {
+                ask.revision?;
+                ask.finding.record_digest.as_ref()?;
+                singles.insert(id.as_str());
+            }
+        }
+        u32::try_from(groups.len().checked_add(singles.len())?).ok()
+    }
+
     /// Identify the retained queued or running job for this exact input member.
     pub fn job_for_member(&self, finding_id: &str, record_digest: &str) -> Option<TriageJobId> {
         self.queue
@@ -2032,6 +2080,17 @@ impl Dispatcher {
                     self.grouped(actions, incident_id, earlier);
                 }
                 self.grouped(actions, incident_id, &finding.finding_id);
+                for flight in &mut self.in_flight {
+                    let job = &mut flight.job;
+                    if job.incident_id.is_none()
+                        && job
+                            .members
+                            .iter()
+                            .any(|member| earlier_finding_ids.contains(&member.finding_id))
+                    {
+                        job.standalone = Some(StandaloneMembership::Grouped(incident_id));
+                    }
+                }
                 // Nur Einzelaufträge früherer Mitglieder gehen auf, nie der
                 // Auftrag eines anderen Vorfalls.
                 let taken = self.queue.remove_where(|queued| {
@@ -2131,6 +2190,7 @@ impl Dispatcher {
         let queued = QueuedTriage {
             job_id,
             incident_id: incident.map(|(incident_id, _)| incident_id),
+            standalone: incident.is_none().then_some(StandaloneMembership::Single),
             incident_role: incident.map(|(_, role)| role),
             members: vec![member],
             novel: admitted.novel,
@@ -2204,6 +2264,7 @@ impl Dispatcher {
         let mut merged = QueuedTriage {
             job_id,
             incident_id: Some(incident_id),
+            standalone: None,
             incident_role: Some(role),
             members: Vec::new(),
             novel: admitted.novel,
@@ -2223,8 +2284,9 @@ impl Dispatcher {
                 left_over.push(queued);
             }
         }
-        for queued in left_over {
+        for mut queued in left_over {
             // Ihr Platz wurde eben frei; sie bleiben eigene Aufträge.
+            queued.standalone = Some(StandaloneMembership::Grouped(incident_id));
             self.push_queued(actions, queued);
         }
         let rejected = merged.add_member(member);

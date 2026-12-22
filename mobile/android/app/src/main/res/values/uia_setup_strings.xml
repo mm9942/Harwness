@@ -14,4 +14,11 @@
     <string name="uia_setup_yes">%1$s · yes</string>
     <string name="uia_setup_no">%1$s · no</string>
     <string name="uia_setup_boundary">These checks describe the local setup at the recorded time. Provider and gateway connectivity are checked separately.</string>
+    <string name="uia_setup_proposal_title">Use this assistant as the profile default on next start?</string>
+    <string name="uia_setup_proposal_replaces">Replace the current selection</string>
+    <string name="uia_setup_proposal_context">Load personal context on next start</string>
+    <string name="uia_setup_proposal_operator">The local operator must review a new plan using both values below and approve the change separately. The app cannot change this profile.</string>
+    <string name="uia_setup_proposal_plan" translatable="false">harw setup plan --step select-uia</string>
+    <string name="uia_setup_proposal_definition" translatable="false">--definition · %1$s</string>
+    <string name="uia_setup_proposal_reference" translatable="false">--expect-proposal · %1$s</string>
 </resources>

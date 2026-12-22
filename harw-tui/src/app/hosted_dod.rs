@@ -2,6 +2,7 @@
 
 mod assignments;
 mod audit;
+mod counts;
 mod observations;
 
 use std::cell::Cell;
@@ -869,6 +870,24 @@ impl HostedDod {
             view.findings.len(),
             count(view.findings_retained_total)
         ));
+        // The export can cover more findings than the visible page.
+        lines.push(counts::retained(
+            view.verified_source,
+            view.findings_retained_severity.as_ref().map(|counts| {
+                [
+                    counts.critical,
+                    counts.high,
+                    counts.medium,
+                    counts.low,
+                    counts.info,
+                    counts.other,
+                ]
+            }),
+        ));
+        lines.push(counts::incidents(
+            view.current_inbox(),
+            view.inbox.as_ref().and_then(|inbox| inbox.open_incidents),
+        ));
         lines.push(audit::History::from_snapshot(view).summary());
         if view.verified_empty {
             lines.push("The worker verified an empty findings export.".into());
@@ -1013,10 +1032,11 @@ impl HostedDod {
         let Some(inbox) = &view.inbox else {
             return "Inbox unavailable on this worker.".into();
         };
+        let current = view.current_inbox();
         let mut lines = vec![format!(
             "Pending {} · {}{}",
             inbox.pending_total,
-            if view.current_inbox() {
+            if current {
                 "current page"
             } else {
                 "stale page"
@@ -1052,6 +1072,8 @@ impl HostedDod {
         if inbox.next.is_some() {
             lines.push("n Next page".into());
         }
+        // Keep the selected question and its action visible on short screens.
+        lines.push(counts::incidents(current, inbox.open_incidents));
         lines.join("\n")
     }
 

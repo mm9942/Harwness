@@ -1,7 +1,10 @@
 //! Exercise the real scoped socket using the same carrier rig as Persona.
 use super::*;
 use harw_protocol::{
-    channel::ASSISTANT_SETUP_FEATURE as SETUP,
+    channel::{
+        ASSISTANT_SETUP_FEATURE as SETUP, ASSISTANT_SETUP_PROPOSAL_FEATURE as PROPOSAL,
+        ASSISTANT_SETUP_PROPOSAL_MINOR as PROPOSAL_MINOR,
+    },
     methods::METHOD_ASSISTANT_SETUP as GET,
     uia::{AssistantSetupReply, AssistantSetupRequest},
 };
@@ -51,6 +54,36 @@ async fn setup_visit(mode: Mode) -> TestResult<Rig> {
     assert_eq!(ack.granted, ClientCaps::OBSERVE);
     assert_eq!(ack.features, vec![SETUP]);
     Ok(rig)
+}
+
+#[tokio::test]
+async fn setup_proposal_field_requires_the_extended_setup_ack() -> TestResult {
+    let mut params = json!(selector()?);
+    params["include_proposal"] = json!(true);
+    let mut historical = setup_visit(Mode::Base).await?;
+    refused(
+        call(&mut historical.client, GET, params.clone()).await?,
+        error_codes::INVALID_PARAMS,
+    );
+    assert_eq!(historical.reader.reads.load(Ordering::Relaxed), 0);
+    refused(
+        call(&mut historical.client, GET, json!(selector()?)).await?,
+        error_codes::DENIED,
+    );
+
+    let mut rig = connect(Mode::Base, ClientCaps::OBSERVE, true).await;
+    let mut offer = hello();
+    offer["features"] = json!([SETUP]);
+    offer["wire_minor"] = json!(PROPOSAL_MINOR);
+    let response = call(&mut rig.client, METHOD_SESSION_HELLO, offer).await?;
+    let ack: HelloAck = serde_json::from_value(response.result.ok_or("hello")?)?;
+    assert_eq!(ack.features, vec![SETUP, PROPOSAL]);
+    assert_eq!(ack.granted, ClientCaps::OBSERVE);
+    assert_eq!(ack.wire_minor, PROPOSAL_MINOR);
+    let answer = call(&mut rig.client, GET, params).await?;
+    assert!(answer.result.is_some());
+    assert_eq!(rig.reader.reads.load(Ordering::Relaxed), 1);
+    Ok(())
 }
 
 #[tokio::test]

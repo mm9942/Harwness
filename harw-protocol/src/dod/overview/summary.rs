@@ -20,8 +20,26 @@ struct Inbox {
     source_current: bool,
     coverage_gap: bool,
     pending_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_flight: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_incidents: Option<u32>,
     question_gap: bool,
     as_of_unix: i64,
+}
+
+impl Inbox {
+    fn valid_counts(&self, assignments_only: bool) -> bool {
+        // Older summaries have none of these counters. An incident count
+        // requires both source counts for the shared InboxPage bounds check.
+        match (self.queued, self.in_flight) {
+            (None, None) => self.open_incidents.is_none(),
+            (Some(_), Some(_)) => !assignments_only,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +79,8 @@ pub struct OverviewSummary {
     findings_complete: bool,
     verified_empty: bool,
     findings_retained_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    findings_retained_severity: Option<dod::SeverityCounts>,
     inbox: Option<Inbox>,
     assignments: Vec<Incident>,
 }
@@ -134,11 +154,23 @@ impl OverviewSummary {
             findings_complete: source.findings_complete,
             verified_empty: source.verified_empty,
             findings_retained_total: source.findings_retained_total,
+            findings_retained_severity: if assignments_only {
+                None
+            } else {
+                source.findings_retained_severity
+            },
             inbox: source.inbox.map(|i| Inbox {
                 owner_epoch: i.owner_epoch,
                 source_current: i.source_current,
                 coverage_gap: i.coverage_gap || i.skipped_unattributed != 0,
                 pending_total: i.pending_total,
+                queued: (!assignments_only).then_some(i.queued),
+                in_flight: (!assignments_only).then_some(i.in_flight),
+                open_incidents: if assignments_only {
+                    None
+                } else {
+                    i.open_incidents
+                },
                 question_gap: i.question_gap,
                 as_of_unix: i.as_of_unix,
             }),
@@ -173,7 +205,8 @@ impl OverviewSummary {
             .count();
         if self.as_of_unix <= 0
             || self.inbox.as_ref().is_some_and(|i| {
-                i.as_of_unix <= 0
+                !i.valid_counts(assignments_only)
+                    || i.as_of_unix <= 0
                     || (i.pending_total as usize) < awaiting
                     || (awaiting != 0 && (i.coverage_gap || i.question_gap))
             })
@@ -191,6 +224,13 @@ impl OverviewSummary {
                     || count < self.assignments.len() as u64
                     || self.verified_empty && count != 0
                     || self.findings_complete != (count <= dod::MAX_FINDINGS as u64)
+            })
+            || self.findings_retained_severity.is_some_and(|counts| {
+                assignments_only
+                    || self
+                        .findings_retained_total
+                        .is_none_or(|total| counts.total() != Some(total))
+                    || !counts.covers(&display.findings)
             })
             || assignments_only
                 && (!self.sensors.is_empty()
@@ -210,6 +250,7 @@ impl OverviewSummary {
         // reported total counts the underlying rows, not just assignments.
         display.assignments.clear();
         display.findings_retained_total = None;
+        display.findings_retained_severity = None;
         display.validate()
     }
 
@@ -249,13 +290,15 @@ impl OverviewSummary {
         view.findings_complete = self.findings_complete;
         view.verified_empty = self.verified_empty;
         view.findings_retained_total = self.findings_retained_total;
+        view.findings_retained_severity = self.findings_retained_severity;
         view.inbox = self.inbox.map(|i| dod::InboxPage {
             owner_epoch: i.owner_epoch,
             source_current: i.source_current,
             coverage_gap: i.coverage_gap,
             skipped_unattributed: 0,
-            queued: 0,
-            in_flight: 0,
+            queued: i.queued.unwrap_or_default(),
+            in_flight: i.in_flight.unwrap_or_default(),
+            open_incidents: i.open_incidents,
             pending_total: i.pending_total,
             as_of_unix: i.as_of_unix,
             questions: Vec::new(),

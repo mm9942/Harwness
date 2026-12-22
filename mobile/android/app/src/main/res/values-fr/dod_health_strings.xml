@@ -17,9 +17,11 @@
     <string name="dod_health_findings_empty">L’export des constats est vide après vérification.</string>
     <string name="dod_health_findings_page">Constats récents sur cette page · %1$d</string>
     <string name="dod_health_findings_partial">Constats sur cette page · %1$d (historique partiel)</string>
-    <string name="dod_health_severity_high">Critiques %1$d · Élevés %2$d</string>
-    <string name="dod_health_severity_rest">Moyens %1$d · Faibles %2$d · Informatifs %3$d</string>
-    <string name="dod_health_severity_other">Autre niveau de gravité · %1$d</string>
+    <string name="dod_health_severity_high">Critiques %1$s · Élevés %2$s</string>
+    <string name="dod_health_severity_rest">Moyens %1$s · Faibles %2$s · Informatifs %3$s</string>
+    <string name="dod_health_severity_other">Autre niveau de gravité · %1$s</string>
+    <string name="dod_health_retained_severity_unknown">Répartition des signalements conservés par gravité indisponible.</string>
+    <string name="dod_health_open_incidents">Incidents groupés ouverts en cours de triage · %1$s</string>
     <string name="dod_health_open_incidents_unknown">Nombre d’incidents ouverts indisponible.</string>
     <string name="dod_health_journal_unavailable">Historique des incidents indisponible.</string>
     <string name="dod_health_journal_incidents">Identifiants d’incident distincts sur cette page du journal · %1$d</string>

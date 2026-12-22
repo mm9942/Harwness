@@ -996,6 +996,7 @@ fn test_incident_formed_after_dispatch_gets_its_own_job() -> TestResult {
     );
     let solo = dispatcher.next_triage(NOW).ok_or_else(missing("solo"))?;
     assert_eq!(solo.incident_id(), None);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
     let actions = dispatcher.offer(
         on_cgroup(2, RULE_STRUCTURE_DRIFT, Severity::Medium, 9, 10),
         NOW,
@@ -1022,6 +1023,71 @@ fn test_incident_formed_after_dispatch_gets_its_own_job() -> TestResult {
     assert_eq!(job.rule_id(), RULE_STRUCTURE_DRIFT);
     // Die Schranken folgen weiter den eigenen Mitgliedern.
     assert!(job.contain_downgraded_to_escalate());
+    assert_eq!(dispatcher.in_flight_len(), 2);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    let restored = Dispatcher::restore(
+        roomy(),
+        decode(&serde_json::to_value(dispatcher.snapshot())?)?,
+    )?;
+    assert_eq!(restored.open_incidents(NOW), Some(1));
+    dispatcher.complete(&job.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    dispatcher.complete(&solo.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(0));
+    Ok(())
+}
+
+#[test]
+fn open_incidents_share_followups_and_exclude_closed_and_expired_questions() -> TestResult {
+    let mut dispatcher = Dispatcher::new(DispatchConfig {
+        known_key_ttl_secs: 100,
+        ..roomy()
+    })?;
+    assert_eq!(dispatcher.open_incidents(NOW), Some(0));
+    dispatcher.offer(on_cgroup(1, RULE_EGRESS_FLOW, Severity::Medium, 7, 0), NOW);
+    dispatcher.offer(
+        on_cgroup(2, RULE_EXEC_WRITABLE_PATH, Severity::High, 7, 1),
+        NOW,
+    );
+    let first = dispatcher.next_triage(NOW).ok_or_else(missing("group"))?;
+    dispatcher.offer(on_cgroup(3, RULE_EGRESS_FLOW, Severity::Medium, 7, 2), NOW);
+    assert_eq!((dispatcher.in_flight_len(), dispatcher.queue_len()), (1, 1));
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    dispatcher.offer(finding(4, RULE_EGRESS_FLOW, Severity::Medium), NOW);
+    dispatcher.offer(loopback(5), NOW);
+    dispatcher.offer(loopback(6), NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(4));
+    assert_eq!(dispatcher.open_incidents(NOW - 1), None);
+    dispatcher.resolve_ask(&uuid(5), AskAnswer::Allow, NOW);
+    dispatcher.complete(&first.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW + 100), Some(3));
+    assert_eq!(dispatcher.open_incidents(NOW + 101), Some(2));
+    while let Some(job) = dispatcher.next_triage(NOW + 101) {
+        dispatcher.complete(&job.job_id(), TriageOutcome::Verdict, NOW + 101);
+    }
+    assert_eq!(dispatcher.open_incidents(NOW + 101), Some(0));
+    Ok(())
+}
+
+#[test]
+fn open_incidents_are_unknown_for_incomplete_legacy_membership() -> TestResult {
+    let mut dispatcher = Dispatcher::new(roomy())?;
+    dispatcher.offer(finding(1, RULE_EGRESS_FLOW, Severity::Medium), NOW);
+    dispatcher.offer(loopback(2), NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(2));
+    for (pointer, field) in [
+        ("/queue/entries/0/item", "standalone"),
+        ("/pending_asks/0/1", "revision"),
+    ] {
+        let mut state = serde_json::to_value(dispatcher.snapshot())?;
+        state
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|row| row.remove(field))
+            .ok_or_else(missing("checkpoint field"))?;
+        let restored = Dispatcher::restore(roomy(), decode(&state)?)?;
+        assert_eq!(restored.open_incidents(NOW), None);
+    }
     Ok(())
 }
 

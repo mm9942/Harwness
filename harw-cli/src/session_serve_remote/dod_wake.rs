@@ -63,6 +63,12 @@ pub(super) fn mount(
     }
 }
 
+// The separate Owner socket requires a root gateway. The relay rejects
+// root and reserved peer UIDs before it reads the registration token.
+fn supported_dispatcher(local: bool, real: u32, effective: u32) -> bool {
+    local && real == effective && !matches!(effective, 0 | 65534 | u32::MAX)
+}
+
 fn configure(
     config: &RemoteServeConfig,
     host: &SessionHost,
@@ -74,6 +80,16 @@ fn configure(
         return Ok(None);
     };
     let owner = config.dod_watch.clone().ok_or(PortError::Revoked)?;
+    if !supported_dispatcher(
+        owner.as_local().is_some(),
+        rustix::process::getuid().as_raw(),
+        rustix::process::geteuid().as_raw(),
+    ) {
+        tracing::warn!(
+            "DoD wake disabled, the relay requires a local dispatcher on a dedicated non-root gateway"
+        );
+        return Ok(None);
+    }
     settings.check_location(config)?;
     let policy = Policy::open(config, &settings, pins)?;
     let binding = policy.binding(settings.revision, node, public_key, host.epoch())?;
@@ -90,6 +106,17 @@ fn configure(
         owner,
         registration,
     }))
+}
+
+#[test]
+fn wake_registration_requires_a_local_dispatcher_and_a_nonroot_service_uid() {
+    assert!(supported_dispatcher(true, 63180, 63180));
+    assert!(!supported_dispatcher(false, 63180, 63180));
+    assert!(!supported_dispatcher(true, 0, 63180));
+    assert!(!supported_dispatcher(true, 63180, 0));
+    for uid in [0, 65534, u32::MAX] {
+        assert!(!supported_dispatcher(true, uid, uid));
+    }
 }
 
 impl Registration {

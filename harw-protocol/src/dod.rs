@@ -512,6 +512,10 @@ pub struct InboxPage {
     pub source_current: bool,
     pub coverage_gap: bool,
     pub skipped_unattributed: u64,
+    /// Active incident groups plus ungrouped work and unanswered questions.
+    /// A partial journal or stale owner cannot establish this count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_incidents: Option<u32>,
     pub queued: u32,
     pub in_flight: u32,
     pub pending_total: u32,
@@ -545,6 +549,15 @@ impl InboxPage {
         let invalid = || crate::PortError::Protocol("invalid DoD inbox".into());
         if !uuid_v4(&self.owner_epoch)
             || self.questions.len() > MAX_QUESTIONS
+            || self.open_incidents.is_some_and(|open| {
+                !self.source_current
+                    || self.coverage_gap
+                    || self.skipped_unattributed != 0
+                    || u64::from(open)
+                        > u64::from(self.queued)
+                            + u64::from(self.in_flight)
+                            + u64::from(self.pending_total)
+            })
             || self.pending_total > 256
             || self.pending_total < self.questions.len() as u32
             || (!self.source_current && !self.questions.is_empty())
@@ -882,11 +895,13 @@ pub struct FindingRow {
 
 mod assigned;
 mod overview;
+mod severity;
 mod wake;
 pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
 pub use overview::{
     MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary,
 };
+pub use severity::SeverityCounts;
 pub use wake::{MAX_WAKE_MESSAGE_BYTES, MAX_WAKE_TTL_SECS, WakeReply, WakeRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +937,9 @@ pub struct Snapshot {
     /// This can exceed the recent page. Truncation leaves the count unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings_retained_total: Option<u64>,
+    /// Distribution at the same stable read as the retained total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_retained_severity: Option<SeverityCounts>,
     /// Separate, volatile application observations from the local Unix host.
     /// Absence means unavailable. Remote snapshots never include this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1002,6 +1020,11 @@ impl Snapshot {
             return Err(crate::PortError::Protocol("invalid DoD snapshot".into()));
         }
         if let Some(inbox) = &self.inbox {
+            if inbox.open_incidents.is_some() && self.source != ExportSource::System {
+                return Err(crate::PortError::Protocol(
+                    "unverified DoD incident count".into(),
+                ));
+            }
             inbox.validate()?;
         }
         Ok(())
@@ -1117,6 +1140,13 @@ impl Snapshot {
     fn valid_findings(&self) -> bool {
         let readable = self.findings_state == ReadState::Readable;
         let verified = self.source == ExportSource::System;
+        if self.findings_retained_severity.is_some_and(|counts| {
+            self.findings_retained_total.is_none()
+                || counts.total() != self.findings_retained_total
+                || !counts.covers(&self.findings)
+        }) {
+            return false;
+        }
         if self.findings_retained_total.is_some_and(|total| {
             !verified
                 || !readable
@@ -1296,6 +1326,7 @@ mod tests {
             findings_state: ReadState::Missing,
             findings_complete: false,
             findings_retained_total: None,
+            findings_retained_severity: None,
             application: None,
             defense_audit: None,
             defense_audit_unreadable: false,

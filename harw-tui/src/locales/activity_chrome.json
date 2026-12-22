@@ -1,4 +1,40 @@
 {
+  "activity_chrome.dod_incidents": {
+    "en": "Open triage incidents · {count}",
+    "de": "Offene Triage-Vorfälle · {count}",
+    "es": "Incidentes abiertos en clasificación · {count}",
+    "fr": "Incidents de triage ouverts · {count}",
+    "pt": "Incidentes em aberto na triagem · {count}",
+    "ja": "トリアージ中の未解決インシデント · {count}",
+    "zh-CN": "分诊中未结事件 · {count}",
+    "ko": "분류 중인 미해결 사건 · {count}",
+    "vi": "Sự cố đang chờ phân loại · {count}",
+    "hi": "प्राथमिक जाँच में खुले मामले · {count}"
+  },
+  "activity_chrome.dod_severity_unknown": {
+    "en": "Retained findings by severity · Unknown",
+    "de": "Gespeicherte Befunde nach Schweregrad · Unbekannt",
+    "es": "Hallazgos guardados por gravedad · Desconocidos",
+    "fr": "Constats conservés par gravité · Inconnus",
+    "pt": "Achados armazenados por gravidade · Desconhecidos",
+    "ja": "重要度別の保存済み検出結果 · 不明",
+    "zh-CN": "已保留的发现按严重程度统计 · 未知",
+    "ko": "심각도별 저장된 탐지 결과 · 알 수 없음",
+    "vi": "Phát hiện đã lưu theo mức độ nghiêm trọng · Không xác định",
+    "hi": "गंभीरता के अनुसार सहेजे गए निष्कर्ष · अज्ञात"
+  },
+  "activity_chrome.dod_severity": {
+    "en": "Retained findings · Critical {critical} · High {high} · Medium {medium} · Low {low} · Info {info} · Other {other}",
+    "de": "Gespeicherte Befunde · Kritisch {critical} · Hoch {high} · Mittel {medium} · Niedrig {low} · Info {info} · Sonstige {other}",
+    "es": "Hallazgos guardados · Críticos {critical} · Altos {high} · Medios {medium} · Bajos {low} · Informativos {info} · Otros {other}",
+    "fr": "Constats conservés · Critiques {critical} · Élevés {high} · Moyens {medium} · Faibles {low} · Informatifs {info} · Autres {other}",
+    "pt": "Achados armazenados · Críticos {critical} · Altos {high} · Médios {medium} · Baixos {low} · Informativos {info} · Outros {other}",
+    "ja": "保存済みの検出結果 · 緊急 {critical} · 高 {high} · 中 {medium} · 低 {low} · 情報 {info} · その他 {other}",
+    "zh-CN": "已保留的发现 · 危急 {critical} · 高 {high} · 中 {medium} · 低 {low} · 信息 {info} · 其他 {other}",
+    "ko": "저장된 탐지 결과 · 심각 {critical} · 높음 {high} · 중간 {medium} · 낮음 {low} · 정보 {info} · 기타 {other}",
+    "vi": "Phát hiện đã lưu · Tới hạn {critical} · Cao {high} · Trung bình {medium} · Thấp {low} · Thông tin {info} · Khác {other}",
+    "hi": "सहेजे गए निष्कर्ष · अति गंभीर {critical} · उच्च {high} · मध्यम {medium} · निम्न {low} · सूचना {info} · अन्य {other}"
+  },
   "activity_chrome.progress": {
     "en": "Plan {id} @{revision} · {bar} {done}/{total} done ({percent} %)",
     "de": "Plan {id} @{revision} · {bar} {done}/{total} erledigt ({percent} %)",

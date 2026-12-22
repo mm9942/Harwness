@@ -32,6 +32,16 @@ including rows outside the recent page. A partial read or unstable source
 leaves the total unknown. The number of displayed rows cannot establish the
 lifetime count or whether earlier evidence was lost.
 
+`inbox.open_incidents` counts the owner's current triage incidents across
+the entire queue, running jobs and unexpired questions. A group counts once
+even when a follow-up is queued while a worker is running. Standalone
+findings and unanswered questions count individually until grouped.
+Completed work and retained journal rows do not contribute. A confirmed
+empty set is zero. An absent value means the owner cannot establish a
+current complete count, for example during catch-up, after a coverage gap
+or with an older checkpoint missing group information. Paging the questions
+or journal does not limit the count.
+
 ## Check the identity behind a finding
 
 The existing scoped BPF exec, TCP and exit records can carry a boot-relative

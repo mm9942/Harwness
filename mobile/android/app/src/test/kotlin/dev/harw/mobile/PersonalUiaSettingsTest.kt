@@ -11,9 +11,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettings
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupHealth
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupProposal
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as SettingsStatus
 
 class PersonalUiaSettingsTest {
+    @Test
+    fun profileProposalEffectsDoNotImplyAHealthResultOrApproval() {
+        val proposed = MobilePersonalUiaSetupProposal(
+            "fixture-uia", 12uL, "1234." + "a".repeat(64), true, false,
+        )
+        assertEquals(
+            mapOf(
+                R.string.uia_setup_proposal_replaces to true,
+                R.string.uia_setup_proposal_context to false,
+            ),
+            proposed.effects().toMap(),
+        )
+    }
+
     @Test
     fun setupObservationsRemainIndependentWithoutAProviderStatus() {
         val health = MobilePersonalUiaSetupHealth(

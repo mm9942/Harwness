@@ -11,6 +11,18 @@ pub struct MobilePersonalUiaSetup {
     pub expires_at: Option<String>,
     pub handed_off_at: Option<String>,
     pub health: Option<MobilePersonalUiaSetupHealth>,
+    pub proposal: Option<MobilePersonalUiaSetupProposal>,
+}
+
+/// A comparison for a local operator. The enclosing view expires at the
+/// earlier of the grant and proposal deadlines. There is no apply handle.
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaSetupProposal {
+    pub definition_id: String,
+    pub config_revision: u64,
+    pub review_key: String,
+    pub replaces_selection: bool,
+    pub personal_context_on_next_start: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -33,7 +45,9 @@ impl MobilePersonalUiaVisit {
                     instance: self.reader.expected.clone(),
                     definition: self.definition.clone(),
                     config_revision: self.config_revision,
-                    include_proposal: false,
+                    // The single-use setup transport omits the field unless
+                    // this exact connection acknowledged the extension.
+                    include_proposal: true,
                 },
                 false,
             )
@@ -41,8 +55,28 @@ impl MobilePersonalUiaVisit {
         {
             Err(status) => status,
             Ok(reply) => {
+                let proposal =
+                    reply
+                        .handoff
+                        .as_ref()
+                        .and_then(|item| item.proposal)
+                        .map(|proposal| {
+                            let harw_protocol::uia::AssistantSetupProposal::SelectUia {
+                                replaces_selection,
+                                personal_context_on_next_start,
+                                ..
+                            } = proposal;
+                            MobilePersonalUiaSetupProposal {
+                                definition_id: reply.definition.id.clone(),
+                                config_revision: reply.config_revision.get(),
+                                review_key: proposal.review_key(),
+                                replaces_selection,
+                                personal_context_on_next_start,
+                            }
+                        });
                 return MobilePersonalUiaSetup {
                     status: Status::Ready,
+                    proposal,
                     grant_revision: Some(reply.grant_revision.get()),
                     valid_for_millis: super::valid_interval(reply.checked_at, reply.expires_at),
                     checked_at: Some(reply.checked_at.to_string()),
@@ -74,6 +108,7 @@ impl MobilePersonalUiaVisit {
             expires_at: None,
             handed_off_at: None,
             health: None,
+            proposal: None,
         }
     }
 }
