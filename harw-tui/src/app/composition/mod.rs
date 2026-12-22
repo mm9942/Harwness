@@ -56,7 +56,7 @@ impl ChatApp {
 
     pub(in crate::app) fn hosted(session_id: SessionId, source: String) -> Self {
         let mut app = Self::compose(Vec::new(), None, session_id, None);
-        app.title_override = Some(source);
+        app.session_ui.title_override = Some(source);
         app
     }
 
@@ -79,52 +79,121 @@ impl ChatApp {
         }
 
         Self {
-            cells: Vec::new(),
-            input,
-            deferred_input: std::collections::VecDeque::new(),
-            child_infos: std::collections::HashMap::new(),
-            recency: crate::recency::RecencySlots::new(),
-            live_order: RefCell::new(live_order_glue::LiveOrder::new(Instant::now())),
-            live_slots: RefCell::new(live_slots::LiveSlots::new(Instant::now())),
-            mission: crate::mission::MissionUi::new(Instant::now()),
-            status_expiry: harw_config::StatusExpiryMode::default(),
-            reasoning_mode: ReasoningDisplayMode::default(),
-            step_list: None,
-            pending_turns: std::collections::VecDeque::new(),
-            images: crate::image_attach::ImageAttachments::default(),
-            busy_jobs: BusyJobs::new(),
-            // Runde 5, Teil L.
-            btw: btw::BtwState::new(),
+            conversation: ConversationUi {
+                cells: Vec::new(),
+                reasoning_mode: ReasoningDisplayMode::default(),
+                child_cells: HashMap::new(),
+                live_stream: String::new(),
+                live_reasoning: String::new(),
+                reasoning_feed: crate::mission::reasoning_feed::ReasoningFeed::new(),
+                tool_verbosity: ToolVerbosity::Activity,
+                tool_cells: Vec::new(),
+                open_tool_group: None,
+                activity: activity_glue::ActivityGlue::default(),
+                last_shown_plan: None,
+                // Runde 5, Teil I.
+                child_stream: crate::child_stream::ChildStreamRegistry::default(),
+            },
+            interaction: InteractionUi {
+                input,
+                input_history,
+                command_registry: CommandRegistry::from_command_adapters(&adapters)
+                    .with_local_specs(crate::command_catalog::local_command_specs()),
+                command_popup: None,
+                hidden_commands: Vec::new(),
+                key_bindings: KeyBindings::default(),
+                escape_armed: false,
+                ctrl_o_expand_last_armed: false,
+                mention_popup: None,
+                images: crate::image_attach::ImageAttachments::default(),
+                pending_commands: std::collections::VecDeque::new(),
+                last_shell_command: None,
+            },
+            turn_ui: TurnUi {
+                deferred_input: std::collections::VecDeque::new(),
+                pending_turns: std::collections::VecDeque::new(),
+                busy_jobs: BusyJobs::new(),
+                // Runde 5, Teil L.
+                btw: btw::BtwState::new(),
+                active_cancel: None,
+                provider_retry: None,
+                cancel_requested_at: None,
+                queue_kept_at: None,
+                // Runde 5, Teil O.
+                esc_confirm: turn_safety::EscConfirm::default(),
+            },
+            approval: ApprovalUi {
+                pending_approval_dialog: None,
+                pending_host_permit: None,
+                pending_host_permit_dialog: None,
+                sudo: crate::sudo_dialog::SudoUi::default(),
+                pending_permission_stage: None,
+                child_approvals: child_approvals::ChildApprovalUi::default(),
+            },
+            monitoring: MonitoringUi {
+                child_infos: std::collections::HashMap::new(),
+                recency: crate::recency::RecencySlots::new(),
+                live_order: RefCell::new(live_order_glue::LiveOrder::new(Instant::now())),
+                live_slots: RefCell::new(live_slots::LiveSlots::new(Instant::now())),
+                mission: crate::mission::MissionUi::new(Instant::now()),
+                status_expiry: harw_config::StatusExpiryMode::default(),
+                step_list: None,
+                agent_monitor: crate::agent_monitor::AgentMonitor::default(),
+                agent_rx: None,
+                // Runde 5, Teil C: Kanban live.
+                kanban_live: kanban_live::KanbanLiveWatch::default(),
+                panels: crate::panes::PanelState::default(),
+                agent_detail: None,
+                explorer: None,
+                historic_agent_events: Vec::new(),
+                goal_tracker: crate::goal_marker::GoalTracker::default(),
+                dod_mark: crate::dod_view::DodMarkFeed::default(),
+                dod_mark_waker: None,
+                jobs_ui: jobs_glue::JobsUi::default(),
+                work_driver_activity_filter: None,
+                workbench: WorkbenchPane::new(),
+                background: background_agents::BackgroundUi::default(),
+            },
+            session_ui: SessionUi {
+                title_override: None,
+                model_switch_allowlist: None,
+                total_usage: TokenUsage::default(),
+                active_mode: InteractionMode::default(),
+                // Runde 5, Teil F.
+                plan_ui: crate::plan_dialog::PlanUi::default(),
+                plan_work_driver: Default::default(),
+                mode_before_plan: None,
+                overlay: None,
+                export_entries: Vec::new(),
+                session_title: None,
+                title_job_context: None,
+                session_store_root: None,
+                export_started_at: Some(export_timestamp_now()),
+                export_session_model: None,
+                export_meta_extensions: ExportMetaExtensions::new(),
+                pending_export_options: None,
+                pending_export_format: ExportOutputFormat::Markdown,
+                pending_quit: None,
+                hard_quit_requested: false,
+                pending_fetches: Vec::new(),
+                overlay_generation: 0,
+            },
+            viewport: ViewportRenderer {
+                scroll: ChatScroll::new(),
+                last_history_total_lines: Cell::new(0),
+                last_history_visible_rows: Cell::new(20),
+                last_regions: Cell::new(scroll_routing::FrameRegions::default()),
+                footer_counts_enabled: false,
+                cell_aspect_permille: Cell::new(0),
+                cell_aspect_override: None,
+                full_redraw: Cell::new(false),
+                needs_terminal_reassert: false,
+            },
             // Runde 6, Teil B.
             operator_shell: operator_shell::OperatorShellJobs::new(),
             remote_workspace: remote_workspace::State::default(),
-            active_cancel: None,
-            provider_retry: None,
-            cancel_requested_at: None,
-            queue_kept_at: None,
-            escape_armed: false,
-            scroll: ChatScroll::new(),
-            input_history,
-            command_registry: CommandRegistry::from_command_adapters(&adapters)
-                .with_local_specs(crate::command_catalog::local_command_specs()),
-            command_popup: None,
-            hidden_commands: Vec::new(),
-            title_override: None,
-            model_switch_allowlist: None,
             language: harw_config::UiLanguage::English,
             theme: style::detect_theme(),
-            total_usage: TokenUsage::default(),
-            agent_monitor: crate::agent_monitor::AgentMonitor::default(),
-            child_cells: HashMap::new(),
-            agent_rx: None,
-            // Runde 5, Teil C: Kanban live.
-            kanban_live: kanban_live::KanbanLiveWatch::default(),
-            live_stream: String::new(),
-            live_reasoning: String::new(),
-            panels: crate::panes::PanelState::default(),
-            agent_detail: None,
-            key_bindings: KeyBindings::default(),
-            explorer: None,
             adapters: adapters.into(),
             sandbox,
             session_id,
@@ -132,67 +201,12 @@ impl ChatApp {
             runtime: None,
             project_root: String::new(),
             session_controller: Arc::new(TuiSessionController::new()),
-            last_history_total_lines: Cell::new(0),
-            last_history_visible_rows: Cell::new(20),
-            last_regions: Cell::new(scroll_routing::FrameRegions::default()),
-            footer_counts_enabled: false,
-            reasoning_feed: crate::mission::reasoning_feed::ReasoningFeed::new(),
-            cell_aspect_permille: Cell::new(0),
-            cell_aspect_override: None,
-            full_redraw: Cell::new(false),
             managed_spawner: None,
-            historic_agent_events: Vec::new(),
-            active_mode: InteractionMode::default(),
             plan_services: None,
-            goal_tracker: crate::goal_marker::GoalTracker::default(),
-            dod_mark: crate::dod_view::DodMarkFeed::default(),
-            dod_mark_waker: None,
-            tool_verbosity: ToolVerbosity::Activity,
-            tool_cells: Vec::new(),
-            open_tool_group: None,
-            activity: activity_glue::ActivityGlue::default(),
-            last_shown_plan: None,
-            // Runde 5, Teil I.
-            child_stream: crate::child_stream::ChildStreamRegistry::default(),
-            ctrl_o_expand_last_armed: false,
-            pending_approval_dialog: None,
-            pending_host_permit: None,
-            pending_host_permit_dialog: None,
-            sudo: crate::sudo_dialog::SudoUi::default(),
-            // Runde 5, Teil F.
-            plan_ui: crate::plan_dialog::PlanUi::default(),
-            plan_work_driver: Default::default(),
-            pending_permission_stage: None,
-            mode_before_plan: None,
-            overlay: None,
             #[cfg(all(unix, feature = "onion-terminal"))]
             terminal_workspace: None,
             #[cfg(all(unix, feature = "onion-operator-command"))]
             command_workspace: None,
-            export_entries: Vec::new(),
-            session_title: None,
-            title_job_context: None,
-            session_store_root: None,
-            export_started_at: Some(export_timestamp_now()),
-            export_session_model: None,
-            export_meta_extensions: ExportMetaExtensions::new(),
-            pending_export_options: None,
-            pending_export_format: ExportOutputFormat::Markdown,
-            pending_quit: None,
-            hard_quit_requested: false,
-            jobs_ui: jobs_glue::JobsUi::default(),
-            work_driver_activity_filter: None,
-            last_shell_command: None,
-            needs_terminal_reassert: false,
-            workbench: WorkbenchPane::new(),
-            mention_popup: None,
-            pending_fetches: Vec::new(),
-            pending_commands: std::collections::VecDeque::new(),
-            overlay_generation: 0,
-            background: background_agents::BackgroundUi::default(),
-            // Runde 5, Teil O.
-            esc_confirm: turn_safety::EscConfirm::default(),
-            child_approvals: child_approvals::ChildApprovalUi::default(),
         }
     }
 
@@ -216,7 +230,7 @@ impl ChatApp {
         info: String,
         at: std::time::Instant,
     ) {
-        self.child_infos.insert(child, (info, at));
+        self.monitoring.child_infos.insert(child, (info, at));
     }
 
     /// Reuses a runtime-owned controller for both slash commands and model
@@ -252,13 +266,13 @@ impl ChatApp {
     /// Installiert die beim Resume geladene, unveränderliche
     /// Orchestrierungshistorie für die Agentenbaum-Projektion.
     pub(crate) fn set_historic_agent_events(&mut self, events: Vec<AgentOrchestrationEvent>) {
-        self.historic_agent_events = events;
+        self.monitoring.historic_agent_events = events;
     }
 
     /// Ersetzt die aktive Tastenbelegung (z. B. aus der Keybindings-Datei
     /// geladen); gilt ab der nächsten Taste für Panels und Composer.
     pub(crate) fn set_key_bindings(&mut self, bindings: KeyBindings) {
-        self.key_bindings = bindings;
+        self.interaction.key_bindings = bindings;
     }
 
     /// Rebinds persistent input history to the runtime-selected Harw home.
@@ -274,8 +288,8 @@ impl ChatApp {
         for entry in input_history.load() {
             input.push_history(entry);
         }
-        self.input_history = input_history;
-        self.input = input;
+        self.interaction.input_history = input_history;
+        self.interaction.input = input;
         self
     }
 
@@ -306,7 +320,7 @@ impl ChatApp {
         receiver: Option<harw_tool_shell::SudoPromptReceiver>,
         session_ttl: Duration,
     ) -> Self {
-        self.sudo = crate::sudo_dialog::SudoUi::new(receiver, session_ttl);
+        self.approval.sudo = crate::sudo_dialog::SudoUi::new(receiver, session_ttl);
         self
     }
 
@@ -390,7 +404,7 @@ impl ChatApp {
     /// `Self` für Builder-Verkettung.
     #[must_use]
     pub fn with_verbose_tools(mut self, verbose: bool) -> Self {
-        self.tool_verbosity = if verbose {
+        self.conversation.tool_verbosity = if verbose {
             ToolVerbosity::Verbose
         } else {
             ToolVerbosity::Activity
@@ -402,7 +416,7 @@ impl ChatApp {
     /// (`[tui] footer_counts`, Vorgabe: aus).
     #[must_use]
     pub fn with_footer_counts(mut self, enabled: bool) -> Self {
-        self.footer_counts_enabled = enabled;
+        self.viewport.footer_counts_enabled = enabled;
         self
     }
 
@@ -410,12 +424,12 @@ impl ChatApp {
     /// z. B. `0.48`); `None` lässt [`Self::refresh_cell_aspect`] messen.
     #[must_use]
     pub fn with_cell_aspect(mut self, cell_aspect: Option<f32>) -> Self {
-        self.cell_aspect_override = cell_aspect
+        self.viewport.cell_aspect_override = cell_aspect
             .filter(|value| value.is_finite() && *value > 0.0)
             // Nach dem Klemmen liegt der Wert sicher in `u16`.
             .map(|value| (f64::from(value) * 1000.0).round().clamp(200.0, 1500.0) as u16);
-        if let Some(permille) = self.cell_aspect_override {
-            self.cell_aspect_permille.set(permille);
+        if let Some(permille) = self.viewport.cell_aspect_override {
+            self.viewport.cell_aspect_permille.set(permille);
         }
         self
     }
@@ -424,8 +438,8 @@ impl ChatApp {
     /// sofern keine Vorgabe gesetzt ist. Liefert das Terminal keine
     /// Pixelmaße (oder gar nichts, etwa unter `TestBackend`), bleibt `0`.
     pub(super) fn refresh_cell_aspect(&self) {
-        if let Some(permille) = self.cell_aspect_override {
-            self.cell_aspect_permille.set(permille);
+        if let Some(permille) = self.viewport.cell_aspect_override {
+            self.viewport.cell_aspect_permille.set(permille);
             return;
         }
         let permille = crossterm::terminal::window_size()
@@ -436,7 +450,7 @@ impl ChatApp {
                 let den = u64::from(size.height) * u64::from(size.columns);
                 u16::try_from((num / den).clamp(200, 1500)).unwrap_or(0)
             });
-        self.cell_aspect_permille.set(permille);
+        self.viewport.cell_aspect_permille.set(permille);
     }
 
     /// Hides the named commands from this session's palette, tab-completion
@@ -450,7 +464,7 @@ impl ChatApp {
     /// sufficient). Rebuilds `command_registry` immediately from its current
     /// specs with the hidden ones removed, so the `/`-popup
     /// ([`CommandPopup::new`]) and subcommand completion
-    /// ([`Self::sync_command_popup`], both read `self.command_registry`)
+    /// ([`Self::sync_command_popup`], both read `self.interaction.command_registry`)
     /// never offer a hidden command. [`local_intercept_for`] additionally
     /// consults [`Self::hidden_commands`] before any other local
     /// interception, so a hidden command is refused with a short message
@@ -478,15 +492,16 @@ impl ChatApp {
             .collect();
         if !hidden.is_empty() {
             let specs: Vec<crate::CommandSpec> = self
+                .interaction
                 .command_registry
                 .specs()
                 .iter()
                 .filter(|spec| !hidden.iter().any(|name| name == spec.name.as_str()))
                 .cloned()
                 .collect();
-            self.command_registry = CommandRegistry::new(specs);
+            self.interaction.command_registry = CommandRegistry::new(specs);
         }
-        self.hidden_commands = hidden;
+        self.interaction.hidden_commands = hidden;
         self
     }
 
@@ -498,7 +513,7 @@ impl ChatApp {
     /// `Self` für Builder-Verkettung.
     #[must_use]
     pub fn with_title_override(mut self, title: String) -> Self {
-        self.title_override = Some(title);
+        self.session_ui.title_override = Some(title);
         self
     }
 
@@ -517,7 +532,7 @@ impl ChatApp {
     /// `Self` für Builder-Verkettung.
     #[must_use]
     pub fn with_model_switch_allowlist(mut self, allowlist: Option<Vec<(String, String)>>) -> Self {
-        self.model_switch_allowlist = allowlist;
+        self.session_ui.model_switch_allowlist = allowlist;
         self
     }
 
@@ -535,7 +550,7 @@ impl ChatApp {
     /// `Self` für Builder-Verkettung.
     #[must_use]
     pub(crate) fn with_title_job_context(mut self, ctx: TitleJobContext) -> Self {
-        self.title_job_context = Some(ctx);
+        self.session_ui.title_job_context = Some(ctx);
         self
     }
 
@@ -556,7 +571,7 @@ impl ChatApp {
     /// `Self` für Builder-Verkettung.
     #[must_use]
     pub(crate) fn with_session_store_root(mut self, root: std::path::PathBuf) -> Self {
-        self.session_store_root = Some(root);
+        self.session_ui.session_store_root = Some(root);
         self
     }
 }

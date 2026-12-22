@@ -17,13 +17,13 @@ impl ChatApp {
         reason = "h22: the step owner that publishes into the TUI is not wired yet"
     )]
     pub(crate) fn set_step_list(&mut self, list: Option<harw_step_list::StepList>) {
-        self.step_list = list;
+        self.monitoring.step_list = list;
     }
 
     /// Legt das Explorer-Panel beim ersten Einblenden an und startet die
     /// Hintergrund-Indizierung ab der Projektwurzel (sonst ab dem cwd).
     pub(super) fn ensure_explorer(&mut self) {
-        if self.explorer.is_some() || !self.panels.explorer_visible {
+        if self.monitoring.explorer.is_some() || !self.monitoring.panels.explorer_visible {
             return;
         }
         let root = if self.project_root.is_empty() {
@@ -33,32 +33,33 @@ impl ChatApp {
         };
         let mut panel = crate::explorer_panel::ExplorerPanel::new(root);
         panel.start_indexing();
-        self.explorer = Some(panel);
+        self.monitoring.explorer = Some(panel);
     }
 
     /// Übernimmt einen fertigen Explorer-Index (nicht-blockierend).
     pub(super) fn poll_explorer(&mut self) -> bool {
-        self.explorer
+        self.monitoring
+            .explorer
             .as_mut()
             .is_some_and(crate::explorer_panel::ExplorerPanel::poll)
     }
 
     /// Verwirft den transienten Streaming-Text (finale Zelle liegt vor).
     pub(crate) fn clear_live_stream(&mut self) {
-        self.live_stream.clear();
-        self.live_reasoning.clear();
+        self.conversation.live_stream.clear();
+        self.conversation.live_reasoning.clear();
     }
 
     /// Token-Summe für die Statuszeile: live über alle Agenten, sobald der
     /// Bus Daten liefert, sonst die Turn-Summen aus `SessionEvent`s.
     pub(super) fn display_usage(&self) -> TokenUsage {
-        let live = self.agent_monitor.totals();
+        let live = self.monitoring.agent_monitor.totals();
         if live != TokenUsage::default()
-            && displayed_tokens(&live) >= displayed_tokens(&self.total_usage)
+            && displayed_tokens(&live) >= displayed_tokens(&self.session_ui.total_usage)
         {
             live
         } else {
-            self.total_usage.clone()
+            self.session_ui.total_usage.clone()
         }
     }
 
@@ -75,7 +76,7 @@ impl ChatApp {
     /// `u16` — Anzahl aller (gewrappten) History-Zeilen beim letzten Zeichnen.
     #[must_use]
     pub(crate) fn last_history_total_lines(&self) -> u16 {
-        self.last_history_total_lines.get()
+        self.viewport.last_history_total_lines.get()
     }
 
     /// Nimmt eine abgesendete Eingabe in die Historie auf — im Speicher und auf
@@ -98,8 +99,8 @@ impl ChatApp {
         if btw::is_btw_line(line) {
             return;
         }
-        self.input.push_history(line.to_owned());
-        self.input_history.append(line);
+        self.interaction.input.push_history(line.to_owned());
+        self.interaction.input_history.append(line);
     }
 
     /// Gibt die zuletzt in `draw_viewport` gemessene sichtbare Zeilenzahl des
@@ -111,7 +112,7 @@ impl ChatApp {
     /// letzten Zeichnen.
     #[must_use]
     pub(crate) fn last_history_visible_rows(&self) -> u16 {
-        self.last_history_visible_rows.get()
+        self.viewport.last_history_visible_rows.get()
     }
 
     /// Wendet ausstehende Controller-Mutationen auf `session` an.
@@ -145,7 +146,7 @@ impl ChatApp {
     /// während des letzten Turns vorgemerkten Shift+Tab-Zyklus ein (Plan
     /// Schritt 5, [`Self::cycle_permission_stage`]).
     pub(crate) fn apply_pending_controller_state(&mut self, session: &mut AgentSession) -> bool {
-        if let Some(stage) = self.pending_permission_stage.take() {
+        if let Some(stage) = self.approval.pending_permission_stage.take() {
             self.apply_permission_stage(stage);
         }
         // Lebenszyklus vor dem Schreiben in die Wurzelsitzung: eine
@@ -168,7 +169,7 @@ impl ChatApp {
         // Immer nachziehen, nicht nur bei `applied`: der Anzeigezustand soll
         // auch dann stimmen, wenn der Modus beim Aufbau der Session gesetzt
         // wurde oder ein anderer Pfad ihn verändert hat.
-        self.active_mode = session.mode();
+        self.session_ui.active_mode = session.mode();
         // Runde 5, Teil F: Sperre an der Turn-Grenze mit dem Kern abgleichen.
         self.sync_plan_lock();
         if applied {
@@ -200,6 +201,7 @@ impl ChatApp {
             session_id: self.session_id.clone(),
             #[cfg(test)]
             test_controller: self
+                .turn_ui
                 .busy_jobs
                 .dispatches_without_runtime()
                 .then(|| Arc::clone(&self.session_controller)),
@@ -236,8 +238,8 @@ impl ChatApp {
     /// `true`, wenn sich Zähler geändert haben (Neuzeichnen nötig).
     pub(super) fn sync_child_cell(&self, agent_id: &str) -> bool {
         let (Some(cell), Some(live)) = (
-            self.child_cells.get(agent_id),
-            self.agent_monitor.agent(agent_id),
+            self.conversation.child_cells.get(agent_id),
+            self.monitoring.agent_monitor.agent(agent_id),
         ) else {
             return false;
         };

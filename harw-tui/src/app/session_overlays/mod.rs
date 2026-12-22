@@ -13,7 +13,7 @@ impl ChatApp {
     /// # Argumente
     /// - `title` (`impl Into<String>`): der neue Anzeigetitel.
     pub fn set_session_title(&mut self, title: impl Into<String>) {
-        self.session_title = Some(title.into());
+        self.session_ui.session_title = Some(title.into());
     }
 
     /// Übernimmt ein im Session-Lifecycle bekannt gewordenes Modell für den
@@ -21,14 +21,14 @@ impl ChatApp {
     pub(super) fn set_export_session_model(&mut self, model: impl Into<String>) {
         let model = model.into();
         if !model.trim().is_empty() {
-            self.export_session_model = Some(model);
+            self.session_ui.export_session_model = Some(model);
         }
     }
 
     /// Gibt den aktuellen Anzeigetitel der Sitzung zurück, falls bekannt.
     #[must_use]
     pub(crate) fn session_title(&self) -> Option<&str> {
-        self.session_title.as_deref()
+        self.session_ui.session_title.as_deref()
     }
 
     /// Öffnet den Session-Picker als Vollflächen-Overlay (Plan Schritt 7).
@@ -43,7 +43,7 @@ impl ChatApp {
     /// # Argumente
     /// - `entries` (`Vec<SessionEntry>`): die anzuzeigenden Sitzungen.
     pub(crate) fn open_session_picker(&mut self, entries: Vec<SessionEntry>) {
-        self.overlay = Some(Overlay::SessionPicker(SessionPicker::new(
+        self.session_ui.overlay = Some(Overlay::SessionPicker(SessionPicker::new(
             entries,
             SystemTime::now(),
         )));
@@ -59,7 +59,7 @@ impl ChatApp {
     }
 
     pub(super) fn open_export_choice_scoped(&mut self) {
-        self.overlay = Some(Overlay::ExportChoice(export_choice_dialog()));
+        self.session_ui.overlay = Some(Overlay::ExportChoice(export_choice_dialog()));
     }
 
     /// Liest die aufgelöste Konfiguration aus derselben Runtime-Montage, die
@@ -278,7 +278,7 @@ impl ChatApp {
             );
             return;
         };
-        self.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
+        self.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
     }
 
     /// Öffnet die einstufige Effort-Auswahl (Welle 7b).
@@ -313,13 +313,13 @@ impl ChatApp {
             .unwrap_or(0);
 
         let dialog = effort_choice_dialog(target).with_selected(selected);
-        self.overlay = Some(Overlay::EffortChoice { target, dialog });
+        self.session_ui.overlay = Some(Overlay::EffortChoice { target, dialog });
     }
 
     /// Gibt `true` zurück, wenn gerade ein Vollflächen-Overlay geöffnet ist.
     #[must_use]
     pub(super) fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
+        self.session_ui.overlay.is_some()
     }
 
     /// Öffnet die Agentenbaum-Ansicht für die aktuelle Wurzelsitzung.
@@ -328,7 +328,7 @@ impl ChatApp {
     /// gelesen, damit Start, Abschluss und ein Abbruch ohne separaten
     /// TUI-internen Lifecycle-Cache sichtbar werden.
     pub(super) fn open_agent_tree(&mut self) {
-        self.overlay = Some(Overlay::AgentTree(AgentTree::default()));
+        self.session_ui.overlay = Some(Overlay::AgentTree(AgentTree::default()));
     }
 
     /// Erzeugt einen topologisch sortierten, nicht-sensitiven Snapshot des
@@ -362,7 +362,12 @@ impl ChatApp {
         if let Some(spawner) = self.managed_spawner() {
             append_agent_tree_rows(spawner, &root, 1, &mut seen, &mut rows);
         }
-        append_historic_agent_tree_rows(&self.historic_agent_events, &root, &mut seen, &mut rows);
+        append_historic_agent_tree_rows(
+            &self.monitoring.historic_agent_events,
+            &root,
+            &mut seen,
+            &mut rows,
+        );
         // Runde 5, Teil I: Live-Werte (Monitor) und Spawn-Aufträge ergänzen.
         self.enrich_agent_tree_rows(&mut rows);
         // Runde 5, Teil K: „läuft im Hintergrund" statt nur „running".

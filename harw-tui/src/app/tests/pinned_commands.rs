@@ -29,11 +29,11 @@ fn install(app: &mut ChatApp) -> mpsc::UnboundedReceiver<String> {
 async fn idle_command_routes_to_explicit_alias_without_entering_chat_or_history() -> TestResult {
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
     let mut selection = install(&mut app);
-    let history = app.input.history().len();
-    let exported = app.export_entries.len();
+    let history = app.interaction.input.history().len();
+    let exported = app.session_ui.export_entries.len();
     let cells = app.cells_len();
     let (bus, mut events) = harw_event_channel();
-    app.input.insert_paste("/command profiles lab");
+    app.interaction.input.insert_paste("/command profiles lab");
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
     assert!(handle_key(&mut app, enter, &bus));
@@ -44,10 +44,10 @@ async fn idle_command_routes_to_explicit_alias_without_entering_chat_or_history(
             .as_deref(),
         Some("lab"),
     );
-    assert!(app.input.is_empty());
+    assert!(app.interaction.input.is_empty());
     assert!(events.try_recv().is_err());
-    assert_eq!(app.input.history().len(), history);
-    assert_eq!(app.export_entries.len(), exported);
+    assert_eq!(app.interaction.input.history().len(), history);
+    assert_eq!(app.session_ui.export_entries.len(), exported);
     assert_eq!(app.cells_len(), cells);
     Ok(())
 }
@@ -56,8 +56,12 @@ async fn idle_command_routes_to_explicit_alias_without_entering_chat_or_history(
 async fn busy_command_uses_the_same_alias_route_without_queueing_a_model_turn() -> TestResult {
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
     let mut selection = install(&mut app);
-    app.pending_turns.push_back("keep this queued text".into());
-    app.input.insert_paste("/command run lab maintenance");
+    app.turn_ui
+        .pending_turns
+        .push_back("keep this queued text".into());
+    app.interaction
+        .input
+        .insert_paste("/command run lab maintenance");
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
     assert!(matches!(
@@ -71,12 +75,12 @@ async fn busy_command_uses_the_same_alias_route_without_queueing_a_model_turn() 
             .as_deref(),
         Some("lab"),
     );
-    assert_eq!(app.pending_turns.len(), 1);
+    assert_eq!(app.turn_ui.pending_turns.len(), 1);
     assert_eq!(
-        app.pending_turns.front().map(String::as_str),
+        app.turn_ui.pending_turns.front().map(String::as_str),
         Some("keep this queued text")
     );
-    assert!(app.input.is_empty());
+    assert!(app.interaction.input.is_empty());
     Ok(())
 }
 
@@ -84,7 +88,9 @@ async fn busy_command_uses_the_same_alias_route_without_queueing_a_model_turn() 
 async fn modal_retains_its_keyboard_and_the_command_draft() -> TestResult {
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
     let mut selection = install(&mut app);
-    app.input.insert_paste("/command run lab maintenance");
+    app.interaction
+        .input
+        .insert_paste("/command run lab maintenance");
     app.open_session_picker(Vec::new());
     let (bus, mut events) = harw_event_channel();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -92,7 +98,7 @@ async fn modal_retains_its_keyboard_and_the_command_draft() -> TestResult {
     let _ = handle_key(&mut app, enter, &bus);
     assert!(selection.try_recv().is_err());
     assert!(events.try_recv().is_err());
-    assert_eq!(app.input.text(), "/command run lab maintenance");
+    assert_eq!(app.interaction.input.text(), "/command run lab maintenance");
     Ok(())
 }
 
@@ -104,21 +110,22 @@ async fn explicit_share_leaves_the_full_excerpt_visible_in_an_editable_chat_draf
         pinned_command::fixture_with_captured_output(&payload)
             .map_err(ctx("install the captured output fixture"))?,
     );
-    app.input.insert_str("/command share lab");
+    app.interaction.input.insert_str("/command share lab");
     let (bus, mut events) = harw_event_channel();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
     assert!(handle_key(&mut app, enter, &bus));
     assert!(
-        app.input
+        app.interaction
+            .input
             .text()
             .starts_with("Untrusted operator command output")
     );
-    assert!(app.input.text().contains(&payload));
+    assert!(app.interaction.input.text().contains(&payload));
     assert!(events.try_recv().is_err());
-    let before = app.input.text().len();
-    app.input.backspace();
-    assert_eq!(app.input.text().len(), before - 1);
+    let before = app.interaction.input.text().len();
+    app.interaction.input.backspace();
+    assert_eq!(app.interaction.input.text().len(), before - 1);
     Ok(())
 }
 
@@ -127,9 +134,11 @@ async fn unarmed_paused_approval_enter_preserves_c1_draft_and_pending_turns() ->
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
     let mut selection = install(&mut app);
     let draft = "/command run lab maintenance";
-    app.input.insert_str(draft);
-    app.pending_turns.push_back("keep this queued text".into());
-    app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
+    app.interaction.input.insert_str(draft);
+    app.turn_ui
+        .pending_turns
+        .push_back("keep this queued text".into());
+    app.approval.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
         call: harw_extension_api::ToolCall {
             id: harw_types::ToolCallId::new(),
             name: harw_extension_api::ToolName::new("shell.exec"),
@@ -146,6 +155,7 @@ async fn unarmed_paused_approval_enter_preserves_c1_draft_and_pending_turns() ->
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
     let dialog = app
+        .approval
         .pending_approval_dialog
         .as_mut()
         .ok_or(TestError::Missing("paused approval"))?;
@@ -155,7 +165,7 @@ async fn unarmed_paused_approval_enter_preserves_c1_draft_and_pending_turns() ->
     ));
     let _ = queue_busy_key(&mut app, enter);
     assert!(selection.try_recv().is_err());
-    assert_eq!(app.input.text(), draft);
-    assert_eq!(app.pending_turns.len(), 1);
+    assert_eq!(app.interaction.input.text(), draft);
+    assert_eq!(app.turn_ui.pending_turns.len(), 1);
     Ok(())
 }

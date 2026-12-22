@@ -425,12 +425,18 @@ async fn a_finished_background_agent_starts_an_auto_turn_when_idle() -> TestResu
         markdown.contains("Ergebnis des Orchestrators"),
         "Hintergrund-Ende fehlt im Export: {markdown}"
     );
-    assert!(fx.app.export_entries.iter().any(|entry| matches!(
-        entry,
-        crate::export::ExportEntry::Agent(agent)
-            if agent.agent_id == child.as_str()
-                && agent.summary.as_deref().is_some_and(|text| text.contains("fertig"))
-    )));
+    assert!(
+        fx.app
+            .session_ui
+            .export_entries
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                crate::export::ExportEntry::Agent(agent)
+                    if agent.agent_id == child.as_str()
+                        && agent.summary.as_deref().is_some_and(|text| text.contains("fertig"))
+            ))
+    );
     assert!(take_auto_turn(&mut fx.app));
     let records = fx
         .spawner
@@ -620,7 +626,7 @@ async fn an_idle_sudo_prompt_is_shown_and_answered() -> TestResult {
 
     // Kein Turn läuft: der Leerlauf holt die Frage ab und zeigt das Fenster.
     assert!(poll_idle_prompts(&mut app, &mut host_prompts));
-    assert!(app.sudo.is_open());
+    assert!(app.approval.sudo.is_open());
     // Zeichnen geht am Fenster vorbei an die normale Schleife …
     assert!(route_idle_prompt_event(&mut app, TuiEvent::Draw).is_err());
     // … jede Taste gehört dem Fenster; Esc beantwortet mit Ablehnung.
@@ -629,7 +635,7 @@ async fn an_idle_sudo_prompt_is_shown_and_answered() -> TestResult {
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
     );
     assert!(matches!(routed, Ok(true)));
-    assert!(!app.sudo.is_open());
+    assert!(!app.approval.sudo.is_open());
     assert!(
         answer.into_answer().await.is_none(),
         "fail-closed: Ablehnung"
@@ -653,18 +659,19 @@ async fn an_idle_host_permit_prompt_is_shown_and_approved() -> TestResult {
         .send(prompt)
         .map_err(|_| TestError::Missing("Host-Permit-Kanal offen"))?;
     assert!(poll_idle_prompts(&mut app, &mut host_prompts));
-    assert!(app.pending_host_permit.is_some());
+    assert!(app.approval.pending_host_permit.is_some());
     // Vor der Scharfschaltung zählt keine Taste.
     let enter = TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(
         route_idle_prompt_event(&mut app, enter.clone()),
         Ok(false)
     ));
-    assert!(app.pending_host_permit.is_some());
+    assert!(app.approval.pending_host_permit.is_some());
     // Scharf: Enter wählt die vorausgewählte Einmal-Freigabe.
-    app.background.host_permit_shown_at = Instant::now().checked_sub(Duration::from_secs(5));
+    app.monitoring.background.host_permit_shown_at =
+        Instant::now().checked_sub(Duration::from_secs(5));
     assert!(matches!(route_idle_prompt_event(&mut app, enter), Ok(true)));
-    assert!(app.pending_host_permit.is_none());
+    assert!(app.approval.pending_host_permit.is_none());
     let decision = answer.await.map_err(ctx("Antwort kommt an"))?;
     assert_eq!(
         decision,
@@ -841,7 +848,7 @@ fn export_preserves_literal_notice_like_user_input_and_separate_typed_notice() -
     )
     .ok_or(TestError::Missing("background result"))?;
     fx.app.push_background_result(&result);
-    assert!(fx.app.export_entries.ends_with(&[
+    assert!(fx.app.session_ui.export_entries.ends_with(&[
         ExportEntry::User(text.to_owned()),
         ExportEntry::Notice("a background output".to_owned()),
     ]));

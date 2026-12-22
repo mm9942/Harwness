@@ -10,7 +10,7 @@ impl ChatApp {
     /// sonstige Verlaufszelle angehängt wird — die nächste passende `fs.*`-
     /// Anfrage beginnt danach eine neue Gruppe statt der alten beizutreten.
     pub(super) fn close_tool_group(&mut self) {
-        self.open_tool_group = None;
+        self.conversation.open_tool_group = None;
     }
 
     /// Hängt eine neue, geteilte Werkzeugzelle an den Verlauf an und gruppiert
@@ -23,7 +23,7 @@ impl ChatApp {
     /// Bearbeitungen eines Pfads und Jobs bekommen eine eigene, an Ort und
     /// Stelle fortgeschriebene Gruppe, alles andere bleibt eine einzelne
     /// Zelle und schließt die offene Lese-Gruppe. Nur Top-Level-Zellen/
-    /// -Gruppen bekommen ein [`ToolCellHandle`] in `self.tool_cells`
+    /// -Gruppen bekommen ein [`ToolCellHandle`] in `self.conversation.tool_cells`
     /// (Ctrl+O „alle").
     ///
     /// # Argumente
@@ -48,20 +48,24 @@ impl ChatApp {
     /// `true`, wenn mindestens eine Zelle vorhanden war (Redraw nötig);
     /// `false` bei leerem Verlauf.
     pub(crate) fn toggle_tool_cells(&mut self) -> bool {
-        if self.tool_cells.is_empty() {
+        if self.conversation.tool_cells.is_empty() {
             return false;
         }
-        if self.ctrl_o_expand_last_armed {
-            let target = !self.tool_cells.iter().all(ToolCellHandle::is_expanded);
-            for handle in &self.tool_cells {
+        if self.interaction.ctrl_o_expand_last_armed {
+            let target = !self
+                .conversation
+                .tool_cells
+                .iter()
+                .all(ToolCellHandle::is_expanded);
+            for handle in &self.conversation.tool_cells {
                 handle.set_expanded(target);
             }
-            self.ctrl_o_expand_last_armed = false;
+            self.interaction.ctrl_o_expand_last_armed = false;
         } else {
-            if let Some(last) = self.tool_cells.last() {
+            if let Some(last) = self.conversation.tool_cells.last() {
                 last.toggle_expanded();
             }
-            self.ctrl_o_expand_last_armed = true;
+            self.interaction.ctrl_o_expand_last_armed = true;
         }
         true
     }

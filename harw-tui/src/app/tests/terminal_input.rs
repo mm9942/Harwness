@@ -163,7 +163,7 @@ async fn check_busy_input(
     }
 
     assert!(
-        app.input.text().is_empty(),
+        app.interaction.input.text().is_empty(),
         "a captured stale key reached the busy composer"
     );
     assert_eq!(
@@ -235,7 +235,7 @@ async fn paused_modal_cannot_receive_input_captured_before_terminal_focus() -> T
     let armed = Instant::now()
         .checked_sub(Duration::from_secs(2))
         .ok_or(TestError::Missing("armed prompt timestamp"))?;
-    assert!(app.sudo.open(prompt, armed).is_none());
+    assert!(app.approval.sudo.open(prompt, armed).is_none());
     let (handler, mut approvals) = TuiApprovalHandler::new();
     let driver = ApprovalDriver::new(Arc::clone(&handler));
     let sandbox = test_sandbox()?;
@@ -274,13 +274,13 @@ async fn paused_modal_cannot_receive_input_captured_before_terminal_focus() -> T
         process_ready_inputs(drive.as_mut()).await;
     }
     assert!(
-        app.sudo.is_open(),
+        app.approval.sudo.is_open(),
         "stale chat input answered the paused Sudo modal"
     );
     assert!(
         !workspace(&app)?.borrow().visible(),
         "the active chat modal needs to be visible"
     );
-    assert!(app.input.text().is_empty());
+    assert!(app.interaction.input.text().is_empty());
     Ok(())
 }

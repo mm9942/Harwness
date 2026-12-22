@@ -148,7 +148,7 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
         app.adapters(),
         tier,
         raw,
-        app.last_shell_command.as_deref(),
+        app.interaction.last_shell_command.as_deref(),
     );
     match admission {
         ShellAdmission::NotShell => false,
@@ -207,7 +207,7 @@ pub(super) fn start(app: &mut ChatApp, command: String) {
     let request = command_exec::operator_command(sandbox, &command, operator_timeout(app))
         .with_cancel(cancel.clone());
     let cwd = request.cwd().display().to_string();
-    app.last_shell_command = Some(command.clone());
+    app.interaction.last_shell_command = Some(command.clone());
     app.push_lines(vec![Line::from(format!(
         "! {command} läuft … (auf dem Host, cwd {cwd})"
     ))]);
@@ -360,7 +360,10 @@ mod tests {
 
         assert!(intercept(&mut app, "! echo hallo-host"));
         assert_eq!(app.operator_shell.running(), 1);
-        assert_eq!(app.last_shell_command.as_deref(), Some("echo hallo-host"));
+        assert_eq!(
+            app.interaction.last_shell_command.as_deref(),
+            Some("echo hallo-host")
+        );
 
         wait_until(&mut app, poll_idle).await?;
         assert!(super::super::background_agents::take_auto_turn(&mut app));
@@ -391,15 +394,15 @@ mod tests {
     async fn busy_bang_runs_immediately_and_is_queued_only_after_end() -> TestResult {
         let mut app = test_chat_app()?;
         app.operator_shell.allow_without_runtime();
-        app.active_cancel = Some(CancelToken::new());
+        app.turn_ui.active_cancel = Some(CancelToken::new());
 
         let outcome = route_busy_command(&mut app, "!sleep 0.3; echo busy-fertig".to_owned());
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
         assert!(
-            app.deferred_input.is_empty(),
+            app.turn_ui.deferred_input.is_empty(),
             "! darf nicht zurückgestellt werden"
         );
-        assert!(app.busy_jobs.queued().is_empty());
+        assert!(app.turn_ui.busy_jobs.queued().is_empty());
         assert_eq!(app.operator_shell.running(), 1);
 
         // Noch läuft der Befehl: nichts eingereiht.
@@ -408,7 +411,7 @@ mod tests {
 
         wait_until(&mut app, poll_busy).await?;
         assert!(
-            app.pending_turns.is_empty(),
+            app.turn_ui.pending_turns.is_empty(),
             "kein Auto-Turn während des Turns"
         );
         let notices = super::super::background_agents::pending_notices(&app);
@@ -429,7 +432,7 @@ mod tests {
         let mut app = test_chat_app()?;
         app.operator_shell.allow_without_runtime();
         let turn = CancelToken::new();
-        app.active_cancel = Some(turn.clone());
+        app.turn_ui.active_cancel = Some(turn.clone());
 
         let outcome = route_busy_command(&mut app, "! echo vorher; sleep 30".to_owned());
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
@@ -472,7 +475,7 @@ mod tests {
         assert!(intercept(&mut app, "!sudo ls"));
         wait_until(&mut app, poll_idle).await?;
         assert!(!super::super::background_agents::take_auto_turn(&mut app));
-        assert!(app.pending_turns.is_empty());
+        assert!(app.turn_ui.pending_turns.is_empty());
         Ok(())
     }
 

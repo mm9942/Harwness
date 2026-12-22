@@ -32,9 +32,9 @@ use super::*;
 /// `true` (jede Taste verändert entweder den Overlay-Zustand oder schließt
 /// ihn — in beiden Fällen ist ein Redraw nötig).
 pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEventSender) -> bool {
-    match app.overlay.as_mut() {
+    match app.session_ui.overlay.as_mut() {
         // Der Arm bindet nichts aus dem Overlay-Inhalt, daher endet der
-        // veränderliche Borrow von `app.overlay` schon vor diesem Aufruf und
+        // veränderliche Borrow von `app.session_ui.overlay` schon vor diesem Aufruf und
         // `app` darf hier erneut voll geliehen werden (NLL) — kein separater
         // Vorab-Check mehr nötig, der Fall ist jetzt Teil dieses `match`.
         Some(Overlay::AgentTree(_)) => {
@@ -42,32 +42,32 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
         }
         Some(Overlay::SessionPicker(picker)) => match picker.handle_key(key) {
             PickerAction::Stay => {}
-            PickerAction::Cancel => app.overlay = None,
+            PickerAction::Cancel => app.session_ui.overlay = None,
             PickerAction::Open(id) => {
-                app.overlay = None;
+                app.session_ui.overlay = None;
                 bus.send(HarwEvent::Command(format!("/resume {id}")));
             }
         },
         Some(Overlay::ExportChoice(dialog)) => match dialog.handle_key(key) {
             ChoiceAction::Stay => {}
             ChoiceAction::Cancel => {
-                app.overlay = None;
-                app.pending_export_options = None;
+                app.session_ui.overlay = None;
+                app.session_ui.pending_export_options = None;
             }
             ChoiceAction::Chosen(index) => {
-                app.overlay = None;
+                app.session_ui.overlay = None;
                 resolve_export_choice(app, bus, index);
             }
         },
         Some(Overlay::ModelSwitch(picker)) => match picker.on_key(key) {
             ModelSwitchAction::Stay => {}
-            ModelSwitchAction::Cancel => app.overlay = None,
+            ModelSwitchAction::Cancel => app.session_ui.overlay = None,
             ModelSwitchAction::Accept { provider, model } => {
                 let command = picker.target().command_line(&provider, &model);
                 // Runde 5, Teil G: Worker-Wahl live übernehmen, nach der
                 // UIA-Wahl aus `/models` den Worker-Bereich öffnen.
                 let reopen_workers = picker.opens_uia_workers_after();
-                app.overlay = None;
+                app.session_ui.overlay = None;
                 uia_workers::after_model_switch_accept(app, &command, reopen_workers);
                 bus.send(HarwEvent::Command(command));
             }
@@ -85,10 +85,10 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
         // Plan R9, Teil F: Beenden mit laufenden Jobs.
         Some(Overlay::JobsQuitChoice(dialog)) => match jobs_glue::handle_quit_choice(dialog, key) {
             None => {}
-            Some(None) => app.overlay = None,
+            Some(None) => app.session_ui.overlay = None,
             Some(Some(choice)) => {
-                app.overlay = None;
-                app.jobs_ui.quit_choice = Some(choice);
+                app.session_ui.overlay = None;
+                app.monitoring.jobs_ui.quit_choice = Some(choice);
                 bus.send(HarwEvent::Quit);
             }
         },
@@ -97,9 +97,9 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
         // Busy-Klasse, `OpContext`); keine Job-API von hier, kein zweiter Weg.
         Some(Overlay::StopJob(stop)) => match stop.handle_key(key) {
             crate::mission::stop_job::StopDecision::Stay => {}
-            crate::mission::stop_job::StopDecision::Cancel => app.overlay = None,
+            crate::mission::stop_job::StopDecision::Cancel => app.session_ui.overlay = None,
             crate::mission::stop_job::StopDecision::Confirm { line, target } => {
-                app.overlay = None;
+                app.session_ui.overlay = None;
                 tracing::info!(
                     job_id = %target.job,
                     line = line.as_str(),
@@ -113,9 +113,9 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
             let target = *target;
             match dialog.handle_key(key) {
                 ChoiceAction::Stay => {}
-                ChoiceAction::Cancel => app.overlay = None,
+                ChoiceAction::Cancel => app.session_ui.overlay = None,
                 ChoiceAction::Chosen(index) => {
-                    app.overlay = None;
+                    app.session_ui.overlay = None;
                     let level = EFFORT_LEVELS
                         .get(index)
                         .map(std::string::ToString::to_string);
@@ -138,13 +138,13 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
 /// tree remains operable while a parent turn is running.
 pub(super) fn handle_agent_tree_key(app: &mut ChatApp, key: KeyEvent) {
     let rows = app.agent_tree_rows();
-    let action = match app.overlay.as_mut() {
+    let action = match app.session_ui.overlay.as_mut() {
         Some(Overlay::AgentTree(tree)) => tree.handle_key(key, &rows),
         _ => AgentTreeAction::Stay,
     };
     match action {
         AgentTreeAction::Stay => {}
-        AgentTreeAction::Close => app.overlay = None,
+        AgentTreeAction::Close => app.session_ui.overlay = None,
         AgentTreeAction::Stop(target) => {
             let child = SessionId::from_str(target.clone());
             let cancelled = app.managed_spawner().is_some_and(|spawner| {
@@ -227,10 +227,18 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
     // ein Overlay, das ein fokussiertes Fenster öffnete (Stopp-Dialog der
     // Jobs, Einzelläufe von Finished/Failed) — wie im Busy-Pfad gehen seine
     // Tasten vor die Panel-Tasten.
-    if app.command_popup.as_ref().is_some_and(|p| !p.is_empty())
-        || app.mention_popup.as_ref().is_some_and(|p| !p.is_empty())
-        || app.pending_approval_dialog.is_some()
-        || app.pending_host_permit_dialog.is_some()
+    if app
+        .interaction
+        .command_popup
+        .as_ref()
+        .is_some_and(|p| !p.is_empty())
+        || app
+            .interaction
+            .mention_popup
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+        || app.approval.pending_approval_dialog.is_some()
+        || app.approval.pending_host_permit_dialog.is_some()
         || app.has_overlay()
     {
         return None;
@@ -241,9 +249,9 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
     }
     // Die Agenten-Detailansicht bekommt ihre Tasten (insbesondere Esc) vor
     // der Panel-Logik, die Esc sonst als „Fokus zurück an den Chat" deutet.
-    if app.agent_detail.is_some()
+    if app.monitoring.agent_detail.is_some()
         && matches!(
-            app.panels.focus,
+            app.monitoring.panels.focus,
             crate::panes::PaneFocus::Agents | crate::panes::PaneFocus::Jobs
         )
         && let Some(redraw) = handle_agent_detail_key(app, key)
@@ -251,10 +259,14 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
         return Some(redraw);
     }
     // PL-97 C2: `Alt+L` öffnet/schließt die Details des LIVE-Agenten.
-    if app.key_bindings.action_for(&key) == Some(KeyAction::ToggleLiveDetail) {
+    if app.interaction.key_bindings.action_for(&key) == Some(KeyAction::ToggleLiveDetail) {
         return Some(app.toggle_live_detail());
     }
-    match app.panels.handle_key(key, &app.key_bindings) {
+    match app
+        .monitoring
+        .panels
+        .handle_key(key, &app.interaction.key_bindings)
+    {
         crate::panes::PanelKey::Ignored => None,
         crate::panes::PanelKey::Changed => {
             app.sync_agent_detail();
@@ -263,25 +275,27 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
             // kombinierten Liste (`PanelState` landet nur dann im
             // Agenten-Panel, wenn auch nach dem Einblenden kein Jobs-Fenster
             // existiert).
-            if app.key_bindings.action_for(&key) == Some(KeyAction::FocusJobs)
-                && app.panels.focus == crate::panes::PaneFocus::Agents
-                && !app.panels.revealed.jobs
+            if app.interaction.key_bindings.action_for(&key) == Some(KeyAction::FocusJobs)
+                && app.monitoring.panels.focus == crate::panes::PaneFocus::Agents
+                && !app.monitoring.panels.revealed.jobs
             {
-                crate::mission::agents_window::select_first_job(&mut app.agent_monitor);
+                crate::mission::agents_window::select_first_job(&mut app.monitoring.agent_monitor);
             }
             // Frisch eingeblendete Werkbank lädt neu (siehe
             // `process_pending_fetches`).
-            if app.panels.workbench_visible
-                && app.key_bindings.action_for(&key) == Some(KeyAction::ToggleWorkbench)
+            if app.monitoring.panels.workbench_visible
+                && app.interaction.key_bindings.action_for(&key) == Some(KeyAction::ToggleWorkbench)
             {
-                app.workbench.mark_stale();
+                app.monitoring.workbench.mark_stale();
             }
             Some(true)
         }
         // Übrige Tasten verschluckt die Detailansicht (kein Rückfall auf
         // die Listennavigation).
-        crate::panes::PanelKey::ForFocused(_) if app.agent_detail.is_some() => Some(false),
-        crate::panes::PanelKey::ForFocused(key) => Some(match app.panels.focus {
+        crate::panes::PanelKey::ForFocused(_) if app.monitoring.agent_detail.is_some() => {
+            Some(false)
+        }
+        crate::panes::PanelKey::ForFocused(key) => Some(match app.monitoring.panels.focus {
             crate::panes::PaneFocus::Agents => handle_agents_list_key(app, key),
             crate::panes::PaneFocus::Jobs => handle_jobs_window_key(app, key),
             crate::panes::PaneFocus::Finished => handle_finished_window_key(app, key),
@@ -294,7 +308,7 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
                 app.toggle_live_detail()
             }
             crate::panes::PaneFocus::Live => {
-                crate::mission::live_window::handle_key(&mut app.mission, key)
+                crate::mission::live_window::handle_key(&mut app.monitoring.mission, key)
             }
             crate::panes::PaneFocus::Explorer => handle_explorer_key(app, key),
             crate::panes::PaneFocus::Workbench => app.handle_workbench_key(key),
@@ -313,13 +327,13 @@ pub(super) fn handle_panel_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
 /// steht, wird sie maximiert statt unsichtbar zu bleiben.
 pub(super) fn sync_mission_focus(app: &mut ChatApp) {
     use crate::panes::PaneFocus;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let presence = regions.presence;
-    app.panels.mission = presence;
-    app.panels.revealed = regions.revealed;
-    if app.agent_detail.is_some() || app.panels.maximized {
-        if presence.agents_hidden && app.agent_detail.is_some() {
-            app.panels.maximized = true;
+    app.monitoring.panels.mission = presence;
+    app.monitoring.panels.revealed = regions.revealed;
+    if app.monitoring.agent_detail.is_some() || app.monitoring.panels.maximized {
+        if presence.agents_hidden && app.monitoring.agent_detail.is_some() {
+            app.monitoring.panels.maximized = true;
         }
         return;
     }
@@ -328,7 +342,7 @@ pub(super) fn sync_mission_focus(app: &mut ChatApp) {
     } else {
         PaneFocus::Agents
     };
-    app.panels.focus = match app.panels.focus {
+    app.monitoring.panels.focus = match app.monitoring.panels.focus {
         PaneFocus::Jobs if !presence.jobs => fallback,
         PaneFocus::Finished if !presence.finished => fallback,
         PaneFocus::Agents if presence.agents_hidden => PaneFocus::Chat,
@@ -338,7 +352,9 @@ pub(super) fn sync_mission_focus(app: &mut ChatApp) {
     // PL-97 C3: verliert LIVE so den Fokus (das Querformat-Fenster ist
     // verschwunden), schließen auch seine Details an Ort und Stelle — sonst
     // bliebe ein unsichtbarer Zustand, den das nächste `Alt+L` nur schließt.
-    app.mission.sync_live_focus(app.panels.focus);
+    app.monitoring
+        .mission
+        .sync_live_focus(app.monitoring.panels.focus);
 }
 
 /// PL-97 C2: beim Tippen gewinnt der Composer. Die Voreinstellungen der
@@ -348,7 +364,7 @@ pub(super) fn sync_mission_focus(app: &mut ChatApp) {
 /// umbelegt) gelten sie wie jede Panel-Taste.
 pub(super) fn composer_owns_mission_key(app: &ChatApp, key: &KeyEvent) -> bool {
     let mission_action = matches!(
-        app.key_bindings.action_for(key),
+        app.interaction.key_bindings.action_for(key),
         Some(KeyAction::FocusJobs | KeyAction::FocusFinished | KeyAction::ToggleLiveDetail)
     );
     let word_motion = key.modifiers.contains(KeyModifiers::ALT)
@@ -356,8 +372,8 @@ pub(super) fn composer_owns_mission_key(app: &ChatApp, key: &KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('b' | 'B' | 'f' | 'F'));
     mission_action
         && word_motion
-        && app.panels.focus == crate::panes::PaneFocus::Chat
-        && !app.input.is_empty()
+        && app.monitoring.panels.focus == crate::panes::PaneFocus::Chat
+        && !app.interaction.input.is_empty()
 }
 
 /// PL-97 C2: Tasten des fokussierten Jobs-Fensters (fest, nicht
@@ -378,20 +394,22 @@ pub(super) fn handle_jobs_window_key(app: &mut ChatApp, key: KeyEvent) -> bool {
         return app.open_job_window_detail();
     }
     if key.code == KeyCode::Char('x') {
-        let dialog =
-            crate::mission::jobs_window::selected_row(app.agent_monitor.jobs(), &app.mission.jobs)
-                .and_then(crate::mission::stop_job::StopJobDialog::for_row);
+        let dialog = crate::mission::jobs_window::selected_row(
+            app.monitoring.agent_monitor.jobs(),
+            &app.monitoring.mission.jobs,
+        )
+        .and_then(crate::mission::stop_job::StopJobDialog::for_row);
         return match dialog {
             Some(dialog) => {
-                app.overlay = Some(Overlay::StopJob(dialog));
+                app.session_ui.overlay = Some(Overlay::StopJob(dialog));
                 true
             }
             None => false,
         };
     }
     // Die Auswahl hängt an der Job-Kennung (bleibt beim Umsortieren).
-    let keys = crate::mission::jobs_window::row_keys(app.agent_monitor.jobs());
-    let ui = &mut app.mission.jobs;
+    let keys = crate::mission::jobs_window::row_keys(app.monitoring.agent_monitor.jobs());
+    let ui = &mut app.monitoring.mission.jobs;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => ui.select_step(true, &keys),
         KeyCode::Up | KeyCode::Char('k') => ui.select_step(false, &keys),
@@ -417,47 +435,50 @@ pub(super) fn handle_finished_window_key(app: &mut ChatApp, key: KeyEvent) -> bo
     {
         return false;
     }
-    let expanded = app.mission.finished_expanded;
+    let expanded = app.monitoring.mission.finished_expanded;
     // PL-97 C3: das gerahmte Fenster des dreispaltigen Querformats zeigt
     // seine Kategorien immer; die Tasten bedienen dieselbe sichtbare Liste
     // wie das Mausrad (`scroll_routing::finished_scrolls`).
-    let listed = expanded || scroll_routing::finished_scrolls(app.last_regions.get());
+    let listed = expanded || scroll_routing::finished_scrolls(app.viewport.last_regions.get());
     match key.code {
         KeyCode::Char('f') => {
-            app.mission.finished_expanded = !expanded;
+            app.monitoring.mission.finished_expanded = !expanded;
             return true;
         }
         KeyCode::Enter if !listed => {
-            app.mission.finished_expanded = true;
+            app.monitoring.mission.finished_expanded = true;
             return true;
         }
-        KeyCode::Char('c') => return app.agent_monitor.acknowledge_failures(),
-        KeyCode::Char('a') if !listed => return app.agent_monitor.acknowledge_failures(),
+        KeyCode::Char('c') => return app.monitoring.agent_monitor.acknowledge_failures(),
+        KeyCode::Char('a') if !listed => {
+            return app.monitoring.agent_monitor.acknowledge_failures();
+        }
         _ => {}
     }
     if !listed {
         return false;
     }
     let rows = crate::mission::projection::terminal_aggregate(
-        &app.agent_monitor,
-        app.agent_monitor.jobs(),
+        &app.monitoring.agent_monitor,
+        app.monitoring.agent_monitor.jobs(),
     );
     if matches!(key.code, KeyCode::Enter | KeyCode::Char('a')) {
-        let Some(row) = crate::mission::finished_window::selected_row(&rows, &app.mission.finished)
+        let Some(row) =
+            crate::mission::finished_window::selected_row(&rows, &app.monitoring.mission.finished)
         else {
             return false;
         };
         let category = row.category.clone();
         let acknowledged =
-            crate::mission::projection::acknowledge(&mut app.agent_monitor, &category);
+            crate::mission::projection::acknowledge(&mut app.monitoring.agent_monitor, &category);
         if key.code == KeyCode::Char('a') {
             return acknowledged;
         }
         // Die Einzelläufe aus dem frisch quittierten Stand: die eben
         // quittierten Fehlschläge tragen kein `NEW` mehr.
         let fresh = crate::mission::projection::terminal_aggregate(
-            &app.agent_monitor,
-            app.agent_monitor.jobs(),
+            &app.monitoring.agent_monitor,
+            app.monitoring.agent_monitor.jobs(),
         );
         let Some(row) = fresh.iter().find(|row| row.category == category) else {
             return acknowledged;
@@ -468,7 +489,7 @@ pub(super) fn handle_finished_window_key(app: &mut ChatApp, key: KeyEvent) -> bo
     }
     // Die Auswahl hängt an der Kategorie (bleibt beim Umsortieren).
     let keys = crate::mission::finished_window::row_keys(&rows);
-    let ui = &mut app.mission.finished;
+    let ui = &mut app.monitoring.mission.finished;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => ui.select_step(true, &keys),
         KeyCode::Up | KeyCode::Char('k') => ui.select_step(false, &keys),
@@ -503,58 +524,61 @@ pub(super) fn handle_agents_list_key(app: &mut ChatApp, key: KeyEvent) -> bool {
     }
     // PL-97 C2: mit eigenem Jobs-Fenster bleibt die Auswahl der
     // Agentenliste auf Agenten (die Jobs wählt das Jobs-Fenster).
-    let jobs_window = app.last_regions.get().jobs.is_some();
+    let jobs_window = app.viewport.last_regions.get().jobs.is_some();
     let settle = |app: &mut ChatApp, forward: bool| {
         if jobs_window {
-            crate::mission::agents_window::settle_on_agent_entry(&mut app.agent_monitor, forward);
+            crate::mission::agents_window::settle_on_agent_entry(
+                &mut app.monitoring.agent_monitor,
+                forward,
+            );
         }
     };
     match key.code {
         KeyCode::Down | KeyCode::Char('j' | 's') => {
-            app.agent_monitor.select_next();
+            app.monitoring.agent_monitor.select_next();
             settle(app, true);
             true
         }
         KeyCode::Up | KeyCode::Char('k' | 'w') => {
-            app.agent_monitor.select_prev();
+            app.monitoring.agent_monitor.select_prev();
             settle(app, false);
             true
         }
         KeyCode::PageDown => {
-            app.agent_monitor.select_page(true);
+            app.monitoring.agent_monitor.select_page(true);
             settle(app, false);
             true
         }
         KeyCode::PageUp => {
-            app.agent_monitor.select_page(false);
+            app.monitoring.agent_monitor.select_page(false);
             settle(app, false);
             true
         }
         KeyCode::Home => {
-            app.agent_monitor.select_edge(false);
+            app.monitoring.agent_monitor.select_edge(false);
             true
         }
         KeyCode::End => {
-            app.agent_monitor.select_edge(true);
+            app.monitoring.agent_monitor.select_edge(true);
             settle(app, false);
             true
         }
         // PL-97 C2: `p` heftet den gewählten Agenten an das LIVE-Fenster
         // (erneut `p`: lösen).
-        KeyCode::Char('p') => match app.agent_monitor.selected_agent() {
+        KeyCode::Char('p') => match app.monitoring.agent_monitor.selected_agent() {
             Some(agent) => {
-                app.mission.toggle_pin(agent.as_str());
+                app.monitoring.mission.toggle_pin(agent.as_str());
                 true
             }
             None => false,
         },
         KeyCode::Char('f') => {
-            app.agent_monitor.toggle_finished();
+            app.monitoring.agent_monitor.toggle_finished();
             true
         }
-        KeyCode::Char('c') => app.agent_monitor.acknowledge_failures(),
-        KeyCode::Enter if app.agent_monitor.selected_is_summary() => {
-            app.agent_monitor.toggle_finished();
+        KeyCode::Char('c') => app.monitoring.agent_monitor.acknowledge_failures(),
+        KeyCode::Enter if app.monitoring.agent_monitor.selected_is_summary() => {
+            app.monitoring.agent_monitor.toggle_finished();
             true
         }
         KeyCode::Enter => app.open_agent_detail(),
@@ -583,7 +607,7 @@ pub(super) fn handle_agent_detail_key(app: &mut ChatApp, key: KeyEvent) -> Optio
         app.close_agent_detail();
         return Some(true);
     }
-    let detail = app.agent_detail.as_mut()?;
+    let detail = app.monitoring.agent_detail.as_mut()?;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => detail.scroll.scroll_down(1),
         KeyCode::Up | KeyCode::Char('k') => detail.scroll.scroll_up_measured(1),
@@ -619,8 +643,10 @@ pub(super) fn handle_agent_detail_key(app: &mut ChatApp, key: KeyEvent) -> Optio
 pub(super) fn scroll_claims_key(app: &ChatApp, key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::End if ctrl && !app.scroll.is_following() => true,
-        KeyCode::Home | KeyCode::End if ctrl || key.modifiers.is_empty() => app.input.is_empty(),
+        KeyCode::End if ctrl && !app.viewport.scroll.is_following() => true,
+        KeyCode::Home | KeyCode::End if ctrl || key.modifiers.is_empty() => {
+            app.interaction.input.is_empty()
+        }
         _ => true,
     }
 }
@@ -639,11 +665,11 @@ pub(super) fn scroll_and_composer_key(
         // Runde 6, Teil B: Laufende `!`-Befehle bricht Ctrl+C zuerst ab —
         // ohne Beenden-Scharfstellung.
         if operator_shell::cancel_on_ctrl_c(app) {
-            app.pending_quit = None;
+            app.session_ui.pending_quit = None;
             return true;
         }
         if matches!(
-            app.pending_quit,
+            app.session_ui.pending_quit,
             Some(QuitArm {
                 label: "Ctrl+C",
                 ..
@@ -652,7 +678,7 @@ pub(super) fn scroll_and_composer_key(
             bus.send(HarwEvent::Quit);
             return false;
         }
-        app.pending_quit = Some(QuitArm {
+        app.session_ui.pending_quit = Some(QuitArm {
             label: "Ctrl+C",
             at: Instant::now(),
         });
@@ -664,7 +690,7 @@ pub(super) fn scroll_and_composer_key(
     // Notausstieg auch bei offenem Dialog oder nicht leerer Eingabe funktioniert.
     if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) {
         if matches!(
-            app.pending_quit,
+            app.session_ui.pending_quit,
             Some(QuitArm {
                 label: "Ctrl+D",
                 ..
@@ -673,7 +699,7 @@ pub(super) fn scroll_and_composer_key(
             bus.send(HarwEvent::Quit);
             return false;
         }
-        app.pending_quit = Some(QuitArm {
+        app.session_ui.pending_quit = Some(QuitArm {
             label: "Ctrl+D",
             at: Instant::now(),
         });
@@ -681,12 +707,12 @@ pub(super) fn scroll_and_composer_key(
     }
 
     // Jede andere Taste macht eine Scharfstellung rückgängig.
-    app.pending_quit = None;
+    app.session_ui.pending_quit = None;
 
     // Konfigurierbare Aktionen (Standardbelegung siehe `keybindings.rs`).
-    let action = app.key_bindings.action_for(&key);
+    let action = app.interaction.key_bindings.action_for(&key);
     if !matches!(key.code, KeyCode::Esc) {
-        app.escape_armed = false;
+        app.interaction.escape_armed = false;
     }
 
     // ── Vollflächige Overlays (Session-Picker, `/export`-, Modell/Provider-,
@@ -719,7 +745,7 @@ pub(super) fn scroll_and_composer_key(
     // nur bis Zeilenende), auch bei offenem Command-Popup — nachfolgende
     // Zeilen rücken nach oben.
     if action == Some(KeyAction::DeleteLine) {
-        app.input.delete_current_line();
+        app.interaction.input.delete_current_line();
         app.sync_popup();
         return true;
     }
@@ -739,7 +765,7 @@ pub(super) fn scroll_and_composer_key(
 
     // RedrawScreen (Standard Ctrl+L) — nächstes Bild zeichnet alles neu.
     if action == Some(KeyAction::RedrawScreen) {
-        app.full_redraw.set(true);
+        app.viewport.full_redraw.set(true);
         return true;
     }
 
@@ -749,7 +775,7 @@ pub(super) fn scroll_and_composer_key(
     // Strg+Pos1/Strg+Ende gehen bei nicht-leerer Eingabe stattdessen an den
     // Composer (siehe `scroll_claims_key`).
     if scroll_claims_key(app, &key) {
-        match app.scroll.handle_key(
+        match app.viewport.scroll.handle_key(
             key,
             app.last_history_total_lines() as usize,
             app.last_history_visible_rows() as usize,
@@ -762,8 +788,8 @@ pub(super) fn scroll_and_composer_key(
     // InsertNewline (Standard Ctrl+J) — neue Zeile einfügen (schließt ein
     // offenes Popup).
     if action == Some(KeyAction::InsertNewline) {
-        app.command_popup = None;
-        app.input.insert_newline();
+        app.interaction.command_popup = None;
+        app.interaction.input.insert_newline();
         return true;
     }
 
@@ -776,7 +802,7 @@ pub(super) fn scroll_and_composer_key(
         // Shift/Alt+Enter fügt (wie in vielen TUIs) eine neue Zeile ein.
         if key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT)
         {
-            app.input.insert_newline();
+            app.interaction.input.insert_newline();
             app.sync_popup();
             return true;
         }
@@ -792,22 +818,22 @@ pub(super) fn scroll_and_composer_key(
         // genau das gemeldete "Nachricht war weg, musste neu getippt
         // werden". Der Composer wird deshalb nur in den akzeptierten
         // Zweigen (Quit/Ignore/Chat/Command) geleert.
-        let line = app.input.submission_text();
+        let line = app.interaction.input.submission_text();
         #[cfg(all(unix, feature = "onion-operator-command"))]
         if route_pinned_command(app, &line) {
             return true;
         }
         match classify_line(&line) {
             LineAction::Quit => {
-                app.input.clear();
-                app.command_popup = None;
-                app.mention_popup = None;
+                app.interaction.input.clear();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
                 bus.send(HarwEvent::Quit);
             }
             LineAction::Ignore => {
-                app.input.clear();
-                app.command_popup = None;
-                app.mention_popup = None;
+                app.interaction.input.clear();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
             }
             LineAction::System(text) => {
                 // Composer bleibt unangetastet — inklusive Paste-Platzhalter
@@ -820,19 +846,19 @@ pub(super) fn scroll_and_composer_key(
                 bus.send(HarwEvent::SystemMessage(text));
             }
             LineAction::Chat(text) => {
-                app.input.clear();
-                app.command_popup = None;
-                app.mention_popup = None;
+                app.interaction.input.clear();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
                 app.remember_input(&line);
-                app.scroll.force_follow();
+                app.viewport.scroll.force_follow();
                 bus.send(HarwEvent::Submit(text));
             }
             LineAction::Command(raw) => {
-                app.input.clear();
-                app.command_popup = None;
-                app.mention_popup = None;
+                app.interaction.input.clear();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
                 app.remember_input(&line);
-                app.scroll.force_follow();
+                app.viewport.scroll.force_follow();
                 bus.send(HarwEvent::Command(raw));
             }
         }
@@ -848,38 +874,39 @@ pub(super) fn scroll_and_composer_key(
             // Im Unterkommando-Modus sind Ziffern normale Eingabe.
             KeyCode::Char(character @ '1'..='9')
                 if !app
+                    .interaction
                     .command_popup
                     .as_ref()
                     .is_some_and(CommandPopup::digits_select) =>
             {
-                app.input.insert_char(character);
+                app.interaction.input.insert_char(character);
                 app.sync_popup();
                 true
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Esc | KeyCode::Char('1'..='9') => {
-                if let Some(popup) = app.command_popup.as_mut() {
+                if let Some(popup) = app.interaction.command_popup.as_mut() {
                     match popup.on_key(key) {
                         PopupAction::Stay => {}
                         PopupAction::Cancel => {
-                            app.command_popup = None;
+                            app.interaction.command_popup = None;
                         }
                         PopupAction::Accept(name) => {
                             let line = popup.completion_line(&name);
-                            app.input.clear();
-                            app.input.insert_str(&line);
-                            app.command_popup = None;
+                            app.interaction.input.clear();
+                            app.interaction.input.insert_str(&line);
+                            app.interaction.command_popup = None;
                         }
                     }
                 }
                 true
             }
             KeyCode::Backspace => {
-                app.input.backspace();
+                app.interaction.input.backspace();
                 app.sync_popup();
                 true
             }
             KeyCode::Char(character) => {
-                app.input.insert_char(character);
+                app.interaction.input.insert_char(character);
                 app.sync_popup();
                 true
             }
@@ -890,20 +917,20 @@ pub(super) fn scroll_and_composer_key(
         // Zwei Escape-Tasten leeren den Composer. Das erste Escape ist ein
         // harmloser Rücksprung (und kann damit auch die History-Navigation
         // beenden); erst der zweite unmittelbare Druck verwirft den Text.
-        if matches!(key.code, KeyCode::Esc) && !app.input.is_empty() {
-            if app.escape_armed {
-                app.input.clear();
-                app.command_popup = None;
-                app.mention_popup = None;
-                app.escape_armed = false;
+        if matches!(key.code, KeyCode::Esc) && !app.interaction.input.is_empty() {
+            if app.interaction.escape_armed {
+                app.interaction.input.clear();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
+                app.interaction.escape_armed = false;
             } else {
-                app.escape_armed = true;
-                let _ = app.input.handle_key(key);
+                app.interaction.escape_armed = true;
+                let _ = app.interaction.input.handle_key(key);
             }
             return true;
         }
 
-        let action = app.input.handle_key(key);
+        let action = app.interaction.input.handle_key(key);
         // CSI-Sicherheitsnetz (siehe `input_editor.rs`): der Esc, der eben
         // erst `escape_armed` scharfgestellt hat, war in Wahrheit der
         // Anfang einer zerstückelten CSI-Sequenz (z. B. Pos1/Ende/Maus-
@@ -912,8 +939,8 @@ pub(super) fn scroll_and_composer_key(
         // gemacht, damit ein später wirklich gedrücktes einzelnes Esc den
         // Composer weiterhin nicht sofort leert, sondern erst beim zweiten
         // bewussten Druck.
-        if app.input.take_swallowed_escape() {
-            app.escape_armed = false;
+        if app.interaction.input.take_swallowed_escape() {
+            app.interaction.escape_armed = false;
         }
         match action {
             InputAction::Submit(text) => {
@@ -923,9 +950,9 @@ pub(super) fn scroll_and_composer_key(
                 }
                 // InputEditor hat den Puffer bereits geleert.
                 app.remember_input(&text);
-                app.scroll.force_follow();
-                app.command_popup = None;
-                app.mention_popup = None;
+                app.viewport.scroll.force_follow();
+                app.interaction.command_popup = None;
+                app.interaction.mention_popup = None;
                 match classify_line(&text) {
                     LineAction::Quit => bus.send(HarwEvent::Quit),
                     LineAction::Ignore => {}
@@ -934,7 +961,7 @@ pub(super) fn scroll_and_composer_key(
                         // abgelehnte Zeile geht sonst verloren. Wie
                         // `recall_last_pending_turn` per `insert_paste`
                         // zurückholen, damit sie korrigiert werden kann.
-                        app.input.insert_paste(&text);
+                        app.interaction.input.insert_paste(&text);
                         app.sync_popup();
                         bus.send(HarwEvent::SystemMessage(msg));
                     }

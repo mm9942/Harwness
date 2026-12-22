@@ -169,7 +169,8 @@ pub use dod::{
 };
 pub use error::{Result, SdkError};
 pub use event::{
-    BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage,
+    BackgroundResultOrigin, EventSource, EventStream, FinishStatus, PlanUpdateV1, SdkEvent,
+    SessionCursorV1, ToolOutput, Usage,
 };
 #[cfg(feature = "onion")]
 pub use harw_protocol::endpoint::{
@@ -230,7 +231,10 @@ pub use agent_tools::{
 #[cfg(feature = "remote")]
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
-pub use remote::{RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo};
+pub use remote::{
+    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, RemoteBuilder,
+    RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
+};
 #[cfg(feature = "remote")]
 pub use remote_error::{
     RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,

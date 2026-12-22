@@ -118,7 +118,7 @@ pub(crate) fn route_wheel(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> 
         MouseEventKind::Down(MouseButton::Left) => return route_click(app, mouse),
         _ => return None,
     };
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let at = Position::new(mouse.column, mouse.row);
     let hit = |area: Option<Rect>| area.is_some_and(|area| area.contains(at));
     if (hit(regions.dialog) || hit(regions.plan))
@@ -129,7 +129,7 @@ pub(crate) fn route_wheel(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> 
     match regions.window_at(at) {
         Some(MissionWindow::Agents) => return Some(scroll_agents(app, up, WHEEL_LINES)),
         Some(MissionWindow::Jobs) => {
-            return Some(scroll_window(&app.mission.jobs, up, WHEEL_LINES));
+            return Some(scroll_window(&app.monitoring.mission.jobs, up, WHEEL_LINES));
         }
         // Eingeklappt ist Finished/Failed eine einzige Zeile ohne
         // Scroll-Inhalt: das Rad wird verbraucht, scrollt aber nichts.
@@ -137,7 +137,11 @@ pub(crate) fn route_wheel(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> 
             if !finished_scrolls(regions) {
                 return Some(false);
             }
-            return Some(scroll_window(&app.mission.finished, up, WHEEL_LINES));
+            return Some(scroll_window(
+                &app.monitoring.mission.finished,
+                up,
+                WHEEL_LINES,
+            ));
         }
         // Das LIVE-Fenster der Querformat-Mittelspalte scrollt (auch seine
         // Details); der LIVE-Streifen scrollt nicht und gibt das Rad auch
@@ -151,7 +155,7 @@ pub(crate) fn route_wheel(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> 
         None => {}
     }
     Some(
-        app.scroll.handle_mouse(
+        app.viewport.scroll.handle_mouse(
             mouse,
             usize::from(app.last_history_total_lines()),
             usize::from(app.last_history_visible_rows()),
@@ -161,24 +165,24 @@ pub(crate) fn route_wheel(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> 
 
 /// `scroll_panel_up`/`scroll_panel_down` (Standard `Ctrl+↑`/`Ctrl+↓`).
 fn route_scroll_key(app: &mut ChatApp, key: &KeyEvent) -> Option<bool> {
-    let up = match app.key_bindings.action_for(key)? {
+    let up = match app.interaction.key_bindings.action_for(key)? {
         KeyAction::ScrollPanelUp => true,
         KeyAction::ScrollPanelDown => false,
         _ => return None,
     };
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     if regions.dialog.is_some()
         && let Some(redraw) = scroll_open_dialog(app, up, 1)
     {
         return Some(redraw);
     }
-    match app.panels.focus {
+    match app.monitoring.panels.focus {
         PaneFocus::Jobs if regions.jobs.is_some() => {
-            return Some(scroll_window(&app.mission.jobs, up, 1));
+            return Some(scroll_window(&app.monitoring.mission.jobs, up, 1));
         }
         // Eingeklappt fällt die Taste wie bisher an das Agenten-Panel.
         PaneFocus::Finished if finished_scrolls(regions) => {
-            return Some(scroll_window(&app.mission.finished, up, 1));
+            return Some(scroll_window(&app.monitoring.mission.finished, up, 1));
         }
         PaneFocus::Live if regions.presence.live => {
             return Some(scroll_live(app, up, 1));
@@ -197,16 +201,16 @@ fn route_scroll_key(app: &mut ChatApp, key: &KeyEvent) -> Option<bool> {
 /// # Rückgabe
 /// `None`, wenn kein Dialog offen ist.
 fn scroll_open_dialog(app: &mut ChatApp, up: bool, lines: usize) -> Option<bool> {
-    if app.sudo.is_open() {
-        return Some(app.sudo.scroll_body(up, lines));
+    if app.approval.sudo.is_open() {
+        return Some(app.approval.sudo.scroll_body(up, lines));
     }
-    if app.plan_ui.is_open() {
-        return Some(app.plan_ui.scroll_body(up, lines));
+    if app.session_ui.plan_ui.is_open() {
+        return Some(app.session_ui.plan_ui.scroll_body(up, lines));
     }
-    if let Some(dialog) = app.pending_approval_dialog.as_ref() {
+    if let Some(dialog) = app.approval.pending_approval_dialog.as_ref() {
         return Some(dialog.scroll_body(up, lines));
     }
-    if let Some(dialog) = app.pending_host_permit_dialog.as_ref() {
+    if let Some(dialog) = app.approval.pending_host_permit_dialog.as_ref() {
         return Some(dialog.scroll_body(up, lines));
     }
     None
@@ -235,9 +239,9 @@ fn scroll_window(ui: &WindowUi, up: bool, lines: usize) -> bool {
 /// zurück zur neuesten; der Fokus bleibt.
 fn scroll_live(app: &mut ChatApp, up: bool, lines: usize) -> bool {
     if up {
-        app.mission.live_scroll.scroll_up_measured(lines);
+        app.monitoring.mission.live_scroll.scroll_up_measured(lines);
     } else {
-        app.mission.live_scroll.scroll_down(lines);
+        app.monitoring.mission.live_scroll.scroll_down(lines);
     }
     true
 }
@@ -254,7 +258,7 @@ fn scroll_live(app: &mut ChatApp, up: bool, lines: usize) -> bool {
 /// - `None`: offener Dialog oder kein Fenster unter dem Zeiger — normal
 ///   weiterverarbeiten.
 fn route_click(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> {
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     // Dialoge behalten den Vorrang: kein Fokuswechsel hinter ihrem Rücken.
     if regions.dialog.is_some() {
         return None;
@@ -267,12 +271,12 @@ fn route_click(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> {
         MissionWindow::Live if regions.presence.live => PaneFocus::Live,
         MissionWindow::Live => return Some(false),
     };
-    if app.panels.focus == focus {
+    if app.monitoring.panels.focus == focus {
         return Some(false);
     }
-    app.panels.mission = regions.presence;
-    app.panels.revealed = regions.revealed;
-    app.panels.focus = focus;
+    app.monitoring.panels.mission = regions.presence;
+    app.monitoring.panels.revealed = regions.revealed;
+    app.monitoring.panels.focus = focus;
     app.sync_agent_detail();
     Some(true)
 }
@@ -280,7 +284,7 @@ fn route_click(app: &mut ChatApp, mouse: MouseEvent) -> Option<bool> {
 /// Scrollt das Agenten-Panel (bzw. die Detailansicht), ohne die Auswahl
 /// oder den Fokus zu ändern.
 fn scroll_agents(app: &mut ChatApp, up: bool, lines: usize) -> bool {
-    if let Some(detail) = app.agent_detail.as_mut() {
+    if let Some(detail) = app.monitoring.agent_detail.as_mut() {
         if up {
             detail.scroll.scroll_up_measured(lines);
         } else {
@@ -289,7 +293,8 @@ fn scroll_agents(app: &mut ChatApp, up: bool, lines: usize) -> bool {
         return true;
     }
     let delta = isize::try_from(lines).unwrap_or(isize::MAX);
-    app.agent_monitor
+    app.monitoring
+        .agent_monitor
         .scroll_panel(if up { -delta } else { delta });
     true
 }
@@ -389,7 +394,7 @@ mod tests {
                 diagnostics: None,
             },
         );
-        app.agent_monitor.apply(&event);
+        app.monitoring.agent_monitor.apply(&event);
     }
 
     fn finished(app: &mut ChatApp, id: &str, role: &str) {
@@ -406,7 +411,7 @@ mod tests {
                 }),
             },
         );
-        app.agent_monitor.apply(&event);
+        app.monitoring.agent_monitor.apply(&event);
     }
 
     fn with_agents(app: &mut ChatApp) {
@@ -438,7 +443,7 @@ mod tests {
     fn approval_dialog_options_and_hint_fit_every_size() -> TestResult {
         let mut app = test_chat_app()?;
         with_agents(&mut app);
-        app.pending_approval_dialog = Some(crowded_dialog(12));
+        app.approval.pending_approval_dialog = Some(crowded_dialog(12));
         for (width, height) in SIZES {
             let rows = screen(&app, width, height)?;
             let shown = rows.join("\n");
@@ -549,15 +554,22 @@ mod tests {
         }
         let _ = screen(&app, 120, 40)?;
         let panel = app
+            .viewport
             .last_regions
             .get()
             .agents
             .ok_or(TestError::Missing("Agenten-Panel"))?;
-        assert!(app.scroll.is_following());
+        assert!(app.viewport.scroll.is_following());
         let over_panel = wheel(MouseEventKind::ScrollDown, panel.x + 2, panel.y + 3);
         assert_eq!(route_scroll_input(&mut app, &over_panel), Some(true));
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES);
-        assert!(app.scroll.is_following(), "der Verlauf bleibt unberührt");
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES
+        );
+        assert!(
+            app.viewport.scroll.is_following(),
+            "der Verlauf bleibt unberührt"
+        );
         // PL-97 C3: LIVE (Mittelspalte) darf `rolle-00` als Quelle nennen;
         // das Agenten-Fenster selbst ist weitergescrollt.
         let rows = screen(&app, 120, 40)?;
@@ -578,8 +590,11 @@ mod tests {
 
         let over_chat = wheel(MouseEventKind::ScrollUp, 2, 5);
         assert_eq!(route_scroll_input(&mut app, &over_chat), Some(true));
-        assert!(!app.scroll.is_following(), "der Verlauf scrollt");
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES);
+        assert!(!app.viewport.scroll.is_following(), "der Verlauf scrollt");
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES
+        );
         Ok(())
     }
 
@@ -595,9 +610,10 @@ mod tests {
         // Mit „v Details“ steht der ganze Befehl im Körper — er läuft über.
         let mut dialog = crowded_dialog(60);
         dialog.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), true);
-        app.pending_approval_dialog = Some(dialog);
+        app.approval.pending_approval_dialog = Some(dialog);
         let before = screen(&app, 80, 24)?;
         let dialog_area = app
+            .viewport
             .last_regions
             .get()
             .dialog
@@ -609,11 +625,15 @@ mod tests {
         );
         assert_eq!(route_scroll_input(&mut app, &over_dialog), Some(true));
         let offset = app
+            .approval
             .pending_approval_dialog
             .as_ref()
             .map(ApprovalDialog::body_offset);
         assert_eq!(offset, Some(WHEEL_LINES));
-        assert!(app.scroll.is_following(), "der Verlauf bleibt stehen");
+        assert!(
+            app.viewport.scroll.is_following(),
+            "der Verlauf bleibt stehen"
+        );
         let after = screen(&app, 80, 24)?;
         assert_ne!(before, after);
         for needle in ["❯ 1. Yes", "No (Esc)"] {
@@ -626,6 +646,7 @@ mod tests {
         let ctrl_down = TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));
         let offset = app
+            .approval
             .pending_approval_dialog
             .as_ref()
             .map(ApprovalDialog::body_offset);
@@ -657,7 +678,7 @@ mod tests {
             app.push_line(Role::System, format!("Zeile-{index:03}"));
         }
         let _ = screen(&app, 80, 40)?;
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         let dock = regions.agents.ok_or(TestError::Missing("Portrait-Dock"))?;
         let jobs = regions.jobs.ok_or(TestError::Missing("Jobs-Fenster"))?;
         let live = regions.live.ok_or(TestError::Missing("LIVE-Streifen"))?;
@@ -670,18 +691,27 @@ mod tests {
             80,
             "die Kartenzeile nimmt die volle Breite ein"
         );
-        assert!(app.scroll.is_following());
+        assert!(app.viewport.scroll.is_following());
 
         let over_dock = wheel(MouseEventKind::ScrollDown, dock.x + 2, dock.y + 1);
         assert_eq!(route_scroll_input(&mut app, &over_dock), Some(true));
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES);
-        assert!(app.scroll.is_following(), "der Verlauf bleibt unberührt");
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES
+        );
+        assert!(
+            app.viewport.scroll.is_following(),
+            "der Verlauf bleibt unberührt"
+        );
 
         let below_dock = live.y + live.height + 1;
         let over_chat = wheel(MouseEventKind::ScrollUp, 2, below_dock);
         assert_eq!(route_scroll_input(&mut app, &over_chat), Some(true));
-        assert!(!app.scroll.is_following(), "der Verlauf scrollt");
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES);
+        assert!(!app.viewport.scroll.is_following(), "der Verlauf scrollt");
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES
+        );
         Ok(())
     }
 
@@ -699,22 +729,26 @@ mod tests {
 
         let _ = screen(&app, 80, 40)?;
         let dock = app
+            .viewport
             .last_regions
             .get()
             .agents
             .ok_or(TestError::Missing("Portrait-Dock"))?;
         assert_eq!(dock.y, 0, "der Dock ist oben angedockt");
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), 1);
+        assert_eq!(app.monitoring.agent_monitor.panel_scroll_offset(), 1);
 
         // F3 blendet den Dock genau wie die Seitenspalte aus — die Taste
         // geht dann normal an den Composer weiter (`None`).
-        app.panels.agents_visible = false;
+        app.monitoring.panels.agents_visible = false;
         let _ = screen(&app, 80, 40)?;
-        assert!(app.last_regions.get().agents.is_none(), "der Dock ist aus");
+        assert!(
+            app.viewport.last_regions.get().agents.is_none(),
+            "der Dock ist aus"
+        );
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), None);
         assert_eq!(
-            app.agent_monitor.panel_scroll_offset(),
+            app.monitoring.agent_monitor.panel_scroll_offset(),
             1,
             "ohne sichtbaren Dock ändert sich der Versatz nicht"
         );
@@ -734,7 +768,7 @@ mod tests {
                 &format!("rolle-{index:02}"),
             );
         }
-        app.agent_monitor.set_jobs(
+        app.monitoring.agent_monitor.set_jobs(
             (0..12)
                 .map(|index| {
                     crate::mission::projection::tests::job(
@@ -750,7 +784,7 @@ mod tests {
             app.push_line(Role::System, format!("Zeile-{index:03}"));
         }
         let _ = screen(&app, 70, 90)?;
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         let agents = regions
             .agents
             .ok_or(TestError::Missing("Agenten-Fenster"))?;
@@ -761,10 +795,10 @@ mod tests {
         let live = regions.live.ok_or(TestError::Missing("LIVE-Streifen"))?;
         let offsets = |app: &ChatApp| {
             (
-                app.agent_monitor.panel_scroll_offset(),
-                app.mission.jobs.scroll_offset(),
-                app.mission.finished.scroll_offset(),
-                app.scroll.is_following(),
+                app.monitoring.agent_monitor.panel_scroll_offset(),
+                app.monitoring.mission.jobs.scroll_offset(),
+                app.monitoring.mission.finished.scroll_offset(),
+                app.viewport.scroll.is_following(),
             )
         };
         assert_eq!(offsets(&app), (0, 0, 0, true));
@@ -799,21 +833,28 @@ mod tests {
         );
 
         // Ctrl+↓ folgt dem Fokus: im Jobs-Fenster scrollen die Jobs.
-        app.panels.focus = crate::panes::PaneFocus::Jobs;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Jobs;
         let ctrl_down = TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));
-        assert_eq!(app.mission.jobs.scroll_offset(), WHEEL_LINES + 1);
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES);
+        assert_eq!(app.monitoring.mission.jobs.scroll_offset(), WHEEL_LINES + 1);
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES
+        );
         // Eingeklappt fällt Ctrl+↓ im Finished-Fenster an das Agenten-Panel.
-        app.panels.focus = crate::panes::PaneFocus::Finished;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Finished;
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));
-        assert_eq!(app.mission.finished.scroll_offset(), 0);
-        assert_eq!(app.agent_monitor.panel_scroll_offset(), WHEEL_LINES + 1);
+        assert_eq!(app.monitoring.mission.finished.scroll_offset(), 0);
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
+            WHEEL_LINES + 1
+        );
 
         // Aufgeklappt scrollt das Rad nur das Finished-Fenster.
-        app.mission.finished_expanded = true;
+        app.monitoring.mission.finished_expanded = true;
         let _ = screen(&app, 70, 90)?;
         let finished = app
+            .viewport
             .last_regions
             .get()
             .finished
@@ -828,9 +869,10 @@ mod tests {
         );
 
         // Ein offener Dialog behält den Vorrang vor allen Fenstern.
-        app.pending_approval_dialog = Some(crowded_dialog(60));
+        app.approval.pending_approval_dialog = Some(crowded_dialog(60));
         let _ = screen(&app, 70, 90)?;
         let dialog = app
+            .viewport
             .last_regions
             .get()
             .dialog
@@ -849,16 +891,17 @@ mod tests {
     fn wheel_over_an_open_detail_in_the_card_row_scrolls_the_detail() -> TestResult {
         let mut app = test_chat_app()?;
         running(&mut app, "a1", "rolle-a");
-        app.agent_monitor
+        app.monitoring
+            .agent_monitor
             .set_jobs(vec![crate::mission::projection::tests::job(
                 "j1", true, false, "läuft",
             )]);
-        app.panels.focus = crate::panes::PaneFocus::Agents;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Agents;
         assert!(app.open_agent_detail(), "detail of the selected agent");
         // F11 in der Detailansicht: sie bleibt in der Kartenzeile.
-        app.panels.maximized = false;
+        app.monitoring.panels.maximized = false;
         let _ = screen(&app, 70, 90)?;
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         let cards = regions.agents.ok_or(TestError::Missing("Kartenzeile"))?;
         assert_eq!(cards.width, 70, "the detail covers agents and jobs");
         assert_eq!(regions.jobs, None, "the hidden jobs window is no target");
@@ -866,13 +909,17 @@ mod tests {
 
         let right_half = wheel(MouseEventKind::ScrollUp, cards.x + 50, cards.y + 1);
         assert_eq!(route_scroll_input(&mut app, &right_half), Some(true));
-        assert_eq!(app.mission.jobs.scroll_offset(), 0, "jobs untouched");
         assert_eq!(
-            app.agent_monitor.panel_scroll_offset(),
+            app.monitoring.mission.jobs.scroll_offset(),
+            0,
+            "jobs untouched"
+        );
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_scroll_offset(),
             0,
             "the detail scrolls, not the list behind it"
         );
-        assert!(app.scroll.is_following(), "the chat stays put");
+        assert!(app.viewport.scroll.is_following(), "the chat stays put");
         Ok(())
     }
 
@@ -886,30 +933,36 @@ mod tests {
         }
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
 
-        app.panels.focus = crate::panes::PaneFocus::Agents;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Agents;
         assert_eq!(handle_panel_key(&mut app, key('s')), Some(true));
-        assert_eq!(app.agent_monitor.selected, 1);
+        assert_eq!(app.monitoring.agent_monitor.selected, 1);
         assert_eq!(
             handle_busy_event(&mut app, TuiEvent::Key(key('s'))),
             BusyKeyOutcome::Redraw
         );
-        assert_eq!(app.agent_monitor.selected, 2);
+        assert_eq!(app.monitoring.agent_monitor.selected, 2);
         assert_eq!(handle_panel_key(&mut app, key('w')), Some(true));
-        assert_eq!(app.agent_monitor.selected, 1);
-        assert!(app.input.text().is_empty(), "nichts landet im Composer");
+        assert_eq!(app.monitoring.agent_monitor.selected, 1);
+        assert!(
+            app.interaction.input.text().is_empty(),
+            "nichts landet im Composer"
+        );
 
-        app.panels.focus = crate::panes::PaneFocus::Chat;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
         assert_eq!(handle_panel_key(&mut app, key('w')), None);
         handle_busy_event(&mut app, TuiEvent::Key(key('w')));
         handle_busy_event(&mut app, TuiEvent::Key(key('s')));
-        assert_eq!(app.input.text(), "ws");
-        assert_eq!(app.agent_monitor.selected, 1, "Auswahl unverändert");
+        assert_eq!(app.interaction.input.text(), "ws");
+        assert_eq!(
+            app.monitoring.agent_monitor.selected, 1,
+            "Auswahl unverändert"
+        );
 
         // `scroll_panel_down` (Ctrl+↓) wirkt ohne Fokus auf das sichtbare Panel.
         let _ = screen(&app, 120, 40)?;
         let ctrl_down = TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));
-        assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+        assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
         // Im Hochformat (80×24) sind die Fenster sichtbar, Ctrl+↓ scrollt sie.
         let _ = screen(&app, 80, 24)?;
         assert_eq!(route_scroll_input(&mut app, &ctrl_down), Some(true));

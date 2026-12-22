@@ -15,6 +15,8 @@ import uniffi.harw_mobile_ffi.MobileContextRound
 import uniffi.harw_mobile_ffi.MobileTurnContext
 import uniffi.harw_mobile_ffi.MobileRequestRole
 import uniffi.harw_mobile_ffi.MobileRequestMode
+import uniffi.harw_mobile_ffi.MobileSessionPlanUpdate
+import uniffi.harw_mobile_ffi.SessionCursor
 import uniffi.harw_mobile_ffi.SessionSnapshot
 
 class SessionContextUsageTest {
@@ -54,6 +56,32 @@ class SessionContextUsageTest {
 
     private fun withWindow(replacement: WindowState) =
         state.copy(windows = mapOf("session-a" to replacement))
+
+    @Test
+    fun sessionPlansRequireThisOnlineWindowAndAnObservedCursor() {
+        val head = SessionCursor(generation = 4u, durable = 17uL, live = 9u)
+        val root = MobileSessionPlanUpdate(
+            sessionId = "session-a", agent = null, cursor = head,
+            planId = "plan-a", revision = 6uL, summary = "edit",
+        )
+        val child = root.copy(agent = "worker", cursor = head.copy(durable = 16uL, live = 99u))
+        val current = snapshot.copy(head = head, planUpdates = listOf(
+            root, child, root.copy(sessionId = "session-b"),
+            root.copy(cursor = head.copy(generation = 3u)),
+            root.copy(cursor = head.copy(durable = 18uL)),
+            root.copy(cursor = head.copy(live = 10u)),
+        ))
+        val live = window.copy(snapshot = current)
+        fun shown(view: WindowState) = currentSessionPlanUpdates(withWindow(view), "session-a")
+        assertEquals(listOf(root, child), shown(live))
+        assertTrue(shown(live.copy(generation = 4L)).isEmpty())
+        assertTrue(shown(live.copy(answerReloadPending = true)).isEmpty())
+        assertTrue(shown(live.copy(preserveAnswerWhileReloading = true)).isEmpty())
+        assertTrue(shown(live.copy(snapshot = current.copy(sessionId = "session-b"))).isEmpty())
+        assertTrue(shown(live.copy(snapshot = current.copy(head = null))).isEmpty())
+        assertTrue(shown(live.copy(snapshot = current.copy(online = false))).isEmpty())
+        assertTrue(currentSessionPlanUpdates(withWindow(live).invalidated(), "session-a").isEmpty())
+    }
 
     @Test
     fun rejectsOldSourceWrongSessionAndPreviousTurn() {

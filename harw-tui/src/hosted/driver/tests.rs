@@ -219,6 +219,68 @@ async fn attached(driver: &mut Driver) -> TestResult<Attached> {
 }
 
 #[tokio::test]
+async fn replay_keeps_exact_attachment_and_plan_cursor_before_submit_is_ready() -> TestResult {
+    let port = source();
+    let session_id = port.row.session_id.clone();
+    let (updates, mut events) = mpsc::channel(8);
+    let mut ops = RemoteSessionOps::new(
+        Arc::new(ScriptSource(port, "worker")),
+        Visit::new(),
+        updates,
+    );
+    let target = AttachmentRef::new(ops.reference(session_id.clone()));
+    let head = Cursor {
+        generation: 3,
+        durable: 10,
+        live: 0,
+    };
+    ops.selected = Some(Selection {
+        reference: target.clone(),
+        replay: Replay::new(7, head, Cursor { durable: 8, ..head }),
+        caps: ClientCaps::OBSERVE,
+        state: HostedState::Idle,
+        active: None,
+        approvals: BTreeMap::new(),
+        frames: Some(Box::new(OpenStream)),
+    });
+    let cursor = Cursor {
+        generation: 3,
+        durable: 9,
+        live: 2,
+    };
+    let frame = FrameEnvelope {
+        session_id,
+        cursor,
+        frame: SessionFrame::Turn(TurnEvent::PlanUpdated {
+            plan_id: "release".into(),
+            revision: 6,
+            summary: "prepare".into(),
+        }),
+    };
+    let mut stale = frame.clone();
+    stale.cursor.generation = 2;
+    ops.on_frame(stale).await;
+    ops.on_frame(frame.clone()).await;
+    ops.on_frame(frame).await;
+    let Ok(DriverEvent::Frame(reference, envelope, ready)) = events.try_recv() else {
+        return Err(TestError::Missing("accepted plan frame"));
+    };
+    assert!(reference.same(&target));
+    assert_eq!(envelope.session_id, target.session.id);
+    assert_eq!(envelope.cursor, cursor);
+    assert_eq!(ready, None);
+    assert!(matches!(
+        envelope.frame,
+        SessionFrame::Turn(TurnEvent::PlanUpdated { revision: 6, .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn hosted_discovery_has_no_creation_or_attachment_effect() -> TestResult {
     let port = source();
     let mut driver = Driver::start(Arc::new(ScriptSource(port.clone(), "initial")), None);

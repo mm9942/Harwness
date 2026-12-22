@@ -14,9 +14,8 @@ impl ChatApp {
         // Runde 5, Teil G: beim Blättern durch die Eingabe-History öffnet
         // ein zurückgeholter `/befehl` kein Popup — Hoch/Runter bleiben bei
         // der History, bis getippt oder editiert wird.
-        if self.input.is_browsing_history() {
-            self.command_popup = None;
-            self.mention_popup = None;
+        if self.interaction.input.is_browsing_history() {
+            self.interaction.dismiss_popups();
             return;
         }
         self.sync_command_popup();
@@ -34,49 +33,53 @@ impl ChatApp {
     /// passt, schließt das Popup — sonst fingen Ziffern in Argumenten (z. B.
     /// Job-IDs `job-42`) die Eingabe ab.
     pub(super) fn sync_command_popup(&mut self) {
-        let Some(query) = self.input.text().strip_prefix('/') else {
-            self.command_popup = None;
+        let Some(query) = self.interaction.input.text().strip_prefix('/') else {
+            self.interaction.command_popup = None;
             return;
         };
         if !query.contains(char::is_whitespace) {
             let reuse = matches!(
-                self.command_popup.as_ref().map(CommandPopup::mode),
+                self.interaction
+                    .command_popup
+                    .as_ref()
+                    .map(CommandPopup::mode),
                 Some(PopupMode::CommandName)
             );
             if !reuse {
-                self.command_popup = Some(CommandPopup::new(&self.command_registry));
+                self.interaction.command_popup =
+                    Some(CommandPopup::new(&self.interaction.command_registry));
             }
-            if let Some(popup) = self.command_popup.as_mut() {
+            if let Some(popup) = self.interaction.command_popup.as_mut() {
                 popup.on_query_change(query);
             }
             return;
         }
         let Some((name, rest)) = query.split_once(char::is_whitespace) else {
-            self.command_popup = None;
+            self.interaction.command_popup = None;
             return;
         };
         let sub_query = rest.trim_start();
         if sub_query.contains(char::is_whitespace) {
-            self.command_popup = None;
+            self.interaction.command_popup = None;
             return;
         }
-        let Some(spec) = self.command_registry.find(name) else {
-            self.command_popup = None;
+        let Some(spec) = self.interaction.command_registry.find(name) else {
+            self.interaction.command_popup = None;
             return;
         };
         let canonical = spec.name.as_str().to_owned();
         let reuse = matches!(
-            self.command_popup.as_ref().map(CommandPopup::mode),
+            self.interaction.command_popup.as_ref().map(CommandPopup::mode),
             Some(PopupMode::Subcommand { command }) if *command == canonical
         );
         if !reuse {
-            self.command_popup = CommandPopup::for_subcommands(spec);
+            self.interaction.command_popup = CommandPopup::for_subcommands(spec);
         }
         let sub_query = sub_query.to_owned();
-        if let Some(popup) = self.command_popup.as_mut() {
+        if let Some(popup) = self.interaction.command_popup.as_mut() {
             popup.on_query_change(&sub_query);
             if popup.is_empty() {
-                self.command_popup = None;
+                self.interaction.command_popup = None;
             }
         }
     }
@@ -84,22 +87,24 @@ impl ChatApp {
     /// Öffnet, filtert oder schließt das `@`-Erwähnungs-Popup passend zum
     /// Wort unter dem Cursor (nur außerhalb des Befehls-Popups).
     pub(super) fn sync_mention_popup(&mut self) {
-        if self.command_popup.is_some() || self.sandbox.is_none() {
-            self.mention_popup = None;
+        if self.interaction.command_popup.is_some() || self.sandbox.is_none() {
+            self.interaction.mention_popup = None;
             return;
         }
-        let cursor = editor_cursor_byte(&self.input);
-        let query = current_mention_query(self.input.text(), cursor).map(|(_, q)| q.to_owned());
+        let cursor = editor_cursor_byte(&self.interaction.input);
+        let query =
+            current_mention_query(self.interaction.input.text(), cursor).map(|(_, q)| q.to_owned());
         match query {
             Some(query) => {
-                if self.mention_popup.is_none() {
-                    self.mention_popup = Some(MentionPopup::new(self.mention_candidates()));
+                if self.interaction.mention_popup.is_none() {
+                    self.interaction.mention_popup =
+                        Some(MentionPopup::new(self.mention_candidates()));
                 }
-                if let Some(popup) = self.mention_popup.as_mut() {
+                if let Some(popup) = self.interaction.mention_popup.as_mut() {
                     popup.filter(&query);
                 }
             }
-            None => self.mention_popup = None,
+            None => self.interaction.mention_popup = None,
         }
     }
 
@@ -133,9 +138,9 @@ impl ChatApp {
     /// Ersetzt das `@token` unter dem Cursor durch `@insert` und schließt das
     /// Popup. Ohne folgenden Text wird ein Leerzeichen angehängt.
     pub(super) fn accept_mention(&mut self, insert: &str) {
-        let text = self.input.text().to_owned();
-        let cursor = editor_cursor_byte(&self.input);
-        self.mention_popup = None;
+        let text = self.interaction.input.text().to_owned();
+        let cursor = editor_cursor_byte(&self.interaction.input);
+        self.interaction.mention_popup = None;
         let Some((start, query)) = current_mention_query(&text, cursor) else {
             return;
         };
@@ -150,7 +155,8 @@ impl ChatApp {
         // Puffer ersetzen, ohne gemerkte Pastes zu verlieren: ein Platzhalter
         // vor oder nach der Erwähnung bleibt beim Absenden auflösbar.
         let cursor = head.len();
-        self.input
+        self.interaction
+            .input
             .replace_text_keeping_pastes(&format!("{head}{tail}"), cursor);
     }
 
@@ -160,7 +166,7 @@ impl ChatApp {
     /// `true` wenn ein aktives Popup vorhanden ist, sonst `false`.
     #[must_use]
     pub(super) fn has_popup(&self) -> bool {
-        self.command_popup.is_some()
+        self.interaction.command_popup.is_some()
     }
 
     /// Aktiver Freigabemodus aus der geteilten Zelle der Runtime-Montage.
@@ -187,14 +193,12 @@ impl ChatApp {
 
     /// Öffnet eine generische Ansicht und reiht ihren Initial-Abruf ein.
     pub(super) fn open_overlay_view(&mut self, view: Box<dyn OverlayView>) {
-        self.overlay_generation = self.overlay_generation.wrapping_add(1);
-        self.overlay = Some(Overlay::View(view));
-        self.queue_overlay_refresh();
+        self.dispatch_ui(UiEvent::OpenOverlay(view));
     }
 
     /// Reiht den `refresh_command` der offenen generischen Ansicht ein.
     pub(super) fn queue_overlay_refresh(&mut self) {
-        let command = match &self.overlay {
+        let command = match &self.session_ui.overlay {
             Some(Overlay::View(view)) => view.refresh_command(),
             _ => None,
         };
@@ -213,38 +217,38 @@ impl ChatApp {
         for command in crate::dod_view::fetch_commands(command) {
             let fetch = DataFetch::Overlay {
                 command,
-                generation: self.overlay_generation,
+                generation: self.session_ui.overlay_generation,
             };
-            if !self.pending_fetches.contains(&fetch) {
-                self.pending_fetches.push(fetch);
+            if !self.session_ui.pending_fetches.contains(&fetch) {
+                self.session_ui.pending_fetches.push(fetch);
             }
         }
     }
 
     /// `true`, wenn das Werkbank-Panel sichtbar ist und neu laden sollte.
     pub(super) fn workbench_needs_refresh(&self) -> bool {
-        self.panels.workbench_visible && self.workbench.is_stale()
+        self.monitoring.panels.workbench_visible && self.monitoring.workbench.is_stale()
     }
 
     /// Schaltet das Werkbank-Panel um (wie `F5`); beim Einblenden wird es
     /// als veraltet markiert und damit neu geladen.
     pub(super) fn toggle_workbench(&mut self) {
-        self.panels.workbench_visible = !self.panels.workbench_visible;
-        if self.panels.workbench_visible {
-            self.workbench.mark_stale();
-        } else if self.panels.focus == crate::panes::PaneFocus::Workbench {
-            self.panels.focus = crate::panes::PaneFocus::Chat;
-            self.panels.maximized = false;
+        self.monitoring.panels.workbench_visible = !self.monitoring.panels.workbench_visible;
+        if self.monitoring.panels.workbench_visible {
+            self.monitoring.workbench.mark_stale();
+        } else if self.monitoring.panels.focus == crate::panes::PaneFocus::Workbench {
+            self.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+            self.monitoring.panels.maximized = false;
         }
     }
 
     /// Setzt die Composer-Zeile auf `text` (Cursor am Ende) und gibt den
     /// Fokus an den Chat.
     pub(super) fn prefill_composer(&mut self, text: &str) {
-        self.input.clear();
-        self.input.insert_str(text);
-        self.panels.focus = crate::panes::PaneFocus::Chat;
-        self.panels.maximized = false;
+        self.interaction.input.clear();
+        self.interaction.input.insert_str(text);
+        self.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+        self.monitoring.panels.maximized = false;
         self.sync_popup();
     }
 
@@ -253,15 +257,15 @@ impl ChatApp {
     /// # Rückgabe
     /// `true`, wenn neu gezeichnet werden soll.
     pub(super) fn handle_workbench_key(&mut self, key: KeyEvent) -> bool {
-        match self.workbench.handle_key(key) {
+        match self.monitoring.workbench.handle_key(key) {
             PaneCommand::None => false,
             PaneCommand::Redraw => true,
             PaneCommand::Run(command) => {
-                if command == self.workbench.refresh_command() {
+                if command == self.monitoring.workbench.refresh_command() {
                     // Neu laden ohne Chat-Ausgabe.
-                    self.workbench.mark_stale();
+                    self.monitoring.workbench.mark_stale();
                 } else {
-                    self.pending_commands.push_back(command);
+                    self.interaction.pending_commands.push_back(command);
                 }
                 true
             }
@@ -270,8 +274,8 @@ impl ChatApp {
                 true
             }
             PaneCommand::ReleaseFocus => {
-                self.panels.focus = crate::panes::PaneFocus::Chat;
-                self.panels.maximized = false;
+                self.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+                self.monitoring.panels.maximized = false;
                 true
             }
         }
@@ -280,20 +284,7 @@ impl ChatApp {
     /// Leert die sichtbaren Verlaufszellen (`/clear`). Sitzungsverlauf,
     /// Modellkontext und Exporteinträge bleiben unverändert.
     pub(super) fn clear_transcript(&mut self) {
-        self.cells.clear();
-        self.clear_live_slot_cells();
-        self.tool_cells.clear();
-        self.open_tool_group = None;
-        // PL-97 M3: ohne Zellen kein Gruppenbezug mehr.
-        self.activity = activity_glue::ActivityGlue::default();
-        // Nach `/clear` ist kein Plan mehr sichtbar: der nächste Stand kommt
-        // wieder als Vollbild.
-        self.last_shown_plan = None;
-        self.ctrl_o_expand_last_armed = false;
-        self.live_stream.clear();
-        self.live_reasoning.clear();
-        self.reasoning_feed.clear();
-        self.scroll.force_follow();
+        self.dispatch_ui(UiEvent::ClearTranscript);
     }
 
     /// Schaltet die Werkzeuganzeige weiter (`/verbose`).
@@ -308,16 +299,16 @@ impl ChatApp {
     /// # Rückgabe
     /// Die jetzt aktive [`ToolVerbosity`].
     pub(super) fn toggle_verbose(&mut self) -> ToolVerbosity {
-        self.tool_verbosity = match self.tool_verbosity {
+        self.conversation.tool_verbosity = match self.conversation.tool_verbosity {
             ToolVerbosity::Compact | ToolVerbosity::Activity => ToolVerbosity::Verbose,
             ToolVerbosity::Verbose => ToolVerbosity::Activity,
         };
-        let verbose = self.tool_verbosity == ToolVerbosity::Verbose;
-        for handle in &self.tool_cells {
+        let verbose = self.conversation.tool_verbosity == ToolVerbosity::Verbose;
+        for handle in &self.conversation.tool_cells {
             handle.set_expanded(verbose);
         }
-        self.ctrl_o_expand_last_armed = false;
-        self.tool_verbosity
+        self.interaction.ctrl_o_expand_last_armed = false;
+        self.conversation.tool_verbosity
     }
 
     /// `/uia-worker-model` bare: Picker für den an den effektiven
@@ -374,7 +365,7 @@ impl ChatApp {
     pub(super) fn mode_picker_view(&self) -> ModePicker {
         let config = self.resolved_config();
         ModePicker::new(
-            self.active_mode,
+            self.session_ui.active_mode,
             config
                 .as_deref()
                 .map(|config| config.harness.mode.default.as_str()),

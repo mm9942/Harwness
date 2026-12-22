@@ -137,7 +137,7 @@ pub(super) fn resolved_root_route(app: &ChatApp) -> (Option<String>, Option<Stri
         let model = snap
             .active_model
             .clone()
-            .or_else(|| app.export_session_model.clone())
+            .or_else(|| app.session_ui.export_session_model.clone())
             .filter(|model| model != "default");
         return (snap.active_provider, model);
     };
@@ -200,7 +200,8 @@ mod tests {
 
     /// Alle Systemzeilen des Verlaufs (sichtbare Meldungen der App).
     fn system_notices(app: &ChatApp) -> Vec<String> {
-        app.export_entries
+        app.session_ui
+            .export_entries
             .iter()
             .filter_map(|entry| match entry {
                 ExportEntry::System(text) => Some(text.clone()),
@@ -326,7 +327,7 @@ mod tests {
     #[test]
     fn root_route_without_runtime_never_reports_the_default_alias() -> TestResult {
         let mut app = test_chat_app()?;
-        app.export_session_model = Some("default".to_owned());
+        app.session_ui.export_session_model = Some("default".to_owned());
         assert_eq!(resolved_root_route(&app), (None, None));
 
         app.session_controller

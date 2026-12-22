@@ -800,7 +800,8 @@ pub fn run_tui_with_sources(
         resume.as_ref().map(|r| r.session_store_root.as_path()),
         verbose_tools,
     )?;
-    app.work_driver_activity_filter
+    app.monitoring
+        .work_driver_activity_filter
         .clone_from(&work_driver_activity_filter);
     // R10 Welle 3B: fixed-agent-Beschränkungen auf den frisch gebauten
     // Renderer-Zustand anwenden. `resume` ist für einen kompilierten Agenten
@@ -1071,7 +1072,7 @@ pub fn run_tui_with_sources(
                             });
                             app = next_runtime.app;
                             work_driver_start.switched_session();
-                            app.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
+                            app.monitoring.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
                             #[cfg(all(unix, feature = "onion-operator-command"))]
                             {
                                 app.command_workspace = commands;

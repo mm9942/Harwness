@@ -53,7 +53,7 @@ impl ChatApp {
         receiver: Option<PlanUiReceiver>,
         session: Option<PlanSession>,
     ) -> Self {
-        self.plan_ui = PlanUi::new(receiver, session);
+        self.session_ui.plan_ui = PlanUi::new(receiver, session);
         self.sync_plan_lock();
         self
     }
@@ -67,24 +67,24 @@ impl ChatApp {
     /// neue Kinder starten darin. Jeder Moduswechsel der TUI (Shift+Tab,
     /// `/mode`, Planfreigabe, Start und `/resume`) läuft hier durch.
     pub(crate) fn sync_plan_lock(&self) {
-        if let Some(session) = self.plan_ui.session() {
+        if let Some(session) = self.session_ui.plan_ui.session() {
             session
                 .lock()
-                .set(self.active_mode == InteractionMode::Plan);
+                .set(self.session_ui.active_mode == InteractionMode::Plan);
         }
         if let Some(spawner) = self.runtime.as_ref().and_then(|rt| rt.spawner()) {
-            spawner.live_mode().publish(self.active_mode);
+            spawner.live_mode().publish(self.session_ui.active_mode);
         }
     }
 
     /// Wechselt in die Stufe `plan` (wie Shift+Tab bis `plan`); bereits im
     /// Plan-Modus ein No-op.
     pub(crate) fn enter_plan_stage(&mut self) {
-        if self.active_mode == InteractionMode::Plan {
+        if self.session_ui.active_mode == InteractionMode::Plan {
             self.sync_plan_lock();
             return;
         }
-        self.pending_permission_stage = None;
+        self.approval.pending_permission_stage = None;
         self.apply_permission_stage(PermissionCycleStage::Plan);
         self.sync_plan_lock();
     }
@@ -93,10 +93,10 @@ impl ChatApp {
     /// gewählten Freigabemodus. Der Kern übernimmt `work` an der
     /// Turn-Grenze; bis dahin bleibt die Werkzeugfläche des Plan-Modus.
     fn leave_plan_for_work(&mut self, approval: ApprovalMode) {
-        self.pending_permission_stage = None;
+        self.approval.pending_permission_stage = None;
         self.set_approval_mode(approval);
-        self.mode_before_plan = None;
-        self.active_mode = InteractionMode::Work;
+        self.session_ui.mode_before_plan = None;
+        self.session_ui.active_mode = InteractionMode::Work;
         if let Err(error) = self
             .session_controller
             .request_mode(InteractionMode::Work.as_str())
@@ -118,9 +118,9 @@ pub(crate) async fn accept_request(
     match maybe_request {
         Some(request) => {
             tracing::info!("tui.plan_mode.request_shown");
-            let review = match (&request, &app.plan_work_driver.context) {
+            let review = match (&request, &app.session_ui.plan_work_driver.context) {
                 (PlanUiRequest::ExitPlan(prompt), Some(context))
-                    if app.plan_work_driver.selected.is_none() =>
+                    if app.session_ui.plan_work_driver.selected.is_none() =>
                 {
                     if let Some(target) = prompt.work_driver_target().cloned() {
                         let context = Arc::clone(context);
@@ -142,13 +142,14 @@ pub(crate) async fn accept_request(
                 graph_digest: review.graph_digest,
                 graph_review: review.graph_review,
             });
-            app.plan_ui
+            app.session_ui
+                .plan_ui
                 .accept_with_work_driver(request, Instant::now(), choice);
             true
         }
         None => {
             tracing::warn!("tui.plan_mode.request_channel_ended");
-            app.plan_ui.channel_closed();
+            app.session_ui.plan_ui.channel_closed();
             false
         }
     }
@@ -162,7 +163,7 @@ pub(super) struct PlanWorkDriverState {
 
 pub(super) fn enable_work_driver_review(app: &mut ChatApp, session: &AgentSession) {
     if session.mode() == InteractionMode::Plan {
-        app.plan_work_driver.context =
+        app.session_ui.plan_work_driver.context =
             super::work_driver_start::plan_review_context(app, session).map(Arc::new);
     }
 }
@@ -171,10 +172,10 @@ pub(super) fn settle_work_driver(
     app: &mut ChatApp,
     completed: bool,
 ) -> Option<(Arc<OpContext>, WorkDriverProposal)> {
-    let state = std::mem::take(&mut app.plan_work_driver);
+    let state = std::mem::take(&mut app.session_ui.plan_work_driver);
     let selected = state.selected?;
     let context = state.context?;
-    if !completed || app.active_mode != InteractionMode::Plan {
+    if !completed || app.session_ui.active_mode != InteractionMode::Plan {
         app.push_line(
             Role::System,
             "Plan review ended before WorkDriver approval.",
@@ -191,7 +192,7 @@ pub(super) fn settle_work_driver(
 /// # Rückgabe
 /// `true`, wenn neu gezeichnet werden soll.
 pub(crate) fn route_event(app: &mut ChatApp, event: TuiEvent) -> bool {
-    let outcome = app.plan_ui.handle_event(event, Instant::now());
+    let outcome = app.session_ui.plan_ui.handle_event(event, Instant::now());
     if let Some(action) = outcome.action {
         apply_action(app, action);
     }
@@ -210,7 +211,7 @@ fn apply_action(app: &mut ChatApp, action: PlanDialogAction) {
                      auto); der Plan ist angeheftet."
                 ),
             );
-            app.pending_turns.push_back(implementation_message(&display_path));
+            app.turn_ui.pending_turns.push_back(implementation_message(&display_path));
         }
         PlanDialogAction::ImplementAsk { display_path } => {
             app.leave_plan_for_work(ApprovalMode::AlwaysAsk);
@@ -221,7 +222,7 @@ fn apply_action(app: &mut ChatApp, action: PlanDialogAction) {
                      Freigabe ask); der Plan ist angeheftet."
                 ),
             );
-            app.pending_turns.push_back(implementation_message(&display_path));
+            app.turn_ui.pending_turns.push_back(implementation_message(&display_path));
         }
         PlanDialogAction::KeepPlanning => app.push_line(
             Role::System,
@@ -234,8 +235,8 @@ fn apply_action(app: &mut ChatApp, action: PlanDialogAction) {
             graph_digest,
             markdown_digest,
         } => {
-            if app.plan_work_driver.context.is_some() && app.plan_work_driver.selected.is_none() {
-                app.plan_work_driver.selected = Some(WorkDriverProposal {
+            if app.session_ui.plan_work_driver.context.is_some() && app.session_ui.plan_work_driver.selected.is_none() {
+                app.session_ui.plan_work_driver.selected = Some(WorkDriverProposal {
                     id: work_id,
                     arguments: serde_json::json!({
                         "plan_target": {
@@ -306,7 +307,7 @@ pub(crate) fn implementation_message(display_path: &str) -> String {
 /// # Rückgabe
 /// `true`, wenn ein Fenster offen war.
 pub(crate) fn close_open(app: &mut ChatApp) -> bool {
-    if app.plan_ui.close_all() {
+    if app.session_ui.plan_ui.close_all() {
         app.push_line(
             Role::System,
             "Plan-Fenster ohne Entscheidung geschlossen (Turn beendet).",
@@ -319,7 +320,7 @@ pub(crate) fn close_open(app: &mut ChatApp) -> bool {
 
 /// Führt einen lokalen `/plan`-Befehl aus.
 pub(crate) fn apply_plan_command(app: &mut ChatApp, command: &PlanCommand) {
-    match run_plan_command(command, app.plan_ui.session()) {
+    match run_plan_command(command, app.session_ui.plan_ui.session()) {
         PlanCommandEffect::EnterPlanStage(text) => {
             app.enter_plan_stage();
             push_text(app, &text);
@@ -330,7 +331,7 @@ pub(crate) fn apply_plan_command(app: &mut ChatApp, command: &PlanCommand) {
                 Role::System,
                 format!("Öffne {} im Editor …", path.display()),
             );
-            app.plan_ui.set_pending_editor(slug, path);
+            app.session_ui.plan_ui.set_pending_editor(slug, path);
         }
     }
 }
@@ -354,7 +355,7 @@ fn push_text(app: &mut ChatApp, text: &str) {
 /// # Rückgabe
 /// `true`, wenn ein Editor gestartet wurde (neu zeichnen).
 pub(crate) fn run_pending_editor(guard: &mut TerminalGuard, app: &mut ChatApp) -> bool {
-    let Some((slug, path)) = app.plan_ui.take_pending_editor() else {
+    let Some((slug, path)) = app.session_ui.plan_ui.take_pending_editor() else {
         return false;
     };
     let result = suspend_and_edit(&path);
@@ -364,7 +365,7 @@ pub(crate) fn run_pending_editor(guard: &mut TerminalGuard, app: &mut ChatApp) -
     }
     match result {
         Ok(()) => {
-            let repinned = app.plan_ui.session().is_some_and(|session| {
+            let repinned = app.session_ui.plan_ui.session().is_some_and(|session| {
                 let pinned = session.pinned().get().is_some_and(|doc| doc.slug == slug);
                 if pinned && let Ok(content) = session.dir().read(&slug) {
                     session.pinned().pin(&slug, &content);
@@ -534,14 +535,15 @@ mod tests {
             PathBuf::from("/p/.harw/plans/auth.md"),
             "# Plan".to_owned(),
         );
-        app.plan_ui
+        app.session_ui
+            .plan_ui
             .accept(PlanUiRequest::ExitPlan(prompt), Instant::now());
-        assert!(app.plan_ui.is_open());
+        assert!(app.session_ui.plan_ui.is_open());
         // Ablehnung: Plan-Modus bleibt.
         apply_action(&mut app, PlanDialogAction::KeepPlanning);
         assert_eq!(app.active_mode(), InteractionMode::Plan);
         assert!(session.lock().is_locked());
-        assert!(app.pending_turns.is_empty());
+        assert!(app.turn_ui.pending_turns.is_empty());
         // Schließen ohne Entscheidung: nichts ändert sich.
         apply_action(&mut app, PlanDialogAction::Closed);
         assert_eq!(app.active_mode(), InteractionMode::Plan);
@@ -555,14 +557,14 @@ mod tests {
         assert_eq!(app.active_mode(), InteractionMode::Work);
         assert!(!session.lock().is_locked());
         assert_eq!(
-            app.pending_turns.front().map(String::as_str),
+            app.turn_ui.pending_turns.front().map(String::as_str),
             Some(implementation_message(".harw/plans/auth.md").as_str())
         );
         assert!(
             close_open(&mut app),
             "Turn-Ende schließt das offene Fenster"
         );
-        assert!(!app.plan_ui.is_open());
+        assert!(!app.session_ui.plan_ui.is_open());
         Ok(())
     }
 

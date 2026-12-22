@@ -5,8 +5,8 @@
 //! Turn-Ereignisse über einen agenten-übergreifenden Bus. Diese Datei
 //! übersetzt sie in eine kleine, stabile Ereignisfläche: nur die Fälle, die
 //! ein Einbettender braucht, mit SDK-eigenen Typen statt der internen
-//! Protokolltypen. Interne Ereignisse ohne Gegenstück (Plan-Updates,
-//! Moduswechsel, Verdichtung, Orchestrierungs-Rohdaten) werden verworfen.
+//! Protokolltypen. Interne Ereignisse ohne Gegenstück (Moduswechsel,
+//! Verdichtung, Orchestrierungs-Rohdaten) werden verworfen.
 //!
 //! # Nebenläufigkeit
 //! [`EventStream`] ist ein eigener Empfänger: beliebig viele Streams können
@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harw_core::{AgentEvent, AgentEventKind};
+use harw_protocol::session_projection::{PlanUpdateV1 as PlanFrame, displayable_id};
 use harw_protocol::{ToolCallResult, TurnEvent, TurnItem};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -198,6 +199,36 @@ pub enum BackgroundResultOrigin {
     },
 }
 
+/// Original stream position of a remote session observation.
+/// Compare positions only within the same source, root and generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionCursorV1 {
+    /// Transcript generation, changed by replacement or retention.
+    pub generation: u32,
+    /// Sequence of the next unseen durable record.
+    pub durable: u64,
+    /// Position within the live ring of the current turn.
+    pub live: u32,
+}
+
+/// Read-only plan metadata. Graph contents, goals, Kanban cards and update
+/// time are unknown here. A summary is never evidence of their contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlanUpdateV1 {
+    /// Stream root. Local child events provide only their immediate parent.
+    pub root_session: Option<SessionId>,
+    /// Original position for a remote stream. Local bus events have none.
+    pub cursor: Option<SessionCursorV1>,
+    /// Plan identity within the source session and emitting agent.
+    pub plan_id: String,
+    /// Nonzero revision reported by the producer.
+    pub revision: u64,
+    /// Bounded, untrusted action label for plain text display.
+    pub summary: String,
+}
+
 /// Ein stabiles Live-Ereignis.
 ///
 /// # Stabilität
@@ -294,6 +325,13 @@ pub enum SdkEvent {
         /// Laufzeit des Kindes.
         duration: Duration,
     },
+    /// A concrete plan revision observed during this turn.
+    PlanUpdated {
+        /// Identity of the emitting root or child agent.
+        source: EventSource,
+        /// Observed plan metadata with its original stream position.
+        update: PlanUpdateV1,
+    },
     /// Live-Tokenstand.
     Usage {
         /// Absender.
@@ -353,6 +391,7 @@ impl SdkEvent {
             | Self::ToolResult { source, .. }
             | Self::ChildSpawned { source, .. }
             | Self::ChildCompleted { source, .. }
+            | Self::PlanUpdated { source, .. }
             | Self::Usage { source, .. }
             | Self::Context { source, .. }
             | Self::Error { source, .. }
@@ -396,9 +435,60 @@ pub(crate) fn map_agent_event(event: AgentEvent) -> Option<SdkEvent> {
     }
 }
 
+/// Preserve remote cursor semantics only after the attachment's tracker
+/// accepted this event. A rejected projection must not fall through to the
+/// local mapping, which does not have an attachment to check.
+#[cfg(feature = "remote")]
+pub(crate) fn map_stream_event(
+    source: EventSource,
+    event: TurnEvent,
+    plan: Option<PlanFrame>,
+) -> Option<SdkEvent> {
+    if !matches!(event, TurnEvent::PlanUpdated { .. }) {
+        return map_turn_event(source, event);
+    }
+    let plan = plan?;
+    let cursor = plan.cursor;
+    Some(SdkEvent::PlanUpdated {
+        source,
+        update: PlanUpdateV1 {
+            root_session: Some(SessionId::from_core(&plan.session_id)),
+            cursor: Some(SessionCursorV1 {
+                generation: cursor.generation,
+                durable: cursor.durable,
+                live: cursor.live,
+            }),
+            plan_id: plan.plan_id,
+            revision: plan.revision,
+            summary: plan.summary,
+        },
+    })
+}
+
 /// Übersetzt ein Turn-Ereignis eines bekannten Absenders.
 pub(crate) fn map_turn_event(source: EventSource, event: TurnEvent) -> Option<SdkEvent> {
     match event {
+        TurnEvent::PlanUpdated {
+            plan_id,
+            revision,
+            summary,
+        } if displayable_id(source.session_id.as_str())
+            && source.parent.as_ref().is_none_or(|parent| {
+                parent != &source.session_id && displayable_id(parent.as_str())
+            })
+            && PlanFrame::valid_change(&plan_id, revision, &summary) =>
+        {
+            Some(SdkEvent::PlanUpdated {
+                update: PlanUpdateV1 {
+                    root_session: source.is_root().then(|| source.session_id.clone()),
+                    cursor: None,
+                    plan_id,
+                    revision,
+                    summary,
+                },
+                source,
+            })
+        }
         TurnEvent::TurnStarted { turn_id, .. } => Some(SdkEvent::TurnStarted {
             source,
             turn_id: turn_id.as_str().to_owned(),
@@ -533,7 +623,7 @@ pub(crate) fn map_turn_event(source: EventSource, event: TurnEvent) -> Option<Sd
             status: FinishStatus::Aborted,
             usage: None,
         }),
-        // Ohne SDK-Gegenstück: übrige Items, Kind-Fortschritt, Plan-Updates,
+        // Ohne SDK-Gegenstück: übrige Items, Kind-Fortschritt,
         // Moduswechsel, Verdichtung und künftige interne Varianten.
         _ => None,
     }
@@ -902,6 +992,34 @@ mod tests {
             },
         );
         assert!(mode.is_none(), "internal-only events must be dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn plan_updates_keep_the_local_origin_without_inventing_a_stream_position() -> TestResult {
+        let event = |revision| TurnEvent::PlanUpdated {
+            plan_id: "plan-a".into(),
+            revision,
+            summary: "step".into(),
+        };
+        assert!(map_turn_event(root(), event(0)).is_none());
+        let Some(SdkEvent::PlanUpdated { source, update }) = map_turn_event(root(), event(3))
+        else {
+            return Err("missing plan observation".into());
+        };
+        assert_eq!(update.root_session.as_ref(), Some(&source.session_id));
+        assert!(update.cursor.is_none());
+        assert_eq!(update.revision, 3);
+        let mapped = map_agent_event(AgentEvent {
+            agent: harw_types::SessionId::from_str("leaf"),
+            parent: Some(harw_types::SessionId::from_str("parent")),
+            role: "worker".into(),
+            kind: AgentEventKind::Turn(event(4)),
+        });
+        assert!(
+            matches!(mapped, Some(SdkEvent::PlanUpdated { source, update })
+            if source.session_id.as_str() == "leaf" && update.root_session.is_none() && update.cursor.is_none())
+        );
         Ok(())
     }
 

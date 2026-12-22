@@ -25,24 +25,27 @@ impl ChatApp {
             self.theme = style::configured_theme(&tui.theme);
         }
         if applies("tui.reasoning") {
-            self.reasoning_mode = tui.reasoning;
+            self.conversation.reasoning_mode = tui.reasoning;
         }
         if applies("tui.status_expiry") {
-            self.status_expiry = tui.status_expiry;
+            self.monitoring.status_expiry = tui.status_expiry;
         }
         if applies("tui.child_stream") {
-            self.child_stream.set_mode(tui.child_stream.into());
+            self.conversation
+                .child_stream
+                .set_mode(tui.child_stream.into());
         }
         if language_changed {
             crate::i18n::with_language(self.language, || {
                 let registry = CommandRegistry::from_command_adapters(&self.adapters)
                     .with_local_specs(crate::command_catalog::local_command_specs());
-                self.command_registry = CommandRegistry::new(
+                self.interaction.command_registry = CommandRegistry::new(
                     registry
                         .specs()
                         .iter()
                         .filter(|spec| {
                             !self
+                                .interaction
                                 .hidden_commands
                                 .iter()
                                 .any(|hidden| hidden.eq_ignore_ascii_case(spec.name.as_str()))
@@ -50,13 +53,16 @@ impl ChatApp {
                         .cloned()
                         .collect(),
                 );
-                if let Some(popup) = self.command_popup.as_mut() {
-                    popup.refresh_catalog(&self.command_registry);
+                if let Some(popup) = self.interaction.command_popup.as_mut() {
+                    popup.refresh_catalog(&self.interaction.command_registry);
                 }
-                if let Some(Overlay::View(view)) = self.overlay.as_mut() {
-                    view.refresh_presentation(&self.command_registry, &self.key_bindings);
+                if let Some(Overlay::View(view)) = self.session_ui.overlay.as_mut() {
+                    view.refresh_presentation(
+                        &self.interaction.command_registry,
+                        &self.interaction.key_bindings,
+                    );
                 }
-                match self.overlay.as_mut() {
+                match self.session_ui.overlay.as_mut() {
                     Some(Overlay::ExportChoice(dialog)) => {
                         dialog.refresh_owned_presentation(export_choice_dialog())
                     }
@@ -68,8 +74,8 @@ impl ChatApp {
                 }
                 jobs_glue::refresh_quit_presentation(self);
                 if let (Some(prompt), Some(dialog)) = (
-                    &self.pending_host_permit,
-                    &mut self.pending_host_permit_dialog,
+                    &self.approval.pending_host_permit,
+                    &mut self.approval.pending_host_permit_dialog,
                 ) {
                     dialog.refresh_owned_presentation(build_host_permit_dialog(prompt));
                 }
@@ -91,7 +97,7 @@ impl ChatApp {
         if result.is_ok() {
             self.refresh_changed_display_preference(raw);
         }
-        if let Some(Overlay::View(view)) = self.overlay.as_mut()
+        if let Some(Overlay::View(view)) = self.session_ui.overlay.as_mut()
             && view.refresh_command().as_deref() == Some("/settings show")
         {
             view.apply_command_result(language, result);

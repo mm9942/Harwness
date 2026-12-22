@@ -646,7 +646,7 @@ fn append_tool_cell_scoped(
     cell: SharedToolCell,
 ) {
     let session = app.session_id().as_str().to_owned();
-    match app.activity.tool_started(&session, turn, call) {
+    match app.conversation.activity.tool_started(&session, turn, call) {
         Placement::Join { group, id } => {
             // Ein vergifteter Lock zählt als Lese-Gruppe (nie an alter Stelle).
             let reads = group
@@ -654,6 +654,7 @@ fn append_tool_cell_scoped(
                 .map(|guard| guard.kind == ToolGroupKind::Reads)
                 .unwrap_or(true);
             let open = app
+                .conversation
                 .open_tool_group
                 .as_ref()
                 .is_some_and(|open| Arc::ptr_eq(open, &group));
@@ -679,15 +680,17 @@ fn append_tool_cell_scoped(
                 guard.push(cell);
             }
             push_group(app, &group);
-            app.activity.bind(id, &group);
+            app.conversation.activity.bind(id, &group);
         }
         Placement::Single => {
             app.close_tool_group();
             app.push_cell(Box::new(ToolHistoryCell {
                 handle: ToolCellHandle::Single(Arc::clone(&cell)),
-                verbosity: app.tool_verbosity,
+                verbosity: app.conversation.tool_verbosity,
             }));
-            app.tool_cells.push(ToolCellHandle::Single(cell));
+            app.conversation
+                .tool_cells
+                .push(ToolCellHandle::Single(cell));
         }
     }
 }
@@ -695,19 +698,19 @@ fn append_tool_cell_scoped(
 /// Puts `cell` into the open read group (or opens one at the history tail)
 /// and binds `projection` to that group.
 fn append_read_burst(app: &mut ChatApp, projection: ProjectionId, cell: SharedToolCell) {
-    let group = match app.open_tool_group.clone() {
+    let group = match app.conversation.open_tool_group.clone() {
         Some(group) => group,
         None => {
             let group = Arc::new(Mutex::new(ToolGroupCell::new()));
             push_group(app, &group);
-            app.open_tool_group = Some(Arc::clone(&group));
+            app.conversation.open_tool_group = Some(Arc::clone(&group));
             group
         }
     };
     if let Ok(mut guard) = group.lock() {
         guard.push(cell);
     }
-    app.activity.bind(projection, &group);
+    app.conversation.activity.bind(projection, &group);
 }
 
 /// Feeds the end of a root tool call whose cell was just completed (or
@@ -723,16 +726,19 @@ pub(super) fn tool_completed(
         .lock()
         .map(|guard| guard.state)
         .unwrap_or(ToolState::Failed);
-    app.activity.tool_finished(call_id, state, result);
+    app.conversation
+        .activity
+        .tool_finished(call_id, state, result);
 }
 
 /// Appends a group as one history cell with a Ctrl+O handle.
 fn push_group(app: &mut ChatApp, group: &Arc<Mutex<ToolGroupCell>>) {
     app.push_cell(Box::new(ToolHistoryCell {
         handle: ToolCellHandle::Group(Arc::clone(group)),
-        verbosity: app.tool_verbosity,
+        verbosity: app.conversation.tool_verbosity,
     }));
-    app.tool_cells
+    app.conversation
+        .tool_cells
         .push(ToolCellHandle::Group(Arc::clone(group)));
 }
 
@@ -874,7 +880,8 @@ mod tests {
 
     /// Rendered text of every history cell (one string per cell).
     fn rendered(app: &ChatApp) -> Vec<String> {
-        app.cells
+        app.conversation
+            .cells
             .iter()
             .map(|cell| {
                 cell.display_lines(100, Theme::Dark)
@@ -943,7 +950,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
-        let before = app.cells.len();
+        let before = app.conversation.cells.len();
         run_tool(
             &mut app,
             &mut state,
@@ -965,7 +972,11 @@ mod tests {
                 read_ok(),
             );
         }
-        assert_eq!(app.cells.len(), before + 1, "eine Zelle für Edit + 3 Reads");
+        assert_eq!(
+            app.conversation.cells.len(),
+            before + 1,
+            "eine Zelle für Edit + 3 Reads"
+        );
         let cell = rendered(&app).last().cloned().unwrap_or_default();
         let header = cell.lines().next().unwrap_or_default();
         assert_eq!(header, "● src/a.rs · Edit ×1 · Read ×3");
@@ -986,7 +997,7 @@ mod tests {
     fn a_failed_edit_keeps_the_cross_visible_in_the_loop() -> TestResult {
         let mut app = test_chat_app()?;
         // Test prüft die kompakte Darstellung; Default ist seit B8 `Activity`.
-        app.tool_verbosity = crate::history_cell::ToolVerbosity::Compact;
+        app.conversation.tool_verbosity = crate::history_cell::ToolVerbosity::Compact;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
         run_tool(
@@ -1018,7 +1029,7 @@ mod tests {
     fn a_failed_edit_is_marked_in_the_default_activity_view() -> TestResult {
         let mut app = test_chat_app()?;
         assert_eq!(
-            app.tool_verbosity,
+            app.conversation.tool_verbosity,
             crate::history_cell::ToolVerbosity::Activity
         );
         let mut state = TurnEventState::default();
@@ -1044,7 +1055,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
-        let before = app.cells.len();
+        let before = app.conversation.cells.len();
         for path in ["a", "b"] {
             run_tool(
                 &mut app,
@@ -1063,7 +1074,7 @@ mod tests {
             json!({ "pattern": "TODO" }),
             ToolCallResult::success(json!({ "matches": [] })),
         );
-        assert_eq!(app.cells.len(), before + 1);
+        assert_eq!(app.conversation.cells.len(), before + 1);
         assert_eq!(
             rendered(&app).last().map(String::as_str),
             Some("● 2 files read, 1 patterns searched")
@@ -1086,7 +1097,7 @@ mod tests {
             json!({ "path": "a" }),
             read_ok(),
         );
-        assert_eq!(app.cells.len(), before + 3);
+        assert_eq!(app.conversation.cells.len(), before + 3);
         assert_eq!(
             rendered(&app).last().map(String::as_str),
             Some("● 1 file read")
@@ -1101,7 +1112,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
-        let before = app.cells.len();
+        let before = app.conversation.cells.len();
         run_tool(
             &mut app,
             &mut state,
@@ -1143,17 +1154,22 @@ mod tests {
             json!({ "job_id": "job-7" }),
             ToolCallResult::success(json!({ "job_id": "job-7", "state": "succeeded" })),
         );
-        assert_eq!(app.cells.len(), before + 1, "eine Zelle je Job");
+        assert_eq!(
+            app.conversation.cells.len(),
+            before + 1,
+            "eine Zelle je Job"
+        );
         let done = rendered(&app).last().cloned().unwrap_or_default();
         assert_eq!(
             done.lines().next(),
             Some("● Job(build) · finished · status ×2 · logs ×1")
         );
         let job = app
+            .conversation
             .activity
             .reducer()
             .job_projection("job-7")
-            .and_then(|id| app.activity.reducer().instance(&id))
+            .and_then(|id| app.conversation.activity.reducer().instance(&id))
             .ok_or(TestError::Missing("job projection"))?;
         assert!(job.is_terminal());
 
@@ -1166,7 +1182,7 @@ mod tests {
             json!({ "job_id": "job-7" }),
             ToolCallResult::success(json!({ "job_id": "job-7", "state": "succeeded" })),
         );
-        assert_eq!(app.cells.len(), before + 2);
+        assert_eq!(app.conversation.cells.len(), before + 2);
         Ok(())
     }
 
@@ -1196,7 +1212,7 @@ mod tests {
             reason: Some("exit 2".to_owned()),
             ..crate::mission::projection::tests::job_in("job-9", JobState::Failed)
         };
-        app.activity.sync_jobs(&[failed]);
+        app.conversation.activity.sync_jobs(&[failed]);
         let cell = rendered(&app).last().cloned().unwrap_or_default();
         assert_eq!(
             cell.lines().next(),
@@ -1213,7 +1229,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
-        let before = app.cells.len();
+        let before = app.conversation.cells.len();
         run_tool(
             &mut app,
             &mut state,
@@ -1238,7 +1254,7 @@ mod tests {
             json!({ "path": "A" }),
             read_ok(),
         );
-        assert_eq!(app.cells.len(), before + 3);
+        assert_eq!(app.conversation.cells.len(), before + 3);
         let cells = rendered(&app);
         let tail: Vec<&str> = cells
             .iter()
@@ -1261,7 +1277,7 @@ mod tests {
             json!({ "path": "A" }),
             read_ok(),
         );
-        assert_eq!(app.cells.len(), before + 3);
+        assert_eq!(app.conversation.cells.len(), before + 3);
         assert_eq!(
             rendered(&app).last().map(String::as_str),
             Some("● 2 files read")
@@ -1292,7 +1308,8 @@ mod tests {
             json!({ "job_id": "job-u" }),
             ToolCallResult::success(json!({ "job_id": "job-u", "state": "running" })),
         );
-        app.activity
+        app.conversation
+            .activity
             .sync_jobs(&[crate::mission::projection::tests::job_in(
                 "job-u",
                 JobState::Unknown,
@@ -1303,10 +1320,11 @@ mod tests {
             Some("✗ Job(test) · failed · status ×1")
         );
         let job = app
+            .conversation
             .activity
             .reducer()
             .job_projection("job-u")
-            .and_then(|id| app.activity.reducer().instance(&id))
+            .and_then(|id| app.conversation.activity.reducer().instance(&id))
             .ok_or(TestError::Missing("job projection"))?;
         assert!(job.is_terminal());
 
@@ -1320,10 +1338,11 @@ mod tests {
             ToolCallResult::success(json!({ "job_id": "job-v", "state": "unknown" })),
         );
         let job = app
+            .conversation
             .activity
             .reducer()
             .job_projection("job-v")
-            .and_then(|id| app.activity.reducer().instance(&id))
+            .and_then(|id| app.conversation.activity.reducer().instance(&id))
             .ok_or(TestError::Missing("job projection"))?;
         assert!(job.is_terminal());
         assert_eq!(
@@ -1363,33 +1382,46 @@ mod tests {
                 .count()
         };
         let mut app = test_chat_app()?;
-        crate::mission::tests::thinking(&mut app.agent_monitor, "p", "lead", "plan");
-        app.activity
-            .sync_agents(&app.agent_monitor, &["p".to_owned()]);
+        crate::mission::tests::thinking(&mut app.monitoring.agent_monitor, "p", "lead", "plan");
+        app.conversation
+            .activity
+            .sync_agents(&app.monitoring.agent_monitor, &["p".to_owned()]);
         for n in 0..10 {
             let id = format!("g{n}");
-            app.agent_monitor.apply(&nested(&id, failed(n)));
-            app.activity.sync_agents(&app.agent_monitor, &[id]);
+            app.monitoring.agent_monitor.apply(&nested(&id, failed(n)));
+            app.conversation
+                .activity
+                .sync_agents(&app.monitoring.agent_monitor, &[id]);
         }
-        assert_eq!(open_bursts(&app.activity), 1, "eine Fehlerklasse");
+        assert_eq!(
+            open_bursts(&app.conversation.activity),
+            1,
+            "eine Fehlerklasse"
+        );
 
-        app.agent_monitor.apply(&crate::mission::tests::turn_event(
-            "p",
-            "lead",
-            TurnEvent::TurnCompleted {
-                turn_id: TurnId::new(),
-                usage: None,
-            },
-        ));
-        app.activity
-            .sync_agents(&app.agent_monitor, &["p".to_owned()]);
-        assert_eq!(open_bursts(&app.activity), 0);
+        app.monitoring
+            .agent_monitor
+            .apply(&crate::mission::tests::turn_event(
+                "p",
+                "lead",
+                TurnEvent::TurnCompleted {
+                    turn_id: TurnId::new(),
+                    usage: None,
+                },
+            ));
+        app.conversation
+            .activity
+            .sync_agents(&app.monitoring.agent_monitor, &["p".to_owned()]);
+        assert_eq!(open_bursts(&app.conversation.activity), 0);
 
         // Ein Kind, das nach seinem Eltern-Agenten endet, bleibt nicht offen.
-        app.agent_monitor.apply(&nested("late", failed(99)));
-        app.activity
-            .sync_agents(&app.agent_monitor, &["late".to_owned()]);
-        assert_eq!(open_bursts(&app.activity), 0);
+        app.monitoring
+            .agent_monitor
+            .apply(&nested("late", failed(99)));
+        app.conversation
+            .activity
+            .sync_agents(&app.monitoring.agent_monitor, &["late".to_owned()]);
+        assert_eq!(open_bursts(&app.conversation.activity), 0);
         assert_eq!(agent_failure_class("boom: req-1"), "boom");
         Ok(())
     }
@@ -1400,7 +1432,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut state = TurnEventState::default();
         let turn = TurnId::new();
-        let before = app.cells.len();
+        let before = app.conversation.cells.len();
         for _ in 0..2 {
             run_tool(
                 &mut app,
@@ -1411,8 +1443,8 @@ mod tests {
                 ToolCallResult::success(json!("ok")),
             );
         }
-        assert_eq!(app.cells.len(), before + 2);
-        assert_eq!(app.activity.bound_groups(), 0);
+        assert_eq!(app.conversation.cells.len(), before + 2);
+        assert_eq!(app.conversation.activity.bound_groups(), 0);
         Ok(())
     }
 
@@ -1462,19 +1494,26 @@ mod tests {
 
         let mut app = test_chat_app()?;
         for id in ["w1", "w2", "w3"] {
-            app.agent_monitor.apply(&crate::mission::tests::turn_event(
-                id,
-                "uia-writer",
-                TurnEvent::TurnFailed {
-                    turn_id: TurnId::new(),
-                    reason: "model request failed".to_owned(),
-                    retryable: false,
-                },
-            ));
+            app.monitoring
+                .agent_monitor
+                .apply(&crate::mission::tests::turn_event(
+                    id,
+                    "uia-writer",
+                    TurnEvent::TurnFailed {
+                        turn_id: TurnId::new(),
+                        reason: "model request failed".to_owned(),
+                        retryable: false,
+                    },
+                ));
         }
         let touched: Vec<String> = ["w1", "w2", "w3"].map(str::to_owned).to_vec();
-        app.activity.sync_agents(&app.agent_monitor, &touched);
-        let badges = app.activity.failure_badges(&app.agent_monitor);
+        app.conversation
+            .activity
+            .sync_agents(&app.monitoring.agent_monitor, &touched);
+        let badges = app
+            .conversation
+            .activity
+            .failure_badges(&app.monitoring.agent_monitor);
         assert_eq!(
             badges,
             vec![FailureBurstBadge {
@@ -1486,10 +1525,16 @@ mod tests {
             }]
         );
 
-        app.agent_monitor.mark_seen("w2");
-        let badges = app.activity.failure_badges(&app.agent_monitor);
+        app.monitoring.agent_monitor.mark_seen("w2");
+        let badges = app
+            .conversation
+            .activity
+            .failure_badges(&app.monitoring.agent_monitor);
         assert_eq!(badges.first().map(|badge| badge.unseen), Some(2));
-        let mut rows = terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs());
+        let mut rows = terminal_aggregate(
+            &app.monitoring.agent_monitor,
+            app.monitoring.agent_monitor.jobs(),
+        );
         apply_failure_bursts(&mut rows, &badges);
         let row = rows
             .iter()
@@ -1554,13 +1599,13 @@ mod tests {
         use crate::history_cell::ToolVerbosity;
         let mut app = test_chat_app()?;
         let (bus, _receiver) = crate::events::harw_event_channel();
-        assert_eq!(app.tool_verbosity, ToolVerbosity::Activity);
+        assert_eq!(app.conversation.tool_verbosity, ToolVerbosity::Activity);
         let mut seen = Vec::new();
         for _ in 0..2 {
             let intercept = super::super::local_intercept_for(&app, "/verbose")
                 .ok_or(TestError::Missing("verbose"))?;
             super::super::apply_local_intercept(&mut app, intercept, &bus);
-            seen.push(app.tool_verbosity);
+            seen.push(app.conversation.tool_verbosity);
         }
         assert_eq!(seen, vec![ToolVerbosity::Verbose, ToolVerbosity::Activity]);
         assert!(
@@ -1570,7 +1615,7 @@ mod tests {
         );
 
         // Im Aktivitätsmodus ist eine abgeschlossene Zelle genau eine Zeile.
-        assert_eq!(app.tool_verbosity, ToolVerbosity::Activity);
+        assert_eq!(app.conversation.tool_verbosity, ToolVerbosity::Activity);
         let mut state = TurnEventState::default();
         run_tool(
             &mut app,

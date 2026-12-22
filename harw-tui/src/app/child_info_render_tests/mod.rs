@@ -11,7 +11,7 @@ fn note_child_info_at_fills_map_and_old_entries_are_not_visible() -> TestResult 
     let mut app = test_chat_app()?;
     let at = std::time::Instant::now();
     app.note_child_info_at("uia-writer".to_owned(), "schreibe Abschnitt".to_owned(), at);
-    assert!(app.child_infos.contains_key("uia-writer"));
+    assert!(app.monitoring.child_infos.contains_key("uia-writer"));
     // Ein vor 60 s gestempelter Eintrag ist älter als das 30s-Fenster.
     let age_old = 60_u64;
     assert!(!child_info_visible(age_old));

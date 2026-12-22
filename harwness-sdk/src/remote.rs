@@ -55,11 +55,16 @@ use harw_types::ApprovalId;
 
 use crate::approval::{ApprovalHandler, ApprovalRequest, Decision, default_handler};
 use crate::error::{Result, SdkError};
-use crate::event::{EventSource, SdkEvent, Usage, map_turn_event};
+use crate::event::{EventSource, SdkEvent, Usage, map_stream_event};
 use crate::ids::SessionId;
 use crate::remote_error::call_error;
 use crate::session::{TurnReport, TurnStatus};
 use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRef, RemoteSource};
+
+mod views;
+pub use views::{
+    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, SessionRowV1, WorkspaceV1,
+};
 
 /// Eine Sitzung des Hosts, wie `sessions` sie auflistet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +100,7 @@ fn session_error(error: PortError) -> SdkError {
 
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
+    session_views: bool,
     target: Option<RemoteTarget>,
     transport: Option<crate::TransportProfile>,
     label: String,
@@ -162,6 +168,15 @@ mod transport_profile_tests {
 }
 
 impl RemoteBuilder {
+    /// Opt in to workspace/session pages and agent observations on this
+    /// connection. This only negotiates existing features. The host must
+    /// grant observation and authorize each subsequent read independently.
+    #[must_use]
+    pub fn with_session_views(mut self) -> Self {
+        self.session_views = true;
+        self
+    }
+
     /// Requires the selected route to satisfy a verified bundle's transport
     /// requirement. The builder still needs an independently configured
     /// target and trusted peer pins.
@@ -252,7 +267,13 @@ impl RemoteBuilder {
     /// bei einem Unix-Verbindungsfehler und [`SdkError::RemoteConnect`] mit
     /// der Fehlerklasse bei einer authentifizierten Knotenverbindung.
     pub async fn connect(self) -> Result<RemoteHarwness> {
-        let options = ConnectOptions::new(self.label.clone()).with_background_results();
+        let mut options = ConnectOptions::new(self.label.clone()).with_background_results();
+        if self.session_views {
+            use harw_protocol::session_wire::features;
+            options
+                .features
+                .extend([features::PROJECTS.to_owned(), features::OVERVIEW.to_owned()]);
+        }
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
@@ -293,6 +314,7 @@ impl RemoteBuilder {
             RemoteTarget::Managed(target) => target.connect(options).await?,
         };
         Ok(RemoteHarwness {
+            views: views::ViewGrants::negotiated(self.session_views, port.connection().hello_ack()),
             port: Arc::new(port),
             origin,
             approvals: self.approvals,
@@ -306,6 +328,7 @@ impl RemoteBuilder {
 /// Eine Verbindung zu einem Host, der Sitzungen bereitstellt.
 #[derive(Clone)]
 pub struct RemoteHarwness {
+    views: views::ViewGrants,
     port: Arc<dyn SessionPort>,
     origin: RemoteSource,
     approvals: Arc<dyn ApprovalHandler>,
@@ -327,6 +350,7 @@ impl RemoteHarwness {
     #[must_use]
     pub fn builder() -> RemoteBuilder {
         RemoteBuilder {
+            session_views: false,
             target: None,
             transport: None,
             label: "harwness-sdk".to_owned(),
@@ -660,7 +684,7 @@ impl RemoteSession {
                 }
                 _ => break,
             };
-            self.check_terminal_frame(&envelope.frame)?;
+            self.check_frame(&envelope)?;
             match envelope.frame {
                 SessionFrame::Turn(_) | SessionFrame::Child { .. } => {
                     self.tracker
@@ -677,13 +701,15 @@ impl RemoteSession {
         Ok(())
     }
 
-    fn check_terminal_frame(&mut self, frame: &SessionFrame) -> Result<()> {
-        if self.origin.is_local() {
-            return Ok(());
+    fn check_frame(&mut self, envelope: &FrameEnvelope) -> Result<()> {
+        if envelope.session_id != self.wire_id {
+            return Err(self.end_stream(RemoteCallErrorKind::Protocol));
         }
-        let kind = match frame {
+        let kind = match &envelope.frame {
             SessionFrame::Revoked => RemoteCallErrorKind::AuthorityRevoked,
-            SessionFrame::HostDraining { .. } => RemoteCallErrorKind::Transport,
+            SessionFrame::HostDraining { .. } if !self.origin.is_local() => {
+                RemoteCallErrorKind::Transport
+            }
             _ => return Ok(()),
         };
         Err(self.end_stream(kind))
@@ -801,10 +827,19 @@ impl RemoteSession {
         run: &mut Run,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<()> {
-        self.check_terminal_frame(&envelope.frame)?;
-        let identity = frame_identity(&envelope.frame);
+        self.check_frame(&envelope)?;
+        if matches!(
+            &envelope.frame,
+            SessionFrame::Turn(_) | SessionFrame::Child { .. }
+        ) && !self
+            .tracker
+            .accept_event(&envelope.cursor, &frame_identity(&envelope.frame))
+        {
+            return Ok(());
+        }
+        let plan = harw_protocol::session_projection::PlanUpdateV1::from_frame(&envelope);
         match envelope.frame {
-            SessionFrame::Turn(event) if self.tracker.accept_event(&envelope.cursor, &identity) => {
+            SessionFrame::Turn(event) => {
                 let ours = !run.tally.is_ahead();
                 run.tally.apply_root(&event);
                 if !ours {
@@ -816,7 +851,7 @@ impl RemoteSession {
                     role: "assistant".to_owned(),
                     remote_source: Some(self.origin.clone()),
                 };
-                if let Some(mapped) = map_turn_event(source, event) {
+                if let Some(mapped) = map_stream_event(source, event, plan) {
                     on_event(&mapped);
                 }
             }
@@ -825,7 +860,7 @@ impl RemoteSession {
                 parent,
                 role,
                 event,
-            } if self.tracker.accept_event(&envelope.cursor, &identity) => {
+            } => {
                 if run.tally.is_ahead() {
                     return Ok(());
                 }
@@ -839,7 +874,7 @@ impl RemoteSession {
                     role,
                     remote_source: Some(self.origin.clone()),
                 };
-                if let Some(mapped) = map_turn_event(source, event) {
+                if let Some(mapped) = map_stream_event(source, event, plan) {
                     on_event(&mapped);
                 }
             }
@@ -1162,6 +1197,108 @@ mod tests {
             cursor,
             frame,
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_plan_updates_preserve_cursor_and_ignore_replay() -> TestResult {
+        let head = Cursor {
+            generation: 1,
+            durable: 9,
+            live: 0,
+        };
+        let plan = || TurnEvent::PlanUpdated {
+            plan_id: "plan-a".into(),
+            revision: 3,
+            summary: "step".into(),
+        };
+        let child = frame(
+            Cursor { live: 1, ..head },
+            SessionFrame::Child {
+                agent: harw_types::SessionId::from_str("leaf"),
+                parent: Some(harw_types::SessionId::from_str("parent")),
+                role: "worker".into(),
+                event: plan(),
+            },
+        );
+        let mut session = scripted(
+            Vec::new(),
+            vec![
+                at(1, 8, 0, plan()),
+                at(1, 9, 0, plan()),
+                child.clone(),
+                child,
+                at(1, 9, 2, done()),
+            ],
+            head,
+        );
+        let mut updates = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            session.send_with("go", |event| {
+                if let SdkEvent::PlanUpdated { source, update } = event {
+                    updates.push((source.clone(), update.clone()));
+                }
+            }),
+        )
+        .await??;
+        assert_eq!(updates.len(), 2);
+        for (live, (source, update)) in [0, 1].into_iter().zip(updates) {
+            assert_eq!(source.remote_source(), Some(&session.origin));
+            assert_eq!(
+                source.session_id.as_str(),
+                if live == 0 { "s1" } else { "leaf" }
+            );
+            assert_eq!(update.root_session.as_ref(), Some(session.id()));
+            assert_eq!(
+                update.cursor,
+                Some(crate::SessionCursorV1 {
+                    generation: 1,
+                    durable: 9,
+                    live
+                })
+            );
+            assert_eq!(update.revision, 3);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_unix_attachment_stops_before_observing_the_next_turn() {
+        let mut session = scripted(
+            vec![frame(Cursor::default(), SessionFrame::Revoked)],
+            Vec::new(),
+            Cursor::default(),
+        );
+        assert!(matches!(
+            session.drain().await,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityRevoked))
+        ));
+        assert!(session.source.is_none());
+    }
+
+    #[tokio::test]
+    async fn foreign_stream_frame_cannot_be_relabelled_as_an_observation() {
+        let mut session = scripted(Vec::new(), Vec::new(), Cursor::default());
+        let mut other = at(
+            0,
+            0,
+            1,
+            TurnEvent::PlanUpdated {
+                plan_id: "x".into(),
+                revision: 1,
+                summary: "inspect".into(),
+            },
+        );
+        other.session_id = harw_types::SessionId::from_str("other");
+        let mut delivered = false;
+        let result = session
+            .on_frame(other, &mut Run::default(), &mut |_| delivered = true)
+            .await;
+        assert!(matches!(
+            result,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
+        ));
+        assert!(!delivered);
     }
 
     #[tokio::test]

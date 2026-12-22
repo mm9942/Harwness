@@ -121,17 +121,17 @@ impl StartState {
             && self.pending.is_none()
             && self.result.is_none()
             && approval_unobstructed(app)
-            && app.pending_approval_dialog.is_none()
-            && app.pending_host_permit_dialog.is_none()
+            && app.approval.pending_approval_dialog.is_none()
+            && app.approval.pending_host_permit_dialog.is_none()
     }
 
     fn prepare_discovery(&mut self, app: &ChatApp, queued_action: bool) -> bool {
         // Enter clears the editor before the event loop picks up Submit.
         // Leave both the draft and the submitted message ahead of automatic
         // prompts. An explicitly reviewed Plan keeps its separate handoff.
-        let chat_idle = app.input.is_empty()
-            && app.deferred_input.is_empty()
-            && app.pending_turns.is_empty()
+        let chat_idle = app.interaction.input.is_empty()
+            && app.turn_ui.deferred_input.is_empty()
+            && app.turn_ui.pending_turns.is_empty()
             && !queued_action;
         if self.can_discover(app) && (self.reviewed.is_some() || chat_idle) {
             return true;
@@ -277,7 +277,8 @@ impl StartState {
             let shown = Instant::now();
             let deadline = shown + handler.timeout();
             child_approvals::yield_to_root(app);
-            app.pending_approval_dialog = Some(start_dialog(app, call, justification, deadline));
+            app.approval.pending_approval_dialog =
+                Some(start_dialog(app, call, justification, deadline));
             if self.seen.len() == MAX_RECENT_SESSION_PROPOSALS {
                 self.seen.pop_front();
             }
@@ -333,7 +334,7 @@ impl StartState {
             return false;
         }
         let armed = approval_dialog_key_is_armed(key, pending.shown.elapsed());
-        if let Some(dialog) = app.pending_approval_dialog.as_mut()
+        if let Some(dialog) = app.approval.pending_approval_dialog.as_mut()
             && let DialogAction::Decided(choice) = dialog.handle_key(key, armed)
         {
             let in_time = Instant::now() < pending.deadline;
@@ -356,7 +357,7 @@ impl StartState {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        app.pending_approval_dialog = None;
+        app.approval.pending_approval_dialog = None;
         let request = pending.prompt.request().clone();
         let call = pending.prompt.call().clone();
         let delivered = match decision {
@@ -540,7 +541,9 @@ fn approval_unobstructed(app: &ChatApp) -> bool {
     {
         return false;
     }
-    app.overlay.is_none() && !app.sudo.is_open() && !app.plan_ui.is_open()
+    app.session_ui.overlay.is_none()
+        && !app.approval.sudo.is_open()
+        && !app.session_ui.plan_ui.is_open()
 }
 
 fn launch_result(result: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
@@ -603,7 +606,7 @@ mod tests {
             .map_err(TestError::Unexpected)?;
         assert_eq!(start.completed_start().as_deref(), Some("same chat"));
         assert!(!start.can_discover(app));
-        app.overlay = None;
+        app.session_ui.overlay = None;
         assert!(start.can_discover(app));
         assert!(start.seen.contains(&id));
 
@@ -831,14 +834,14 @@ mod tests {
         let (send, read) = oneshot::channel();
         start.read = Some(read);
         start.last_read = Some(Instant::now());
-        app.input.insert_str("continue this chat");
+        app.interaction.input.insert_str("continue this chat");
         assert!(!start.prepare_discovery(&app, !events.is_empty()));
         assert!(send.send(Vec::new()).is_err());
         assert!(start.last_read.is_none());
 
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(super::super::handle_key(&mut app, enter, &bus));
-        assert!(app.input.is_empty());
+        assert!(app.interaction.input.is_empty());
         assert!(!start.prepare_discovery(&app, !events.is_empty()));
         assert!(matches!(
             events.try_recv(),
@@ -856,12 +859,12 @@ mod tests {
         super::super::defer_busy_command(&mut app, "/compact".to_owned());
         assert!(!start.prepare_discovery(&app, false));
         assert_eq!(
-            app.deferred_input.pop_front(),
+            app.turn_ui.deferred_input.pop_front(),
             Some(TuiEvent::Paste("/compact".to_owned()))
         );
         assert!(!start.prepare_discovery(&app, false));
         assert!(matches!(
-            app.deferred_input.pop_front(),
+            app.turn_ui.deferred_input.pop_front(),
             Some(TuiEvent::Key(key)) if key.code == crossterm::event::KeyCode::Enter
         ));
         assert!(start.prepare_discovery(&app, false));

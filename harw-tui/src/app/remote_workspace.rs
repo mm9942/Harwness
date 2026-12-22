@@ -124,8 +124,8 @@ impl ChatApp {
             crate::OutputSurface::Inline,
             crate::CommandDomain::Execution,
         ) {
-            self.command_registry =
-                std::mem::take(&mut self.command_registry).with_local_specs(vec![
+            self.interaction.command_registry =
+                std::mem::take(&mut self.interaction.command_registry).with_local_specs(vec![
                     spec.with_help("Read an explicitly selected remote workspace", USAGE, &[])
                         .local(),
                 ]);
@@ -147,6 +147,7 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
                 .as_ref()
                 .is_some_and(|sandbox| sandbox.permissions().contains(Permission::ReadWorkspace))
     }) && !app
+        .interaction
         .hidden_commands
         .iter()
         .any(|name| name.eq_ignore_ascii_case(NAME));
@@ -317,7 +318,7 @@ mod tests {
                 .to_owned())
             })
         })));
-        let exported = app.export_entries.len();
+        let exported = app.session_ui.export_entries.len();
         let LineAction::Command(raw) =
             classify_line("/remote-workspace read 'My Target.toml' 'docs/My Notes.md'")
         else {
@@ -342,9 +343,9 @@ mod tests {
         let screen = display_buffer_text(terminal.backend().buffer());
         assert!(screen.contains("Remote workspace fixture-listener / exact-session [untrusted]"));
         assert!(screen.contains("remote-only contents"));
-        assert!(app.pending_turns.is_empty());
-        assert!(app.deferred_input.is_empty());
-        assert_eq!(app.export_entries.len(), exported);
+        assert!(app.turn_ui.pending_turns.is_empty());
+        assert!(app.turn_ui.deferred_input.is_empty());
+        assert_eq!(app.session_ui.export_entries.len(), exported);
         let history = fixture
             .assembly
             .state_store()
@@ -359,13 +360,13 @@ mod tests {
     fn remote_result_is_shown_without_entering_the_export() -> TestResult {
         let mut app = test_chat_app()?;
         let cells = app.cells_len();
-        let exported = app.export_entries.len();
+        let exported = app.session_ui.export_entries.len();
         show(
             &mut app,
             "Remote workspace fixture [untrusted]\nexample contents",
         );
         assert_eq!(app.cells_len(), cells + 1);
-        assert_eq!(app.export_entries.len(), exported);
+        assert_eq!(app.session_ui.export_entries.len(), exported);
         Ok(())
     }
 }

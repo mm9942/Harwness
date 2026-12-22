@@ -208,12 +208,12 @@ fn build_export_meta(app: &ChatApp) -> ExportMeta {
     let model = export_capture::export_model_label(
         &controller,
         config.as_deref(),
-        app.export_session_model.as_deref(),
+        app.session_ui.export_session_model.as_deref(),
     );
     ExportMeta {
         title: app.session_title().map(str::to_owned),
         session_id: app.session_id().to_string(),
-        started_at: app.export_started_at.clone(),
+        started_at: app.session_ui.export_started_at.clone(),
         cwd: if app.project_root().is_empty() {
             None
         } else {
@@ -243,9 +243,9 @@ pub(super) fn build_export_markdown(app: &ChatApp, opts: &ExportOptions) -> Stri
     let meta = build_export_meta(app);
     export::render_markdown_with_extensions(
         &meta,
-        &app.export_entries,
+        &app.session_ui.export_entries,
         opts,
-        &app.export_meta_extensions,
+        &app.session_ui.export_meta_extensions,
     )
 }
 
@@ -276,9 +276,9 @@ pub(super) fn build_export(
             let meta = build_export_meta(app);
             export::render_json_with_extensions(
                 &meta,
-                &app.export_entries,
+                &app.session_ui.export_entries,
                 opts,
-                &app.export_meta_extensions,
+                &app.session_ui.export_meta_extensions,
             )
         }
     }
@@ -301,7 +301,7 @@ fn resolve_export_request_scoped(app: &mut ChatApp, request: &ExportRequest) {
         ..ExportOptions::default()
     };
     if let Some(path) = request.path.as_deref() {
-        app.pending_export_options = None;
+        app.session_ui.pending_export_options = None;
         let content = build_export(app, &opts, request.format);
         // Runde 6, Teil C: `~`/`$HOME` expandieren, Verzeichnis → Standardname
         // mit Format-Endung; die Traversal-Prüfung bleibt in `write_export_path`.
@@ -325,8 +325,8 @@ fn resolve_export_request_scoped(app: &mut ChatApp, request: &ExportRequest) {
             ),
         }
     } else {
-        app.pending_export_options = Some(opts);
-        app.pending_export_format = request.format;
+        app.session_ui.pending_export_options = Some(opts);
+        app.session_ui.pending_export_format = request.format;
         app.open_export_choice();
     }
 }
@@ -355,8 +355,12 @@ pub(super) fn resolve_export_choice(app: &mut ChatApp, _bus: &HarwEventSender, i
 }
 
 fn resolve_export_choice_scoped(app: &mut ChatApp, _bus: &HarwEventSender, index: usize) {
-    let opts = app.pending_export_options.take().unwrap_or_default();
-    let format = app.pending_export_format;
+    let opts = app
+        .session_ui
+        .pending_export_options
+        .take()
+        .unwrap_or_default();
+    let format = app.session_ui.pending_export_format;
     match index {
         0 => {
             let content = build_export(app, &opts, format);

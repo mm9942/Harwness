@@ -408,6 +408,7 @@ fn remember_notice(
         return false;
     }
     if let Some(entry) = app
+        .monitoring
         .background
         .queued
         .iter_mut()
@@ -420,7 +421,7 @@ fn remember_notice(
         }
         return false;
     }
-    app.background.queued.push_back(QueuedNotice {
+    app.monitoring.background.queued.push_back(QueuedNotice {
         record,
         auto_turn,
         local_delivery,
@@ -473,10 +474,12 @@ pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
 /// admission or write cannot cause this record to start another auto-turn.
 pub(crate) fn take_auto_turn(app: &mut ChatApp) -> bool {
     let session = app.session_id().clone();
-    app.background
+    app.monitoring
+        .background
         .queued
         .retain(|entry| entry.record.recipient() == &session);
     let Some(trigger) = app
+        .monitoring
         .background
         .queued
         .iter_mut()
@@ -489,7 +492,8 @@ pub(crate) fn take_auto_turn(app: &mut ChatApp) -> bool {
 }
 
 pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {
-    app.background
+    app.monitoring
+        .background
         .queued
         .iter()
         .filter(|entry| entry.local_delivery && entry.record.recipient() == app.session_id())
@@ -499,7 +503,7 @@ pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {
 
 pub(crate) fn acknowledge_persisted(app: &mut ChatApp, history: &harw_core::ConversationHistory) {
     let session = app.session_id().clone();
-    app.background.queued.retain(|entry| {
+    app.monitoring.background.queued.retain(|entry| {
         entry.record.recipient() == &session && !history.items().iter().any(|item| {
             matches!(
                 item, TurnItem::BackgroundResult(saved) if saved.result.id() == entry.record.id()
@@ -660,17 +664,18 @@ pub(crate) fn cancel_all(
 /// `true`, wenn beendet werden soll.
 pub(crate) fn confirm_quit(app: &mut ChatApp) -> bool {
     let running = running(app);
-    if running.is_empty() || app.pending_quit.is_some() {
+    if running.is_empty() || app.session_ui.pending_quit.is_some() {
         return true;
     }
     if app
+        .monitoring
         .background
         .quit_armed_at
         .is_some_and(|at| at.elapsed() <= QUIT_CONFIRM_WINDOW)
     {
         return true;
     }
-    app.background.quit_armed_at = Some(Instant::now());
+    app.monitoring.background.quit_armed_at = Some(Instant::now());
     app.push_line(
         Role::System,
         format!(
@@ -694,8 +699,8 @@ pub(crate) fn poll_idle_prompts(
     host_permit_prompts: &mut HostPermitPromptReceiver,
 ) -> bool {
     let mut opened = false;
-    if app.sudo.is_listening()
-        && let Some(prompt) = app.sudo.try_recv()
+    if app.approval.sudo.is_listening()
+        && let Some(prompt) = app.approval.sudo.try_recv()
     {
         opened |= crate::sudo_dialog::accept_prompt(app, Some(prompt));
     }
@@ -708,7 +713,8 @@ pub(crate) fn poll_idle_prompts(
         // Full Access: Sitzungs-Lease ohne Dialog (die Systemzeile braucht
         // trotzdem ein Neuzeichnen).
         if let Some(prompt) = auto_grant_host_permit(app, prompt) {
-            app.background.host_permit_shown_at = Some(open_host_permit_prompt(app, prompt));
+            app.monitoring.background.host_permit_shown_at =
+                Some(open_host_permit_prompt(app, prompt));
         }
         opened = true;
     }
@@ -734,10 +740,10 @@ pub(crate) fn route_idle_prompt_event(
     if matches!(event, TuiEvent::Draw | TuiEvent::Resize(..)) {
         return Err(event);
     }
-    if app.sudo.is_open() {
+    if app.approval.sudo.is_open() {
         return Ok(crate::sudo_dialog::route_event(app, event));
     }
-    if app.pending_host_permit.is_none() {
+    if app.approval.pending_host_permit.is_none() {
         return Err(event);
     }
     let TuiEvent::Key(key) = event else {
@@ -750,43 +756,44 @@ pub(crate) fn route_idle_prompt_event(
     // Ctrl+C lehnt fail-safe sofort ab, unabhängig vom Arming-Delay.
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
-        if let Some(prompt) = app.pending_host_permit.take() {
+        if let Some(prompt) = app.approval.pending_host_permit.take() {
             prompt.deny();
         }
-        app.pending_host_permit_dialog = None;
-        app.background.host_permit_shown_at = None;
+        app.approval.pending_host_permit_dialog = None;
+        app.monitoring.background.host_permit_shown_at = None;
         app.push_line(Role::System, "Host-Ausführung abgelehnt.");
         return Ok(true);
     }
     let since_shown = app
+        .monitoring
         .background
         .host_permit_shown_at
         .map_or(Duration::ZERO, |shown| shown.elapsed());
     if !approval_dialog_key_is_armed(key, since_shown) {
         return Ok(false);
     }
-    let Some(dialog) = app.pending_host_permit_dialog.as_mut() else {
+    let Some(dialog) = app.approval.pending_host_permit_dialog.as_mut() else {
         return Ok(false);
     };
     match dialog.handle_key(key) {
         ChoiceAction::Stay => Ok(true),
         ChoiceAction::Cancel => {
-            if let Some(prompt) = app.pending_host_permit.take() {
+            if let Some(prompt) = app.approval.pending_host_permit.take() {
                 prompt.deny();
             }
-            app.pending_host_permit_dialog = None;
-            app.background.host_permit_shown_at = None;
+            app.approval.pending_host_permit_dialog = None;
+            app.monitoring.background.host_permit_shown_at = None;
             app.push_line(Role::System, "Host-Ausführung abgelehnt.");
             Ok(true)
         }
         ChoiceAction::Chosen(index) => {
-            if let Some(prompt) = app.pending_host_permit.take() {
+            if let Some(prompt) = app.approval.pending_host_permit.take() {
                 apply_host_permit_decision(app, prompt, index);
                 // Eine Host-Arbeitsphase kann Terminal-Modi berühren.
-                app.needs_terminal_reassert = true;
+                app.viewport.needs_terminal_reassert = true;
             }
-            app.pending_host_permit_dialog = None;
-            app.background.host_permit_shown_at = None;
+            app.approval.pending_host_permit_dialog = None;
+            app.monitoring.background.host_permit_shown_at = None;
             Ok(true)
         }
     }

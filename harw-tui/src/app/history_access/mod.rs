@@ -28,14 +28,21 @@ impl ChatApp {
         // PL-97 M3: eine Nutzernachricht beginnt einen neuen Turn (auch beim
         // Resume, wo keine Turn-Kennungen vorliegen).
         if role == Role::User {
-            self.activity.next_turn();
+            self.conversation.activity.next_turn();
         }
         match role {
-            Role::User => self.export_entries.push(ExportEntry::User(text.clone())),
+            Role::User => self
+                .session_ui
+                .export_entries
+                .push(ExportEntry::User(text.clone())),
             Role::Assistant => self
+                .session_ui
                 .export_entries
                 .push(ExportEntry::Assistant(text.clone())),
-            Role::System => self.export_entries.push(ExportEntry::System(text.clone())),
+            Role::System => self
+                .session_ui
+                .export_entries
+                .push(ExportEntry::System(text.clone())),
         }
         // PL-97 C5: Lage der Nachricht für die Slot-Tabelle der Live-Zellen.
         self.note_live_slot_message(role);
@@ -46,9 +53,9 @@ impl ChatApp {
                 lines: vec![Line::from(text)],
             }),
         };
-        self.cells.push(cell);
+        self.conversation.cells.push(cell);
         // Neuer Inhalt: kein Scroll-Sprung (Anker folgt in `sync_layout`).
-        self.scroll.on_new_content();
+        self.viewport.scroll.on_new_content();
     }
 
     pub(crate) fn push_background_result(
@@ -58,7 +65,9 @@ impl ChatApp {
         if result.is_valid() {
             self.close_tool_group();
             let text = crate::sanitize::sanitize_display(result.body());
-            self.export_entries.push(ExportEntry::Notice(text.clone()));
+            self.session_ui
+                .export_entries
+                .push(ExportEntry::Notice(text.clone()));
             self.push_lines(
                 text.lines()
                     .map(|line| Line::from(line.to_owned()))
@@ -77,8 +86,10 @@ impl ChatApp {
     /// # Argumente
     /// - `lines` (`Vec<Line<'static>>`): Vorgerenderte Zeilen der Zelle.
     pub(crate) fn push_lines(&mut self, lines: Vec<Line<'static>>) {
-        self.cells.push(Box::new(PlainHistoryCell { lines }));
-        self.scroll.on_new_content();
+        self.conversation
+            .cells
+            .push(Box::new(PlainHistoryCell { lines }));
+        self.viewport.scroll.on_new_content();
     }
 
     /// Hängt eine bereits gebaute, unveränderliche Zelle an den Verlauf an.
@@ -86,8 +97,8 @@ impl ChatApp {
     /// # Argumente
     /// - `cell` (`Box<dyn HistoryCell>`): die anzuhängende Zelle.
     pub(crate) fn push_cell(&mut self, cell: Box<dyn HistoryCell>) {
-        self.cells.push(cell);
-        self.scroll.on_new_content();
+        self.conversation.cells.push(cell);
+        self.viewport.scroll.on_new_content();
     }
 
     /// Gibt die Anzahl der gespeicherten Verlauf-Zellen zurück.
@@ -96,7 +107,7 @@ impl ChatApp {
     /// Anzahl der `HistoryCell`-Einträge im internen Log (`cells.len()`).
     #[must_use]
     pub fn cells_len(&self) -> usize {
-        self.cells.len()
+        self.conversation.cells.len()
     }
 
     /// Gibt den aktuellen Eingabepuffer zurück.
@@ -105,7 +116,7 @@ impl ChatApp {
     /// Der aktuell getippte, noch nicht abgeschickte Text.
     #[must_use]
     pub fn input(&self) -> &str {
-        self.input.text()
+        self.interaction.input.text()
     }
 
     /// Gibt die über die Session-Laufzeit aufsummierte Token-Nutzung zurück.
@@ -119,6 +130,6 @@ impl ChatApp {
     /// Referenz auf die intern akkumulierte [`TokenUsage`].
     #[must_use]
     pub fn total_usage(&self) -> &TokenUsage {
-        &self.total_usage
+        &self.session_ui.total_usage
     }
 }

@@ -35,7 +35,7 @@ impl ChatApp {
 
     /// Abonniert den agenten-übergreifenden Live-Bus des Laufs.
     pub(crate) fn attach_agent_events(&mut self, hub: &harw_core::AgentEventHub) {
-        self.agent_rx = Some(hub.subscribe());
+        self.monitoring.agent_rx = Some(hub.subscribe());
     }
 
     /// Übernimmt die bereits verbrauchte Nutzung einer fortgesetzten Sitzung
@@ -44,8 +44,9 @@ impl ChatApp {
         if *usage == TokenUsage::default() {
             return;
         }
-        self.total_usage = usage.clone();
-        self.agent_monitor
+        self.session_ui.total_usage = usage.clone();
+        self.monitoring
+            .agent_monitor
             .seed_usage(agent, "assistant", usage.clone());
     }
 
@@ -70,7 +71,7 @@ impl ChatApp {
         // Runde 6, Teil B: fertige `!`-Befehle während eines Turns anzeigen
         // und als Kontext des nächsten Turns einreihen (im Leerlauf holt sie
         // `run_loop` ab und startet den Folge-Turn).
-        if self.active_cancel.is_some() {
+        if self.turn_ui.active_cancel.is_some() {
             changed |= operator_shell::poll_busy(self);
         }
         changed |= super::remote_workspace::poll(self);
@@ -81,9 +82,11 @@ impl ChatApp {
         // PL-97 D5: DoD-Marke auch während eines Turns (nebenläufig).
         changed |= poll_dod_mark(self);
         // PL-97 M3: beendete Jobs beenden ihren Lebenszyklus (Regel 3).
-        self.activity.sync_jobs(self.agent_monitor.jobs());
+        self.conversation
+            .activity
+            .sync_jobs(self.monitoring.agent_monitor.jobs());
         let mut touched_agents: Vec<String> = Vec::new();
-        let Some(rx) = self.agent_rx.as_mut() else {
+        let Some(rx) = self.monitoring.agent_rx.as_mut() else {
             return changed;
         };
         let mut matrix_events: Vec<serde_json::Value> = Vec::new();
@@ -104,7 +107,7 @@ impl ChatApp {
                         // Runde 5, Teil I: Turn-Ereignisse der Kinder als
                         // Delta in ihren Live-Block (sofern vorhanden).
                         if let harw_core::AgentEventKind::Turn(turn) = &event.kind {
-                            changed |= self.child_stream.apply(
+                            changed |= self.conversation.child_stream.apply(
                                 &event.agent,
                                 event.parent.as_ref(),
                                 &event.role,
@@ -114,12 +117,12 @@ impl ChatApp {
                         // Vor `apply`: der Monitor kennt so noch das laufende
                         // Werkzeug und die Phase vor dem Ereignis.
                         feed_agent_event(
-                            &mut self.reasoning_feed,
-                            &self.agent_monitor,
+                            &mut self.conversation.reasoning_feed,
+                            &self.monitoring.agent_monitor,
                             &self.session_id,
                             &event,
                         );
-                        changed |= self.agent_monitor.apply(&event);
+                        changed |= self.monitoring.agent_monitor.apply(&event);
                         touched_agents.push(event.agent.as_str().to_owned());
                     }
                 },
@@ -128,7 +131,7 @@ impl ChatApp {
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                    self.agent_rx = None;
+                    self.monitoring.agent_rx = None;
                     break;
                 }
             }
@@ -138,8 +141,9 @@ impl ChatApp {
         touched_agents.dedup();
         // PL-97 M3: Läufe der Agenten in den Aktivitäts-Reducer
         // (Fehlschlag-Bursts für Finished / Failed).
-        self.activity
-            .sync_agents(&self.agent_monitor, &touched_agents);
+        self.conversation
+            .activity
+            .sync_agents(&self.monitoring.agent_monitor, &touched_agents);
         for agent in &touched_agents {
             changed |= self.sync_child_cell(agent);
         }
@@ -165,11 +169,11 @@ impl ChatApp {
     pub(super) fn apply_knowledge_event(&mut self, area: &str) -> bool {
         let mut marked = false;
         if area == "workbench" {
-            self.workbench.mark_stale();
+            self.monitoring.workbench.mark_stale();
             marked = true;
         }
         let command = format!("/{area}");
-        let matches_view = match &self.overlay {
+        let matches_view = match &self.session_ui.overlay {
             Some(Overlay::View(view)) => view.refresh_command().is_some_and(|refresh| {
                 refresh
                     .split_whitespace()
@@ -191,7 +195,7 @@ impl ChatApp {
     /// # Rückgabe
     /// `true`, wenn eine Ansicht die Ereignisse erhielt (Redraw nötig).
     pub(super) fn apply_matrix_events(&mut self, events: &[serde_json::Value]) -> bool {
-        let Some(Overlay::View(view)) = self.overlay.as_mut() else {
+        let Some(Overlay::View(view)) = self.session_ui.overlay.as_mut() else {
             return false;
         };
         for event in events {

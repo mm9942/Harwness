@@ -33,7 +33,7 @@ fn request() -> ChildApprovalRequest {
 fn app_with_channel() -> TestResult<(ChatApp, TuiChildApprovalBroker)> {
     let mut app = test_chat_app()?;
     let (ui, broker) = ChildApprovalUi::channel();
-    app.child_approvals = ui;
+    app.approval.child_approvals = ui;
     Ok((app, broker))
 }
 
@@ -45,6 +45,7 @@ fn submit(broker: &TuiChildApprovalBroker) -> TestResult<oneshot::Receiver<Child
 
 fn dialog_text(app: &ChatApp) -> TestResult<String> {
     let dialog = app
+        .approval
         .pending_approval_dialog
         .as_ref()
         .ok_or(TestError::Missing("offener Freigabedialog"))?;
@@ -86,7 +87,9 @@ fn approving_answers_the_child_and_closes_the_dialog() -> TestResult {
     let (mut app, broker) = app_with_channel()?;
     let mut answer = submit(&broker)?;
     poll(&mut app);
-    app.child_approvals.backdate_open(Duration::from_secs(2));
+    app.approval
+        .child_approvals
+        .backdate_open(Duration::from_secs(2));
 
     assert!(matches!(
         route_event(&mut app, key(KeyCode::Char('y'))),
@@ -95,7 +98,7 @@ fn approving_answers_the_child_and_closes_the_dialog() -> TestResult {
 
     assert_eq!(answer.try_recv(), Ok(ChildApprovalAnswer::Approve));
     assert!(!is_open(&app));
-    assert!(app.pending_approval_dialog.is_none());
+    assert!(app.approval.pending_approval_dialog.is_none());
     Ok(())
 }
 
@@ -104,7 +107,9 @@ fn rejecting_answers_the_child_with_a_rejection() -> TestResult {
     let (mut app, broker) = app_with_channel()?;
     let mut answer = submit(&broker)?;
     poll(&mut app);
-    app.child_approvals.backdate_open(Duration::from_secs(2));
+    app.approval
+        .child_approvals
+        .backdate_open(Duration::from_secs(2));
 
     assert!(matches!(
         route_event(&mut app, key(KeyCode::Char('n'))),
@@ -148,7 +153,7 @@ fn a_request_the_child_gave_up_on_is_closed() -> TestResult {
     drop(answer);
     assert!(poll(&mut app));
     assert!(!is_open(&app));
-    assert!(app.pending_approval_dialog.is_none());
+    assert!(app.approval.pending_approval_dialog.is_none());
     Ok(())
 }
 
@@ -162,7 +167,7 @@ fn a_root_prompt_takes_precedence_and_the_child_prompt_returns() -> TestResult {
 
     yield_to_root(&mut app);
     assert!(!is_open(&app));
-    assert_eq!(app.child_approvals.queued(), 1);
+    assert_eq!(app.approval.child_approvals.queued(), 1);
 
     assert!(show_next(&mut app));
     assert!(is_open(&app));
@@ -198,13 +203,14 @@ async fn full_access_answers_relayed_child_requests_without_a_dialog() -> TestRe
     let (mut app, broker) = app_with_channel()?;
     let answer = submit(&broker)?;
     let prompt = app
+        .approval
         .child_approvals
         .receiver
         .as_mut()
         .ok_or(TestError::Missing("Kanal der Kind-Fragen"))?
         .try_recv()
         .map_err(|_| TestError::Missing("zugestellte Kind-Frage"))?;
-    app.child_approvals.queue.push_back(prompt);
+    app.approval.child_approvals.queue.push_back(prompt);
 
     assert!(!approve_waiting_in_mode(
         &mut app,
@@ -215,7 +221,7 @@ async fn full_access_answers_relayed_child_requests_without_a_dialog() -> TestRe
         Some(ApprovalMode::FullAccess)
     ));
     assert!(!is_open(&app));
-    assert!(app.pending_approval_dialog.is_none());
+    assert!(app.approval.pending_approval_dialog.is_none());
     assert!(matches!(answer.await, Ok(ChildApprovalAnswer::Approve)));
     Ok(())
 }

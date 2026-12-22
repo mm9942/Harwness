@@ -13,7 +13,7 @@ impl ChatApp {
     /// Runtime-Montage gilt [`PermissionCycleStage::Ask`] als sicherer Default.
     #[must_use]
     pub(crate) fn current_permission_stage(&self) -> PermissionCycleStage {
-        if self.active_mode == InteractionMode::Plan {
+        if self.session_ui.active_mode == InteractionMode::Plan {
             return PermissionCycleStage::Plan;
         }
         match self.runtime.as_ref().map(|rt| rt.approval_mode().get()) {
@@ -28,7 +28,7 @@ impl ChatApp {
     /// Schritt 5).
     #[must_use]
     pub(crate) fn pending_permission_stage(&self) -> Option<PermissionCycleStage> {
-        self.pending_permission_stage
+        self.approval.pending_permission_stage
     }
 
     /// Schreibt einen neuen [`ApprovalMode`] in die geteilte Zelle der
@@ -56,14 +56,14 @@ impl ChatApp {
     pub(super) fn apply_permission_stage(&mut self, stage: PermissionCycleStage) {
         match stage {
             PermissionCycleStage::Plan => {
-                if self.mode_before_plan.is_none() {
-                    self.mode_before_plan = Some(self.active_mode);
+                if self.session_ui.mode_before_plan.is_none() {
+                    self.session_ui.mode_before_plan = Some(self.session_ui.active_mode);
                 }
                 // Runde 5: `Delegated` statt `AlwaysAsk` — Lesen und
                 // `plan.write` (nur `.harw/plans`) laufen ohne Rückfrage, alles
                 // andere sperrt die Plan-Sperre (`PlanModeGate`).
                 self.set_approval_mode(ApprovalMode::Delegated);
-                self.active_mode = InteractionMode::Plan;
+                self.session_ui.active_mode = InteractionMode::Plan;
                 if let Err(error) = self
                     .session_controller
                     .request_mode(InteractionMode::Plan.as_str())
@@ -95,11 +95,11 @@ impl ChatApp {
         // Zyklus blieb dann in `plan` hängen, obwohl die Statuszeile eine
         // Freigabestufe zeigte. Verlassen wird `plan` dann nach `work`, wie
         // bei der Planfreigabe.
-        let previous = self.mode_before_plan.take().or_else(|| {
-            (self.active_mode == InteractionMode::Plan).then_some(InteractionMode::Work)
+        let previous = self.session_ui.mode_before_plan.take().or_else(|| {
+            (self.session_ui.active_mode == InteractionMode::Plan).then_some(InteractionMode::Work)
         });
         if let Some(previous) = previous {
-            self.active_mode = previous;
+            self.session_ui.active_mode = previous;
             if let Err(error) = self.session_controller.request_mode(previous.as_str()) {
                 tracing::warn!(
                     error = %error,
@@ -118,6 +118,7 @@ impl ChatApp {
     ///   zeigt „(ab nächstem Turn)", statt sofort zu wirken.
     pub(crate) fn cycle_permission_stage(&mut self, turn_running: bool) {
         let current = self
+            .approval
             .pending_permission_stage
             .unwrap_or_else(|| self.current_permission_stage());
         let next = current.next();
@@ -125,7 +126,7 @@ impl ChatApp {
         // Interaktionsmodus wird vom Kern weiter an der Turn-Grenze übernommen,
         // aber der sichtbare Zielzustand aktualisiert sich unverzüglich.
         let _ = turn_running;
-        self.pending_permission_stage = None;
+        self.approval.pending_permission_stage = None;
         self.apply_permission_stage(next);
     }
 }

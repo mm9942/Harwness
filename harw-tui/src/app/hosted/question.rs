@@ -36,8 +36,11 @@ impl Question {
             return Some(Self::Unavailable);
         };
         let (prompt, receiver) = AskUserPrompt::new(args.questions);
-        app.plan_ui
-            .accept_with_work_driver(PlanUiRequest::AskUser(prompt), Instant::now(), None);
+        app.session_ui.plan_ui.accept_with_work_driver(
+            PlanUiRequest::AskUser(prompt),
+            Instant::now(),
+            None,
+        );
         Some(Self::Prompt(receiver))
     }
 
@@ -65,7 +68,7 @@ impl Question {
                 Step::Wait(false)
             };
         };
-        let outcome = app.plan_ui.handle_event(event, now);
+        let outcome = app.session_ui.plan_ui.handle_event(event, now);
         match outcome.action {
             None => Step::Wait(outcome.redraw),
             Some(PlanDialogAction::Closed) => rejected(),
@@ -96,7 +99,7 @@ impl Question {
 impl View {
     pub(super) fn close_question(&mut self, app: &mut ChatApp) {
         if self.question.take().is_some() {
-            app.plan_ui.close_all();
+            app.session_ui.plan_ui.close_all();
         }
     }
 

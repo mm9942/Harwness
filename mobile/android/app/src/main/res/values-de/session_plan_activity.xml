@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_plan_updates">Planänderungen der Sitzung</string>
+    <string name="session_plan_observations">Letzte beobachtete Aktion je Plan und Quelle. Diese Meldungen enthalten keine Kanban-Karten.</string>
+    <string name="session_plan_root">Diese Sitzung</string>
+    <string name="session_plan_agent">Unteragent %1$s</string>
+    <string name="session_plan_revision">Plan %1$s · Revision %2$s</string>
+</resources>

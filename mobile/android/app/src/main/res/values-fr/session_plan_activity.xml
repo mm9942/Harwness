@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_plan_updates">Mises à jour des plans de la session</string>
+    <string name="session_plan_observations">Dernière action observée par plan et par source. Ces messages ne contiennent aucune carte Kanban.</string>
+    <string name="session_plan_root">Cette session</string>
+    <string name="session_plan_agent">Agent enfant %1$s</string>
+    <string name="session_plan_revision">Plan %1$s · Révision %2$s</string>
+</resources>

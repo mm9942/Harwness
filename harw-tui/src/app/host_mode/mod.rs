@@ -281,7 +281,7 @@ impl ChatApp {
     /// Merkt vor, dass Terminal-Modi best-effort reasserted werden sollen
     /// (siehe [`Self::needs_terminal_reassert`]-Dokumentation).
     pub(crate) fn request_terminal_reassert(&mut self) {
-        self.needs_terminal_reassert = true;
+        self.viewport.needs_terminal_reassert = true;
     }
 
     /// Konsumiert die Vormerkung aus [`Self::request_terminal_reassert`].
@@ -291,6 +291,6 @@ impl ChatApp {
     /// [`TerminalGuard::reassert_terminal_modes`] auf.
     #[must_use]
     pub(crate) fn take_needs_terminal_reassert(&mut self) -> bool {
-        std::mem::take(&mut self.needs_terminal_reassert)
+        std::mem::take(&mut self.viewport.needs_terminal_reassert)
     }
 }

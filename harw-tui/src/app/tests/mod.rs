@@ -94,10 +94,10 @@ async fn sudo_dialog_swallows_every_key_and_paste_and_never_logs_the_password() 
     let Some(shown) = Instant::now().checked_sub(Duration::from_secs(2)) else {
         return Ok(());
     };
-    assert!(app.sudo.open(prompt, shown).is_none());
+    assert!(app.approval.sudo.open(prompt, shown).is_none());
     // Die Historie kann aus einer persistierten Datei vorbelegt sein;
     // entscheidend ist, dass der Dialog nichts hinzufügt.
-    let history_before = app.input.history().len();
+    let history_before = app.interaction.input.history().len();
     for c in "sehr-geheim".chars() {
         crate::sudo_dialog::route_event(
             &mut app,
@@ -111,29 +111,36 @@ async fn sudo_dialog_swallows_every_key_and_paste_and_never_logs_the_password() 
             TuiEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)),
         );
     }
-    assert!(app.input.text().is_empty(), "Composer bleibt leer");
+    assert!(
+        app.interaction.input.text().is_empty(),
+        "Composer bleibt leer"
+    );
     assert_eq!(
-        app.input.history().len(),
+        app.interaction.input.history().len(),
         history_before,
         "keine neue Eingabe-Historie"
     );
     assert!(
-        !app.input
+        !app.interaction
+            .input
             .history()
             .iter()
             .any(|entry| entry.contains("geheim")),
         "das Passwort steht nie in der Historie"
     );
-    assert!(app.deferred_input.is_empty(), "keine Busy-Warteschlange");
-    assert!(app.pending_turns.is_empty());
-    assert!(app.overlay.is_none(), "keine Ansicht per Hotkey");
-    assert!(app.sudo.is_open());
+    assert!(
+        app.turn_ui.deferred_input.is_empty(),
+        "keine Busy-Warteschlange"
+    );
+    assert!(app.turn_ui.pending_turns.is_empty());
+    assert!(app.session_ui.overlay.is_none(), "keine Ansicht per Hotkey");
+    assert!(app.approval.sudo.is_open());
 
     crate::sudo_dialog::route_event(
         &mut app,
         TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
     );
-    assert!(!app.sudo.is_open());
+    assert!(!app.approval.sudo.is_open());
     assert!(matches!(
         answer.into_answer().await,
         Some(harw_tool_shell::SudoAnswer::Password {
@@ -141,7 +148,7 @@ async fn sudo_dialog_swallows_every_key_and_paste_and_never_logs_the_password() 
             ..
         })
     ));
-    let exported = format!("{:?}", app.export_entries);
+    let exported = format!("{:?}", app.session_ui.export_entries);
     assert!(!exported.contains("geheim"), "{exported}");
     assert!(exported.contains("apt-get update"), "{exported}");
     Ok(())
@@ -160,7 +167,7 @@ async fn sudo_dialog_swallows_every_key_and_paste_and_never_logs_the_password() 
 /// Treffer liefern statt eines leeren, sofort wieder geschlossenen Popups.
 pub(super) fn test_chat_app() -> TestResult<ChatApp> {
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
-    app.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
+    app.interaction.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
     Ok(app)
 }
 
@@ -171,14 +178,14 @@ pub(super) fn test_chat_app() -> TestResult<ChatApp> {
 #[test]
 fn with_hidden_commands_removes_specs_from_the_registry() -> TestResult {
     let mut app = test_chat_app()?;
-    app.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
-    assert!(app.command_registry.find("model").is_some());
-    assert!(app.command_registry.find("agent").is_some());
+    app.interaction.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
+    assert!(app.interaction.command_registry.find("model").is_some());
+    assert!(app.interaction.command_registry.find("agent").is_some());
     let app = app.with_hidden_commands(vec!["Model".to_owned(), "agent".to_owned()]);
-    assert!(app.command_registry.find("model").is_none());
-    assert!(app.command_registry.find("agent").is_none());
+    assert!(app.interaction.command_registry.find("model").is_none());
+    assert!(app.interaction.command_registry.find("agent").is_none());
     // Ein nicht versteckter Befehl bleibt erreichbar.
-    assert!(app.command_registry.find("mode").is_some());
+    assert!(app.interaction.command_registry.find("mode").is_some());
     Ok(())
 }
 
@@ -186,10 +193,10 @@ fn with_hidden_commands_removes_specs_from_the_registry() -> TestResult {
 #[test]
 fn with_hidden_commands_empty_list_is_a_no_op() -> TestResult {
     let mut app = test_chat_app()?;
-    app.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
-    let before = app.command_registry.specs().len();
+    app.interaction.command_registry = CommandRegistry::built_in().map_err(ctx("built_in"))?;
+    let before = app.interaction.command_registry.specs().len();
     let app = app.with_hidden_commands(Vec::new());
-    assert_eq!(app.command_registry.specs().len(), before);
+    assert_eq!(app.interaction.command_registry.specs().len(), before);
     Ok(())
 }
 
@@ -213,23 +220,26 @@ fn with_hidden_commands_removes_the_command_from_the_popup() -> TestResult {
         .map_err(ctx("spec"))
     };
     let mut app = test_chat_app()?;
-    app.command_registry = CommandRegistry::new(vec![solo_spec("model")?, solo_spec("diary")?]);
-    app.input.insert_str("/mo");
+    app.interaction.command_registry =
+        CommandRegistry::new(vec![solo_spec("model")?, solo_spec("diary")?]);
+    app.interaction.input.insert_str("/mo");
     app.sync_popup();
     assert!(
-        !app.command_popup
+        !app.interaction
+            .command_popup
             .as_ref()
             .is_some_and(CommandPopup::is_empty),
         "model should still match /mo before hiding it"
     );
 
     let mut app = app.with_hidden_commands(vec!["model".to_owned()]);
-    app.command_popup = None;
-    app.input.clear();
-    app.input.insert_str("/mo");
+    app.interaction.command_popup = None;
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/mo");
     app.sync_popup();
     assert!(
-        app.command_popup
+        app.interaction
+            .command_popup
             .as_ref()
             .is_some_and(CommandPopup::is_empty),
         "hidden /model must no longer match /mo in the popup"
@@ -243,21 +253,26 @@ fn with_hidden_commands_removes_the_command_from_the_popup() -> TestResult {
 #[test]
 fn agents_panel_enter_opens_detail_and_esc_closes_it() -> TestResult {
     let mut app = test_chat_app()?;
-    app.agent_monitor
+    app.monitoring
+        .agent_monitor
         .seed_usage("agent-1", "explorer", TokenUsage::default());
-    app.panels.agents_visible = true;
-    app.panels.focus = crate::panes::PaneFocus::Agents;
-    assert!(!app.panels.maximized);
+    app.monitoring.panels.agents_visible = true;
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Agents;
+    assert!(!app.monitoring.panels.maximized);
 
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
     let detail = app
+        .monitoring
         .agent_detail
         .clone()
         .ok_or(TestError::Missing("agent detail"))?;
     assert_eq!(detail.agent.as_str(), "agent-1");
     assert_eq!(detail.scroll.offset(), 0);
-    assert!(app.panels.maximized, "Detailansicht maximiert das Panel");
+    assert!(
+        app.monitoring.panels.maximized,
+        "Detailansicht maximiert das Panel"
+    );
 
     assert_eq!(
         handle_panel_key(&mut app, key(KeyCode::Char('k'))),
@@ -265,7 +280,10 @@ fn agents_panel_enter_opens_detail_and_esc_closes_it() -> TestResult {
     );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::PageUp)), Some(true));
     assert_eq!(
-        app.agent_detail.as_ref().map(|d| d.scroll.offset()),
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|d| d.scroll.offset()),
         Some(11)
     );
     assert_eq!(
@@ -273,36 +291,58 @@ fn agents_panel_enter_opens_detail_and_esc_closes_it() -> TestResult {
         Some(true)
     );
     assert_eq!(
-        app.agent_detail.as_ref().map(|d| d.scroll.offset()),
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|d| d.scroll.offset()),
         Some(10)
     );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Home)), Some(true));
     // Vor dem ersten Zeichnen ist die Spurlänge unbekannt: „ganz oben"
     // ist unbegrenzt und wird beim nächsten Zeichnen gekappt.
     assert_eq!(
-        app.agent_detail.as_ref().map(|d| d.scroll.offset()),
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|d| d.scroll.offset()),
         Some(usize::MAX)
     );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::End)), Some(true));
     assert_eq!(
-        app.agent_detail.as_ref().map(|d| d.scroll.offset()),
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|d| d.scroll.offset()),
         Some(0)
     );
-    let before = app.agent_detail.as_ref().map(|d| d.show_reasoning);
+    let before = app
+        .monitoring
+        .agent_detail
+        .as_ref()
+        .map(|d| d.show_reasoning);
     assert_eq!(
         handle_panel_key(&mut app, key(KeyCode::Char('r'))),
         Some(true)
     );
-    assert_ne!(app.agent_detail.as_ref().map(|d| d.show_reasoning), before);
+    assert_ne!(
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|d| d.show_reasoning),
+        before
+    );
 
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Esc)), Some(true));
-    assert!(app.agent_detail.is_none());
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Agents);
-    assert!(!app.panels.maximized, "vorheriger Vollbild-Zustand zurück");
+    assert!(app.monitoring.agent_detail.is_none());
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Agents);
+    assert!(
+        !app.monitoring.panels.maximized,
+        "vorheriger Vollbild-Zustand zurück"
+    );
 
     // Ein zweites Esc gibt den Fokus wie bisher an den Chat zurück.
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Esc)), Some(true));
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
     Ok(())
 }
 
@@ -324,7 +364,10 @@ fn toggle_tool_cells_works_while_busy() -> TestResult {
         BusyKeyOutcome::Redraw
     ));
     assert!(app.has_collapsed_tool_cells());
-    assert!(app.input.text().is_empty(), "Ctrl+O darf nichts eintippen");
+    assert!(
+        app.interaction.input.text().is_empty(),
+        "Ctrl+O darf nichts eintippen"
+    );
     Ok(())
 }
 
@@ -344,7 +387,8 @@ fn toggle_tool_cells_expands_reasoning_cells() -> TestResult {
 
 /// Testhilfe: die Zeilen des Verlaufs als Strings (PL-97 R1).
 fn history_strings(app: &ChatApp, width: u16) -> Vec<String> {
-    app.cells
+    app.conversation
+        .cells
         .iter()
         .flat_map(|cell| cell.display_lines(width, style::Theme::Dark))
         .map(|line| {
@@ -426,7 +470,7 @@ fn reasoning_whitespace_only_summary_pushes_nothing() -> TestResult {
     let mut app = test_chat_app()?;
     let mut state = TurnEventState::default();
     let cells_before = app.cells_len();
-    let exports_before = app.export_entries.len();
+    let exports_before = app.session_ui.export_entries.len();
     let handled = handle_turn_event(
         &mut app,
         &mut state,
@@ -441,7 +485,7 @@ fn reasoning_whitespace_only_summary_pushes_nothing() -> TestResult {
     );
     assert!(!handled);
     assert_eq!(app.cells_len(), cells_before);
-    assert_eq!(app.export_entries.len(), exports_before);
+    assert_eq!(app.session_ui.export_entries.len(), exports_before);
     Ok(())
 }
 
@@ -470,9 +514,9 @@ fn reasoning_hidden_mode_pushes_no_cell_but_records_export() -> TestResult {
     );
     assert!(handled);
     assert_eq!(app.cells_len(), before, "hidden: keine Verlaufszelle");
-    assert!(app.tool_cells.is_empty());
+    assert!(app.conversation.tool_cells.is_empty());
     assert_eq!(
-        app.export_entries.last(),
+        app.session_ui.export_entries.last(),
         Some(&ExportEntry::Reasoning(
             "erster Absatz\n\nzweiter Absatz".to_owned()
         ))
@@ -531,10 +575,10 @@ fn reasoning_modes_end_to_end_through_event_handler() -> TestResult {
         let live = screen(&app)?;
         // Dieselbe Live-Projektion, die `render_viewport` an den Verlauf hängt.
         let live_history: Vec<String> = live_reasoning_lines(
-            &app.live_reasoning,
+            &app.conversation.live_reasoning,
             80,
             style::Theme::Dark,
-            app.reasoning_mode,
+            app.conversation.reasoning_mode,
         )
         .iter()
         .map(|line| {
@@ -560,14 +604,14 @@ fn reasoning_modes_end_to_end_through_event_handler() -> TestResult {
             },
         ));
         assert_eq!(
-            app.export_entries.last(),
+            app.session_ui.export_entries.last(),
             Some(&ExportEntry::Reasoning(
                 "Erster Absatz\n\n- Punkt eins\n- Punkt zwei".to_owned()
             )),
             "{mode:?}: Export-Eintrag fehlt"
         );
         // Der echte Übergang: ItemAdded ersetzt die Live-Vorschau.
-        assert!(app.live_reasoning.is_empty(), "{mode:?}");
+        assert!(app.conversation.live_reasoning.is_empty(), "{mode:?}");
         let after = screen(&app)?;
         assert!(!after.contains("∴ Reasoning …"), "{mode:?}: {after}");
         let headers = after.matches("∴ Reasoning").count();
@@ -767,9 +811,9 @@ fn apply_session_store_started_at_uses_own_field_without_title_job_context() -> 
     apply_session_store_started_at(&mut app);
     std::fs::remove_dir_all(&root).ok();
 
-    assert!(app.title_job_context.is_none());
+    assert!(app.session_ui.title_job_context.is_none());
     assert_eq!(
-        app.export_started_at,
+        app.session_ui.export_started_at,
         Some(created_at.as_second().to_string())
     );
     Ok(())
@@ -794,12 +838,12 @@ fn apply_session_store_started_at_falls_back_to_title_job_context() -> TestResul
         title_model: None,
         config: Arc::new(harw_config::ResolvedConfig::default()),
     });
-    assert!(app.session_store_root.is_none());
+    assert!(app.session_ui.session_store_root.is_none());
     apply_session_store_started_at(&mut app);
     std::fs::remove_dir_all(&root).ok();
 
     assert_eq!(
-        app.export_started_at,
+        app.session_ui.export_started_at,
         Some(created_at.as_second().to_string())
     );
     Ok(())
@@ -811,11 +855,11 @@ fn apply_session_store_started_at_falls_back_to_title_job_context() -> TestResul
 #[test]
 fn apply_session_store_started_at_leaves_tui_start_when_nothing_known() -> TestResult {
     let mut app = test_chat_app()?;
-    let original = app.export_started_at.clone();
+    let original = app.session_ui.export_started_at.clone();
 
     apply_session_store_started_at(&mut app);
 
-    assert_eq!(app.export_started_at, original);
+    assert_eq!(app.session_ui.export_started_at, original);
     Ok(())
 }
 
@@ -916,7 +960,8 @@ fn shell_outcome(command: &str, exit_code: i64, combined_output: &str) -> ShellR
 fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> TestResult {
     use harw_types::{ItemId, background_result::BackgroundSource};
     let mut app = test_chat_app()?;
-    app.pending_turns
+    app.turn_ui
+        .pending_turns
         .push_back("bereits abgeschickte Nachricht".into());
     let request = ItemId::new();
     queue_shell_result(
@@ -926,7 +971,10 @@ fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> T
         true,
     );
 
-    assert_eq!(app.pending_turns[0], "bereits abgeschickte Nachricht");
+    assert_eq!(
+        app.turn_ui.pending_turns[0],
+        "bereits abgeschickte Nachricht"
+    );
     let pending = background_agents::pending_notices(&app);
     let result = pending.first().ok_or(TestError::Missing("shell result"))?;
     assert_eq!(
@@ -991,9 +1039,10 @@ fn export_request_marker_reads_max_chars() -> TestResult {
 fn build_export_markdown_reflects_reasoning_and_tool_options() -> TestResult {
     let mut app = test_chat_app()?;
     app.push_line(Role::User, "Frage");
-    app.export_entries
+    app.session_ui
+        .export_entries
         .push(ExportEntry::Reasoning("sichere Zusammenfassung".to_owned()));
-    app.export_entries.push(ExportEntry::Tool {
+    app.session_ui.export_entries.push(ExportEntry::Tool {
         label: "shell.exec".to_owned(),
         summary: Some("Ergebnis".to_owned()),
     });
@@ -1031,9 +1080,10 @@ fn build_export_markdown_reflects_reasoning_and_tool_options() -> TestResult {
 fn structured_export_request_feeds_json_renderer_options() -> TestResult {
     let mut app = test_chat_app()?;
     app.push_line(Role::User, "Frage");
-    app.export_entries
+    app.session_ui
+        .export_entries
         .push(ExportEntry::Reasoning("sichere Zusammenfassung".to_owned()));
-    app.export_entries.push(ExportEntry::Tool {
+    app.session_ui.export_entries.push(ExportEntry::Tool {
         label: "shell.exec".to_owned(),
         summary: Some("Ergebnis".to_owned()),
     });
@@ -1088,6 +1138,7 @@ fn file_export_reports_the_actual_collision_suffix() -> TestResult {
     );
 
     let message = app
+        .session_ui
         .export_entries
         .iter()
         .rev()
@@ -1125,13 +1176,14 @@ fn export_choice_falls_back_to_a_file_when_no_clipboard_is_available() -> TestRe
     // Größer als `clipboard::OSC52_MAX_BYTES` (100_000) — macht auch den
     // OSC-52-Fallback selbst unmöglich, nicht nur die Systemwerkzeuge.
     app.push_line(Role::User, "x".repeat(150_000));
-    app.pending_export_options = Some(ExportOptions::default());
-    app.pending_export_format = ExportOutputFormat::Markdown;
+    app.session_ui.pending_export_options = Some(ExportOptions::default());
+    app.session_ui.pending_export_format = ExportOutputFormat::Markdown;
     let (bus, _receiver) = harw_event_channel();
 
     resolve_export_choice(&mut app, &bus, 0);
 
     let message = app
+        .session_ui
         .export_entries
         .iter()
         .rev()
@@ -1185,7 +1237,7 @@ fn test_spawn_context(sandbox: &SandboxSpec) -> SpawnContext {
 fn busy_turn_scrolls_immediately_and_preserves_typed_input_in_order() -> TestResult {
     // `queue_busy_key` (siehe Doku dort) wurde bewusst umgebaut: Tastatur-
     // Events werden während eines laufenden Turns nicht mehr roh in
-    // `deferred_input` zwischengelagert, sondern live in `app.input`
+    // `deferred_input` zwischengelagert, sondern live in `app.interaction.input`
     // editiert — der Composer bleibt beim Tippen sichtbar aktuell.
     // Fertige Chat-Zeilen landen direkt in `pending_turns`; nur ein
     // fertiges, zurückgestelltes Slash-Kommando wird für die autorisierte
@@ -1196,8 +1248,8 @@ fn busy_turn_scrolls_immediately_and_preserves_typed_input_in_order() -> TestRes
     // alte Roh-Event-Warteschlange: Scrollen wirkt weiterhin sofort, und
     // Tippen + Einfügen bleiben in der Reihenfolge im Composer erhalten.
     let mut app = test_chat_app()?;
-    app.last_history_total_lines.set(100);
-    app.last_history_visible_rows.set(10);
+    app.viewport.last_history_total_lines.set(100);
+    app.viewport.last_history_visible_rows.set(10);
     let typed = TuiEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     let pasted = TuiEvent::Paste("next prompt".to_owned());
     assert_eq!(
@@ -1211,13 +1263,13 @@ fn busy_turn_scrolls_immediately_and_preserves_typed_input_in_order() -> TestRes
         ),
         BusyKeyOutcome::Redraw
     );
-    assert!(app.scroll.offset() > 0);
+    assert!(app.viewport.scroll.offset() > 0);
     assert_eq!(
         handle_busy_event(&mut app, pasted.clone()),
         BusyKeyOutcome::Redraw
     );
-    assert_eq!(app.input.text(), "xnext prompt");
-    assert!(app.deferred_input.is_empty());
+    assert_eq!(app.interaction.input.text(), "xnext prompt");
+    assert!(app.turn_ui.deferred_input.is_empty());
     Ok(())
 }
 
@@ -1229,7 +1281,7 @@ fn busy_turn_scrolls_immediately_and_preserves_typed_input_in_order() -> TestRes
 #[test]
 fn busy_enter_keeps_rejected_line_and_shows_system_line() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("/x 'a");
+    app.interaction.input.insert_str("/x 'a");
 
     let outcome = handle_busy_event(
         &mut app,
@@ -1238,8 +1290,9 @@ fn busy_enter_keeps_rejected_line_and_shows_system_line() -> TestResult {
     assert_eq!(outcome, BusyKeyOutcome::Redraw);
 
     assert_eq!(app.input(), "/x 'a");
-    assert!(app.pending_turns.is_empty());
+    assert!(app.turn_ui.pending_turns.is_empty());
     let message = app
+        .session_ui
         .export_entries
         .last()
         .and_then(|entry| match entry {
@@ -1258,7 +1311,7 @@ fn busy_enter_keeps_rejected_line_and_shows_system_line() -> TestResult {
 #[test]
 fn busy_turn_immediate_command_is_dispatched_without_touching_deferred_input() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("/status");
+    app.interaction.input.insert_str("/status");
 
     let outcome = queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
@@ -1266,14 +1319,14 @@ fn busy_turn_immediate_command_is_dispatched_without_touching_deferred_input() -
         BusyKeyOutcome::Dispatch(BusyAvailability::Immediate)
     );
     assert_eq!(
-        app.busy_jobs.queued().front(),
+        app.turn_ui.busy_jobs.queued().front(),
         Some(&BusyCommand {
             raw: "/status".to_owned(),
             class: BusyAvailability::Immediate,
         })
     );
-    assert!(app.input.is_empty());
-    assert!(app.deferred_input.is_empty());
+    assert!(app.interaction.input.is_empty());
+    assert!(app.turn_ui.deferred_input.is_empty());
     Ok(())
 }
 
@@ -1282,26 +1335,26 @@ fn busy_turn_immediate_command_is_dispatched_without_touching_deferred_input() -
 #[test]
 fn busy_turn_queues_submitted_command_for_authorized_dispatch_after_turn() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("/compact");
+    app.interaction.input.insert_str("/compact");
 
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
-    assert!(app.input.is_empty());
-    assert!(app.busy_jobs.queued().is_empty());
+    assert!(app.interaction.input.is_empty());
+    assert!(app.turn_ui.busy_jobs.queued().is_empty());
     assert_eq!(
-        app.deferred_input.pop_front(),
+        app.turn_ui.deferred_input.pop_front(),
         Some(TuiEvent::Paste("/compact".to_owned()))
     );
     assert_eq!(
-        app.deferred_input.pop_front(),
+        app.turn_ui.deferred_input.pop_front(),
         Some(TuiEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )))
     );
-    assert!(app.deferred_input.is_empty());
+    assert!(app.turn_ui.deferred_input.is_empty());
     Ok(())
 }
 
@@ -1312,20 +1365,21 @@ fn busy_turn_queues_submitted_command_for_authorized_dispatch_after_turn() -> Te
 fn busy_turn_staged_commands_are_dispatched_as_staged() -> TestResult {
     for raw in ["/model switch x", "/mode plan", "/effort high"] {
         let mut app = test_chat_app()?;
-        app.input.insert_str(raw);
+        app.interaction.input.insert_str(raw);
         assert_eq!(
             queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             BusyKeyOutcome::Dispatch(BusyAvailability::Staged),
             "{raw}"
         );
         assert_eq!(
-            app.busy_jobs
+            app.turn_ui
+                .busy_jobs
                 .queued()
                 .front()
                 .map(|command| command.raw.as_str()),
             Some(raw)
         );
-        assert!(app.deferred_input.is_empty(), "{raw}");
+        assert!(app.turn_ui.deferred_input.is_empty(), "{raw}");
     }
     Ok(())
 }
@@ -1336,24 +1390,24 @@ fn busy_turn_staged_commands_are_dispatched_as_staged() -> TestResult {
 #[test]
 fn busy_turn_unknown_command_stays_deferred() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("/no-such-command");
+    app.interaction.input.insert_str("/no-such-command");
 
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
     assert_eq!(
-        app.deferred_input.pop_front(),
+        app.turn_ui.deferred_input.pop_front(),
         Some(TuiEvent::Paste("/no-such-command".to_owned()))
     );
     assert_eq!(
-        app.deferred_input.pop_front(),
+        app.turn_ui.deferred_input.pop_front(),
         Some(TuiEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )))
     );
-    assert!(app.deferred_input.is_empty());
+    assert!(app.turn_ui.deferred_input.is_empty());
     Ok(())
 }
 
@@ -1362,21 +1416,24 @@ fn busy_turn_unknown_command_stays_deferred() -> TestResult {
 #[test]
 fn busy_turn_chat_text_still_goes_to_pending_turns() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("hallo welt");
+    app.interaction.input.insert_str("hallo welt");
 
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
-    assert_eq!(app.pending_turns.pop_front(), Some("hallo welt".to_owned()));
-    assert!(app.deferred_input.is_empty());
+    assert_eq!(
+        app.turn_ui.pending_turns.pop_front(),
+        Some("hallo welt".to_owned())
+    );
+    assert!(app.turn_ui.deferred_input.is_empty());
     Ok(())
 }
 
 /// Welle 4c: ein erster Ctrl+C während eines laufenden Turns bricht ihn
-/// weiterhin kooperativ ab und scharft zusätzlich `app.pending_quit`; ein
+/// weiterhin kooperativ ab und scharft zusätzlich `app.session_ui.pending_quit`; ein
 /// zweiter Druck derselben Taste innerhalb von `QUIT_HINT_WINDOW` setzt
-/// `app.hard_quit_requested` — derselbe Doppeldruck-Vertrag wie im
+/// `app.session_ui.hard_quit_requested` — derselbe Doppeldruck-Vertrag wie im
 /// Idle-Pfad (`handle_key`/`double_ctrl_d_quits_regardless_of_...`), nur
 /// mit zusätzlichem Cancel des laufenden Turns statt eines sofortigen
 /// `HarwEvent::Quit`.
@@ -1384,7 +1441,7 @@ fn busy_turn_chat_text_still_goes_to_pending_turns() -> TestResult {
 fn double_ctrl_c_during_busy_quits_like_idle() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
+    app.turn_ui.active_cancel = Some(cancel.clone());
     let ctrl_c = || TuiEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
     assert_eq!(
@@ -1396,20 +1453,20 @@ fn double_ctrl_c_during_busy_quits_like_idle() -> TestResult {
         "erster Ctrl+C muss den Turn kooperativ abbrechen"
     );
     assert!(matches!(
-        app.pending_quit,
+        app.session_ui.pending_quit,
         Some(QuitArm {
             label: "Ctrl+C",
             ..
         })
     ));
-    assert!(!app.hard_quit_requested);
+    assert!(!app.session_ui.hard_quit_requested);
 
     assert_eq!(
         handle_busy_event(&mut app, ctrl_c()),
         BusyKeyOutcome::Redraw
     );
     assert!(
-        app.hard_quit_requested,
+        app.session_ui.hard_quit_requested,
         "zweiter Ctrl+C-Druck binnen des Fensters muss hart beenden"
     );
     Ok(())
@@ -1423,12 +1480,15 @@ fn double_ctrl_c_during_busy_quits_like_idle() -> TestResult {
 fn ctrl_c_during_busy_keeps_queued_input_for_delivery() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.deferred_input.push_back(TuiEvent::Key(KeyEvent::new(
-        KeyCode::Char('x'),
-        KeyModifiers::NONE,
-    )));
-    app.pending_turns
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui
+        .deferred_input
+        .push_back(TuiEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+    app.turn_ui
+        .pending_turns
         .push_back("noch nicht gesendet".to_owned());
     let ctrl_c = TuiEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
@@ -1439,13 +1499,13 @@ fn ctrl_c_during_busy_keeps_queued_input_for_delivery() -> TestResult {
         "Ctrl+C muss den laufenden Turn abbrechen"
     );
     assert_eq!(
-        app.pending_turns.front().map(String::as_str),
+        app.turn_ui.pending_turns.front().map(String::as_str),
         Some("noch nicht gesendet"),
         "abgeschickte Nachrichten müssen nach dem Abbruch ausgeliefert werden"
     );
-    assert_eq!(app.deferred_input.len(), 1);
+    assert_eq!(app.turn_ui.deferred_input.len(), 1);
     assert!(
-        app.queue_kept_at.is_some(),
+        app.turn_ui.queue_kept_at.is_some(),
         "eine nicht-leere Warteschlange muss den Statuszeilen-Hinweis setzen"
     );
     Ok(())
@@ -1457,9 +1517,11 @@ fn ctrl_c_during_busy_keeps_queued_input_for_delivery() -> TestResult {
 fn esc_during_busy_interrupts_and_keeps_queue_without_quit_arm() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.pending_turns.push_back("gleich danach".to_owned());
-    app.input.insert_str("angefangen");
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui
+        .pending_turns
+        .push_back("gleich danach".to_owned());
+    app.interaction.input.insert_str("angefangen");
     let esc = TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
     assert_eq!(handle_busy_event(&mut app, esc), BusyKeyOutcome::Redraw);
@@ -1469,16 +1531,16 @@ fn esc_during_busy_interrupts_and_keeps_queue_without_quit_arm() -> TestResult {
         "Esc muss den laufenden Turn abbrechen"
     );
     assert_eq!(
-        app.pending_turns.front().map(String::as_str),
+        app.turn_ui.pending_turns.front().map(String::as_str),
         Some("gleich danach")
     );
-    assert!(app.queue_kept_at.is_some());
+    assert!(app.turn_ui.queue_kept_at.is_some());
     assert_eq!(app.input(), "angefangen", "Composer-Text bleibt stehen");
     assert!(
-        app.pending_quit.is_none(),
+        app.session_ui.pending_quit.is_none(),
         "Esc darf nie das Beenden scharfstellen"
     );
-    assert!(!app.hard_quit_requested);
+    assert!(!app.session_ui.hard_quit_requested);
     Ok(())
 }
 
@@ -1488,15 +1550,15 @@ fn esc_during_busy_interrupts_and_keeps_queue_without_quit_arm() -> TestResult {
 #[test]
 fn ctrl_c_during_busy_with_empty_queues_does_not_arm_queue_cleared_hint() -> TestResult {
     let mut app = test_chat_app()?;
-    app.active_cancel = Some(CancelToken::new());
-    assert!(app.deferred_input.is_empty());
-    assert!(app.pending_turns.is_empty());
+    app.turn_ui.active_cancel = Some(CancelToken::new());
+    assert!(app.turn_ui.deferred_input.is_empty());
+    assert!(app.turn_ui.pending_turns.is_empty());
     let ctrl_c = TuiEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
     assert_eq!(handle_busy_event(&mut app, ctrl_c), BusyKeyOutcome::Redraw);
 
     assert!(
-        app.queue_kept_at.is_none(),
+        app.turn_ui.queue_kept_at.is_none(),
         "ohne eingereihte Eingaben gibt es nichts zu verwerfen"
     );
     Ok(())
@@ -1509,8 +1571,8 @@ fn ctrl_c_during_busy_with_empty_queues_does_not_arm_queue_cleared_hint() -> Tes
 #[test]
 fn ctrl_c_during_busy_after_window_expiry_does_not_hard_quit() -> TestResult {
     let mut app = test_chat_app()?;
-    app.active_cancel = Some(CancelToken::new());
-    app.pending_quit = Some(QuitArm {
+    app.turn_ui.active_cancel = Some(CancelToken::new());
+    app.session_ui.pending_quit = Some(QuitArm {
         label: "Ctrl+C",
         at: Instant::now() - QUIT_HINT_WINDOW - Duration::from_millis(1),
     });
@@ -1518,11 +1580,11 @@ fn ctrl_c_during_busy_after_window_expiry_does_not_hard_quit() -> TestResult {
 
     assert_eq!(handle_busy_event(&mut app, ctrl_c), BusyKeyOutcome::Redraw);
     assert!(
-        !app.hard_quit_requested,
+        !app.session_ui.hard_quit_requested,
         "ein abgelaufener Hinweis darf keinen harten Abbruch auslösen"
     );
     assert!(matches!(
-        app.pending_quit,
+        app.session_ui.pending_quit,
         Some(QuitArm {
             label: "Ctrl+C",
             ..
@@ -1536,7 +1598,7 @@ async fn provider_retry_countdown_replaces_thinking_in_active_viewport() -> Test
     let mut app = test_chat_app()?;
     app.language = harw_config::UiLanguage::English;
     let progress = ModelRetryProgress::default();
-    app.provider_retry = Some(progress.clone());
+    app.turn_ui.provider_retry = Some(progress.clone());
     let mut spinner = Spinner::new();
     spinner.start();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20))
@@ -1596,7 +1658,7 @@ fn armed_ctrl_c_hint_names_the_hard_kill_only_while_work_runs() -> TestResult {
     assert!(idle.contains("Ctrl+C again to quit"), "{idle}");
     assert!(!idle.contains("stop everything immediately"), "{idle}");
 
-    app.active_cancel = Some(CancelToken::new());
+    app.turn_ui.active_cancel = Some(CancelToken::new());
     let busy = screen(&app, Some("Ctrl+C"))?;
     assert!(
         busy.contains("Ctrl+C again: stop everything immediately"),
@@ -1614,16 +1676,18 @@ fn rendered_input_keeps_cursor_on_wrapped_text_and_long_input_visible() -> TestR
     let mut app = test_chat_app()?;
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 16))
         .map_err(ctx("test terminal"))?;
-    app.input.insert_str("one two three four five");
-    app.input.move_left();
+    app.interaction.input.insert_str("one two three four five");
+    app.interaction.input.move_left();
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
         .map_err(ctx("draw"))?;
     let position = terminal.get_cursor_position().map_err(ctx("cursor"))?;
     assert_eq!(terminal.backend().buffer()[position].symbol(), "e");
 
-    app.input.clear();
-    app.input.insert_str("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nlast");
+    app.interaction.input.clear();
+    app.interaction
+        .input
+        .insert_str("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nlast");
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
         .map_err(ctx("draw"))?;
@@ -1836,7 +1900,7 @@ fn test_push_user_and_assistant_cells_count() -> TestResult {
         "Zwei Zellen erwartet nach User + Assistant push"
     );
     // UserHistoryCell hat "> "-Präfix auf der ersten Zeile.
-    let user_lines = app.cells[0].display_lines(80, style::Theme::Dark);
+    let user_lines = app.conversation.cells[0].display_lines(80, style::Theme::Dark);
     assert!(
         !user_lines.is_empty(),
         "User-Zelle muss mindestens eine Zeile liefern"
@@ -1851,7 +1915,7 @@ fn test_push_user_and_assistant_cells_count() -> TestResult {
         "User-Zelle muss mit '> ' beginnen, war: {first_content:?}"
     );
     // AssistantHistoryCell liefert den Quelltext umbrochen.
-    let asst_lines = app.cells[1].display_lines(80, style::Theme::Dark);
+    let asst_lines = app.conversation.cells[1].display_lines(80, style::Theme::Dark);
     assert!(
         !asst_lines.is_empty(),
         "Assistant-Zelle muss mindestens eine Zeile liefern"
@@ -1866,11 +1930,11 @@ fn test_push_system_cell_plain_content() -> TestResult {
     app.push_line(Role::System, "Willkommen");
     assert_eq!(app.cells_len(), 1);
     assert_eq!(
-        app.cells[0].desired_height(200, style::Theme::Dark),
+        app.conversation.cells[0].desired_height(200, style::Theme::Dark),
         1,
         "Kurze System-Zeile muss height=1 haben"
     );
-    let lines = app.cells[0].display_lines(200, style::Theme::Dark);
+    let lines = app.conversation.cells[0].display_lines(200, style::Theme::Dark);
     let content: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(content, "Willkommen");
     Ok(())
@@ -1880,17 +1944,21 @@ fn test_push_system_cell_plain_content() -> TestResult {
 #[test]
 fn test_popup_opens_on_slash_prefix() -> TestResult {
     let mut app = test_chat_app()?;
-    assert!(app.command_popup.is_none(), "initial kein Popup");
+    assert!(
+        app.interaction.command_popup.is_none(),
+        "initial kein Popup"
+    );
 
-    app.input.insert_char('/');
+    app.interaction.input.insert_char('/');
     app.sync_popup();
 
     assert!(
-        app.command_popup.is_some(),
+        app.interaction.command_popup.is_some(),
         "nach '/' muss Popup geöffnet sein"
     );
     assert!(
-        !app.command_popup
+        !app.interaction
+            .command_popup
             .as_ref()
             .ok_or(TestError::Missing("command_popup"))?
             .is_empty(),
@@ -1904,15 +1972,15 @@ fn test_popup_opens_on_slash_prefix() -> TestResult {
 fn test_popup_closes_without_slash_prefix() -> TestResult {
     let mut app = test_chat_app()?;
 
-    app.input.insert_char('/');
+    app.interaction.input.insert_char('/');
     app.sync_popup();
-    assert!(app.command_popup.is_some());
+    assert!(app.interaction.command_popup.is_some());
 
-    app.input.backspace();
+    app.interaction.input.backspace();
     app.sync_popup();
 
     assert!(
-        app.command_popup.is_none(),
+        app.interaction.command_popup.is_none(),
         "nach Entfernen des '/' muss Popup geschlossen sein"
     );
     Ok(())
@@ -1939,16 +2007,19 @@ fn double_ctrl_d_quits_regardless_of_composer_or_popup_state() -> TestResult {
     // Leerzeichen hält das Popup dagegen offen und deckt denselben Fall
     // ab (nicht-leerer Composer + offenes Popup); die geprüfte Aussage
     // (doppeltes Ctrl-D beendet immer) bleibt unverändert.
-    app.input.insert_str("/status");
+    app.interaction.input.insert_str("/status");
     app.sync_popup();
-    assert!(app.command_popup.is_some(), "Vorbedingung: Popup ist offen");
+    assert!(
+        app.interaction.command_popup.is_some(),
+        "Vorbedingung: Popup ist offen"
+    );
 
     let (bus, mut receiver) = harw_event_channel();
     let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
 
     assert!(handle_key(&mut app, ctrl_d, &bus));
     assert!(matches!(
-        app.pending_quit,
+        app.session_ui.pending_quit,
         Some(QuitArm {
             label: "Ctrl+D",
             ..
@@ -1969,11 +2040,12 @@ fn double_ctrl_d_quits_regardless_of_composer_or_popup_state() -> TestResult {
 #[test]
 fn test_handle_key_enter_accepts_popup_selection_without_submit() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.clear();
-    app.input.insert_str("/co");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/co");
     app.sync_popup();
     assert_eq!(
-        app.command_popup
+        app.interaction
+            .command_popup
             .as_ref()
             .and_then(CommandPopup::selected_name),
         Some("compact"),
@@ -1990,7 +2062,7 @@ fn test_handle_key_enter_accepts_popup_selection_without_submit() -> TestResult 
     assert!(redraw, "Enter muss einen Redraw anfordern");
     assert_eq!(app.input(), "/compact ");
     assert!(
-        app.command_popup.is_none(),
+        app.interaction.command_popup.is_none(),
         "Auswahl muss das Popup schließen"
     );
     assert!(
@@ -2003,26 +2075,26 @@ fn test_handle_key_enter_accepts_popup_selection_without_submit() -> TestResult 
 #[test]
 fn busy_submit_is_queued_in_fifo_order() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("erste Nachricht");
+    app.interaction.input.insert_str("erste Nachricht");
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
-    app.input.insert_str("zweite Nachricht");
+    app.interaction.input.insert_str("zweite Nachricht");
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
 
     assert_eq!(
-        app.pending_turns.pop_front().as_deref(),
+        app.turn_ui.pending_turns.pop_front().as_deref(),
         Some("erste Nachricht")
     );
     assert_eq!(
-        app.pending_turns.pop_front().as_deref(),
+        app.turn_ui.pending_turns.pop_front().as_deref(),
         Some("zweite Nachricht")
     );
-    assert!(app.pending_turns.is_empty());
+    assert!(app.turn_ui.pending_turns.is_empty());
     Ok(())
 }
 
@@ -2031,30 +2103,33 @@ fn busy_submit_is_queued_in_fifo_order() -> TestResult {
 #[test]
 fn two_escapes_clear_the_input_box() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("nicht verlieren beim ersten Escape");
+    app.interaction
+        .input
+        .insert_str("nicht verlieren beim ersten Escape");
     let (bus, _receiver) = harw_event_channel();
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
 
     assert!(handle_key(&mut app, escape, &bus));
     assert_eq!(app.input(), "nicht verlieren beim ersten Escape");
-    assert!(app.escape_armed);
+    assert!(app.interaction.escape_armed);
 
     assert!(handle_key(&mut app, escape, &bus));
     assert!(app.input().is_empty());
-    assert!(!app.escape_armed);
+    assert!(!app.interaction.escape_armed);
     Ok(())
 }
 
 /// `KeyCode::Tab` bei offenem Popup akzeptiert die markierte Auswahl,
-/// setzt `app.input` auf `"/<name> "` und sendet dabei NICHTS über den
+/// setzt `app.interaction.input` auf `"/<name> "` und sendet dabei NICHTS über den
 /// Bus (kein Absenden, nur Autocomplete).
 #[test]
 fn test_handle_key_tab_accepts_popup_selection_without_submit() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.clear();
-    app.input.insert_str("/hel");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/hel");
     app.sync_popup();
     match app
+        .interaction
         .command_popup
         .as_ref()
         .and_then(CommandPopup::selected_name)
@@ -2079,7 +2154,7 @@ fn test_handle_key_tab_accepts_popup_selection_without_submit() -> TestResult {
         "Tab muss die Auswahl inkl. trailing Space übernehmen"
     );
     assert!(
-        app.command_popup.is_none(),
+        app.interaction.command_popup.is_none(),
         "Tab muss das Popup nach der Auswahl schließen"
     );
     match receiver.try_recv() {
@@ -2103,8 +2178,8 @@ fn test_handle_key_tab_accepts_popup_selection_without_submit() -> TestResult {
 #[test]
 fn test_handle_key_tab_extends_query_to_common_prefix_for_ambiguous_matches() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.clear();
-    app.input.insert_str("/mo");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/mo");
     app.sync_popup();
 
     let (bus, mut receiver) = harw_event_channel();
@@ -2124,7 +2199,7 @@ fn test_handle_key_tab_extends_query_to_common_prefix_for_ambiguous_matches() ->
         "Tab darf niemals den reinen Teilstring-Treffer /memory übernehmen"
     );
     assert!(
-        app.command_popup.is_some(),
+        app.interaction.command_popup.is_some(),
         "Popup muss offen bleiben, solange die Erweiterung mehrdeutig bleibt"
     );
     assert!(
@@ -2148,13 +2223,13 @@ fn test_handle_key_tab_extends_query_to_common_prefix_for_ambiguous_matches() ->
 #[test]
 fn test_sync_popup_closes_when_argument_has_whitespace() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.clear();
-    app.input.insert_str("/stop job-");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/stop job-");
 
     app.sync_popup();
 
     assert!(
-        app.command_popup.is_none(),
+        app.interaction.command_popup.is_none(),
         "Popup muss bei Whitespace nach '/' geschlossen sein"
     );
     Ok(())
@@ -2165,13 +2240,13 @@ fn test_sync_popup_closes_when_argument_has_whitespace() -> TestResult {
 #[test]
 fn test_sync_popup_stays_open_without_whitespace() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.clear();
-    app.input.insert_str("/mod");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/mod");
 
     app.sync_popup();
 
     assert!(
-        app.command_popup.is_some(),
+        app.interaction.command_popup.is_some(),
         "Popup muss ohne Whitespace nach '/' offen bleiben"
     );
     Ok(())
@@ -2291,6 +2366,7 @@ fn durable_history_hydrates_core_and_redacts_non_text_visible_content() -> TestR
 
     assert_eq!(session.history().len(), 6);
     let visible = app
+        .conversation
         .cells
         .iter()
         .flat_map(|cell| cell.display_lines(200, style::Theme::Dark))
@@ -2342,10 +2418,11 @@ fn resume_hydration_pairs_orphan_result_and_marks_open_call() -> TestResult {
     );
     let mut app = test_chat_app()?;
     // Test prüft die kompakte Darstellung; Default ist seit B8 `Activity`.
-    app.tool_verbosity = ToolVerbosity::Compact;
+    app.conversation.tool_verbosity = ToolVerbosity::Compact;
     install_loaded_history(&mut session, &mut app, history);
 
     let visible = app
+        .conversation
         .cells
         .iter()
         .flat_map(|cell| cell.display_lines(200, style::Theme::Dark))
@@ -2357,6 +2434,7 @@ fn resume_hydration_pairs_orphan_result_and_marks_open_call() -> TestResult {
     assert!(visible.contains("orphan result"));
     assert!(visible.contains("incomplete (resume interrupted)"));
     let tool_entries = app
+        .session_ui
         .export_entries
         .iter()
         .filter(|entry| {
@@ -2389,9 +2467,9 @@ fn resume_hydration_pairs_orphan_result_and_marks_open_call() -> TestResult {
 #[test]
 fn with_verbose_tools_sets_activity_default_and_verbose() -> TestResult {
     let app = test_chat_app()?.with_verbose_tools(false);
-    assert_eq!(app.tool_verbosity, ToolVerbosity::Activity);
+    assert_eq!(app.conversation.tool_verbosity, ToolVerbosity::Activity);
     let app = test_chat_app()?.with_verbose_tools(true);
-    assert_eq!(app.tool_verbosity, ToolVerbosity::Verbose);
+    assert_eq!(app.conversation.tool_verbosity, ToolVerbosity::Verbose);
     Ok(())
 }
 
@@ -2427,6 +2505,7 @@ fn resume_hydration_marks_failures_in_default_activity_view() -> TestResult {
     let mut app = test_chat_app()?.with_verbose_tools(false);
     install_loaded_history(&mut session, &mut app, history);
     let lines = app
+        .conversation
         .cells
         .iter()
         .flat_map(|cell| cell.display_lines(200, style::Theme::Dark))
@@ -2871,8 +2950,9 @@ async fn ctrl_c_with_open_approval_dialog_cancels_turn_and_still_rejects_dialog(
     let tool_cell: SharedToolCell = Arc::new(Mutex::new(ToolCell::started(&call)));
     let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.pending_turns
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui
+        .pending_turns
         .push_back("noch nicht gesendet".to_owned());
     let mut pending = Some(PendingApprovalPrompt {
         prompt,
@@ -2895,7 +2975,7 @@ async fn ctrl_c_with_open_approval_dialog_cancels_turn_and_still_rejects_dialog(
     );
     assert!(
         matches!(
-            app.pending_quit,
+            app.session_ui.pending_quit,
             Some(QuitArm {
                 label: "Ctrl+C",
                 ..
@@ -2904,14 +2984,14 @@ async fn ctrl_c_with_open_approval_dialog_cancels_turn_and_still_rejects_dialog(
         "Ctrl+C muss den zweistufigen Beenden-Hinweis scharfstellen"
     );
     assert_eq!(
-        app.pending_turns.front().map(String::as_str),
+        app.turn_ui.pending_turns.front().map(String::as_str),
         Some("noch nicht gesendet"),
         "abgeschickte Nachrichten bleiben für die Auslieferung nach dem Abbruch"
     );
-    assert!(app.queue_kept_at.is_some());
+    assert!(app.turn_ui.queue_kept_at.is_some());
     assert!(pending.is_none(), "die Frage muss konsumiert sein");
     assert!(dialog_shown_at.is_none());
-    assert!(app.pending_approval_dialog.is_none());
+    assert!(app.approval.pending_approval_dialog.is_none());
 
     // Bestehendes Ablehnen bleibt zusätzlich bestehen, wird nicht ersetzt.
     match handler.await_resolution(&request).await {
@@ -3092,7 +3172,8 @@ fn unknown_mode_names_never_change_the_session() -> TestResult {
 // ────────────────────────────────────────────────────────────────────
 
 fn rendered_cells(app: &ChatApp) -> String {
-    app.cells
+    app.conversation
+        .cells
         .iter()
         .flat_map(|cell| cell.display_lines(120, style::Theme::Dark))
         .flat_map(|line| line.spans)
@@ -3384,28 +3465,36 @@ fn tool_call_completion_leaves_the_call_entry_without_a_duration() -> TestResult
         }
     ));
 
-    let call_duration = app.export_entries.iter().find_map(|entry| match entry {
-        ExportEntry::ToolCall {
-            call_id: id,
-            duration_ms,
-            ..
-        } if *id == call_id.to_string() => Some(*duration_ms),
-        _ => None,
-    });
+    let call_duration = app
+        .session_ui
+        .export_entries
+        .iter()
+        .find_map(|entry| match entry {
+            ExportEntry::ToolCall {
+                call_id: id,
+                duration_ms,
+                ..
+            } if *id == call_id.to_string() => Some(*duration_ms),
+            _ => None,
+        });
     assert_eq!(
         call_duration,
         Some(None),
         "ToolCall-Eintrag muss existieren, aber ohne Dauer"
     );
 
-    let result_duration = app.export_entries.iter().find_map(|entry| match entry {
-        ExportEntry::ToolResult {
-            call_id: id,
-            duration_ms,
-            ..
-        } if *id == call_id.to_string() => Some(*duration_ms),
-        _ => None,
-    });
+    let result_duration = app
+        .session_ui
+        .export_entries
+        .iter()
+        .find_map(|entry| match entry {
+            ExportEntry::ToolResult {
+                call_id: id,
+                duration_ms,
+                ..
+            } if *id == call_id.to_string() => Some(*duration_ms),
+            _ => None,
+        });
     assert_eq!(
         result_duration,
         Some(Some(42)),
@@ -3449,29 +3538,37 @@ fn hydrated_tool_result_leaves_the_call_entry_without_a_duration() -> TestResult
     let mut app = test_chat_app()?;
     install_loaded_history(&mut session, &mut app, history);
 
-    let call_entry = app.export_entries.iter().find_map(|entry| match entry {
-        ExportEntry::ToolCall {
-            call_id: id,
-            duration_ms,
-            trust,
-            ..
-        } if *id == call_id.to_string() => Some((*duration_ms, trust.clone())),
-        _ => None,
-    });
+    let call_entry = app
+        .session_ui
+        .export_entries
+        .iter()
+        .find_map(|entry| match entry {
+            ExportEntry::ToolCall {
+                call_id: id,
+                duration_ms,
+                trust,
+                ..
+            } if *id == call_id.to_string() => Some((*duration_ms, trust.clone())),
+            _ => None,
+        });
     assert_eq!(
         call_entry,
         Some((None, Some(export_trust(ResultTrust::Runtime)))),
         "ToolCall-Eintrag: keine Dauer, aber nachgetragenes Vertrauen"
     );
 
-    let result_duration = app.export_entries.iter().find_map(|entry| match entry {
-        ExportEntry::ToolResult {
-            call_id: id,
-            duration_ms,
-            ..
-        } if *id == call_id.to_string() => Some(*duration_ms),
-        _ => None,
-    });
+    let result_duration = app
+        .session_ui
+        .export_entries
+        .iter()
+        .find_map(|entry| match entry {
+            ExportEntry::ToolResult {
+                call_id: id,
+                duration_ms,
+                ..
+            } if *id == call_id.to_string() => Some(*duration_ms),
+            _ => None,
+        });
     assert_eq!(result_duration, Some(Some(17)));
     Ok(())
 }
@@ -3627,7 +3724,7 @@ fn open_model_switch_picker_without_config_pushes_system_line_not_overlay() -> T
     ] {
         let mut app = test_chat_app()?;
         app.open_model_switch_picker(target);
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
     }
     Ok(())
 }
@@ -3667,7 +3764,7 @@ fn model_switch_accept_emits_the_command_line_for_each_target() -> TestResult {
         let mut app = test_chat_app()?;
         let picker = ModelSwitchPicker::new(target, providers.clone(), models.clone(), None, None)
             .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
-        app.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
+        app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
 
         let (bus, mut receiver) = harw_event_channel();
         // Erster Enter wählt (bzw. bestätigt) den einzigen Provider und
@@ -3679,7 +3776,7 @@ fn model_switch_accept_emits_the_command_line_for_each_target() -> TestResult {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &bus,
         );
-        if app.overlay.is_some() {
+        if app.session_ui.overlay.is_some() {
             handle_key(
                 &mut app,
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -3688,7 +3785,7 @@ fn model_switch_accept_emits_the_command_line_for_each_target() -> TestResult {
         }
 
         assert!(
-            app.overlay.is_none(),
+            app.session_ui.overlay.is_none(),
             "Overlay muss nach Accept geschlossen sein"
         );
         match receiver.try_recv() {
@@ -3724,14 +3821,14 @@ fn model_switch_accept_for_role_target_emits_models_set() -> TestResult {
     let picker = ModelSwitchPicker::new(target, providers, models, None, None)
         .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
     let mut app = test_chat_app()?;
-    app.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
+    app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
     let (bus, mut receiver) = harw_event_channel();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     handle_key(&mut app, enter, &bus);
-    if app.overlay.is_some() {
+    if app.session_ui.overlay.is_some() {
         handle_key(&mut app, enter, &bus);
     }
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     match receiver.try_recv() {
         Ok(HarwEvent::Command(command)) => {
             assert_eq!(command, expected);
@@ -3757,13 +3854,13 @@ fn local_intercept_opens_views_and_toggles_workbench() -> TestResult {
 
     let help = local_intercept_for(&app, "/help").ok_or(TestError::Missing("help"))?;
     assert!(apply_local_intercept(&mut app, help, &bus).is_none());
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
 
-    app.overlay = None;
+    app.session_ui.overlay = None;
     let workbench =
         local_intercept_for(&app, "/workbench").ok_or(TestError::Missing("workbench"))?;
     assert!(apply_local_intercept(&mut app, workbench, &bus).is_none());
-    assert!(app.panels.workbench_visible);
+    assert!(app.monitoring.panels.workbench_visible);
     assert!(app.workbench_needs_refresh());
 
     // Befehle mit Argumenten bleiben beim regulären Dispatch.
@@ -3807,6 +3904,7 @@ fn local_intercept_rewrites_notes_and_routes_mentions_to_chat() -> TestResult {
         .ok_or(TestError::Missing("mention"))?;
     assert!(apply_local_intercept(&mut app, mention, &bus).is_none());
     let queued = app
+        .turn_ui
         .pending_turns
         .pop_front()
         .ok_or(TestError::Missing("chat turn"))?;
@@ -3823,18 +3921,18 @@ fn local_clear_and_verbose_change_display_state() -> TestResult {
     let (bus, _receiver) = harw_event_channel();
     app.push_line(Role::User, "hallo");
     app.push_line(Role::Assistant, "welt");
-    let exported = app.export_entries.len();
+    let exported = app.session_ui.export_entries.len();
 
     let clear = local_intercept_for(&app, "/clear").ok_or(TestError::Missing("clear"))?;
     apply_local_intercept(&mut app, clear, &bus);
     // Nur die Hinweiszeile bleibt; der Export-Verlauf ist unverändert.
     assert_eq!(app.cells_len(), 1);
-    assert_eq!(app.export_entries.len(), exported);
+    assert_eq!(app.session_ui.export_entries.len(), exported);
 
-    let before = app.tool_verbosity;
+    let before = app.conversation.tool_verbosity;
     let verbose = local_intercept_for(&app, "/verbose").ok_or(TestError::Missing("verbose"))?;
     apply_local_intercept(&mut app, verbose, &bus);
-    assert_ne!(app.tool_verbosity, before);
+    assert_ne!(app.conversation.tool_verbosity, before);
     Ok(())
 }
 
@@ -3844,15 +3942,24 @@ fn local_clear_and_verbose_change_display_state() -> TestResult {
 fn verbose_toggle_cycles_activity_to_verbose_and_back() -> TestResult {
     let mut app = test_chat_app()?;
     let (bus, _receiver) = harw_event_channel();
-    assert!(matches!(app.tool_verbosity, ToolVerbosity::Activity));
+    assert!(matches!(
+        app.conversation.tool_verbosity,
+        ToolVerbosity::Activity
+    ));
 
     let first = local_intercept_for(&app, "/verbose").ok_or(TestError::Missing("verbose"))?;
     apply_local_intercept(&mut app, first, &bus);
-    assert!(matches!(app.tool_verbosity, ToolVerbosity::Verbose));
+    assert!(matches!(
+        app.conversation.tool_verbosity,
+        ToolVerbosity::Verbose
+    ));
 
     let second = local_intercept_for(&app, "/verbose").ok_or(TestError::Missing("verbose"))?;
     apply_local_intercept(&mut app, second, &bus);
-    assert!(matches!(app.tool_verbosity, ToolVerbosity::Activity));
+    assert!(matches!(
+        app.conversation.tool_verbosity,
+        ToolVerbosity::Activity
+    ));
     Ok(())
 }
 
@@ -3868,11 +3975,15 @@ async fn view_hotkey_opens_kanban_and_fetch_does_not_touch_chat() -> TestResult 
         KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
         &bus
     ));
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
-    assert!(app.pending_fetches.contains(&DataFetch::Overlay {
-        command: crate::kanban_board::REFRESH_COMMAND.to_owned(),
-        generation: app.overlay_generation,
-    }));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
+    assert!(
+        app.session_ui
+            .pending_fetches
+            .contains(&DataFetch::Overlay {
+                command: crate::kanban_board::REFRESH_COMMAND.to_owned(),
+                generation: app.session_ui.overlay_generation,
+            })
+    );
 
     let cells = app.cells_len();
     assert!(process_pending_fetches(&mut app).await);
@@ -3881,7 +3992,7 @@ async fn view_hotkey_opens_kanban_and_fetch_does_not_touch_chat() -> TestResult 
         cells,
         "Datenabruf schreibt nie in den Chat"
     );
-    assert!(app.pending_fetches.is_empty());
+    assert!(app.session_ui.pending_fetches.is_empty());
     assert!(!process_pending_fetches(&mut app).await);
     Ok(())
 }
@@ -3902,20 +4013,20 @@ fn matrix_hotkey_and_live_events_queue_refresh() -> TestResult {
         serde_json::json!({"round": 1, "text": "x"}),
     );
     app.drain_agent_events();
-    assert!(app.pending_fetches.is_empty());
+    assert!(app.session_ui.pending_fetches.is_empty());
 
     assert!(handle_key(
         &mut app,
         KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE),
         &bus
     ));
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
     let fetch = DataFetch::Overlay {
         command: crate::matrix_view::REFRESH_COMMAND.to_owned(),
-        generation: app.overlay_generation,
+        generation: app.session_ui.overlay_generation,
     };
-    assert!(app.pending_fetches.contains(&fetch));
-    app.pending_fetches.clear();
+    assert!(app.session_ui.pending_fetches.contains(&fetch));
+    app.session_ui.pending_fetches.clear();
 
     hub.publish_matrix(
         app.session_id.clone(),
@@ -3923,14 +4034,14 @@ fn matrix_hotkey_and_live_events_queue_refresh() -> TestResult {
         serde_json::json!({"round": 2, "kind": "roll", "text": "Würfel"}),
     );
     assert!(app.drain_agent_events());
-    assert_eq!(app.pending_fetches, vec![fetch]);
+    assert_eq!(app.session_ui.pending_fetches, vec![fetch]);
 
     // Andere Ansichten erhalten das Ereignis, laden aber nicht nach.
     app.open_overlay_view(Box::new(KanbanBoard::new()));
-    app.pending_fetches.clear();
+    app.session_ui.pending_fetches.clear();
     hub.publish_matrix(app.session_id.clone(), "run-1", serde_json::json!({}));
     app.drain_agent_events();
-    assert!(app.pending_fetches.is_empty());
+    assert!(app.session_ui.pending_fetches.is_empty());
     Ok(())
 }
 
@@ -3943,11 +4054,11 @@ fn knowledge_events_mark_the_matching_panels_stale() -> TestResult {
     let hub = harw_core::AgentEventHub::default();
     app.attach_agent_events(&hub);
     app.open_overlay_view(Box::new(KanbanBoard::new()));
-    app.pending_fetches.clear();
+    app.session_ui.pending_fetches.clear();
 
     hub.publish_knowledge(app.session_id.clone(), "palace", None);
     assert!(!app.drain_agent_events());
-    assert!(app.pending_fetches.is_empty());
+    assert!(app.session_ui.pending_fetches.is_empty());
 
     hub.publish_knowledge(
         app.session_id.clone(),
@@ -3956,19 +4067,20 @@ fn knowledge_events_mark_the_matching_panels_stale() -> TestResult {
     );
     assert!(app.drain_agent_events());
     assert_eq!(
-        app.pending_fetches,
+        app.session_ui.pending_fetches,
         vec![DataFetch::Overlay {
             command: crate::kanban_board::REFRESH_COMMAND.to_owned(),
-            generation: app.overlay_generation,
+            generation: app.session_ui.overlay_generation,
         }]
     );
 
-    app.workbench
+    app.monitoring
+        .workbench
         .apply_data(&serde_json::json!({"scope": "session:s"}));
-    assert!(!app.workbench.is_stale());
+    assert!(!app.monitoring.workbench.is_stale());
     hub.publish_knowledge(app.session_id.clone(), "workbench", None);
     assert!(app.drain_agent_events());
-    assert!(app.workbench.is_stale());
+    assert!(app.monitoring.workbench.is_stale());
     Ok(())
 }
 
@@ -3977,20 +4089,20 @@ fn knowledge_events_mark_the_matching_panels_stale() -> TestResult {
 async fn stale_overlay_fetch_is_dropped_after_view_replaced() -> TestResult {
     let mut app = test_chat_app()?;
     app.open_overlay_view(Box::new(KanbanBoard::new()));
-    let stale_generation = app.overlay_generation;
+    let stale_generation = app.session_ui.overlay_generation;
     app.open_overlay_view(Box::new(HelpOverlay::new(
-        &app.command_registry,
-        &app.key_bindings,
+        &app.interaction.command_registry,
+        &app.interaction.key_bindings,
         HelpTab::Keys,
     )));
-    assert_ne!(stale_generation, app.overlay_generation);
-    assert!(app.pending_fetches.iter().all(|fetch| matches!(
+    assert_ne!(stale_generation, app.session_ui.overlay_generation);
+    assert!(app.session_ui.pending_fetches.iter().all(|fetch| matches!(
         fetch,
         DataFetch::Overlay { generation, .. } if *generation == stale_generation
     )));
     // Läuft ohne Wirkung auf die neue Ansicht durch.
     process_pending_fetches(&mut app).await;
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
     Ok(())
 }
 
@@ -4007,7 +4119,7 @@ fn overlay_outcomes_prefill_and_run() -> TestResult {
         OverlayOutcome::Run("/kanban show".to_owned()),
         &bus,
     );
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
     assert!(matches!(
         receiver.try_recv(),
         Ok(HarwEvent::Command(command)) if command == "/kanban show"
@@ -4018,7 +4130,7 @@ fn overlay_outcomes_prefill_and_run() -> TestResult {
         OverlayOutcome::Prefill("/kanban add ".to_owned()),
         &bus,
     );
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     assert_eq!(app.input(), "/kanban add ");
     Ok(())
 }
@@ -4028,25 +4140,27 @@ fn overlay_outcomes_prefill_and_run() -> TestResult {
 #[test]
 fn workbench_focus_keys_prefill_and_refresh() -> TestResult {
     let mut app = test_chat_app()?;
-    app.panels.workbench_visible = true;
-    app.panels.focus = crate::panes::PaneFocus::Workbench;
-    app.workbench.apply_error("noch nicht geladen".to_owned());
-    assert!(!app.workbench.is_stale());
+    app.monitoring.panels.workbench_visible = true;
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Workbench;
+    app.monitoring
+        .workbench
+        .apply_error("noch nicht geladen".to_owned());
+    assert!(!app.monitoring.workbench.is_stale());
 
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert_eq!(
         handle_panel_key(&mut app, key(KeyCode::Char('R'))),
         Some(true)
     );
-    assert!(app.workbench.is_stale());
-    assert!(app.pending_commands.is_empty());
+    assert!(app.monitoring.workbench.is_stale());
+    assert!(app.interaction.pending_commands.is_empty());
 
     assert_eq!(
         handle_panel_key(&mut app, key(KeyCode::Char('n'))),
         Some(true)
     );
     assert_eq!(app.input(), crate::workbench_pane::NOTE_PREFILL);
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
     Ok(())
 }
 
@@ -4056,17 +4170,20 @@ fn workbench_focus_keys_prefill_and_refresh() -> TestResult {
 #[test]
 fn subcommand_popup_after_complete_command() -> TestResult {
     let mut app = test_chat_app()?;
-    let Some(spec) = app.command_registry.find("model") else {
+    let Some(spec) = app.interaction.command_registry.find("model") else {
         return Ok(());
     };
     if spec.subcommands.is_empty() {
         return Ok(());
     }
 
-    app.input.insert_str("/model ");
+    app.interaction.input.insert_str("/model ");
     app.sync_popup();
     assert!(matches!(
-        app.command_popup.as_ref().map(CommandPopup::mode),
+        app.interaction
+            .command_popup
+            .as_ref()
+            .map(CommandPopup::mode),
         Some(PopupMode::Subcommand { .. })
     ));
     let (bus, mut receiver) = harw_event_channel();
@@ -4077,17 +4194,17 @@ fn subcommand_popup_after_complete_command() -> TestResult {
         Ok(HarwEvent::Command(command)) if command.trim() == "/model"
     ));
 
-    app.input.insert_str("/model sh");
+    app.interaction.input.insert_str("/model sh");
     app.sync_popup();
     assert!(handle_key(&mut app, enter, &bus));
     assert_eq!(app.input(), "/model show ");
     assert!(receiver.try_recv().is_err());
 
     // Argumente nach dem Unterkommando schließen das Popup.
-    app.input.clear();
-    app.input.insert_str("/model switch x");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("/model switch x");
     app.sync_popup();
-    assert!(app.command_popup.is_none());
+    assert!(app.interaction.command_popup.is_none());
     Ok(())
 }
 
@@ -4098,7 +4215,7 @@ fn subcommand_popup_after_complete_command() -> TestResult {
 #[test]
 fn idle_enter_keeps_rejected_line_in_composer_and_history() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("$nope");
+    app.interaction.input.insert_str("$nope");
     let (bus, mut receiver) = harw_event_channel();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
@@ -4118,8 +4235,8 @@ fn idle_enter_keeps_rejected_line_in_composer_and_history() -> TestResult {
     assert!(receiver.try_recv().is_err());
 
     // Up-Pfeil findet die abgelehnte Zeile trotzdem in der History.
-    app.input.clear();
-    assert!(app.input.history_back());
+    app.interaction.input.clear();
+    assert!(app.interaction.input.history_back());
     assert_eq!(app.input(), "$nope");
     Ok(())
 }
@@ -4138,7 +4255,7 @@ fn subcommand_query_is_empty_detects_bare_command_with_space() {
 fn busy_local_commands_run_locally_and_session_commands_are_deferred() -> TestResult {
     let local_app = || -> TestResult<ChatApp> {
         let mut app = test_chat_app()?;
-        app.command_registry = CommandRegistry::built_in()
+        app.interaction.command_registry = CommandRegistry::built_in()
             .map_err(ctx("built_in"))?
             .with_local_specs(crate::command_catalog::local_command_specs());
         Ok(app)
@@ -4153,20 +4270,20 @@ fn busy_local_commands_run_locally_and_session_commands_are_deferred() -> TestRe
         "/agent",
     ] {
         let mut app = local_app()?;
-        app.input.insert_str(raw);
+        app.interaction.input.insert_str(raw);
         assert_eq!(
             queue_busy_key(&mut app, enter),
             BusyKeyOutcome::Local,
             "{raw}"
         );
-        assert!(app.deferred_input.is_empty(), "{raw}");
-        assert!(app.busy_jobs.queued().is_empty(), "{raw}");
+        assert!(app.turn_ui.deferred_input.is_empty(), "{raw}");
+        assert!(app.turn_ui.busy_jobs.queued().is_empty(), "{raw}");
     }
     // `/whoami` schreibt seine Systemzeile sofort, `/help` öffnet das Overlay.
     let mut app = local_app()?;
-    app.input.insert_str("/help");
+    app.interaction.input.insert_str("/help");
     queue_busy_key(&mut app, enter);
-    assert!(app.overlay.is_some());
+    assert!(app.session_ui.overlay.is_some());
 
     for raw in [
         "/clear",
@@ -4177,25 +4294,26 @@ fn busy_local_commands_run_locally_and_session_commands_are_deferred() -> TestRe
         "/sessions",
     ] {
         let mut app = local_app()?;
-        app.input.insert_str(raw);
+        app.interaction.input.insert_str(raw);
         assert_eq!(
             queue_busy_key(&mut app, enter),
             BusyKeyOutcome::Redraw,
             "{raw}"
         );
         assert_eq!(
-            app.deferred_input.pop_front(),
+            app.turn_ui.deferred_input.pop_front(),
             Some(TuiEvent::Paste(raw.to_owned())),
             "{raw}"
         );
-        assert!(app.busy_jobs.queued().is_empty(), "{raw}");
+        assert!(app.turn_ui.busy_jobs.queued().is_empty(), "{raw}");
     }
     Ok(())
 }
 
 /// Klartext aller Verlaufszellen (Testhilfe).
 fn history_plain(app: &ChatApp) -> String {
-    app.cells
+    app.conversation
+        .cells
         .iter()
         .flat_map(|cell| cell.display_lines(200, style::Theme::Dark))
         .map(|line| {
@@ -4213,12 +4331,12 @@ fn history_plain(app: &ChatApp) -> String {
 #[test]
 fn busy_keys_reach_open_overlay_and_esc_closes_it_without_interrupt() -> TestResult {
     let mut app = test_chat_app()?;
-    app.command_registry = CommandRegistry::built_in()
+    app.interaction.command_registry = CommandRegistry::built_in()
         .map_err(ctx("built_in"))?
         .with_local_specs(crate::command_catalog::local_command_specs());
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.input.insert_str("/help");
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.interaction.input.insert_str("/help");
     assert_eq!(
         handle_busy_event(
             &mut app,
@@ -4226,25 +4344,25 @@ fn busy_keys_reach_open_overlay_and_esc_closes_it_without_interrupt() -> TestRes
         ),
         BusyKeyOutcome::Local
     );
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
 
     // Tippen landet im Overlay, nicht im Composer.
     handle_busy_event(
         &mut app,
         TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
     );
-    assert!(app.input.is_empty());
+    assert!(app.interaction.input.is_empty());
 
     handle_busy_event(
         &mut app,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
     );
-    assert!(app.overlay.is_none(), "Esc schließt das Overlay");
+    assert!(app.session_ui.overlay.is_none(), "Esc schließt das Overlay");
     assert!(
         !cancel.is_cancelled(),
         "Esc im Overlay unterbricht den Turn nicht"
     );
-    assert!(app.cancel_requested_at.is_none());
+    assert!(app.turn_ui.cancel_requested_at.is_none());
     Ok(())
 }
 
@@ -4253,18 +4371,18 @@ fn busy_keys_reach_open_overlay_and_esc_closes_it_without_interrupt() -> TestRes
 #[test]
 fn busy_alt_up_recalls_last_pending_turn() -> TestResult {
     let mut app = test_chat_app()?;
-    app.pending_turns.push_back("erste".to_owned());
-    app.pending_turns.push_back("zweite".to_owned());
+    app.turn_ui.pending_turns.push_back("erste".to_owned());
+    app.turn_ui.pending_turns.push_back("zweite".to_owned());
     let alt_up = TuiEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert_eq!(
         handle_busy_event(&mut app, alt_up.clone()),
         BusyKeyOutcome::Redraw
     );
-    assert_eq!(app.input.submission_text(), "zweite");
-    assert_eq!(app.pending_turns.len(), 1);
+    assert_eq!(app.interaction.input.submission_text(), "zweite");
+    assert_eq!(app.turn_ui.pending_turns.len(), 1);
     // Mit Text im Composer holt Alt+↑ nichts zurück.
     handle_busy_event(&mut app, alt_up);
-    assert_eq!(app.pending_turns.len(), 1);
+    assert_eq!(app.turn_ui.pending_turns.len(), 1);
     Ok(())
 }
 
@@ -4277,7 +4395,7 @@ fn ops_chat_app() -> TestResult<ChatApp> {
         .flat_map(|op| CommandAdapter::from_operation(Arc::clone(op)))
         .collect();
     let mut app = ChatApp::new(adapters, test_sandbox()?, SessionId::new());
-    app.busy_jobs.enable_dispatch_without_runtime();
+    app.turn_ui.busy_jobs.enable_dispatch_without_runtime();
     Ok(app)
 }
 
@@ -4286,9 +4404,10 @@ fn settings_refresh_updates_consumers_without_changing_history_or_draft() -> Tes
     let mut app = ops_chat_app()?.with_hidden_commands(vec!["model".to_owned()]);
     app.push_line(Role::User, "Deutsch 日本語 नमस्ते /model".to_owned());
     let original_history = history_plain(&app);
-    app.input.insert_str("/settings");
+    app.interaction.input.insert_str("/settings");
     app.sync_command_popup();
     let selected = app
+        .interaction
         .command_popup
         .as_ref()
         .and_then(CommandPopup::selected_name)
@@ -4304,20 +4423,28 @@ fn settings_refresh_updates_consumers_without_changing_history_or_draft() -> Tes
     app.apply_display_preferences(&tui);
     assert_eq!(app.language, harw_config::UiLanguage::Japanese);
     assert_eq!(app.theme, style::Theme::Light);
-    assert_eq!(app.reasoning_mode, ReasoningDisplayMode::Hidden);
-    assert_eq!(app.child_stream.mode().as_str(), "none");
-    assert_eq!(app.status_expiry, harw_config::StatusExpiryMode::Hide);
-    assert_eq!(app.input.submission_text(), "/settings");
-    assert_eq!(history_plain(&app), original_history);
-    assert!(app.command_registry.find("model").is_none());
     assert_eq!(
-        app.command_registry
+        app.conversation.reasoning_mode,
+        ReasoningDisplayMode::Hidden
+    );
+    assert_eq!(app.conversation.child_stream.mode().as_str(), "none");
+    assert_eq!(
+        app.monitoring.status_expiry,
+        harw_config::StatusExpiryMode::Hide
+    );
+    assert_eq!(app.interaction.input.submission_text(), "/settings");
+    assert_eq!(history_plain(&app), original_history);
+    assert!(app.interaction.command_registry.find("model").is_none());
+    assert_eq!(
+        app.interaction
+            .command_registry
             .find("settings")
             .map(|spec| spec.summary.as_str()),
         Some("設定")
     );
     assert_eq!(
-        app.command_popup
+        app.interaction
+            .command_popup
             .as_ref()
             .and_then(CommandPopup::selected_name),
         selected.as_deref()
@@ -4430,9 +4557,9 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
         complete(app, busy, raw, Ok(committed));
         process_pending_fetches(app).await;
         assert_eq!(app.theme, style::Theme::Light);
-        assert!(matches!(app.overlay, Some(Overlay::View(_))));
+        assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
         // Feedback is pinned even when navigating into the last enum editor.
-        if let Some(Overlay::View(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::View(view)) = app.session_ui.overlay.as_mut() {
             for _ in 0..4 {
                 view.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             }
@@ -4484,7 +4611,7 @@ async fn settings_changes_preserve_unrelated_session_stream_override() -> TestRe
                 language,
             },
         );
-        assert_eq!(app.child_stream.mode().as_str(), "all");
+        assert_eq!(app.conversation.child_stream.mode().as_str(), "all");
     }
     assert_eq!(app.language, harw_config::UiLanguage::French);
     assert_eq!(app.theme, style::Theme::Light);
@@ -4502,7 +4629,7 @@ async fn settings_changes_preserve_unrelated_session_stream_override() -> TestRe
             language: app.language,
         },
     );
-    assert_eq!(app.child_stream.mode().as_str(), "all");
+    assert_eq!(app.conversation.child_stream.mode().as_str(), "all");
     Ok(())
 }
 
@@ -4513,7 +4640,7 @@ async fn settings_busy_failures_use_captured_locale_and_typed_success() -> TestR
         operation.fail = true;
         let adapters = CommandAdapter::from_operation(Arc::new(operation));
         let mut app = ChatApp::new(adapters, test_sandbox()?, SessionId::new());
-        app.busy_jobs.enable_dispatch_without_runtime();
+        app.turn_ui.busy_jobs.enable_dispatch_without_runtime();
         Ok(app)
     };
     let mut japanese = failing_app(Duration::from_millis(60))?;
@@ -4521,7 +4648,7 @@ async fn settings_busy_failures_use_captured_locale_and_typed_success() -> TestR
     japanese.language = harw_config::UiLanguage::Japanese;
     french.language = harw_config::UiLanguage::French;
     for app in [&mut japanese, &mut french] {
-        app.busy_jobs.queue(BusyCommand {
+        app.turn_ui.busy_jobs.queue(BusyCommand {
             raw: "/slow".to_owned(),
             class: BusyAvailability::Staged,
         });
@@ -4556,11 +4683,11 @@ fn settings_open_busy_and_delegation_preserves_fixed_model_rules() -> TestResult
     let mut app = fixture
         .app
         .with_hidden_commands(vec!["model".to_owned(), "models".to_owned()]);
-    app.active_cancel = Some(CancelToken::new());
-    app.input.insert_str("/settings");
+    app.turn_ui.active_cancel = Some(CancelToken::new());
+    app.interaction.input.insert_str("/settings");
     let enter = TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(handle_busy_event(&mut app, enter), BusyKeyOutcome::Local);
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
     assert!(matches!(
         local_intercept_for(&app, "/model"),
         Some(LocalIntercept::System(_))
@@ -4591,20 +4718,20 @@ async fn busy_uia_controls_keep_next_session_timing_and_payloads() -> TestResult
         });
         let mut app = fixture.app;
         app.language = language;
-        app.active_cancel = Some(CancelToken::new());
+        app.turn_ui.active_cancel = Some(CancelToken::new());
         let before = app.session_controller.snapshot();
         for raw in [
             "/uia-effort high",
             "/uia-worker-model switch claude-mythos-preview",
         ] {
-            app.input.insert_str(raw);
+            app.interaction.input.insert_str(raw);
             assert_eq!(
                 queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                 BusyKeyOutcome::Dispatch(BusyAvailability::Staged)
             );
-            assert!(app.deferred_input.is_empty());
+            assert!(app.turn_ui.deferred_input.is_empty());
             start_busy_work(&mut app);
-            let done = tokio::time::timeout(Duration::from_secs(5), app.busy_jobs.recv())
+            let done = tokio::time::timeout(Duration::from_secs(5), app.turn_ui.busy_jobs.recv())
                 .await
                 .map_err(ctx("busy control completion"))?
                 .ok_or(TestError::Missing("busy control result"))?;
@@ -4701,23 +4828,27 @@ async fn busy_picker_accept_stages_controller_without_touching_session() -> Test
     .with_spawn_context(test_spawn_context(&sandbox))
     .with_turn_event_sink(turn_event_tx);
     let mut app = ops_chat_app()?;
-    app.active_cancel = Some(CancelToken::new());
+    app.turn_ui.active_cancel = Some(CancelToken::new());
 
-    app.input.insert_str("/effort");
+    app.interaction.input.insert_str("/effort");
     let enter = TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
         handle_busy_event(&mut app, enter.clone()),
         BusyKeyOutcome::Local
     );
-    assert!(matches!(app.overlay, Some(Overlay::EffortChoice { .. })));
+    assert!(matches!(
+        app.session_ui.overlay,
+        Some(Overlay::EffortChoice { .. })
+    ));
 
     assert_eq!(
         handle_busy_event(&mut app, enter),
         BusyKeyOutcome::Dispatch(BusyAvailability::Staged)
     );
-    assert!(app.overlay.is_none());
-    assert!(app.deferred_input.is_empty());
+    assert!(app.session_ui.overlay.is_none());
+    assert!(app.turn_ui.deferred_input.is_empty());
     let queued = app
+        .turn_ui
         .busy_jobs
         .queued()
         .front()
@@ -4726,7 +4857,7 @@ async fn busy_picker_accept_stages_controller_without_touching_session() -> Test
     assert!(queued.raw.starts_with("/effort "), "{queued:?}");
 
     start_busy_work(&mut app);
-    let done = tokio::time::timeout(Duration::from_secs(5), app.busy_jobs.recv())
+    let done = tokio::time::timeout(Duration::from_secs(5), app.turn_ui.busy_jobs.recv())
         .await
         .map_err(ctx("Busy-Ergebnis"))?
         .ok_or(TestError::Missing("Busy-Ergebnis"))?;
@@ -4796,7 +4927,7 @@ impl harw_operations::Operation for SlowOperation {
 fn slow_chat_app(delay: Duration) -> TestResult<ChatApp> {
     let adapters = CommandAdapter::from_operation(Arc::new(SlowOperation::new(delay)));
     let mut app = ChatApp::new(adapters, test_sandbox()?, SessionId::new());
-    app.busy_jobs.enable_dispatch_without_runtime();
+    app.turn_ui.busy_jobs.enable_dispatch_without_runtime();
     Ok(app)
 }
 
@@ -4806,7 +4937,7 @@ fn slow_chat_app(delay: Duration) -> TestResult<ChatApp> {
 #[tokio::test]
 async fn slow_immediate_command_does_not_stop_turn_events() -> TestResult {
     let mut app = slow_chat_app(Duration::from_millis(400))?;
-    app.input.insert_str("/slow");
+    app.interaction.input.insert_str("/slow");
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Dispatch(BusyAvailability::Immediate)
@@ -4814,7 +4945,7 @@ async fn slow_immediate_command_does_not_stop_turn_events() -> TestResult {
     let started = Instant::now();
     start_busy_work(&mut app);
     assert!(started.elapsed() < Duration::from_millis(200));
-    assert_eq!(app.busy_jobs.running(), 1);
+    assert_eq!(app.turn_ui.busy_jobs.running(), 1);
 
     let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
     tokio::spawn(async move {
@@ -4823,19 +4954,19 @@ async fn slow_immediate_command_does_not_stop_turn_events() -> TestResult {
     });
     tokio::select! {
         event = turn_rx.recv() => assert_eq!(event, Some(7)),
-        _ = app.busy_jobs.recv() => {
+        _ = app.turn_ui.busy_jobs.recv() => {
             return Err(TestError::Unexpected(
                 "der langsame Befehl darf das Turn-Ereignis nicht überholen".to_owned(),
             ));
         }
     }
 
-    let done = tokio::time::timeout(Duration::from_secs(5), app.busy_jobs.recv())
+    let done = tokio::time::timeout(Duration::from_secs(5), app.turn_ui.busy_jobs.recv())
         .await
         .map_err(ctx("Busy-Ergebnis"))?
         .ok_or(TestError::Missing("Busy-Ergebnis"))?;
     apply_busy_job_done(&mut app, done);
-    assert_eq!(app.busy_jobs.running(), 0);
+    assert_eq!(app.turn_ui.busy_jobs.running(), 0);
     let history = history_plain(&app);
     assert!(history.contains("/slow (during turn)"), "{history}");
     assert!(history.contains("langsam fertig"), "{history}");
@@ -4847,13 +4978,13 @@ async fn slow_immediate_command_does_not_stop_turn_events() -> TestResult {
 #[tokio::test]
 async fn busy_command_timeout_is_reported() -> TestResult {
     let mut app = slow_chat_app(Duration::from_secs(5))?;
-    app.busy_jobs.set_timeout(Duration::from_millis(50));
-    app.busy_jobs.queue(BusyCommand {
+    app.turn_ui.busy_jobs.set_timeout(Duration::from_millis(50));
+    app.turn_ui.busy_jobs.queue(BusyCommand {
         raw: "/slow".to_owned(),
         class: BusyAvailability::Immediate,
     });
     start_busy_work(&mut app);
-    let done = tokio::time::timeout(Duration::from_secs(5), app.busy_jobs.recv())
+    let done = tokio::time::timeout(Duration::from_secs(5), app.turn_ui.busy_jobs.recv())
         .await
         .map_err(ctx("Busy-Ergebnis"))?
         .ok_or(TestError::Missing("Busy-Ergebnis"))?;
@@ -4869,17 +5000,23 @@ async fn busy_command_timeout_is_reported() -> TestResult {
 fn ctrl_l_requests_a_full_redraw() -> TestResult {
     let mut app = test_chat_app()?;
     let (bus, _receiver) = harw_event_channel();
-    assert!(!app.full_redraw.get());
+    assert!(!app.viewport.full_redraw.get());
     let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
     assert!(handle_key(&mut app, ctrl_l, &bus));
-    assert!(app.full_redraw.take(), "idle Ctrl+L marks a full redraw");
-    assert!(!app.full_redraw.get(), "the mark is consumed once");
+    assert!(
+        app.viewport.full_redraw.take(),
+        "idle Ctrl+L marks a full redraw"
+    );
+    assert!(!app.viewport.full_redraw.get(), "the mark is consumed once");
 
     assert!(matches!(
         handle_busy_event(&mut app, TuiEvent::Key(ctrl_l)),
         BusyKeyOutcome::Redraw
     ));
-    assert!(app.full_redraw.get(), "busy Ctrl+L marks a full redraw too");
+    assert!(
+        app.viewport.full_redraw.get(),
+        "busy Ctrl+L marks a full redraw too"
+    );
     Ok(())
 }
 
@@ -5083,15 +5220,17 @@ fn dod_mark_is_hidden_when_dod_is_not_installed() -> TestResult {
     let mut not_installed = crate::dod_view::tests::status_fixture(4, true);
     not_installed["installed"] = serde_json::json!(false);
     not_installed["attention"] = serde_json::Value::Null;
-    app.dod_mark.apply(&ok(not_installed));
-    assert_eq!(app.dod_mark.visible(), None);
+    app.monitoring.dod_mark.apply(&ok(not_installed));
+    assert_eq!(app.monitoring.dod_mark.visible(), None);
     assert!(!draw(&app)?.contains('⛨'));
-    app.dod_mark
+    app.monitoring
+        .dod_mark
         .apply(&Err("Unbekannter Command: /dod".to_owned()));
     assert!(!draw(&app)?.contains('⛨'));
 
     assert!(
-        app.dod_mark
+        app.monitoring
+            .dod_mark
             .apply(&ok(crate::dod_view::tests::status_fixture(4, true)))
     );
     let shown = draw(&app)?;
@@ -5110,9 +5249,10 @@ async fn dod_view_command_opens_the_overlay_and_renders_fixture_data() -> TestRe
         local_intercept_for(&app, "/dod view").ok_or(TestError::Missing("dod view"))?;
     assert!(local_intercept_for(&app, "/dod status").is_none());
     apply_local_intercept(&mut app, intercepted, &bus);
-    assert!(matches!(app.overlay, Some(Overlay::View(_))));
-    let generation = app.overlay_generation;
+    assert!(matches!(app.session_ui.overlay, Some(Overlay::View(_))));
+    let generation = app.session_ui.overlay_generation;
     let queued: Vec<String> = app
+        .session_ui
         .pending_fetches
         .iter()
         .filter_map(|fetch| match fetch {
@@ -5151,7 +5291,7 @@ async fn dod_view_command_opens_the_overlay_and_renders_fixture_data() -> TestRe
         cells,
         "Datenabruf schreibt nie in den Chat"
     );
-    let Some(Overlay::View(view)) = app.overlay.as_ref() else {
+    let Some(Overlay::View(view)) = app.session_ui.overlay.as_ref() else {
         return Err(TestError::Missing("dod overlay"));
     };
     let area = Rect::new(0, 0, 110, 40);
@@ -5179,12 +5319,12 @@ async fn dod_view_command_opens_the_overlay_and_renders_fixture_data() -> TestRe
 #[test]
 fn narrow_status_line_moves_marks_to_their_own_row() -> TestResult {
     let mut app = test_chat_app()?;
-    app.active_mode = InteractionMode::Plan;
+    app.session_ui.active_mode = InteractionMode::Plan;
     assert_eq!(status_rows_for(&app, app.theme, 50), 2);
     assert_eq!(status_rows_for(&app, app.theme, 120), 1);
-    app.active_mode = InteractionMode::Chat;
+    app.session_ui.active_mode = InteractionMode::Chat;
     assert_eq!(status_rows_for(&app, app.theme, 50), 1);
-    app.active_mode = InteractionMode::Plan;
+    app.session_ui.active_mode = InteractionMode::Plan;
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 30))
         .map_err(ctx("test terminal"))?;
@@ -5235,7 +5375,8 @@ fn queue_block_renders_until_delivery() -> TestResult {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    app.pending_turns
+    app.turn_ui
+        .pending_turns
         .push_back("bitte danach prüfen".to_owned());
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
@@ -5248,7 +5389,7 @@ fn queue_block_renders_until_delivery() -> TestResult {
     assert!(with_queue.contains("bitte danach prüfen"), "{with_queue}");
 
     // Auslieferung an der Turn-Grenze (`run_loop` nimmt sie aus der FIFO).
-    let delivered = app.pending_turns.pop_front();
+    let delivered = app.turn_ui.pending_turns.pop_front();
     assert_eq!(delivered.as_deref(), Some("bitte danach prüfen"));
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
@@ -5286,7 +5427,7 @@ fn scrolled_up_history_stays_put_and_own_message_resumes_follow() -> TestResult 
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
         .map_err(ctx("draw"))?;
-    assert!(app.scroll.is_following());
+    assert!(app.viewport.scroll.is_following());
     assert!(screen(&terminal).contains("Zeile-59"));
 
     assert_eq!(
@@ -5317,12 +5458,12 @@ fn scrolled_up_history_stays_put_and_own_message_resumes_follow() -> TestResult 
     );
 
     // Eigene Nachricht während des Turns: ans Ende, wieder folgen.
-    app.input.insert_str("weiter");
+    app.interaction.input.insert_str("weiter");
     assert_eq!(
         queue_busy_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         BusyKeyOutcome::Redraw
     );
-    assert!(app.scroll.is_following());
+    assert!(app.viewport.scroll.is_following());
     terminal
         .draw(|frame| render_viewport(frame, &app, &Spinner::new(), None))
         .map_err(ctx("draw"))?;
@@ -5337,27 +5478,30 @@ fn scrolled_up_history_stays_put_and_own_message_resumes_follow() -> TestResult 
 #[test]
 fn end_keys_jump_to_bottom_while_scrolled_up() -> TestResult {
     let mut app = test_chat_app()?;
-    app.last_history_total_lines.set(100);
-    app.last_history_visible_rows.set(10);
+    app.viewport.last_history_total_lines.set(100);
+    app.viewport.last_history_visible_rows.set(10);
     let ctrl_end = KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL);
     let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
 
-    app.input.insert_str("halb getippt");
+    app.interaction.input.insert_str("halb getippt");
     assert!(
         !scroll_claims_key(&app, &ctrl_end),
         "am Ende bewegt Strg+Ende bei Text weiter den Composer-Cursor"
     );
-    app.scroll.scroll_up(5, 100, 10);
+    app.viewport.scroll.scroll_up(5, 100, 10);
     assert!(scroll_claims_key(&app, &ctrl_end));
     assert!(
         !scroll_claims_key(&app, &end),
         "Ende gehört bei Text dem Composer"
     );
 
-    app.input.clear();
+    app.interaction.input.clear();
     assert!(scroll_claims_key(&app, &end));
-    assert_eq!(app.scroll.handle_key(end, 100, 10), ScrollAction::Redraw);
-    assert!(app.scroll.is_following());
+    assert_eq!(
+        app.viewport.scroll.handle_key(end, 100, 10),
+        ScrollAction::Redraw
+    );
+    assert!(app.viewport.scroll.is_following());
     Ok(())
 }
 
@@ -5389,25 +5533,26 @@ fn mention_popup_opens_and_accept_replaces_token() -> TestResult {
     let role = KNOWN_ROLES
         .first()
         .ok_or(TestError::Missing("bekannte Rolle"))?;
-    app.input.insert_str("@");
+    app.interaction.input.insert_str("@");
     app.sync_popup();
     assert!(
-        app.mention_popup
+        app.interaction
+            .mention_popup
             .as_ref()
             .is_some_and(|popup| !popup.is_empty())
     );
 
-    app.input.clear();
-    app.input.insert_str("a @ex b");
-    app.input.move_left();
-    app.input.move_left();
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("a @ex b");
+    app.interaction.input.move_left();
+    app.interaction.input.move_left();
     app.accept_mention(role);
     assert_eq!(app.input(), format!("a @{role} b"));
-    assert_eq!(app.input.cursor(), format!("a @{role}").len());
-    assert!(app.mention_popup.is_none());
+    assert_eq!(app.interaction.input.cursor(), format!("a @{role}").len());
+    assert!(app.interaction.mention_popup.is_none());
 
-    app.input.clear();
-    app.input.insert_str("schau @src/ma");
+    app.interaction.input.clear();
+    app.interaction.input.insert_str("schau @src/ma");
     app.accept_mention("src/main.rs");
     assert_eq!(app.input(), "schau @src/main.rs ");
     Ok(())
@@ -5440,7 +5585,7 @@ fn model_switch_cancel_closes_overlay_without_emitting_a_command() -> TestResult
         .ok_or(TestError::Missing("providers fixture ist nicht leer"))?;
 
     let mut app = test_chat_app()?;
-    app.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
+    app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(picker)));
     let (bus, mut receiver) = harw_event_channel();
 
     handle_key(
@@ -5449,7 +5594,7 @@ fn model_switch_cancel_closes_overlay_without_emitting_a_command() -> TestResult
         &bus,
     );
 
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     assert!(matches!(
         receiver.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -5469,7 +5614,7 @@ fn open_effort_choice_lists_all_levels_with_reset_entry() -> TestResult {
         .map_err(ctx("set_reasoning_effort muss gelingen"))?;
 
     app.open_effort_choice(EffortTarget::Session);
-    match &app.overlay {
+    match &app.session_ui.overlay {
         Some(Overlay::EffortChoice { target, .. }) => {
             assert_eq!(*target, EffortTarget::Session);
         }
@@ -5482,7 +5627,7 @@ fn open_effort_choice_lists_all_levels_with_reset_entry() -> TestResult {
 
     app.open_effort_choice(EffortTarget::Uia);
     assert!(matches!(
-        app.overlay,
+        app.session_ui.overlay,
         Some(Overlay::EffortChoice {
             target: EffortTarget::Uia,
             ..
@@ -5515,7 +5660,7 @@ fn effort_choice_accept_emits_level_or_clear_per_target() -> TestResult {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &bus,
     );
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     match receiver.try_recv() {
         Ok(HarwEvent::Command(command)) => assert_eq!(command, "/effort medium"),
         other => {
@@ -5541,7 +5686,7 @@ fn effort_choice_accept_emits_level_or_clear_per_target() -> TestResult {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &bus,
     );
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     match receiver.try_recv() {
         Ok(HarwEvent::Command(command)) => assert_eq!(command, "/uia-effort clear"),
         other => {
@@ -5570,7 +5715,9 @@ fn background_child_cell_follows_hub_progress() -> TestResult {
         tokens: 0,
         status: SubAgentStatus::Running,
     }));
-    app.child_cells.insert(child.to_owned(), Arc::clone(&cell));
+    app.conversation
+        .child_cells
+        .insert(child.to_owned(), Arc::clone(&cell));
     assert!(!app.sync_child_cell(child), "no monitor entry yet");
 
     dock_test_running_agent(&mut app, child, "root-orchestrator");
@@ -5586,8 +5733,8 @@ fn background_child_cell_follows_hub_progress() -> TestResult {
             placement: None,
         }),
     };
-    app.agent_monitor.apply(&completed());
-    app.agent_monitor.apply(&completed());
+    app.monitoring.agent_monitor.apply(&completed());
+    app.monitoring.agent_monitor.apply(&completed());
     assert!(app.sync_child_cell(child));
     let calls = cell.lock().map_err(ctx("cell lock"))?.tool_calls;
     assert_eq!(calls, 2);
@@ -5597,7 +5744,7 @@ fn background_child_cell_follows_hub_progress() -> TestResult {
     assert!(!app.sync_child_cell(child), "never counts backwards");
     let calls = cell.lock().map_err(ctx("cell lock"))?.tool_calls;
     assert_eq!(calls, 5);
-    app.agent_monitor.apply(&harw_core::AgentEvent {
+    app.monitoring.agent_monitor.apply(&harw_core::AgentEvent {
         agent: SessionId::from_str(child),
         parent: None,
         role: "root-orchestrator".to_owned(),
@@ -5639,7 +5786,7 @@ fn dock_test_running_agent(app: &mut ChatApp, id: &str, role: &str) {
             diagnostics: None,
         }),
     };
-    app.agent_monitor.apply(&event);
+    app.monitoring.agent_monitor.apply(&event);
 }
 
 /// Legt einen einzelnen Job im Agenten-Monitor ab, damit die geteilte
@@ -5694,7 +5841,7 @@ fn narrow_tall_pane_shows_the_agent_dock() -> TestResult {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let dock = app.last_regions.get().agents;
+    let dock = app.viewport.last_regions.get().agents;
     assert!(
         dock.is_some_and(|dock| dock.y == 0 && dock.width == 22),
         "portrait dock expected at the top:\n{shown}"
@@ -5756,9 +5903,11 @@ fn footer_counts_row_is_opt_in_and_sits_below_the_composer() -> TestResult {
 fn portrait_dock_shows_the_reasoning_window_below_the_dock_at_46x78() -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.reasoning_feed
+    app.conversation
+        .reasoning_feed
         .push_reasoning("w1", "uia-worker", "erste Meldung");
-    app.reasoning_feed
+    app.conversation
+        .reasoning_feed
         .push_tool_start("w1", "uia-worker", "fs.read");
     app.push_line(
         Role::System,
@@ -5769,6 +5918,7 @@ fn portrait_dock_shows_the_reasoning_window_below_the_dock_at_46x78() -> TestRes
     let row_at = |index: usize| rows.get(index).map(String::as_str).unwrap_or_default();
 
     let live = app
+        .viewport
         .last_regions
         .get()
         .live
@@ -5806,7 +5956,7 @@ fn portrait_reasoning_shows_the_role_not_the_session_id_at_40_cols() -> TestResu
     const SESSION_ID: &str = "0196f3a2-7b1e-4c8d-9a35-5e2f8d41b6c7";
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.reasoning_feed.push_reasoning(
+    app.conversation.reasoning_feed.push_reasoning(
         SESSION_ID,
         "uia-writer",
         "Datei geschrieben und alle Tests gruen",
@@ -5814,6 +5964,7 @@ fn portrait_reasoning_shows_the_role_not_the_session_id_at_40_cols() -> TestResu
     let rows = rendered_rows(&app, 40, 60)?;
     let shown = rows.join("\n");
     let dock = app
+        .viewport
         .last_regions
         .get()
         .agents
@@ -5842,7 +5993,7 @@ fn portrait_reasoning_window_without_events_says_so() -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
     let rows = rendered_rows(&app, 46, 78)?;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let live = regions
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
@@ -5875,9 +6026,11 @@ fn portrait_reasoning_window_without_events_says_so() -> TestResult {
 fn portrait_reasoning_window_shrinks_to_three_rows_when_space_is_short() -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.reasoning_feed
+    app.conversation
+        .reasoning_feed
         .push_reasoning("w1", "uia-worker", "erste Meldung");
-    app.reasoning_feed
+    app.conversation
+        .reasoning_feed
         .push_tool_start("w1", "uia-worker", "fs.read");
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(46, 28))
         .map_err(ctx("test terminal"))?;
@@ -5908,7 +6061,7 @@ fn portrait_reasoning_window_shrinks_to_three_rows_when_space_is_short() -> Test
         })
         .collect();
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let live = regions
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
@@ -5936,13 +6089,14 @@ fn portrait_reasoning_window_shrinks_to_three_rows_when_space_is_short() -> Test
 fn wide_layout_is_unchanged_by_the_recency_slots() -> TestResult {
     let mut app = test_chat_app()?;
     let before = rendered_rows(&app, 120, 42)?;
-    app.recency.push(crate::recency::RecencyEntry {
+    app.monitoring.recency.push(crate::recency::RecencyEntry {
         child: "neu".to_owned(),
         role: String::new(),
         text: "zweite Meldung".to_owned(),
     });
     let after = rendered_rows(&app, 120, 42)?;
     let live = app
+        .viewport
         .last_regions
         .get()
         .live
@@ -5977,12 +6131,12 @@ fn mission_event(app: &mut ChatApp, id: &str, role: &str, turn: TurnEvent) {
         kind: harw_core::AgentEventKind::Turn(turn),
     };
     feed_agent_event(
-        &mut app.reasoning_feed,
-        &app.agent_monitor,
+        &mut app.conversation.reasoning_feed,
+        &app.monitoring.agent_monitor,
         &app.session_id,
         &event,
     );
-    app.agent_monitor.apply(&event);
+    app.monitoring.agent_monitor.apply(&event);
 }
 
 /// PL-97 C2: ein denkender Root-Orchestrator mit laufendem Werkzeug, ein
@@ -6021,7 +6175,7 @@ fn mission_test_app() -> TestResult<ChatApp> {
             retryable: false,
         },
     );
-    app.agent_monitor.set_jobs(vec![dock_test_job()]);
+    app.monitoring.agent_monitor.set_jobs(vec![dock_test_job()]);
     app.push_line(
         Role::System,
         "einzigartige-verlaufszeile-mission".to_owned(),
@@ -6044,6 +6198,7 @@ fn work_driver_activity(state: &str) -> TestResult<harw_ops::work_driver::WorkDr
 fn mission_live_text(app: &ChatApp, width: u16, height: u16) -> TestResult<String> {
     let rows = rendered_rows(app, width, height)?;
     let live = app
+        .viewport
         .last_regions
         .get()
         .live
@@ -6065,9 +6220,9 @@ fn mission_live_text(app: &ChatApp, width: u16, height: u16) -> TestResult<Strin
 #[tokio::test]
 async fn foreground_deltas_preserve_the_work_driver_live_refresh_deadline() -> TestResult {
     let mut app = mission_test_app()?;
-    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    app.monitoring.jobs_ui.work_driver = Some(work_driver_activity("running")?);
     // Loss of the trusted activity source must clear even a cached active job.
-    app.work_driver_activity_filter = None;
+    app.monitoring.work_driver_activity_filter = None;
     let mut turn = TurnEventState::default();
     let turn_id = TurnId::new();
     let start = tokio::time::Instant::now();
@@ -6100,7 +6255,7 @@ async fn foreground_deltas_preserve_the_work_driver_live_refresh_deadline() -> T
         tokio::time::MissedTickBehavior::Skip
     );
     app.drain_agent_events();
-    assert!(app.jobs_ui.work_driver.is_none());
+    assert!(app.monitoring.jobs_ui.work_driver.is_none());
     Ok(())
 }
 
@@ -6108,11 +6263,11 @@ async fn foreground_deltas_preserve_the_work_driver_live_refresh_deadline() -> T
 fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
     let mut app = mission_test_app()?;
     for (width, height) in [(150, 48), (70, 90)] {
-        app.jobs_ui.work_driver = None;
+        app.monitoring.jobs_ui.work_driver = None;
         let agent = mission_live_text(&app, width, height)?;
         assert!(agent.contains("Prüfe Lens"), "{agent}");
 
-        app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+        app.monitoring.jobs_ui.work_driver = Some(work_driver_activity("running")?);
         let work_driver = mission_live_text(&app, width, height)?;
         for label in [
             "LIVE · WorkDriver",
@@ -6132,23 +6287,23 @@ fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
             "{work_driver}"
         );
 
-        app.mission.toggle_pin("o1");
+        app.monitoring.mission.toggle_pin("o1");
         let pinned = mission_live_text(&app, width, height)?;
         assert!(pinned.contains("Prüfe Lens"), "{pinned}");
         assert!(pinned.contains("WorkDriver · running"), "{pinned}");
         assert!(!pinned.contains("phase: running"), "{pinned}");
-        app.mission.toggle_pin("o1");
+        app.monitoring.mission.toggle_pin("o1");
 
         let mut blocked_activity = work_driver_activity("blocked")?;
         blocked_activity.reason = Some("owner input required".to_owned());
-        app.jobs_ui.work_driver = Some(blocked_activity);
+        app.monitoring.jobs_ui.work_driver = Some(blocked_activity);
         let blocked = mission_live_text(&app, width, height)?;
         assert!(blocked.contains("phase: blocked"), "{blocked}");
         assert!(blocked.contains("owner input required"), "{blocked}");
 
         let mut ended_activity = work_driver_activity("failed")?;
         ended_activity.reason = Some("fixture ended".to_owned());
-        app.jobs_ui.work_driver = Some(ended_activity);
+        app.monitoring.jobs_ui.work_driver = Some(ended_activity);
         let ended = mission_live_text(&app, width, height)?;
         assert!(ended.contains("Prüfe Lens"), "{ended}");
         assert!(ended.contains("WorkDriver · failed"), "{ended}");
@@ -6165,8 +6320,8 @@ fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() ->
         "OWNER-ASK \u{1b}[31m{}\nCHOICE-B?",
         "review first ".repeat(16)
     ));
-    app.jobs_ui.work_driver = Some(activity);
-    app.input.insert_str("continue the chat");
+    app.monitoring.jobs_ui.work_driver = Some(activity);
+    app.interaction.input.insert_str("continue the chat");
     let (bus, mut receiver) = harw_event_channel();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
@@ -6175,7 +6330,7 @@ fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() ->
     assert!(tail.contains("phase: blocked"), "{tail}");
     assert!(tail.contains("CHOICE-B?"), "{tail}");
     assert!(!tail.contains("OWNER-ASK"), "{tail}");
-    app.panels.focus = crate::panes::PaneFocus::Live;
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Live;
     assert!(handle_key(&mut app, key(KeyCode::Home), &bus));
     let top = mission_live_text(&app, 32, 78)?;
     assert!(top.contains("phase: blocked"), "{top}");
@@ -6188,9 +6343,9 @@ fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() ->
     assert!(resized.contains("CHOICE-B?"), "{resized}");
 
     assert!(handle_key(&mut app, key(KeyCode::Esc), &bus));
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
-    assert_eq!(app.input.text(), "continue the chat");
-    assert!(app.pending_approval_dialog.is_none());
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.interaction.input.text(), "continue the chat");
+    assert!(app.approval.pending_approval_dialog.is_none());
     assert!(handle_key(&mut app, key(KeyCode::Enter), &bus));
     assert!(matches!(
         receiver.try_recv(),
@@ -6198,7 +6353,8 @@ fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() ->
     ));
     assert!(receiver.try_recv().is_err());
     assert!(
-        app.jobs_ui
+        app.monitoring
+            .jobs_ui
             .work_driver
             .as_ref()
             .is_some_and(|job| job.is_blocked())
@@ -6209,12 +6365,12 @@ fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() ->
 #[test]
 fn active_work_driver_keeps_phase_in_a_one_row_live_body() -> TestResult {
     let mut app = mission_test_app()?;
-    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    app.monitoring.jobs_ui.work_driver = Some(work_driver_activity("running")?);
     let status = one_row_work_driver_text(&app)?;
     assert!(status.contains("phase: running"), "{status}");
     let mut blocked = work_driver_activity("blocked")?;
     blocked.reason = Some("owner input required".to_owned());
-    app.jobs_ui.work_driver = Some(blocked);
+    app.monitoring.jobs_ui.work_driver = Some(blocked);
     let status = one_row_work_driver_text(&app)?;
     assert!(
         status.contains("phase: blocked · owner input required"),
@@ -6244,6 +6400,7 @@ fn one_row_work_driver_text(app: &ChatApp) -> TestResult<String> {
         })
         .map_err(ctx("draw"))?;
     let live = app
+        .viewport
         .last_regions
         .get()
         .live
@@ -6259,17 +6416,17 @@ fn one_row_work_driver_text(app: &ChatApp) -> TestResult<String> {
 #[test]
 fn explicit_agent_detail_overrides_active_work_driver_live() -> TestResult {
     let mut app = mission_test_app()?;
-    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    app.monitoring.jobs_ui.work_driver = Some(work_driver_activity("running")?);
     let initial = mission_live_text(&app, 150, 48)?;
     assert!(initial.contains("phase: running"), "{initial}");
 
-    app.mission.open_live_detail("o1");
+    app.monitoring.mission.open_live_detail("o1");
     let detail = mission_live_text(&app, 150, 48)?;
     assert!(detail.contains("Prüfe Lens"), "{detail}");
     assert!(detail.contains("WorkDriver · running"), "{detail}");
     assert!(!detail.contains("phase: running"), "{detail}");
 
-    app.mission.close_live_detail();
+    app.monitoring.mission.close_live_detail();
     let closed = mission_live_text(&app, 150, 48)?;
     assert!(closed.contains("phase: running"), "{closed}");
     Ok(())
@@ -6291,7 +6448,7 @@ fn render_viewport_at_46x78_shows_two_windows_reasoning_and_chat() -> TestResult
     let app = mission_test_app()?;
     let rows = rendered_rows(&app, 46, 78)?;
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     assert_eq!(regions.agents, Some(Rect::new(0, 0, 23, 8)), "{shown}");
     assert_eq!(regions.jobs, Some(Rect::new(23, 0, 23, 8)), "{shown}");
     assert_eq!(regions.finished, Some(Rect::new(0, 18, 46, 1)), "{shown}");
@@ -6354,7 +6511,7 @@ fn render_viewport_at_48x65_keeps_windows_above_a_dominant_chat() -> TestResult 
     let app = mission_test_app()?;
     let rows = rendered_rows(&app, 48, 65)?;
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let agents = regions
         .agents
         .ok_or(TestError::Missing("Agenten-Fenster"))?;
@@ -6398,7 +6555,7 @@ fn render_viewport_at_70x90_splits_agents_and_jobs_into_two_windows() -> TestRes
     let app = mission_test_app()?;
     let rows = rendered_rows(&app, 70, 90)?;
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     assert_eq!(regions.agents, Some(Rect::new(0, 0, 35, 12)), "{shown}");
     assert_eq!(regions.jobs, Some(Rect::new(35, 0, 35, 12)), "{shown}");
     let top: String = screen_row(&rows, 0)?.chars().collect();
@@ -6450,7 +6607,7 @@ fn focus_cycle_walks_the_mission_windows_including_portrait_live() -> TestResult
     let mut seen = Vec::new();
     for _ in 0..5 {
         assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(4))), Some(true));
-        seen.push(app.panels.focus);
+        seen.push(app.monitoring.panels.focus);
     }
     use crate::panes::PaneFocus;
     assert_eq!(
@@ -6464,16 +6621,17 @@ fn focus_cycle_walks_the_mission_windows_including_portrait_live() -> TestResult
         ]
     );
     assert_eq!(handle_panel_key(&mut app, alt('j')), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Jobs);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Jobs);
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Esc)), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Chat);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Chat);
     assert_eq!(handle_panel_key(&mut app, alt('f')), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Finished);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Finished);
     // Enter klappt Finished/Failed auf; das nächste Bild gibt mehr Zeilen.
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
-    assert!(app.mission.finished_expanded);
+    assert!(app.monitoring.mission.finished_expanded);
     let _ = rendered_rows(&app, 70, 90)?;
     let finished = app
+        .viewport
         .last_regions
         .get()
         .finished
@@ -6482,12 +6640,12 @@ fn focus_cycle_walks_the_mission_windows_including_portrait_live() -> TestResult
 
     // Schmal (46 Spalten): das Jobs-Fenster bleibt ein eigenes Fenster,
     // `Alt+J` fokussiert es und die Agentenliste wählt keinen Job.
-    app.panels.focus = PaneFocus::Jobs;
+    app.monitoring.panels.focus = PaneFocus::Jobs;
     let _ = rendered_rows(&app, 46, 78)?;
-    assert!(app.last_regions.get().jobs.is_some());
+    assert!(app.viewport.last_regions.get().jobs.is_some());
     assert_eq!(handle_panel_key(&mut app, alt('j')), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Jobs);
-    assert!(app.agent_monitor.selected_job().is_none());
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Jobs);
+    assert!(app.monitoring.agent_monitor.selected_job().is_none());
     Ok(())
 }
 
@@ -6497,7 +6655,8 @@ fn focus_cycle_walks_the_mission_windows_including_portrait_live() -> TestResult
 #[test]
 fn jobs_window_selection_is_independent_and_p_pins_live() -> TestResult {
     let mut app = mission_test_app()?;
-    app.reasoning_feed
+    app.conversation
+        .reasoning_feed
         .push_reasoning("w1", "uia-worker", "fremder Text");
     let unpinned = rendered_rows(&app, 70, 90)?.join("\n");
     assert!(
@@ -6505,16 +6664,17 @@ fn jobs_window_selection_is_independent_and_p_pins_live() -> TestResult {
         "ungeheftet zeigt das Reasoning-Fenster alle Agenten: {unpinned}"
     );
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    app.panels.focus = crate::panes::PaneFocus::Agents;
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Agents;
     for _ in 0..5 {
         handle_panel_key(&mut app, key(KeyCode::Char('j')));
         assert!(
-            app.agent_monitor.selected_job().is_none(),
+            app.monitoring.agent_monitor.selected_job().is_none(),
             "die Agentenliste wählt keine Jobs"
         );
     }
-    app.agent_monitor.selected = 0;
+    app.monitoring.agent_monitor.selected = 0;
     let pinned = app
+        .monitoring
         .agent_monitor
         .selected_agent()
         .ok_or(TestError::Missing("gewählter Agent"))?;
@@ -6522,11 +6682,14 @@ fn jobs_window_selection_is_independent_and_p_pins_live() -> TestResult {
         handle_panel_key(&mut app, key(KeyCode::Char('p'))),
         Some(true)
     );
-    assert_eq!(app.mission.pinned_agent.as_deref(), Some(pinned.as_str()));
+    assert_eq!(
+        app.monitoring.mission.pinned_agent.as_deref(),
+        Some(pinned.as_str())
+    );
     let rows = rendered_rows(&app, 70, 90)?;
     let shown = rows.join("\n");
     assert_eq!(
-        app.mission.pinned_agent.as_deref(),
+        app.monitoring.mission.pinned_agent.as_deref(),
         Some(pinned.as_str()),
         "{shown}"
     );
@@ -6540,19 +6703,26 @@ fn jobs_window_selection_is_independent_and_p_pins_live() -> TestResult {
         "das Reasoning-Fenster zeigt nur den angehefteten Agenten: {shown}"
     );
 
-    app.panels.focus = crate::panes::PaneFocus::Jobs;
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Jobs;
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Down)), Some(true));
-    assert_eq!(app.agent_monitor.selected, 0, "Agentenauswahl unverändert");
+    assert_eq!(
+        app.monitoring.agent_monitor.selected, 0,
+        "Agentenauswahl unverändert"
+    );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
     let detail = app
+        .monitoring
         .agent_detail
         .as_ref()
         .ok_or(TestError::Missing("Job-Detailansicht"))?;
     assert_eq!(detail.job.as_deref(), Some("job-1"));
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Jobs);
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Jobs);
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Esc)), Some(true));
-    assert!(app.agent_detail.is_none(), "Esc schließt die Detailansicht");
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Jobs);
+    assert!(
+        app.monitoring.agent_detail.is_none(),
+        "Esc schließt die Detailansicht"
+    );
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Jobs);
     Ok(())
 }
 
@@ -6564,7 +6734,7 @@ fn live_never_takes_composer_keys() -> TestResult {
     let mut app = mission_test_app()?;
     let (bus, _receiver) = harw_event_channel();
     let _ = rendered_rows(&app, 46, 78)?;
-    assert!(app.last_regions.get().live.is_some());
+    assert!(app.viewport.last_regions.get().live.is_some());
     for c in ['h', 'a', 'l', 'l', 'o'] {
         handle_key(
             &mut app,
@@ -6572,43 +6742,44 @@ fn live_never_takes_composer_keys() -> TestResult {
             &bus,
         );
     }
-    assert_eq!(app.input.text(), "hallo");
+    assert_eq!(app.interaction.input.text(), "hallo");
     let mut reached_live = false;
     for _ in 0..6 {
         handle_panel_key(&mut app, KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
-        reached_live |= app.panels.focus == crate::panes::PaneFocus::Live;
+        reached_live |= app.monitoring.panels.focus == crate::panes::PaneFocus::Live;
     }
     assert!(reached_live, "F4 erreicht das Reasoning-Fenster");
-    assert_eq!(app.input.text(), "hallo", "F4 tippt nichts");
-    app.panels.focus = crate::panes::PaneFocus::Chat;
+    assert_eq!(app.interaction.input.text(), "hallo", "F4 tippt nichts");
+    app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
 
     let alt_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
     assert!(handle_key(&mut app, alt_l, &bus));
     let detail = app
+        .monitoring
         .agent_detail
         .as_ref()
         .ok_or(TestError::Missing("LIVE-Detailansicht"))?;
     assert_eq!(detail.agent.as_str(), "o1", "the LIVE source");
-    assert_eq!(app.input.text(), "hallo", "Alt+L tippt nichts");
+    assert_eq!(app.interaction.input.text(), "hallo", "Alt+L tippt nichts");
     assert!(handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &bus
     ));
-    assert!(app.agent_detail.is_none());
-    assert!(!app.mission.live_expanded);
+    assert!(app.monitoring.agent_detail.is_none());
+    assert!(!app.monitoring.mission.live_expanded);
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &bus,
     );
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
         &bus,
     );
-    assert_eq!(app.input.text(), "hallo!");
+    assert_eq!(app.interaction.input.text(), "hallo!");
     Ok(())
 }
 
@@ -6654,6 +6825,7 @@ fn multi_paragraph_agent_prose_renders_sanitized_in_the_reasoning_window() -> Te
     let rows = rendered_rows(&app, 46, 78)?;
     let shown = rows.join("\n");
     let live = app
+        .viewport
         .last_regions
         .get()
         .live
@@ -6713,21 +6885,25 @@ fn alt_f_while_typing_moves_by_word_and_never_acknowledges_failures() -> TestRes
     handle_key(&mut app, alt('b'), &bus);
     handle_key(&mut app, alt('b'), &bus);
     assert!(handle_key(&mut app, alt('f'), &bus), "word forward redraws");
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.monitoring.panels.focus, crate::panes::PaneFocus::Chat);
     handle_key(&mut app, plain('c'), &bus);
-    let text = app.input.text().to_owned();
+    let text = app.interaction.input.text().to_owned();
     assert_eq!(text.chars().count(), 6, "c is typed: {text:?}");
     assert_ne!(text, "cab cd", "Alt+F moved the cursor off the start");
     assert!(
-        app.agent_monitor
+        app.monitoring
+            .agent_monitor
             .agent("e2")
             .is_some_and(crate::agent_monitor::AgentLive::is_unseen_failure),
         "no failure is acknowledged"
     );
 
-    app.input.clear();
+    app.interaction.input.clear();
     assert!(handle_key(&mut app, alt('f'), &bus));
-    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Finished);
+    assert_eq!(
+        app.monitoring.panels.focus,
+        crate::panes::PaneFocus::Finished
+    );
     Ok(())
 }
 
@@ -6743,28 +6919,35 @@ fn alt_j_after_hiding_the_windows_focuses_the_jobs_window() -> TestResult {
     let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
     let _ = rendered_rows(&app, 70, 90)?;
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(3))), Some(true));
-    assert!(!app.panels.agents_visible);
+    assert!(!app.monitoring.panels.agents_visible);
     let _ = rendered_rows(&app, 70, 90)?;
-    assert_eq!(app.last_regions.get().jobs, None, "no windows on screen");
-    let selected = app.agent_monitor.selected;
+    assert_eq!(
+        app.viewport.last_regions.get().jobs,
+        None,
+        "no windows on screen"
+    );
+    let selected = app.monitoring.agent_monitor.selected;
     assert_eq!(handle_panel_key(&mut app, alt('j')), Some(true));
-    assert!(app.panels.agents_visible, "Alt+J shows the windows");
-    assert_eq!(app.panels.focus, PaneFocus::Jobs);
-    assert_eq!(app.agent_monitor.selected, selected);
     assert!(
-        app.agent_monitor.selected_job().is_none(),
+        app.monitoring.panels.agents_visible,
+        "Alt+J shows the windows"
+    );
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Jobs);
+    assert_eq!(app.monitoring.agent_monitor.selected, selected);
+    assert!(
+        app.monitoring.agent_monitor.selected_job().is_none(),
         "the agents list keeps an agent selected"
     );
 
     // Aus dem maximierten Agenten-Panel: Alt+F öffnet Finished/Failed.
     let _ = rendered_rows(&app, 70, 90)?;
-    app.panels.focus = PaneFocus::Agents;
+    app.monitoring.panels.focus = PaneFocus::Agents;
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(11))), Some(true));
-    assert!(app.panels.maximized);
+    assert!(app.monitoring.panels.maximized);
     let _ = rendered_rows(&app, 70, 90)?;
     assert_eq!(handle_panel_key(&mut app, alt('f')), Some(true));
-    assert!(!app.panels.maximized);
-    assert_eq!(app.panels.focus, PaneFocus::Finished);
+    assert!(!app.monitoring.panels.maximized);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Finished);
     Ok(())
 }
 
@@ -6798,22 +6981,25 @@ fn a_dropped_card_row_releases_the_agents_focus() -> TestResult {
             .map_err(ctx("draw"))?;
         Ok(())
     };
-    app.panels.focus = PaneFocus::Agents;
+    app.monitoring.panels.focus = PaneFocus::Agents;
     draw_short(&app)?;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     assert_eq!(regions.agents, None, "no card row on a 10-row body");
     assert!(regions.presence.agents_hidden);
     sync_mission_focus(&mut app);
-    assert_eq!(app.panels.focus, PaneFocus::Chat);
-    assert!(!app.panels.can_focus(PaneFocus::Agents));
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Chat);
+    assert!(!app.monitoring.panels.can_focus(PaneFocus::Agents));
 
-    app.panels.focus = PaneFocus::Agents;
+    app.monitoring.panels.focus = PaneFocus::Agents;
     assert!(app.open_agent_detail());
-    app.panels.maximized = false;
+    app.monitoring.panels.maximized = false;
     draw_short(&app)?;
     sync_mission_focus(&mut app);
-    assert!(app.panels.maximized, "the detail is shown full screen");
-    assert!(app.agent_detail.is_some());
+    assert!(
+        app.monitoring.panels.maximized,
+        "the detail is shown full screen"
+    );
+    assert!(app.monitoring.agent_detail.is_some());
     Ok(())
 }
 
@@ -6839,7 +7025,7 @@ fn render_viewport_size_matrix_keeps_window_regions_in_bounds_and_disjoint() -> 
         (0, 0),
     ] {
         let _ = rendered_rows(&app, width, height)?;
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         let windows: Vec<Rect> = [regions.agents, regions.jobs, regions.finished, regions.live]
             .into_iter()
             .flatten()
@@ -6867,15 +7053,17 @@ fn render_viewport_size_matrix_keeps_window_regions_in_bounds_and_disjoint() -> 
 fn long_queue_under_portrait_dock_keeps_status_and_composer_visible() -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.agent_monitor.set_jobs(vec![dock_test_job()]);
+    app.monitoring.agent_monitor.set_jobs(vec![dock_test_job()]);
     for index in 0..60 {
-        app.pending_turns
+        app.turn_ui
+            .pending_turns
             .push_back(format!("wartende-nachricht-{index}"));
     }
     // Portrait-Minimum (28 Zeilen) mit mehrzeiligem Composer: Dock,
     // volle Warteschlange, Status und Composer überschreiten zusammen
     // die Höhe, wenn die Dock-Höhe nicht abgezogen wird.
-    app.input
+    app.interaction
+        .input
         .insert_str("zeile 1\nzeile 2\nzeile 3\nzeile 4\nzeile 5\nletzte-zeile");
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(64, 28))
         .map_err(ctx("test terminal"))?;
@@ -6892,7 +7080,8 @@ fn long_queue_under_portrait_dock_keeps_status_and_composer_visible() -> TestRes
         .collect();
     let shown = rows.join("\n");
     assert!(
-        app.last_regions
+        app.viewport
+            .last_regions
             .get()
             .agents
             .is_some_and(|dock| dock.y == 0),
@@ -6917,7 +7106,7 @@ fn render_viewport_at_80x40_pins_a_top_dock_full_width_chat_below_and_status_com
 -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.agent_monitor.set_jobs(vec![dock_test_job()]);
+    app.monitoring.agent_monitor.set_jobs(vec![dock_test_job()]);
     app.push_line(
         Role::System,
         "einzigartige-verlaufszeile-fuer-den-dock-test".to_owned(),
@@ -6937,7 +7126,7 @@ fn render_viewport_at_80x40_pins_a_top_dock_full_width_chat_below_and_status_com
         .collect();
     let shown = rows.join("\n");
 
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let dock = regions.agents.ok_or(TestError::Missing("Portrait-Dock"))?;
     let jobs = regions.jobs.ok_or(TestError::Missing("Jobs-Fenster"))?;
     assert_eq!(dock.y, 0, "der Dock ist oben angedockt: {shown}");
@@ -6986,7 +7175,12 @@ fn render_viewport_at_80x40_pins_a_top_dock_full_width_chat_below_and_status_com
 /// `render_viewport` (Eingabezeilen geklemmt auf 1–8, plus Rahmen).
 fn input_height_for_test(app: &ChatApp, width: u16) -> u16 {
     let input_width = width.saturating_sub(5) as usize;
-    let input_line_count = app.input.visible_lines(input_width).len().clamp(1, 8) as u16;
+    let input_line_count = app
+        .interaction
+        .input
+        .visible_lines(input_width)
+        .len()
+        .clamp(1, 8) as u16;
     input_line_count + 2
 }
 
@@ -6998,8 +7192,8 @@ fn input_height_for_test(app: &ChatApp, width: u16) -> u16 {
 fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> TestResult {
     let mut app = test_chat_app()?;
     dock_test_running_agent(&mut app, "w1", "uia-worker");
-    app.agent_monitor.set_jobs(vec![dock_test_job()]);
-    app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
+    app.monitoring.agent_monitor.set_jobs(vec![dock_test_job()]);
+    app.approval.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
         call: harw_extension_api::ToolCall {
             id: harw_types::ToolCallId::new(),
             name: harw_extension_api::ToolName::new("shell.exec"),
@@ -7030,6 +7224,7 @@ fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> T
     let shown = rows.join("\n");
 
     let dock = app
+        .viewport
         .last_regions
         .get()
         .agents

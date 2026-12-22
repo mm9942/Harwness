@@ -67,6 +67,10 @@ pub(crate) struct AttachmentRef {
 }
 
 impl AttachmentRef {
+    pub(crate) fn belongs_to(&self, visit: &Visit) -> bool {
+        self.session.source.same(visit)
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.session == other.session && Arc::ptr_eq(&self.view, &other.view)
     }
@@ -118,7 +122,9 @@ pub(crate) enum DriverEvent {
     Switched(Visit, Arc<dyn HostedConnector>),
     SwitchRefused(String),
     Attached(Attached),
-    Frame(SessionRef, SessionFrame, Option<Cursor>),
+    // Keep the accepted event's own cursor and attachment. The optional
+    // submit head can lag behind a live event or be absent during catch-up.
+    Frame(AttachmentRef, FrameEnvelope, Option<Cursor>),
     Notice(String),
     Connection(&'static str),
     Catalog(SessionRef, CatalogLive),
@@ -575,7 +581,7 @@ impl RemoteSessionOps {
                 .await;
             return;
         }
-        let reference = selected.reference.session.clone();
+        let reference = selected.reference.clone();
         match &item.frame {
             SessionFrame::Revoked => {
                 self.revoke().await;
@@ -592,7 +598,7 @@ impl RemoteSessionOps {
                     return;
                 }
                 self.attempts += 1;
-                if let Err(error) = self.open(reference, true, Some(*resume_from)).await {
+                if let Err(error) = self.open(reference.session, true, Some(*resume_from)).await {
                     self.on_stream_error(error).await;
                 }
                 return;
@@ -601,15 +607,14 @@ impl RemoteSessionOps {
                 if item.cursor.generation == selected.replay.generation() =>
             {
                 // The attach response already selected the new replay boundary.
-                self.emit(DriverEvent::Frame(reference, item.frame, None))
-                    .await;
+                self.emit(DriverEvent::Frame(reference, item, None)).await;
                 return;
             }
             _ => {}
         }
         if item.cursor.generation != selected.replay.generation() {
             if item.cursor.generation > selected.replay.generation()
-                && let Err(error) = self.open(reference, false, None).await
+                && let Err(error) = self.open(reference.session, false, None).await
             {
                 self.on_stream_error(error).await;
             }
@@ -673,7 +678,7 @@ impl RemoteSessionOps {
         };
         selected.replay.delivered(position);
         let ready_head = selected.replay.expect_head();
-        self.emit(DriverEvent::Frame(reference, item.frame, ready_head))
+        self.emit(DriverEvent::Frame(reference, item, ready_head))
             .await;
     }
 

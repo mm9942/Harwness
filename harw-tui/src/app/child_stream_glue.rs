@@ -29,7 +29,7 @@ impl ChatApp {
         mode: ChildStreamMode,
         roles: OrchestratorRoles,
     ) -> Self {
-        self.child_stream = ChildStreamRegistry::new(mode, roles);
+        self.conversation.child_stream = ChildStreamRegistry::new(mode, roles);
         self
     }
 
@@ -48,9 +48,15 @@ impl ChatApp {
         question: Option<&str>,
     ) {
         if let Some(question) = question {
-            self.child_stream.remember_task(child_id, question);
+            self.conversation
+                .child_stream
+                .remember_task(child_id, question);
         }
-        if let Some(block) = self.child_stream.attach_root_child(child_id, role) {
+        if let Some(block) = self
+            .conversation
+            .child_stream
+            .attach_root_child(child_id, role)
+        {
             // PL-97 C5: derselbe Block speist die virtuelle Live-Zelle im Chat.
             self.track_live_child_block(child_id, role, std::sync::Arc::clone(&block));
             self.push_shared_cell(block);
@@ -62,8 +68,8 @@ impl ChatApp {
     /// in die Ctrl+O-Liste; bei aktiver ausführlicher Anzeige (`/verbose`)
     /// gleich ausgeklappt, wie neue Zellen der Wurzel.
     pub(super) fn absorb_child_stream_handles(&mut self) {
-        let verbose = self.tool_verbosity == ToolVerbosity::Verbose;
-        for handle in self.child_stream.take_new_handles() {
+        let verbose = self.conversation.tool_verbosity == ToolVerbosity::Verbose;
+        for handle in self.conversation.child_stream.take_new_handles() {
             let handle = match handle {
                 ChildCellHandle::Tool(cell) => ToolCellHandle::Single(cell),
                 ChildCellHandle::Group(group) => ToolCellHandle::Group(group),
@@ -75,7 +81,7 @@ impl ChatApp {
             // PL-97 C5: aufgeklappte Kind-Details halten den Block an seiner
             // kanonischen Stelle (statt Verweis auf die Live-Zelle).
             self.note_live_detail_handle(handle.clone());
-            self.tool_cells.push(handle);
+            self.conversation.tool_cells.push(handle);
         }
     }
 
@@ -97,12 +103,12 @@ impl ChatApp {
                 "agents.stream_current",
                 "Child-agent live stream: {mode} (change: {syntax})",
                 &[
-                    ("mode", self.child_stream.mode().as_str()),
+                    ("mode", self.conversation.child_stream.mode().as_str()),
                     ("syntax", "/agent stream <orchestrators|all|none>"),
                 ],
             )
         } else if let Some(mode) = ChildStreamMode::parse(args) {
-            self.child_stream.set_mode(mode);
+            self.conversation.child_stream.set_mode(mode);
             crate::i18n::tr_args(
                 "agents.stream_set",
                 "Child-agent live stream for this session: {p0}",
@@ -132,7 +138,8 @@ mod tests {
     use crate::test_support::{TestError, TestResult};
 
     fn rendered(app: &ChatApp) -> String {
-        app.cells
+        app.conversation
+            .cells
             .iter()
             .flat_map(|cell| cell.display_lines(120, style::Theme::Dark))
             .map(|line| {
@@ -167,9 +174,9 @@ mod tests {
         ));
         assert_eq!(app.cells_len(), before + 2, "Agent-Zeile + Live-Block");
 
-        let tool_cells_before = app.tool_cells.len();
+        let tool_cells_before = app.conversation.tool_cells.len();
         let call = ToolCallId::new();
-        app.child_stream.apply(
+        app.conversation.child_stream.apply(
             &orch,
             Some(&root),
             role_names::ROOT_ORCHESTRATOR,
@@ -182,7 +189,11 @@ mod tests {
         );
         app.absorb_child_stream_handles();
         assert_eq!(app.cells_len(), before + 2, "kein neuer Verlaufseintrag");
-        assert_eq!(app.tool_cells.len(), tool_cells_before + 1, "Ctrl+O");
+        assert_eq!(
+            app.conversation.tool_cells.len(),
+            tool_cells_before + 1,
+            "Ctrl+O"
+        );
 
         let text = rendered(&app);
         let agent_line = text
@@ -237,7 +248,7 @@ mod tests {
                 question: None,
             },
         );
-        app.child_stream.apply(
+        app.conversation.child_stream.apply(
             &orch,
             Some(&root),
             role_names::CODING_ORCHESTRATOR,
@@ -248,10 +259,10 @@ mod tests {
         );
         assert!(rendered(&app).contains("Plane Welle 1"));
         app.apply_child_stream_command("none");
-        assert_eq!(app.child_stream.mode(), ChildStreamMode::Off);
+        assert_eq!(app.conversation.child_stream.mode(), ChildStreamMode::Off);
         assert!(!rendered(&app).contains("● Plane Welle 1"));
         app.apply_child_stream_command("bogus");
-        assert_eq!(app.child_stream.mode(), ChildStreamMode::Off);
+        assert_eq!(app.conversation.child_stream.mode(), ChildStreamMode::Off);
         app.apply_child_stream_command("orchestrators");
         assert!(rendered(&app).contains("Plane Welle 1"));
         Ok(())

@@ -174,10 +174,16 @@ pub(super) fn handle_turn_event_scoped(
         } => {
             app.clear_live_stream();
             let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor
-                .surface_root_tool(&surface_root_id, "assistant", Some(&tool_name));
-            app.reasoning_feed
-                .push_tool_start(&surface_root_id, "assistant", &tool_name);
+            app.monitoring.agent_monitor.surface_root_tool(
+                &surface_root_id,
+                "assistant",
+                Some(&tool_name),
+            );
+            app.conversation.reasoning_feed.push_tool_start(
+                &surface_root_id,
+                "assistant",
+                &tool_name,
+            );
             // PL-97 M3: Turn-Kennung für die Turn-Grenze des Reducers.
             let turn_key = turn_id.as_str().to_owned();
             // Runde 5, Teil O: Turn des Aufrufs für die Abbruch-Markierung.
@@ -194,20 +200,21 @@ pub(super) fn handle_turn_event_scoped(
                     tool_name: exported_name,
                     arguments: exported_arguments,
                     ..
-                }) = app.export_entries.get_mut(index)
+                }) = app.session_ui.export_entries.get_mut(index)
                 {
                     *exported_name = tool_name;
                     *exported_arguments = arguments;
                 }
             } else {
-                app.export_entries.push(export_tool_call_entry(
+                app.session_ui.export_entries.push(export_tool_call_entry(
                     &call_id,
                     call.name.as_str(),
                     call.arguments.clone(),
                 ));
-                state
-                    .export_tool_calls
-                    .insert(call_id.clone(), app.export_entries.len().saturating_sub(1));
+                state.export_tool_calls.insert(
+                    call_id.clone(),
+                    app.session_ui.export_entries.len().saturating_sub(1),
+                );
             }
             // Bereits während einer Freigabefrage angelegt (Wettlauf zwischen
             // den beiden Kanälen, siehe `ensure_tool_cell`-Doku): kein neuer
@@ -244,7 +251,7 @@ pub(super) fn handle_turn_event_scoped(
             let tool_name = state
                 .export_tool_calls
                 .get(&call_id)
-                .and_then(|index| app.export_entries.get(*index))
+                .and_then(|index| app.session_ui.export_entries.get(*index))
                 .and_then(|entry| match entry {
                     ExportEntry::ToolCall { tool_name, .. } => Some(tool_name.clone()),
                     _ => None,
@@ -259,10 +266,11 @@ pub(super) fn handle_turn_event_scoped(
                 app.request_terminal_reassert();
             }
             let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor
+            app.monitoring
+                .agent_monitor
                 .surface_root_tool(&surface_root_id, "assistant", None);
             let (feed_ok, feed_summary) = feed_tool_outcome(&result);
-            app.reasoning_feed.push_tool_end(
+            app.conversation.reasoning_feed.push_tool_end(
                 &surface_root_id,
                 "assistant",
                 tool_name.as_deref().unwrap_or("tool.result"),
@@ -270,14 +278,15 @@ pub(super) fn handle_turn_event_scoped(
                 &feed_summary,
             );
             if !state.export_tool_calls.contains_key(&call_id) {
-                app.export_entries.push(export_tool_call_entry(
+                app.session_ui.export_entries.push(export_tool_call_entry(
                     &call_id,
                     tool_name.as_deref().unwrap_or("tool.result"),
                     serde_json::json!({ "call_id": call_id.to_string(), "orphaned": true }),
                 ));
-                state
-                    .export_tool_calls
-                    .insert(call_id.clone(), app.export_entries.len().saturating_sub(1));
+                state.export_tool_calls.insert(
+                    call_id.clone(),
+                    app.session_ui.export_entries.len().saturating_sub(1),
+                );
             }
             // A6: die Dauer gehört zum `ExportEntry::ToolResult` unten
             // (`export_tool_result_entry`), nicht zum `ToolCall`-Eintrag —
@@ -300,7 +309,7 @@ pub(super) fn handle_turn_event_scoped(
                 }
             };
             if let Some(entry) = export_entry {
-                app.export_entries.push(entry);
+                app.session_ui.export_entries.push(entry);
             }
             // PL-97 M3: Ende des Aufrufs in den Aktivitäts-Reducer (nach dem
             // Lösen der Sperre: der Adapter liest den Zellzustand selbst).
@@ -339,53 +348,21 @@ pub(super) fn handle_turn_event_scoped(
                 return false;
             }
             app.close_tool_group();
-            app.export_entries
+            app.session_ui
+                .export_entries
                 .push(ExportEntry::Reasoning(summary.clone()));
             app.push_reasoning_cell(summary, None);
             // Die fertige Zelle ersetzt die Live-Vorschau (in jedem Modus),
             // sonst stünde derselbe Text zweimal auf dem Schirm.
-            app.live_reasoning.clear();
-            let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor.sync_surface_root_stream(
-                &surface_root_id,
-                "assistant",
-                &app.live_reasoning,
-                &app.live_stream,
-            );
+            app.dispatch_ui(UiEvent::Preview(Preview::ReasoningCommitted));
             true
         }
         TurnEvent::AssistantDelta { text, .. } => {
-            app.live_stream.push_str(&text);
-            let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor.sync_surface_root_stream(
-                &surface_root_id,
-                "assistant",
-                &app.live_reasoning,
-                &app.live_stream,
-            );
+            app.dispatch_ui(UiEvent::Preview(Preview::Text(&text)));
             true
         }
         TurnEvent::ReasoningDelta { text, .. } => {
-            app.live_reasoning.push_str(&text);
-            let surface_root_id = app.session_id().as_str().to_owned();
-            app.reasoning_feed
-                .push_reasoning(&surface_root_id, "assistant", &text);
-            // Nur ein Schwanz bleibt vorgehalten — genug für die letzten
-            // acht umbrochenen Zeilen auch auf breiten Terminals.
-            let count = app.live_reasoning.chars().count();
-            if count > LIVE_REASONING_MAX_CHARS {
-                app.live_reasoning = app
-                    .live_reasoning
-                    .chars()
-                    .skip(count - LIVE_REASONING_MAX_CHARS)
-                    .collect();
-            }
-            app.agent_monitor.sync_surface_root_stream(
-                &surface_root_id,
-                "assistant",
-                &app.live_reasoning,
-                &app.live_stream,
-            );
+            app.dispatch_ui(UiEvent::Preview(Preview::Reasoning(&text)));
             true
         }
         TurnEvent::CompactionApplied {
@@ -486,7 +463,8 @@ pub(super) fn handle_turn_event_scoped(
             item: TurnItem::Error(error),
             ..
         } => {
-            app.export_entries
+            app.session_ui
+                .export_entries
                 .push(ExportEntry::Error(ExportErrorEntry {
                     code: Some("item_error".to_owned()),
                     message: error.message.clone(),
@@ -517,8 +495,11 @@ pub(super) fn handle_turn_event_scoped(
             state
                 .child_cells
                 .insert(child_id.clone(), Arc::clone(&cell));
-            app.child_cells.insert(child_id.clone(), Arc::clone(&cell));
-            app.export_entries
+            app.conversation
+                .child_cells
+                .insert(child_id.clone(), Arc::clone(&cell));
+            app.session_ui
+                .export_entries
                 .push(ExportEntry::Agent(ExportAgentEntry {
                     agent_id: child_id.clone(),
                     role: Some(role.clone()),
@@ -543,7 +524,8 @@ pub(super) fn handle_turn_event_scoped(
                 cell.apply_progress(tool_calls, tokens);
             });
             if updated {
-                app.export_entries
+                app.session_ui
+                    .export_entries
                     .push(ExportEntry::Agent(ExportAgentEntry {
                         agent_id: child.as_str().to_owned(),
                         role: None,
@@ -565,7 +547,8 @@ pub(super) fn handle_turn_event_scoped(
                 cell.apply_completion(outcome.clone(), duration_ms);
             });
             if updated {
-                app.export_entries
+                app.session_ui
+                    .export_entries
                     .push(ExportEntry::Agent(ExportAgentEntry {
                         agent_id: child.as_str().to_owned(),
                         role: None,
@@ -594,14 +577,16 @@ pub(super) fn handle_turn_event_scoped(
                     // `/export` liest ausschließlich aus `export_entries` mit —
                     // ohne diesen Push würde der häufigste Fall (Plan-Dienste
                     // vorhanden, Plan lesbar) beim Export komplett fehlen.
-                    app.export_entries.push(ExportEntry::Plan(ExportPlanEntry {
-                        plan_id: Some(plan_id.clone()),
-                        revision: Some(revision),
-                        summary: summary.clone(),
-                        steps: Vec::new(),
-                        status: None,
-                        agent: None,
-                    }));
+                    app.session_ui
+                        .export_entries
+                        .push(ExportEntry::Plan(ExportPlanEntry {
+                            plan_id: Some(plan_id.clone()),
+                            revision: Some(revision),
+                            summary: summary.clone(),
+                            steps: Vec::new(),
+                            status: None,
+                            agent: None,
+                        }));
                     // R18 F4: jeder weitere Stand desselben Plans zeigt nur
                     // Fortschritt und geänderte Knoten; Ctrl+O klappt die
                     // vollständige Liste auf.
@@ -618,14 +603,16 @@ pub(super) fn handle_turn_event_scoped(
                         Role::System,
                         format!("Plan {plan_id} @{revision}: {summary} (Plan nicht lesbar)"),
                     );
-                    app.export_entries.push(ExportEntry::Plan(ExportPlanEntry {
-                        plan_id: Some(plan_id.clone()),
-                        revision: Some(revision),
-                        summary: format!("{summary} (Plan nicht lesbar: {error})"),
-                        steps: Vec::new(),
-                        status: None,
-                        agent: None,
-                    }));
+                    app.session_ui
+                        .export_entries
+                        .push(ExportEntry::Plan(ExportPlanEntry {
+                            plan_id: Some(plan_id.clone()),
+                            revision: Some(revision),
+                            summary: format!("{summary} (Plan nicht lesbar: {error})"),
+                            steps: Vec::new(),
+                            status: None,
+                            agent: None,
+                        }));
                 }
                 // Keine Plan-Dienste durchgereicht: die Information geht nicht
                 // verloren, sie wird nur einzeilig statt als Graph gezeigt.
@@ -634,14 +621,16 @@ pub(super) fn handle_turn_event_scoped(
                         Role::System,
                         format!("Plan {plan_id} @{revision}: {summary}"),
                     );
-                    app.export_entries.push(ExportEntry::Plan(ExportPlanEntry {
-                        plan_id: Some(plan_id),
-                        revision: Some(revision),
-                        summary,
-                        steps: Vec::new(),
-                        status: None,
-                        agent: None,
-                    }));
+                    app.session_ui
+                        .export_entries
+                        .push(ExportEntry::Plan(ExportPlanEntry {
+                            plan_id: Some(plan_id),
+                            revision: Some(revision),
+                            summary,
+                            steps: Vec::new(),
+                            status: None,
+                            agent: None,
+                        }));
                 }
             }
             true
@@ -662,7 +651,8 @@ pub(super) fn handle_turn_event_scoped(
             turn_id, reason, ..
         } => {
             let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor
+            app.monitoring
+                .agent_monitor
                 .finish_surface_root(&surface_root_id, false, true);
             let _ = mark_incomplete_tool_exports(
                 app,
@@ -674,7 +664,8 @@ pub(super) fn handle_turn_event_scoped(
         }
         TurnEvent::TurnAborted { turn_id } => {
             let surface_root_id = app.session_id().as_str().to_owned();
-            app.agent_monitor
+            app.monitoring
+                .agent_monitor
                 .finish_surface_root(&surface_root_id, true, false);
             let label = turn_safety::aborted_label(app);
             let _ = mark_incomplete_tool_exports(app, state, &turn_id, &label);
@@ -730,12 +721,12 @@ pub(super) fn mark_incomplete_tool_exports(
         let tool_name = state
             .export_tool_calls
             .get(&call_id)
-            .and_then(|index| app.export_entries.get(*index))
+            .and_then(|index| app.session_ui.export_entries.get(*index))
             .and_then(|entry| match entry {
                 ExportEntry::ToolCall { tool_name, .. } => Some(tool_name.clone()),
                 _ => None,
             });
-        app.export_entries.push(export_tool_result_entry(
+        app.session_ui.export_entries.push(export_tool_result_entry(
             &call_id,
             tool_name,
             &ToolCallResult::error(reason),

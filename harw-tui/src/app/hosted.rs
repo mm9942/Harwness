@@ -1,5 +1,6 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
+mod plan;
 mod question;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -114,7 +115,7 @@ pub(crate) async fn run(
                         }
                     };
                     if matches!(event, TuiEvent::Draw) {
-                        draw_viewport(&mut guard, &app, &spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(&mut guard, &app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         view.did_draw(&mut app);
                     } else if view.handle_input(&mut app, event, input_time, &harw_tx, &driver) {
                         wake.schedule_frame();
@@ -228,6 +229,7 @@ struct View {
     active: Option<TurnId>,
     turns: TurnEventState,
     items: HashSet<(SessionId, ItemId)>,
+    plans: plan::History,
     completed_tools: HashSet<harw_types::ToolCallId>,
     usages: TranscriptUsage,
     approvals: VecDeque<ApprovalRequest>,
@@ -261,6 +263,7 @@ impl View {
             active: None,
             turns: TurnEventState::default(),
             items: HashSet::new(),
+            plans: plan::History::default(),
             completed_tools: HashSet::new(),
             usages: TranscriptUsage::default(),
             approvals: VecDeque::new(),
@@ -301,7 +304,7 @@ impl View {
             DriverEvent::Connection(state) => {
                 self.connection = state;
                 if state == "access revoked" && auxiliary_pane_open(app) {
-                    app.overlay = None;
+                    app.session_ui.overlay = None;
                 }
                 if state != "connected" {
                     self.head = None;
@@ -319,11 +322,39 @@ impl View {
                 self.switching = false;
                 Self::notice(app, &reason);
             }
-            DriverEvent::Attached(attached) => self.attach(app, attached),
-            DriverEvent::Frame(reference, frame, head)
-                if self.selected.as_ref() == Some(&reference) =>
+            DriverEvent::Attached(attached)
+                if attached.reference.belongs_to(&self.visit)
+                    && attached.reference.session.id == attached.summary.session_id
+                    && attached.caps.observe
+                    && (attached.reset
+                        || self.selected.as_ref() == Some(&attached.reference.session)) =>
             {
-                self.frame(app, frame);
+                self.attach(app, attached)
+            }
+            DriverEvent::Frame(reference, envelope, head)
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.same(&reference))
+                    && self.selected.as_ref() == Some(&reference.session)
+                    && envelope.session_id == reference.session.id
+                    && &envelope.session_id == app.session_id() =>
+            {
+                // The driver has checked generation and replay identity. Keep
+                // plan events out of the local plan-store fallback, including
+                // malformed projections that must produce no history entry.
+                match &envelope.frame {
+                    SessionFrame::Turn(TurnEvent::PlanUpdated { .. })
+                    | SessionFrame::Child {
+                        event: TurnEvent::PlanUpdated { .. },
+                        ..
+                    } => {
+                        if !self.switching && self.caps.observe {
+                            self.plans.apply(app, &envelope);
+                        }
+                    }
+                    _ => self.frame(app, envelope.frame),
+                }
                 self.head = head;
             }
             DriverEvent::Catalog(reference, live) if self.selected.as_ref() == Some(&reference) => {
@@ -348,7 +379,7 @@ impl View {
             }
             _ => {}
         }
-        app.title_override = Some(self.title());
+        app.session_ui.title_override = Some(self.title());
     }
 
     fn attach(&mut self, app: &mut ChatApp, attached: Attached) {
@@ -374,15 +405,16 @@ impl View {
             self.workers.clear();
             self.turns = TurnEventState::default();
             self.items.clear();
+            self.plans = plan::History::default();
             self.completed_tools.clear();
             self.usages = TranscriptUsage::default();
             self.active = None;
             let mut next = ChatApp::hosted(attached.summary.session_id.clone(), self.title());
             if same {
-                std::mem::swap(&mut next.input, &mut app.input);
+                std::mem::swap(&mut next.interaction.input, &mut app.interaction.input);
             }
             if auxiliary_pane_open(app) {
-                next.overlay = app.overlay.take();
+                next.session_ui.overlay = app.session_ui.overlay.take();
             }
             #[cfg(all(unix, feature = "onion-terminal"))]
             {
@@ -398,7 +430,7 @@ impl View {
                 });
             }
             next.refresh_cell_aspect();
-            next.full_redraw.set(true);
+            next.viewport.full_redraw.set(true);
             *app = next;
             Self::notice(
                 app,
@@ -433,7 +465,7 @@ impl View {
     }
 
     fn open_workers(&mut self, app: &mut ChatApp, workers: Vec<Arc<dyn HostedConnector>>) {
-        if app.pending_approval_dialog.is_some() || self.question.is_some() {
+        if app.approval.pending_approval_dialog.is_some() || self.question.is_some() {
             Self::notice(
                 app,
                 "A session approval is pending. Open /workers after resolving it.",
@@ -444,7 +476,7 @@ impl View {
             Self::notice(app, "There are no other enrolled, pinned workers.");
             return;
         }
-        app.overlay = Some(Overlay::SessionPicker(SessionPicker::for_workers(
+        app.session_ui.overlay = Some(Overlay::SessionPicker(SessionPicker::for_workers(
             workers
                 .iter()
                 .map(|worker| SessionEntry {
@@ -462,19 +494,19 @@ impl View {
     }
 
     fn worker_key(&mut self, app: &mut ChatApp, key: KeyEvent, driver: &Driver) -> bool {
-        let Some(Overlay::SessionPicker(picker)) = app.overlay.as_mut() else {
+        let Some(Overlay::SessionPicker(picker)) = app.session_ui.overlay.as_mut() else {
             return false;
         };
         if self.workers.is_empty() {
             return false;
         }
-        app.pending_quit = None;
+        app.session_ui.pending_quit = None;
         let choice = picker.handle_key(key);
         if choice == PickerAction::Stay {
             return true;
         }
         let workers = std::mem::take(&mut self.workers);
-        app.overlay = None;
+        app.session_ui.overlay = None;
         if let PickerAction::Open(alias) = choice
             && let Some(source) = workers.into_iter().find(|source| source.alias() == alias)
         {
@@ -490,7 +522,7 @@ impl View {
         source: Arc<dyn HostedConnector>,
     ) {
         if self.send(app, driver, Action::Switch(source)) {
-            app.overlay = None;
+            app.session_ui.overlay = None;
             self.switching = true;
             self.input_after = None;
             self.retire_input(app);
@@ -499,9 +531,9 @@ impl View {
     }
 
     fn retire_input(&mut self, app: &mut ChatApp) {
-        app.input.clear();
-        app.command_popup = None;
-        app.mention_popup = None;
+        app.interaction.input.clear();
+        app.interaction.command_popup = None;
+        app.interaction.mention_popup = None;
         #[cfg(all(unix, feature = "onion-terminal"))]
         if let Some(workspace) = app.terminal_workspace.as_ref() {
             let mut workspace = workspace.borrow_mut();
@@ -546,7 +578,7 @@ impl View {
             next.command_workspace = app.command_workspace.take();
         }
         next.refresh_cell_aspect();
-        next.full_redraw.set(true);
+        next.viewport.full_redraw.set(true);
         *app = next;
         Self::notice(
             app,
@@ -560,14 +592,14 @@ impl View {
             return;
         }
         if self.sessions.is_empty() {
-            app.overlay = None;
+            app.session_ui.overlay = None;
             Self::notice(
                 app,
                 "No hosted sessions on this worker. Enter /new to create one explicitly.",
             );
             return;
         }
-        if app.pending_approval_dialog.is_some() || self.question.is_some() {
+        if app.approval.pending_approval_dialog.is_some() || self.question.is_some() {
             Self::notice(
                 app,
                 "A session approval is pending. Open /sessions after resolving it.",
@@ -606,7 +638,8 @@ impl View {
                 {
                     return;
                 }
-                app.child_stream
+                app.conversation
+                    .child_stream
                     .apply(&agent, parent.as_ref(), &role, &event);
                 app.absorb_child_stream_handles();
             }
@@ -616,7 +649,7 @@ impl View {
                 usage,
             }) if &session_id == app.session_id() => {
                 self.usages
-                    .record(&mut app.total_usage, turn_id, Some(usage));
+                    .record(&mut app.session_ui.total_usage, turn_id, Some(usage));
             }
             SessionFrame::Session(SessionEvent::SessionConfigured { model, .. }) => {
                 Self::model(
@@ -651,8 +684,8 @@ impl View {
             } => {
                 self.active = Some(turn_id);
                 self.state = Some(HostedState::Running);
-                app.live_stream = assistant_text;
-                app.live_reasoning = reasoning_text.unwrap_or_default();
+                app.conversation.live_stream = assistant_text;
+                app.conversation.live_reasoning = reasoning_text.unwrap_or_default();
             }
             SessionFrame::ApprovalRequested(request) => self.queue_approval(app, request),
             SessionFrame::ApprovalResolved { request_id, .. } => {
@@ -684,7 +717,7 @@ impl View {
             }
             TurnEvent::TurnCompleted { turn_id, usage } => {
                 self.usages
-                    .record(&mut app.total_usage, turn_id.clone(), usage);
+                    .record(&mut app.session_ui.total_usage, turn_id.clone(), usage);
                 self.finish_turn(app, &turn_id);
             }
             TurnEvent::TurnAborted { turn_id } => {
@@ -786,10 +819,11 @@ impl View {
 
     fn expire_quit_arm(&self, app: &mut ChatApp) {
         if app
+            .session_ui
             .pending_quit
             .is_some_and(|arm| arm.at.elapsed() > QUIT_HINT_WINDOW)
         {
-            app.pending_quit = None;
+            app.session_ui.pending_quit = None;
         }
     }
 
@@ -826,50 +860,50 @@ impl View {
                     && matches!(key.code, KeyCode::Char('d' | 'D'));
                 if ctrl_c
                     && !auxiliary_pane_open(app)
-                    && app.pending_quit.is_none()
+                    && app.session_ui.pending_quit.is_none()
                     && self.request_interrupt(app, driver)
                 {
-                    app.pending_quit = Some(QuitArm {
+                    app.session_ui.pending_quit = Some(QuitArm {
                         label: "Ctrl+C",
                         at: Instant::now(),
                     });
                     return true;
                 }
-                if !ctrl_c && !ctrl_d && app.pending_approval_dialog.is_some() {
+                if !ctrl_c && !ctrl_d && app.approval.pending_approval_dialog.is_some() {
                     self.approval_key(app, key, driver);
                     return true;
                 }
                 #[cfg(feature = "onion-dod")]
                 if !ctrl_c
                     && !ctrl_d
-                    && let Some(Overlay::HostedDod(view)) = app.overlay.as_mut()
+                    && let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut()
                 {
                     if view.key(key, input_time) {
-                        app.overlay = None;
+                        app.session_ui.overlay = None;
                     }
-                    app.pending_quit = None;
+                    app.session_ui.pending_quit = None;
                     return true;
                 }
                 #[cfg(feature = "onion-cloud-files")]
                 if !ctrl_c
                     && !ctrl_d
-                    && let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut()
+                    && let Some(Overlay::HostedFiles(view)) = app.session_ui.overlay.as_mut()
                 {
                     if view.key(key, input_time) {
-                        app.overlay = None;
+                        app.session_ui.overlay = None;
                     }
-                    app.pending_quit = None;
+                    app.session_ui.pending_quit = None;
                     return true;
                 }
                 #[cfg(all(unix, feature = "onion-fleet"))]
                 if !ctrl_c
                     && !ctrl_d
-                    && let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut()
+                    && let Some(Overlay::HostedFleet(view)) = app.session_ui.overlay.as_mut()
                 {
                     if view.key(key, input_time) {
-                        app.overlay = None;
+                        app.session_ui.overlay = None;
                     }
-                    app.pending_quit = None;
+                    app.session_ui.pending_quit = None;
                     return true;
                 }
                 if !ctrl_c && !ctrl_d && self.worker_key(app, key, driver) {
@@ -881,31 +915,33 @@ impl View {
                 })
             }
             TuiEvent::Paste(_)
-                if app.overlay.is_some() || app.pending_approval_dialog.is_some() =>
+                if app.session_ui.overlay.is_some()
+                    || app.approval.pending_approval_dialog.is_some() =>
             {
                 false
             }
             TuiEvent::Paste(text) => {
-                app.input
+                app.interaction
+                    .input
                     .insert_paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 app.sync_popup();
                 true
             }
             TuiEvent::Resize(_, _) => {
                 #[cfg(feature = "onion-dod")]
-                if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+                if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {
                     view.invalidate_draw();
                 }
                 #[cfg(feature = "onion-cloud-files")]
-                if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+                if let Some(Overlay::HostedFiles(view)) = app.session_ui.overlay.as_mut() {
                     view.invalidate_draw();
                 }
                 #[cfg(all(unix, feature = "onion-fleet"))]
-                if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
+                if let Some(Overlay::HostedFleet(view)) = app.session_ui.overlay.as_mut() {
                     view.invalidate_draw();
                 }
                 self.approval_shown = None;
-                app.full_redraw.set(true);
+                app.viewport.full_redraw.set(true);
                 app.refresh_cell_aspect();
                 true
             }
@@ -951,11 +987,11 @@ impl View {
             "/dod" => {
                 #[cfg(feature = "onion-dod")]
                 if arg.is_none()
-                    && app.pending_approval_dialog.is_none()
+                    && app.approval.pending_approval_dialog.is_none()
                     && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
-                    app.overlay = Some(Overlay::HostedDod(Box::new(
+                    app.session_ui.overlay = Some(Overlay::HostedDod(Box::new(
                         super::hosted_dod::HostedDod::open(source),
                     )));
                     return false;
@@ -966,11 +1002,11 @@ impl View {
             "/files" => {
                 #[cfg(feature = "onion-cloud-files")]
                 if arg.is_none()
-                    && app.pending_approval_dialog.is_none()
+                    && app.approval.pending_approval_dialog.is_none()
                     && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
-                    app.overlay = Some(Overlay::HostedFiles(Box::new(
+                    app.session_ui.overlay = Some(Overlay::HostedFiles(Box::new(
                         super::hosted_files::HostedFiles::open(source),
                     )));
                     return false;
@@ -984,11 +1020,11 @@ impl View {
             "/fleet" => {
                 #[cfg(all(unix, feature = "onion-fleet"))]
                 if arg.is_none()
-                    && app.pending_approval_dialog.is_none()
+                    && app.approval.pending_approval_dialog.is_none()
                     && self.question.is_none()
                     && let Some(source) = self.pinned_source.clone()
                 {
-                    app.overlay = Some(Overlay::HostedFleet(Box::new(
+                    app.session_ui.overlay = Some(Overlay::HostedFleet(Box::new(
                         super::hosted_fleet::HostedFleet::open(source),
                     )));
                     return false;
@@ -1093,7 +1129,7 @@ impl View {
             ),
         );
         if include_usage {
-            let report = self.usages.report(&app.total_usage);
+            let report = self.usages.report(&app.session_ui.total_usage);
             Self::notice(app, &report);
         }
         if let Some(context) = app.session_controller.context_usage() {
@@ -1126,8 +1162,8 @@ impl View {
     }
 
     fn restore_draft(&self, app: &mut ChatApp, text: &str) {
-        if app.input.text().is_empty() {
-            app.input.insert_str(text);
+        if app.interaction.input.text().is_empty() {
+            app.interaction.input.insert_str(text);
             app.sync_popup();
         }
     }
@@ -1146,7 +1182,7 @@ impl View {
         self.approvals.clear();
         self.approval_shown = None;
         self.deciding = None;
-        app.pending_approval_dialog = None;
+        app.approval.pending_approval_dialog = None;
     }
 
     fn queue_approval(&mut self, app: &mut ChatApp, request: ApprovalRequest) {
@@ -1163,7 +1199,7 @@ impl View {
             return;
         }
         self.approvals.push_back(request);
-        if app.pending_approval_dialog.is_none() && self.question.is_none() {
+        if app.approval.pending_approval_dialog.is_none() && self.question.is_none() {
             self.show_approval(app);
         }
     }
@@ -1187,13 +1223,13 @@ impl View {
             && !request.is_expired(jiff::Timestamp::now())
             && let Some(question) = question::Question::open(app, request)
         {
-            app.pending_approval_dialog = None;
+            app.approval.pending_approval_dialog = None;
             self.question = Some(question);
-            app.overlay = None;
+            app.session_ui.overlay = None;
             self.workers.clear();
             return;
         }
-        app.pending_approval_dialog = self
+        app.approval.pending_approval_dialog = self
             .approvals
             .front()
             .filter(|request| !request.is_expired(jiff::Timestamp::now()))
@@ -1226,41 +1262,41 @@ impl View {
                 })
                 .once_only()
             });
-        if app.pending_approval_dialog.is_some() || self.question.is_some() {
+        if app.approval.pending_approval_dialog.is_some() || self.question.is_some() {
             // The approval replaces the editor. It must not be hidden behind
             // an open session picker or an auxiliary workspace.
-            app.overlay = None;
+            app.session_ui.overlay = None;
             self.workers.clear();
         }
     }
 
     fn did_draw(&mut self, app: &mut ChatApp) {
         #[cfg(feature = "onion-dod")]
-        if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {
             view.did_draw();
         }
         #[cfg(feature = "onion-cloud-files")]
-        if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedFiles(view)) = app.session_ui.overlay.as_mut() {
             view.did_draw();
         }
         #[cfg(all(unix, feature = "onion-fleet"))]
-        if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedFleet(view)) = app.session_ui.overlay.as_mut() {
             view.did_draw();
         }
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
-        let area = app.last_regions.get().dialog;
+        let area = app.viewport.last_regions.get().dialog;
         let visible = if let Some(question) = &self.question {
             match question {
                 question::Question::Prompt(_) => {
-                    app.plan_ui.is_open()
+                    app.session_ui.plan_ui.is_open()
                         && area.is_some_and(|area| area.width >= 18 && area.height >= 7)
                 }
                 question::Question::Unavailable => !self.switching,
             }
         } else {
-            app.pending_approval_dialog.is_some()
+            app.approval.pending_approval_dialog.is_some()
                 && area.is_some_and(|area| area.width >= 12 && area.height >= 6)
         };
         if visible {
@@ -1277,7 +1313,7 @@ impl View {
         let Some(shown) = self.approval_shown else {
             return;
         };
-        let Some(dialog) = app.pending_approval_dialog.as_mut() else {
+        let Some(dialog) = app.approval.pending_approval_dialog.as_mut() else {
             return;
         };
         let Some(request) = self
@@ -1328,15 +1364,15 @@ impl View {
         let _ = driver;
         let mut redraw = false;
         #[cfg(feature = "onion-dod")]
-        if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedDod(view)) = app.session_ui.overlay.as_mut() {
             redraw |= view.poll();
         }
         #[cfg(feature = "onion-cloud-files")]
-        if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedFiles(view)) = app.session_ui.overlay.as_mut() {
             redraw |= view.poll();
         }
         #[cfg(all(unix, feature = "onion-fleet"))]
-        if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
+        if let Some(Overlay::HostedFleet(view)) = app.session_ui.overlay.as_mut() {
             let update = view.poll();
             redraw |= update.redraw;
             if let Some(source) = update.switch {
@@ -1354,7 +1390,9 @@ impl View {
             self.show_approval(app);
         }
         redraw |= before != self.approvals.len();
-        if self.active.is_some() || app.pending_approval_dialog.is_some() || self.question.is_some()
+        if self.active.is_some()
+            || app.approval.pending_approval_dialog.is_some()
+            || self.question.is_some()
         {
             spinner.tick();
             redraw = true;
@@ -1365,19 +1403,38 @@ impl View {
 
 fn auxiliary_pane_open(app: &ChatApp) -> bool {
     #[cfg(feature = "onion-dod")]
-    if matches!(app.overlay, Some(Overlay::HostedDod(_))) {
+    if matches!(app.session_ui.overlay, Some(Overlay::HostedDod(_))) {
         return true;
     }
     #[cfg(feature = "onion-cloud-files")]
-    if matches!(app.overlay, Some(Overlay::HostedFiles(_))) {
+    if matches!(app.session_ui.overlay, Some(Overlay::HostedFiles(_))) {
         return true;
     }
     #[cfg(all(unix, feature = "onion-fleet"))]
-    if matches!(app.overlay, Some(Overlay::HostedFleet(_))) {
+    if matches!(app.session_ui.overlay, Some(Overlay::HostedFleet(_))) {
         return true;
     }
     let _ = app;
     false
+}
+
+#[cfg(test)]
+fn attachment_for_test(reference: &AttachmentRef, reset: bool) -> Attached {
+    Attached {
+        reference: reference.clone(),
+        summary: SessionSummary {
+            session_id: reference.session.id.clone(),
+            title: None,
+            tenant: None,
+            state: HostedState::Idle,
+            attached: 1,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            model: None,
+        },
+        caps: ClientCaps::OBSERVE,
+        reset,
+        ready_head: None,
+    }
 }
 
 #[cfg(test)]
@@ -1423,7 +1480,7 @@ mod tests {
             if replay_first {
                 view.active = Some(TurnId::new());
                 view.frame(&mut app, SessionFrame::Turn(event.clone()));
-                assert_eq!(app.cells.len(), 1);
+                assert_eq!(app.conversation.cells.len(), 1);
             }
             view.active = Some(turn.clone());
             view.frame(&mut app, SessionFrame::Turn(event.clone()));
@@ -1469,10 +1526,10 @@ mod tests {
             }
             view.turn(&mut app, answer);
             assert_eq!(view.approvals.front().map(|r| &r.id), Some(&id));
-            assert!(app.pending_approval_dialog.is_some());
-            assert_eq!(app.cells.len(), 2);
+            assert!(app.approval.pending_approval_dialog.is_some());
+            assert_eq!(app.conversation.cells.len(), 2);
             assert_eq!(
-                app.export_entries,
+                app.session_ui.export_entries,
                 [
                     ExportEntry::Notice("worker result".into()),
                     ExportEntry::Assistant("answer".into())
@@ -1495,17 +1552,17 @@ mod tests {
             *turn_id = TurnId::new();
         }
         view.turn(&mut app, wrong);
-        assert!(app.cells.is_empty());
-        assert!(app.export_entries.is_empty());
+        assert!(app.conversation.cells.is_empty());
+        assert!(app.session_ui.export_entries.is_empty());
         assert!(view.items.is_empty());
 
         for distinct in [id, ItemId::new()] {
             let valid = notice(app.session_id(), &turn, &distinct, "same text")?;
             view.turn(&mut app, valid);
         }
-        assert_eq!(app.cells.len(), 2);
+        assert_eq!(app.conversation.cells.len(), 2);
         assert_eq!(
-            app.export_entries,
+            app.session_ui.export_entries,
             vec![ExportEntry::Notice("same text".into()); 2]
         );
         Ok(())
@@ -1514,56 +1571,44 @@ mod tests {
     #[test]
     fn switching_attachments_replaces_notice_history_and_fences_late_frames() -> TestResult {
         let visit = Visit::new();
-        let attachment = |session_id: SessionId| Attached {
-            reference: AttachmentRef::for_test(visit.clone(), session_id.clone()),
-            summary: SessionSummary {
-                session_id,
-                title: None,
-                tenant: None,
-                state: HostedState::Idle,
-                attached: 1,
-                updated_at: jiff::Timestamp::UNIX_EPOCH,
-                model: None,
-            },
-            caps: ClientCaps::OBSERVE,
-            reset: true,
-            ready_head: None,
+        let delivered = |reference: &AttachmentRef, frame| {
+            let envelope = harw_protocol::FrameEnvelope {
+                session_id: reference.session.id.clone(),
+                cursor: Cursor::start(0),
+                frame,
+            };
+            DriverEvent::Frame(reference.clone(), envelope, None)
         };
         let mut view = View::new("worker".into(), visit.clone());
         let mut app = ChatApp::hosted(SessionId::new(), view.title());
         let turn = TurnId::new();
         let id = ItemId::new();
-        let first = attachment(SessionId::new());
-        let old = first.reference.session.clone();
-        view.apply(&mut app, DriverEvent::Attached(first));
-        let previous = SessionFrame::Turn(notice(&old.id, &turn, &id, "old")?);
+        let old = AttachmentRef::for_test(visit.clone(), SessionId::new());
         view.apply(
             &mut app,
-            DriverEvent::Frame(old.clone(), previous.clone(), None),
+            DriverEvent::Attached(attachment_for_test(&old, true)),
         );
+        let previous = SessionFrame::Turn(notice(&old.session.id, &turn, &id, "old")?);
+        view.apply(&mut app, delivered(&old, previous.clone()));
         assert!(matches!(
-            app.export_entries.last(),
+            app.session_ui.export_entries.last(),
             Some(ExportEntry::Notice(text)) if text == "old"
         ));
 
-        let second = attachment(SessionId::new());
-        let current = second.reference.session.clone();
-        view.apply(&mut app, DriverEvent::Attached(second));
-        let late = SessionFrame::Turn(notice(&current.id, &turn, &id, "stale source")?);
-        view.apply(&mut app, DriverEvent::Frame(old, late, None));
+        let current = AttachmentRef::for_test(visit, SessionId::new());
         view.apply(
             &mut app,
-            DriverEvent::Frame(current.clone(), previous, None),
+            DriverEvent::Attached(attachment_for_test(&current, true)),
         );
+        let late = SessionFrame::Turn(notice(&current.session.id, &turn, &id, "stale source")?);
+        view.apply(&mut app, delivered(&old, late));
+        view.apply(&mut app, delivered(&current, previous));
         assert!(view.items.is_empty());
-        let valid = SessionFrame::Turn(notice(&current.id, &turn, &id, "new")?);
-        view.apply(
-            &mut app,
-            DriverEvent::Frame(current.clone(), valid.clone(), None),
-        );
-        view.apply(&mut app, DriverEvent::Frame(current, valid, None));
+        let valid = SessionFrame::Turn(notice(&current.session.id, &turn, &id, "new")?);
+        view.apply(&mut app, delivered(&current, valid.clone()));
+        view.apply(&mut app, delivered(&current, valid));
         assert!(matches!(
-            app.export_entries.as_slice(),
+            app.session_ui.export_entries.as_slice(),
             [ExportEntry::System(_), ExportEntry::Notice(text)] if text == "new"
         ));
         Ok(())
@@ -1575,9 +1620,11 @@ mod tests {
         let root = SessionId::new();
         let child = SessionId::new();
         let mut app = ChatApp::hosted(root.clone(), view.title());
-        app.child_stream
+        app.conversation
+            .child_stream
             .set_mode(crate::child_stream::ChildStreamMode::All);
         let block = app
+            .conversation
             .child_stream
             .attach_root_child(child.as_str(), "worker")
             .ok_or(TestError::Missing("child block"))?;
@@ -1604,7 +1651,7 @@ mod tests {
         assert!(lines[0].to_string().contains("child only"));
         view.turn(&mut app, root_notice);
         assert_eq!(
-            app.export_entries,
+            app.session_ui.export_entries,
             [ExportEntry::Notice("root only".into())]
         );
         Ok(())
@@ -1638,9 +1685,9 @@ mod tests {
             },
         );
         view.turn(&mut app, TurnEvent::ItemAdded { turn_id, item });
-        assert_eq!(app.cells.len(), 1);
+        assert_eq!(app.conversation.cells.len(), 1);
         assert!(
-            matches!(app.export_entries.as_slice(), [ExportEntry::Assistant(text)] if text == "host response")
+            matches!(app.session_ui.export_entries.as_slice(), [ExportEntry::Assistant(text)] if text == "host response")
         );
     }
 }
@@ -1650,9 +1697,10 @@ mod context_tests {
     use super::*;
 
     fn usage_report(view: &View, app: &mut ChatApp) -> String {
-        app.export_entries.clear();
+        app.session_ui.export_entries.clear();
         view.report_status(app, true);
-        app.export_entries
+        app.session_ui
+            .export_entries
             .iter()
             .filter_map(|entry| match entry {
                 ExportEntry::System(text) => Some(text.as_str()),
@@ -1848,17 +1896,32 @@ mod context_tests {
             })),
         );
         view.report_status(&mut app, false);
-        assert!(app.export_entries.iter().any(|entry| matches!(entry,
-            ExportEntry::System(text) if text.contains("17 Tokens / 0 Byte")
-        )));
-        app.export_entries.clear();
+        assert!(
+            app.session_ui
+                .export_entries
+                .iter()
+                .any(|entry| matches!(entry,
+                    ExportEntry::System(text) if text.contains("17 Tokens / 0 Byte")
+                ))
+        );
+        app.session_ui.export_entries.clear();
         view.turn(&mut app, context(None));
         view.report_status(&mut app, true);
-        assert!(app.export_entries.iter().any(|entry| matches!(entry,
-            ExportEntry::System(text) if text == "Last model round diagnostics unavailable."
-        )));
-        assert!(!app.export_entries.iter().any(|entry| matches!(entry,
-            ExportEntry::System(text) if text.contains("17 Tokens")
-        )));
+        assert!(
+            app.session_ui
+                .export_entries
+                .iter()
+                .any(|entry| matches!(entry,
+                    ExportEntry::System(text) if text == "Last model round diagnostics unavailable."
+                ))
+        );
+        assert!(
+            !app.session_ui
+                .export_entries
+                .iter()
+                .any(|entry| matches!(entry,
+                    ExportEntry::System(text) if text.contains("17 Tokens")
+                ))
+        );
     }
 }

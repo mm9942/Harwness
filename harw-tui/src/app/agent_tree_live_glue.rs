@@ -31,10 +31,10 @@ impl ChatApp {
     /// Ergänzt die Baumzeilen um Live-Werte (Monitor) und Aufträge
     /// (Spawn-Ereignisse). Der Zustand der Ansicht bleibt unberührt.
     pub(super) fn enrich_agent_tree_rows(&self, rows: &mut [AgentRow]) {
-        let child_stream = &self.child_stream;
+        let child_stream = &self.conversation.child_stream;
         enrich_rows(
             rows,
-            &self.agent_monitor,
+            &self.monitoring.agent_monitor,
             |id| child_stream.task_for(id),
             Instant::now(),
         );
@@ -43,7 +43,7 @@ impl ChatApp {
     /// `true`, solange die Agentenbaum-Ansicht offen ist (Leerlauf-Takt in
     /// `run_loop`, [`crate::agent_tree_live::AGENT_TREE_LIVE_INTERVAL`]).
     pub(crate) fn agent_tree_live_active(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::AgentTree(_)))
+        matches!(self.session_ui.overlay, Some(Overlay::AgentTree(_)))
     }
 }
 
@@ -64,7 +64,7 @@ mod tests {
     fn root_row_is_labelled_uia_and_shows_live_values() -> TestResult {
         let mut app = test_chat_app()?;
         let root = app.session_id().clone();
-        app.agent_monitor.apply(&AgentEvent {
+        app.monitoring.agent_monitor.apply(&AgentEvent {
             agent: root.clone(),
             parent: None,
             role: "assistant-ui".to_owned(),
@@ -142,7 +142,7 @@ mod tests {
         };
         let before_state = format!("{tree:?}");
         let before = render(&app, &tree);
-        app.agent_monitor.apply(&AgentEvent {
+        app.monitoring.agent_monitor.apply(&AgentEvent {
             agent: app.session_id().clone(),
             parent: None,
             role: "assistant-ui".to_owned(),

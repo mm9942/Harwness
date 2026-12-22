@@ -224,6 +224,20 @@ pub struct SessionSnapshot {
     pub jobs: Vec<MobileJob>,
     pub reasoning: Vec<ReasoningLine>,
     pub finished: Vec<FinishedCategory>,
+    /// Latest observed revision per root or child plan, newest observation first.
+    #[uniffi(default = [])]
+    pub plan_updates: Vec<MobileSessionPlanUpdate>,
+}
+
+/// A validated action summary on this session stream. It grants no operation.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileSessionPlanUpdate {
+    pub session_id: String,
+    pub agent: Option<String>,
+    pub cursor: SessionCursor,
+    pub plan_id: String,
+    pub revision: u64,
+    pub summary: String,
 }
 
 /// Numeric projection of root turn events on the current session attachment.

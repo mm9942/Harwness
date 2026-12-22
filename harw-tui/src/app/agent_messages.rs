@@ -75,7 +75,7 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
                 summary: Some(message.text.clone()),
             },
         );
-        app.recency.push(crate::recency::RecencyEntry {
+        app.monitoring.recency.push(crate::recency::RecencyEntry {
             child: message.child.as_str().to_owned(),
             role: message.role.clone(),
             text: message.text.clone(),
@@ -174,7 +174,7 @@ mod tests {
         assert!(notices[0].body().contains("3 von 5 Dateien"));
         // Runde 6, Teil C: die Meldung steht als Agenten-Eintrag im Export.
         assert!(
-            app.export_entries.iter().any(|entry| matches!(
+            app.session_ui.export_entries.iter().any(|entry| matches!(
                 entry,
                 crate::export::ExportEntry::Agent(agent)
                     if agent.summary.as_deref() == Some("Tests laufen, 3 von 5 Dateien fertig")
@@ -263,7 +263,12 @@ mod tests {
             !take_auto_turn(&mut app),
             "veraltete Meldung löst keinen Auto-Turn aus"
         );
-        let lines = app.cells.last().unwrap().display_lines(100, app.theme);
+        let lines = app
+            .conversation
+            .cells
+            .last()
+            .unwrap()
+            .display_lines(100, app.theme);
         assert!(lines.iter().any(|line| {
             line.spans
                 .iter()

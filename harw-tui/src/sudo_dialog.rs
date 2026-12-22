@@ -1009,7 +1009,7 @@ fn accept_prompt_scoped(app: &mut ChatApp, maybe_prompt: Option<SudoPrompt>) -> 
                     passwordless = prompt.passwordless(),
                     "tui.sudo.full_access"
                 );
-                let outcome = app.sudo.open_full_access(prompt, Instant::now());
+                let outcome = app.approval.sudo.open_full_access(prompt, Instant::now());
                 for notice in outcome.notices {
                     app.push_line(Role::System, notice);
                 }
@@ -1021,7 +1021,7 @@ fn accept_prompt_scoped(app: &mut ChatApp, maybe_prompt: Option<SudoPrompt>) -> 
                 passwordless = prompt.passwordless(),
                 "tui.sudo.prompt_shown"
             );
-            if let Some(notice) = app.sudo.open(prompt, Instant::now()) {
+            if let Some(notice) = app.approval.sudo.open(prompt, Instant::now()) {
                 tracing::warn!("tui.sudo.stale_prompt_closed");
                 app.push_line(Role::System, notice);
             }
@@ -1029,7 +1029,7 @@ fn accept_prompt_scoped(app: &mut ChatApp, maybe_prompt: Option<SudoPrompt>) -> 
         }
         None => {
             tracing::warn!("tui.sudo.prompt_channel_ended");
-            app.sudo.channel_closed();
+            app.approval.sudo.channel_closed();
             false
         }
     }
@@ -1045,7 +1045,7 @@ pub(crate) fn route_event(app: &mut ChatApp, event: TuiEvent) -> bool {
 }
 
 fn route_event_scoped(app: &mut ChatApp, event: TuiEvent) -> bool {
-    let outcome = app.sudo.handle_event(event, Instant::now());
+    let outcome = app.approval.sudo.handle_event(event, Instant::now());
     if let Some(notice) = outcome.notice {
         app.push_line(Role::System, notice);
     }
@@ -1061,7 +1061,7 @@ pub(crate) fn deny_open(app: &mut ChatApp) -> bool {
 }
 
 fn deny_open_scoped(app: &mut ChatApp) -> bool {
-    match app.sudo.deny_open() {
+    match app.approval.sudo.deny_open() {
         Some(notice) => {
             app.push_line(Role::System, notice);
             true

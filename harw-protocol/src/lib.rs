@@ -25,6 +25,7 @@ pub mod operator_command;
 pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;
+pub mod session_projection;
 pub mod session_wire;
 pub mod terminal;
 pub mod uia;

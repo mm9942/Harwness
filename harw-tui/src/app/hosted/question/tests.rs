@@ -37,13 +37,13 @@ fn typed_selection_and_private_text_never_submit_as_a_chat_message() -> TestResu
     let mut view = View::new("source".into(), Visit::new());
     view.caps = ClientCaps::OPERATE;
     let mut app = ChatApp::hosted(SessionId::new(), view.title());
-    app.input.insert_str("unsent draft");
+    app.interaction.input.insert_str("unsent draft");
     let request = request();
     view.frame(&mut app, SessionFrame::ApprovalRequested(request.clone()));
     view.frame(&mut app, SessionFrame::ApprovalRequested(request.clone()));
     assert_eq!(view.approvals.len(), 1);
-    assert!(app.plan_ui.is_open());
-    assert!(app.pending_approval_dialog.is_none());
+    assert!(app.session_ui.plan_ui.is_open());
+    assert!(app.approval.pending_approval_dialog.is_none());
     let now = Instant::now() + ASK_ARMING_DELAY;
     let question = view.question.as_mut().ok_or("question")?;
     for event in [
@@ -70,9 +70,9 @@ fn typed_selection_and_private_text_never_submit_as_a_chat_message() -> TestResu
     )?;
     assert_eq!(response.answers[0].selected, ["B"]);
     assert_eq!(response.answers[1].other.as_deref(), Some("private"));
-    assert_eq!(app.input.text(), "unsent draft");
-    assert!(app.export_entries.is_empty());
-    assert!(!app.plan_ui.is_open());
+    assert_eq!(app.interaction.input.text(), "unsent draft");
+    assert!(app.session_ui.export_entries.is_empty());
+    assert!(!app.session_ui.plan_ui.is_open());
     Ok(())
 }
 
@@ -98,16 +98,16 @@ fn reconnect_and_skip_never_answer_a_later_question() -> TestResult {
     assert_eq!(skip.decision, ReviewDecision::Rejected);
     assert!(skip.reason.is_none());
     view.remove_approval(&mut app, &first.id);
-    assert!(app.plan_ui.is_open());
+    assert!(app.session_ui.plan_ui.is_open());
     assert!(view.approval_shown.is_none());
     view.apply(
         &mut app,
         super::super::DriverEvent::Connection("reconnecting"),
     );
-    assert!(!app.plan_ui.is_open());
+    assert!(!app.session_ui.plan_ui.is_open());
     assert!(view.question.is_none() && view.approvals.is_empty());
     view.caps = ClientCaps::OBSERVE;
     view.queue_approval(&mut app, next);
-    assert!(!app.plan_ui.is_open());
+    assert!(!app.session_ui.plan_ui.is_open());
     Ok(())
 }

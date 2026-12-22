@@ -121,24 +121,38 @@ struct MissionContent<'a> {
 
 impl<'a> MissionContent<'a> {
     fn new(app: &'a ChatApp, width: u16, now: Instant) -> Self {
-        let source = app.mission.live_source(&app.agent_monitor, now);
-        let tool_started = source.and_then(|(live, _)| app.mission.tool_started(live));
-        let activity = app.jobs_ui.work_driver.as_ref();
+        let source = app
+            .monitoring
+            .mission
+            .live_source(&app.monitoring.agent_monitor, now);
+        let tool_started = source.and_then(|(live, _)| app.monitoring.mission.tool_started(live));
+        let activity = app.monitoring.jobs_ui.work_driver.as_ref();
         let active_work_driver = activity.filter(|activity| {
             activity.is_active()
                 && !source.is_some_and(|(_, pinned)| pinned)
-                && app.mission.live_detail_agent().is_none()
+                && app.monitoring.mission.live_detail_agent().is_none()
         });
         let live = match active_work_driver {
             Some(activity) => live_window::work_driver_view(activity, app.theme),
-            None => live_window::view(source, tool_started, &app.recency, width, app.theme, now),
+            None => live_window::view(
+                source,
+                tool_started,
+                &app.monitoring.recency,
+                width,
+                app.theme,
+                now,
+            ),
         };
-        let mut finished =
-            projection::terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs());
+        let mut finished = projection::terminal_aggregate(
+            &app.monitoring.agent_monitor,
+            app.monitoring.agent_monitor.jobs(),
+        );
         // PL-97 M3: die Fehlschlag-Bursts des Reducers speisen das NEW-Abzeichen.
         finished_window::apply_failure_bursts(
             &mut finished,
-            &app.activity.failure_badges(&app.agent_monitor),
+            &app.conversation
+                .activity
+                .failure_badges(&app.monitoring.agent_monitor),
         );
         Self {
             source,
@@ -175,7 +189,7 @@ impl<'a> MissionContent<'a> {
             area,
             buf,
             app.theme,
-            &app.mission.live_scroll,
+            &app.monitoring.mission.live_scroll,
             focused,
             None,
         );
@@ -190,8 +204,11 @@ impl<'a> MissionContent<'a> {
             status: rows.status_rows,
             composer: rows.input_height,
             live_body_lines,
-            finished: finished_window::rows_wanted(&self.finished, app.mission.finished_expanded),
-            cell_aspect_permille: app.cell_aspect_permille.get(),
+            finished: finished_window::rows_wanted(
+                &self.finished,
+                app.monitoring.mission.finished_expanded,
+            ),
+            cell_aspect_permille: app.viewport.cell_aspect_permille.get(),
         }
     }
 }
@@ -214,16 +231,16 @@ pub(super) fn compose_body(
     let content = MissionContent::new(app, area.width, Instant::now());
     let areas = crate::panes::classify_mission(
         area,
-        &app.panels,
+        &app.monitoring.panels,
         content.mission_rows(app, rows, content.live.body_lines_wanted()),
     );
-    let windows_shown = app.panels.agents_visible && !app.panels.maximized;
+    let windows_shown = app.monitoring.panels.agents_visible && !app.monitoring.panels.maximized;
     match areas.placement {
         MissionPlacement::PortraitStack if windows_shown => {
             compose_portrait(frame, app, queue_lines, rows, &areas, &content)
         }
         MissionPlacement::LandscapeThreeColumns | MissionPlacement::ShallowLandscape
-            if !app.panels.maximized =>
+            if !app.monitoring.panels.maximized =>
         {
             compose_columns(frame, app, queue_lines, rows, &areas, &content)
         }
@@ -256,7 +273,7 @@ fn revealed_presence(
     let panels = PanelState {
         agents_visible: true,
         maximized: false,
-        ..app.panels.clone()
+        ..app.monitoring.panels.clone()
     };
     let areas = crate::panes::classify_mission(area, &panels, content.mission_rows(app, rows, 0));
     MissionPresence {
@@ -269,7 +286,7 @@ fn revealed_presence(
 
 /// Status hint when the workbench is on but `drawn` says it got no area.
 fn workbench_hint(app: &ChatApp, drawn: bool) -> &'static str {
-    if app.panels.workbench_visible && !drawn {
+    if app.monitoring.panels.workbench_visible && !drawn {
         tr("chrome.workbench_hidden", WORKBENCH_HIDDEN_HINT)
     } else {
         ""
@@ -320,8 +337,8 @@ fn draw_cards(
     buf: &mut Buffer,
     theme: Theme,
 ) -> (Option<Rect>, Option<Rect>) {
-    let focus = app.panels.focus;
-    match (app.agent_detail.as_ref(), agents) {
+    let focus = app.monitoring.panels.focus;
+    match (app.monitoring.agent_detail.as_ref(), agents) {
         // Detailansicht ohne Vollbild (F11 in der Detailansicht): sie
         // ersetzt Agenten- und Jobs-Fenster; das Rad über ihr gehört ganz
         // der Detailansicht.
@@ -336,7 +353,7 @@ fn draw_cards(
                     theme,
                 );
             } else {
-                app.agent_monitor.render_agent_detail(
+                app.monitoring.agent_monitor.render_agent_detail(
                     &detail.agent,
                     cards,
                     buf,
@@ -353,7 +370,7 @@ fn draw_cards(
                 AgentsArea::Combined(agents)
             };
             agents_window::render(
-                &app.agent_monitor,
+                &app.monitoring.agent_monitor,
                 agents_area,
                 crate::agent_monitor::PanelScope::for_cards(finished_drawn),
                 buf,
@@ -362,12 +379,14 @@ fn draw_cards(
             );
             if let Some(jobs_area) = jobs {
                 jobs_window::render(
-                    app.agent_monitor.jobs(),
-                    &app.dod_mark.job_badges(app.agent_monitor.jobs()),
+                    app.monitoring.agent_monitor.jobs(),
+                    &app.monitoring
+                        .dod_mark
+                        .job_badges(app.monitoring.agent_monitor.jobs()),
                     jobs_area,
                     buf,
                     theme,
-                    &app.mission.jobs,
+                    &app.monitoring.mission.jobs,
                     focus == PaneFocus::Jobs,
                 );
             }
@@ -394,7 +413,7 @@ fn compose_portrait(
     let theme = app.theme;
     let history = split_queue(frame, areas.chat, queue_lines, rows.history_min, theme);
 
-    let focus = app.panels.focus;
+    let focus = app.monitoring.panels.focus;
     let (agents_region, jobs_region) = draw_cards(
         app,
         areas.agents,
@@ -421,16 +440,17 @@ fn compose_portrait(
             finished_area,
             buf,
             theme,
-            &app.mission.finished,
+            &app.monitoring.mission.finished,
             focus == PaneFocus::Finished,
-            app.dod_mark.visible(),
+            app.monitoring.dod_mark.visible(),
         );
     }
     if let Some(explorer_area) = areas.explorer {
         render_explorer_panel(app, explorer_area, buf, theme);
     }
     if let Some(workbench_area) = areas.workbench {
-        app.workbench
+        app.monitoring
+            .workbench
             .render(workbench_area, buf, theme, focus == PaneFocus::Workbench);
     }
 
@@ -442,13 +462,13 @@ fn compose_portrait(
         live: areas.live.is_some(),
         agents_hidden: areas.agents.is_none(),
     };
-    app.last_regions.set(scroll_routing::FrameRegions {
+    app.viewport.last_regions.set(scroll_routing::FrameRegions {
         agents: agents_region,
         jobs: jobs_region,
         finished: areas.finished,
         live: areas.live,
         dialog: rows.dialog_open.then_some(areas.composer),
-        plan: app.plan_ui.covers_history().then_some(history),
+        plan: app.session_ui.plan_ui.covers_history().then_some(history),
         presence,
         // Sichtbar: nach dem Einblenden gilt dieselbe Lage (ohne die
         // Detailansicht, die beim Schließen das Jobs-Fenster freigibt).
@@ -489,7 +509,7 @@ fn compose_columns(
 ) -> BodyAreas {
     let theme = app.theme;
     let area = rows.body_area(frame);
-    let focus = app.panels.focus;
+    let focus = app.monitoring.panels.focus;
     let three_columns = areas.placement == MissionPlacement::LandscapeThreeColumns;
     // Im dreispaltigen Querformat ist der Chat ein eigenes gerahmtes
     // Fenster; im flachen Querformat bleibt er wie bisher ohne Rahmen.
@@ -525,9 +545,9 @@ fn compose_columns(
                 finished_area,
                 buf,
                 theme,
-                &app.mission.finished,
+                &app.monitoring.mission.finished,
                 focus == PaneFocus::Finished,
-                app.dod_mark.visible(),
+                app.monitoring.dod_mark.visible(),
             );
         } else {
             finished_window::render(
@@ -535,9 +555,9 @@ fn compose_columns(
                 finished_area,
                 buf,
                 theme,
-                &app.mission.finished,
+                &app.monitoring.mission.finished,
                 focus == PaneFocus::Finished,
-                app.dod_mark.visible(),
+                app.monitoring.dod_mark.visible(),
             );
         }
     }
@@ -557,7 +577,7 @@ fn compose_columns(
             let strip = live_window::view(
                 content.source,
                 content.tool_started,
-                &app.recency,
+                &app.monitoring.recency,
                 live_area.width,
                 theme,
                 content.now,
@@ -569,11 +589,12 @@ fn compose_columns(
         render_explorer_panel(app, explorer_area, buf, theme);
     }
     if let Some(workbench_area) = areas.workbench {
-        app.workbench
+        app.monitoring
+            .workbench
             .render(workbench_area, buf, theme, focus == PaneFocus::Workbench);
     }
 
-    let (presence, revealed) = if app.panels.agents_visible {
+    let (presence, revealed) = if app.monitoring.panels.agents_visible {
         let presence = MissionPresence {
             jobs: jobs_region.is_some(),
             finished: areas.finished.is_some(),
@@ -596,13 +617,13 @@ fn compose_columns(
             revealed_presence(app, area, rows, content),
         )
     };
-    app.last_regions.set(scroll_routing::FrameRegions {
+    app.viewport.last_regions.set(scroll_routing::FrameRegions {
         agents: agents_region,
         jobs: jobs_region,
         finished: areas.finished,
         live: areas.live,
         dialog: rows.dialog_open.then_some(areas.composer),
-        plan: app.plan_ui.covers_history().then_some(history),
+        plan: app.session_ui.plan_ui.covers_history().then_some(history),
         presence,
         revealed,
     });
@@ -678,17 +699,17 @@ fn render_live_window(
     buf: &mut Buffer,
     focused: bool,
 ) {
-    if let Some(agent) = app.mission.live_detail_agent() {
+    if let Some(agent) = app.monitoring.mission.live_detail_agent() {
         // Keep the WorkDriver footer when the pane shows an agent's detail.
         // Leave enough height for the detail border and one content line.
         let activity = content.work_driver.as_deref().filter(|_| area.height > 3);
         let area = live_window::reserve_activity_row(area, activity, buf, app.theme);
-        app.agent_monitor.render_agent_detail(
+        app.monitoring.agent_monitor.render_agent_detail(
             &harw_types::SessionId(agent.to_owned()),
             area,
             buf,
-            &app.mission.live_scroll,
-            app.mission.live_detail_reasoning,
+            &app.monitoring.mission.live_scroll,
+            app.monitoring.mission.live_detail_reasoning,
         );
         return;
     }
@@ -704,7 +725,7 @@ fn render_live_window(
     let view = live_window::view(
         content.source,
         content.tool_started,
-        &app.recency,
+        &app.monitoring.recency,
         width,
         app.theme,
         content.now,
@@ -714,7 +735,7 @@ fn render_live_window(
         area,
         buf,
         app.theme,
-        &app.mission.live_scroll,
+        &app.monitoring.mission.live_scroll,
         focused,
         content.work_driver.as_deref(),
     );
@@ -731,7 +752,7 @@ fn render_reasoning_window(
     work_driver: Option<&str>,
 ) {
     let area = area.intersection(frame.area());
-    let pinned = app.mission.pinned_agent.as_deref();
+    let pinned = app.monitoring.mission.pinned_agent.as_deref();
     let inner_width = area.width.saturating_sub(2);
     let viewport = usize::from(
         area.height
@@ -744,19 +765,24 @@ fn render_reasoning_window(
     // zwischengespeichert, hier wird nicht neu umbrochen. Der gespeicherte
     // Versatz wird auf die Zeilen gekappt, die der Ring noch hält, damit der
     // Nutzer nicht in verworfene Zeilen scrollen kann.
-    let total = app.reasoning_feed.scroll_total(inner_width, pinned);
-    app.mission
+    let total = app
+        .conversation
+        .reasoning_feed
+        .scroll_total(inner_width, pinned);
+    app.monitoring
+        .mission
         .live_scroll
         .sync_layout(total, viewport, inner_width);
     let max_offset = app
+        .conversation
         .reasoning_feed
         .line_count(inner_width, pinned)
         .saturating_sub(viewport);
-    let scroll_from_bottom = app.mission.live_scroll.cap_offset(max_offset);
+    let scroll_from_bottom = app.monitoring.mission.live_scroll.cap_offset(max_offset);
     crate::mission::reasoning_feed::render(
         frame,
         area,
-        &app.reasoning_feed,
+        &app.conversation.reasoning_feed,
         scroll_from_bottom,
         focused,
         pinned,
@@ -776,7 +802,7 @@ fn compact_summary_line(
     focused: bool,
 ) -> Option<Line<'static>> {
     let theme = app.theme;
-    let monitor = &app.agent_monitor;
+    let monitor = &app.monitoring.agent_monitor;
     let jobs = monitor.jobs();
     // Die heutige Zusammenfassung ohne eigene Fokusmarke (die steht vorn).
     let legacy = crate::agent_monitor::render_collapsed_summary(monitor, width, theme, false);
@@ -839,8 +865,8 @@ fn compose_side_or_summary(
     // Schmale Terminals: das Agenten-Panel klappt zu einer Zeile über der
     // Statuszeile zusammen (ab `AGENTS_SUMMARY_MIN_HEIGHT` Zeilen, darunter
     // entfällt es ganz), damit der Chat seine Breite behält.
-    let agents_collapsed = app.panels.agents_visible
-        && !app.panels.maximized
+    let agents_collapsed = app.monitoring.panels.agents_visible
+        && !app.monitoring.panels.maximized
         && area.width < crate::panes::AGENTS_PANEL_MIN_TERMINAL_WIDTH;
     let agents_summary = if area.height >= crate::panes::AGENTS_SUMMARY_MIN_HEIGHT
         && area.height > input_height + history_min + 2
@@ -850,13 +876,13 @@ fn compose_side_or_summary(
                 app,
                 &content.finished,
                 area.width,
-                app.panels.focus == PaneFocus::Agents,
+                app.monitoring.panels.focus == PaneFocus::Agents,
             )
         } else {
             None
         };
-        if app.panels.agents_visible
-            && !app.panels.maximized
+        if app.monitoring.panels.agents_visible
+            && !app.monitoring.panels.maximized
             && let Some(activity) = content.work_driver.as_deref()
         {
             let mut summary = Line::styled(
@@ -905,19 +931,23 @@ fn compose_side_or_summary(
     }
     // Seitenpanels (Explorer links, Agenten rechts) teilen sich die obere
     // Fläche mit dem Verlauf; auf schmalen Terminals bleibt nur der Chat.
-    let pane_areas = crate::panes::split(body_area, &app.panels);
+    let pane_areas = crate::panes::split(body_area, &app.monitoring.panels);
     let history_area = pane_areas
         .chat
         .unwrap_or(Rect::new(body_area.x, body_area.y, 0, 0));
-    app.last_regions.set(scroll_routing::FrameRegions {
+    app.viewport.last_regions.set(scroll_routing::FrameRegions {
         agents: pane_areas.agents,
         dialog: dialog_open.then_some(input_area),
-        plan: app.plan_ui.covers_history().then_some(history_area),
+        plan: app
+            .session_ui
+            .plan_ui
+            .covers_history()
+            .then_some(history_area),
         revealed,
         ..scroll_routing::FrameRegions::default()
     });
     if let Some(agents_area) = pane_areas.agents {
-        if let Some(detail) = app.agent_detail.as_ref() {
+        if let Some(detail) = app.monitoring.agent_detail.as_ref() {
             if detail.job.is_some() {
                 // Plan R9, Teil F: Job-Detailansicht (Kopf und Log-Ende).
                 crate::jobs_panel::render_job_detail(
@@ -928,7 +958,7 @@ fn compose_side_or_summary(
                     theme,
                 );
             } else {
-                app.agent_monitor.render_agent_detail(
+                app.monitoring.agent_monitor.render_agent_detail(
                     &detail.agent,
                     agents_area,
                     frame.buffer_mut(),
@@ -938,11 +968,11 @@ fn compose_side_or_summary(
             }
         } else {
             crate::agent_monitor::render_agents_panel(
-                &app.agent_monitor,
+                &app.monitoring.agent_monitor,
                 agents_area,
                 frame.buffer_mut(),
                 theme,
-                app.panels.focus == PaneFocus::Agents,
+                app.monitoring.panels.focus == PaneFocus::Agents,
             );
         }
     }
@@ -950,15 +980,15 @@ fn compose_side_or_summary(
         render_explorer_panel(app, explorer_area, frame.buffer_mut(), theme);
     }
     if let Some(workbench_area) = pane_areas.workbench {
-        app.workbench.render(
+        app.monitoring.workbench.render(
             workbench_area,
             frame.buffer_mut(),
             theme,
-            app.panels.focus == PaneFocus::Workbench,
+            app.monitoring.panels.focus == PaneFocus::Workbench,
         );
     }
     // Vollbild eines anderen Panels blendet die Werkbank absichtlich aus.
-    let workbench_drawn = pane_areas.workbench.is_some() || app.panels.maximized;
+    let workbench_drawn = pane_areas.workbench.is_some() || app.monitoring.panels.maximized;
     BodyAreas {
         history: history_area,
         status: status_area,

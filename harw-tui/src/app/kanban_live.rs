@@ -166,7 +166,7 @@ fn collect_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, 
 impl ChatApp {
     /// Der Nachlade-Befehl der offenen Kanban-Ansicht, sonst `None`.
     fn open_kanban_refresh(&self) -> Option<String> {
-        match &self.overlay {
+        match &self.session_ui.overlay {
             Some(Overlay::View(view)) => view.refresh_command().filter(|command| {
                 command
                     .split_whitespace()
@@ -179,11 +179,15 @@ impl ChatApp {
 
     /// Die Wissenswurzel des Profils (Runtime-Montage), falls bekannt.
     fn kanban_knowledge_root(&self) -> Option<PathBuf> {
-        self.kanban_live.root_override.clone().or_else(|| {
-            self.runtime()
-                .and_then(|runtime| runtime.services().knowledge_store())
-                .map(|store| store.root().to_path_buf())
-        })
+        self.monitoring
+            .kanban_live
+            .root_override
+            .clone()
+            .or_else(|| {
+                self.runtime()
+                    .and_then(|runtime| runtime.services().knowledge_store())
+                    .map(|store| store.root().to_path_buf())
+            })
     }
 
     /// `true`, solange ein Board offen ist und eine Wissenswurzel bekannt ist
@@ -205,11 +209,11 @@ impl ChatApp {
         let (Some(refresh), Some(root)) =
             (self.open_kanban_refresh(), self.kanban_knowledge_root())
         else {
-            self.kanban_live.reset();
+            self.monitoring.kanban_live.reset();
             return false;
         };
         let dir = watched_dir(&root, board_from_refresh(&refresh));
-        if !self.kanban_live.poll_at(&dir, now) {
+        if !self.monitoring.kanban_live.poll_at(&dir, now) {
             return false;
         }
         self.queue_overlay_refresh();
@@ -293,30 +297,30 @@ mod tests {
     fn open_board_reloads_after_a_file_change_and_closed_views_stay_quiet() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut app = test_chat_app()?;
-        app.kanban_live = KanbanLiveWatch::with_root(temp.path());
+        app.monitoring.kanban_live = KanbanLiveWatch::with_root(temp.path());
         let start = Instant::now();
         // Ohne offenes Board: inaktiv.
         assert!(!app.kanban_live_active());
         assert!(!app.poll_kanban_live_at(start));
 
         app.open_overlay_view(Box::new(KanbanBoard::new()));
-        app.pending_fetches.clear();
+        app.session_ui.pending_fetches.clear();
         assert!(app.kanban_live_active());
         assert!(!app.poll_kanban_live_at(start));
-        assert!(app.pending_fetches.is_empty());
+        assert!(app.session_ui.pending_fetches.is_empty());
 
         let cards = watched_dir(temp.path(), None).join("default").join("cards");
         write_card(&cards, "card-1.md", "Karte")?;
         assert!(app.poll_kanban_live_at(start + KANBAN_LIVE_INTERVAL));
         assert_eq!(
-            app.pending_fetches,
+            app.session_ui.pending_fetches,
             vec![super::super::DataFetch::Overlay {
                 command: crate::kanban_board::REFRESH_COMMAND.to_owned(),
-                generation: app.overlay_generation,
+                generation: app.session_ui.overlay_generation,
             }]
         );
 
-        app.overlay = None;
+        app.session_ui.overlay = None;
         assert!(!app.kanban_live_active());
         assert!(!app.poll_kanban_live_at(start + KANBAN_LIVE_INTERVAL * 2));
         Ok(())

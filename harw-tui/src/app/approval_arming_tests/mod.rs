@@ -244,13 +244,15 @@ async fn ctrl_c_with_open_host_permit_dialog_cancels_turn_and_still_denies_promp
     let dialog = build_host_permit_dialog(&prompt);
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.deferred_input.push_back(TuiEvent::Key(KeyEvent::new(
-        KeyCode::Char('x'),
-        KeyModifiers::NONE,
-    )));
-    app.pending_host_permit_dialog = Some(dialog);
-    app.pending_host_permit = Some(prompt);
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui
+        .deferred_input
+        .push_back(TuiEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+    app.approval.pending_host_permit_dialog = Some(dialog);
+    app.approval.pending_host_permit = Some(prompt);
     let mut pending: Option<PendingApprovalPrompt> = None;
     let mut dialog_shown_at: Option<Instant> = None;
     let mut host_permit_shown_at = Some(Instant::now());
@@ -269,7 +271,7 @@ async fn ctrl_c_with_open_host_permit_dialog_cancels_turn_and_still_denies_promp
     );
     assert!(
         matches!(
-            app.pending_quit,
+            app.session_ui.pending_quit,
             Some(QuitArm {
                 label: "Ctrl+C",
                 ..
@@ -278,13 +280,13 @@ async fn ctrl_c_with_open_host_permit_dialog_cancels_turn_and_still_denies_promp
         "Ctrl+C muss den zweistufigen Beenden-Hinweis scharfstellen"
     );
     assert_eq!(
-        app.deferred_input.len(),
+        app.turn_ui.deferred_input.len(),
         1,
         "eingereihte Eingaben bleiben für die Auslieferung nach dem Abbruch"
     );
-    assert!(app.queue_kept_at.is_some());
-    assert!(app.pending_host_permit.is_none());
-    assert!(app.pending_host_permit_dialog.is_none());
+    assert!(app.turn_ui.queue_kept_at.is_some());
+    assert!(app.approval.pending_host_permit.is_none());
+    assert!(app.approval.pending_host_permit_dialog.is_none());
     assert!(host_permit_shown_at.is_none());
 
     // Bestehendes Verweigern bleibt zusätzlich bestehen, wird nicht ersetzt.
@@ -374,14 +376,14 @@ fn build_host_permit_dialog_keeps_the_command_wording_for_other_workers() -> Tes
 #[test]
 fn host_permit_prompt_arrival_opens_the_dialog_during_a_running_turn() -> TestResult {
     let mut app = test_chat_app()?;
-    assert!(app.pending_host_permit.is_none());
-    assert!(app.pending_host_permit_dialog.is_none());
+    assert!(app.approval.pending_host_permit.is_none());
+    assert!(app.approval.pending_host_permit_dialog.is_none());
 
     let (prompt, _answer) = build_host_permit_prompt(HostPermitVariant::SingleExecution);
     let shown_at = open_host_permit_prompt(&mut app, prompt);
 
-    assert!(app.pending_host_permit.is_some());
-    assert!(app.pending_host_permit_dialog.is_some());
+    assert!(app.approval.pending_host_permit.is_some());
+    assert!(app.approval.pending_host_permit_dialog.is_some());
     assert!(shown_at.elapsed() < Duration::from_secs(1));
     Ok(())
 }
@@ -394,7 +396,7 @@ async fn open_host_permit_prompt_denies_a_stale_open_prompt() -> TestResult {
     let mut app = test_chat_app()?;
     let (stale_prompt, stale_answer) = build_host_permit_prompt(HostPermitVariant::SingleExecution);
     open_host_permit_prompt(&mut app, stale_prompt);
-    assert!(app.pending_host_permit.is_some());
+    assert!(app.approval.pending_host_permit.is_some());
 
     let (fresh_prompt, _fresh_answer) = build_host_permit_prompt(HostPermitVariant::SessionLease);
     open_host_permit_prompt(&mut app, fresh_prompt);
@@ -406,7 +408,7 @@ async fn open_host_permit_prompt_denies_a_stale_open_prompt() -> TestResult {
         None,
         "the stale prompt must be denied, not silently dropped"
     );
-    assert!(app.pending_host_permit.is_some());
+    assert!(app.approval.pending_host_permit.is_some());
     Ok(())
 }
 
@@ -427,7 +429,7 @@ async fn apply_host_permit_decision_index_zero_approves_single_execution() -> Te
         Some(HostPermitVariant::SingleExecution)
     );
     assert!(
-        app.cells.iter().any(|cell| cell
+        app.conversation.cells.iter().any(|cell| cell
             .display_lines(80, app.theme)
             .iter()
             .any(|line| line_contains(line, "approved once"))),
@@ -450,7 +452,7 @@ async fn apply_host_permit_decision_index_one_approves_session_lease() -> TestRe
         Some(HostPermitVariant::SessionLease)
     );
     assert!(
-        app.cells.iter().any(|cell| cell
+        app.conversation.cells.iter().any(|cell| cell
             .display_lines(80, app.theme)
             .iter()
             .any(|line| line_contains(line, "HOST MODE ACTIVE"))),
@@ -470,8 +472,8 @@ async fn full_access_grants_a_host_session_lease_without_a_dialog() -> TestResul
     let handed_back =
         auto_grant_host_permit_in_mode(&mut app, prompt, Some(ApprovalMode::FullAccess));
     assert!(handed_back.is_none(), "Full Access beantwortet selbst");
-    assert!(app.pending_host_permit.is_none());
-    assert!(app.pending_host_permit_dialog.is_none());
+    assert!(app.approval.pending_host_permit.is_none());
+    assert!(app.approval.pending_host_permit_dialog.is_none());
     assert_eq!(
         answer
             .await
@@ -479,7 +481,7 @@ async fn full_access_grants_a_host_session_lease_without_a_dialog() -> TestResul
         Some(HostPermitVariant::SessionLease)
     );
     assert!(
-        app.cells.iter().any(|cell| cell
+        app.conversation.cells.iter().any(|cell| cell
             .display_lines(80, app.theme)
             .iter()
             .any(|line| line_contains(line, "HOST MODE ACTIVE"))),

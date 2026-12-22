@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_plan_updates">Cambios de planes de la sesión</string>
+    <string name="session_plan_observations">Última acción observada por plan y origen. Estos avisos no incluyen tarjetas Kanban.</string>
+    <string name="session_plan_root">Esta sesión</string>
+    <string name="session_plan_agent">Agente secundario %1$s</string>
+    <string name="session_plan_revision">Plan %1$s · Revisión %2$s</string>
+</resources>

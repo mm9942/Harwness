@@ -2754,6 +2754,8 @@ internal fun SessionActivityPanel(state: WorkspaceState, sessionId: String, sess
         currentTurnContext(state, sessionId)?.let { context ->
             item { SessionContextUsage(context) }
         }
+        val planUpdates = currentSessionPlanUpdates(state, sessionId)
+        if (planUpdates.isNotEmpty()) item { SessionPlanActivity(planUpdates) }
         snapshot?.lastSyncMillis?.let { millis ->
             item {
                 val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(ShortTime)

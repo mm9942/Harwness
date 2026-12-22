@@ -21,7 +21,7 @@
 //! - Terminal-Setup (Raw-Mode + Bracketed-Paste, **Alternate-Screen**) hinter
 //!   einem RAII-Guard (`TerminalGuard`), der den Terminalzustand bei *jedem*
 //!   Exit-Pfad (Fehler, Panic, sauberer Abbruch) zurückstellt.
-//! - Verlauf wird intern in `ChatApp::cells` gespeichert und über einen
+//! - Verlauf wird intern in `ConversationUi::cells` gespeichert und über einen
 //!   scrollbaren `Paragraph`-Widget im Fullscreen-Layout gerendert. Kein
 //!   `insert_before` / Terminal-Scrollback.
 //! - Interner Scroll: PageUp / PageDown verschieben den Scroll-Offset innerhalb
@@ -120,7 +120,13 @@ mod state_access;
 mod terminal;
 mod tool_history;
 mod turn_events;
+mod ui;
+mod ui_reducer;
 mod viewport;
+
+use ui_reducer::{Preview, UiEvent};
+
+use ui::*;
 
 pub use error::TuiError;
 use input::*;
@@ -933,144 +939,21 @@ pub enum Role {
 /// assert_eq!(app.cells_len(), 1);
 /// ```
 pub struct ChatApp {
-    /// Logischer Nachrichtenverlauf als typisierte Zellen, älteste zuerst.
-    cells: Vec<Box<dyn HistoryCell>>,
-    /// Editor-Zustand für die aktuelle Eingabezeile (Puffer, Cursor, History).
-    input: InputEditor,
-    /// Eingabeereignisse, die während eines Turns ankamen und nach ihm erneut
-    /// durch den normalen Editorpfad laufen. Dadurch bleibt der Composer auch
-    /// bei Modellarbeit und Freigabefragen vollständig bedienbar.
-    deferred_input: std::collections::VecDeque<TuiEvent>,
-    /// Konsolidierte `parent.message {kind: "info"}`-Zwischenstände je
-    /// Kind-Agent im 30s-Fenster (gespiegelt aus
-    /// `PARENT_INFO_MIN_INTERVAL` in `harw-core::child_comms`):
-    /// Kind-Name → (letzter Info-Text, Eingangszeitpunkt).
-    child_infos: std::collections::HashMap<String, (String, std::time::Instant)>,
-    /// Zwei zuletzt eingetroffene Agentenmeldungen als reine Anzeigekopie.
-    recency: crate::recency::RecencySlots,
-    /// Zustand des Live-Aktivitäts-Rankers: bestimmt die Reihenfolge der
-    /// Kind-Statusmeldungen in der Statuszeile (`app/live_order_glue.rs`).
-    /// Hinter einer `RefCell`, weil das Zeichnen nur `&ChatApp` hat.
-    live_order: RefCell<live_order_glue::LiveOrder>,
-    /// PL-97 C5: Projektion der virtuellen Live-Zellen im Verlauf
-    /// (`app/live_slots.rs`); hinter einer `RefCell`, weil das Zeichnen nur
-    /// `&ChatApp` hat.
-    live_slots: RefCell<live_slots::LiveSlots>,
-    /// PL-97 C2: presentation state of the Mission Control windows (Jobs and
-    /// Finished/Failed selection and scroll, LIVE pin and ranking).
-    mission: crate::mission::MissionUi,
-    /// TOML-gesteuertes Verhalten abgelaufener Kind-Statusmeldungen
-    /// (nach dem 30s-Fenster): `[tui].status_expiry` — konsolidieren oder
-    /// ausblenden. Default: konsolidieren.
-    status_expiry: harw_config::StatusExpiryMode,
-    /// PL-97 R1: Darstellung der Reasoning-Zusammenfassungen (`[tui]
-    /// reasoning`): `message` (ausgeklappter Markdown-Block, Vorgabe),
-    /// `collapsed` (eingeklappt) oder `hidden` (keine Zelle, kein Live-Text).
-    reasoning_mode: ReasoningDisplayMode,
-    /// Read-only Step-/TODO-Anzeige (h22): Bibliothekszustand der
-    /// `harw-step-list`; die Explorer-Ansicht rendert daraus nur Zeilen.
-    /// `None`, solange keine Liste geladen/gesetzt wurde.
-    step_list: Option<harw_step_list::StepList>,
-    /// Bereits abgeschickte Benutzertexte. Ein laufender Turn darf nie
-    /// abgebrochen oder vermischt werden; diese FIFO wird ausschließlich an
-    /// Turn-Grenzen abgearbeitet.
-    pending_turns: std::collections::VecDeque<String>,
-    /// `/image`: vorgemerkte Bilder für die nächste Nachricht.
-    images: crate::image_attach::ImageAttachments,
-    /// Befehle und Datenabrufe, die während eines laufenden Turns nebenläufig
-    /// laufen (Runde 4, Teil H; siehe [`busy_queue`]).
-    busy_jobs: BusyJobs,
-    /// Runde 5, Teil L: `/btw`-Nebenfrage (Schnappschuss, laufender Auftrag;
-    /// siehe [`btw`]).
-    btw: btw::BtwState,
+    pub(crate) conversation: ConversationUi,
+    interaction: InteractionUi,
+    turn_ui: TurnUi,
+    pub(crate) approval: ApprovalUi,
+    pub(crate) monitoring: MonitoringUi,
+    pub(crate) session_ui: SessionUi,
+    pub(crate) viewport: ViewportRenderer,
     /// Runde 6, Teil B: laufende `!`-Befehle (Host) und ihr Ergebniskanal
     /// (siehe [`operator_shell`]).
     operator_shell: operator_shell::OperatorShellJobs,
     remote_workspace: remote_workspace::State,
-    /// Kooperativer Abbruchgriff für den gerade laufenden Turn. `Ctrl+C`
-    /// löst ihn auch dann aus, wenn kein Freigabe-Dialog sichtbar ist.
-    active_cancel: Option<CancelToken>,
-    provider_retry: Option<ModelRetryProgress>,
-    /// Zeitpunkt, zu dem `Ctrl+C` zuletzt einen Abbruch angefordert hat,
-    /// solange dieser noch aussteht. Rein transienter Statuszeilen-Hinweis
-    /// (siehe [`render_viewport`]) — im Gegensatz zu `push_line` erzeugt das
-    /// KEINE dauerhafte Verlaufszeile. Wird beim Start eines neuen Turns
-    /// (`active_cancel` wird neu gesetzt) und beim Ende des laufenden Turns
-    /// (`active_cancel = None`) wieder gelöscht.
-    cancel_requested_at: Option<Instant>,
-    /// Zeitpunkt, zu dem `Ctrl+C` einen Turn abgebrochen hat, während die
-    /// Eingabe-Warteschlange (`deferred_input`/`pending_turns`) nicht leer war
-    /// (Runde 4: die Warteschlange bleibt erhalten und wird nach dem Abbruch
-    /// ausgeliefert, statt verworfen zu werden). Rein transienter
-    /// Statuszeilen-Hinweis (siehe [`render_viewport`]), analog zu
-    /// `cancel_requested_at` — erzeugt KEINE dauerhafte Verlaufszeile. Wird an
-    /// denselben Stellen wie `cancel_requested_at` zurückgesetzt (neuer Turn,
-    /// Turn-Ende).
-    queue_kept_at: Option<Instant>,
-    /// Ein erstes Escape schließt nur Popup/History-Navigation; ein zweites
-    /// Escape leert den Composer.
-    escape_armed: bool,
-    /// Scroll-Zustand der Chat-Ansicht (Offset, Auto-Follow).
-    scroll: ChatScroll,
-    /// Persistente Eingabe-Historie; überdauert die Sitzung als Datei.
-    input_history: InputHistoryStore,
-    /// Befehlsverzeichnis für das `/command`-Popup (Autocomplete-Anzeige).
-    command_registry: CommandRegistry,
-    /// Geöffnetes `/command`-Popup oder `None` wenn geschlossen.
-    command_popup: Option<CommandPopup>,
-    /// R10 Welle 3B: kanonische Namen der Befehle, die diese Sitzung
-    /// (kompilierter Agent, [`crate::fixed_agent`]) weder im Popup, in der
-    /// Vervollständigung noch beim Dispatch zeigt. Kleingeschrieben; leer für
-    /// die normale, uneingeschränkte TUI. Siehe [`Self::with_hidden_commands`].
-    hidden_commands: Vec<String>,
-    /// R10 Welle 3B: Titel-Überschreibung für die Statuszeile (Name und
-    /// Kurz-Digest des kompilierten Agenten). `None` zeigt keinen
-    /// zusätzlichen Titel. Siehe [`Self::with_title_override`].
-    title_override: Option<String>,
-    /// R10 Welle 3B: erlaubte `/model switch`-Ziele (`provider`, `model`),
-    /// wenn `Some` — ein Ziel außerhalb der Liste wird abgelehnt, statt
-    /// dispatcht zu werden. `None` lässt `/model switch` uneingeschränkt.
-    /// Siehe [`Self::with_model_switch_allowlist`].
-    model_switch_allowlist: Option<Vec<(String, String)>>,
     /// Explicit locale of this session; never inferred from thread state.
     language: harw_config::UiLanguage,
     /// Configured theme, with terminal detection for `auto`.
     theme: style::Theme,
-    /// Über die Session-Laufzeit aufsummierte Token-Nutzung (aus
-    /// `SessionEvent::TurnCompleted`). Wird in der Statuszeile angezeigt.
-    total_usage: TokenUsage,
-    /// Live-Zustand aller Agenten (Wurzel, Kinder, UIA-Worker) aus dem
-    /// agenten-übergreifenden Bus; speist Agenten-Panel und Statuszeile.
-    agent_monitor: crate::agent_monitor::AgentMonitor,
-    /// `child_id` → Verlaufszelle eines Kindes, über den Turn hinaus, der es
-    /// gestartet hat. Ein in den Hintergrund gegebener Orchestrator meldet
-    /// seinen Fortschritt nur noch über den Agenten-Hub; ohne diese Zuordnung
-    /// bliebe seine Zelle auf „läuft · 0 Tools · 0 Tok" stehen
-    /// (Befund 2026-09-28, siehe [`ChatApp::sync_child_cell`]).
-    child_cells: HashMap<String, Arc<Mutex<SubAgentCell>>>,
-    /// Abonnement auf [`harw_core::AgentEventHub`]; nicht-blockierend geleert
-    /// bei jedem Spinner-Tick und jedem Turn-Event ([`Self::drain_agent_events`]).
-    agent_rx: Option<tokio::sync::broadcast::Receiver<harw_core::AgentEvent>>,
-    /// Runde 5, Teil C: Beobachtung der Dateien eines offenen Kanban-Boards
-    /// ([`kanban_live::KanbanLiveWatch`]).
-    kanban_live: kanban_live::KanbanLiveWatch,
-    /// Live gestreamter Assistant-Text der laufenden Modell-Runde der Wurzel;
-    /// transient unter dem Verlauf gezeichnet, geleert sobald die finale
-    /// Nachricht als Zelle vorliegt.
-    live_stream: String,
-    /// Live gestreamtes Reasoning der laufenden Runde (nur Vorschau).
-    live_reasoning: String,
-    /// Sichtbarkeit und Fokus der Seitenpanels.
-    panels: crate::panes::PanelState,
-    /// Offene Detailansicht eines Agenten im Agenten-Panel (Enter);
-    /// `None` = Listenansicht.
-    agent_detail: Option<AgentDetailState>,
-    /// Aktive Tastenbelegung (Standard oder aus der Keybindings-Datei, siehe
-    /// [`Self::set_key_bindings`]); gilt für Panels und Composer.
-    key_bindings: KeyBindings,
-    /// Explorer-Panel über den gesamten Projektbaum; beim ersten Einblenden
-    /// angelegt und im Hintergrund indiziert.
-    explorer: Option<crate::explorer_panel::ExplorerPanel>,
     /// `/`-Command-Adapter, gebaut aus der `OperationRegistry`
     /// (`CommandAdapter::from_operation` pro registrierter Op). Treibt die
     /// echte Ausführung von `/command`-Zeilen (siehe [`Self::adapters`]).
@@ -1102,215 +985,20 @@ pub struct ChatApp {
     /// sodass `/effort`-, `/model`- und `/mode`-Ops denselben Zustand sehen wie
     /// der Renderer.
     session_controller: Arc<TuiSessionController>,
-    /// Letzte in `draw_viewport` berechnete Gesamtzeilenzahl der History
-    /// (nach Wrapping bei aktueller Terminalbreite). Wird von `handle_key`
-    /// gelesen, damit PageUp/PageDown/Home/End mit echten statt
-    /// hartcodierten Werten arbeiten. `Cell` statt eines Feldes hinter `&mut`,
-    /// weil `draw_viewport` nur `&ChatApp` erhält (Zeichnen soll den Zustand
-    /// nicht mutieren müssen) — vor dem ersten Draw ist der Wert `0`.
-    last_history_total_lines: Cell<u16>,
-    /// Letzte in `draw_viewport` gemessene sichtbare Zeilenzahl des
-    /// History-Bereichs (`history_area.height`). Fallback vor dem ersten
-    /// Draw ist `20`, passend zum früheren hartcodierten Platzhalterwert.
-    last_history_visible_rows: Cell<u16>,
-    /// Flächen des letzten Frames (Agenten-Panel, Dialog, Plan) für das
-    /// Maus-Routing ([`scroll_routing::route_scroll_input`]).
-    last_regions: Cell<scroll_routing::FrameRegions>,
-    /// Fußzeile mit Agentenzahlen unter dem Composer. Standardmäßig aus: die
-    /// zusätzliche Zeile verschiebt die zellgenauen Fensteranker (PL-97 C2/C3).
-    footer_counts_enabled: bool,
-    /// Hochformat-Fenster „Reasoning“: zeitlich geordneter Strom aller
-    /// Agenten (Root und Kinder), je Zeile mit der Rolle davor.
-    pub(crate) reasoning_feed: crate::mission::reasoning_feed::ReasoningFeed,
-    /// Seitenverhältnis einer Terminalzelle (Breite/Höhe ×1000) für die
-    /// quadratischen Agents/Jobs-Fenster; `0` = unbekannt (Vorgabe 500).
-    /// Gesetzt von [`Self::refresh_cell_aspect`].
-    pub(crate) cell_aspect_permille: Cell<u16>,
-    /// Feste Vorgabe aus `[harness.tui] cell_aspect` (schlägt die Messung).
-    cell_aspect_override: Option<u16>,
-    /// Nächstes Bild zeichnet den ganzen Bildschirm neu (`Terminal::clear`
-    /// vor `draw`): nach einer Größenänderung und auf `Ctrl+L`. ratatui
-    /// schreibt sonst nur geänderte Zellen; zählt der Terminal-Emulator eine
-    /// Zeichenbreite anders (tmux, Handy-Terminals), blieben Reste stehen und
-    /// Zeilen vermischten sich (Befund 2026-09-28).
-    full_redraw: Cell<bool>,
     /// Kind-Spawn-Autorität dieser Session, falls konfiguriert. Wird als
     /// [`ChildTurnDriver`] an [`ApprovalDriver::drive_to_completion`] gereicht,
     /// damit ein `TurnOutcome::AwaitingChild` real weitergetrieben wird statt
     /// den Turn stehenzulassen. `None` beantwortet jeden Handoff mit einem
     /// Fehlerergebnis (der Turn endet trotzdem regulär).
     managed_spawner: Option<Arc<ManagedAgentSpawner>>,
-    /// Append-only Orchestrierungsbeobachtungen, die beim Resume aus dem
-    /// StateStore geladen wurden. Sie sind reine Anzeigehistorie und werden
-    /// nie in den lebenden Controller zurückgespielt.
-    historic_agent_events: Vec<AgentOrchestrationEvent>,
-    /// Zuletzt beobachteter Interaktionsmodus der Session. Wird an der
-    /// Turn-Grenze aus [`AgentSession::mode`] nachgezogen bzw. aus
-    /// [`TurnEvent::ModeChanged`] übernommen und in der Statuszeile angezeigt.
-    active_mode: InteractionMode,
     /// Optionale Plan-/Ziel-Dienste der Composition-Root für [`PlanGraphCell`]
     /// und [`GoalCell`]; `None` degradiert beide zu Systemzeilen.
     plan_services: Option<TuiPlanServices>,
-    /// Runde 5, Teil P: Goal-Marke und Übergänge (`crate::goal_marker`).
-    goal_tracker: crate::goal_marker::GoalTracker,
-    /// PL-97 D5: DoD-Marke der Statuszeile und Titelzusatz des
-    /// Finished-/Failed-Fensters (gelesen über `/dod status`, siehe
-    /// [`poll_dod_mark`]).
-    dod_mark: crate::dod_view::DodMarkFeed,
-    /// Weckt [`run_loop`], wenn ein nebenläufiger DoD-Markenabruf fertig ist
-    /// (gesetzt beim Start von [`run_loop`]).
-    dod_mark_waker: Option<FrameRequester>,
-    /// Detailgrad, mit dem Werkzeugzellen gerendert werden (Plan Schritt 2
-    /// „Verbosity"); gesetzt über [`Self::with_verbose_tools`].
-    tool_verbosity: ToolVerbosity,
-    /// Alle bisher angehängten Top-Level-Werkzeugzellen (einzeln oder
-    /// gruppiert), in Ankunftsreihenfolge — Grundlage für Ctrl+O „letzte bzw.
-    /// alle aufklappen" (Plan Schritt 2).
-    tool_cells: Vec<ToolCellHandle>,
-    /// Die aktuell offene Lese-Gruppe aufeinanderfolgender `fs.*`-Aufrufe,
-    /// sofern noch erweiterbar; `None` schließt implizit jede vorherige
-    /// Gruppe (Plan Schritt 2 „Gruppierung").
-    open_tool_group: Option<Arc<Mutex<ToolGroupCell>>>,
-    /// PL-97 M3: Aktivitäts-Reducer der Wurzel-Werkzeugzellen (entscheidet
-    /// die Gruppierung, siehe [`activity_glue`]).
-    activity: activity_glue::ActivityGlue,
-    /// Zuletzt als Zelle gezeigter Plan-Stand: der nächste
-    /// `TurnEvent::PlanUpdated` desselben Plans rendert nur das Delta
-    /// (R18 F4).
-    last_shown_plan: Option<harw_plan::Plan>,
-    /// Runde 5, Teil I: Live-Blöcke der Kind-Agenten (Orchestratoren) unter
-    /// ihrer Agent-Zeile; siehe [`crate::child_stream`].
-    child_stream: crate::child_stream::ChildStreamRegistry,
-    /// Ctrl+O-Vormerkung: `true` unmittelbar nach einem Druck, der nur die
-    /// letzte Werkzeugzelle umgeschaltet hat — ein erneuter Druck schaltet
-    /// dann alle um (Plan Schritt 2).
-    ctrl_o_expand_last_armed: bool,
-    /// Die aktuell offene Freigabefrage, die anstelle des Composers gezeichnet
-    /// wird (Plan Schritt 3); `None` zeigt den normalen Composer.
-    pending_approval_dialog: Option<ApprovalDialog>,
-    /// Die aktuell offene Host-Permit-Frage, die anstelle des Composers
-    /// gezeichnet wird (Plan „UIA-Shell-Worker und Shell-Modus", Schritt 2);
-    /// `None` zeigt den normalen Composer. Unabhängig von
-    /// `pending_approval_dialog`: beide Fragearten können, streng
-    /// nacheinander, während desselben Turns auftreten — `y`/`n` gehen immer
-    /// zuerst an eine offene [`ApprovalDialog`]-Frage, erst danach an diese.
-    pending_host_permit: Option<HostPermitPrompt>,
-    /// Der aus [`Self::pending_host_permit`] gebaute Auswahldialog
-    /// („Einmalig" / „Host-Arbeitsphase" / „Nein"); immer gemeinsam mit
-    /// `pending_host_permit` gesetzt bzw. geleert.
-    pending_host_permit_dialog: Option<ChoiceDialog>,
-    /// Runde 5, Teil B: eigenes sudo-Freigabefenster (`host.sudo_exec`) samt
-    /// Fragekanal und Sitzungs-Merken des Passworts (siehe
-    /// [`crate::sudo_dialog`]). Ein offenes Fenster fängt jede Eingabe ab.
-    pub(crate) sudo: crate::sudo_dialog::SudoUi,
-    /// Runde 5, Teil F: Plan-Fenster (`plan.exit`, `plan.enter`,
-    /// `ask_user`), Plan-Fragekanal und geteilter Plan-Zustand (siehe
-    /// [`crate::plan_dialog`], `app/plan_mode.rs`). Ein offenes Fenster fängt
-    /// jede Eingabe ab.
-    pub(crate) plan_ui: crate::plan_dialog::PlanUi,
-    plan_work_driver: plan_mode::PlanWorkDriverState,
-    /// Vorgemerktes Ziel des Shift+Tab-Zyklus, solange ein Turn läuft (Plan
-    /// Schritt 5, AP W5-05: der Wechsel gilt erst an der nächsten Turn-Grenze).
-    pending_permission_stage: Option<PermissionCycleStage>,
-    /// Interaktionsmodus, zu dem der Zyklus nach Verlassen der `Plan`-Stufe
-    /// zurückkehrt (Plan Schritt 5).
-    mode_before_plan: Option<InteractionMode>,
-    /// Vollflächiges Overlay (Session-Picker, `/export`-, Modell/Provider-,
-    /// Effort-Auswahl), das den normalen Eingabe-/Popup-Pfad ersetzt (Plan
-    /// Schritt 6/7, Welle 4a/7b).
-    overlay: Option<Overlay>,
     /// Terminal windows are independent of every chat composer and overlay.
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal_workspace: Option<RefCell<remote_terminal::Workspace>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
     pub(crate) command_workspace: Option<pinned_command::Workspace>,
-    /// Gesprächsverlauf als quellcode-unabhängige Einträge für `/export`
-    /// (Contract „Nachträgliche Entscheidungen", Slice E1); parallel zu
-    /// `cells` aufgebaut, weil [`HistoryCell`] keinen Text-Accessor bietet.
-    export_entries: Vec<ExportEntry>,
-    /// Anzeigetitel der Sitzung, sobald bekannt (Plan Schritt 7); `None` zeigt
-    /// keinen Titel in der Statuszeile.
-    session_title: Option<String>,
-    /// Kontext für die einmalige Titel-Job-Anstoßung nach dem ersten
-    /// abgeschlossenen Turn (Plan Schritt 7); wird beim ersten Gebrauch über
-    /// `take()` konsumiert.
-    title_job_context: Option<TitleJobContext>,
-    /// Wurzelverzeichnis des Session-Stores (Transcripts und
-    /// `.meta.json`-Sidecars), sofern der Composition-Root (`runtime_root.rs`)
-    /// sie kennt — anders als [`Self::title_job_context`]s
-    /// `session_store_root` wird dieses Feld **unabhängig** davon gesetzt,
-    /// ob `[session] title_generation` aktiv ist (Export-Datum bei Resume für
-    /// jede Session). `None`, wenn `/resume` in diesem Lauf gar nicht
-    /// konfiguriert ist. Genutzt von [`apply_session_store_started_at`].
-    session_store_root: Option<std::path::PathBuf>,
-    /// Startzeit des aktuellen TUI-/Resume-Laufs für Exportmetadaten.
-    export_started_at: Option<String>,
-    /// Zuletzt aus `SessionConfigured` bzw. der Laufzeit bekannte Modell-ID.
-    export_session_model: Option<String>,
-    /// Bekannte, nicht-sensitive Erweiterungsmetadaten des Laufs.
-    export_meta_extensions: ExportMetaExtensions,
-    /// Optionen/Format des letzten Marker-Exports, solange dessen Zielauswahl
-    /// geöffnet ist.
-    pending_export_options: Option<ExportOptions>,
-    pending_export_format: ExportOutputFormat,
-    /// „Scharfgestellter" Beenden-Hinweis (4c): ein erster Ctrl+C/Ctrl+D setzt
-    /// dieses Feld; ein zweiter Druck derselben Taste innerhalb von
-    /// [`QUIT_HINT_WINDOW`] beendet die Sitzung. Vormals eine lokale Variable
-    /// in [`run_loop`] — jetzt ein `ChatApp`-Feld, damit auch der Busy-Pfad
-    /// ([`handle_busy_event`]) dieselbe Scharfstellung lesen und setzen kann
-    /// (Ctrl+C während eines laufenden Turns bricht zusätzlich ab, statt nur
-    /// zu beenden).
-    pending_quit: Option<QuitArm>,
-    /// Welle 4c: gesetzt von [`handle_busy_event`], wenn ein zweiter
-    /// Ctrl+C-Druck während eines laufenden Turns innerhalb von
-    /// [`QUIT_HINT_WINDOW`] eintrifft. [`run_loop`] prüft dieses Feld direkt
-    /// nach jedem `run_turn_streaming(...)`-Rückkehrpunkt und beendet dann
-    /// sofort — derselbe Ausgang wie [`HarwEvent::Quit`] im Idle-Pfad. Ein
-    /// eigenes `bool`-Feld statt eines durchgereichten `harw_tx`, weil
-    /// `handle_busy_event` selbst keinen Zugriff auf den Ereigniskanal hat
-    /// (siehe Plan „Ctrl+C-Hard-Interrupt, UI-Teil", Punkt 6).
-    hard_quit_requested: bool,
-    /// Plan R9, Teil F: Takt der Jobs-Gruppe und Wahl im Beenden-Dialog.
-    jobs_ui: jobs_glue::JobsUi,
-    pub(crate) work_driver_activity_filter: Option<crate::WorkDriverActivityFilter>,
-    /// Zuletzt in dieser Sitzung tatsächlich gestartete `!`-Befehl (ohne
-    /// führendes `!`), für `!!` (Plan Teil F: `!`-Modus wie in Claude Code).
-    /// `None`, solange noch kein `!`-Befehl gelaufen ist. Wird nach jedem
-    /// `!`/`!!`-Lauf mit einem [`ShellRunOutcome`] neu gesetzt — unabhängig
-    /// vom Exit-Code, denn auch ein fehlgeschlagener Befehl bleibt
-    /// wiederholbar.
-    last_shell_command: Option<String>,
-    /// Vormerkung für [`TerminalGuard::reassert_terminal_modes`] (Register
-    /// "CSI-Sicherheitsnetz und Paste-Platzhalter", Punkt 7): `true`, sobald
-    /// ein Ereignis eingetreten ist, nach dem Raw-Mode/Alternate-Screen/Bracketed-Paste/
-    /// Maus-Capture beschädigt zurückgekommen sein könnten (Ctrl+H beendet
-    /// eine Host-Arbeitsphase, siehe [`Self::end_host_mode`], oder ein
-    /// `shell.exec`-Werkzeugaufruf endet, siehe `handle_turn_event`).
-    /// Gesetzt an diesen beiden Stellen, weil dort kein `&mut TerminalGuard`
-    /// zur Hand ist; von einem Aufrufer, der einen Guard besitzt, über
-    /// [`Self::take_needs_terminal_reassert`] konsumiert.
-    needs_terminal_reassert: bool,
-    /// Werkbank-Panel (rechte Spalte, `F5`); lädt über
-    /// [`WorkbenchPane::refresh_command`] (Sitzung oder Projekt), sobald sichtbar und veraltet.
-    workbench: WorkbenchPane,
-    /// Geöffnetes `@`-Erwähnungs-Popup oder `None`.
-    mention_popup: Option<MentionPopup>,
-    /// Ausstehende Datenabrufe, abgearbeitet am Anfang jeder
-    /// [`run_loop`]-Runde (siehe [`DataFetch`]).
-    pending_fetches: Vec<DataFetch>,
-    /// Slash-Zeilen aus synchronen Pfaden ohne Ereigniskanal (z. B.
-    /// Werkbank-Tasten), die [`run_loop`] im Leerlauf als
-    /// [`HarwEvent::Command`] abschickt.
-    pending_commands: std::collections::VecDeque<String>,
-    /// Generation der aktuell offenen generischen Ansicht
-    /// ([`Overlay::View`]); wächst bei jedem Öffnen.
-    overlay_generation: u64,
-    /// Runde 5, Teil K: Meldungen und Leerlauf-Zustand der Hintergrund-Agenten.
-    background: background_agents::BackgroundUi,
-    /// Runde 5, Teil O: Nachfrage vor einem Esc-Abbruch mit laufenden Kindern.
-    esc_confirm: turn_safety::EscConfirm,
-    /// Runde 5, Teil O: Freigabe-Fragen von Kind-Agenten.
-    child_approvals: child_approvals::ChildApprovalUi,
 }
 
 /// Handgeschriebene `Debug`-Implementierung, da [`CommandAdapter`] (enthält
@@ -1321,42 +1009,54 @@ impl std::fmt::Debug for ChatApp {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ChatApp")
-            .field("cells_len", &self.cells.len())
-            .field("input", &self.input.text())
-            .field("turn_running", &self.active_cancel.is_some())
-            .field("scroll_offset", &self.scroll.offset())
-            .field("command_popup_open", &self.command_popup.is_some())
+            .field("cells_len", &self.conversation.cells.len())
+            .field("input", &self.interaction.input.text())
+            .field("turn_running", &self.turn_ui.active_cancel.is_some())
+            .field("scroll_offset", &self.viewport.scroll.offset())
+            .field(
+                "command_popup_open",
+                &self.interaction.command_popup.is_some(),
+            )
             .field("theme", &self.theme)
-            .field("total_usage", &self.total_usage)
+            .field("total_usage", &self.session_ui.total_usage)
             .field("adapters_len", &self.adapters.len())
             .field("session_id", &self.session_id)
             .field("session_controller", &self.session_controller)
-            .field("active_mode", &self.active_mode)
+            .field("active_mode", &self.session_ui.active_mode)
             .field("has_managed_spawner", &self.managed_spawner.is_some())
             .field("has_plan_services", &self.plan_services.is_some())
             .field("has_runtime", &self.runtime.is_some())
-            .field("tool_verbosity", &self.tool_verbosity)
-            .field("tool_cells_len", &self.tool_cells.len())
-            .field("agent_detail", &self.agent_detail)
+            .field("tool_verbosity", &self.conversation.tool_verbosity)
+            .field("tool_cells_len", &self.conversation.tool_cells.len())
+            .field("agent_detail", &self.monitoring.agent_detail)
             .field(
                 "has_pending_approval_dialog",
-                &self.pending_approval_dialog.is_some(),
+                &self.approval.pending_approval_dialog.is_some(),
             )
             .field(
                 "has_pending_host_permit_dialog",
-                &self.pending_host_permit_dialog.is_some(),
+                &self.approval.pending_host_permit_dialog.is_some(),
             )
             .field("host_mode_active", &self.host_mode_active())
-            .field("sudo", &self.sudo)
+            .field("sudo", &self.approval.sudo)
             // Runde 5, Teil F.
-            .field("plan_ui", &self.plan_ui)
-            .field("pending_permission_stage", &self.pending_permission_stage)
-            .field("has_overlay", &self.overlay.is_some())
-            .field("export_entries_len", &self.export_entries.len())
-            .field("session_title", &self.session_title)
-            .field("has_title_job_context", &self.title_job_context.is_some())
-            .field("pending_quit_armed", &self.pending_quit.is_some())
-            .field("hard_quit_requested", &self.hard_quit_requested)
+            .field("plan_ui", &self.session_ui.plan_ui)
+            .field(
+                "pending_permission_stage",
+                &self.approval.pending_permission_stage,
+            )
+            .field("has_overlay", &self.session_ui.overlay.is_some())
+            .field("export_entries_len", &self.session_ui.export_entries.len())
+            .field("session_title", &self.session_ui.session_title)
+            .field(
+                "has_title_job_context",
+                &self.session_ui.title_job_context.is_some(),
+            )
+            .field(
+                "pending_quit_armed",
+                &self.session_ui.pending_quit.is_some(),
+            )
+            .field("hard_quit_requested", &self.session_ui.hard_quit_requested)
             .finish()
     }
 }
@@ -1672,6 +1372,7 @@ fn local_intercept_for_scoped(app: &ChatApp, raw: &str) -> Option<LocalIntercept
     // (fixed agent) meldet `local_commands::intercept` wie gewohnt.
     if crate::dod_view::is_view_command(raw)
         && !app
+            .interaction
             .hidden_commands
             .iter()
             .any(|hidden| hidden.eq_ignore_ascii_case("dod"))
@@ -1684,10 +1385,10 @@ fn local_intercept_for_scoped(app: &ChatApp, raw: &str) -> Option<LocalIntercept
     let (live_provider, live_model) = app.live_model();
     let project_root = std::path::PathBuf::from(&app.project_root);
     let ctx = LocalCommandContext {
-        registry: &app.command_registry,
+        registry: &app.interaction.command_registry,
         config: config.as_deref(),
-        key_bindings: &app.key_bindings,
-        active_mode: app.active_mode,
+        key_bindings: &app.interaction.key_bindings,
+        active_mode: app.session_ui.active_mode,
         approval: app.current_approval(),
         live_provider: live_provider.as_deref(),
         live_model: live_model.as_deref(),
@@ -1698,8 +1399,8 @@ fn local_intercept_for_scoped(app: &ChatApp, raw: &str) -> Option<LocalIntercept
         known_roles: KNOWN_ROLES,
         // R10 Welle 3B: fixed-agent-Beschränkungen, leer/`None` für die
         // normale, uneingeschränkte TUI.
-        hidden_commands: &app.hidden_commands,
-        model_switch_allowlist: app.model_switch_allowlist.as_deref(),
+        hidden_commands: &app.interaction.hidden_commands,
+        model_switch_allowlist: app.session_ui.model_switch_allowlist.as_deref(),
     };
     local_commands::intercept(raw, &ctx)
 }
@@ -1745,19 +1446,20 @@ fn apply_local_intercept_scoped(
         }
         LocalIntercept::TogglePanel(PanelToggle::Workbench) => app.toggle_workbench(),
         LocalIntercept::TogglePanel(PanelToggle::Agents) => {
-            app.panels.agents_visible = !app.panels.agents_visible;
-            if !app.panels.agents_visible && app.panels.focus.is_mission() {
-                app.panels.focus = crate::panes::PaneFocus::Chat;
-                app.panels.maximized = false;
+            app.monitoring.panels.agents_visible = !app.monitoring.panels.agents_visible;
+            if !app.monitoring.panels.agents_visible && app.monitoring.panels.focus.is_mission() {
+                app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+                app.monitoring.panels.maximized = false;
             }
             app.sync_agent_detail();
         }
         LocalIntercept::TogglePanel(PanelToggle::Explorer) => {
-            app.panels.explorer_visible = !app.panels.explorer_visible;
-            if !app.panels.explorer_visible && app.panels.focus == crate::panes::PaneFocus::Explorer
+            app.monitoring.panels.explorer_visible = !app.monitoring.panels.explorer_visible;
+            if !app.monitoring.panels.explorer_visible
+                && app.monitoring.panels.focus == crate::panes::PaneFocus::Explorer
             {
-                app.panels.focus = crate::panes::PaneFocus::Chat;
-                app.panels.maximized = false;
+                app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+                app.monitoring.panels.maximized = false;
             }
             app.ensure_explorer();
         }
@@ -1795,13 +1497,16 @@ fn apply_local_intercept_scoped(
         LocalIntercept::AttachImage(args) => {
             let home = harw_home::paths::home_dir().ok();
             let base = std::path::PathBuf::from(&app.project_root);
-            let note = app.images.command(&args, home.as_deref(), &base);
+            let note = app
+                .interaction
+                .images
+                .command(&args, home.as_deref(), &base);
             app.push_system_text_exported(&note);
         }
         LocalIntercept::Rewrite(line) => bus.send(HarwEvent::Command(line)),
         LocalIntercept::Chat(text) => {
-            app.scroll.force_follow();
-            app.pending_turns.push_back(text);
+            app.viewport.scroll.force_follow();
+            app.turn_ui.pending_turns.push_back(text);
         }
         // Runde 6, Teil C: lokale Befehlsausgaben auch in den Export.
         LocalIntercept::System(text) => app.push_system_text_exported(&text),
@@ -1865,9 +1570,9 @@ async fn fetch_command_data(
 /// # Rückgabe
 /// `(ziel, befehlszeile)` je Abruf, in Einreihungsreihenfolge.
 fn take_fetch_requests(app: &mut ChatApp) -> Vec<(FetchTarget, String)> {
-    let mut fetches = std::mem::take(&mut app.pending_fetches);
+    let mut fetches = std::mem::take(&mut app.session_ui.pending_fetches);
     if app.workbench_needs_refresh()
-        && !app.busy_jobs.workbench_in_flight()
+        && !app.turn_ui.busy_jobs.workbench_in_flight()
         && !fetches.contains(&DataFetch::Workbench)
     {
         fetches.push(DataFetch::Workbench);
@@ -1878,12 +1583,12 @@ fn take_fetch_requests(app: &mut ChatApp) -> Vec<(FetchTarget, String)> {
             DataFetch::Overlay {
                 command,
                 generation,
-            } => (generation == app.overlay_generation
-                && matches!(app.overlay, Some(Overlay::View(_))))
+            } => (generation == app.session_ui.overlay_generation
+                && matches!(app.session_ui.overlay, Some(Overlay::View(_))))
             .then_some((FetchTarget::Overlay { generation }, command)),
             DataFetch::Workbench => Some((
                 FetchTarget::Workbench,
-                app.workbench.refresh_command().to_owned(),
+                app.monitoring.workbench.refresh_command().to_owned(),
             )),
         })
         .collect()
@@ -1907,10 +1612,10 @@ fn apply_fetch_result_scoped(
 ) {
     match target {
         FetchTarget::Overlay { generation } => {
-            if generation != app.overlay_generation {
+            if generation != app.session_ui.overlay_generation {
                 return;
             }
-            if let Some(Overlay::View(view)) = app.overlay.as_mut() {
+            if let Some(Overlay::View(view)) = app.session_ui.overlay.as_mut() {
                 match result {
                     Ok(output) => match output.data {
                         Some(data) => view.apply_data(&data),
@@ -1922,10 +1627,10 @@ fn apply_fetch_result_scoped(
         }
         FetchTarget::Workbench => match result {
             Ok(output) => match output.data {
-                Some(data) => app.workbench.apply_data(&data),
-                None => app.workbench.apply_error(output.text),
+                Some(data) => app.monitoring.workbench.apply_data(&data),
+                None => app.monitoring.workbench.apply_error(output.text),
             },
-            Err(error) => app.workbench.apply_error(error),
+            Err(error) => app.monitoring.workbench.apply_error(error),
         },
     }
 }
@@ -1985,10 +1690,10 @@ const DOD_MARK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// `true`, wenn sich Sichtbares änderte (Marke oder eingereihtes Nachladen).
 fn poll_dod_mark(app: &mut ChatApp) -> bool {
     let mut changed = false;
-    if let Some(mark_changed) = app.dod_mark.poll() {
+    if let Some(mark_changed) = app.monitoring.dod_mark.poll() {
         changed = mark_changed;
         let dod_view_open = matches!(
-            &app.overlay,
+            &app.session_ui.overlay,
             Some(Overlay::View(view))
                 if view.refresh_command().as_deref() == Some(crate::dod_view::REFRESH_COMMAND)
         );
@@ -1998,7 +1703,7 @@ fn poll_dod_mark(app: &mut ChatApp) -> bool {
         }
     }
     let now = Instant::now();
-    if !app.dod_mark.due(now) || tokio::runtime::Handle::try_current().is_err() {
+    if !app.monitoring.dod_mark.due(now) || tokio::runtime::Handle::try_current().is_err() {
         return changed;
     }
     let (Some(runtime), Some(sandbox)) = (app.runtime.clone(), app.sandbox.clone()) else {
@@ -2006,7 +1711,7 @@ fn poll_dod_mark(app: &mut ChatApp) -> bool {
     };
     let adapters = Arc::clone(&app.adapters);
     let session_id = app.session_id.clone();
-    let waker = app.dod_mark_waker.clone();
+    let waker = app.monitoring.dod_mark_waker.clone();
     let (tx, read) = tokio::sync::oneshot::channel();
     let language = app.language;
     tokio::spawn(async move {
@@ -2032,7 +1737,7 @@ fn poll_dod_mark(app: &mut ChatApp) -> bool {
             waker.schedule_frame();
         }
     });
-    app.dod_mark.begin(now, read);
+    app.monitoring.dod_mark.begin(now, read);
     changed
 }
 
@@ -2050,7 +1755,9 @@ fn spawn_busy_fetches(app: &mut ChatApp) -> bool {
     }
     let dispatch = app.busy_dispatch();
     for (target, command) in requests {
-        app.busy_jobs.start_fetch(&dispatch, target, command);
+        app.turn_ui
+            .busy_jobs
+            .start_fetch(&dispatch, target, command);
     }
     true
 }
@@ -2059,7 +1766,7 @@ fn spawn_busy_fetches(app: &mut ChatApp) -> bool {
 fn apply_overlay_outcome(app: &mut ChatApp, outcome: OverlayOutcome, bus: &HarwEventSender) {
     match outcome {
         OverlayOutcome::Stay => {}
-        OverlayOutcome::Close => app.overlay = None,
+        OverlayOutcome::Close => app.session_ui.overlay = None,
         // Der `HarwEvent::Command`-Zweig lädt die offene Ansicht danach neu
         // (`queue_overlay_refresh`).
         OverlayOutcome::Run(command) => {
@@ -2068,12 +1775,12 @@ fn apply_overlay_outcome(app: &mut ChatApp, outcome: OverlayOutcome, bus: &HarwE
             bus.send(HarwEvent::Command(command));
         }
         OverlayOutcome::RunAndClose(command) => {
-            app.overlay = None;
+            app.session_ui.overlay = None;
             bus.send(HarwEvent::Command(command));
         }
         OverlayOutcome::Fetch(command) => app.queue_overlay_fetch(command),
         OverlayOutcome::Prefill(text) => {
-            app.overlay = None;
+            app.session_ui.overlay = None;
             app.prefill_composer(&text);
         }
     }
@@ -2091,24 +1798,27 @@ fn apply_overlay_outcome(app: &mut ChatApp, outcome: OverlayOutcome, bus: &HarwE
 /// # Rückgabe
 /// `Some(true)`, wenn eine Ansicht geöffnet wurde; `None` sonst.
 fn handle_view_hotkey(app: &mut ChatApp, key: KeyEvent) -> Option<bool> {
-    if app.pending_approval_dialog.is_some() || app.pending_host_permit_dialog.is_some() {
+    if app.approval.pending_approval_dialog.is_some()
+        || app.approval.pending_host_permit_dialog.is_some()
+    {
         return None;
     }
     if app
+        .session_ui
         .overlay
         .as_ref()
         .is_some_and(|overlay| !matches!(overlay, Overlay::View(_)))
     {
         return None;
     }
-    let view: Box<dyn OverlayView> = match app.key_bindings.action_for(&key)? {
+    let view: Box<dyn OverlayView> = match app.interaction.key_bindings.action_for(&key)? {
         KeyAction::OpenKanban => Box::new(KanbanBoard::new()),
         KeyAction::OpenMatrix => Box::new(MatrixView::new()),
         KeyAction::OpenModePicker => Box::new(app.mode_picker_view()),
         KeyAction::OpenModels => Box::new(app.model_roles_view()),
         KeyAction::ShowHelp => Box::new(HelpOverlay::new(
-            &app.command_registry,
-            &app.key_bindings,
+            &app.interaction.command_registry,
+            &app.interaction.key_bindings,
             HelpTab::Commands,
         )),
         _ => return None,
@@ -2124,7 +1834,7 @@ fn handle_view_hotkey(app: &mut ChatApp, key: KeyEvent) -> Option<bool> {
 /// an den Composer weiter (auch bei leerer Trefferliste, damit Enter weiter
 /// absendet).
 fn handle_mention_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool> {
-    let popup = app.mention_popup.as_mut()?;
+    let popup = app.interaction.mention_popup.as_mut()?;
     if popup.is_empty()
         || key
             .modifiers
@@ -2138,7 +1848,7 @@ fn handle_mention_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool> {
     }
     match popup.handle_key(key) {
         MentionPopupAction::Stay => {}
-        MentionPopupAction::Cancel => app.mention_popup = None,
+        MentionPopupAction::Cancel => app.interaction.mention_popup = None,
         MentionPopupAction::Accept(insert) => app.accept_mention(&insert),
     }
     Some(true)
@@ -2476,7 +2186,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                                     tool_name,
                                     arguments,
                                     ..
-                                }) = app.export_entries.get_mut(*index)
+                                }) = app.session_ui.export_entries.get_mut(*index)
                             {
                                 *tool_name = call_item.tool_name.clone();
                                 *arguments = call_item.arguments.clone();
@@ -2487,7 +2197,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                         let cell = Arc::new(Mutex::new(ToolCell::started(&call)));
                         tool_cells.insert(call_item.call_id.clone(), Arc::clone(&cell));
                         app.append_tool_cell(&call, None, Arc::clone(&cell));
-                        app.export_entries.push(export_tool_call_entry(
+                        app.session_ui.export_entries.push(export_tool_call_entry(
                             &call_item.call_id,
                             &call_item.tool_name,
                             call_item.arguments.clone(),
@@ -2495,7 +2205,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                         tool_export_order.push(call_item.call_id.clone());
                         tool_export_indices.insert(
                             call_item.call_id.clone(),
-                            app.export_entries.len().saturating_sub(1),
+                            app.session_ui.export_entries.len().saturating_sub(1),
                         );
                     }
                 }
@@ -2515,7 +2225,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                         let cell = Arc::new(Mutex::new(ToolCell::started(&call)));
                         tool_cells.insert(result_item.call_id.clone(), Arc::clone(&cell));
                         app.append_tool_cell(&call, None, Arc::clone(&cell));
-                        app.export_entries.push(export_tool_call_entry(
+                        app.session_ui.export_entries.push(export_tool_call_entry(
                             &result_item.call_id,
                             "tool.result",
                             serde_json::json!({
@@ -2526,7 +2236,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                         tool_export_order.push(result_item.call_id.clone());
                         tool_export_indices.insert(
                             result_item.call_id.clone(),
-                            app.export_entries.len().saturating_sub(1),
+                            app.session_ui.export_entries.len().saturating_sub(1),
                         );
                         cell
                     }
@@ -2539,18 +2249,18 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                     // hier mehr.
                     if let Some(index) = tool_export_indices.get(&result_item.call_id)
                         && let Some(ExportEntry::ToolCall { trust, .. }) =
-                            app.export_entries.get_mut(*index)
+                            app.session_ui.export_entries.get_mut(*index)
                     {
                         *trust = Some(export_trust(result_item.trust));
                     }
                     let tool_name = match tool_export_indices
                         .get(&result_item.call_id)
-                        .and_then(|index| app.export_entries.get(*index))
+                        .and_then(|index| app.session_ui.export_entries.get(*index))
                     {
                         Some(ExportEntry::ToolCall { tool_name, .. }) => Some(tool_name.clone()),
                         _ => None,
                     };
-                    app.export_entries.push(export_tool_result_entry(
+                    app.session_ui.export_entries.push(export_tool_result_entry(
                         &result_item.call_id,
                         tool_name,
                         &result_item.result,
@@ -2570,18 +2280,20 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                 // PL-97 R1: Leerzeilen zwischen den Einträgen erhalten die Absätze.
                 let summary = reasoning.summary_text.join("\n\n");
                 if !summary.trim().is_empty() {
-                    app.export_entries
+                    app.session_ui
+                        .export_entries
                         .push(ExportEntry::Reasoning(summary.clone()));
                     app.push_reasoning_cell(summary, None);
                     // Symmetrisch zum Live-Pfad: die fertige Zelle ersetzt
                     // eine etwaige Live-Vorschau.
-                    app.live_reasoning.clear();
+                    app.conversation.live_reasoning.clear();
                 }
             }
             TurnItem::BackgroundResult(item) => app.push_background_result(&item.result),
             TurnItem::Error(error) => {
                 app.push_line(Role::System, format!("⚠ {}", error.message));
-                app.export_entries
+                app.session_ui
+                    .export_entries
                     .push(ExportEntry::Error(ExportErrorEntry {
                         code: Some(if error.retryable {
                             "retryable".to_owned()
@@ -2611,9 +2323,9 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
             marked = true;
             if let Some(index) = tool_export_indices.get(call_id)
                 && let Some(ExportEntry::ToolCall { tool_name, .. }) =
-                    app.export_entries.get(*index)
+                    app.session_ui.export_entries.get(*index)
             {
-                app.export_entries.push(export_tool_result_entry(
+                app.session_ui.export_entries.push(export_tool_result_entry(
                     call_id,
                     Some(tool_name.clone()),
                     &ToolCallResult::error("unvollständig (Resume-Abbruch)"),
@@ -2729,8 +2441,9 @@ pub(crate) fn install_loaded_history(
 /// - `app` (`&mut ChatApp`): liefert Session-ID, Session-Store-Wurzel und
 ///   Titel-Job-Kontext, nimmt das aufgelöste `started_at` auf.
 fn apply_session_store_started_at(app: &mut ChatApp) {
-    let Some(store_root) = app.session_store_root.clone().or_else(|| {
-        app.title_job_context
+    let Some(store_root) = app.session_ui.session_store_root.clone().or_else(|| {
+        app.session_ui
+            .title_job_context
             .as_ref()
             .map(|ctx| ctx.session_store_root.clone())
     }) else {
@@ -2738,7 +2451,7 @@ fn apply_session_store_started_at(app: &mut ChatApp) {
     };
     match harw_session_store::meta::peek(&store_root, app.session_id()) {
         Ok(meta) => {
-            app.export_started_at = Some(meta.created_at.as_second().to_string());
+            app.session_ui.export_started_at = Some(meta.created_at.as_second().to_string());
         }
         Err(error) => {
             tracing::warn!(
@@ -2808,11 +2521,11 @@ pub(crate) struct QuitArm {
     any(feature = "onion-terminal", feature = "onion-operator-command")
 ))]
 fn chat_modal_active(app: &ChatApp) -> bool {
-    app.overlay.is_some()
-        || app.sudo.is_open()
-        || app.plan_ui.is_open()
-        || app.pending_approval_dialog.is_some()
-        || app.pending_host_permit.is_some()
+    app.session_ui.overlay.is_some()
+        || app.approval.sudo.is_open()
+        || app.session_ui.plan_ui.is_open()
+        || app.approval.pending_approval_dialog.is_some()
+        || app.approval.pending_host_permit.is_some()
         || child_approvals::is_open(app)
 }
 
@@ -2830,11 +2543,11 @@ fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
         return false;
     };
     let share = workspace.input(line);
-    app.input.clear();
-    app.command_popup = None;
-    app.mention_popup = None;
+    app.interaction.input.clear();
+    app.interaction.command_popup = None;
+    app.interaction.mention_popup = None;
     if let Some(text) = share {
-        app.input.insert_str(&text);
+        app.interaction.input.insert_str(&text);
     }
     true
 }
@@ -2862,7 +2575,7 @@ fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<Tui
         }
         if !modal && matches!(&input.event, TuiEvent::Key(key) if remote_terminal::toggle_key(key))
         {
-            app.pending_quit = None;
+            app.session_ui.pending_quit = None;
             workspace.toggle();
             return Err(true);
         }
@@ -2953,21 +2666,22 @@ pub(crate) async fn run_loop(
     let mut turn_state = TurnEventState::default();
 
     // Bilder früherer Nachrichten (fortgesetzte Sitzung) wieder auffindbar machen.
-    app.images
+    app.interaction
+        .images
         .attach_existing(harw_home::paths::home_dir().ok().as_deref());
 
     let mut spinner = Spinner::new();
     let mut provider_error_streak = 0_u32;
     // Ein fertiger Busy-Auftrag weckt die Schleife über einen Frame, auch
     // wenn sein Turn schon vorbei ist (Runde 4, Teil H).
-    app.busy_jobs.set_waker(frame_req.clone());
+    app.turn_ui.busy_jobs.set_waker(frame_req.clone());
     // Runde 5, Teil L: eine fertige `/btw`-Nebenfrage weckt die Schleife.
-    app.btw.set_waker(frame_req.clone());
+    app.turn_ui.btw.set_waker(frame_req.clone());
     // Runde 6, Teil B: ein fertiger `!`-Befehl weckt die Schleife.
     app.operator_shell.set_waker(frame_req.clone());
     app.remote_workspace.set_waker(frame_req.clone());
     // PL-97 D5: ein fertiger DoD-Markenabruf weckt die Schleife.
-    app.dod_mark_waker = Some(frame_req.clone());
+    app.monitoring.dod_mark_waker = Some(frame_req.clone());
     // Hochformat: Zellproportion für die quadratischen Mission-Fenster.
     app.refresh_cell_aspect();
 
@@ -2992,7 +2706,7 @@ pub(crate) async fn run_loop(
         // Ergebnisse von Befehlen/Abrufen, die während des letzten Turns
         // gestartet wurden und erst danach fertig wurden.
         let mut busy_results = false;
-        while let Some(done) = app.busy_jobs.try_recv() {
+        while let Some(done) = app.turn_ui.busy_jobs.try_recv() {
             apply_busy_job_done(app, done);
             busy_results = true;
         }
@@ -3006,7 +2720,7 @@ pub(crate) async fn run_loop(
         }
         // Slash-Zeilen aus synchronen Pfaden (Werkbank-Tasten) laufen über
         // denselben Command-Kanal wie getippte Befehle.
-        while let Some(command) = app.pending_commands.pop_front() {
+        while let Some(command) = app.interaction.pending_commands.pop_front() {
             harw_tx.send(HarwEvent::Command(command));
         }
         // Runde 5, Teil C: Kanban live, gedrosselt auf 2 s — auch rege
@@ -3065,7 +2779,7 @@ pub(crate) async fn run_loop(
         let mut submitted: Option<String> = if work_driver_start.is_open() {
             None
         } else {
-            app.pending_turns.pop_front()
+            app.turn_ui.pending_turns.pop_front()
         };
         // Runde 6, Teil B: fertige `!`-Befehle (Host) anzeigen und erst
         // jetzt, nach ihrem Ende, den Folge-Turn einreihen.
@@ -3102,7 +2816,7 @@ pub(crate) async fn run_loop(
                     // key may answer an explicit Plan handoff.
                     if !work_driver_tick
                         && deferred_chat_input_allowed(app)
-                        && let Some(event) = app.deferred_input.pop_front()
+                        && let Some(event) = app.turn_ui.deferred_input.pop_front()
                     {
                         Some(event.into())
                     } else {
@@ -3127,9 +2841,9 @@ pub(crate) async fn run_loop(
                     }
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
-                    if let Some(arm) = app.pending_quit
+                    if let Some(arm) = app.session_ui.pending_quit
                         && arm.at.elapsed() > QUIT_HINT_WINDOW {
-                            app.pending_quit = None;
+                            app.session_ui.pending_quit = None;
                         }
                     // Runde 5, Teil K: ein im Leerlauf offenes sudo- oder
                     // Host-Permit-Fenster (Hintergrund-Agent) bekommt die Eingabe.
@@ -3164,7 +2878,7 @@ pub(crate) async fn run_loop(
                     match tev {
                         TuiEvent::Draw => {
                             remote_workspace::poll(app);
-                            draw_viewport(guard, app, &spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                         TuiEvent::Key(key) => {
                             if handle_key(app, key, harw_tx) {
@@ -3182,7 +2896,7 @@ pub(crate) async fn run_loop(
                         TuiEvent::Mouse(mouse) => {
                             // Nur das Rad scrollt die Historie; Klicks und
                             // Bewegungen bleiben unbeachtet.
-                            if app.scroll.handle_mouse(
+                            if app.viewport.scroll.handle_mouse(
                                 mouse,
                                 app.last_history_total_lines() as usize,
                                 app.last_history_visible_rows() as usize,
@@ -3196,12 +2910,12 @@ pub(crate) async fn run_loop(
                             // Große Pastes landen nur als kompakter
                             // Platzhalter im Composer (siehe
                             // `InputEditor::insert_paste`-Doku).
-                            app.input.insert_paste(&normalized);
+                            app.interaction.input.insert_paste(&normalized);
                             app.sync_popup();
                             frame_req.schedule_frame();
                         }
                         TuiEvent::Resize(_, _) => {
-                            app.full_redraw.set(true);
+                            app.viewport.full_redraw.set(true);
                             app.refresh_cell_aspect();
                             frame_req.schedule_frame();
                         }
@@ -3233,7 +2947,7 @@ pub(crate) async fn run_loop(
                             // etwas zur Verarbeitung bereitsteht, bleibt diese Eingabe
                             // FIFO erhalten.
                             if submitted.is_some() {
-                                app.pending_turns.push_back(text);
+                                app.turn_ui.pending_turns.push_back(text);
                             } else {
                                 submitted = Some(text);
                             }
@@ -3259,7 +2973,7 @@ pub(crate) async fn run_loop(
                             // Ansicht ersetzt.
                             app.queue_overlay_refresh();
                             if is_workbench_command(&raw) {
-                                app.workbench.mark_stale();
+                                app.monitoring.workbench.mark_stale();
                             }
                             // TUI-lokale Befehle und Präfixe (`/model`, `/mode`,
                             // `/help`, `#notiz`, `@rolle` …) — vor dem regulären
@@ -3432,7 +3146,7 @@ pub(crate) async fn run_loop(
                                                     // wenn `raw` ein `!`/`!!`-Befehl war
                                                     // (`!!` löst hier — anders als in
                                                     // `execute_command_as` — echt gegen
-                                                    // `app.last_shell_command` auf).
+                                                    // `app.interaction.last_shell_command` auf).
                                                     let language = app.language;
                                                     let (outcome, slash_result) = crate::command_exec::dispatch_command_with_shell_result_for(
                                                         language,
@@ -3441,7 +3155,7 @@ pub(crate) async fn run_loop(
                                                         app.session_id(),
                                                         caller_tier,
                                                         &raw,
-                                                        app.last_shell_command.as_deref(),
+                                                        app.interaction.last_shell_command.as_deref(),
                                                         || runtime_commands::slash_service_map(
                                                             rt.services(),
                                                         ),
@@ -3498,7 +3212,7 @@ pub(crate) async fn run_loop(
                                 // `!`/`!!`-Befehl sofort einen Folge-Turn einreihen —
                                 // frei über `submitted` (identischer Pfad wie
                                 // `HarwEvent::Submit`), belegt über
-                                // `app.pending_turns`. Kein `shell_result` (Admission-
+                                // `app.turn_ui.pending_turns`. Kein `shell_result` (Admission-
                                 // Fehler, `!!` ohne Vorgänger, nicht-Shell-Command) →
                                 // kein Turn.
                                 if let Some(shell) = shell_result {
@@ -3538,13 +3252,13 @@ pub(crate) async fn run_loop(
                             app.set_export_session_model(model);
                         }
                         Some(SessionEvent::TurnCompleted { usage, .. }) => {
-                        app.total_usage.add(&usage);
+                        app.session_ui.total_usage.add(&usage);
                         // Plan Schritt 7: einmalige Titel-Job-Anstoßung nach dem
                         // ersten abgeschlossenen Turn der Sitzung. Der Kontext wird
                         // dabei verbraucht (`Option::take`) — höchstens ein Versuch
                         // je Sitzung, unabhängig davon, ob ein Modell auflösbar war
                         // (siehe `TitleJobContext`-Doku in `runtime_root.rs`).
-                        if let Some(ctx) = app.title_job_context.take() {
+                        if let Some(ctx) = app.session_ui.title_job_context.take() {
                             let pin = harw_runtime::session_title::title_model_selection(&ctx.config);
                             let model = ctx.title_model.clone().or_else(|| {
                                 gateway
@@ -3651,7 +3365,11 @@ pub(crate) async fn run_loop(
         if !automatic {
             app.push_line(Role::User, text.clone());
         }
-        let attached_images = if automatic { 0 } else { app.images.len() };
+        let attached_images = if automatic {
+            0
+        } else {
+            app.interaction.images.len()
+        };
         if attached_images > 0 {
             app.push_system_text_exported(&tr_args_for(
                 app.language,
@@ -3686,7 +3404,7 @@ pub(crate) async fn run_loop(
         let turn_images = if automatic {
             Vec::new()
         } else {
-            app.images.take()
+            app.interaction.images.take()
         };
         let review_work_driver = work_driver_start.has_launcher();
         let turn_result = run_turn_streaming(
@@ -3710,14 +3428,14 @@ pub(crate) async fn run_loop(
             background_agents::acknowledge_persisted(app, gateway.session_mut().history());
         }
         // Werkzeuge des Turns können die Werkbank verändert haben.
-        app.workbench.mark_stale();
+        app.monitoring.workbench.mark_stale();
 
         // Welle 4c: ein zweiter Ctrl+C während des soeben beendeten Turns hat
-        // `app.hard_quit_requested` gesetzt (siehe `handle_busy_event`) — der
+        // `app.session_ui.hard_quit_requested` gesetzt (siehe `handle_busy_event`) — der
         // Loop beendet direkt hier, unabhängig davon, ob der Turn selbst
         // erfolgreich war oder mit einem Fehler zurückkam (derselbe Ausgang
         // wie `HarwEvent::Quit` im Idle-Pfad oben).
-        if app.hard_quit_requested {
+        if app.session_ui.hard_quit_requested {
             // Plan R9, Teil F: harw endet sofort — laufende Jobs ablösen.
             jobs_glue::detach_for_exit(app);
             return Ok(TuiRunOutcome::Quit);
@@ -3923,23 +3641,8 @@ async fn run_turn_streaming(
     // Keep a clone in the UI so Ctrl+C can cancel the core turn at its
     // cooperative checkpoints instead of merely queuing a character.
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
     let retry_progress = ModelRetryProgress::default();
-    app.provider_retry = Some(retry_progress.clone());
-    // Die direkt von der TUI getriebene Root-Session ist ebenfalls ein
-    // sichtbarer Agentenlauf. Ohne diese Projektion konnte der Status unten
-    // "denkt…" zeigen, während der Agenten-Dock "0 aktiv" meldete.
-    let surface_root_id = app.session_id().as_str().to_owned();
-    app.agent_monitor
-        .begin_surface_root(&surface_root_id, "assistant");
-    // Ein neuer Turn startet: ein evtl. noch angezeigter "Abbruch
-    // angefordert …"-Hinweis aus einem vorherigen, jetzt abgeschlossenen Turn
-    // gehört nicht mehr zum aktuellen Zustand. Derselbe Reset gilt für den
-    // "Warteschlange wird gesendet"-Hinweis.
-    app.cancel_requested_at = None;
-    app.queue_kept_at = None;
-    // Runde 5, Teil O: Esc-Nachfrage und Abbruchgrund gelten nur je Turn.
-    turn_safety::begin_turn(app);
+    app.dispatch_ui(UiEvent::Start(cancel.clone(), retry_progress.clone()));
     // Welle 4c, Punkt 8: denselben `ManagedAgentSpawner`, den die Wurzelsitzung
     // beim Admittieren von Kindern befragt ([`ChatApp::managed_spawner`] ist
     // exakt `RuntimeAssembly::spawner()` — siehe deren Montage in
@@ -4012,24 +3715,9 @@ async fn run_turn_streaming(
     // Falls kein terminales TurnEvent angekommen ist, schließt der äußere
     // Turn-Lifecycle die Surface-Projektion. Ein bereits verarbeitetes
     // Failed/Aborted-Event gewinnt (finish_surface_root ist idempotent).
-    let surface_cancelled = app.cancel_requested_at.is_some();
-    let surface_failed = reply.is_err() && !surface_cancelled;
-    app.agent_monitor
-        .finish_surface_root(&surface_root_id, surface_cancelled, surface_failed);
-    app.reasoning_feed.push_finished(
-        &surface_root_id,
-        "assistant",
-        !surface_cancelled && !surface_failed,
-    );
-    // Runde 5, Teil O: Abbruchgrund für spät verarbeitete `TurnAborted` merken.
-    turn_safety::end_turn(app);
-    app.active_cancel = None;
-    app.provider_retry = None;
-    // Turn ist beendet (egal ob normal, per Fehler oder per Abbruch) — der
-    // transiente Abbruch-Hinweis hat damit ausgedient. Derselbe Reset gilt
-    // für den "Warteschlange wird gesendet"-Hinweis.
-    app.cancel_requested_at = None;
-    app.queue_kept_at = None;
+    app.dispatch_ui(UiEvent::Finish {
+        failed: reply.is_err(),
+    });
 
     let (reply, completed) = reply?;
 
@@ -4162,7 +3850,12 @@ async fn drive_turn_animated(
     turn_state: &mut TurnEventState,
 ) -> Result<(Option<String>, bool), TuiError> {
     // Einmal zeichnen, damit der Spinner sofort erscheint.
-    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+    draw_viewport(
+        guard,
+        app,
+        spinner,
+        app.session_ui.pending_quit.map(|arm| arm.label),
+    )?;
 
     // Historie-Stand VOR diesem Turn und Reset des Commentary-Wächters
     // (siehe Bugfix-Abschnitt der Funktionsdoku oben): beides beschreibt
@@ -4190,23 +3883,23 @@ async fn drive_turn_animated(
                     result = &mut turn => break result,
                     // Runde 5, Teil B: `host.sudo_exec` fragt während des
                     // laufenden Turns im eigenen Fenster (`crate::sudo_dialog`).
-                    maybe_sudo = app.sudo.recv(), if app.sudo.is_listening() => {
+                    maybe_sudo = app.approval.sudo.recv(), if app.approval.sudo.is_listening() => {
                         if crate::sudo_dialog::accept_prompt(app, maybe_sudo) {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                     }
                     // Runde 5, Teil F: `plan.exit`, `plan.enter` und `ask_user`
                     // fragen während des laufenden Turns im eigenen Fenster.
-                    maybe_plan = app.plan_ui.recv(), if app.plan_ui.is_listening() => {
+                    maybe_plan = app.session_ui.plan_ui.recv(), if app.session_ui.plan_ui.is_listening() => {
                         if plan_mode::accept_request(app, maybe_plan).await {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                     }
                     // Runde 5, Teil O: Freigabe-Fragen von Kind-Agenten im
                     // selben Freigabedialog (mit Absender).
-                    maybe_child = app.child_approvals.recv(), if app.child_approvals.is_listening() => {
+                    maybe_child = app.approval.child_approvals.recv(), if app.approval.child_approvals.is_listening() => {
                         if child_approvals::accept(app, maybe_child) {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                     }
                     // B6: ein Modell-Tool (`sandbox-lease`) kann während des
@@ -4228,7 +3921,7 @@ async fn drive_turn_animated(
                                 if let Some(prompt) = auto_grant_host_permit(app, prompt) {
                                     host_permit_shown_at = Some(open_host_permit_prompt(app, prompt));
                                 }
-                                draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             }
                             None => {
                                 tracing::warn!("tui.host_permit.prompt_channel_ended");
@@ -4241,7 +3934,7 @@ async fn drive_turn_animated(
                             Ok(event) => event,
                             Err(redraw) => {
                                 if redraw {
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                                 continue;
                             }
@@ -4252,7 +3945,7 @@ async fn drive_turn_animated(
                             && let Some(redraw) = scroll_routing::route_scroll_input(app, scroll_event)
                         {
                             if redraw {
-                                draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             }
                             continue;
                         }
@@ -4260,16 +3953,16 @@ async fn drive_turn_animated(
                             // Runde 5, Teil B: ein offenes sudo-Fenster fängt
                             // JEDES Ereignis ab — nichts erreicht Composer,
                             // Busy-Queue oder Eingabe-Historie.
-                            Some(event) if app.sudo.is_open() => {
+                            Some(event) if app.approval.sudo.is_open() => {
                                 if crate::sudo_dialog::route_event(app, event) {
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                             }
                             // Runde 5, Teil F: ein offenes Plan-Fenster fängt
                             // jedes Ereignis ab (nach dem sudo-Fenster).
-                            Some(event) if app.plan_ui.is_open() => {
+                            Some(event) if app.session_ui.plan_ui.is_open() => {
                                 if plan_mode::route_event(app, event) {
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                             }
                             // Runde 5, Teil O: eine offene Kind-Freigabe ist modal.
@@ -4277,7 +3970,7 @@ async fn drive_turn_animated(
                                 match child_approvals::route_event(app, event) {
                                     Ok(redraw) => {
                                         if redraw {
-                                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                         }
                                     }
                                     Err(event) => {
@@ -4289,7 +3982,7 @@ async fn drive_turn_animated(
                             Some(TuiEvent::Key(key))
                                 if key.modifiers.contains(KeyModifiers::CONTROL)
                                     && matches!(key.code, KeyCode::Char('c' | 'C'))
-                                    && app.pending_host_permit.is_some() =>
+                                    && app.approval.pending_host_permit.is_some() =>
                             {
                                 // Ctrl+C bleibt fail-safe und lehnt eine offene
                                 // Host-Permit-Frage sofort ab, unabhängig vom
@@ -4298,15 +3991,14 @@ async fn drive_turn_animated(
                                 // `drive_pauses_to_completion`. Der laufende
                                 // Turn selbst wird über `handle_busy_event`
                                 // weiterhin ganz normal kooperativ abgebrochen.
-                                if let Some(prompt) = app.pending_host_permit.take() {
+                                if let Some(prompt) = app.approval.take_host_permit() {
                                     prompt.deny();
                                 }
-                                app.pending_host_permit_dialog = None;
                                 host_permit_shown_at = None;
                                 let outcome = handle_busy_event(app, TuiEvent::Key(key));
                                 settle_busy_outcome(guard, app, spinner, outcome)?;
                             }
-                            Some(TuiEvent::Key(key)) if app.pending_host_permit.is_some() => {
+                            Some(TuiEvent::Key(key)) if app.approval.pending_host_permit.is_some() => {
                                 // Dasselbe Arming-Delay wie beim Freigabe-Panel
                                 // (`approval_dialog_key_is_armed`), hier auf den
                                 // generischen `ChoiceDialog` angewandt: solange
@@ -4315,7 +4007,7 @@ async fn drive_turn_animated(
                                 if !approval_dialog_key_is_armed(key, since_shown) {
                                     continue;
                                 }
-                                let Some(dialog) = app.pending_host_permit_dialog.as_mut() else {
+                                let Some(dialog) = app.approval.pending_host_permit_dialog.as_mut() else {
                                     continue;
                                 };
                                 match dialog.handle_key(key) {
@@ -4325,19 +4017,18 @@ async fn drive_turn_animated(
                                         // Composer landen (dort riefen Hoch/Runter
                                         // die Eingabe-Historie ab, etwa ein altes
                                         // `/new`, das die nächste Eingabe abschickte).
-                                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                     }
                                     ChoiceAction::Cancel => {
-                                        if let Some(prompt) = app.pending_host_permit.take() {
+                                        if let Some(prompt) = app.approval.take_host_permit() {
                                             prompt.deny();
                                         }
-                                        app.pending_host_permit_dialog = None;
                                         host_permit_shown_at = None;
                                         app.push_line(Role::System, tr_for(app.language, "app_notices.host_denied", "Host execution denied."));
-                                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                     }
                                     ChoiceAction::Chosen(index) => {
-                                        if let Some(prompt) = app.pending_host_permit.take() {
+                                        if let Some(prompt) = app.approval.take_host_permit() {
                                             apply_host_permit_decision(app, prompt, index);
                                             // Register „CSI-Sicherheitsnetz
                                             // und Paste-Platzhalter",
@@ -4348,9 +4039,8 @@ async fn drive_turn_animated(
                                             // beschädigt zurücklässt.
                                             guard.reassert_terminal_modes();
                                         }
-                                        app.pending_host_permit_dialog = None;
                                         host_permit_shown_at = None;
-                                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                     }
                                 }
                             }
@@ -4374,16 +4064,16 @@ async fn drive_turn_animated(
                                 guard.reassert_terminal_modes();
                             }
                             if redraw {
-                                draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             }
                         }
                     }
                     // Runde 4, Teil H: Ergebnisse nebenläufiger Busy-Befehle und
                     // -Datenabrufe; der Turn läuft währenddessen ungebremst weiter.
-                    Some(done) = app.busy_jobs.recv() => {
+                    Some(done) = app.turn_ui.busy_jobs.recv() => {
                         apply_busy_job_done(app, done);
                         start_busy_work(app);
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     _ = refresh.tick() => {
                         spinner.tick();
@@ -4393,7 +4083,7 @@ async fn drive_turn_animated(
                         child_approvals::poll(app);
                         // Ansichten füllen sich auch während eines Turns.
                         start_busy_work(app);
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                 }
             }
@@ -4768,33 +4458,14 @@ fn auto_grant_host_permit_in_mode_scoped(
     None
 }
 
-/// Öffnet den Host-Permit-Dialog für eine frisch eingetroffene Frage (B6):
-/// dieselbe Zustandsänderung, die auch der `host_permit_prompts.recv()`-Arm
-/// von `drive_pauses_to_completion` inline vornimmt, hier als eigenständige,
-/// aus [`drive_turn_animated`]s `select!` aufgerufene Funktion.
-///
-/// # Beschreibung
-/// Dieselbe K3-Regel wie bei einer normalen Freigabefrage: eine noch offene
-/// ältere Host-Permit-Frage wird nicht still überschrieben, sondern
-/// abgelehnt (Ablehnung ist der Default — [`HostPermitPrompt`]s
-/// Sicherheitsregel).
-///
-/// # Argumente
-/// - `app` (`&mut ChatApp`): nimmt Dialog und Frage auf.
-/// - `prompt` ([`HostPermitPrompt`]): die soeben eingetroffene Frage.
-///
-/// # Rückgabe
-/// Den Zeitpunkt, zu dem der Dialog angezeigt wurde — Grundlage für das
-/// Arming-Delay ([`approval_dialog_key_is_armed`]).
+/// Install the new prompt together with its choices. A replaced request
+/// is denied immediately. Both loops use the same arming timestamp.
 fn open_host_permit_prompt(app: &mut ChatApp, prompt: HostPermitPrompt) -> Instant {
-    if let Some(stale) = app.pending_host_permit.take() {
+    let dialog = crate::i18n::with_language(app.language, || build_host_permit_dialog(&prompt));
+    if let Some(stale) = app.approval.replace_host_permit(prompt, dialog) {
         tracing::warn!("tui.host_permit.stale_prompt_closed");
         stale.deny();
     }
-    app.pending_host_permit_dialog = Some(crate::i18n::with_language(app.language, || {
-        build_host_permit_dialog(&prompt)
-    }));
-    app.pending_host_permit = Some(prompt);
     Instant::now()
 }
 
@@ -5236,20 +4907,8 @@ async fn cancel_turn_and_reject_open_dialogs(
     dialog_shown_at: &mut Option<Instant>,
     host_permit_shown_at: &mut Option<Instant>,
 ) {
-    if let Some(cancel) = &app.active_cancel {
-        cancel.cancel(CancelReason::User);
-    }
-    app.pending_quit = Some(QuitArm {
-        label: "Ctrl+C",
-        at: Instant::now(),
-    });
-    // Bereits abgeschickte, aber noch nicht ausgelieferte Eingaben bleiben
-    // stehen: `run_loop` liefert sie an der nächsten Turn-Grenze aus.
-    if !app.deferred_input.is_empty() || !app.pending_turns.is_empty() {
-        app.queue_kept_at = Some(Instant::now());
-    }
-    // Bestehendes Ablehnen/Verweigern des offenen Dialogs bleibt
-    // zusätzlich bestehen, wird nicht ersetzt.
+    app.dispatch_ui(UiEvent::CancelAndArmExit(Instant::now()));
+
     if let Some(open) = pending.take() {
         apply_approval_decision(
             app,
@@ -5260,12 +4919,11 @@ async fn cancel_turn_and_reject_open_dialogs(
         )
         .await;
     }
-    app.pending_approval_dialog = None;
+    app.approval.pending_approval_dialog = None;
     *dialog_shown_at = None;
-    if let Some(prompt) = app.pending_host_permit.take() {
+    if let Some(prompt) = app.approval.take_host_permit() {
         prompt.deny();
     }
-    app.pending_host_permit_dialog = None;
     *host_permit_shown_at = None;
 }
 
@@ -5278,7 +4936,7 @@ async fn cancel_turn_and_reject_open_dialogs(
 /// Frage), den Turn-Ereignissen und dem Spinner-Timer.
 ///
 /// Seit Plan Schritt 3 zeichnet [`render_viewport`] anstelle des Composers das
-/// [`ApprovalDialog`]-Panel, solange `app.pending_approval_dialog` gesetzt ist
+/// [`ApprovalDialog`]-Panel, solange `app.approval.pending_approval_dialog` gesetzt ist
 /// — diese Funktion setzt und löscht es synchron mit `pending`
 /// ([`PendingApprovalPrompt`]), beide immer gemeinsam. Die Arming-Bedingung
 /// bleibt dieselbe wie zuvor ([`approval_dialog_key_is_armed`], abgeleitet aus
@@ -5338,7 +4996,7 @@ async fn drive_pauses_to_completion(
     let mut dialog_shown_at: Option<Instant> = None;
     let mut approvals_open = true;
     // Analog zu `dialog_shown_at`/`approvals_open`, aber für die
-    // Host-Permit-Frage (`app.pending_host_permit`/`app.pending_host_permit_dialog`).
+    // Host-Permit-Frage (`app.approval.pending_host_permit`/`app.approval.pending_host_permit_dialog`).
     let mut host_permit_shown_at: Option<Instant> = None;
     let mut host_permit_prompts_open = true;
     let mut input_open = true;
@@ -5373,7 +5031,7 @@ async fn drive_pauses_to_completion(
                         ApprovalChoice::Reject { reason: Some(REASON_OPERATOR_CANCELLED.to_owned()) },
                     )
                     .await;
-                    app.pending_approval_dialog = None;
+                    app.approval.pending_approval_dialog = None;
                     // `dialog_shown_at` wird hier bewusst NICHT zurückgesetzt:
                     // die Funktion kehrt direkt danach zurück, die lokale
                     // Variable fällt mit ihr weg. Die Arming-Uhr selbst ist
@@ -5383,13 +5041,12 @@ async fn drive_pauses_to_completion(
                     // tatsächlich `Some` ist (siehe unten); ein verwaister
                     // `Some`-Wert würde also nie fälschlich als „schon lange
                     // offen" gelesen.
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                 }
                 // Dieselbe Regel für eine noch offene Host-Permit-Frage.
-                if let Some(prompt) = app.pending_host_permit.take() {
+                if let Some(prompt) = app.approval.take_host_permit() {
                     prompt.deny();
-                    app.pending_host_permit_dialog = None;
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                 }
                 return Ok(matches!(finished, TurnOutcome::Completed));
             }
@@ -5428,10 +5085,10 @@ async fn drive_pauses_to_completion(
                         // Runde 5, Teil O: die Wurzel-Frage hat Vorrang; eine
                         // offene Kind-Frage wartet, bis der Dialog frei ist.
                         child_approvals::yield_to_root(app);
-                        app.pending_approval_dialog = Some(build_approval_dialog(&prompt, app, timeout));
+                        app.approval.pending_approval_dialog = Some(build_approval_dialog(&prompt, app, timeout));
                         dialog_shown_at = Some(Instant::now());
                         pending = Some(PendingApprovalPrompt { prompt, tool_cell });
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     None => {
                         tracing::warn!("tui.approval.prompt_channel_ended");
@@ -5441,22 +5098,22 @@ async fn drive_pauses_to_completion(
             }
             // Runde 5, Teil B: `host.sudo_exec` fragt im eigenen Fenster
             // (`crate::sudo_dialog`), auch während einer Pause.
-            maybe_sudo = app.sudo.recv(), if app.sudo.is_listening() => {
+            maybe_sudo = app.approval.sudo.recv(), if app.approval.sudo.is_listening() => {
                 if crate::sudo_dialog::accept_prompt(app, maybe_sudo) {
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                 }
             }
             // Runde 5, Teil F: Plan-Fenster auch während einer Pause.
-            maybe_plan = app.plan_ui.recv(), if app.plan_ui.is_listening() => {
+            maybe_plan = app.session_ui.plan_ui.recv(), if app.session_ui.plan_ui.is_listening() => {
                 if plan_mode::accept_request(app, maybe_plan).await {
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                 }
             }
             // Runde 5, Teil O: Freigabe-Fragen von Kind-Agenten, auch während
             // der Eltern-Turn auf ein Kind wartet.
-            maybe_child = app.child_approvals.recv(), if app.child_approvals.is_listening() => {
+            maybe_child = app.approval.child_approvals.recv(), if app.approval.child_approvals.is_listening() => {
                 if child_approvals::accept(app, maybe_child) {
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                 }
             }
             maybe_host_prompt = host_permit_prompts.recv(), if host_permit_prompts_open => {
@@ -5469,18 +5126,9 @@ async fn drive_pauses_to_completion(
                         );
                         // Full Access: Sitzungs-Lease ohne Dialog.
                         if let Some(prompt) = auto_grant_host_permit(app, prompt) {
-                            // Dieselbe K3-Regel wie bei `approvals.recv()` oben:
-                            // eine noch offene ältere Host-Permit-Frage wird nicht
-                            // still überschrieben, sondern abgelehnt.
-                            if let Some(stale) = app.pending_host_permit.take() {
-                                tracing::warn!("tui.host_permit.stale_prompt_closed");
-                                stale.deny();
-                            }
-                            app.pending_host_permit_dialog = Some(crate::i18n::with_language(app.language, || build_host_permit_dialog(&prompt)));
-                            app.pending_host_permit = Some(prompt);
-                            host_permit_shown_at = Some(Instant::now());
+                            host_permit_shown_at = Some(open_host_permit_prompt(app, prompt));
                         }
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     None => {
                         tracing::warn!("tui.host_permit.prompt_channel_ended");
@@ -5493,7 +5141,7 @@ async fn drive_pauses_to_completion(
                     Ok(event) => event,
                     Err(redraw) => {
                         if redraw {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                         continue;
                     }
@@ -5504,23 +5152,23 @@ async fn drive_pauses_to_completion(
                     && let Some(redraw) = scroll_routing::route_scroll_input(app, scroll_event)
                 {
                     if redraw {
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     continue;
                 }
                 match maybe_event {
                     // Runde 5, Teil B: ein offenes sudo-Fenster fängt JEDES
                     // Ereignis ab (vor Freigabe-Panel, Host-Permit und Busy-Pfad).
-                    Some(event) if app.sudo.is_open() => {
+                    Some(event) if app.approval.sudo.is_open() => {
                         if crate::sudo_dialog::route_event(app, event) {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                     }
                     // Runde 5, Teil F: ein offenes Plan-Fenster fängt jedes
                     // Ereignis ab (nach dem sudo-Fenster).
-                    Some(event) if app.plan_ui.is_open() => {
+                    Some(event) if app.session_ui.plan_ui.is_open() => {
                         if plan_mode::route_event(app, event) {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                         }
                     }
                     // Runde 5, Teil O: eine offene Kind-Freigabe ist modal.
@@ -5528,7 +5176,7 @@ async fn drive_pauses_to_completion(
                         match child_approvals::route_event(app, event) {
                             Ok(redraw) => {
                                 if redraw {
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                             }
                             Err(event) => {
@@ -5537,7 +5185,7 @@ async fn drive_pauses_to_completion(
                             }
                         }
                     }
-                    Some(event) if pending.is_none() && app.pending_host_permit.is_none() => {
+                    Some(event) if pending.is_none() && app.approval.pending_host_permit.is_none() => {
                         let outcome = handle_busy_event(app, event);
                         settle_busy_outcome(guard, app, spinner, outcome)?;
                     }
@@ -5546,9 +5194,9 @@ async fn drive_pauses_to_completion(
                         // an den Composer statt an den Transkript-Scroll
                         // (siehe `scroll_claims_key`).
                         if scroll_claims_key(app, &key)
-                            && app.scroll.handle_key(key, app.last_history_total_lines() as usize,
+                            && app.viewport.scroll.handle_key(key, app.last_history_total_lines() as usize,
                             app.last_history_visible_rows() as usize) == ScrollAction::Redraw {
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             continue;
                         }
                         // Ctrl+C bleibt fail-safe und lehnt sofort ab,
@@ -5569,13 +5217,13 @@ async fn drive_pauses_to_completion(
                                 &mut host_permit_shown_at,
                             )
                             .await;
-                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                            draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             continue;
                         }
                         if pending.is_some() {
                             let since_shown = dialog_shown_at.map_or(Duration::ZERO, |shown| shown.elapsed());
                             let armed = approval_dialog_key_is_armed(key, since_shown);
-                            let Some(dialog) = app.pending_approval_dialog.as_mut() else {
+                            let Some(dialog) = app.approval.pending_approval_dialog.as_mut() else {
                                 continue;
                             };
                             match dialog.handle_key(key, armed) {
@@ -5584,18 +5232,18 @@ async fn drive_pauses_to_completion(
                                     settle_busy_outcome(guard, app, spinner, outcome)?;
                                 }
                                 DialogAction::ToggleDetails | DialogAction::Scrolled => {
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                                 DialogAction::Decided(choice) => {
                                     if let Some(open) = pending.take() {
                                         apply_approval_decision(app, open, choice).await;
                                     }
-                                    app.pending_approval_dialog = None;
+                                    app.approval.pending_approval_dialog = None;
                                     dialog_shown_at = None;
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                             }
-                        } else if app.pending_host_permit.is_some() {
+                        } else if app.approval.pending_host_permit.is_some() {
                             // Dasselbe Arming-Delay wie beim Freigabe-Panel
                             // (`approval_dialog_key_is_armed`), hier auf den
                             // generischen `ChoiceDialog` angewandt: solange
@@ -5604,46 +5252,44 @@ async fn drive_pauses_to_completion(
                             if !approval_dialog_key_is_armed(key, since_shown) {
                                 continue;
                             }
-                            let Some(dialog) = app.pending_host_permit_dialog.as_mut() else {
+                            let Some(dialog) = app.approval.pending_host_permit_dialog.as_mut() else {
                                 continue;
                             };
                             match dialog.handle_key(key) {
                                 ChoiceAction::Stay => {
                                     // Runde 5, Teil H: der Host-Permit-Dialog ist
                                     // modal — keine Taste erreicht den Composer.
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                                 ChoiceAction::Cancel => {
-                                    if let Some(prompt) = app.pending_host_permit.take() {
+                                    if let Some(prompt) = app.approval.take_host_permit() {
                                         prompt.deny();
                                     }
-                                    app.pending_host_permit_dialog = None;
                                     host_permit_shown_at = None;
                                     app.push_line(Role::System, tr_for(app.language, "app_notices.host_denied", "Host execution denied."));
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                                 ChoiceAction::Chosen(index) => {
-                                    if let Some(prompt) = app.pending_host_permit.take() {
+                                    if let Some(prompt) = app.approval.take_host_permit() {
                                         apply_host_permit_decision(app, prompt, index);
                                         // Register „CSI-Sicherheitsnetz und
                                         // Paste-Platzhalter", Punkt 7: siehe
                                         // Gegenstück in `drive_turn_animated`.
                                         guard.reassert_terminal_modes();
                                     }
-                                    app.pending_host_permit_dialog = None;
                                     host_permit_shown_at = None;
-                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                    draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                                 }
                             }
                         }
                     }
                     Some(TuiEvent::Resize(_, _)) => {
-                        app.full_redraw.set(true);
+                        app.viewport.full_redraw.set(true);
                         app.refresh_cell_aspect();
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     Some(TuiEvent::Draw) => {
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                     Some(TuiEvent::Mouse(mouse)) => {
                         // Maus-Ereignisse laufen über denselben Abschluss wie
@@ -5664,12 +5310,11 @@ async fn drive_pauses_to_completion(
                                 ApprovalChoice::Reject { reason: Some(REASON_OPERATOR_CANCELLED.to_owned()) },
                             )
                             .await;
-                            app.pending_approval_dialog = None;
+                            app.approval.pending_approval_dialog = None;
                             dialog_shown_at = None;
                         }
-                        if let Some(prompt) = app.pending_host_permit.take() {
+                        if let Some(prompt) = app.approval.take_host_permit() {
                             prompt.deny();
-                            app.pending_host_permit_dialog = None;
                             host_permit_shown_at = None;
                         }
                     }
@@ -5685,16 +5330,16 @@ async fn drive_pauses_to_completion(
                         guard.reassert_terminal_modes();
                     }
                     if redraw {
-                        draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                     }
                 }
             }
             // Runde 4, Teil H: Ergebnisse nebenläufiger Busy-Befehle und
             // -Datenabrufe; der Turn läuft währenddessen ungebremst weiter.
-            Some(done) = app.busy_jobs.recv() => {
+            Some(done) = app.turn_ui.busy_jobs.recv() => {
                 apply_busy_job_done(app, done);
                 start_busy_work(app);
-                draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
             }
             _ = refresh.tick() => {
                 spinner.tick();
@@ -5704,7 +5349,7 @@ async fn drive_pauses_to_completion(
                 child_approvals::poll(app);
                 // Ansichten füllen sich auch während eines Turns.
                 start_busy_work(app);
-                draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                draw_viewport(guard, app, spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
             }
         }
     }
@@ -5756,7 +5401,12 @@ fn settle_busy_outcome(
         return Ok(());
     }
     start_busy_work(app);
-    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))
+    draw_viewport(
+        guard,
+        app,
+        spinner,
+        app.session_ui.pending_quit.map(|arm| arm.label),
+    )
 }
 
 /// Startet alle eingereihten Busy-Befehle und ausstehenden Datenabrufe.
@@ -5764,9 +5414,9 @@ fn settle_busy_outcome(
 /// # Nebenläufigkeit
 /// Muss in einer Tokio-Runtime laufen (`tokio::spawn`); kehrt sofort zurück.
 fn start_busy_work(app: &mut ChatApp) {
-    if !app.busy_jobs.queued().is_empty() {
+    if !app.turn_ui.busy_jobs.queued().is_empty() {
         let dispatch = app.busy_dispatch();
-        app.busy_jobs.start_queued(&dispatch);
+        app.turn_ui.busy_jobs.start_queued(&dispatch);
     }
     spawn_busy_fetches(app);
 }
@@ -5806,7 +5456,7 @@ fn apply_busy_job_done(app: &mut ChatApp, done: BusyJobDone) {
             }));
             app.queue_overlay_refresh();
             if is_workbench_command(&command.raw) {
-                app.workbench.mark_stale();
+                app.monitoring.workbench.mark_stale();
             }
         }
         BusyJobDone::Fetch { target, result } => apply_fetch_result(app, target, result),
@@ -5853,11 +5503,13 @@ fn is_busy_safe_intercept(intercept: &LocalIntercept) -> bool {
 /// `deferred_input`): nach dem Turn läuft sie über denselben autorisierten
 /// Command-Kanal wie interaktiv eingegebene Befehle.
 fn defer_busy_command(app: &mut ChatApp, raw: String) {
-    app.deferred_input.push_back(TuiEvent::Paste(raw));
-    app.deferred_input.push_back(TuiEvent::Key(KeyEvent::new(
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-    )));
+    app.turn_ui.deferred_input.push_back(TuiEvent::Paste(raw));
+    app.turn_ui
+        .deferred_input
+        .push_back(TuiEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
 }
 
 /// Stuft eine während eines Turns abgeschickte `/command`-Zeile ein und
@@ -5893,16 +5545,16 @@ fn route_busy_command(app: &mut ChatApp, raw: String) -> BusyKeyOutcome {
         }
         if let LocalIntercept::Chat(text) = intercepted {
             // Eigene Nachricht: ans Ende springen und wieder folgen.
-            app.scroll.force_follow();
-            app.pending_turns.push_back(text);
+            app.viewport.scroll.force_follow();
+            app.turn_ui.pending_turns.push_back(text);
             return BusyKeyOutcome::Redraw;
         }
         defer_busy_command(app, raw);
         return BusyKeyOutcome::Redraw;
     }
-    let class = busy_availability_for(&app.command_registry, &raw);
+    let class = busy_availability_for(&app.interaction.command_registry, &raw);
     if class.runs_during_turn() {
-        app.busy_jobs.queue(BusyCommand { raw, class });
+        app.turn_ui.busy_jobs.queue(BusyCommand { raw, class });
         return BusyKeyOutcome::Dispatch(class);
     }
     defer_busy_command(app, raw);
@@ -5933,8 +5585,8 @@ fn route_busy_overlay_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
             }
             HarwEvent::Submit(text) => {
                 // Eigene Nachricht: ans Ende springen und wieder folgen.
-                app.scroll.force_follow();
-                app.pending_turns.push_back(text);
+                app.viewport.scroll.force_follow();
+                app.turn_ui.pending_turns.push_back(text);
             }
             // Runde 6, Teil C: Bus-Systemzeile auch in den Export.
             HarwEvent::SystemMessage(message) => app.push_system_text_exported(&message),
@@ -5952,13 +5604,13 @@ fn route_busy_overlay_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
 /// # Rückgabe
 /// `true`, wenn eine Nachricht zurückgeholt wurde.
 fn recall_last_pending_turn(app: &mut ChatApp) -> bool {
-    if !app.input.is_empty() {
+    if !app.interaction.input.is_empty() {
         return false;
     }
-    let Some(text) = app.pending_turns.pop_back() else {
+    let Some(text) = app.turn_ui.pending_turns.pop_back() else {
         return false;
     };
-    app.input.insert_paste(&text);
+    app.interaction.input.insert_paste(&text);
     app.sync_popup();
     true
 }
@@ -5974,23 +5626,23 @@ fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
         && !key.modifiers.contains(KeyModifiers::SHIFT)
         && app.command_workspace.is_some()
         && chat_modal_active(app)
-        && pinned_command::Workspace::is_command(&app.input.submission_text())
+        && pinned_command::Workspace::is_command(&app.interaction.input.submission_text())
     {
         return BusyKeyOutcome::Idle;
     }
-    match app.input.handle_key(key) {
+    match app.interaction.input.handle_key(key) {
         InputAction::Submit(text) => {
             #[cfg(all(unix, feature = "onion-operator-command"))]
             if route_pinned_command(app, &text) {
                 return BusyKeyOutcome::Redraw;
             }
             app.remember_input(&text);
-            app.mention_popup = None;
+            app.interaction.mention_popup = None;
             match classify_line(&text) {
                 LineAction::Chat(text) => {
                     // Eigene Nachricht: ans Ende springen und wieder folgen.
-                    app.scroll.force_follow();
-                    app.pending_turns.push_back(text);
+                    app.viewport.scroll.force_follow();
+                    app.turn_ui.pending_turns.push_back(text);
                     BusyKeyOutcome::Redraw
                 }
                 LineAction::Command(raw) => route_busy_command(app, raw),
@@ -6001,7 +5653,7 @@ fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
                     // des Turns abgelehnte Eingabe (z. B. unterminiertes
                     // Quote) kommentarlos.
                     app.push_system_text_exported(&message);
-                    app.input.insert_paste(&text);
+                    app.interaction.input.insert_paste(&text);
                     app.sync_popup();
                     BusyKeyOutcome::Redraw
                 }
@@ -6034,10 +5686,10 @@ fn handle_busy_event(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcome {
 fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcome {
     // Abgelaufenen Beenden-Hinweis verwerfen — Pendant zur Ablaufprüfung im
     // Idle-Pfad von `run_loop`, hier für den Busy-Pfad (Welle 4c, Punkt 5).
-    if let Some(arm) = app.pending_quit
+    if let Some(arm) = app.session_ui.pending_quit
         && arm.at.elapsed() > QUIT_HINT_WINDOW
     {
-        app.pending_quit = None;
+        app.session_ui.pending_quit = None;
     }
     // Runde 5, Teil L: Esc bricht zuerst eine wartende `/btw`-Nebenfrage ab —
     // der Turn läuft weiter; erst ein weiteres Esc unterbricht ihn.
@@ -6057,7 +5709,7 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             if handle_view_hotkey(app, *key).is_some() {
                 return BusyKeyOutcome::Local;
             }
-            if app.overlay.is_some() {
+            if app.session_ui.overlay.is_some() {
                 return route_busy_overlay_key(app, *key);
             }
             // Runde 5, Teil G: offene `/`- und `@`-Popups bekommen Hoch/
@@ -6082,8 +5734,8 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             }
             // Ctrl+L zeichnet auch während eines Turns alles neu — gerade
             // beim Streamen bleiben auf Handy-Terminals sonst Reste stehen.
-            if app.key_bindings.action_for(key) == Some(KeyAction::RedrawScreen) {
-                app.full_redraw.set(true);
+            if app.interaction.key_bindings.action_for(key) == Some(KeyAction::RedrawScreen) {
+                app.viewport.full_redraw.set(true);
                 return BusyKeyOutcome::Redraw;
             }
         }
@@ -6110,23 +5762,23 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             // Runde 6, Teil B: Laufende `!`-Befehle bricht Ctrl+C zuerst
             // ab; der Turn arbeitet weiter, erst das nächste Ctrl+C gilt ihm.
             if operator_shell::cancel_on_ctrl_c(app) {
-                app.pending_quit = None;
+                app.session_ui.pending_quit = None;
                 return BusyKeyOutcome::Redraw;
             }
             // Zweiter Druck innerhalb des Fensters: harter Abbruch statt
             // eines weiteren kooperativen Cancels.
             if matches!(
-                app.pending_quit,
+                app.session_ui.pending_quit,
                 Some(QuitArm {
                     label: "Ctrl+C",
                     ..
                 })
             ) {
-                app.hard_quit_requested = true;
+                app.session_ui.hard_quit_requested = true;
                 return BusyKeyOutcome::Redraw;
             }
             if interrupt_turn(app) {
-                app.pending_quit = Some(QuitArm {
+                app.session_ui.pending_quit = Some(QuitArm {
                     label: "Ctrl+C",
                     at: Instant::now(),
                 });
@@ -6137,7 +5789,9 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
         TuiEvent::Mouse(mouse) => {
             let redraw = match scroll_routing::route_wheel(app, mouse) {
                 Some(redraw) => redraw,
-                None => app.scroll.handle_mouse(mouse, total, rows) == ScrollAction::Redraw,
+                None => {
+                    app.viewport.scroll.handle_mouse(mouse, total, rows) == ScrollAction::Redraw
+                }
             };
             if redraw {
                 BusyKeyOutcome::Redraw
@@ -6149,7 +5803,7 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
         // Composer statt an den Transkript-Scroll (siehe `scroll_claims_key`).
         TuiEvent::Key(key)
             if scroll_claims_key(app, &key)
-                && app.scroll.handle_key(key, total, rows) == ScrollAction::Redraw =>
+                && app.viewport.scroll.handle_key(key, total, rows) == ScrollAction::Redraw =>
         {
             BusyKeyOutcome::Redraw
         }
@@ -6157,7 +5811,8 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
         // in `deferred_input` eingereiht, damit der Zyklus nach Turn-Ende
         // nicht ein zweites Mal läuft.
         TuiEvent::Key(key)
-            if app.key_bindings.action_for(&key) == Some(KeyAction::CyclePermissionMode) =>
+            if app.interaction.key_bindings.action_for(&key)
+                == Some(KeyAction::CyclePermissionMode) =>
         {
             app.cycle_permission_stage(false);
             BusyKeyOutcome::Redraw
@@ -6166,7 +5821,8 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
         // laufenden Turns sofort — auch auf die Live-Blöcke der Kind-Agenten
         // (Teil I) — und wird nicht in die Busy-Queue eingereiht.
         TuiEvent::Key(key)
-            if app.key_bindings.action_for(&key) == Some(KeyAction::ToggleToolCells) =>
+            if app.interaction.key_bindings.action_for(&key)
+                == Some(KeyAction::ToggleToolCells) =>
         {
             if app.toggle_tool_cells() {
                 BusyKeyOutcome::Redraw
@@ -6179,7 +5835,8 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             // Große Pastes landen nur als kompakter Platzhalter im Composer
             // (siehe `InputEditor::insert_paste`-Doku) — derselbe Pfad wie
             // im Idle-Fall oben in `run_loop`.
-            app.input
+            app.interaction
+                .input
                 .insert_paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
             app.sync_popup();
             BusyKeyOutcome::Redraw
@@ -6192,7 +5849,7 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             if key.code == KeyCode::Esc
                 && key.modifiers.is_empty()
                 && !app.has_popup()
-                && app.active_cancel.is_some() =>
+                && app.turn_ui.active_cancel.is_some() =>
         {
             // Runde 5, Teil O: laufen Kinder, die der Abbruch mitrisse,
             // fragt das erste Esc nur nach (`turn_safety`).
@@ -6221,14 +5878,10 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
 /// # Rückgabe
 /// `true`, wenn ein laufender Turn abgebrochen wurde.
 fn interrupt_turn(app: &mut ChatApp) -> bool {
-    let Some(cancel) = &app.active_cancel else {
+    if app.turn_ui.active_cancel.is_none() {
         return false;
-    };
-    cancel.cancel(CancelReason::User);
-    app.cancel_requested_at = Some(Instant::now());
-    if !app.deferred_input.is_empty() || !app.pending_turns.is_empty() {
-        app.queue_kept_at = Some(Instant::now());
     }
+    app.dispatch_ui(UiEvent::Interrupt(Instant::now()));
     true
 }
 
@@ -6264,29 +5917,29 @@ async fn reveal_reply(
 fn handle_explorer_key(app: &mut ChatApp, key: KeyEvent) -> bool {
     use crate::explorer_panel::ExplorerAction;
     app.ensure_explorer();
-    let Some(panel) = app.explorer.as_mut() else {
+    let Some(panel) = app.monitoring.explorer.as_mut() else {
         return false;
     };
     match panel.handle_key(key) {
         ExplorerAction::None => {
             // Esc ohne offenen Filter/Vorschau gibt den Fokus an den Chat.
             if key.code == KeyCode::Esc {
-                app.panels.focus = crate::panes::PaneFocus::Chat;
-                app.panels.maximized = false;
+                app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+                app.monitoring.panels.maximized = false;
                 return true;
             }
             false
         }
         ExplorerAction::Redraw | ExplorerAction::Rebuild => true,
         ExplorerAction::InsertPath(path) => {
-            let needs_space =
-                !app.input.is_empty() && !app.input.text().ends_with(char::is_whitespace);
+            let needs_space = !app.interaction.input.is_empty()
+                && !app.interaction.input.text().ends_with(char::is_whitespace);
             if needs_space {
-                app.input.insert_str(" ");
+                app.interaction.input.insert_str(" ");
             }
-            app.input.insert_str(&format!("@{path} "));
-            app.panels.focus = crate::panes::PaneFocus::Chat;
-            app.panels.maximized = false;
+            app.interaction.input.insert_str(&format!("@{path} "));
+            app.monitoring.panels.focus = crate::panes::PaneFocus::Chat;
+            app.monitoring.panels.maximized = false;
             true
         }
     }
@@ -6301,8 +5954,8 @@ fn render_explorer_panel(
     buf: &mut ratatui::buffer::Buffer,
     theme: style::Theme,
 ) {
-    if let Some(panel) = &app.explorer {
-        if let Some(list) = &app.step_list {
+    if let Some(panel) = &app.monitoring.explorer {
+        if let Some(list) = &app.monitoring.step_list {
             // Zwei Bereiche: Explorer oben, StepList unten (min. 3 Zeilen:
             // Kopf + 2 Steps; bei knapper Höhe entfällt die Ansicht nicht,
             // sondern teilt sich fair).
@@ -6316,7 +5969,7 @@ fn render_explorer_panel(
                 split[0],
                 buf,
                 theme,
-                app.panels.focus == crate::panes::PaneFocus::Explorer,
+                app.monitoring.panels.focus == crate::panes::PaneFocus::Explorer,
             );
             render_step_list(list, split[1], buf, theme);
         } else {
@@ -6324,7 +5977,7 @@ fn render_explorer_panel(
                 area,
                 buf,
                 theme,
-                app.panels.focus == crate::panes::PaneFocus::Explorer,
+                app.monitoring.panels.focus == crate::panes::PaneFocus::Explorer,
             );
         }
     }
@@ -6389,7 +6042,7 @@ fn effort_choice_dialog(target: EffortTarget) -> ChoiceDialog {
 /// Reserve a separate mark row on narrow terminals.
 fn status_rows_for(app: &ChatApp, theme: style::Theme, width: u16) -> u16 {
     let has_marks = app.host_mode_active()
-        || app.dod_mark.visible().is_some()
+        || app.monitoring.dod_mark.visible().is_some()
         || app.current_permission_stage() == PermissionCycleStage::Plan
         || !app.goal_status_spans(theme, width).is_empty();
     if width < STATUS_TWO_ROWS_MAX_COLS && has_marks {

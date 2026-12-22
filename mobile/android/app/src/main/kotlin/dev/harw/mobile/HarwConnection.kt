@@ -382,7 +382,7 @@ internal fun WindowState.withCurrentAttachment(
     val shown = if (keepStale) {
         prior?.copy(
             online = false, canSubmit = false, canInterrupt = false, canApprove = false,
-            detail = fresh.detail,
+            detail = fresh.detail, planUpdates = emptyList(),
         ) ?: fresh
     } else fresh
     return copy(
@@ -1818,6 +1818,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         opened.remove(sessionId)
         change {
             it.copy(windows = it.windows + (sessionId to previous.copy(
+                snapshot = previous.snapshot.copy(planUpdates = emptyList()),
                 generation = null, error = null, answerReloadPending = true,
                 preserveAnswerWhileReloading = true,
             )))

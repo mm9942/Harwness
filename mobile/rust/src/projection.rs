@@ -1,3 +1,5 @@
+mod plans;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,6 +47,7 @@ enum ApprovalReplayRetry {
 pub(crate) struct SessionState {
     view: SessionView,
     mission: Mission,
+    plans: plans::Plans,
     ring: MissionRing,
     replay: Option<RingReplay>,
     approvals: PendingApprovalsV1,
@@ -333,6 +336,7 @@ impl SessionState {
     }
 
     pub fn begin_worker(&mut self) {
+        self.plans = plans::Plans::default();
         self.approval_replay_retry = ApprovalReplayRetry::RequireMatchingTurn;
         self.context = TurnContext::default();
         self.retain_context_on_refresh = false;
@@ -370,7 +374,13 @@ impl SessionState {
             .then(|| std::mem::take(&mut self.context));
             let approvals = (self.attached_session.as_ref() == Some(&ack.session.session_id))
                 .then(|| std::mem::take(&mut self.approvals));
+            // The live ring is dropped after turn completion. Carry observations
+            // only through a deliberate refresh by this worker, subject to bind.
+            let plans = retain_context.then(|| std::mem::take(&mut self.plans));
             self.reset_view();
+            if let Some(plans) = plans {
+                self.plans = plans;
+            }
             if let Some(approvals) = approvals {
                 self.approvals = approvals;
             }
@@ -381,6 +391,7 @@ impl SessionState {
             self.server_error = failure;
         }
         self.granted = ack.granted;
+        self.plans.bind(ack);
         self.attached_session = Some(ack.session.session_id.clone());
         self.approval_replay_incomplete = false;
         self.unbound_approval_notice = false;
@@ -429,6 +440,7 @@ impl SessionState {
     }
 
     pub fn offline(&mut self, detail: &str) {
+        self.plans = plans::Plans::default();
         self.begin_attach(detail);
         self.approvals.clear_in_flight();
         if let Some(worker) = self.worker.take() {
@@ -444,6 +456,7 @@ impl SessionState {
     }
 
     pub fn worker_ended(&mut self, detail: &str) {
+        self.plans = plans::Plans::default();
         self.begin_attach(detail);
         self.worker = None;
     }
@@ -451,6 +464,7 @@ impl SessionState {
     fn reset_view(&mut self) {
         self.view = SessionView::new();
         self.mission.clear();
+        self.plans = plans::Plans::default();
         self.ring = MissionRing::default();
         self.replay = None;
         self.head = None;
@@ -481,8 +495,12 @@ impl SessionState {
         }
         let cursor = envelope.cursor;
         match &envelope.frame {
-            SessionFrame::Revoked => return FrameAction::Revoked,
+            SessionFrame::Revoked => {
+                self.plans = plans::Plans::default();
+                return FrameAction::Revoked;
+            }
             SessionFrame::HostDraining { retry_after_ms } => {
+                self.plans = plans::Plans::default();
                 return FrameAction::Draining(*retry_after_ms);
             }
             SessionFrame::Resync { .. } => {
@@ -676,6 +694,7 @@ impl SessionState {
                 #[cfg(feature = "onion")]
                 self.clear_owner_status_scope();
                 self.closed = true;
+                self.plans = plans::Plans::default();
                 self.invalidate_approval_visit();
                 self.approvals.clear_visible();
                 self.approval_replay_incomplete = false;
@@ -775,6 +794,13 @@ impl SessionState {
                 .is_some_and(|head| head.generation == envelope.cursor.generation)
         {
             self.context.observe(frame);
+            if self.granted.observe
+                && !self.closed
+                && self.attached_session.as_ref() == Some(&envelope.session_id)
+                && self.head.is_none_or(|head| envelope.cursor >= head)
+            {
+                self.plans.observe(envelope);
+            }
         }
         match step {
             MissionStep::Seen => {}
@@ -1289,6 +1315,13 @@ impl SessionState {
             jobs: self.mission.jobs(),
             reasoning: self.mission.reasoning(),
             finished: self.mission.finished(),
+            plan_updates: if online && !self.closed && self.granted.observe
+                && self.attached_session.as_ref() == Some(session)
+            {
+                self.plans.snapshot(session, self.head)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -1711,6 +1744,124 @@ mod tests {
 
     fn snapshot(state: &SessionState) -> crate::SessionSnapshot {
         state.snapshot(&SessionId::from_str("s1"), true)
+    }
+
+    fn plan_frame(child: Option<&str>, revision: u64, summary: &str) -> SessionFrame {
+        let event = TurnEvent::PlanUpdated {
+            plan_id: "plan-a".into(),
+            revision,
+            summary: summary.into(),
+        };
+        match child {
+            None => turn(event),
+            Some(id) => SessionFrame::Child {
+                agent: SessionId::from_str(id),
+                parent: Some(SessionId::from_str("s1")),
+                role: "worker".into(),
+                event,
+            },
+        }
+    }
+
+    #[test]
+    fn session_plan_updates_are_scoped_read_only_and_replay_safe() -> TestResult {
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(0));
+        attachment.granted.observe = true;
+        state.attached(&attachment, true);
+        feed(&mut state, 1, plan_frame(None, 3, "insert"));
+        assert!(snapshot(&state).plan_updates.is_empty());
+        feed(&mut state, 2, presence());
+        feed(&mut state, 3, plan_frame(Some("child"), 1, "task"));
+        feed(&mut state, 4, plan_frame(None, 3, "conflict"));
+        feed(&mut state, 5, plan_frame(None, 2, "stale"));
+        feed(&mut state, 1, plan_frame(None, 9, "old cursor"));
+        state.observe(&FrameEnvelope {
+            session_id: SessionId::from_str("foreign"),
+            cursor: at(9),
+            frame: plan_frame(None, 10, "foreign"),
+        });
+        let shown = snapshot(&state);
+        assert!(shown.transcript.is_empty());
+        assert!(!shown.can_approve && !shown.can_submit);
+        assert_eq!(shown.head, Some(at(5).into()));
+        let [child, root] = shown.plan_updates.as_slice() else {
+            return Err("missing or duplicate plan observations".into());
+        };
+        assert_eq!(child.agent.as_deref(), Some("child"));
+        assert_eq!(child.revision, 1);
+        assert_eq!(child.cursor, at(3).into());
+        assert_eq!(root.session_id, "s1");
+        assert!(root.agent.is_none());
+        assert_eq!(root.plan_id, "plan-a");
+        assert_eq!(root.revision, 3);
+        assert_eq!(root.summary, "insert");
+        assert_eq!(root.cursor, at(1).into());
+        assert!(
+            state
+                .snapshot(&SessionId::from_str("s1"), false)
+                .plan_updates
+                .is_empty()
+        );
+        assert!(
+            state
+                .snapshot(&SessionId::from_str("foreign"), true)
+                .plan_updates
+                .is_empty()
+        );
+
+        state.begin_attach("Replaying");
+        attachment.head = at(6);
+        state.attached(&attachment, false);
+        feed(&mut state, 1, plan_frame(None, 3, "insert"));
+        feed(&mut state, 6, presence());
+        feed(&mut state, 7, plan_frame(None, 4, "advance"));
+        let refreshed = snapshot(&state);
+        let [root, child] = refreshed.plan_updates.as_slice() else {
+            return Err("replay changed plan membership".into());
+        };
+        assert_eq!(root.summary, "advance");
+        assert_eq!(root.revision, 4);
+        assert_eq!(child.revision, 1);
+        feed(&mut state, 8, SessionFrame::Revoked);
+        feed(&mut state, 9, plan_frame(None, 5, "retired"));
+        assert!(snapshot(&state).plan_updates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_refresh_requires_the_same_observer_worker_and_host_epoch() {
+        for changed in ["same", "authority", "worker", "epoch", "generation"] {
+            let mut state = SessionState::default();
+            let mut attachment = ack(HostedState::Running, at(0));
+            attachment.granted.observe = true;
+            state.attached(&attachment, true);
+            feed(&mut state, 0, presence());
+            feed(&mut state, 1, plan_frame(None, 3, "insert"));
+            assert_eq!(snapshot(&state).plan_updates.len(), 1);
+            state.refresh_transcript();
+            assert!(snapshot(&state).plan_updates.is_empty());
+            attachment.head = at(2);
+            match changed {
+                "authority" => attachment.granted.observe = false,
+                "worker" => state.begin_worker(),
+                "epoch" => attachment.host_epoch += 1,
+                "generation" => attachment.head.generation += 1,
+                _ => {}
+            }
+            state.attached(&attachment, true);
+            state.observe(&FrameEnvelope {
+                session_id: attachment.session.session_id.clone(),
+                cursor: attachment.head,
+                frame: presence(),
+            });
+            if changed == "authority" {
+                feed(&mut state, 3, plan_frame(None, 4, "denied"));
+            }
+            let shown = snapshot(&state);
+            assert!(shown.online);
+            assert_eq!(shown.plan_updates.len(), usize::from(changed == "same"));
+        }
     }
 
     #[test]

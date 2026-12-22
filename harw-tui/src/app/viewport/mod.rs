@@ -29,7 +29,7 @@ pub(super) fn draw_viewport(
             size.height.saturating_sub(1),
         ));
     }
-    if app.full_redraw.take() {
+    if app.viewport.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;
     }
     let _frame = guard
@@ -119,7 +119,8 @@ pub(super) fn render_viewport_scoped(
     let area = frame.area();
     // Flächen für das Maus-Routing; Overlays lassen sie leer (dann scrollt
     // das Rad wie bisher den Verlauf).
-    app.last_regions
+    app.viewport
+        .last_regions
         .set(scroll_routing::FrameRegions::default());
 
     #[cfg(all(unix, feature = "onion-terminal"))]
@@ -137,7 +138,12 @@ pub(super) fn render_viewport_scoped(
     // (dasselbe Muster wie beim `/command`-Popup weiter unten).
     // Runde 5, Teil B: ein offenes sudo-Fenster (fängt jede Eingabe ab) darf
     // nie unter einem Overlay verborgen sein — das Overlay pausiert solange.
-    match app.overlay.as_ref().filter(|_| !app.sudo.is_open()) {
+    match app
+        .session_ui
+        .overlay
+        .as_ref()
+        .filter(|_| !app.approval.sudo.is_open())
+    {
         Some(Overlay::AgentTree(tree)) => {
             frame.render_widget(Clear, area);
             tree.render(area, frame.buffer_mut(), theme, &app.agent_tree_rows());
@@ -203,12 +209,12 @@ pub(super) fn render_viewport_scoped(
     // derselben Breite rechnen, sonst laufen sie auseinander.
     let input_width = (area.width.saturating_sub(5)) as usize;
     // Runde 5, Teil B: ein offenes sudo-Fenster hat Vorrang vor jeder Frage.
-    let sudo_height = app.sudo.desired_height(area.width, theme);
+    let sudo_height = app.approval.sudo.desired_height(area.width, theme);
     // Runde 5, Teil F: danach ein offenes Plan-Fenster.
-    let plan_height = app.plan_ui.desired_height(area.width, theme);
+    let plan_height = app.session_ui.plan_ui.desired_height(area.width, theme);
     let input_height = match (
-        &app.pending_approval_dialog,
-        &app.pending_host_permit_dialog,
+        &app.approval.pending_approval_dialog,
+        &app.approval.pending_host_permit_dialog,
     ) {
         _ if sudo_height.is_some() => sudo_height.unwrap_or_default(),
         _ if plan_height.is_some() => plan_height.unwrap_or_default(),
@@ -219,7 +225,12 @@ pub(super) fn render_viewport_scoped(
         // beiden Panels ersetzen den Composer deshalb nie gleichzeitig.
         (None, Some(dialog)) => dialog.desired_height_for(area.width),
         (None, None) => {
-            let input_line_count = app.input.visible_lines(input_width).len().clamp(1, 8) as u16;
+            let input_line_count = app
+                .interaction
+                .input
+                .visible_lines(input_width)
+                .len()
+                .clamp(1, 8) as u16;
             input_line_count + 2
         }
     };
@@ -229,8 +240,8 @@ pub(super) fn render_viewport_scoped(
     // (siehe `crate::dialog_frame`).
     let dialog_open = sudo_height.is_some()
         || plan_height.is_some()
-        || app.pending_approval_dialog.is_some()
-        || app.pending_host_permit_dialog.is_some();
+        || app.approval.pending_approval_dialog.is_some()
+        || app.approval.pending_host_permit_dialog.is_some();
     let history_min: u16 = if dialog_open { 1 } else { 3 };
     let input_height = if dialog_open {
         input_height.min(area.height.saturating_sub(1 + history_min))
@@ -244,11 +255,14 @@ pub(super) fn render_viewport_scoped(
     // von nichts unten Stehendem ab und läuft deshalb vor der
     // Bildschirm-Klassifikation.
     let queue_lines = busy_queue::queue_block_lines(
-        app.pending_turns.iter().map(String::as_str),
-        app.deferred_input.iter().filter_map(|event| match event {
-            TuiEvent::Paste(text) => Some(text.as_str()),
-            _ => None,
-        }),
+        app.turn_ui.pending_turns.iter().map(String::as_str),
+        app.turn_ui
+            .deferred_input
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::Paste(text) => Some(text.as_str()),
+                _ => None,
+            }),
         area.width,
     );
 
@@ -261,7 +275,7 @@ pub(super) fn render_viewport_scoped(
     // Status und vollständigen Composer eine eigene Zeile unterhalb der
     // Eingabe reservieren. Dialoge ersetzen den Composer und erhalten keine
     // Agenten-Fußzeile.
-    let footer_visible = app.footer_counts_enabled
+    let footer_visible = app.viewport.footer_counts_enabled
         && !dialog_open
         && area.height
             > input_height
@@ -300,10 +314,12 @@ pub(super) fn render_viewport_scoped(
     let usage = app.display_usage();
     // Kontextfenster der Wurzel als Balken (aus `ContextUpdated`).
     let context_percent = app
+        .monitoring
         .agent_monitor
         .agent(app.session_id().as_str())
         .and_then(crate::agent_monitor::AgentLive::context_percent);
     let context_suffix = app
+        .monitoring
         .agent_monitor
         .agent(app.session_id().as_str())
         .and_then(|root| Some((root.context_percent()?, root.context_window)))
@@ -332,6 +348,7 @@ pub(super) fn render_viewport_scoped(
         })
         .unwrap_or_default();
     let explorer_suffix = if app
+        .monitoring
         .explorer
         .as_ref()
         .is_some_and(crate::explorer_panel::ExplorerPanel::is_indexing)
@@ -341,7 +358,8 @@ pub(super) fn render_viewport_scoped(
         ""
     };
     // Runde 5, Teil K: „· N im Hintergrund".
-    let agents_suffix = background_agents::status_suffix(app, app.agent_monitor.active_count());
+    let agents_suffix =
+        background_agents::status_suffix(app, app.monitoring.agent_monitor.active_count());
     // Spinner-Präfix: solange ein Turn läuft, zeigt die Statuszeile das
     // animierte Glyph plus Label — vorher wurde `spinner`/`quit_hint` zwar
     // berechnet und weitergereicht, aber nie tatsächlich gerendert. Die
@@ -349,6 +367,7 @@ pub(super) fn render_viewport_scoped(
     // History, deshalb landet die Animation hier statt am Input-Präfix.
     let spinner_prefix = if spinner.is_active() {
         let retry = app
+            .turn_ui
             .provider_retry
             .as_ref()
             .and_then(|progress| progress.remaining());
@@ -360,7 +379,7 @@ pub(super) fn render_viewport_scoped(
     // an [`ChatApp`]) — bewusst NICHT über `push_line`, damit er nie in der
     // permanenten Verlaufshistorie landet und automatisch verschwindet,
     // sobald der Turn beendet ist oder ein neuer Turn startet.
-    let cancel_suffix = if app.cancel_requested_at.is_some() {
+    let cancel_suffix = if app.turn_ui.cancel_requested_at.is_some() {
         tr("chrome.cancel_requested", " · Cancellation requested…")
     } else {
         ""
@@ -370,7 +389,7 @@ pub(super) fn render_viewport_scoped(
     // wird — analog zu `cancel_suffix` oben, keine dauerhafte
     // Verlaufszeile, verschwindet an denselben Stellen wieder
     // (`queue_kept_at`-Reset an [`ChatApp`]).
-    let queue_cleared_suffix = if app.queue_kept_at.is_some() {
+    let queue_cleared_suffix = if app.turn_ui.queue_kept_at.is_some() {
         tr("chrome.queue_sending", " · Sending queued messages")
     } else {
         ""
@@ -385,7 +404,7 @@ pub(super) fn render_viewport_scoped(
     // Dieselbe Bedingung geht an den Not-Aus-Detektor im Eingabe-Thread: er
     // löst nur aus, wenn dieser Hinweis den Not-Aus ankündigen würde; im
     // Leerlauf bleibt 2× Ctrl+C das normale Beenden.
-    let work_running = app.active_cancel.is_some() || jobs_glue::has_running(app);
+    let work_running = app.turn_ui.active_cancel.is_some() || jobs_glue::has_running(app);
     crate::hard_kill::publish_work_running(work_running);
     let quit_suffix = match quit_hint {
         Some(label) if label == "Ctrl+C" && work_running => tr_args(
@@ -398,7 +417,7 @@ pub(super) fn render_viewport_scoped(
     };
     // Eingereihte Nachrichten zeigt der Warteschlangen-Block über dem
     // Composer (siehe oben); die Statuszeile trägt nur noch ihre Anzahl.
-    let queue_suffix = match app.pending_turns.len() {
+    let queue_suffix = match app.turn_ui.pending_turns.len() {
         0 => String::new(),
         n => tr_args(
             "chrome.queued",
@@ -413,12 +432,12 @@ pub(super) fn render_viewport_scoped(
     };
     // Kontexthinweis für das fokussierte Agenten-Panel.
     let agents_hint = if matches!(
-        app.panels.focus,
+        app.monitoring.panels.focus,
         crate::panes::PaneFocus::Jobs | crate::panes::PaneFocus::Finished
-    ) && app.agent_detail.is_none()
+    ) && app.monitoring.agent_detail.is_none()
     {
         // PL-97 C2: Hinweise der Mission-Fenster.
-        if app.panels.focus == crate::panes::PaneFocus::Jobs {
+        if app.monitoring.panels.focus == crate::panes::PaneFocus::Jobs {
             tr(
                 "chrome.jobs_hint",
                 " · Jobs · Enter: details · j/k select · Esc: chat",
@@ -432,10 +451,10 @@ pub(super) fn render_viewport_scoped(
             .to_owned()
         }
     } else if matches!(
-        app.panels.focus,
+        app.monitoring.panels.focus,
         crate::panes::PaneFocus::Agents | crate::panes::PaneFocus::Jobs
     ) {
-        match app.agent_detail.as_ref() {
+        match app.monitoring.agent_detail.as_ref() {
             Some(detail) if detail.job.is_some() => tr(
                 "chrome.job_log_hint",
                 " · Job log · Esc: list · j/k/PgUp/PgDn: scroll · g/G: start/end",
@@ -443,6 +462,7 @@ pub(super) fn render_viewport_scoped(
             .to_owned(),
             Some(detail) => {
                 let entries = app
+                    .monitoring
                     .agent_monitor
                     .trace(&detail.agent)
                     .map_or(0, crate::agent_monitor::AgentTrace::len);
@@ -500,7 +520,7 @@ pub(super) fn render_viewport_scoped(
         .unwrap_or_default();
     let agents_hint_short = if agents_hint.is_empty() {
         String::new()
-    } else if app.agent_detail.is_some() {
+    } else if app.monitoring.agent_detail.is_some() {
         tr("chrome.list_hint", " · Esc: list").to_owned()
     } else {
         tr("chrome.details_hint", " · Enter: details").to_owned()
@@ -565,7 +585,7 @@ pub(super) fn render_viewport_scoped(
     // bedeutsam aktive Kinder zuerst, ruhige und beendete zuletzt; bei Platzmangel
     // kürzt `fit_segments` das weiter rechts stehende Segment zuerst.
     for child in app.child_info_display_order(Instant::now()) {
-        let Some((info, at)) = app.child_infos.get(&child) else {
+        let Some((info, at)) = app.monitoring.child_infos.get(&child) else {
             continue;
         };
         let age = at.elapsed().as_secs();
@@ -574,7 +594,7 @@ pub(super) fn render_viewport_scoped(
                 120,
                 status_line::child_info_segment(&child, Some(info), age, 40),
             ));
-        } else if app.status_expiry == harw_config::StatusExpiryMode::Consolidate {
+        } else if app.monitoring.status_expiry == harw_config::StatusExpiryMode::Consolidate {
             // `[tui].status_expiry = "consolidate"` (Default): abgelaufene
             // Meldungen nur noch kompakt (Name + Alter) und niedrig priorisiert.
             segments.push(Seg::optional(60, child_info_expired_segment(&child, age)));
@@ -610,7 +630,7 @@ pub(super) fn render_viewport_scoped(
         status_area.width
     };
     let goal_spans = app.goal_status_spans(theme, goal_budget);
-    let dod_spans = app.dod_mark.visible().map(|mark| {
+    let dod_spans = app.monitoring.dod_mark.visible().map(|mark| {
         let (full, short) = status_line::dod_mark_text(&mark.count_text(), mark.verified);
         let style = crate::dod_view::mark_style(mark, theme);
         (Span::styled(full, style), Span::styled(short, style))
@@ -650,23 +670,23 @@ pub(super) fn render_viewport_scoped(
     let segments = app.history_segments(&live_projection, width, theme, history_area.height);
     // Identitätsanker nur beim Hochscrollen (die Messung kostet einen Umbruch
     // je Segment).
-    let geometry = (!app.scroll.is_following())
+    let geometry = (!app.viewport.scroll.is_following())
         .then(|| live_slots::SegmentGeometry::measure(&segments, width));
     let mut all_lines: Vec<Line<'static>> = segments
         .into_iter()
         .flat_map(|segment| segment.lines)
         .collect();
     // Transient: live gestreamtes Reasoning/Text der laufenden Runde.
-    if !app.live_reasoning.is_empty() {
+    if !app.conversation.live_reasoning.is_empty() {
         all_lines.extend(live_reasoning_lines(
-            &app.live_reasoning,
+            &app.conversation.live_reasoning,
             width,
             theme,
-            app.reasoning_mode,
+            app.conversation.reasoning_mode,
         ));
     }
-    if !app.live_stream.is_empty() {
-        for (index, text) in app.live_stream.lines().enumerate() {
+    if !app.conversation.live_stream.is_empty() {
+        for (index, text) in app.conversation.live_stream.lines().enumerate() {
             let prefix = if index == 0 { "● " } else { "  " };
             all_lines.push(Line::styled(
                 format!("{prefix}{}", crate::sanitize::sanitize_inline(text)),
@@ -687,18 +707,11 @@ pub(super) fn render_viewport_scoped(
     let visible_rows = history_area.height;
     // Für PageUp/PageDown/Home/End außerhalb des Draw-Closures cachen
     // (`handle_key` hat keinen Zugriff auf `frame.area()`).
-    app.last_history_total_lines.set(total_lines);
-    app.last_history_visible_rows.set(visible_rows);
-    // Rohes Offset (in Zeilen vom Anfang gesehen).
-    // Folgen nur am Ende: hochgescrollt bleibt der sichtbare Text stehen,
-    // auch wenn unten Zeilen dazukommen (Streaming, Werkzeugergebnisse,
-    // Kind-Agenten, Systemzeilen) oder ein Freigabe-Dialog den Verlauf
-    // verkleinert — `sync_layout` führt den Anker nach (siehe `chat_scroll`).
     let back = app
-        .scroll
-        .sync_layout(usize::from(total_lines), usize::from(visible_rows), width);
+        .viewport
+        .measure_history(total_lines, visible_rows, width);
     let back = match geometry.as_ref() {
-        Some(geometry) => app.scroll.sync_anchor(
+        Some(geometry) => app.viewport.scroll.sync_anchor(
             usize::from(total_lines),
             usize::from(visible_rows),
             |anchor| geometry.resolve(anchor),
@@ -718,7 +731,7 @@ pub(super) fn render_viewport_scoped(
 
     // Hinweis, solange die Ansicht nicht folgt (unterste Verlaufszeile,
     // rechtsbündig; ein offenes Popup zeichnet danach darüber).
-    if let Some(text) = scroll_indicator_text(&app.scroll, "Ctrl+End")
+    if let Some(text) = scroll_indicator_text(&app.viewport.scroll, "Ctrl+End")
         && history_area.height > 0
     {
         let label = format!(" {text} ");
@@ -769,10 +782,11 @@ pub(super) fn render_viewport_scoped(
 
     // Popup überlagert den unteren Teil des History-Bereichs (falls offen).
     let popup_open = app
+        .interaction
         .command_popup
         .as_ref()
         .is_some_and(|popup| !popup.is_empty());
-    if popup_open && let Some(popup) = app.command_popup.as_ref() {
+    if popup_open && let Some(popup) = app.interaction.command_popup.as_ref() {
         let popup_height = popup
             .preferred_height(POPUP_MAX_ROWS)
             .min(history_area.height);
@@ -794,7 +808,12 @@ pub(super) fn render_viewport_scoped(
 
     // `@`-Erwähnungs-Popup (nur mit Treffern; schließt das Befehls-Popup
     // aus, siehe `ChatApp::sync_mention_popup`).
-    if let Some(popup) = app.mention_popup.as_ref().filter(|popup| !popup.is_empty()) {
+    if let Some(popup) = app
+        .interaction
+        .mention_popup
+        .as_ref()
+        .filter(|popup| !popup.is_empty())
+    {
         let popup_height = POPUP_MAX_ROWS.min(history_area.height);
         if popup_height > 0 {
             let popup_area = Rect::new(
@@ -815,18 +834,23 @@ pub(super) fn render_viewport_scoped(
     // wird über Pfeiltasten/Ziffern bedient, nicht getippt.
     // Runde 5, Teil B: das sudo-Fenster ersetzt den Composer vor allen
     // anderen Fragen; kein Text-Cursor (das Passwort wird nie angezeigt).
-    if app.sudo.render(input_area, frame.buffer_mut(), theme) {
+    if app
+        .approval
+        .sudo
+        .render(input_area, frame.buffer_mut(), theme)
+    {
         return;
     }
     // Runde 5, Teil F: Plan-Freigabe (Plan über dem Verlauf, Optionen statt
     // Composer), Plan-Vorschlag und `ask_user`-Auswahl.
     if app
+        .session_ui
         .plan_ui
         .render(input_area, history_area, frame.buffer_mut(), theme)
     {
         return;
     }
-    if let Some(dialog) = &app.pending_approval_dialog {
+    if let Some(dialog) = &app.approval.pending_approval_dialog {
         dialog.render(input_area, frame.buffer_mut(), &theme);
         return;
     }
@@ -834,7 +858,7 @@ pub(super) fn render_viewport_scoped(
     // „UIA-Shell-Worker und Shell-Modus", Schritt 2) — nur erreichbar, wenn
     // keine `ApprovalDialog`-Frage offen ist (siehe Kommentar bei
     // `input_height`).
-    if let Some(dialog) = &app.pending_host_permit_dialog {
+    if let Some(dialog) = &app.approval.pending_host_permit_dialog {
         dialog.render(input_area, frame.buffer_mut(), theme);
         return;
     }
@@ -843,14 +867,20 @@ pub(super) fn render_viewport_scoped(
     // im Shell-Modus (eigene Akzentfarbe für Rahmen und Prompt, eigener
     // Titel/Hinweis) — `is_shell_mode_input` ist eine reine Prädikatsfunktion
     // auf dem noch nicht abgeschickten Text, siehe dort.
-    let shell_mode = app.sandbox.is_some() && is_shell_mode_input(app.input.text());
+    let shell_mode = app.sandbox.is_some() && is_shell_mode_input(app.interaction.input.text());
     let prompt_style = if shell_mode {
         style::shell_mode_style(theme)
     } else {
         Style::default()
     };
     let mut input_lines: Vec<Line<'static>> = Vec::new();
-    for (index, segment) in app.input.visible_lines(input_width).iter().enumerate() {
+    for (index, segment) in app
+        .interaction
+        .input
+        .visible_lines(input_width)
+        .iter()
+        .enumerate()
+    {
         if index == 0 {
             input_lines.push(Line::from(vec![
                 Span::styled("› ", prompt_style),
@@ -860,14 +890,14 @@ pub(super) fn render_viewport_scoped(
             input_lines.push(Line::from(format!("  {segment}")));
         }
     }
-    let (cursor_row, cursor_col) = app.input.cursor_position(input_width);
+    let (cursor_row, cursor_col) = app.interaction.input.cursor_position(input_width);
     let input_rows = input_area.height.saturating_sub(2) as usize;
     let input_top = cursor_row.saturating_sub(input_rows.saturating_sub(1));
     // Runde 5, Teil F: im Plan-Modus zeigt der leere Composer den Hinweis
     // „Plan-Modus – es wird nichts verändert“ (Rahmen/Titel in Plan-Farbe).
     let plan_mode_composer =
         !shell_mode && app.current_permission_stage() == PermissionCycleStage::Plan;
-    if plan_mode_composer && app.input.text().is_empty() {
+    if plan_mode_composer && app.interaction.input.text().is_empty() {
         input_lines = vec![crate::plan_dialog::plan_placeholder_line(theme)];
     }
     let (title_text, title_style, border_style) = if shell_mode {
@@ -897,7 +927,7 @@ pub(super) fn render_viewport_scoped(
         );
     frame.render_widget(input_widget, input_area);
     if footer_visible && footer_area.width > 0 && footer_area.height > 0 {
-        let (active, failed) = app.agent_monitor.footer_counts();
+        let (active, failed) = app.monitoring.agent_monitor.footer_counts();
         frame.render_widget(
             Paragraph::new(format!("Agenten aktiv {active} · fehlgeschlagen {failed}")),
             footer_area,

@@ -172,7 +172,7 @@ pub(super) fn queue_shell_result(
 ) {
     use harw_types::background_result::{BackgroundResult, BackgroundSource};
     let text = build_shell_turn_message(&shell);
-    app.last_shell_command = Some(shell.command);
+    app.interaction.last_shell_command = Some(shell.command);
     if let Some(record) = BackgroundResult::capture_with_id(
         request.clone(),
         app.session_id().clone(),

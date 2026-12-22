@@ -143,6 +143,7 @@ internal fun ComposerManagedCommandSheet(
         HarwHeader(title = chosen?.read?.line ?: contextRead?.line ?: stringResource(R.string.chat_slash_title), onBack = onClose) {}
         if (contextRead != null && currentSession()) {
             SessionContextUsage(currentTurnContext(state, sessionId))
+            SessionPlanActivity(currentSessionPlanUpdates(state, sessionId))
         }
         if (advertised == null) {
             Text(stringResource(R.string.chat_slash_host_loading))

@@ -147,7 +147,9 @@ impl ChatApp {
     ) {
         let text = export_text.into();
         if !text.trim().is_empty() {
-            self.export_entries.push(ExportEntry::System(text));
+            self.session_ui
+                .export_entries
+                .push(ExportEntry::System(text));
         }
         self.push_lines(lines);
     }
@@ -238,7 +240,8 @@ pub(crate) fn export_shell_result(
     exit_code: Option<i64>,
     output: &str,
 ) {
-    app.export_entries
+    app.session_ui
+        .export_entries
         .push(ExportEntry::System(shell_export_text(
             command, exit_code, output,
         )));
@@ -247,7 +250,9 @@ pub(crate) fn export_shell_result(
 /// Schreibt ein Agenten-Ereignis (Hintergrund-Ende, `parent.message`) als
 /// `ExportEntry::Agent`.
 pub(crate) fn export_agent_event(app: &mut ChatApp, entry: ExportAgentEntry) {
-    app.export_entries.push(ExportEntry::Agent(entry));
+    app.session_ui
+        .export_entries
+        .push(ExportEntry::Agent(entry));
 }
 
 /// Kappt `text` auf höchstens `max` Zeichen.
@@ -459,9 +464,9 @@ mod tests {
     #[test]
     fn empty_export_text_adds_no_entry() -> TestResult {
         let mut app = test_chat_app()?;
-        let before = app.export_entries.len();
+        let before = app.session_ui.export_entries.len();
         app.push_system_lines_exported(vec![Line::from("")], "  ");
-        assert_eq!(app.export_entries.len(), before);
+        assert_eq!(app.session_ui.export_entries.len(), before);
         Ok(())
     }
 

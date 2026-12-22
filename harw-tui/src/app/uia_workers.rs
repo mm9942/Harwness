@@ -31,7 +31,7 @@ impl ChatApp {
     /// „UIA-Worker-Modelle“ (`/models pick uia`).
     pub(super) fn open_uia_picker_then_workers(&mut self) {
         self.open_model_switch_picker(PickerTarget::Uia);
-        if let Some(Overlay::ModelSwitch(picker)) = self.overlay.as_mut() {
+        if let Some(Overlay::ModelSwitch(picker)) = self.session_ui.overlay.as_mut() {
             picker.set_uia_workers_follow_up();
         }
     }
@@ -163,7 +163,7 @@ mod tests {
     }
 
     fn overlay_is_worker_view(app: &super::ChatApp) -> bool {
-        matches!(&app.overlay, Some(Overlay::View(view)) if format!("{view:?}").contains("UiaWorkers"))
+        matches!(&app.session_ui.overlay, Some(Overlay::View(view)) if format!("{view:?}").contains("UiaWorkers"))
     }
 
     /// Nach der UIA-Wahl aus `/models` (Providerwechsel auf `openai`) öffnet
@@ -173,7 +173,7 @@ mod tests {
         let mut app = test_chat_app()?;
         let mut uia = picker(PickerTarget::Uia)?;
         uia.set_uia_workers_follow_up();
-        app.overlay = Some(Overlay::ModelSwitch(Box::new(uia)));
+        app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(uia)));
         let (bus, mut receiver) = harw_event_channel();
 
         press(&mut app, KeyCode::Down, &bus);
@@ -189,7 +189,7 @@ mod tests {
         assert!(
             overlay_is_worker_view(&app),
             "nach der UIA-Wahl muss der Worker-Bereich offen sein: {:?}",
-            app.overlay
+            app.session_ui.overlay
         );
         Ok(())
     }
@@ -203,7 +203,7 @@ mod tests {
         let worker = picker(PickerTarget::UiaWorkerRole {
             role: "uia-shell-worker".to_owned(),
         })?;
-        app.overlay = Some(Overlay::ModelSwitch(Box::new(worker)));
+        app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(worker)));
         let (bus, mut receiver) = harw_event_channel();
 
         press(&mut app, KeyCode::Down, &bus);
@@ -216,7 +216,7 @@ mod tests {
             }
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
-        assert!(overlay_is_worker_view(&app), "{:?}", app.overlay);
+        assert!(overlay_is_worker_view(&app), "{:?}", app.session_ui.overlay);
         Ok(())
     }
 
@@ -224,11 +224,11 @@ mod tests {
     #[test]
     fn plain_uia_pick_closes_without_worker_section() -> TestResult {
         let mut app = test_chat_app()?;
-        app.overlay = Some(Overlay::ModelSwitch(Box::new(picker(PickerTarget::Uia)?)));
+        app.session_ui.overlay = Some(Overlay::ModelSwitch(Box::new(picker(PickerTarget::Uia)?)));
         let (bus, _receiver) = harw_event_channel();
         press(&mut app, KeyCode::Enter, &bus);
         press(&mut app, KeyCode::Enter, &bus);
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
         Ok(())
     }
 

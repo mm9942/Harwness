@@ -35,7 +35,7 @@ fn agent_event(app: &mut ChatApp, id: &str, role: &str, turn: TurnEvent) {
         role: role.to_owned(),
         kind: harw_core::AgentEventKind::Turn(turn),
     };
-    app.agent_monitor.apply(&event);
+    app.monitoring.agent_monitor.apply(&event);
 }
 
 /// Ein laufender Agent (Kontext-Stand genügt für „aktiv“).
@@ -103,7 +103,8 @@ fn mission_app() -> TestResult<ChatApp> {
     tool_call(&mut app, "o1", orchestrator, "README.md");
     running(&mut app, "w1", "uia-worker");
     failed(&mut app, "e2", "uia-explorer");
-    app.agent_monitor
+    app.monitoring
+        .agent_monitor
         .set_jobs(vec![job("job-1", true, false, "läuft")]);
     app.push_line(Role::System, "einzigartige-verlaufszeile-quer".to_owned());
     Ok(app)
@@ -209,7 +210,7 @@ fn assert_five_windows(
     jobs: Rect,
 ) -> TestResult {
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     assert_eq!(regions.agents, Some(agents), "{shown}");
     assert_eq!(regions.jobs, Some(jobs), "{shown}");
     assert_eq!(regions.finished, Some(finished), "{shown}");
@@ -334,11 +335,11 @@ fn render_viewport_at_200x50_shows_five_windows_at_the_landscape_anchors() -> Te
 #[test]
 fn render_viewport_at_200x50_with_workbench_and_explorer_keeps_the_anchors() -> TestResult {
     let mut app = mission_app()?;
-    app.panels.workbench_visible = true;
-    app.panels.explorer_visible = true;
+    app.monitoring.panels.workbench_visible = true;
+    app.monitoring.panels.explorer_visible = true;
     let rows = rendered(&app, 200, 50)?;
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let agents = Rect::new(160, 0, 40, 14);
     let jobs = Rect::new(160, 14, 40, 14);
     let workbench = Rect::new(160, 28, 40, 18);
@@ -364,19 +365,19 @@ fn render_viewport_at_200x50_with_workbench_and_explorer_keeps_the_anchors() -> 
 
     // F11 im fokussierten Agenten-Fenster: Vollbild, danach zurück zu den
     // Ankern.
-    app.panels.focus = PaneFocus::Agents;
+    app.monitoring.panels.focus = PaneFocus::Agents;
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(11))), Some(true));
     let rows = rendered(&app, 200, 50)?;
     let shown = rows.join("\n");
     assert_eq!(
-        app.last_regions.get().agents,
+        app.viewport.last_regions.get().agents,
         Some(Rect::new(0, 0, 200, 46)),
         "{shown}"
     );
     assert!(cells(&rows, 0, 0, 10)?.starts_with("┌ Agents"), "{shown}");
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(11))), Some(true));
     let _ = rendered(&app, 200, 50)?;
-    assert_eq!(app.last_regions.get().agents, Some(agents));
+    assert_eq!(app.viewport.last_regions.get().agents, Some(agents));
     Ok(())
 }
 
@@ -387,7 +388,7 @@ fn render_viewport_at_120x42_is_the_dense_three_column_landscape() -> TestResult
     let app = mission_app()?;
     let layout = crate::panes::classify_mission(
         Rect::new(0, 0, 120, 42),
-        &app.panels,
+        &app.monitoring.panels,
         crate::panes::MissionRows {
             status: 1,
             composer: 3,
@@ -421,7 +422,7 @@ fn render_viewport_at_100x30_is_shallow_with_finished_and_live_strips() -> TestR
     let app = mission_app()?;
     let rows = rendered(&app, 100, 30)?;
     let shown = rows.join("\n");
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let agents = Rect::new(56, 0, 44, 13);
     let jobs = Rect::new(56, 13, 44, 13);
     assert_eq!(regions.finished, Some(Rect::new(0, 0, 56, 1)), "{shown}");
@@ -464,7 +465,7 @@ fn render_viewport_at_39x60_and_48x19_shows_the_compact_counters() -> TestResult
     for (width, height) in [(29u16, 60u16), (48, 19)] {
         let rows = rendered(&app, width, height)?;
         let shown = rows.join("\n");
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         assert_eq!(
             (regions.agents, regions.jobs, regions.finished, regions.live),
             (None, None, None, None),
@@ -490,7 +491,7 @@ fn render_viewport_at_39x60_and_48x19_shows_the_compact_counters() -> TestResult
 #[test]
 fn render_viewport_resize_flip_keeps_selection_scroll_and_jobs() -> TestResult {
     let mut app = mission_app()?;
-    app.agent_monitor.set_jobs(
+    app.monitoring.agent_monitor.set_jobs(
         (0..40)
             .map(|index| job(&format!("j{index:02}"), true, false, "läuft"))
             .collect(),
@@ -499,41 +500,49 @@ fn render_viewport_resize_flip_keeps_selection_scroll_and_jobs() -> TestResult {
         app.push_line(Role::System, format!("Zeile-{index:03}"));
     }
     let _ = rendered(&app, 160, 45)?;
-    assert!(app.last_regions.get().presence.live, "landscape first");
-    let keys_owned: Vec<String> = crate::mission::jobs_window::row_keys(app.agent_monitor.jobs())
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    assert!(
+        app.viewport.last_regions.get().presence.live,
+        "landscape first"
+    );
+    let keys_owned: Vec<String> =
+        crate::mission::jobs_window::row_keys(app.monitoring.agent_monitor.jobs())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     let keys: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
     for _ in 0..3 {
-        app.mission.jobs.select_step(true, &keys);
+        app.monitoring.mission.jobs.select_step(true, &keys);
     }
     let _ = rendered(&app, 160, 45)?;
-    app.mission.jobs.scroll_by(5);
-    app.agent_monitor.selected = 1;
-    app.panels.focus = PaneFocus::Jobs;
+    app.monitoring.mission.jobs.scroll_by(5);
+    app.monitoring.agent_monitor.selected = 1;
+    app.monitoring.panels.focus = PaneFocus::Jobs;
     let over_chat = mouse(MouseEventKind::ScrollUp, 5, 10);
     assert_eq!(route_scroll_input(&mut app, &over_chat), Some(true));
     let state = |app: &ChatApp| {
         (
-            crate::mission::jobs_window::selected_job(app.agent_monitor.jobs(), &app.mission.jobs),
-            app.agent_monitor.selected,
-            app.agent_monitor
+            crate::mission::jobs_window::selected_job(
+                app.monitoring.agent_monitor.jobs(),
+                &app.monitoring.mission.jobs,
+            ),
+            app.monitoring.agent_monitor.selected,
+            app.monitoring
+                .agent_monitor
                 .jobs()
                 .iter()
                 .filter(|row| row.active)
                 .count(),
-            app.panels.focus,
+            app.monitoring.panels.focus,
         )
     };
     let expected = (Some("j03".to_owned()), 1, 40, PaneFocus::Jobs);
     let _ = rendered(&app, 160, 45)?;
     assert_eq!(state(&app), expected);
-    assert_eq!(app.mission.jobs.scroll_offset(), 5);
+    assert_eq!(app.monitoring.mission.jobs.scroll_offset(), 5);
 
     // Hochformat mit zwei gleich hohen Fenstern (Agenten | Jobs).
     let _ = rendered(&app, 70, 90)?;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     assert_eq!(
         regions.agents.map(|rect| (rect.y, rect.height)),
         Some((0, 12))
@@ -543,25 +552,31 @@ fn render_viewport_resize_flip_keeps_selection_scroll_and_jobs() -> TestResult {
         "the portrait Reasoning window is focusable"
     );
     assert_eq!(state(&app), expected);
-    assert_eq!(app.mission.jobs.scroll_offset(), 5);
-    assert!(!app.scroll.is_following(), "the chat stays scrolled up");
+    assert_eq!(app.monitoring.mission.jobs.scroll_offset(), 5);
+    assert!(
+        !app.viewport.scroll.is_following(),
+        "the chat stays scrolled up"
+    );
 
     let _ = rendered(&app, 160, 45)?;
-    assert!(app.last_regions.get().presence.live, "landscape again");
+    assert!(
+        app.viewport.last_regions.get().presence.live,
+        "landscape again"
+    );
     assert_eq!(state(&app), expected);
-    assert_eq!(app.mission.jobs.scroll_offset(), 5);
-    assert!(!app.scroll.is_following());
+    assert_eq!(app.monitoring.mission.jobs.scroll_offset(), 5);
+    assert!(!app.viewport.scroll.is_following());
     Ok(())
 }
 
 /// Scroll-Stände aller Flächen: Agenten, Jobs, Finished, LIVE, Chat folgt.
 fn offsets(app: &ChatApp) -> (usize, usize, usize, usize, bool) {
     (
-        app.agent_monitor.panel_scroll_offset(),
-        app.mission.jobs.scroll_offset(),
-        app.mission.finished.scroll_offset(),
-        app.mission.live_scroll.offset(),
-        app.scroll.is_following(),
+        app.monitoring.agent_monitor.panel_scroll_offset(),
+        app.monitoring.mission.jobs.scroll_offset(),
+        app.monitoring.mission.finished.scroll_offset(),
+        app.monitoring.mission.live_scroll.offset(),
+        app.viewport.scroll.is_following(),
     )
 }
 
@@ -592,7 +607,7 @@ fn render_viewport_wheel_over_each_landscape_window_scrolls_only_that_window() -
             &format!("fehlrolle-{index}"),
         );
     }
-    app.agent_monitor.set_jobs(
+    app.monitoring.agent_monitor.set_jobs(
         (0..40)
             .map(|index| job(&format!("j{index:02}"), true, false, "läuft"))
             .collect(),
@@ -601,7 +616,7 @@ fn render_viewport_wheel_over_each_landscape_window_scrolls_only_that_window() -
         app.push_line(Role::System, format!("Zeile-{index:03}"));
     }
     let _ = rendered(&app, 160, 45)?;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let agents = regions.agents.ok_or(TestError::Missing("Agenten"))?;
     let jobs = regions.jobs.ok_or(TestError::Missing("Jobs"))?;
     let finished = regions.finished.ok_or(TestError::Missing("Finished"))?;
@@ -646,10 +661,10 @@ fn render_viewport_wheel_over_each_landscape_window_scrolls_only_that_window() -
         "only the LIVE detail"
     );
     let ctrl_up = TuiEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
-    assert_eq!(app.panels.focus, PaneFocus::Live);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Live);
     assert_eq!(route_scroll_input(&mut app, &ctrl_up), Some(true));
     assert_eq!(
-        app.mission.live_scroll.offset(),
+        app.monitoring.mission.live_scroll.offset(),
         WHEEL_LINES + 1,
         "Ctrl+↑ follows the focus"
     );
@@ -664,9 +679,10 @@ fn render_viewport_wheel_over_each_landscape_window_scrolls_only_that_window() -
     );
 
     // Ein offener Dialog behält den Vorrang vor allen Fenstern.
-    app.pending_approval_dialog = Some(approval_dialog());
+    app.approval.pending_approval_dialog = Some(approval_dialog());
     let _ = rendered(&app, 160, 45)?;
     let dialog = app
+        .viewport
         .last_regions
         .get()
         .dialog
@@ -707,7 +723,7 @@ fn approval_dialog() -> ApprovalDialog {
 fn render_viewport_click_focuses_the_window_under_the_pointer() -> TestResult {
     let mut app = mission_app()?;
     let _ = rendered(&app, 160, 45)?;
-    let regions = app.last_regions.get();
+    let regions = app.viewport.last_regions.get();
     let agents = regions.agents.ok_or(TestError::Missing("Agenten"))?;
     let jobs = regions.jobs.ok_or(TestError::Missing("Jobs"))?;
     let finished = regions.finished.ok_or(TestError::Missing("Finished"))?;
@@ -725,7 +741,7 @@ fn render_viewport_click_focuses_the_window_under_the_pointer() -> TestResult {
             Some(true),
             "{focus:?}"
         );
-        assert_eq!(app.panels.focus, focus);
+        assert_eq!(app.monitoring.panels.focus, focus);
     }
     assert_eq!(
         route_scroll_input(&mut app, &on(live)),
@@ -737,35 +753,37 @@ fn render_viewport_click_focuses_the_window_under_the_pointer() -> TestResult {
         None,
         "chat: no window"
     );
-    assert_eq!(app.panels.focus, PaneFocus::Live);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Live);
 
     // Ein Klick auf ein anderes Fenster schließt die LIVE-Details.
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
-    assert!(app.mission.live_detail_agent().is_some());
+    assert!(app.monitoring.mission.live_detail_agent().is_some());
     assert_eq!(route_scroll_input(&mut app, &on(jobs)), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Jobs);
-    assert!(app.mission.live_detail_agent().is_none());
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Jobs);
+    assert!(app.monitoring.mission.live_detail_agent().is_none());
 
     // Hochformat: das Reasoning-Fenster ist fokussierbar und nimmt den Klick.
     let _ = rendered(&app, 70, 90)?;
     let strip = app
+        .viewport
         .last_regions
         .get()
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
     assert_eq!(route_scroll_input(&mut app, &on(strip)), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Live);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Live);
 
     // Offener Dialog: kein Fokuswechsel per Klick.
-    app.pending_approval_dialog = Some(approval_dialog());
+    app.approval.pending_approval_dialog = Some(approval_dialog());
     let _ = rendered(&app, 160, 45)?;
     let agents = app
+        .viewport
         .last_regions
         .get()
         .agents
         .ok_or(TestError::Missing("Agenten mit Dialog"))?;
     assert_eq!(route_scroll_input(&mut app, &on(agents)), None);
-    assert_eq!(app.panels.focus, PaneFocus::Live);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Live);
     Ok(())
 }
 
@@ -781,7 +799,7 @@ fn render_viewport_alt_l_shows_the_live_detail_in_place_at_160x45() -> TestResul
     let mut seen = Vec::new();
     for _ in 0..5 {
         assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(4))), Some(true));
-        seen.push(app.panels.focus);
+        seen.push(app.monitoring.panels.focus);
     }
     assert_eq!(
         seen,
@@ -795,13 +813,13 @@ fn render_viewport_alt_l_shows_the_live_detail_in_place_at_160x45() -> TestResul
     );
 
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Live);
-    assert_eq!(app.mission.live_detail_agent(), Some("o1"));
-    assert!(app.agent_detail.is_none() && !app.panels.maximized);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Live);
+    assert_eq!(app.monitoring.mission.live_detail_agent(), Some("o1"));
+    assert!(app.monitoring.agent_detail.is_none() && !app.monitoring.panels.maximized);
     let rows = rendered(&app, 160, 45)?;
     let shown = rows.join("\n");
     let live = Rect::new(88, 5, 40, 36);
-    assert_eq!(app.last_regions.get().live, Some(live), "{shown}");
+    assert_eq!(app.viewport.last_regions.get().live, Some(live), "{shown}");
     assert_framed(&rows, live, "live detail")?;
     assert!(
         cells(&rows, 89, 5, 38)?.starts_with(" Agent · root-orchestrator · Esc"),
@@ -817,11 +835,14 @@ fn render_viewport_alt_l_shows_the_live_detail_in_place_at_160x45() -> TestResul
         Some(true)
     );
     assert!(
-        !app.mission.live_detail_reasoning,
+        !app.monitoring.mission.live_detail_reasoning,
         "r toggles the reasoning"
     );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
-    assert!(app.mission.live_detail_agent().is_none(), "Enter closes");
+    assert!(
+        app.monitoring.mission.live_detail_agent().is_none(),
+        "Enter closes"
+    );
     let rows = rendered(&app, 160, 45)?;
     assert!(
         cells(&rows, 89, 5, 38)?.starts_with(" LIVE · root-orchestrator"),
@@ -829,11 +850,18 @@ fn render_viewport_alt_l_shows_the_live_detail_in_place_at_160x45() -> TestResul
         rows.join("\n")
     );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
-    assert_eq!(app.mission.live_detail_agent(), Some("o1"), "Enter opens");
+    assert_eq!(
+        app.monitoring.mission.live_detail_agent(),
+        Some("o1"),
+        "Enter opens"
+    );
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Esc)), Some(true));
-    assert_eq!(app.panels.focus, PaneFocus::Chat);
-    assert!(app.mission.live_detail_agent().is_none(), "Esc closes");
-    assert!(!app.mission.live_expanded);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Chat);
+    assert!(
+        app.monitoring.mission.live_detail_agent().is_none(),
+        "Esc closes"
+    );
+    assert!(!app.monitoring.mission.live_expanded);
     Ok(())
 }
 
@@ -843,7 +871,7 @@ fn render_viewport_alt_l_shows_the_live_detail_in_place_at_160x45() -> TestResul
 #[test]
 fn render_viewport_names_a_workbench_without_room_in_the_status_line() -> TestResult {
     let mut app = test_chat_app()?;
-    app.panels.workbench_visible = true;
+    app.monitoring.panels.workbench_visible = true;
     let rows = rendered(&app, 140, 14)?;
     let shown = rows.join("\n");
     assert!(
@@ -869,7 +897,7 @@ fn render_viewport_names_a_workbench_without_room_in_the_status_line() -> TestRe
 fn render_viewport_never_counts_the_pending_child_row() -> TestResult {
     let mut app = test_chat_app()?;
     running(&mut app, "w1", "uia-worker");
-    app.agent_monitor.set_jobs(vec![JobRow {
+    app.monitoring.agent_monitor.set_jobs(vec![JobRow {
         origin: Some(ManagedJobOrigin::AgentChild {
             child_session_id: "child-9".to_owned(),
         }),
@@ -879,6 +907,7 @@ fn render_viewport_never_counts_the_pending_child_row() -> TestResult {
     let rows = rendered(&app, 160, 45)?;
     let shown = rows.join("\n");
     let finished = app
+        .viewport
         .last_regions
         .get()
         .finished
@@ -922,12 +951,16 @@ fn render_viewport_resize_to_portrait_keeps_live_focus() -> TestResult {
     // Die Details an Ort und Stelle schließt im Hochformat `Alt+L`.
     let _ = rendered(&app, 160, 45)?;
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
-    assert_eq!(app.mission.live_detail_agent(), Some("o1"));
+    assert_eq!(app.monitoring.mission.live_detail_agent(), Some("o1"));
     let _ = rendered(&app, 70, 90)?;
-    assert_eq!(app.panels.focus, PaneFocus::Live, "LIVE stays focusable");
+    assert_eq!(
+        app.monitoring.panels.focus,
+        PaneFocus::Live,
+        "LIVE stays focusable"
+    );
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
-    assert!(app.mission.live_detail_agent().is_none());
-    assert!(!app.mission.live_expanded);
+    assert!(app.monitoring.mission.live_detail_agent().is_none());
+    assert!(!app.monitoring.mission.live_expanded);
     let title = live_title(&app)?;
     assert!(title.starts_with(" LIVE · "), "{title}");
 
@@ -936,19 +969,22 @@ fn render_viewport_resize_to_portrait_keeps_live_focus() -> TestResult {
     let _ = rendered(&app, 70, 90)?;
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
     assert!(
-        app.mission.live_detail_agent().is_none(),
+        app.monitoring.mission.live_detail_agent().is_none(),
         "no in-place detail in portrait"
     );
     assert_eq!(
-        app.agent_detail.as_ref().map(|detail| detail.agent.clone()),
+        app.monitoring
+            .agent_detail
+            .as_ref()
+            .map(|detail| detail.agent.clone()),
         Some(SessionId::from_str("o1")),
         "the first Alt+L opens the C2 detail"
     );
-    assert_eq!(app.panels.focus, PaneFocus::Agents);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Agents);
     // Das zweite `Alt+L` schließt sie; zurück im Querformat zeigt das
     // LIVE-Rechteck wieder LIVE.
     assert_eq!(handle_panel_key(&mut app, alt('l')), Some(true));
-    assert!(app.agent_detail.is_none() && !app.panels.maximized);
+    assert!(app.monitoring.agent_detail.is_none() && !app.monitoring.panels.maximized);
     let title = live_title(&app)?;
     assert!(title.starts_with(" LIVE · "), "{title}");
     Ok(())
@@ -967,20 +1003,20 @@ fn render_viewport_keys_of_the_framed_finished_window_select_and_open() -> TestR
     for _ in 0..3 {
         assert_eq!(handle_panel_key(&mut app, key(KeyCode::F(4))), Some(true));
     }
-    assert_eq!(app.panels.focus, PaneFocus::Finished);
+    assert_eq!(app.monitoring.panels.focus, PaneFocus::Finished);
     let _ = rendered(&app, 160, 45)?;
     let rows = crate::mission::projection::terminal_aggregate(
-        &app.agent_monitor,
-        app.agent_monitor.jobs(),
+        &app.monitoring.agent_monitor,
+        app.monitoring.agent_monitor.jobs(),
     );
     let keys = crate::mission::finished_window::row_keys(&rows);
     assert!(keys.len() >= 3, "{keys:?}");
-    let first = app.mission.finished.selected_key(&keys);
+    let first = app.monitoring.mission.finished.selected_key(&keys);
     assert_eq!(
         handle_panel_key(&mut app, key(KeyCode::Char('j'))),
         Some(true)
     );
-    let second = app.mission.finished.selected_key(&keys);
+    let second = app.monitoring.mission.finished.selected_key(&keys);
     assert_ne!(first, second, "j moves the selection");
     assert_eq!(second, keys.get(1).copied());
     let shown = rendered(&app, 160, 45)?.join("\n");
@@ -993,10 +1029,13 @@ fn render_viewport_keys_of_the_framed_finished_window_select_and_open() -> TestR
 
     assert_eq!(handle_panel_key(&mut app, key(KeyCode::Enter)), Some(true));
     assert!(
-        matches!(app.overlay, Some(Overlay::View(_))),
+        matches!(app.session_ui.overlay, Some(Overlay::View(_))),
         "Enter opens the constituents"
     );
-    assert!(!app.mission.finished_expanded, "nothing to expand first");
+    assert!(
+        !app.monitoring.mission.finished_expanded,
+        "nothing to expand first"
+    );
     Ok(())
 }
 
@@ -1019,12 +1058,13 @@ fn render_viewport_at_100x30_live_strip_keeps_the_newest_reasoning() -> TestResu
         },
     );
     running(&mut app, "w1", "uia-worker");
-    app.agent_monitor
+    app.monitoring
+        .agent_monitor
         .set_jobs(vec![job("job-1", true, false, "läuft")]);
     let rows = rendered(&app, 100, 30)?;
     let shown = rows.join("\n");
     assert_eq!(
-        app.last_regions.get().live,
+        app.viewport.last_regions.get().live,
         Some(Rect::new(0, 1, 56, 1)),
         "{shown}"
     );
