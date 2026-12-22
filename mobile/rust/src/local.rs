@@ -1120,11 +1120,29 @@ impl harw_core::ModelProvider for SwitchingModel {
             }
             let selection = resolve_chat_route(&self.home, setup.model.as_deref())
                 .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
+            let selected = selection.clone();
             let current = self.cached_provider_for(selection).await?;
             request.model_id = None;
             request.provider_id = None;
             request.reasoning_effort = request.reasoning_effort.or(setup.effort);
-            match &current.3 {
+            // After the core has stored the history: the texts reach only this request.
+            let memory = match session.as_ref().filter(|_| !summary) {
+                Some(id) => crate::device_memory::turn::inject(
+                    &self.home,
+                    id.as_str(),
+                    selected.as_ref(),
+                    &mut request,
+                )?,
+                None => None,
+            };
+            // The destination was read after the provider was built: both must
+            // come from the same route file.
+            if let Some(memory) = &memory
+                && provider_revision(&self.home, selected.as_ref()) != current.2
+            {
+                return Err(memory.not_sent());
+            }
+            let response = match &current.3 {
                 CachedProvider::Local { model, .. } => {
                     let compact = persona.and_then(crate::uia::compact_chat_persona);
                     // Keep the cache locked until the local inference worker
@@ -1148,7 +1166,11 @@ impl harw_core::ModelProvider for SwitchingModel {
                     drop(current);
                     model.respond(request).await
                 }
+            };
+            if let Some(memory) = memory {
+                memory.finish(&response);
             }
+            response
         })
     }
 
@@ -1266,7 +1288,7 @@ const LEAN_TOOLS: &[&str] = &[
 /// default. An invalid choice is an error: falling back would send the text to
 /// a provider the user did not choose.
 #[cfg(feature = "local-host")]
-fn resolve_chat_route(
+pub(crate) fn resolve_chat_route(
     home: &crate::home::AppHome,
     model: Option<&str>,
 ) -> Result<Option<(String, String)>, MobileError> {

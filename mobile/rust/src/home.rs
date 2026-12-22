@@ -140,6 +140,12 @@ impl AppHome {
         &self.state_dir
     }
 
+    /// Sealed memories of this phone. The store creates it with the first record.
+    #[cfg(feature = "local-host")]
+    pub(crate) fn device_memory_dir(&self) -> PathBuf {
+        self.home.join("state").join("device-memory-v1")
+    }
+
     pub(crate) fn providers_dir(&self) -> PathBuf {
         self.profile_dir.join("providers")
     }

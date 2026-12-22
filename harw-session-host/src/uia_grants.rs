@@ -8,7 +8,7 @@ use std::{
     io::{self, Read},
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -39,6 +39,8 @@ pub const MAX_TIMED_GRANT: jiff::SignedDuration = jiff::SignedDuration::from_sec
 const VERSION: u8 = 1;
 const MAX_RECORD_BYTES: u64 = 8 * 1024;
 const LOCK: &str = ".uia-grants.lock";
+/// Project directories in which one device may start work.
+pub const MAX_WORK_STARTS: usize = 4;
 
 /// The trusted roster's ordered read boundary. Hold the authoritative
 /// membership and enrolled device/pin policies through `operation`, with
@@ -72,7 +74,50 @@ struct GrantRow {
     lifecycle_scope: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     devices_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_scope: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_start: Option<Vec<WorkStart>>,
     revoked: bool,
+}
+
+/// One project directory in which a device may start work. Clients see only
+/// the name.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkStart {
+    pub name: String,
+    /// Canonical when the grant was written. The admission checks it again.
+    pub path: PathBuf,
+}
+
+/// The separate rights of one device over the work of an assistant.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct WorkControlGrant {
+    pub cancel: bool,
+    /// Also pauses and resumes.
+    pub steer: bool,
+    /// Empty without the right to start work.
+    pub start: Vec<WorkStart>,
+}
+
+/// Exactly one right over work. None of them implies another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkRight {
+    Start,
+    Cancel,
+    Steer,
+}
+
+impl WorkControlGrant {
+    #[must_use]
+    pub fn permits(&self, right: WorkRight) -> bool {
+        match right {
+            WorkRight::Start => !self.start.is_empty(),
+            WorkRight::Cancel => self.cancel,
+            WorkRight::Steer => self.steer,
+        }
+    }
 }
 
 /// Local maintenance view of the exact durable device slot, including expired
@@ -122,6 +167,11 @@ impl GrantRow {
                 AssistantCapability::ManageDevices => {
                     self.devices_scope.is_some() && permits_devices(&self.capabilities)
                 }
+                AssistantCapability::CancelTasks | AssistantCapability::SteerTasks => {
+                    self.control_scope.is_some()
+                        && self.capabilities.contains(&capability)
+                        && valid_capabilities(&self.capabilities)
+                }
                 AssistantCapability::ReadPersonaRevision => {
                     permits_persona_revision(&self.capabilities)
                 }
@@ -138,6 +188,8 @@ struct OwnerScopes {
     settings: Option<ContentDigest>,
     lifecycle: Option<ContentDigest>,
     devices: Option<ContentDigest>,
+    control: Option<ContentDigest>,
+    start: Option<Vec<WorkStart>>,
 }
 
 enum GrantRead {
@@ -434,8 +486,129 @@ impl PersonalUiaGrantStore {
                 .then(|| record.lifecycle_scope())
                 .transpose()?,
             devices: Some(devices_scope(record)?),
+            ..OwnerScopes::default()
         };
         self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
+    }
+
+    /// Issue only under an exact local Owner review of an active instance. The
+    /// rights to stop, to steer and to start work have no timed form, and no
+    /// other publisher can grant them. Each is reviewed on its own, and the
+    /// delegation right implies none of them. `start` is the right to start
+    /// work in exactly these directories.
+    ///
+    /// # Errors
+    /// Refuses a timed grant, a grant without one of the three rights, an
+    /// invalid directory list and everything the other publishers refuse.
+    pub fn try_publish_control_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        start: &[WorkStart],
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<NonZeroU64, HostError> {
+        let epoch = self.live_epoch.ok_or_else(denied)?;
+        if !self.owns_record(record)
+            || !record.lifecycle.visible_at(epoch)
+            || !record.is_active()
+            || !valid_capabilities(capabilities)
+            || !(controls_work(capabilities) || !start.is_empty())
+            || expires_at != UNTIL_REVOKED
+        {
+            return Err(denied());
+        }
+        let scopes = OwnerScopes {
+            settings: permits_settings(capabilities)
+                .then(|| record.settings_scope())
+                .transpose()?,
+            lifecycle: permits_lifecycle(capabilities)
+                .then(|| record.lifecycle_scope())
+                .transpose()?,
+            devices: permits_devices(capabilities)
+                .then(|| devices_scope(record))
+                .transpose()?,
+            control: Some(control_scope(record)?),
+            start: (!start.is_empty()).then(|| start.to_vec()),
+        };
+        self.publish_grant(member, expected, expires_at, capabilities, scopes, false)
+    }
+
+    /// The rights over work in this exact current grant. It creates nothing,
+    /// waits for nobody and is safe inside a delivery of the same store.
+    ///
+    /// # Errors
+    /// Refuses maintenance stores, foreign records, changed memberships or
+    /// grants and a contended or unreadable store.
+    pub fn work_control(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<WorkControlGrant, HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            self.current_control(member, revision, expires_at, record)
+        })
+    }
+
+    /// Run one short effect while exactly `right` is current. The store stays
+    /// locked against every change of a grant until the effect returned.
+    ///
+    /// # Errors
+    /// As [`Self::work_control`], and `Revoked` without this right.
+    pub fn with_current_work_right(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+        right: WorkRight,
+        effect: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if self.live_epoch.is_none() || !self.owns_record(record) || !self.valid_member(member) {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            if !self
+                .current_control(member, revision, expires_at, record)?
+                .permits(right)
+            {
+                return Err(HostError::Revoked);
+            }
+            effect()
+        })
+    }
+
+    /// The caller holds the membership and a lock of this store. Another host
+    /// has no right over work, even if the row survived.
+    fn current_control(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        record: &crate::uia_catalog::PersonalUiaRecord,
+    ) -> Result<WorkControlGrant, HostError> {
+        let scope = control_scope(record)?;
+        let row = self
+            .current_row(member)?
+            .filter(|row| row.revision == revision && row.expires_at == expires_at)
+            .ok_or(HostError::Revoked)?;
+        if row.control_scope != Some(scope) {
+            return Ok(WorkControlGrant::default());
+        }
+        let permits = |capability| row.permits_delivery(revision, expires_at, capability);
+        Ok(WorkControlGrant {
+            cancel: permits(AssistantCapability::CancelTasks),
+            steer: permits(AssistantCapability::SteerTasks),
+            start: row.work_start.unwrap_or_default(),
+        })
     }
 
     /// Whether this exact current grant includes the management of devices for
@@ -560,6 +733,11 @@ impl PersonalUiaGrantStore {
                 != capabilities.contains(&AssistantCapability::ManageLifecycle)
             || scopes.devices.is_some()
                 != capabilities.contains(&AssistantCapability::ManageDevices)
+            || !valid_control(
+                capabilities,
+                scopes.control.is_some(),
+                scopes.start.as_deref(),
+            )
             || (self.live_epoch.is_none()
                 && !matches!(capabilities, [AssistantCapability::Discover]))
         {
@@ -593,6 +771,8 @@ impl PersonalUiaGrantStore {
                     settings_scope: scopes.settings,
                     lifecycle_scope: scopes.lifecycle,
                     devices_scope: scopes.devices,
+                    control_scope: scopes.control,
+                    work_start: scopes.start,
                     revoked: false,
                 },
             )?;
@@ -713,6 +893,11 @@ impl PersonalUiaGrantStore {
                 != row
                     .capabilities
                     .contains(&AssistantCapability::ManageDevices)
+            || !valid_control(
+                &row.capabilities,
+                row.control_scope.is_some(),
+                row.work_start.as_deref(),
+            )
         {
             return Err(corrupt());
         }
@@ -930,7 +1115,9 @@ pub fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
     let optional = usize::from(capabilities.contains(&ReadPersonaRevision))
         + usize::from(capabilities.contains(&AssistantCapability::Configure))
         + usize::from(capabilities.contains(&AssistantCapability::ManageLifecycle))
-        + usize::from(capabilities.contains(&AssistantCapability::ManageDevices));
+        + usize::from(capabilities.contains(&AssistantCapability::ManageDevices))
+        + usize::from(capabilities.contains(&AssistantCapability::CancelTasks))
+        + usize::from(capabilities.contains(&AssistantCapability::SteerTasks));
     capabilities.len() == required.len() + optional
         && required.iter().all(|cap| capabilities.contains(cap))
 }
@@ -947,13 +1134,84 @@ fn permits_devices(capabilities: &[AssistantCapability]) -> bool {
     capabilities.contains(&AssistantCapability::ManageDevices) && valid_capabilities(capabilities)
 }
 
+fn controls_work(capabilities: &[AssistantCapability]) -> bool {
+    [
+        AssistantCapability::CancelTasks,
+        AssistantCapability::SteerTasks,
+    ]
+    .iter()
+    .any(|capability| capabilities.contains(capability))
+}
+
+/// Everything needed to see the work before acting on it.
+fn observes_work(capabilities: &[AssistantCapability]) -> bool {
+    [
+        AssistantCapability::Discover,
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+        AssistantCapability::ObserveActivity,
+    ]
+    .iter()
+    .all(|capability| capabilities.contains(capability))
+}
+
+/// The scope belongs to exactly the rights over work, and a directory list is
+/// complete or absent.
+fn valid_control(
+    capabilities: &[AssistantCapability],
+    scoped: bool,
+    start: Option<&[WorkStart]>,
+) -> bool {
+    scoped == (controls_work(capabilities) || start.is_some())
+        && start.is_none_or(|start| observes_work(capabilities) && valid_starts(start))
+}
+
+/// Whether a list of start directories can be granted. Names follow the rule
+/// of the wire, which carries nothing else of an entry.
+#[must_use]
+pub fn valid_starts(start: &[WorkStart]) -> bool {
+    (1..=MAX_WORK_STARTS).contains(&start.len())
+        && start.iter().enumerate().all(|(index, entry)| {
+            valid_start_name(&entry.name)
+                && entry.path.is_absolute()
+                && entry.path.to_str().is_some()
+                && !start[..index]
+                    .iter()
+                    .any(|other| other.name == entry.name || other.path == entry.path)
+        })
+}
+
+/// The rule of a workspace name on the wire.
+#[must_use]
+pub fn valid_start_name(name: &str) -> bool {
+    (1..=80).contains(&name.len())
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// The definition is left out on purpose. The right lasts until it is revoked
 /// and survives a new definition, but it ends when another host takes over.
 fn devices_scope(
     record: &crate::uia_catalog::PersonalUiaRecord,
 ) -> Result<ContentDigest, HostError> {
+    host_scope("harw.personal-uia.device-management/v1", record)
+}
+
+/// Bound like [`devices_scope`], but to the control of work.
+fn control_scope(
+    record: &crate::uia_catalog::PersonalUiaRecord,
+) -> Result<ContentDigest, HostError> {
+    host_scope("harw.personal-uia.work-control/v1", record)
+}
+
+fn host_scope(
+    label: &str,
+    record: &crate::uia_catalog::PersonalUiaRecord,
+) -> Result<ContentDigest, HostError> {
     let bytes = serde_json::to_vec(&(
-        "harw.personal-uia.device-management/v1",
+        label,
         &record.instance,
         &record.coordinator_node,
         record.coordinator_key,
@@ -988,6 +1246,8 @@ fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
         AssistantCapability::Configure,
         AssistantCapability::ManageLifecycle,
         AssistantCapability::ManageDevices,
+        AssistantCapability::CancelTasks,
+        AssistantCapability::SteerTasks,
     ];
     let chat = [Discover, ReadConversation, SendMessage]
         .iter()
@@ -997,6 +1257,7 @@ fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
             || capabilities.contains(&Discover))
         && (!capabilities.contains(&AssistantCapability::Configure) || chat)
         && (!capabilities.contains(&AssistantCapability::ManageDevices) || chat)
+        && (!controls_work(capabilities) || observes_work(capabilities))
         && capabilities.len() <= allowed.len()
         && (!capabilities.contains(&ReadPersonaRevision) || capabilities.contains(&Discover))
         && capabilities.iter().enumerate().all(|(index, capability)| {
@@ -1239,6 +1500,233 @@ mod tests {
             .ok_or("missing scope")?;
         std::fs::write(&path, serde_json::to_vec(&row)?)?;
         assert!(store.current_grant(&instance, &member).is_err());
+        Ok(())
+    }
+
+    const WATCHER: [AssistantCapability; 4] = [
+        AssistantCapability::Discover,
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+        AssistantCapability::ObserveActivity,
+    ];
+
+    fn starts(names: &[&str]) -> Vec<WorkStart> {
+        names
+            .iter()
+            .map(|name| WorkStart {
+                name: (*name).to_owned(),
+                path: Path::new("/srv").join(name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_right_over_work_is_reviewed_and_used_on_its_own() -> TestResult {
+        use AssistantCapability::{CancelTasks, DelegateTasks, SteerTasks};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let forever = UNTIL_REVOKED;
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let with = |extra: &[AssistantCapability]| {
+            let mut capabilities = WATCHER.to_vec();
+            capabilities.extend_from_slice(extra);
+            capabilities
+        };
+        let issue = |expected, expires_at, capabilities: &[AssistantCapability], start: &[WorkStart]| {
+            store.try_publish_control_grant(
+                &member,
+                expected,
+                expires_at,
+                capabilities,
+                start,
+                &record,
+            )
+        };
+
+        // No other publisher, no timed form, no partial basis, no empty right.
+        for right in [CancelTasks, SteerTasks] {
+            let capabilities = with(&[right]);
+            assert!(store.grant(&member, None, forever, &capabilities).is_err());
+            assert!(
+                store
+                    .try_publish_coordinator_grant(&member, None, forever, &capabilities)
+                    .is_err()
+            );
+            assert!(issue(None, expiry, &capabilities, &[]).is_err());
+            for missing in 0..WATCHER.len() {
+                let mut partial = capabilities.clone();
+                partial.remove(missing);
+                assert!(issue(None, forever, &partial, &[]).is_err());
+            }
+        }
+        assert!(issue(None, forever, &WATCHER, &[]).is_err());
+        assert!(issue(None, forever, &WATCHER[..3], &starts(&["notes"])).is_err());
+        let mut relative = starts(&["notes"]);
+        relative[0].path = "notes".into();
+        for invalid in [
+            relative,
+            starts(&["a b"]),
+            starts(&["notes", "notes"]),
+            starts(&["a", "b", "c", "d", "e"]),
+        ] {
+            assert!(issue(None, forever, &WATCHER, &invalid).is_err());
+        }
+
+        let mut expected = None;
+        for (capabilities, start, allowed) in [
+            (with(&[CancelTasks]), Vec::new(), WorkRight::Cancel),
+            (with(&[SteerTasks]), Vec::new(), WorkRight::Steer),
+            (WATCHER.to_vec(), starts(&["notes"]), WorkRight::Start),
+        ] {
+            let revision = issue(expected, forever, &capabilities, &start)?;
+            expected = Some(revision);
+            let granted = store.work_control(&member, revision, forever, &record)?;
+            assert!(granted.start == start);
+            for right in [WorkRight::Start, WorkRight::Cancel, WorkRight::Steer] {
+                assert_eq!(granted.permits(right), right == allowed);
+                let mut ran = false;
+                let outcome = store.with_current_work_right(
+                    &member,
+                    revision,
+                    forever,
+                    &record,
+                    right,
+                    &mut || {
+                        ran = true;
+                        Ok(())
+                    },
+                );
+                assert_eq!((outcome.is_ok(), ran), (right == allowed, right == allowed));
+            }
+        }
+
+        // The right to delegate gives none of the three.
+        let delegated = store.grant(&member, expected, forever, &with(&[DelegateTasks]))?;
+        assert!(
+            store.work_control(&member, delegated, forever, &record)?
+                == WorkControlGrant::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rights_over_work_end_with_the_grant_and_with_the_host() -> TestResult {
+        use AssistantCapability::{
+            CancelTasks, Configure, DelegateTasks, ManageDevices, ManageLifecycle, SteerTasks,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let mut all = WATCHER.to_vec();
+        all.extend([
+            DelegateTasks,
+            Configure,
+            ManageLifecycle,
+            ManageDevices,
+            CancelTasks,
+            SteerTasks,
+        ]);
+        assert!(permits_personal_cycle(&all));
+        let revision = store.try_publish_control_grant(
+            &member,
+            None,
+            UNTIL_REVOKED,
+            &all,
+            &starts(&["notes", "offers"]),
+            &record,
+        )?;
+        // The other reviewed rights keep their own scopes.
+        let current = store
+            .current_grant(&instance, &member)?
+            .ok_or("lost combined grant")?;
+        assert!(current.settings_scope == Some(record.settings_scope()?));
+        assert!(current.lifecycle_scope == Some(record.lifecycle_scope()?));
+        assert!(store.manages_devices(&member, revision, UNTIL_REVOKED, &record)?);
+        let granted = store.work_control(&member, revision, UNTIL_REVOKED, &record)?;
+        assert!(granted.cancel && granted.steer && granted.start.len() == 2);
+
+        let mut moved = record.clone();
+        moved.lifecycle.host = Some(ContentDigest::of(b"other host"));
+        moved.lifecycle.minimum_epoch = Some(instance.coordinator.epoch);
+        assert!(
+            store.work_control(&member, revision, UNTIL_REVOKED, &moved)?
+                == WorkControlGrant::default()
+        );
+        let mut ran = false;
+        assert!(
+            store
+                .with_current_work_right(
+                    &member,
+                    revision,
+                    UNTIL_REVOKED,
+                    &moved,
+                    WorkRight::Cancel,
+                    &mut || {
+                        ran = true;
+                        Ok(())
+                    },
+                )
+                .is_err()
+        );
+        store.revoke(&member.device, revision)?;
+        assert!(
+            store
+                .with_current_work_right(
+                    &member,
+                    revision,
+                    UNTIL_REVOKED,
+                    &record,
+                    WorkRight::Cancel,
+                    &mut || {
+                        ran = true;
+                        Ok(())
+                    },
+                )
+                .is_err()
+        );
+        assert!(!ran);
+        assert!(matches!(
+            store.work_control(&member, revision, UNTIL_REVOKED, &record),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_rights_over_work_are_optional_but_must_match_their_scope() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let record = active_record(&instance)?;
+        let path = directory.path().join(store.record_name(&member.device)?);
+
+        // An earlier row is read and written back in exactly the same form.
+        let ordinary = store.grant(&member, None, UNTIL_REVOKED, &WATCHER)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(!text.contains("control_scope") && !text.contains("work_start"));
+        let row: GrantRow = serde_json::from_str(&text)?;
+        assert_eq!(serde_json::to_string(&row)?, text);
+
+        store.try_publish_control_grant(
+            &member,
+            Some(ordinary),
+            UNTIL_REVOKED,
+            &WATCHER,
+            &starts(&["notes"]),
+            &record,
+        )?;
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for field in ["control_scope", "work_start"] {
+            let mut damaged = stored.clone();
+            damaged
+                .as_object_mut()
+                .and_then(|row| row.remove(field))
+                .ok_or("missing field")?;
+            std::fs::write(&path, serde_json::to_vec(&damaged)?)?;
+            assert!(store.current_grant(&instance, &member).is_err(), "{field}");
+        }
         Ok(())
     }
 

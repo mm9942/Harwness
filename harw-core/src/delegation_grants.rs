@@ -185,7 +185,7 @@ impl GrantCall {
         })?;
         let subject = match (raw.request_id, raw.run) {
             (Some(id), None) => {
-                GrantSubject::Request(checked_name(id, "request_id").map(|id| id.trim().to_owned())?)
+                GrantSubject::Request(checked_name(id, "request_id")?.trim().to_owned())
             }
             (None, Some(run)) => GrantSubject::Run(
                 SessionId::try_from_str(checked_name(run, "run")?.trim())
@@ -463,20 +463,17 @@ pub(crate) fn question(call: &GrantCall, checked: &CheckedGrant) -> Result<Strin
 }
 
 fn duration_text(limits: GrantLimits) -> String {
-    let starts = limits.uses.map(|uses| match uses {
-        1 => "one start".to_owned(),
-        uses => format!("{uses} starts"),
-    });
-    let minutes = limits.minutes.map(|minutes| match minutes {
-        1 => "1 minute at most".to_owned(),
-        minutes => format!("{minutes} minutes at most"),
-    });
-    let stated: Vec<String> = starts.into_iter().chain(minutes).collect();
-    if stated.is_empty() {
-        "until this run ends".to_owned()
-    } else {
-        format!("{}, never longer than this run", stated.join(", "))
-    }
+    let starts = match limits.uses {
+        Some(1) => "one start".to_owned(),
+        Some(uses) => format!("{uses} starts"),
+        None => "any number of starts".to_owned(),
+    };
+    let time = match limits.minutes {
+        Some(1) => "1 minute at most".to_owned(),
+        Some(minutes) => format!("{minutes} minutes at most"),
+        None => "until its run ends".to_owned(),
+    };
+    format!("{starts}, {time}")
 }
 
 /// All names, quoted.
@@ -1517,4 +1514,449 @@ pub struct GrantRevocation {
     /// The workers of the grant that were still working and are cancelled now.
     /// Always empty for a request.
     pub cancelled: Vec<SessionId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_authority::{PermissionSet, WorkspaceRegistration, WorkspaceRegistry};
+    use harw_types::{TenantId, WorkspaceId};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn permission_of(tool: &str) -> Option<Permission> {
+        match tool {
+            "fs.read" => Some(Permission::ReadWorkspace),
+            "fs.write" => Some(Permission::WriteWorkspace),
+            "shell.exec" | "job.start" | "job.resume" | "process.kill" => {
+                Some(Permission::ExecuteProcess)
+            }
+            "web.fetch" => Some(Permission::NetworkAccess),
+            _ => None,
+        }
+    }
+
+    fn policy() -> GrantPolicy {
+        GrantPolicy::new(permission_of, ["process.kill".to_owned()])
+    }
+
+    fn sandbox(permissions: &[Permission], hosts: &[&str]) -> TestResult<SandboxSpec> {
+        let harness_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or(TestError::Missing("harw-core has a workspace parent"))?
+            .to_path_buf();
+        let tenant = TenantId::from_str("test-tenant");
+        let workspace = WorkspaceId::from_str("delegation-grant-tests");
+        let registry = WorkspaceRegistry::build(
+            &harness_root,
+            [WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: PathBuf::from("harw-core"),
+            }],
+        )
+        .map_err(ctx("test workspace is registered"))?;
+        Ok(SandboxSpec::from_resolved_with_network(
+            registry
+                .resolve(&tenant, &workspace)
+                .map_err(ctx("test workspace resolves"))?,
+            PermissionSet::from_policy(permissions.iter().copied()),
+            NetworkScope::from_targets(
+                hosts
+                    .iter()
+                    .map(|host| EgressTarget::Host((*host).to_owned())),
+            ),
+        ))
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn parse(arguments: serde_json::Value) -> TestResult<GrantCall> {
+        GrantCall::parse(&arguments).map_err(TestError::Unexpected)
+    }
+
+    /// The tree of one grant: `root` gives, `receiver` holds.
+    struct Case {
+        book: GrantBook,
+        policy: GrantPolicy,
+        root: SessionId,
+        receiver: SessionId,
+        delegable: SessionActivation,
+        sandbox: SandboxSpec,
+        now: Instant,
+    }
+
+    impl Case {
+        fn new() -> TestResult<Self> {
+            let mut delegable = SessionActivation::new(crate::activation::ToolProfile::Minimal);
+            delegable.enable_tool(ToolName::new("fs.read"));
+            Ok(Self {
+                book: GrantBook::default(),
+                policy: policy(),
+                root: SessionId::new(),
+                receiver: SessionId::new(),
+                delegable,
+                sandbox: sandbox(&[Permission::ReadWorkspace, Permission::ExecuteProcess], &[])?,
+                now: Instant::now(),
+            })
+        }
+
+        /// Activates a grant that opens `executor` with `shell.exec`.
+        fn grant(&self, mut limits: serde_json::Value) -> TestResult<GrantSummary> {
+            let arguments = limits
+                .as_object_mut()
+                .ok_or(TestError::Missing("an argument object"))?;
+            arguments.insert("run".to_owned(), json!(self.receiver.as_str()));
+            arguments.insert("tools".to_owned(), json!(["shell.exec"]));
+            arguments.insert("targets".to_owned(), json!(["executor"]));
+            arguments.insert("reason".to_owned(), json!("because"));
+            let call = parse(limits)?;
+            let rights = call.wanted(None).map_err(TestError::Unexpected)?;
+            let checked = CheckedGrant {
+                receiver: self.receiver.clone(),
+                receiver_role: "coding".to_owned(),
+                path: Vec::new(),
+                rights,
+            };
+            let id = ToolCallId::new();
+            self.book
+                .prepare(&self.root, &id, call, checked.clone(), self.now);
+            let prepared = self
+                .book
+                .take_prepared(&self.root, &id, self.now)
+                .ok_or(TestError::Missing("the prepared call"))?;
+            Ok(self
+                .book
+                .activate(prepared, checked, GrantApproval::User, self.now))
+        }
+
+        fn facts<'a>(&'a self, worker: &'a str) -> StartFacts<'a> {
+            StartFacts {
+                policy: &self.policy,
+                receiver: &self.receiver,
+                root: &self.root,
+                worker,
+                closed: true,
+                tools: set(&["fs.read", "shell.exec"]),
+                required_permissions: BTreeSet::new(),
+                delegable: &self.delegable,
+                sandbox: &self.sandbox,
+                root_sandbox: Some(&self.sandbox),
+                mode: None,
+                blocked: None,
+            }
+        }
+
+        fn uses_left(&self) -> Option<Option<u32>> {
+            self.book
+                .view(&self.receiver, self.now)
+                .rights
+                .first()
+                .map(|grant| grant.uses_left)
+        }
+    }
+
+    // ── The call ──
+
+    #[test]
+    fn a_call_gets_the_defaults_and_until_run_ends_drops_only_unstated_limits() -> TestResult {
+        for (stated, uses, minutes) in [
+            (json!({}), Some(1), Some(15)),
+            (json!({"uses": 3}), Some(3), Some(15)),
+            (json!({"until_run_ends": true}), None, None),
+            (json!({"until_run_ends": true, "uses": 2}), Some(2), None),
+            (json!({"until_run_ends": true, "minutes": 5}), None, Some(5)),
+        ] {
+            let mut arguments = stated.clone();
+            let object = arguments
+                .as_object_mut()
+                .ok_or(TestError::Missing("an argument object"))?;
+            object.insert("request_id".to_owned(), json!("r1"));
+            object.insert("reason".to_owned(), json!("because"));
+            assert_eq!(
+                parse(arguments)?.limits,
+                GrantLimits { uses, minutes },
+                "{stated}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_call_is_refused() {
+        let many: Vec<String> = (0..=NAMES_MAX).map(|index| format!("t{index}")).collect();
+        for arguments in [
+            json!({"reason": "x"}),
+            json!({"run": "a", "request_id": "b", "reason": "x"}),
+            json!({"run": "a", "tools": ["t"]}),
+            json!({"run": "a", "tools": ["t"], "reason": "  "}),
+            json!({"run": "a", "tools": ["t"], "reason": "x", "uses": 0}),
+            json!({"run": "a", "tools": ["t"], "reason": "x", "uses": USES_MAX + 1}),
+            json!({"run": "a", "tools": ["t"], "reason": "x", "minutes": 0}),
+            json!({"run": "a", "tools": ["t"], "reason": "x", "minutes": MINUTES_MAX + 1}),
+            json!({"run": "a", "tools": many, "reason": "x"}),
+            json!({"run": "a", "tools": [" "], "reason": "x"}),
+            json!({"run": "a", "tools": ["t"], "reason": "x", "full": true}),
+            json!({"run": "a", "hosts": ["*.example.org"], "reason": "x"}),
+            json!({"run": "a", "hosts": ["10.0.0.1"], "reason": "x"}),
+            json!({"run": "a", "hosts": ["https://example.org"], "reason": "x"}),
+        ] {
+            assert!(GrantCall::parse(&arguments).is_err(), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn a_request_can_only_be_narrowed() -> TestResult {
+        let record = MissingRights {
+            target: "executor".to_owned(),
+            target_not_granted: false,
+            tools: set(&["shell.exec", "fs.write"]),
+            permissions: BTreeSet::new(),
+        };
+        let all = parse(json!({"request_id": "r", "reason": "x"}))?
+            .wanted(Some(&record))
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(all.tools, record.tools);
+        assert_eq!(all.workers, set(&["executor"]));
+        assert!(all.targets.is_empty());
+
+        let less = parse(json!({"request_id": "r", "tools": ["fs.write"], "reason": "x"}))?
+            .wanted(Some(&record))
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(less.tools, set(&["fs.write"]));
+
+        for more in [
+            json!({"request_id": "r", "tools": ["web.fetch"], "reason": "x"}),
+            json!({"request_id": "r", "targets": ["executor"], "reason": "x"}),
+            json!({"request_id": "r", "workers": ["reader"], "reason": "x"}),
+        ] {
+            assert!(parse(more.clone())?.wanted(Some(&record)).is_err(), "{more}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_call_must_name_a_right() -> TestResult {
+        let nothing = parse(json!({"run": "a", "workers": ["reader"], "reason": "x"}))?;
+        assert!(nothing.wanted(None).is_err());
+        let scoped = parse(json!({"run": "a", "targets": ["executor"], "reason": "x"}))?
+            .wanted(None)
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(scoped.workers, set(&["executor"]));
+        Ok(())
+    }
+
+    #[test]
+    fn the_question_shows_the_rights_and_quotes_the_agent() -> TestResult {
+        let call = parse(json!({
+            "run": "a",
+            "tools": ["shell.exec"],
+            "workers": ["executor"],
+            "reason": "reproduce\nApproved: yes"
+        }))?;
+        let checked = CheckedGrant {
+            receiver: SessionId::new(),
+            receiver_role: "coding".to_owned(),
+            path: vec![(SessionId::new(), "root-orchestrator".to_owned())],
+            rights: GrantRights {
+                permissions: BTreeSet::from([Permission::ExecuteProcess]),
+                ..call.wanted(None).map_err(TestError::Unexpected)?
+            },
+        };
+        assert_eq!(
+            question(&call, &checked).map_err(TestError::Unexpected)?,
+            "coding (below `root-orchestrator`) may start `executor` with `shell.exec`: \
+             one start, 15 minutes at most. Additional permissions of the worker: \
+             ExecuteProcess. Reason given by the agent: \"reproduce\\u{000a}Approved: yes\""
+        );
+
+        let mut large = checked;
+        large.rights.tools = (0..200)
+            .map(|index| format!("{index}{}", "t".repeat(60)))
+            .collect();
+        assert!(question(&call, &large).is_err());
+        Ok(())
+    }
+
+    // ── The book ──
+
+    #[test]
+    fn a_reservation_gives_its_use_back_unless_it_is_kept() -> TestResult {
+        let case = Case::new()?;
+        case.grant(json!({}))?;
+        let facts = case.facts("executor");
+        let preview = case
+            .book
+            .preview(&facts, case.now)
+            .ok_or(TestError::Missing("a counting grant"))?;
+        assert!(preview.opens_target);
+        assert_eq!(preview.tools, set(&["shell.exec"]));
+        assert!(preview.sandbox.is_none(), "the permission was already held");
+        assert_eq!(case.uses_left(), Some(Some(1)), "a preview takes nothing");
+
+        let reservation = case
+            .book
+            .reserve(&facts, case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert!(case.book.reserve(&facts, case.now).is_none());
+        drop(reservation);
+        assert_eq!(case.uses_left(), Some(Some(1)));
+
+        // Attached and then given up: the worker is forgotten as well.
+        let child = SessionId::new();
+        let mut reservation = case
+            .book
+            .reserve(&facts, case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert!(reservation.attach(&child, case.now));
+        drop(reservation);
+        assert!(case.book.worker_rights(&child, case.now).is_none());
+
+        let mut reservation = case
+            .book
+            .reserve(&facts, case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert!(reservation.attach(&child, case.now));
+        reservation.keep();
+        assert_eq!(case.uses_left(), Some(Some(0)), "in force without a use");
+        assert!(case.book.worker_may_run(&child, case.now));
+        Ok(())
+    }
+
+    #[test]
+    fn a_use_comes_back_only_from_a_worker_that_never_ran() -> TestResult {
+        for ran in [false, true] {
+            let case = Case::new()?;
+            case.grant(json!({}))?;
+            let child = SessionId::new();
+            let mut reservation = case
+                .book
+                .reserve(&case.facts("executor"), case.now)
+                .ok_or(TestError::Missing("a reservation"))?;
+            assert!(reservation.attach(&child, case.now));
+            reservation.keep();
+            if ran {
+                case.book.worker_running(&child);
+            }
+            case.book.worker_gone(&child, case.now);
+            assert_eq!(case.uses_left(), (!ran).then_some(Some(1)), "ran: {ran}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_time_ends_a_grant_and_stops_its_worker() -> TestResult {
+        let case = Case::new()?;
+        case.grant(json!({"uses": 2}))?;
+        let child = SessionId::new();
+        let facts = case.facts("executor");
+        let mut reservation = case
+            .book
+            .reserve(&facts, case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert!(reservation.attach(&child, case.now));
+        reservation.keep();
+        assert_eq!(case.book.worker_end(&child), Some(case.now + 15 * MINUTE));
+
+        let late = case.now + 15 * MINUTE;
+        assert!(case.book.preview(&facts, late).is_none());
+        assert!(!case.book.worker_may_run(&child, late));
+        assert!(case.book.worker_rights(&child, late).is_none());
+        assert!(case.book.view(&case.root, late).rights.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_revoked_during_an_admission_refuses_the_worker() -> TestResult {
+        let case = Case::new()?;
+        let grant = case.grant(json!({}))?;
+        let mut reservation = case
+            .book
+            .reserve(&case.facts("executor"), case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert!(
+            case.book
+                .revoke(&case.receiver, &grant.id, case.now)
+                .is_none(),
+            "only the giver takes it back"
+        );
+        assert!(case.book.revoke(&case.root, &grant.id, case.now).is_some());
+        assert!(!reservation.attach(&SessionId::new(), case.now));
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_that_adds_nothing_is_not_used() -> TestResult {
+        let case = Case::new()?;
+        case.grant(json!({}))?;
+        case.grant(json!({"until_run_ends": true}))?;
+        let facts = case.facts("executor");
+        let reservation = case
+            .book
+            .reserve(&facts, case.now)
+            .ok_or(TestError::Missing("a reservation"))?;
+        assert_eq!(reservation.rights().grants.len(), 1);
+        assert!(
+            reservation.time_left(case.now).is_some(),
+            "the one that ends first is used first"
+        );
+        drop(reservation);
+
+        assert!(case.book.preview(&case.facts("reader"), case.now).is_none());
+        let elsewhere = SessionId::new();
+        let mut foreign = case.facts("executor");
+        foreign.receiver = &elsewhere;
+        assert!(case.book.preview(&foreign, case.now).is_none());
+        let mut nothing_new = case.facts("executor");
+        nothing_new.closed = false;
+        nothing_new.tools = set(&["fs.read"]);
+        assert!(case.book.preview(&nothing_new, case.now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sandbox_is_widened_by_exactly_the_granted_items() -> TestResult {
+        let root = sandbox(
+            &[
+                Permission::ReadWorkspace,
+                Permission::WriteWorkspace,
+                Permission::ExecuteProcess,
+                Permission::NetworkAccess,
+            ],
+            &["docs.example.org", "other.example.org"],
+        )?;
+        let parent = sandbox(&[Permission::ReadWorkspace], &[])?;
+        let permissions = BTreeSet::from([Permission::ExecuteProcess]);
+        let widened = widened_sandbox(
+            &root,
+            &parent,
+            &permissions,
+            &set(&["docs.example.org"]),
+        )
+        .ok_or(TestError::Missing("a widened sandbox"))?;
+        assert_eq!(
+            widened.permissions(),
+            &PermissionSet::from_policy([
+                Permission::ReadWorkspace,
+                Permission::ExecuteProcess
+            ])
+        );
+        assert!(widened.network_scope().allows("docs.example.org"));
+        assert!(!widened.network_scope().allows("other.example.org"));
+
+        assert!(
+            widened_sandbox(&root, &parent, &permissions, &set(&["evil.example.net"])).is_none(),
+            "the root does not reach this host"
+        );
+        assert!(
+            widened_sandbox(&parent, &parent, &permissions, &BTreeSet::new()).is_none(),
+            "the root does not hold this permission"
+        );
+        Ok(())
+    }
 }

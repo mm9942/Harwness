@@ -18,7 +18,7 @@ use harw_types::{ItemId, SessionId};
 use jiff::Timestamp;
 
 use super::super::{AssistantAdmission, HostConnection, unavailable};
-use super::{AssistantSubmitHorizon, WriterMount};
+use super::{AssistantSubmitHorizon, AssistantTurnTarget, WriterMount};
 use crate::{HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord};
 
 pub const MAX_ASSISTANT_HISTORY_MESSAGES: u16 = 32;
@@ -227,6 +227,60 @@ impl HostConnection {
         }
         self.revalidate_persistent_uia(admission).await
     }
+
+    /// Let the search of one admitted turn read every earlier visible message of
+    /// exactly its conversation, oldest first and with its whole text. Blocking.
+    /// The grants to send and to read are checked before and after the scan. The
+    /// caller must discard everything it collected after an error.
+    pub fn search_persistent_uia_history(
+        &self,
+        admission: &AssistantAdmission,
+        target: &AssistantTurnTarget,
+        visit: impl FnMut(AssistantHistoryMessage, Timestamp),
+    ) -> Result<(), HostError> {
+        if target.expected_head.generation != 0 || target.expected_head.live != 0 {
+            return Err(HostError::Protocol(
+                "invalid personal UIA durable cursor".into(),
+            ));
+        }
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::SendMessage)?
+            .writer_for(admission.instance())
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let _permit = reader_permit()?;
+        let session = &target.canonical_session;
+        let durable = target.expected_head.durable;
+        let pin = || {
+            self.with_personal_send(admission, target, &mount, || {
+                mount.horizon(session, durable, MAX_TRANSCRIPT_BYTES)
+            })
+        };
+        // Decode outside the gate, then confirm the same head and grants.
+        let snapshot = pin()?;
+        visit_messages(session, snapshot.into_iter().flatten(), durable, visit)?;
+        pin().map(|_| ())
+    }
+}
+
+fn visit_messages(
+    session: &SessionId,
+    records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
+    durable: u64,
+    mut visit: impl FnMut(AssistantHistoryMessage, Timestamp),
+) -> Result<(), HostError> {
+    let horizon = scan_horizon(session, records, None, |record| {
+        if record.kind == RecordKind::Item
+            && let Some(message) = whole_message(record.payload)?
+        {
+            visit(message, record.recorded_at);
+        }
+        Ok(())
+    })?;
+    if horizon.head != durable {
+        return Err(history_unavailable());
+    }
+    Ok(())
 }
 
 async fn scan_page(
@@ -467,10 +521,34 @@ fn visible_message(
     visible_slice(payload, 0)
 }
 
-fn visible_slice(
+/// The complete text for a search, which must not miss a word behind the page
+/// limit. The store already bounds each record.
+fn whole_message(
     payload: serde_json::Value,
-    mut offset: usize,
 ) -> Result<Option<AssistantHistoryMessage>, HostError> {
+    let Some((id, role, content)) = visible_content(payload)? else {
+        return Ok(None);
+    };
+    let text = content
+        .into_iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } if !text.is_empty() => Some(text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((!text.is_empty()).then_some(AssistantHistoryMessage {
+        id,
+        role,
+        text,
+        truncated: false,
+    }))
+}
+
+/// Only a message of the owner or the assistant with a valid ID is visible.
+fn visible_content(
+    payload: serde_json::Value,
+) -> Result<Option<(ItemId, AssistantHistoryRole, Vec<ContentPart>)>, HostError> {
     match payload.get("type").and_then(serde_json::Value::as_str) {
         Some("user_message" | "assistant_message") => {}
         Some(_) => return Ok(None),
@@ -492,6 +570,16 @@ fn visible_slice(
     {
         return Err(history_unavailable());
     }
+    Ok(Some((id, role, content)))
+}
+
+fn visible_slice(
+    payload: serde_json::Value,
+    mut offset: usize,
+) -> Result<Option<AssistantHistoryMessage>, HostError> {
+    let Some((id, role, content)) = visible_content(payload)? else {
+        return Ok(None);
+    };
     let mut text = String::new();
     let mut truncated = false;
     let mut first = true;
@@ -598,6 +686,59 @@ mod tests {
         assert_eq!(older.recorded_at, [rows[0].recorded_at]);
         rows[2].recorded_at = Timestamp::new(12, 123_456_790)?;
         assert!(project(&session, rows.into_iter().map(Ok), cursor, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_visits_every_whole_message_in_order_or_fails() -> TestResult {
+        let session = SessionId::new();
+        let long = format!("{} garden", "ä".repeat(MAX_MESSAGE_BYTES));
+        let mut rows = vec![
+            item(&session, 0, user("first", "hello"))?,
+            item(&session, 1, json!({"type": "reasoning", "text": "hidden"}))?,
+            item(
+                &session,
+                2,
+                json!({
+                    "type": "assistant_message", "id": "reply",
+                    "content": [
+                        {"type": "text", "text": long},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": "end"}
+                    ],
+                    "phase": "final_answer",
+                }),
+            )?,
+        ];
+        for (row, second) in rows.iter_mut().zip([10, 11, 12]) {
+            row.recorded_at = Timestamp::new(second, 0)?;
+        }
+        let mut seen = Vec::new();
+        visit_messages(&session, rows.iter().cloned().map(Ok), 3, |message, at| {
+            seen.push((message, at));
+        })?;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0.id, ItemId::from_str("first"));
+        assert!(seen[0].0.role == AssistantHistoryRole::User);
+        assert_eq!(seen[0].0.text, "hello");
+        assert_eq!(seen[0].1, rows[0].recorded_at);
+        assert_eq!(seen[1].0.id, ItemId::from_str("reply"));
+        assert!(seen[1].0.role == AssistantHistoryRole::Assistant);
+        assert_eq!(seen[1].0.text, format!("{long}\nend"));
+        assert!(!seen[1].0.truncated);
+        assert_eq!(seen[1].1, rows[2].recorded_at);
+
+        let fails = |rows: Vec<TranscriptRecord>, durable| {
+            visit_messages(&session, rows.into_iter().map(Ok), durable, |_, _| {}).is_err()
+        };
+        assert!(fails(rows.clone(), 2));
+        assert!(fails(rows.clone(), 4));
+        assert!(fails(Vec::new(), 1));
+        let mut gap = rows.clone();
+        gap.remove(1);
+        assert!(fails(gap, 2));
+        rows.push(item(&SessionId::new(), 3, user("foreign", "private"))?);
+        assert!(fails(rows, 4));
         Ok(())
     }
 

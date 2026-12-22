@@ -370,6 +370,10 @@ layer = "A"
 # access from the session host.
 [packages."harw-cloud-files"]
 layer = "A"
+# Sealing of Cloud Files v2 for host, phone and tools. Needs the endpoint
+# credentials of harw-session-remote.
+[packages."harw-sealed-files"]
+layer = "A"
 [packages."harw-core"]
 layer = "A"
 [packages."harw-core-bridge"]

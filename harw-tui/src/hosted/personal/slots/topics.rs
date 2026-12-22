@@ -47,6 +47,8 @@ pub enum Action {
     Apply {
         change: Box<AssistantTopicChange>,
         about: Option<String>,
+        /// Draft of this change, to return to if the host refuses it.
+        form: Option<Box<Form>>,
         approval: String,
         until: Timestamp,
         review: String,

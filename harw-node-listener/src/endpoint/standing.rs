@@ -46,7 +46,7 @@ pub(super) fn owners(rows: &[(Member, bool)], grant: &Grant) -> bool {
 /// The current viewer of a standing grant, or the proven reason of its end.
 /// `rows` is a complete list. A phone without the Owner role is refused, but
 /// that ends nothing.
-pub(super) fn standing_viewer(
+fn standing_viewer(
     rows: &[(Member, bool)],
     phone: &Member,
     expected: &DiagnosticViewer,

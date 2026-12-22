@@ -8,10 +8,10 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use harw_protocol::uia::{
-    ASSISTANT_COOPERATION_ROWS, AssistantContribution, AssistantContributionReceipt,
-    AssistantCooperationAction, AssistantCooperationGrant, AssistantCooperationReply,
-    AssistantCooperationRequest, AssistantCooperationResult, AssistantGroup, AssistantStepEvidence,
-    AssistantStepProposal,
+    ASSISTANT_COOPERATION_ROWS, AssistantComparedTask, AssistantComparisonRow,
+    AssistantContribution, AssistantContributionReceipt, AssistantCooperationAction,
+    AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
+    AssistantCooperationResult, AssistantGroup, AssistantStepEvidence, AssistantStepProposal,
 };
 use harw_session_remote::ConnectCancellation;
 use harw_types::ContentDigest;
@@ -47,6 +47,62 @@ pub struct AssistantCooperationView {
     pub expires_at: Timestamp,
     /// A section reached its listing limit, so older rows may be missing.
     pub limited: bool,
+}
+
+/// The answers of several assistants to one task. They are unverified
+/// statements of their authors. Differences are named and never settled.
+pub struct ResultComparison {
+    pub task: AssistantComparedTask,
+    /// Every answer with its author, also those that failed or are missing.
+    pub rows: Vec<AssistantComparisonRow>,
+    /// Existing review grants that share one of these results.
+    pub critiques: Vec<AssistantCooperationGrant>,
+    /// Criteria of the task, by index, that one answer calls met and another
+    /// one not met.
+    pub disagreements: Vec<usize>,
+    /// Criteria of the task, by index, that some answer leaves open.
+    pub unresolved: Vec<usize>,
+    /// Answers without a result.
+    pub missing: usize,
+    /// More answers exist than are listed here.
+    pub limited: bool,
+    /// Binds a later preview or change to this release of the device.
+    pub sharing_revision: NonZeroU64,
+    /// Digest of the state that the answers were taken from.
+    pub snapshot: ContentDigest,
+    pub writable: bool,
+    pub checked_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+impl ResultComparison {
+    fn of(reply: AssistantCooperationReply) -> crate::Result<Self> {
+        let other = || SdkError::invalid("assistant", "another cooperation reply");
+        let snapshot = reply.snapshot.ok_or_else(other)?;
+        let AssistantCooperationResult::Comparison { comparison } = reply.result else {
+            return Err(other());
+        };
+        let criteria = 0..comparison.task.criteria.len();
+        Ok(Self {
+            disagreements: criteria
+                .clone()
+                .filter(|index| comparison.disagreement(*index))
+                .collect(),
+            unresolved: criteria
+                .filter(|index| comparison.unresolved(*index))
+                .collect(),
+            missing: comparison.missing(),
+            task: comparison.task,
+            rows: comparison.rows,
+            critiques: comparison.critiques,
+            limited: comparison.limited,
+            sharing_revision: reply.sharing_revision,
+            snapshot,
+            writable: reply.writable,
+            checked_at: reply.checked_at,
+            expires_at: reply.expires_at,
+        })
+    }
 }
 
 impl AssistantPresentationClient {
@@ -191,6 +247,32 @@ impl AssistantPresentationClient {
             assembly.add(reply)?;
         }
         assembly.finish(Timestamp::now())
+    }
+
+    /// Every answer to the task of one contribution, next to each other. This
+    /// is one read, so all answers belong to the same state.
+    ///
+    /// # Errors
+    /// All errors of [`Self::cooperation_if_current`], and a reply that is not
+    /// a comparison.
+    pub async fn compare_results_if_current(
+        &self,
+        selection: &PersonalUiaSelection,
+        grant_revision: NonZeroU64,
+        sharing_revision: NonZeroU64,
+        contribution: String,
+        current: impl FnOnce() -> bool,
+    ) -> crate::Result<ResultComparison> {
+        let reply = self
+            .cooperation_if_current(
+                selection,
+                grant_revision,
+                Some(sharing_revision),
+                AssistantCooperationAction::Compare { contribution },
+                current,
+            )
+            .await?;
+        ResultComparison::of(reply)
     }
 }
 
@@ -462,6 +544,50 @@ mod tests {
             assembly.add(reply(10, groups(0, count, None)?)?)?;
             assert_eq!(assembly.finish(at(20)?)?.limited, limited);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn differences_come_only_from_the_typed_answers() -> TestResult {
+        let row = |member: usize, checks: Option<[&str; 2]>| {
+            let mut row = json!({
+                "contribution": {
+                    "id": ContentDigest::of(format!("answer-{member}").as_bytes()).to_string(),
+                    "revision": 3, "work": format!("work:{member}"), "group": "travel",
+                    "issuer": "one", "recipient": format!("member-{member}"),
+                    "kind": "analysis", "can_cancel": false,
+                    "state": if checks.is_some() { "completed" } else { "cancelled" },
+                },
+                "omitted": checks.is_some(),
+            });
+            if let Some(checks) = checks {
+                row["outcomes"] = json!(checks);
+            }
+            row
+        };
+        let comparison = json!({
+            "kind": "comparison",
+            "comparison": {
+                "task": {
+                    "issuer": "one", "group": "travel", "kind": "analysis",
+                    "brief": "Compare both routes", "criteria": ["Times fit", "Costs fit"],
+                },
+                "rows": [
+                    row(1, Some(["met", "met"])),
+                    row(2, Some(["not_met", "unresolved"])),
+                    row(3, None),
+                ],
+                "limited": true,
+            },
+        });
+        let found = ResultComparison::of(reply(10, comparison)?)?;
+        assert_eq!(found.disagreements, [0]);
+        assert_eq!(found.unresolved, [1]);
+        assert_eq!((found.missing, found.rows.len()), (1, 3));
+        assert!(found.limited && found.writable && found.critiques.is_empty());
+        assert_eq!(found.rows[0].tokens, None);
+        assert_eq!((found.checked_at, found.expires_at), (at(10)?, at(100)?));
+        assert!(ResultComparison::of(reply(10, grants())?).is_err());
         Ok(())
     }
 }

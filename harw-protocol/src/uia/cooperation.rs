@@ -8,8 +8,12 @@
 //! A proposal for a plan step is data and grants nothing. It is approved by the
 //! same `RequestContribution` that a hand-written request uses.
 //!
-//! Groups, grants, contributions, proposals, evidence and one receipt are
-//! separate reads. All of them together would exceed the shared envelope of
+//! One task for several assistants is only a shorter form of one such request
+//! for each of them. A comparison puts their answers next to each other. It
+//! names no winner, because every answer is a statement of its own author.
+//!
+//! Groups, grants, contributions, proposals, evidence, one receipt and one
+//! comparison are separate reads. All of them together would exceed the shared envelope of
 //! one review message.
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -34,6 +38,8 @@ pub const ASSISTANT_CONTRIBUTION_CRITERIA: usize = 8;
 pub const ASSISTANT_CONTRIBUTION_DEPENDENCIES: usize = 8;
 pub const ASSISTANT_CONTRIBUTION_ARTIFACTS: usize = 8;
 pub const ASSISTANT_CONTRIBUTION_FINDINGS: usize = 16;
+/// Most assistants that one task names, and most answers in one comparison.
+pub const ASSISTANT_TASK_RECIPIENTS: usize = 8;
 /// Most rows that one section can list.
 pub const ASSISTANT_COOPERATION_ROWS: u16 = 256;
 const NAME_CHARS: usize = 80;
@@ -175,15 +181,18 @@ pub struct AssistantContributionSpec {
     pub deadline: Timestamp,
 }
 
+fn instructions_valid(brief: &str, criteria: &[String]) -> bool {
+    filled(brief, ASSISTANT_BRIEF_BYTES, true)
+        && criteria.len() <= ASSISTANT_CONTRIBUTION_CRITERIA
+        && criteria
+            .iter()
+            .all(|text| filled(text, CRITERION_BYTES, false))
+        && distinct(criteria)
+}
+
 impl AssistantContributionSpec {
     fn valid(&self, kind: AssistantContributionKind) -> bool {
-        filled(&self.brief, ASSISTANT_BRIEF_BYTES, true)
-            && self.criteria.len() <= ASSISTANT_CONTRIBUTION_CRITERIA
-            && self
-                .criteria
-                .iter()
-                .all(|text| filled(text, CRITERION_BYTES, false))
-            && distinct(&self.criteria)
+        instructions_valid(&self.brief, &self.criteria)
             && self.dependencies.len() <= ASSISTANT_CONTRIBUTION_DEPENDENCIES
             && self
                 .dependencies
@@ -222,6 +231,10 @@ pub struct AssistantCooperationGrant {
     pub max_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_secs: Option<u64>,
+    /// The approved artifacts. A grant always names at least one, so empty
+    /// means that this host does not list them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<AssistantSharedItem>,
     pub expires_at: Timestamp,
     pub revoked: bool,
     pub can_revoke: bool,
@@ -236,6 +249,13 @@ impl AssistantCooperationGrant {
             && label(&self.project)
             && scope_id(&self.plan)
             && label(&self.step)
+            && self.artifacts.len() <= ASSISTANT_CONTRIBUTION_ARTIFACTS
+            && self.artifacts.iter().enumerate().all(|(index, item)| {
+                digest_set(&item.digest)
+                    && !self.artifacts[..index]
+                        .iter()
+                        .any(|other| other.digest == item.digest)
+            })
             && (!self.can_revoke || (writable && !self.revoked))
     }
 }
@@ -507,6 +527,183 @@ pub struct AssistantContributionReceipt {
     pub wall_secs: Option<u64>,
 }
 
+/// What every assistant of a task receives in the same words.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantTask {
+    pub brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<WorkId>,
+    /// Exactly the artifacts that every named grant approves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ContentDigest>,
+}
+
+/// One assistant of a task with its own grant, budget and deadline.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantTaskRecipient {
+    pub grant: String,
+    pub grant_revision: NonZeroU64,
+    pub recipient: AssistantInstanceId,
+    pub max_tokens: NonZeroU64,
+    pub wall_secs: NonZeroU32,
+    pub deadline: Timestamp,
+}
+
+/// What became of one part of an assigned task.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantTaskOutcome {
+    pub recipient: AssistantInstanceId,
+    /// None if no accepted work is recorded for this part. That is not the
+    /// same as failed work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<AssistantContribution>,
+}
+
+/// The task that all compared answers belong to.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantComparedTask {
+    pub issuer: AssistantInstanceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub kind: AssistantContributionKind,
+    pub brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
+}
+
+/// One answer, also if it failed, was cancelled or is not there yet.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantComparisonRow {
+    pub contribution: AssistantContribution,
+    /// One entry for each criterion in the order of the task, exactly if there
+    /// is a verified result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<AssistantCheckOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<AssistantContributionResult>,
+    /// There is a result, but its text did not fit. The receipt shows it.
+    pub omitted: bool,
+    /// Measured use. None if unknown, which is distinct from zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
+}
+
+impl AssistantComparisonRow {
+    fn answered(&self) -> bool {
+        self.output.is_some() || self.omitted
+    }
+
+    fn valid(&self, task: &AssistantComparedTask, checked_at: Timestamp, writable: bool) -> bool {
+        let row = &self.contribution;
+        let expected = if self.answered() {
+            task.criteria.len()
+        } else {
+            0
+        };
+        row.valid(checked_at, writable)
+            && row.issuer == task.issuer
+            && row.group == task.group
+            && row.kind == task.kind
+            && (!self.answered() || row.state == AssistantContributionState::Completed)
+            && self.outcomes.len() == expected
+            && !(self.output.is_some() && self.omitted)
+            && self.output.as_ref().is_none_or(|output| {
+                output.valid()
+                    && output.checks.len() == expected
+                    && task
+                        .criteria
+                        .iter()
+                        .zip(&self.outcomes)
+                        .all(|(criterion, outcome)| {
+                            output.checks.iter().any(|check| {
+                                check.criterion == *criterion && check.outcome == *outcome
+                            })
+                        })
+            })
+    }
+}
+
+/// The answers of several assistants to one task. They are untrusted
+/// statements of their authors. Where they differ stays visible and is never
+/// settled by counting.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantResultComparison {
+    pub task: AssistantComparedTask,
+    pub rows: Vec<AssistantComparisonRow>,
+    /// Unused review grants that share one of these results with an assistant
+    /// other than its author.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critiques: Vec<AssistantCooperationGrant>,
+    /// More answers exist than one comparison holds.
+    pub limited: bool,
+}
+
+impl AssistantResultComparison {
+    fn outcome(&self, index: usize, wanted: AssistantCheckOutcome) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.outcomes.get(index) == Some(&wanted))
+    }
+
+    /// Whether one answer calls this criterion met and another one not met.
+    #[must_use]
+    pub fn disagreement(&self, index: usize) -> bool {
+        self.outcome(index, AssistantCheckOutcome::Met)
+            && self.outcome(index, AssistantCheckOutcome::NotMet)
+    }
+
+    /// Whether some answer leaves this criterion open.
+    #[must_use]
+    pub fn unresolved(&self, index: usize) -> bool {
+        self.outcome(index, AssistantCheckOutcome::Unresolved)
+    }
+
+    /// Answers without a result, for whatever reason.
+    #[must_use]
+    pub fn missing(&self) -> usize {
+        self.rows.iter().filter(|row| !row.answered()).count()
+    }
+
+    fn valid(&self, asked: &str, checked_at: Timestamp, writable: bool) -> bool {
+        (1..=ASSISTANT_TASK_RECIPIENTS).contains(&self.rows.len())
+            && self.task.kind != AssistantContributionKind::VerifyArtifact
+            && instructions_valid(&self.task.brief, &self.task.criteria)
+            && self.rows.iter().enumerate().all(|(index, row)| {
+                row.valid(&self.task, checked_at, writable)
+                    && !self.rows[..index]
+                        .iter()
+                        .any(|other| other.contribution.id == row.contribution.id)
+            })
+            && self.rows.iter().any(|row| row.contribution.id == asked)
+            && self.critiques.len() <= ASSISTANT_COOPERATION_PAGE
+            && self.critiques.iter().enumerate().all(|(index, grant)| {
+                grant.valid(writable)
+                    && grant.kind == AssistantContributionKind::Review
+                    && !grant.revoked
+                    && grant.issuer == self.task.issuer
+                    && self.rows.iter().any(|row| {
+                        row.contribution.recipient != grant.recipient
+                            && row.contribution.result.is_some_and(|result| {
+                                grant.artifacts.iter().any(|item| item.digest == result)
+                            })
+                    })
+                    && !self.critiques[..index]
+                        .iter()
+                        .any(|other| other.id == grant.id)
+            })
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantCooperationChange {
@@ -553,6 +750,17 @@ pub enum AssistantCooperationChange {
         kind: AssistantContributionKind,
         spec: Box<AssistantContributionSpec>,
     },
+    /// The same task for several assistants. It stands for exactly the
+    /// requests of [`Self::requests`], and the host checks each of them.
+    AssignTask {
+        /// Repeating the same task continues only the parts not accepted yet.
+        request_id: String,
+        group: String,
+        #[serde(rename = "contribution_kind")]
+        kind: AssistantContributionKind,
+        recipients: Vec<AssistantTaskRecipient>,
+        task: Box<AssistantTask>,
+    },
     /// Suggest the ready steps of the group's plan. It creates proposals only,
     /// neither a grant nor work.
     ProposeSteps {
@@ -574,6 +782,42 @@ impl AssistantCooperationChange {
         self.valid()
             .then_some(())
             .ok_or(UiaProtocolError::Capabilities)
+    }
+
+    /// The single requests for work that this change consists of, in order.
+    /// Empty for a change that requests no work.
+    #[must_use]
+    pub fn requests(&self) -> Vec<Self> {
+        match self {
+            Self::RequestContribution { .. } => vec![self.clone()],
+            Self::AssignTask {
+                request_id,
+                group,
+                kind,
+                recipients,
+                task,
+            } => recipients
+                .iter()
+                .map(|to| Self::RequestContribution {
+                    request_id: request_id.clone(),
+                    group: group.clone(),
+                    grant: to.grant.clone(),
+                    grant_revision: to.grant_revision,
+                    recipient: to.recipient.clone(),
+                    kind: *kind,
+                    spec: Box::new(AssistantContributionSpec {
+                        brief: task.brief.clone(),
+                        criteria: task.criteria.clone(),
+                        dependencies: task.dependencies.clone(),
+                        artifacts: task.artifacts.clone(),
+                        max_tokens: to.max_tokens,
+                        wall_secs: to.wall_secs,
+                        deadline: to.deadline,
+                    }),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn valid(&self) -> bool {
@@ -598,6 +842,19 @@ impl AssistantCooperationChange {
                 spec,
                 ..
             } => id_valid(request_id) && label(group) && token(grant) && spec.valid(*kind),
+            // The count comes first, because everything else grows with it.
+            Self::AssignTask {
+                kind, recipients, ..
+            } => {
+                (2..=ASSISTANT_TASK_RECIPIENTS).contains(&recipients.len())
+                    && *kind != AssistantContributionKind::VerifyArtifact
+                    && recipients.iter().enumerate().all(|(index, to)| {
+                        !recipients[..index]
+                            .iter()
+                            .any(|other| other.recipient == to.recipient || other.grant == to.grant)
+                    })
+                    && self.requests().iter().all(Self::valid)
+            }
             Self::ProposeSteps {
                 group,
                 plan_revision,
@@ -619,8 +876,11 @@ impl AssistantCooperationChange {
             | Self::ArchiveGroup { expected, .. }
             | Self::RevokeGrant { expected, .. }
             | Self::CancelContribution { expected, .. } => expected.saturating_add(1),
-            // These are answered with a count, not with a revised object.
-            Self::ProposeSteps { .. } | Self::LinkEvidence { .. } => return false,
+            // These are answered with a count or a list, not with one revised
+            // object.
+            Self::ProposeSteps { .. } | Self::LinkEvidence { .. } | Self::AssignTask { .. } => {
+                return false;
+            }
         };
         revision.get() == written || (replay && revision.get() > written)
     }
@@ -705,6 +965,10 @@ pub enum AssistantCooperationAction {
     Receipt {
         contribution: String,
     },
+    /// Every answer to the task of this contribution, next to each other.
+    Compare {
+        contribution: String,
+    },
     /// Suggested plan steps, the open ones first.
     Proposals {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,7 +1025,9 @@ impl AssistantCooperationRequest {
             | A::Contributions { group, offset }
             | A::Proposals { group, offset }
             | A::Evidence { group, offset } => start(*offset) && group.as_deref().is_none_or(label),
-            A::Receipt { contribution } => bound && token(contribution),
+            A::Receipt { contribution } | A::Compare { contribution } => {
+                bound && token(contribution)
+            }
             A::Preview { change } => bound && change.valid(),
             A::Apply { change, review, .. } => bound && change.valid() && token(review),
         };
@@ -783,6 +1049,7 @@ pub struct AssistantSharedItem {
 fn shares(change: &AssistantCooperationChange, shared: &[AssistantSharedItem]) -> bool {
     let approved: &[ContentDigest] = match change {
         AssistantCooperationChange::RequestContribution { spec, .. } => &spec.artifacts,
+        AssistantCooperationChange::AssignTask { task, .. } => &task.artifacts,
         _ => &[],
     };
     shared.len() == approved.len()
@@ -814,6 +1081,9 @@ pub enum AssistantCooperationResult {
     Receipt {
         receipt: Box<AssistantContributionReceipt>,
     },
+    Comparison {
+        comparison: Box<AssistantResultComparison>,
+    },
     Proposals {
         rows: Vec<AssistantStepProposal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -842,6 +1112,12 @@ pub enum AssistantCooperationResult {
     },
     ContributionSaved {
         contribution: AssistantContribution,
+        replay: bool,
+    },
+    TaskAssigned {
+        /// One row for each recipient of the task, in its order.
+        rows: Vec<AssistantTaskOutcome>,
+        /// Every part was accepted before already.
         replay: bool,
     },
     StepsProposed {
@@ -892,6 +1168,7 @@ impl AssistantCooperationReply {
             | R::Grants { .. }
             | R::Contributions { .. }
             | R::Receipt { .. }
+            | R::Comparison { .. }
             | R::Proposals { .. }
             | R::Evidence { .. } => self.snapshot.as_ref().is_some_and(digest_set),
             _ => self.snapshot.is_none(),
@@ -962,6 +1239,9 @@ impl AssistantCooperationReply {
                     && receipt.output.as_ref().is_none_or(|output| {
                         row.state == AssistantContributionState::Completed && output.valid()
                     })
+            }
+            (A::Compare { contribution }, R::Comparison { comparison }) => {
+                comparison.valid(contribution, self.checked_at, self.writable)
             }
             (A::Proposals { group, offset }, R::Proposals { rows, next_offset }) => {
                 page(
@@ -1049,6 +1329,42 @@ impl AssistantCooperationReply {
             (
                 A::Apply {
                     change:
+                        C::AssignTask {
+                            group,
+                            kind,
+                            recipients,
+                            ..
+                        },
+                    review_until,
+                    ..
+                },
+                R::TaskAssigned { rows, replay },
+            ) => {
+                rows.len() == recipients.len()
+                    && rows.iter().any(|row| row.contribution.is_some())
+                    && rows
+                        .iter()
+                        .zip(recipients)
+                        .enumerate()
+                        .all(|(index, (row, asked))| {
+                            row.recipient == asked.recipient
+                                && row.contribution.as_ref().is_none_or(|found| {
+                                    found.valid(self.checked_at, self.writable)
+                                        && found.group.as_ref() == Some(group)
+                                        && found.recipient == asked.recipient
+                                        && found.kind == *kind
+                                        && found.work.is_some()
+                                        && !rows[..index]
+                                            .iter()
+                                            .filter_map(|other| other.contribution.as_ref())
+                                            .any(|other| other.id == found.id)
+                                })
+                        })
+                    && reviewed(*review_until, *replay)
+            }
+            (
+                A::Apply {
+                    change:
                         C::ProposeSteps {
                             group: asked,
                             plan_revision: expected,
@@ -1131,6 +1447,7 @@ mod tests {
                 | R::Grants { .. }
                 | R::Contributions { .. }
                 | R::Receipt { .. }
+                | R::Comparison { .. }
                 | R::Proposals { .. }
                 | R::Evidence { .. }
         )
@@ -1867,6 +2184,394 @@ mod tests {
             reply.checked_at = at(500)?;
             reply.expires_at = at(590)?;
             assert!(reply.validate_for(&request).is_err());
+        }
+        Ok(())
+    }
+
+    fn assign(count: usize) -> TestResult<AssistantCooperationChange> {
+        let recipients = (0..count)
+            .map(|index| {
+                Ok(json!({
+                    "grant": ContentDigest::of(&[u8::try_from(index)?]).to_string(),
+                    "grant_revision": 1, "recipient": format!("member-{index}"),
+                    "max_tokens": 100 + index, "wall_secs": 60, "deadline": at(5000)?,
+                }))
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        Ok(serde_json::from_value(json!({
+            "kind": "assign_task", "request_id": "task-1", "group": "travel",
+            "contribution_kind": "analysis", "recipients": recipients,
+            "task": {
+                "brief": "Compare both routes", "criteria": ["Names the faster route"],
+                "artifacts": [ContentDigest::of(b"route")],
+            },
+        }))?)
+    }
+
+    #[test]
+    fn a_task_is_exactly_one_request_for_each_recipient() -> TestResult {
+        let change = assign(3)?;
+        change.validate()?;
+        let copy: AssistantCooperationChange =
+            serde_json::from_str(&serde_json::to_string(&change)?)?;
+        assert!(copy == change);
+        let parts = change.requests();
+        assert_eq!(parts.len(), 3);
+        for (index, part) in parts.iter().enumerate() {
+            part.validate()?;
+            let expected: AssistantCooperationChange = serde_json::from_value(json!({
+                "kind": "request_contribution", "request_id": "task-1", "group": "travel",
+                "grant": ContentDigest::of(&[u8::try_from(index)?]).to_string(),
+                "grant_revision": 1, "recipient": format!("member-{index}"),
+                "contribution_kind": "analysis",
+                "spec": {
+                    "brief": "Compare both routes", "criteria": ["Names the faster route"],
+                    "artifacts": [ContentDigest::of(b"route")],
+                    "max_tokens": 100 + index, "wall_secs": 60, "deadline": at(5000)?,
+                },
+            }))?;
+            assert!(*part == expected);
+        }
+        let single = ask(AssistantContributionKind::Analysis, vec![])?;
+        assert!(single.requests() == vec![single.clone()]);
+        assert!(create()?.requests().is_empty());
+
+        for count in [0, 1, 9] {
+            assert!(assign(count)?.validate().is_err(), "{count}");
+        }
+        assign(8)?.validate()?;
+        for (pointer, value) in [
+            ("/recipients/1/recipient", json!("member-0")),
+            (
+                "/recipients/1/grant",
+                json!(ContentDigest::of(&[0]).to_string()),
+            ),
+            ("/contribution_kind", json!("verify_artifact")),
+            ("/task/brief", json!(" ")),
+        ] {
+            let mut wrong = json!(assign(2)?);
+            *wrong.pointer_mut(pointer).ok_or("field")? = value;
+            let wrong: AssistantCooperationChange = serde_json::from_value(wrong)?;
+            assert!(wrong.validate().is_err(), "{pointer}");
+        }
+        for pointer in ["", "/task", "/recipients/0"] {
+            let mut injected = json!(assign(2)?);
+            injected.pointer_mut(pointer).ok_or("object")?["owner"] = json!("other");
+            assert!(serde_json::from_value::<AssistantCooperationChange>(injected).is_err());
+        }
+
+        let request = select(AssistantCooperationAction::Preview { change })?;
+        for (content, accepted) in [(b"route", true), (b"other", false)] {
+            let review = AssistantCooperationResult::Review {
+                review: "cd".repeat(32),
+                review_until: at(90)?,
+                shared: vec![AssistantSharedItem {
+                    digest: ContentDigest::of(content),
+                    bytes: Some(5),
+                }],
+                invalidated: 0,
+            };
+            assert_eq!(
+                result(&request, review)?.validate_for(&request).is_ok(),
+                accepted
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_assigned_task_answers_for_each_recipient_in_order() -> TestResult {
+        let request = apply(assign(2)?)?;
+        let row = |index: usize, id: Option<&str>| -> TestResult<AssistantTaskOutcome> {
+            let recipient = AssistantInstanceId::parse(&format!("member-{index}"))?;
+            let found = id
+                .map(|id| -> TestResult<AssistantContribution> {
+                    Ok(AssistantContribution {
+                        id: id.repeat(32),
+                        recipient: recipient.clone(),
+                        ..contribution("admitted")?
+                    })
+                })
+                .transpose()?;
+            Ok(AssistantTaskOutcome {
+                recipient,
+                contribution: found,
+            })
+        };
+        let accepted = |rows: Vec<AssistantTaskOutcome>| -> TestResult<bool> {
+            let answer = AssistantCooperationResult::TaskAssigned {
+                rows,
+                replay: false,
+            };
+            Ok(result(&request, answer)?.validate_for(&request).is_ok())
+        };
+        assert!(accepted(vec![row(0, Some("12"))?, row(1, Some("34"))?])?);
+        let partial = row(1, None)?;
+        assert!(json!(partial).get("contribution").is_none());
+        assert!(accepted(vec![row(0, Some("12"))?, partial])?);
+        assert!(!accepted(vec![row(0, None)?, row(1, None)?])?);
+        assert!(!accepted(vec![row(0, Some("12"))?])?);
+        assert!(!accepted(vec![row(1, Some("34"))?, row(0, Some("12"))?])?);
+        assert!(!accepted(vec![row(0, Some("12"))?, row(1, Some("12"))?])?);
+        let refused: [fn(&mut AssistantContribution); 4] = [
+            |found| found.work = None,
+            |found| found.group = Some("other".into()),
+            |found| found.kind = AssistantContributionKind::Review,
+            |found| std::mem::swap(&mut found.recipient, &mut found.issuer),
+        ];
+        for wrong in refused {
+            let mut first = row(0, Some("12"))?;
+            wrong(first.contribution.as_mut().ok_or("contribution")?);
+            assert!(!accepted(vec![first, row(1, None)?])?);
+        }
+        // One finished request is no answer to a task.
+        let other = AssistantCooperationResult::ContributionSaved {
+            contribution: contribution("admitted")?,
+            replay: false,
+        };
+        assert!(result(&request, other)?.validate_for(&request).is_err());
+        Ok(())
+    }
+
+    /// The answer of `member` to one criterion. None if it has no result.
+    fn answer(member: usize, outcome: Option<&str>) -> TestResult<AssistantComparisonRow> {
+        let state = if outcome.is_some() {
+            "completed"
+        } else {
+            "failed"
+        };
+        let mut found = contribution(state)?;
+        found.id = ContentDigest::of(format!("answer-{member}").as_bytes()).to_string();
+        found.recipient = AssistantInstanceId::parse(&format!("member-{member}"))?;
+        found.result = outcome.map(|_| ContentDigest::of(format!("result-{member}").as_bytes()));
+        let output = outcome.map(|outcome| {
+            json!({
+                "findings": ["The coast is faster"],
+                "checks": [{"criterion": "Names the faster route", "outcome": outcome}],
+            })
+        });
+        Ok(AssistantComparisonRow {
+            contribution: found,
+            outcomes: outcome
+                .map(|outcome| serde_json::from_value(json!(outcome)))
+                .transpose()?
+                .into_iter()
+                .collect(),
+            output: output.map(serde_json::from_value).transpose()?,
+            omitted: false,
+            tokens: None,
+            wall_secs: Some(0),
+        })
+    }
+
+    fn comparison(outcomes: &[Option<&str>]) -> TestResult<AssistantResultComparison> {
+        Ok(AssistantResultComparison {
+            task: AssistantComparedTask {
+                issuer: AssistantInstanceId::parse("one")?,
+                group: Some("travel".into()),
+                kind: AssistantContributionKind::Analysis,
+                brief: "Compare both routes".into(),
+                criteria: vec!["Names the faster route".into()],
+            },
+            rows: outcomes
+                .iter()
+                .enumerate()
+                .map(|(member, outcome)| answer(member, *outcome))
+                .collect::<TestResult<_>>()?,
+            critiques: vec![],
+            limited: false,
+        })
+    }
+
+    fn critique(recipient: &str, shares: usize) -> TestResult<AssistantCooperationGrant> {
+        Ok(serde_json::from_value(json!({
+            "id": "ef".repeat(32), "revision": 1, "team": "travel", "group": "travel",
+            "issuer": "one", "recipient": recipient, "kind": "review", "project": "trip",
+            "plan": "p-1", "plan_revision": 4, "step": "routes",
+            "artifacts": [{"digest": ContentDigest::of(format!("result-{shares}").as_bytes())}],
+            "expires_at": at(5000)?, "revoked": false, "can_revoke": true,
+        }))?)
+    }
+
+    #[test]
+    fn a_comparison_keeps_every_answer_and_its_statements() -> TestResult {
+        let base = comparison(&[Some("met"), None])?;
+        let request = select(AssistantCooperationAction::Compare {
+            contribution: base.rows[1].contribution.id.clone(),
+        })?;
+        assert!(!request.action.writes());
+        let reply = |comparison: AssistantResultComparison| {
+            result(
+                &request,
+                AssistantCooperationResult::Comparison {
+                    comparison: Box::new(comparison),
+                },
+            )
+        };
+        let shown = reply(base.clone())?;
+        shown.validate_for(&request)?;
+        let copy: AssistantCooperationReply =
+            serde_json::from_str(&serde_json::to_string(&shown)?)?;
+        assert!(copy == shown);
+        // Unknown use is absent, and measured zero stays zero.
+        let wire = json!(shown);
+        let row = &wire["result"]["comparison"]["rows"][0];
+        assert!(row.get("tokens").is_none());
+        assert_eq!(row["wall_secs"], json!(0));
+        for pointer in ["", "/task", "/rows/0"] {
+            let mut injected = json!(base);
+            injected.pointer_mut(pointer).ok_or("object")?["transcript"] = json!("text");
+            assert!(serde_json::from_value::<AssistantResultComparison>(injected).is_err());
+        }
+        let mut unbound = shown;
+        unbound.snapshot = None;
+        assert!(unbound.validate_for(&request).is_err());
+        let mut unbound = request.clone();
+        unbound.sharing_revision = None;
+        assert!(unbound.validate().is_err());
+
+        let accepted = |change: &dyn Fn(&mut AssistantResultComparison) -> TestResult|
+         -> TestResult<bool> {
+            let mut changed = base.clone();
+            change(&mut changed)?;
+            Ok(reply(changed)?.validate_for(&request).is_ok())
+        };
+        assert!(accepted(&|row| {
+            row.rows[0].output = None;
+            row.rows[0].omitted = true;
+            Ok(())
+        })?);
+        assert!(accepted(&|row| {
+            row.critiques = vec![critique("member-1", 0)?];
+            Ok(())
+        })?);
+        // Without criteria a result has no outcome and still counts.
+        let mut plain = base.clone();
+        plain.task.criteria.clear();
+        plain.rows[0].outcomes.clear();
+        plain.rows[0].output.as_mut().ok_or("output")?.checks.clear();
+        assert_eq!(plain.missing(), 1);
+        reply(plain)?.validate_for(&request)?;
+
+        let refused: [&dyn Fn(&mut AssistantResultComparison) -> TestResult; 14] = [
+            &|row| {
+                row.rows.pop();
+                Ok(())
+            },
+            &|row| {
+                row.rows.clear();
+                Ok(())
+            },
+            &|row| {
+                row.rows = comparison(&[Some("met"); 9])?.rows;
+                Ok(())
+            },
+            &|row| {
+                row.rows[0] = row.rows[1].clone();
+                Ok(())
+            },
+            &|row| {
+                row.rows[1].output = row.rows[0].output.clone();
+                row.rows[1].outcomes = row.rows[0].outcomes.clone();
+                Ok(())
+            },
+            &|row| {
+                row.rows[0].omitted = true;
+                Ok(())
+            },
+            &|row| {
+                row.rows[0].output = None;
+                Ok(())
+            },
+            &|row| {
+                row.rows[0].outcomes = vec![AssistantCheckOutcome::NotMet];
+                Ok(())
+            },
+            &|row| {
+                row.rows[0].outcomes.clear();
+                Ok(())
+            },
+            &|row| {
+                row.rows[0].contribution.group = None;
+                Ok(())
+            },
+            &|row| {
+                row.task.kind = AssistantContributionKind::VerifyArtifact;
+                for answer in &mut row.rows {
+                    answer.contribution.kind = AssistantContributionKind::VerifyArtifact;
+                }
+                Ok(())
+            },
+            // Its own author cannot be the critic of a result.
+            &|row| {
+                row.critiques = vec![critique("member-0", 0)?];
+                Ok(())
+            },
+            &|row| {
+                row.critiques = vec![critique("member-1", 7)?];
+                Ok(())
+            },
+            &|row| {
+                row.critiques = vec![critique("member-1", 0)?, critique("member-1", 0)?];
+                Ok(())
+            },
+        ];
+        for (index, change) in refused.into_iter().enumerate() {
+            assert!(!accepted(change)?, "{index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_met_against_not_met_is_a_disagreement() -> TestResult {
+        let (met, not_met, open) = (Some("met"), Some("not_met"), Some("unresolved"));
+        for (outcomes, disagreement, unresolved, missing) in [
+            (vec![met, not_met], true, false, 0),
+            (vec![met, open], false, true, 0),
+            (vec![not_met, open, met], true, true, 0),
+            (vec![met, met], false, false, 0),
+            (vec![met, None, None], false, false, 2),
+            // Seven against one is no majority.
+            (
+                vec![met, met, met, met, met, met, met, not_met],
+                true,
+                false,
+                0,
+            ),
+        ] {
+            let found = comparison(&outcomes)?;
+            assert_eq!(found.disagreement(0), disagreement);
+            assert_eq!(found.unresolved(0), unresolved);
+            assert_eq!(found.missing(), missing);
+            assert!(!found.disagreement(1) && !found.unresolved(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_names_its_artifacts_only_if_the_host_does() -> TestResult {
+        let named = critique("two", 0)?;
+        assert!(named.valid(true));
+        let mut older = json!(named);
+        older
+            .as_object_mut()
+            .ok_or("grant")?
+            .remove("artifacts")
+            .ok_or("artifacts")?;
+        let older: AssistantCooperationGrant = serde_json::from_value(older)?;
+        assert!(older.artifacts.is_empty() && older.valid(true));
+        assert!(json!(older).get("artifacts").is_none());
+        let item = |content: &[u8]| AssistantSharedItem {
+            digest: ContentDigest::of(content),
+            bytes: None,
+        };
+        for artifacts in [
+            vec![item(b"route"), item(b"route")],
+            (0..9_u8).map(|index| item(&[index])).collect(),
+        ] {
+            let mut wrong = named.clone();
+            wrong.artifacts = artifacts;
+            assert!(!wrong.valid(true));
         }
         Ok(())
     }

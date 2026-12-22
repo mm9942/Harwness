@@ -87,8 +87,10 @@ pub(crate) enum Outlook {
     Ready,
     /// No single message of the assistant is meant.
     Unclear,
-    /// This device may not change the contact rules, or they are unreadable.
+    /// This device may not change the contact rules.
     Unavailable,
+    /// The check failed, for example on a lock. The change may still follow.
+    Unknown,
 }
 
 pub(crate) struct Signal {
@@ -171,13 +173,14 @@ impl Signal {
     ) -> Outlook {
         visit(home, admission, handle, |visit, directory| {
             let store = storage::read::<Outbox>(directory, &visit.record.instance)?;
-            Ok(if visit.may_reduce(&store)? {
-                self.judge(&store)
-            } else {
-                Outlook::Unavailable
-            })
+            match visit.may_reduce(&store) {
+                Ok(true) => Ok(self.judge(&store)),
+                // The release is read-only, missing or no longer matches.
+                Ok(false) | Err(HostError::Revoked) => Ok(Outlook::Unavailable),
+                Err(error) => Err(error),
+            }
         })
-        .unwrap_or(Outlook::Unavailable)
+        .unwrap_or(Outlook::Unknown)
     }
 
     /// The caller already committed the reply. This is the only attempt,

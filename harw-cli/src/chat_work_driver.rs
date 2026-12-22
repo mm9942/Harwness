@@ -46,26 +46,20 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
     if let Err(error) = std::thread::Builder::new()
         .name("harw-workdriver-recovery".to_owned())
         .spawn(move || {
-            let result = work_ledger(
-                &recover_home,
-                &recover_profile,
-                &recover_cwd,
-                false,
-                false,
-            )
-            .and_then(|jobs| {
-                recover_ready(&jobs, &recover_cwd, |id| {
-                    launch(
-                        &jobs,
-                        &recover_home,
-                        &recover_profile,
-                        &recover_cwd,
-                        id,
-                        false,
-                    )
-                })
-                .map_err(|error| withhold_part(&jobs, error))
-            });
+            let result = work_ledger(&recover_home, &recover_profile, &recover_cwd, false, false)
+                .and_then(|jobs| {
+                    recover_ready(&jobs, &recover_cwd, |id| {
+                        launch(
+                            &jobs,
+                            &recover_home,
+                            &recover_profile,
+                            &recover_cwd,
+                            id,
+                            false,
+                        )
+                    })
+                    .map_err(|error| withhold_part(&jobs, error))
+                });
             if let Err(error) = result {
                 tracing::warn!(%error, "could not recover local WorkDriver launches");
             }
@@ -110,8 +104,8 @@ fn work_ledger(
     part_ledger(home, profile, cwd, create).ok_or_else(|| PART_UNAVAILABLE.to_owned())
 }
 
-// Resolves the part like the chat does (`chat::ChatInputs`). The part belongs
-// to the assistant, so another one in the configuration means another ledger.
+// Resolves the part like the chat does. The part belongs to the assistant, so
+// another one in the configuration means another ledger.
 fn part_ledger(home: &Path, profile: &str, cwd: &Path, create: bool) -> Option<JobStore> {
     if harw_home::active_profile_name(home) != profile {
         return None;
@@ -136,11 +130,7 @@ fn part_ledger(home: &Path, profile: &str, cwd: &Path, create: bool) -> Option<J
         harw_runtime::prepare_project_home(context).ok()?;
     }
     let jobs = JobStore::new(&harw_runtime::job_store_root(context)?);
-    matches!(
-        ledger_memory(home, cwd, &jobs),
-        Ok(LedgerMemory::Part(_))
-    )
-    .then_some(jobs)
+    matches!(ledger_memory(home, cwd, &jobs), Ok(LedgerMemory::Part(_))).then_some(jobs)
 }
 
 /// The private goal store of work from one chat message. A goal store holds one
@@ -2099,33 +2089,145 @@ mod tests {
     }
 
     #[test]
-    fn the_driver_refuses_an_isolated_project_and_creates_no_ledger() -> TestResult {
+    fn ordinary_work_of_an_isolated_project_uses_only_the_part_of_its_chat() -> TestResult {
         use crate::runtime_entry::memory_fixture::{World, tree};
-        use harw_tui::WorkDriverLaunchPhase;
+        use harw_tui::WorkDriverLaunchPhase::{Launch, Prepare};
 
         let world = World::new()?;
         let garden = world.isolated("garden")?;
         let shop = world.folder("shop")?;
+        world.sessions()?;
         let before = (tree(&world.home)?, tree(&garden)?);
         let work = WorkId::from_str(format!(
             "work-driver-{}",
             ContentDigest::of(b"isolated project work")
         ));
-        for personal in [false, true] {
-            let launcher =
-                super::scoped_launcher(&world.home, "default".to_owned(), &garden, personal);
-            for phase in [WorkDriverLaunchPhase::Prepare, WorkDriverLaunchPhase::Launch] {
-                let error = some_or(launcher(&work, phase).err(), "launcher refusal")?;
-                assert!(error.starts_with("Der lokale Work-Driver ist"), "{error}");
-            }
+        let launcher = |personal| {
+            super::scoped_launcher(&world.home, "default".to_owned(), &garden, personal)
+        };
+        for phase in [Prepare, Launch] {
+            let error = some_or(launcher(true)(&work, phase).err(), "personal refusal")?;
+            assert!(error.starts_with("Der lokale Work-Driver ist"), "{error}");
         }
-        // `run_detached` öffnet sein Ledger auf demselben Weg.
-        assert!(super::profile_ledger(&world.home, "default", &garden).is_err());
+        // Without a preparation there is no part to start from.
+        let error = some_or(launcher(false)(&work, Launch).err(), "unprepared launch")?;
+        assert_eq!(error, super::PART_UNAVAILABLE);
+        assert!(super::work_ledger(&world.home, "other", &garden, false, true).is_err());
         assert_eq!((tree(&world.home)?, tree(&garden)?), before);
 
-        let jobs = super::profile_ledger(&world.home, "default", &shop)
+        launcher(false)(&work, Prepare).map_err(TestError::Unexpected)?;
+        let binding = format!("{}/{work}.json", super::LAUNCHES);
+        assert!(!world.profile_dir().join("jobs").join(&binding).exists());
+        let chat = world.memory(&garden)?;
+        let layout = some_or(chat.context().memory.part_layout(), "part of the chat")?;
+        assert!(layout.state_file.is_file());
+        assert!(layout.root.join("jobs").join(&binding).is_file());
+        let jobs = super::work_ledger(&world.home, "default", &garden, false, false)
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(jobs.root(), layout.root.join("jobs"));
+        let part = some_or(
+            layout.root.file_name().and_then(|name| name.to_str()),
+            "part name",
+        )?;
+        let error = some_or(launcher(false)(&work, Launch).err(), "launch without a job")?;
+        assert!(!error.contains(part), "{error}");
+        assert_eq!(tree(&garden)?, before.1);
+
+        let jobs = super::work_ledger(&world.home, "default", &shop, false, true)
             .map_err(TestError::Unexpected)?;
         assert_eq!(jobs.root(), world.profile_dir().join("jobs"));
+        assert!(!jobs.root().join(&binding).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn serve_claims_a_wrapped_run_by_the_rules_of_the_contained_one() -> TestResult {
+        use harw_ops::memory_job::{ReleasedSourceRef, wrap_released_source};
+
+        let temp = tempfile::tempdir().map_err(ctx("fixture profile"))?;
+        let root = temp.path().canonicalize().map_err(ctx("profile"))?;
+        let other = root.join("other");
+        std::fs::create_dir(&other).map_err(ctx("other workspace"))?;
+        let jobs = JobStore::new(&root);
+        let project =
+            |digit: &str| harw_memory::ProjectId::parse(&digit.repeat(32)).map_err(ctx("project"));
+        let source = ReleasedSourceRef {
+            project: project("a")?,
+            part: harw_memory::PartId::parse(&"b".repeat(64)).map_err(ctx("part"))?,
+            epoch: 1,
+        };
+        let proposal = |name: &str| {
+            WorkId::from_str(format!(
+                "work-driver-{}",
+                ContentDigest::of(name.as_bytes())
+            ))
+        };
+        let admit = |id: &WorkId, input: serde_json::Value| -> TestResult {
+            let now = Timestamp::now();
+            let mut job = Job::new(
+                id.clone(),
+                JobKind::Custom(harw_ops::work_driver::WORK_DRIVER_JOB_KIND.to_owned()),
+                Budget::unbounded(),
+                RetryPolicy {
+                    max_attempts: 1,
+                    base_delay: SignedDuration::from_secs(1),
+                    factor: 1.0,
+                    max_delay: SignedDuration::from_secs(1),
+                    jitter: 0.0,
+                },
+                now,
+            );
+            job.mark_ready(now).map_err(ctx("ready"))?;
+            let run = StoredJob {
+                job,
+                scope: JobScope::new(
+                    harw_types::TenantId::from_str("tui"),
+                    harw_types::WorkspaceId::from_str("project"),
+                    ApprovalActor::Operator {
+                        id: "operator".to_owned(),
+                    },
+                ),
+                input,
+                submitted_at: now,
+                not_before: now,
+                lease: None,
+                lease_epoch: 0,
+                completion: None,
+                cancellation: None,
+                revision: 0,
+                trace: None,
+            };
+            let wrapped = wrap_released_source(run, project("c")?, vec![source.clone()])
+                .map_err(ctx("wrap"))?;
+            jobs.admit(&wrapped).map_err(ctx("admit"))
+        };
+        let served = |id: &WorkId, cwd: &Path| super::serve_can_claim(&jobs, Some(cwd), id);
+
+        let direct = WorkId::from_str("direct-run");
+        admit(&direct, serde_json::json!({"goal_id": "g-1"}))?;
+        assert!(served(&direct, &root));
+
+        let pinned = proposal("pinned");
+        prepare(&jobs, &root, &pinned, false).map_err(TestError::Unexpected)?;
+        let pin = jobs
+            .work_driver_launch_digest(&pinned)
+            .map_err(ctx("launch digest"))?;
+        admit(
+            &pinned,
+            serde_json::json!({"goal_id": "g-1", "admitted_launch_digest": pin}),
+        )?;
+        assert!(served(&pinned, &root));
+        assert!(!served(&pinned, &other));
+        assert!(!super::serve_can_claim(&jobs, None, &pinned));
+
+        // A prepared launch must name its pin, and a proposal its preparation.
+        let unpinned = proposal("unpinned");
+        prepare(&jobs, &root, &unpinned, false).map_err(TestError::Unexpected)?;
+        admit(&unpinned, serde_json::json!({"goal_id": "g-1"}))?;
+        assert!(!served(&unpinned, &root));
+        let unprepared = proposal("unprepared");
+        admit(&unprepared, serde_json::json!({"goal_id": "g-1"}))?;
+        assert!(!served(&unprepared, &root));
         Ok(())
     }
 }

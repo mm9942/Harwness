@@ -8,6 +8,8 @@ mod claude_local;
 mod codex_local;
 mod core;
 mod device;
+#[cfg(feature = "local-host")]
+mod device_memory;
 mod device_tools;
 pub mod diagnostics;
 mod dod;
@@ -219,6 +221,13 @@ pub use device::{
     DeviceError, DeviceLimits, FileAccess, SafEntry, SafRoot, ShellExecutor, ShellOutput,
     ShellRequest, check_shell_request, device_limits, normalize_device_path,
 };
+#[cfg(feature = "local-host")]
+pub use device_memory::{
+    DeviceMemoryStore, MobileDeviceMemoryApproval, MobileDeviceMemoryDestination,
+    MobileDeviceMemoryError, MobileDeviceMemoryRow, MobileDeviceMemorySelector,
+    MobileDeviceMemorySpace, MobileDeviceMemoryTurn, MobileDeviceMemoryTurnState,
+    MobileDeviceMemoryUse,
+};
 pub use device_tools::{device_tools_enabled, set_device_tools_enabled};
 pub use dod::{
     MobileDodAnswer, MobileDodAnswerReceipt, MobileDodAnswerRequest, MobileDodCursor,
@@ -238,7 +247,8 @@ pub use fleet_hub_custody::{
 };
 #[cfg(all(unix, feature = "fleet-hub-publisher"))]
 pub use fleet_hub_publisher::{
-    AndroidFleetPublisherError, BoundAndroidFleetPublisher, MobileFleetHubCandidate,
+    AndroidFleetPublisherError, BoundAndroidFleetPublisher, MobileFleetHubAddress,
+    MobileFleetHubAddressKey, MobileFleetHubAddressPhase, MobileFleetHubCandidate,
     MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
     MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts,
     MobileFleetHubStart, MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetLocalIdentityError,

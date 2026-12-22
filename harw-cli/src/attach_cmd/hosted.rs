@@ -35,7 +35,10 @@ pub(crate) mod personal;
 mod receipts;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod rollover;
-#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "onion-internal-probe", feature = "onion-fleet")
+))]
 pub(crate) use rollover::FileCheckpointOwner;
 #[cfg(all(test, target_os = "linux", feature = "onion"))]
 pub(crate) use rollover::FixtureCheckpoint;

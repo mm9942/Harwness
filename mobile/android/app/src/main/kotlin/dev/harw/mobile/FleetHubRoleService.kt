@@ -200,6 +200,12 @@ internal object FleetRoleSession {
         null
     }
 
+    fun prepareAddressChange() = action { owner -> owner.prepareAddressChange(); null }
+
+    fun commitAddressChange(id: String) = action { owner -> owner.commitAddressChange(id); null }
+
+    fun abortAddressChange(id: String) = action { owner -> owner.abortAddressChange(id); null }
+
     private fun action(work: suspend (MobileFleetHubOwner) -> MobileFleetHubReview?) {
         val running = mounted ?: return
         if (!active(running.ticket) || mutable.value.busy) return

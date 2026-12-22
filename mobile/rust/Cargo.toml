@@ -52,6 +52,7 @@ local-host = [
     "dep:harw-local-host", "dep:harw-provider-http", "dep:harw-core", "dep:harw-llama",
     "dep:harw-extension-api", "dep:harw-media", "dep:harw-model-catalog", "dep:reqwest",
     "dep:crc32fast", "dep:flate2", "reqwest/multipart",
+    "dep:harw-memory", "dep:harw-secrets", "dep:secrecy_08",
 ]
 # On-device inference: builds llama.cpp (C/C++ via cmake and bindgen/libclang) into the
 # library. Off for host-side checks and tests of `local-host`; the APK build enables it
@@ -79,6 +80,7 @@ harw-infra-client = { path = "../../harw-infra-client", optional = true }
 harw-llama = { path = "../../harw-llama", optional = true }
 harw-local-host = { path = "../../harw-local-host", optional = true }
 harw-media = { path = "../../harw-media", optional = true }
+harw-memory = { path = "../../harw-memory", optional = true }
 harw-model-catalog = { path = "../../harw-model-catalog", optional = true }
 harw-mobile-core = { path = "../../harw-mobile-core" }
 harw-node-listener = { path = "../../harw-node-listener", optional = true }
@@ -88,6 +90,7 @@ harw-onion = { path = "../../harw-onion" }
 harw-vpn = { path = "../../harw-vpn", features = ["embedded-arti"], optional = true }
 harw-protocol = { path = "../../harw-protocol" }
 harw-provider-http = { path = "../../harw-provider-http", optional = true }
+harw-secrets = { path = "../../harw-secrets", optional = true }
 harw-session-remote = { path = "../../harw-session-remote" }
 harw-tailscale = { path = "../../harw-tailscale", optional = true }
 harw-types = { path = "../../harw-types" }
@@ -99,6 +102,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rqrr = { version = "0.11", default-features = false }
 rustix = { version = "1.1.4", features = ["fs", "process"], optional = true }
 secrecy = "0.10.3"
+secrecy_08 = { package = "secrecy", version = "0.8", optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tempfile = "3.27.0"

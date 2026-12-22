@@ -466,7 +466,7 @@ impl HostConnection {
         patch: &SessionLimitsPatch,
     ) -> Result<CommandRunResult, Stop> {
         let slot = self.admitted_slot(id, Need::Control)?;
-        self.check_open(&slot.lock()?)?;
+        self.check_open(&*slot.lock()?)?;
         let view = self.known_limits(id, &slot).await?;
         let wanted = patch.apply(SessionLimits::default());
         if let Some(text) = above_ceiling(&wanted, &view) {
@@ -604,7 +604,7 @@ impl HostConnection {
             tracing::debug!(%error, session = %slot.id.as_str(), "session host: no limits view");
             None
         });
-        let data = limits_data(&slot.lock()?, limits.as_ref(), view.as_ref());
+        let data = limits_data(&*slot.lock()?, limits.as_ref(), view.as_ref());
         let mut text = limits_text(limits.as_ref(), view.as_ref());
         if effect == CommandEffect::Staged {
             text.insert_str(0, "Gilt ab der nächsten Nachricht.\n");

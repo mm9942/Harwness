@@ -15,9 +15,10 @@ fn body(outlook: ContactOutlook) -> &'static str {
     match outlook {
         ContactOutlook::Ready => {
             "The owner's message asks for less contact that the assistant starts. Nothing is \
-             stored yet and nothing is confirmed. The change can only follow after this reply, \
-             and its result is shown under the contact rules. Acknowledge the request briefly \
-             and do not say that the change is done."
+             stored yet and nothing is confirmed. The change can only follow after this reply. \
+             It may also not happen, for example because the message carries a restriction. \
+             The contact rules show what really applies. Acknowledge the request briefly and do \
+             not say that the change is done or certain."
         }
         ContactOutlook::Unclear => {
             "The owner's message asks for less contact that the assistant starts, but it is \
@@ -27,6 +28,11 @@ fn body(outlook: ContactOutlook) -> &'static str {
         ContactOutlook::Unavailable => {
             "The owner's message asks for less contact that the assistant starts. Nothing is \
              changed from this chat. Say so and refer to the contact rules or to the server."
+        }
+        ContactOutlook::Unknown => {
+            "The owner's message asks for less contact that the assistant starts. It is not \
+             known whether anything changes from this chat. Say so, claim neither a change nor \
+             a refusal, and refer to the contact rules or to the server."
         }
     }
 }

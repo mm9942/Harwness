@@ -254,6 +254,7 @@ impl Confirmation {
             (Some(approval), Some(until)) => Action::Apply {
                 change,
                 about: None,
+                form: None,
                 approval,
                 until,
                 review: self.review,
@@ -1272,7 +1273,15 @@ impl Context<'_> {
         .into()
     }
 
-    fn confirm(&self, change: &Change, about: String, approval: String, until: Timestamp) -> Page {
+    fn confirm(
+        &self,
+        change: &Change,
+        about: String,
+        form: Option<Box<Form>>,
+        approval: String,
+        until: Timestamp,
+    ) -> Page {
+        let back = self.back(change, form.as_deref());
         let exact = self.whole(change, &about);
         let mut commands = vec![format!(
             "{} --confirm {approval} --until {until}",
@@ -1292,29 +1301,45 @@ impl Context<'_> {
             command: Command::Domain(Domain::Topics(Action::Apply {
                 change: Box::new(change.clone()),
                 about: Some(about),
+                form,
                 approval,
                 until,
                 review: self.review.to_owned(),
             })),
             confirmation: Some(exact.clone()),
         };
+        let mut options = vec![apply];
+        options.extend(back);
         Page {
             text: vec![exact],
-            options: vec![apply, self.back(change)],
+            options,
             commands,
         }
     }
 
-    /// A topic that was never saved cannot be opened.
-    fn back(&self, change: &Change) -> OptionRow {
-        if change.expected == 0 {
-            self.to_list()
-        } else {
-            self.to_topic(&change.id)
+    /// A draft stays reachable, and the row that drops it says so. A topic
+    /// that was never saved cannot be opened.
+    fn back(&self, change: &Change, form: Option<&Form>) -> Vec<OptionRow> {
+        let topic = (change.expected > 0).then_some(change.id.as_str());
+        match (form, topic) {
+            (Some(form), topic) => vec![self.to_draft(form), self.discard(topic)],
+            (None, Some(id)) => vec![self.to_topic(id)],
+            (None, None) => vec![self.to_list()],
         }
     }
 
-    fn saved(&self, change: &Change, about: Option<&str>, result: &Outcome) -> Option<Page> {
+    fn to_draft(&self, form: &Form) -> OptionRow {
+        let label = self.text("uia_topics.to_draft", "Back to the draft");
+        self.draft(label.into(), form.clone(), false)
+    }
+
+    fn saved(
+        &self,
+        change: &Change,
+        about: Option<&str>,
+        form: Option<&Form>,
+        result: &Outcome,
+    ) -> Option<Page> {
         let mut page = Page::default();
         match result {
             Outcome::Applied {
@@ -1350,7 +1375,7 @@ impl Context<'_> {
             }
             Outcome::Conflict {
                 current_revision, ..
-            } => return Some(self.conflict(&change.id, *current_revision)),
+            } => return Some(self.conflict(&change.id, *current_revision, form)),
             Outcome::Protected { .. } => {
                 page.text.push(
                     self.text(
@@ -1359,7 +1384,10 @@ impl Context<'_> {
                     )
                     .into(),
                 );
-                page.options.push(self.back(change));
+                page.options.extend(self.back(change, form));
+                if form.is_some() {
+                    return Some(page);
+                }
             }
             _ => return None,
         }
@@ -1367,7 +1395,9 @@ impl Context<'_> {
         Some(page)
     }
 
-    fn conflict(&self, id: &str, current: Option<u64>) -> Page {
+    /// A kept draft still names its old revision, so it can be read but no
+    /// longer saved over the newer topic.
+    fn conflict(&self, id: &str, current: Option<u64>, form: Option<&Form>) -> Page {
         let mut page = Page::default();
         match current {
             Some(revision) => {
@@ -1376,7 +1406,9 @@ impl Context<'_> {
                     "Nothing was saved. The topic is at revision {revision} now.",
                     &[("revision", &revision.to_string())],
                 ));
-                page.options.push(self.to_topic(id));
+                if form.is_none() {
+                    page.options.push(self.to_topic(id));
+                }
                 page.commands
                     .push(format!("topics show --id {}", quoted(id)));
             }
@@ -1388,7 +1420,12 @@ impl Context<'_> {
                 .into(),
             ),
         }
-        page.options.push(self.to_list());
+        match form {
+            Some(form) => page
+                .options
+                .extend([self.to_draft(form), self.discard(current.map(|_| id))]),
+            None => page.options.push(self.to_list()),
+        }
         page
     }
 
@@ -1806,7 +1843,7 @@ impl Chat {
                         }
                     };
                     return self
-                        .topics_preview(change.clone(), Some(about), &review)
+                        .topics_preview(change.clone(), Some(about), Some(form), &review)
                         .await;
                 }
                 let page = context.form(&form, change.is_some());
@@ -1817,15 +1854,17 @@ impl Chat {
                 change,
                 about,
                 review,
-            } => self.topics_preview(*change, about, &review).await,
+            } => self.topics_preview(*change, about, None, &review).await,
             Action::Apply {
                 change,
                 about,
+                form,
                 approval,
                 until,
                 review,
             } => {
-                self.topics_apply(&change, about.as_deref(), approval, until, &review)
+                let shown = (about.as_deref(), form.as_deref());
+                self.topics_apply(&change, shown, approval, until, &review)
                     .await
             }
             Action::Checks {
@@ -2055,6 +2094,7 @@ impl Chat {
         &mut self,
         change: Change,
         about: Option<String>,
+        form: Option<Box<Form>>,
         review: &str,
     ) -> Result<Report, String> {
         let sharing = self.topics_reviewed(TOPICS, review)?;
@@ -2076,7 +2116,11 @@ impl Chat {
                 };
                 let context = self.topics_context(&review, reply.writable);
                 if topic.row.revision != change.expected {
-                    let page = context.conflict(&change.id, Some(topic.row.revision));
+                    let page = context.conflict(
+                        &change.id,
+                        Some(topic.row.revision),
+                        form.as_deref(),
+                    );
                     return self.topics_page(envelope(&reply, &review), page, Some(until));
                 }
                 if !reply.writable {
@@ -2103,8 +2147,10 @@ impl Chat {
             Outcome::Review {
                 review: approval,
                 review_until,
-            } => context.confirm(&change, about, approval.clone(), *review_until),
-            result => context.saved(&change, None, result).ok_or(UNAVAILABLE)?,
+            } => context.confirm(&change, about, form, approval.clone(), *review_until),
+            result => context
+                .saved(&change, None, form.as_deref(), result)
+                .ok_or(UNAVAILABLE)?,
         };
         self.topics_page(envelope(&reply, &review), page, Some(until))
     }
@@ -2112,7 +2158,7 @@ impl Chat {
     async fn topics_apply(
         &mut self,
         change: &Change,
-        about: Option<&str>,
+        (about, form): (Option<&str>, Option<&Form>),
         approval: String,
         review_until: Timestamp,
         review: &str,
@@ -2134,7 +2180,7 @@ impl Chat {
         };
         let page = self
             .topics_context(&review, reply.writable)
-            .saved(change, about, &reply.result)
+            .saved(change, about, form, &reply.result)
             .ok_or(lost)?;
         self.topics_page(envelope(&reply, &review), page, Some(until))
             .map_err(|_| lost.into())
@@ -2484,7 +2530,7 @@ mod tests {
         let context = context(true);
         let about = context.about(&change, &form.name, &form.original);
         let until = Timestamp::from_second(5_000)?;
-        let page = context.confirm(&change, about, "approval".into(), until);
+        let page = context.confirm(&change, about, None, "approval".into(), until);
         let row = page.options.first().ok_or("no option")?;
         let exact = row.confirmation.as_deref().ok_or("no confirmation")?;
         assert!(exact.contains("Removes these hypotheses from the topic:\n  1. South is faster"));
@@ -2503,6 +2549,53 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_change_leads_back_to_its_draft() -> TestResult {
+        let form = Form::Topic(TopicForm::edit(&topic("active")?));
+        let change = change(&form)?.ok_or("complete")?;
+        let context = context(true);
+        let until = Timestamp::from_second(5_000)?;
+        let kept = Some(Box::new(form.clone()));
+        let confirm = context.confirm(&change, String::new(), kept, "approval".into(), until);
+        let mut pages = vec![confirm];
+        for refused in [
+            Outcome::Protected {
+                id: "topic-1".into(),
+            },
+            Outcome::Conflict {
+                id: "topic-1".into(),
+                current_revision: Some(5),
+            },
+            Outcome::Conflict {
+                id: "topic-1".into(),
+                current_revision: None,
+            },
+        ] {
+            let page = context.saved(&change, None, Some(&form), &refused);
+            pages.push(page.ok_or("no page")?);
+        }
+        for page in pages {
+            let drafts = page.options.iter().filter(|row| {
+                matches!(
+                    &row.command,
+                    Command::Domain(Domain::Topics(Action::Form { form, check: false, .. }))
+                        if matches!(&**form, Form::Topic(form) if form.expected == 4)
+                )
+            });
+            assert_eq!(drafts.count(), 1);
+            // Every row that only reads drops the draft and has to say so.
+            for row in &page.options {
+                if matches!(
+                    row.command,
+                    Command::Domain(Domain::Topics(Action::Read { .. } | Action::Open))
+                ) {
+                    assert_eq!(row.label, "Discard this draft");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2614,7 +2707,13 @@ mod tests {
                 Action::Preview { change: shown, about: None, review }
                     if *shown == change && review == REVIEW
             ));
-            let page = context(true).confirm(&change, String::new(), "approval".into(), until);
+            let page = context(true).confirm(
+                &change,
+                String::new(),
+                None,
+                "approval".into(),
+                until,
+            );
             assert!(matches!(
                 parsed(&page.commands[0])?,
                 Action::Apply { change: shown, approval, until: end, .. }

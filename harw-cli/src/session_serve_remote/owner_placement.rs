@@ -373,7 +373,7 @@ impl ConfiguredPlacementAuthority {
             .map_err(|_| "the independent Hub pin is not current in both owner trust files")?;
         let process_key = node_key_fingerprint(&process_public_key).ok_or_else(error)?;
         if !independent_proof_keys(
-            &gate.peer_policy.fingerprints,
+            &gate.peer_policy.fingerprints(),
             &gate.hub,
             hub_key,
             process_key,
@@ -382,6 +382,9 @@ impl ConfiguredPlacementAuthority {
                 "the Hub and Owner process keys must be separate from other peer pins".into(),
             );
         }
+        // A device added later must not take one of them either.
+        gate.peer_policy.reserve(&gate.hub, Some(hub_key));
+        gate.peer_policy.reserve_key(process_key);
         let process_pin = DestinationProcessKeyPin::new(
             local.node_id().as_str(),
             instance,
@@ -638,8 +641,8 @@ struct ProofGate {
 impl ProofGate {
     fn current(&self) -> Result<(), PortError> {
         self.pin.current()?;
-        if self.peer_policy.expected.is_none()
-            || self.peer_policy.fingerprints.get(self.hub.as_str()) != Some(&self.hub_key)
+        if !self.peer_policy.bound()
+            || self.peer_policy.fingerprint(self.hub.as_str()) != Some(self.hub_key)
             || !self.peer_policy.current()
         {
             return Err(unavailable());

@@ -1,0 +1,23 @@
+[package]
+name = "harw-sealed-files"
+description = "Keys, sealed visits, transfer parts and text changes of Cloud Files v2"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harw-protocol = { path = "../harw-protocol" }
+harw-types = { path = "../harw-types" }
+harw-session-remote = { path = "../harw-session-remote", features = ["endpoint-credentials"] }
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# `zeroize`: the ciphers wipe their keys when dropped.
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4.3"
+thiserror = "2"
+zeroize = "1.9.0"
+
+[lints]
+workspace = true

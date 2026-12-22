@@ -400,7 +400,7 @@ impl ConfiguredAgentTools {
             || agent_nodes.contains(&human.node_id())
             || node_key_fingerprint(&human.identity.public_key)
                 .is_none_or(|key| agent_keys.contains(&key))
-            || human_pins.fingerprints.iter().any(|(node, key)| {
+            || human_pins.fingerprints().iter().any(|(node, key)| {
                 agent_nodes
                     .iter()
                     .any(|agent| agent.as_str() == node.as_str())
@@ -413,6 +413,10 @@ impl ConfiguredAgentTools {
             return Err(
                 "agent tool pins overlap the human listener, or owner policy is unavailable".into(),
             );
+        }
+        // Before the worker that adds devices starts.
+        for (node, key) in agent_nodes.into_iter().zip(agent_keys) {
+            human_pins.reserve(node, Some(key));
         }
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).map_err(|_| "cannot issue a workspace agent credential")?;

@@ -668,6 +668,8 @@ function TopicsView({ session, state, busy, run }: SlotProps): JSX.Element {
   // Each belongs to exactly one answer and ends with it.
   const [expired, setExpired] = useState<unknown>();
   const [spent, setSpent] = useState<unknown>();
+  // Whether the last confirmed change is the one of the draft.
+  const [drafted, setDrafted] = useState(false);
   const [chosen, setChosen] = useState<{ data: unknown; run: Picked }>();
   // The topic behind its evidence, checks and preview.
   const [opened, setOpened] = useState<Opened>();
@@ -676,7 +678,8 @@ function TopicsView({ session, state, busy, run }: SlotProps): JSX.Element {
   const [leaving, setLeaving] = useState<() => void>();
   const [closed, setClosed] = useState(false);
   if (answer?.status === "topic" && opened !== answer) setOpened(answer);
-  if (answer?.status === "applied" && draft) setDraft(undefined);
+  // A waiting text of another topic stays.
+  if (answer?.status === "applied" && draft && drafted) setDraft(undefined);
   const valid = answer && "valid_ms" in answer ? answer.valid_ms : undefined;
   useEffect(() => {
     if (valid === undefined) return;
@@ -871,6 +874,7 @@ function TopicsView({ session, state, busy, run }: SlotProps): JSX.Element {
       <div className="assistant-bar">
         <button className="primary" disabled={wait} onClick={() => {
           setSpent(data);
+          setDrafted(!!draft && (draft.base === null ? expected === "0" : draft.base.topic.row.id === id));
           send({ op: "apply", sharing, id, expected, edit: exact, review, review_until });
         }}>{de.confirm}</button>
         <button disabled={wait}

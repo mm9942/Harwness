@@ -70,7 +70,7 @@ impl Owner {
         if !matches!(config.share.mode, ShareMode::Continue)
             || config.tier < PermissionTier::Maintainer
             || config.private_remote_writer
-            || pins.expected.is_none()
+            || !pins.bound()
             || !pins.current()
             || harw_home::profile_dir(home, &profile).ok()? != profile_dir
             || remote_state_dir_for_profile(home, &profile).ok()? != remote
@@ -82,7 +82,7 @@ impl Owner {
         let registry = Registry::open(remote.clone()).ok()?;
         let member = registry.owner_provisioning_membership(device).ok()?;
         if config.share.tenant.as_ref() != Some(&member.tenant)
-            || pins.fingerprints.get(member.node.as_str()) != Some(&member.key_fingerprint)
+            || pins.fingerprint(member.node.as_str()) != Some(member.key_fingerprint)
         {
             return None;
         }

@@ -162,6 +162,8 @@ members = [
     "harw-egress",
     "harw-fsutil",
     "harw-cloud-files",
+    # Keys, sealed visits, transfer parts and text changes of Cloud Files v2.
+    "harw-sealed-files",
     "harw-media",
     # Retention core: age/count/bytes sweeps and the declared data-class registry.
     "harw-context-ledger",

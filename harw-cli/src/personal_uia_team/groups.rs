@@ -6,7 +6,9 @@
 //! A device sees and changes teams only after a local release for exactly that
 //! device and assistant. Nothing here creates a grant. A device with the
 //! right to manage can request the analysis or review that an existing grant
-//! describes, and only within the limits of the grant and of the team.
+//! describes, and only within the limits of the grant and of the team. A task
+//! for several assistants is one such request for each of them. Together they
+//! have to fit the same limits.
 //!
 //! The shared plan of a team is described in `planning`. Its proposals and the
 //! records of linked results are part of the same file.
@@ -52,7 +54,7 @@ use harw_protocol::{
         AssistantCooperationResult as Outcome, AssistantGroup, AssistantGroupContent,
         AssistantGroupRole, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
         AssistantScope, AssistantSharedItem, AssistantStepEvidence, AssistantStepProposal,
-        CoordinatorRef,
+        AssistantTaskOutcome, CoordinatorRef,
     },
 };
 use harw_session_host::{
@@ -68,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    TeamSelection, TeamStorage, check_plan_step,
+    TeamSelection, TeamStorage, check_plan_step, compare,
     contribution::{Launch, Submission, launch, shared, submit_contribution},
     matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
     planning::{self, LinkRecord, StoredProposal},
@@ -428,23 +430,28 @@ impl<'a> Locked<'a> {
 }
 
 /// Result and measured use of one contribution. None stands for unknown use.
-struct Use {
-    output: Option<ContributionResult>,
-    tokens: Option<u64>,
-    wall_secs: Option<u64>,
+pub(super) struct Use {
+    pub(super) request: ContributionRequest,
+    pub(super) output: Option<ContributionResult>,
+    pub(super) tokens: Option<u64>,
+    pub(super) wall_secs: Option<u64>,
 }
 
 /// The present state in wire form, unfiltered and uncut.
 #[derive(Default)]
 pub(super) struct Rows {
+    /// The time that these rows describe.
+    pub(super) checked_at: Timestamp,
     groups: Vec<AssistantGroup>,
-    grants: Vec<AssistantCooperationGrant>,
-    contributions: Vec<AssistantContribution>,
+    pub(super) grants: Vec<AssistantCooperationGrant>,
+    pub(super) contributions: Vec<AssistantContribution>,
     /// Ledger team of each contribution, also if no group has that name.
-    origins: BTreeMap<String, String>,
-    uses: BTreeMap<String, Use>,
+    pub(super) origins: BTreeMap<String, String>,
+    pub(super) uses: BTreeMap<String, Use>,
     /// The contribution that already uses up a grant, by the ID of the grant.
-    slots: BTreeMap<String, String>,
+    pub(super) slots: BTreeMap<String, String>,
+    /// The exact terms of these used grants, by their ID.
+    used_terms: BTreeMap<String, PeerReadGrant>,
     ledger_teams: Vec<String>,
     /// Filled by `planning::fill`, like the two below.
     pub(super) proposals: Vec<AssistantStepProposal>,
@@ -458,14 +465,17 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    fn build(
+    pub(super) fn build(
         book: &Book,
         views: &[TeamLedgerView],
         now: Timestamp,
         writable: bool,
         blocked: &dyn Fn(&TeamContributionRow) -> Option<Blocked>,
     ) -> Self {
-        let mut rows = Self::default();
+        let mut rows = Self {
+            checked_at: now,
+            ..Self::default()
+        };
         for view in views {
             rows.ledger_teams.push(view.team_id.clone());
             let group = book.team(&view.team_id).map(|team| team.id.clone());
@@ -478,6 +488,7 @@ impl Rows {
                 if let Some(contribution) = used {
                     rows.slots
                         .insert(row.id.to_string(), contribution.to_string());
+                    rows.used_terms.insert(row.id.to_string(), grant.clone());
                 }
                 rows.grants.push(AssistantCooperationGrant {
                     id: row.id.to_string(),
@@ -502,6 +513,14 @@ impl Rows {
                     ),
                     max_tokens: terms.map(|terms| terms.max_tokens.get()),
                     wall_secs: terms.map(|terms| u64::from(terms.wall_secs.get())),
+                    // The grant holds limits, not sizes.
+                    artifacts: grant
+                        .artifacts()
+                        .map(|artifact| AssistantSharedItem {
+                            digest: artifact.digest,
+                            bytes: None,
+                        })
+                        .collect(),
                     expires_at: grant.expires_at,
                     revoked: grant.revoked,
                     can_revoke: writable && !grant.revoked,
@@ -513,6 +532,7 @@ impl Rows {
                 rows.uses.insert(
                     wire.id.clone(),
                     Use {
+                        request: row.receipt.request.clone(),
                         output: row.output.as_deref().cloned(),
                         tokens: row.tokens,
                         wall_secs: row.wall_secs,
@@ -597,6 +617,17 @@ impl Rows {
         self.contributions.iter().find(|row| row.id == *id)
     }
 
+    /// The accepted work of one part of a task. None unless its grant is used
+    /// by exactly this request and a job exists for it.
+    fn accepted(&self, part: &Change) -> Option<&AssistantContribution> {
+        let Change::RequestContribution { grant, .. } = part else {
+            return None;
+        };
+        let row = self.requested(grant)?;
+        let request = assignment(self.used_terms.get(grant)?, part)?;
+        (row.work.is_some() && self.uses.get(&row.id)?.request == request).then_some(row)
+    }
+
     /// The present revision of the object that a change names. For a change of
     /// the shared plan that is the revision of the plan.
     fn revision(&self, change: &Change) -> Option<u64> {
@@ -622,6 +653,11 @@ impl Rows {
             Change::RequestContribution { grant, .. } => {
                 self.requested(grant).map(|row| row.revision)
             }
+            // One number cannot stand for several parts. The first one does.
+            Change::AssignTask { recipients, .. } => recipients
+                .first()
+                .and_then(|to| self.requested(&to.grant))
+                .map(|row| row.revision),
             Change::ProposeSteps { group, .. } | Change::LinkEvidence { group, .. } => {
                 return self.plan_revisions.get(group).copied();
             }
@@ -663,6 +699,20 @@ impl Rows {
                         contribution,
                         replay,
                     })
+            }
+            Change::AssignTask { recipients, .. } => {
+                let parts = change.requests();
+                let rows: Vec<_> = recipients
+                    .iter()
+                    .zip(&parts)
+                    .map(|(to, part)| AssistantTaskOutcome {
+                        recipient: to.recipient.clone(),
+                        contribution: self.accepted(part).cloned(),
+                    })
+                    .collect();
+                rows.iter()
+                    .any(|row| row.contribution.is_some())
+                    .then_some(Outcome::TaskAssigned { rows, replay })
             }
             Change::ProposeSteps {
                 group,
@@ -746,6 +796,9 @@ impl Rows {
                     }),
                 }
             }
+            Action::Compare { contribution } => Outcome::Comparison {
+                comparison: Box::new(compare::comparison(self, contribution)?),
+            },
             Action::Proposals { group, offset } => {
                 let listed = self
                     .proposals
@@ -963,6 +1016,7 @@ fn decide(
         }
         // Needs more than the listed rows, see `Visit::decide`.
         Change::RequestContribution { .. }
+        | Change::AssignTask { .. }
         | Change::ProposeSteps { .. }
         | Change::LinkEvidence { .. } => false,
     };
@@ -985,6 +1039,8 @@ pub(super) enum Asked {
 pub(super) struct Assignment {
     pub(super) request: ContributionRequest,
     limit: TeamLimit,
+    /// An interrupted admission. The ledger already counts its budget.
+    counted: bool,
 }
 
 /// `issuer` is the assistant over which the request came.
@@ -1080,7 +1136,76 @@ pub(super) fn requested(
     if !allowed {
         return protected();
     }
-    Asked::Open(Box::new(Assignment { request, limit }))
+    Asked::Open(Box::new(Assignment {
+        request,
+        limit,
+        counted: slot.is_some(),
+    }))
+}
+
+/// All parts of a change that requests work.
+#[derive(Default)]
+pub(super) struct Parts {
+    pub(super) open: Vec<Assignment>,
+    /// Accepted before. These are never requested again.
+    pub(super) stored: Vec<ContributionRequest>,
+}
+
+/// As [`requested`], for every part of a change. The first part that is not
+/// allowed settles the whole change, so that nothing is accepted of it.
+pub(super) fn requested_all(
+    book: &Book,
+    views: &[TeamLedgerView],
+    change: &Change,
+    issuer: &AssistantInstanceId,
+    now: Timestamp,
+) -> Result<Parts, Decision> {
+    let requests = change.requests();
+    if requests.is_empty() {
+        return Err(Decision::Protected);
+    }
+    let mut parts = Parts::default();
+    for part in &requests {
+        match requested(book, views, part, issuer, now) {
+            Asked::Settled(decision) => return Err(decision),
+            Asked::Stored(request) => parts.stored.push(*request),
+            Asked::Open(assignment) => parts.open.push(*assignment),
+        }
+    }
+    if fit_together(views, &parts.open) {
+        Ok(parts)
+    } else {
+        Err(Decision::Protected)
+    }
+}
+
+/// Whether the new parts also fit the limits of the team in sum. Each one was
+/// only compared with them on its own.
+fn fit_together(views: &[TeamLedgerView], open: &[Assignment]) -> bool {
+    let mut new = open.iter().filter(|part| !part.counted);
+    let Some(first) = new.next() else {
+        return true;
+    };
+    let Some(mut sum) = first.request.work.as_deref().cloned() else {
+        return false;
+    };
+    for part in new {
+        let added = part.request.work.as_deref().and_then(|spec| {
+            Some((
+                sum.max_tokens.checked_add(spec.max_tokens.get())?,
+                sum.wall_secs.checked_add(spec.wall_secs.get())?,
+                sum.deadline.max(spec.deadline),
+            ))
+        });
+        let Some((max_tokens, wall_secs, deadline)) = added else {
+            return false;
+        };
+        (sum.max_tokens, sum.wall_secs, sum.deadline) = (max_tokens, wall_secs, deadline);
+    }
+    views
+        .iter()
+        .find(|view| view.team_id == first.request.team_id)
+        .is_some_and(|view| first.limit.admits(&view.contributions, &sum))
 }
 
 /// The stored form of a request under this grant. None if it names another
@@ -1283,13 +1408,21 @@ impl<'a> Owner<'a> {
         &self,
         content: &AssistantGroupContent,
     ) -> Result<Option<Vec<PersonalUiaRecord>>, HostError> {
+        self.assistants(content.members.iter().map(|member| &member.instance))
+    }
+
+    /// As [`Self::members`], for these assistants in their order.
+    pub(super) fn assistants<'b>(
+        &self,
+        instances: impl Iterator<Item = &'b AssistantInstanceId>,
+    ) -> Result<Option<Vec<PersonalUiaRecord>>, HostError> {
         let profile = load_profile(&self.remote()?)?;
         let catalog = self.catalog()?;
-        let mut records = Vec::with_capacity(content.members.len());
-        for member in &content.members {
+        let mut records = Vec::new();
+        for instance in instances {
             let key = AssistantInstanceKey {
                 scope: self.scope.clone(),
-                instance_id: member.instance.clone(),
+                instance_id: instance.clone(),
             };
             if profile.slot(&key).is_none() {
                 return Ok(None);
@@ -1960,12 +2093,13 @@ struct Prepared {
     shared: Vec<AssistantSharedItem>,
 }
 
-/// What belongs to the decision about a request for work.
+/// What belongs to the decision about a request for work. Only a task for
+/// several assistants can have both kinds of parts.
 #[derive(Default)]
 struct Requested {
-    prepared: Option<Box<Prepared>>,
+    prepared: Vec<Prepared>,
     /// The same request is stored, and its worker may be missing.
-    stored: Option<Box<ContributionRequest>>,
+    stored: Vec<ContributionRequest>,
 }
 
 /// The authenticated owner for one submission. The host already holds the
@@ -2126,31 +2260,32 @@ impl Visit<'_> {
             };
             return Ok((decision, nothing));
         }
-        if !matches!(change, Change::RequestContribution { .. }) {
+        if !matches!(
+            change,
+            Change::RequestContribution { .. } | Change::AssignTask { .. }
+        ) {
             return Ok((owner.decide(book, rows, change, now)?, nothing));
         }
         let views = owner.views(now)?;
         let issuer = &self.record.instance.instance_id;
-        Ok(match requested(book, &views, change, issuer, now) {
-            Asked::Settled(decision) => (decision, nothing),
-            Asked::Stored(request) => (
-                Decision::Done,
-                Requested {
-                    stored: Some(request),
-                    ..nothing
-                },
-            ),
-            Asked::Open(assignment) => match self.prepare(owner, *assignment)? {
-                Some(prepared) => (
-                    Decision::Ready,
-                    Requested {
-                        prepared: Some(Box::new(prepared)),
-                        ..nothing
-                    },
-                ),
-                None => (Decision::Protected, nothing),
-            },
-        })
+        let Parts { open, stored } = match requested_all(book, &views, change, issuer, now) {
+            Ok(parts) => parts,
+            Err(decision) => return Ok((decision, nothing)),
+        };
+        let mut prepared = Vec::with_capacity(open.len());
+        for assignment in open {
+            // One part that is not possible now holds back all of them.
+            let Some(part) = self.prepare(owner, assignment)? else {
+                return Ok((Decision::Protected, nothing));
+            };
+            prepared.push(part);
+        }
+        let decision = if prepared.is_empty() {
+            Decision::Done
+        } else {
+            Decision::Ready
+        };
+        Ok((decision, Requested { prepared, stored }))
     }
 
     /// None if one of the assistants, the plan or an artifact does not allow
@@ -2160,7 +2295,7 @@ impl Visit<'_> {
         owner: &Owner<'_>,
         assignment: Assignment,
     ) -> Result<Option<Prepared>, HostError> {
-        let Assignment { request, limit } = assignment;
+        let Assignment { request, limit, .. } = assignment;
         let catalog = owner.catalog()?;
         let current = |peer: &TeamPeer| -> Result<Option<PersonalUiaRecord>, HostError> {
             Ok(catalog.read(&peer.instance.key)?.filter(|record| {
@@ -2284,7 +2419,12 @@ impl Visit<'_> {
                         Decision::Ready => Outcome::Review {
                             review: review(&share, change, until)?.to_hex().to_string(),
                             review_until: until,
-                            shared: work.prepared.map_or_else(Vec::new, |work| work.shared),
+                            // All parts of a task share the same content.
+                            shared: work
+                                .prepared
+                                .into_iter()
+                                .next()
+                                .map_or_else(Vec::new, |part| part.shared),
                             invalidated: planning::invalidated(&locked.book, &rows, change),
                         },
                         Decision::Done => Outcome::Conflict {
@@ -2306,7 +2446,7 @@ impl Visit<'_> {
                             self.decide(&owner, &locked.book, &rows, change, now)?;
                         match decision {
                             Decision::Done => {
-                                if let Some(request) = &work.stored {
+                                for request in &work.stored {
                                     self.start_worker(&owner, request);
                                 }
                                 rows.saved(change, true)?
@@ -2318,20 +2458,34 @@ impl Visit<'_> {
                                         && self.current().is_ok()
                                         && fresh(started, now, until)
                                 };
-                                let work = work.prepared.as_deref();
-                                let written =
-                                    self.write(&owner, &mut locked, &rows, change, work, &live)?;
+                                let written = if matches!(change, Change::AssignTask { .. }) {
+                                    self.assign(&owner, &work, &live)?
+                                } else {
+                                    let part = work.prepared.first();
+                                    usize::from(self.write(
+                                        &owner,
+                                        &mut locked,
+                                        &rows,
+                                        change,
+                                        part,
+                                        &live,
+                                    )?)
+                                };
                                 // The times of the finished work are not later
                                 // than the check that reports them.
                                 started = Instant::now();
                                 now = Timestamp::now();
                                 rows = owner.rows(&locked.book, now, share.writable)?;
                                 rows.require_plan(change)?;
-                                if written {
+                                if written > 0 || !work.stored.is_empty() {
                                     // Only now, so that the answer still shows
                                     // the first revision of new work.
-                                    if let Some(work) = work {
-                                        self.start_worker(&owner, &work.request);
+                                    let accepted = work.prepared.iter().take(written);
+                                    for request in accepted
+                                        .map(|part| &part.request)
+                                        .chain(&work.stored)
+                                    {
+                                        self.start_worker(&owner, request);
                                     }
                                     rows.saved(change, false)?
                                 } else {
@@ -2428,6 +2582,29 @@ impl Visit<'_> {
             Err(TeamError::Conflict) => Ok(false),
             Err(error) => Err(host_error(error)),
         }
+    }
+
+    /// Admit the open parts of a task one after another and return how many
+    /// were accepted. It ends at the first part that is not, and nothing is
+    /// tried again. An error is only returned if it leaves nothing to report,
+    /// because it must not hide the parts that were accepted before it.
+    fn assign(
+        &self,
+        owner: &Owner<'_>,
+        work: &Requested,
+        live: &dyn Fn() -> bool,
+    ) -> Result<usize, HostError> {
+        for (accepted, part) in work.prepared.iter().enumerate() {
+            match self.submit(owner, part, live) {
+                Ok(true) => {}
+                Err(error) if accepted == 0 && work.stored.is_empty() => return Err(error),
+                Ok(false) | Err(_) => {
+                    tracing::warn!("team task was not accepted for every assistant");
+                    return Ok(accepted);
+                }
+            }
+        }
+        Ok(work.prepared.len())
     }
 
     /// Admit prepared work. The ledger decides again under its own lock.
@@ -2637,7 +2814,7 @@ pub(super) mod tests {
     }
 
     /// One team `travel` at revision 1.
-    fn book() -> TestResult<Book> {
+    pub(in crate::personal_uia_team) fn book() -> TestResult<Book> {
         let mut book = Book::empty(&scope()?);
         advance(&mut book, &create("travel")?)?;
         Ok(book)
@@ -2705,8 +2882,18 @@ pub(super) mod tests {
         })
     }
 
+    /// The same review by another assistant.
+    pub(in crate::personal_uia_team) fn review_by(
+        recipient: &str,
+        occurrence: u64,
+    ) -> TestResult<PeerReadGrant> {
+        let mut grant = review_grant(occurrence, 500)?;
+        grant.recipient.instance.key.instance_id = AssistantInstanceId::parse(recipient)?;
+        Ok(grant)
+    }
+
     /// A request for the review of `review_grant`, with both artifacts.
-    fn ask(grant: &PeerReadGrant, changes: Value) -> TestResult<Change> {
+    pub(in crate::personal_uia_team) fn ask(grant: &PeerReadGrant, changes: Value) -> TestResult<Change> {
         let mut spec = json!({
             "brief": "Compare both routes", "criteria": ["Times fit"],
             "artifacts": [ContentDigest::of(b"map"), ContentDigest::of(b"route")],
@@ -2718,14 +2905,15 @@ pub(super) mod tests {
         let change: Change = serde_json::from_value(json!({
             "kind": "request_contribution", "request_id": "ask-1", "group": "travel",
             "grant": grant_row(grant.clone())?.id.to_string(), "grant_revision": 1,
-            "recipient": "two", "contribution_kind": "review", "spec": spec,
+            "recipient": grant.recipient.instance.key.instance_id,
+            "contribution_kind": "review", "spec": spec,
         }))?;
         change.validate()?;
         Ok(change)
     }
 
     /// The row that `ask` creates under this grant.
-    fn requested_row(
+    pub(in crate::personal_uia_team) fn requested_row(
         grant: &PeerReadGrant,
         change: &Change,
         status: ContributionStatus,
@@ -2793,7 +2981,10 @@ pub(super) mod tests {
         }
     }
 
-    fn build(book: &Book, views: &[TeamLedgerView]) -> TestResult<Rows> {
+    pub(in crate::personal_uia_team) fn build(
+        book: &Book,
+        views: &[TeamLedgerView],
+    ) -> TestResult<Rows> {
         Ok(Rows::build(book, views, at(100)?, true, &|_| None))
     }
 
@@ -3046,6 +3237,18 @@ pub(super) mod tests {
         assert_eq!(rows.revision(&change), None);
         assert!(rows.grants[0].kind == AssistantContributionKind::Review);
         assert_eq!(rows.grants[0].max_bytes, Some(16));
+        let named: Vec<_> = rows.grants[0]
+            .artifacts
+            .iter()
+            .map(|item| (item.digest, item.bytes))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (ContentDigest::of(b"route"), None),
+                (ContentDigest::of(b"map"), None)
+            ]
+        );
         assert_eq!(
             (rows.grants[0].max_tokens, rows.grants[0].wall_secs),
             (Some(400), Some(100))
@@ -3161,6 +3364,204 @@ pub(super) mod tests {
             }
             .validate_for(&request)?;
         }
+        Ok(())
+    }
+
+    /// The book of `book` with the third member `three`.
+    fn wider_book() -> TestResult<Book> {
+        let mut book = book()?;
+        let mut content = content("one")?;
+        content.members.push(serde_json::from_value(
+            json!({"instance": "three", "role": "reviewer"}),
+        )?);
+        advance(&mut book, &update(1, content))?;
+        Ok(book)
+    }
+
+    /// One task with a part of this many tokens for each grant.
+    fn task(grants: &[(&PeerReadGrant, u64)]) -> TestResult<Change> {
+        let recipients = grants
+            .iter()
+            .map(|(grant, tokens)| {
+                Ok(json!({
+                    "grant": grant_row((*grant).clone())?.id.to_string(), "grant_revision": 1,
+                    "recipient": grant.recipient.instance.key.instance_id,
+                    "max_tokens": tokens, "wall_secs": 100, "deadline": at(400)?,
+                }))
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let change: Change = serde_json::from_value(json!({
+            "kind": "assign_task", "request_id": "task-1", "group": "travel",
+            "contribution_kind": "review", "recipients": recipients,
+            "task": {
+                "brief": "Compare both routes", "criteria": ["Times fit"],
+                "artifacts": [ContentDigest::of(b"map"), ContentDigest::of(b"route")],
+            },
+        }))?;
+        change.validate()?;
+        Ok(change)
+    }
+
+    /// How many parts are open and stored, or why nothing is allowed.
+    fn parts(
+        book: &Book,
+        view: TeamLedgerView,
+        change: &Change,
+    ) -> TestResult<Result<(usize, usize), Decision>> {
+        let one = AssistantInstanceId::parse("one")?;
+        let found = requested_all(book, &[view], change, &one, at(10)?);
+        Ok(found.map(|parts| (parts.open.len(), parts.stored.len())))
+    }
+
+    #[test]
+    fn a_task_is_allowed_as_a_whole_and_within_the_shared_limits() -> TestResult {
+        let book = wider_book()?;
+        let (two, three) = (review_by("two", 1)?, review_by("three", 2)?);
+        let listed = |rows| -> TestResult<TeamLedgerView> {
+            let grants = vec![grant_row(two.clone())?, grant_row(three.clone())?];
+            Ok(view("travel", grants, rows))
+        };
+        let change = task(&[(&two, 400), (&three, 400)])?;
+        assert_eq!(parts(&book, listed(vec![])?, &change)?, Ok((2, 0)));
+
+        // Each part fits on its own beside the 400 tokens that are taken, but
+        // both together exceed the 1000 of the team.
+        let taken = requested_row(
+            &review_by("two", 3)?,
+            &ask(&review_by("two", 3)?, json!({}))?,
+            ContributionStatus::Pending,
+        )?;
+        for part in change.requests() {
+            assert_eq!(
+                parts(&book, listed(vec![taken.clone()])?, &part)?,
+                Ok((1, 0))
+            );
+        }
+        assert_eq!(
+            parts(&book, listed(vec![taken.clone()])?, &change)?,
+            Err(Decision::Protected)
+        );
+        let smaller = task(&[(&two, 300), (&three, 300)])?;
+        assert_eq!(
+            parts(&book, listed(vec![taken.clone()])?, &smaller)?,
+            Ok((2, 0))
+        );
+
+        // One accepted part is kept, and only the other one is requested.
+        let requests = change.requests();
+        let row = requested_row(&two, &requests[0], ContributionStatus::Pending)?;
+        assert_eq!(parts(&book, listed(vec![row.clone()])?, &change)?, Ok((1, 1)));
+        let mut last = requested_row(&three, &requests[1], ContributionStatus::Admitted)?;
+        assert_eq!(
+            parts(&book, listed(vec![row.clone(), last.clone()])?, &change)?,
+            Ok((0, 2))
+        );
+        // An interrupted admission is among the rows and not counted again:
+        // 400 + 400 of 1000 tokens, and not 1200.
+        last.work = None;
+        assert_eq!(
+            parts(&book, listed(vec![row.clone(), last.clone()])?, &change)?,
+            Ok((1, 1))
+        );
+        let mut first = row;
+        first.work = None;
+        first.receipt.status = ContributionStatus::Admitted;
+        assert_eq!(
+            parts(&book, listed(vec![first, last])?, &change)?,
+            Ok((2, 0))
+        );
+
+        // One part that is not allowed refuses all of them.
+        assert_eq!(
+            parts(
+                &book,
+                listed(vec![])?,
+                &task(&[(&two, 400), (&three, 401)])?
+            )?,
+            Err(Decision::Protected)
+        );
+        let foreign = review_by("four", 4)?;
+        assert_eq!(
+            parts(
+                &book,
+                listed(vec![])?,
+                &task(&[(&two, 400), (&foreign, 400)])?
+            )?,
+            Err(Decision::Conflict(None))
+        );
+        let other = ask(&three, json!({"brief": "Something else"}))?;
+        let used = requested_row(&three, &other, ContributionStatus::Pending)?;
+        assert_eq!(
+            parts(&book, listed(vec![used])?, &change)?,
+            Err(Decision::Conflict(Some(1)))
+        );
+        assert_eq!(
+            parts(&book, listed(vec![])?, &archive(2))?,
+            Err(Decision::Protected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_partly_accepted_task_names_only_its_own_work() -> TestResult {
+        let book = wider_book()?;
+        let (two, three) = (review_by("two", 1)?, review_by("three", 2)?);
+        let change = task(&[(&two, 400), (&three, 400)])?;
+        let requests = change.requests();
+        let row = requested_row(&two, &requests[0], ContributionStatus::Admitted)?;
+        let other = ask(&three, json!({"brief": "Something else"}))?;
+        let used = requested_row(&three, &other, ContributionStatus::Admitted)?;
+        let mut unfinished = requested_row(&three, &requests[1], ContributionStatus::Admitted)?;
+        unfinished.work = None;
+        let request = request(Action::Apply {
+            change: change.clone(),
+            review: "ab".repeat(32),
+            review_until: at(150)?,
+        })?;
+        let grants = || -> TestResult<_> { Ok(vec![grant_row(two.clone())?, grant_row(three.clone())?]) };
+        for rows in [
+            vec![row.clone()],
+            vec![row.clone(), used],
+            vec![row.clone(), unfinished],
+        ] {
+            let rows = build(&book, &[view("travel", grants()?, rows)])?;
+            assert_eq!(rows.revision(&change), Some(1));
+            let result = rows.saved(&change, false)?;
+            let Outcome::TaskAssigned {
+                rows: parts,
+                replay: false,
+            } = &result
+            else {
+                return Err("task".into());
+            };
+            let found: Vec<_> = parts
+                .iter()
+                .map(|part| {
+                    (
+                        part.recipient.as_str().to_owned(),
+                        part.contribution.is_some(),
+                    )
+                })
+                .collect();
+            assert_eq!(found, [("two".into(), true), ("three".into(), false)]);
+            Reply {
+                instance: request.instance.clone(),
+                definition: request.definition.clone(),
+                config_revision: request.config_revision,
+                grant_revision: request.grant_revision,
+                sharing_revision: revision(1)?,
+                checked_at: at(100)?,
+                expires_at: at(150)?,
+                writable: true,
+                snapshot: None,
+                result,
+            }
+            .validate_for(&request)?;
+        }
+        let rows = build(&book, &[view("travel", grants()?, vec![])])?;
+        assert!(rows.saved(&change, false).is_err());
+        assert_eq!(rows.revision(&change), None);
+        assert_eq!(asked(&book, &rows, &change)?, Decision::Protected);
         Ok(())
     }
 

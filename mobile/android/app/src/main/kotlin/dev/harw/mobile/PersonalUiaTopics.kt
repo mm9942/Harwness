@@ -114,6 +114,8 @@ private class TopicsPage(val reply: MobileTopicsPage, val result: TopicsResult, 
 private sealed interface TopicEdit {
     /** Null for a new topic. */
     val base: TopicDetail?
+    /** Topic that this text changes. */
+    val id: String
     val changed: Boolean
 }
 
@@ -123,8 +125,8 @@ private class TopicLine(initial: String, val id: String = "", val added: Boolean
 }
 
 private class TopicDraft(override val base: TopicDetail?) : TopicEdit {
-    /** Of a new topic only. It stays the same until the topic is saved. */
-    val id = "topic-" + UUID.randomUUID()
+    /** A new topic keeps its random name until it is saved. */
+    override val id = base?.row?.id ?: ("topic-" + UUID.randomUUID())
     var title by mutableStateOf(base?.row?.title.orEmpty())
     var objective by mutableStateOf(base?.objective.orEmpty())
     var baseline by mutableStateOf(base?.baseline.orEmpty())
@@ -159,6 +161,7 @@ private class TopicDraft(override val base: TopicDetail?) : TopicEdit {
 private class VerdictDraft(
     override val base: TopicDetail, val hypothesis: Hypothesis, private val initial: Verdict,
 ) : TopicEdit {
+    override val id get() = base.row.id
     var status by mutableStateOf(initial)
     var reason by mutableStateOf("")
     override val changed get() = status != initial || reason.isNotEmpty()
@@ -273,7 +276,11 @@ private fun PersonalUiaTopics(props: PersonalUiaSlotProps) {
                                 when (result) {
                                     is TopicsResult.Topics -> window.closed = result.closed
                                     is TopicsResult.Topic -> window.topic = result.topic
-                                    is TopicsResult.Applied -> window.draft = null
+                                    // A waiting text of another topic stays.
+                                    is TopicsResult.Applied -> {
+                                        val saved = (expected?.result as? TopicsResult.Review)?.id
+                                        if (window.draft?.id == saved) window.draft = null
+                                    }
                                     else -> Unit
                                 }
                             }

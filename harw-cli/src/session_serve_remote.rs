@@ -104,19 +104,21 @@
 //! `revocation_poll` (default five seconds). Device removal, ambiguous or
 //! unreadable policy invalidates existing authority without banning a future
 //! valid authentication. Explicit `revoked` rows remain permanent host bans.
-//! Peer pins are bound to the verifier's exact owner file at startup. Any pin
-//! file edit or read failure cuts retained authority and blocks authentication
-//! until the ingress restarts with verified fresh pins.
+//! Peer pins are bound to the verifier's exact owner file at startup. A new
+//! device that this gateway adds itself takes effect at once, without touching
+//! another connection (`PeerPolicyGate::commit_addition`). Every other pin file
+//! edit and every read failure cuts retained authority and blocks
+//! authentication until the ingress restarts with verified fresh pins.
 //!
 //! # Jobs rule
 //! Everything on the serve path is async on the caller's runtime.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use harw_core::ModelProvider;
@@ -124,7 +126,9 @@ use harw_node_listener::{
     DeviceRecord, DeviceRegistry, HostRevoker, IdentityMapper, NodeListener,
     RegistryIdentityMapper, RevocationSink,
 };
-use harw_node_transport::{LocalNode, NodeTransportServer, NodeVerifier, ServerOptions};
+use harw_node_transport::{
+    LocalNode, NodeTransportServer, NodeVerifier, ServerOptions, node_key_fingerprint,
+};
 use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
 use harw_session_host::driver::TurnDriver;
 use harw_session_host::index::{ProfileIndex, ProfileShare, ShareMode, ShareSettings};
@@ -150,6 +154,8 @@ mod writer_namespace;
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_creation;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod device_join;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod dod_wake;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -260,6 +266,10 @@ pub struct RemoteServeConfig {
     pub(crate) cloud_keys: CloudServiceKeys,
     /// Digest of the exact owner pin file used to build the transport verifier.
     pub(crate) peer_pins_digest: Option<[u8; 32]>,
+    /// The pin set of that verifier. With it the running gateway can add a new
+    /// device. `None` where every pin change needs a restart.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) live_peers: Option<LivePeers>,
     /// Explicit owner-process label from the trusted service environment.
     pub(crate) direct_owner_status_instance: Option<DirectOwnerStatusInstance>,
     /// Explicit scoped owner-to-Hub verifier selection. Default off.
@@ -493,6 +503,8 @@ impl RemoteServeConfig {
             share: SharePlan::off(),
             cloud_keys: CloudServiceKeys::default(),
             peer_pins_digest: None,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            live_peers: None,
             direct_owner_status_instance: None,
             direct_owner_placement: false,
             private_remote_writer: false,
@@ -591,7 +603,8 @@ fn workdir_resolver(index: Arc<dyn ProfileIndex>) -> SessionCwdResolver {
 }
 
 /// Owner policy files are bounded regular files and are never followed through
-/// symlinks. Pin changes require restart because the verifier is immutable.
+/// symlinks. Only the pins this gateway adds itself are live. Every other pin
+/// change requires a restart.
 const POLICY_MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
@@ -669,11 +682,45 @@ fn validate_peer_pin_text(text: String) -> Result<String, String> {
     Ok(text)
 }
 
+/// The transport verifier's own pin set, shared with the gate that may add to
+/// it. Its contents are never printed.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Clone)]
+pub(crate) struct LivePeers(pub(crate) harw_node_transport::LivePinnedPeers);
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl std::fmt::Debug for LivePeers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LivePeers(..)")
+    }
+}
+
+/// Digest and keys of one peer pin file, always replaced together.
+struct PeerState {
+    expected: Option<[u8; 32]>,
+    fingerprints: BTreeMap<String, [u8; 32]>,
+}
+
+/// Nodes and keys of this gateway's own services. The start refuses to run
+/// with one of them among the devices, so a later addition refuses them too.
+#[derive(Default)]
+struct Reserved {
+    nodes: HashSet<String>,
+    keys: HashSet<[u8; 32]>,
+}
+
+/// The one judge of the peer pins. Lock order: device policy lock, `state`,
+/// then the short locks of `reserved` and `own`. Nobody waits for the policy
+/// lock while holding one of them.
 struct PeerPolicyGate {
     path: PathBuf,
-    expected: Option<[u8; 32]>,
-    fingerprints: std::collections::BTreeMap<String, [u8; 32]>,
+    state: RwLock<PeerState>,
     stale: AtomicBool,
+    reserved: Mutex<Reserved>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    live: Option<LivePeers>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    own: dod_wake::policy::OwnChanges,
 }
 
 impl PeerPolicyGate {
@@ -683,30 +730,95 @@ impl PeerPolicyGate {
             .join(crate::session_listener::PEERS_FILE);
         #[cfg(test)]
         if config.injected_peer_trust {
-            return Ok(Self {
+            return Ok(Self::with_state(
+                config,
                 path,
-                expected: None,
-                fingerprints: Default::default(),
-                stale: AtomicBool::new(false),
-            });
+                PeerState {
+                    expected: None,
+                    fingerprints: BTreeMap::new(),
+                },
+            ));
         }
         let text = read_peer_pins(&path)?;
         let digest = *blake3::hash(text.as_bytes()).as_bytes();
         if config.peer_pins_digest != Some(digest) {
             return Err("remote peer pins are not bound to the transport verifier".into());
         }
-        Ok(Self {
-            path,
+        let state = PeerState {
             expected: Some(digest),
             fingerprints: crate::session_listener::peer_key_fingerprints(&text),
+        };
+        Ok(Self::with_state(config, path, state))
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "onion")),
+        allow(unused_variables, reason = "only an Onion gateway adds pins")
+    )]
+    fn with_state(config: &RemoteServeConfig, path: PathBuf, state: PeerState) -> Self {
+        Self {
+            path,
+            state: RwLock::new(state),
             stale: AtomicBool::new(false),
-        })
+            reserved: Mutex::default(),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            live: config.live_peers.clone(),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            own: Default::default(),
+        }
+    }
+
+    /// Whether the pins come from the owner's file. Only a test omits it.
+    fn bound(&self) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|state| state.expected.is_some())
+    }
+
+    fn fingerprint(&self, node: &str) -> Option<[u8; 32]> {
+        self.state.read().ok()?.fingerprints.get(node).copied()
+    }
+
+    /// A snapshot, so that no caller iterates while it holds the guard.
+    fn fingerprints(&self) -> BTreeMap<String, [u8; 32]> {
+        self.state
+            .read()
+            .map(|state| state.fingerprints.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keep a node, and its key if given, for a service of this gateway.
+    fn reserve(&self, node: &NodeId, key: Option<[u8; 32]>) {
+        self.with_reserved(|reserved| {
+            reserved.nodes.insert(node.as_str().to_owned());
+            reserved.keys.extend(key);
+        });
+    }
+
+    /// Keep a key that belongs to no node, such as a process key.
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    fn reserve_key(&self, key: [u8; 32]) {
+        self.with_reserved(|reserved| {
+            reserved.keys.insert(key);
+        });
+    }
+
+    fn with_reserved<T>(&self, use_it: impl FnOnce(&mut Reserved) -> T) -> T {
+        // The sets only grow, so a poisoned one is still a valid refusal list.
+        use_it(
+            &mut self
+                .reserved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     fn current(&self) -> bool {
         self.current_with(|| read_peer_pins(&self.path))
     }
 
+    /// Read and compare under one guard: an addition replaces file and state
+    /// while it holds the write guard, so no reader sees only one of them.
     fn current_with(&self, read: impl FnOnce() -> Result<String, String>) -> bool {
         #[cfg(all(unix, feature = "onion"))]
         if !crate::embedded_uia::gateway_mounted() {
@@ -715,7 +827,10 @@ impl PeerPolicyGate {
         if self.stale.load(Ordering::Acquire) {
             return false;
         }
-        let Some(expected) = self.expected else {
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let Some(expected) = state.expected else {
             // Only an explicit cfg(test) fixture can omit disk trust.
             return true;
         };
@@ -726,6 +841,181 @@ impl PeerPolicyGate {
         }
         current && !self.stale.load(Ordering::Acquire)
     }
+}
+
+/// Live additions. Everything the start checks for the whole file is checked
+/// here for the one new pin, before anything is written.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl PeerPolicyGate {
+    /// Check one new pin without writing.
+    ///
+    /// # Errors
+    /// `IDENTITY_TAKEN` is final. `RESTART_REQUIRED` means that this process
+    /// can never add the pin, but the next start can.
+    fn check_addition(&self, node: &NodeId, public_key: &[u8]) -> Result<(), String> {
+        self.checked_addition(node, public_key).map(drop)
+    }
+
+    /// The key fingerprint and whether exactly this pin already exists.
+    fn checked_addition(
+        &self,
+        node: &NodeId,
+        public_key: &[u8],
+    ) -> Result<([u8; 32], bool), String> {
+        use crate::device_access::{IDENTITY_TAKEN, RESTART_REQUIRED};
+        let key = node_key_fingerprint(public_key).ok_or(IDENTITY_TAKEN)?;
+        let reserved = self.with_reserved(|reserved| {
+            reserved.nodes.contains(node.as_str()) || reserved.keys.contains(&key)
+        });
+        if reserved {
+            return Err(IDENTITY_TAKEN.into());
+        }
+        if self.live.is_none()
+            || crate::embedded_uia::gateway_selected()
+            || self.stale.load(Ordering::Acquire)
+        {
+            return Err(RESTART_REQUIRED.into());
+        }
+        let state = self.state.read().map_err(|_| RESTART_REQUIRED)?;
+        if state.expected.is_none() {
+            return Err(RESTART_REQUIRED.into());
+        }
+        let exists = match state.fingerprints.get(node.as_str()) {
+            Some(pinned) if *pinned == key => true,
+            Some(_) => return Err(IDENTITY_TAKEN.into()),
+            None if state.fingerprints.values().any(|pinned| *pinned == key) => {
+                return Err(IDENTITY_TAKEN.into());
+            }
+            None => false,
+        };
+        Ok((key, exists))
+    }
+
+    /// Add exactly one pin to file, gate and transport verifier. Existing
+    /// connections keep their authority. A repeated call completes an
+    /// interrupted one.
+    ///
+    /// The caller holds no policy guard. A foreign edit is never overwritten.
+    ///
+    /// # Errors
+    /// As [`Self::check_addition`]. Any other text can be tried again.
+    fn commit_addition(&self, node: &NodeId, public_key: &[u8]) -> Result<(), String> {
+        use std::os::fd::AsFd as _;
+
+        use crate::device_access::RESTART_REQUIRED;
+        use dod_wake::policy::PolicyFile;
+        use harw_fsutil::{AtomicWriteOptions, AtomicWriteOutcome};
+
+        const UNWRITTEN: &str = "the peer pins could not be written";
+        let (key, exists) = self.checked_addition(node, public_key)?;
+        let live = &self.live.as_ref().ok_or(RESTART_REQUIRED)?.0;
+        let directory = self.path.parent().ok_or(UNWRITTEN)?;
+        let registry = DeviceRegistry::new(directory);
+        if exists {
+            // Written before, but perhaps not durable or not live yet.
+            let policy = registry.lock_policy_for_write().map_err(|_| UNWRITTEN)?;
+            let state = self.state.read().map_err(|_| RESTART_REQUIRED)?;
+            self.owned_text(&state)?;
+            policy.sync_all().map_err(|_| UNWRITTEN)?;
+            return if live.is_known(node) || live.pin_new(node.clone(), public_key.to_vec()) {
+                Ok(())
+            } else {
+                Err(RESTART_REQUIRED.into())
+            };
+        }
+        // Prepared before the exclusive lock, because readers of the policy
+        // wait only shortly for it.
+        let (old, next) = {
+            let state = self.state.read().map_err(|_| RESTART_REQUIRED)?;
+            let old = self.owned_text(&state)?;
+            let next = extended_pins(&old, &state.fingerprints, node, public_key, key)?;
+            (old, next)
+        };
+        let digest = *blake3::hash(next.text.as_bytes()).as_bytes();
+
+        let policy = registry.lock_policy_for_write().map_err(|_| UNWRITTEN)?;
+        let mut state = self.state.write().map_err(|_| RESTART_REQUIRED)?;
+        if self.stale.load(Ordering::Acquire) || self.owned_text(&state)? != old {
+            return Err(RESTART_REQUIRED.into());
+        }
+        let step = self.own.begin(&policy, PolicyFile::Peers);
+        let written = harw_fsutil::write_atomic_at_with_outcome(
+            policy.as_fd(),
+            crate::session_listener::PEERS_FILE.as_ref(),
+            next.text.as_bytes(),
+            AtomicWriteOptions::private(),
+        )
+        // An error means that the file was not replaced.
+        .map_err(|_| UNWRITTEN)?;
+        if let Some(step) = step {
+            step.finish(&policy, true);
+        }
+        let pinned = live.pin_new(node.clone(), public_key.to_vec());
+        *state = PeerState {
+            expected: Some(digest),
+            fingerprints: next.fingerprints,
+        };
+        match written {
+            _ if !pinned => Err(RESTART_REQUIRED.into()),
+            AtomicWriteOutcome::Committed => Ok(()),
+            // The new file is visible. The next attempt only syncs it.
+            AtomicWriteOutcome::DurabilityUncertain(_) => Err(UNWRITTEN.into()),
+        }
+    }
+
+    /// The pin file as this gate knows it. Any other content is a foreign
+    /// edit, which only a restart accepts.
+    fn owned_text(&self, state: &PeerState) -> Result<String, String> {
+        use crate::device_access::RESTART_REQUIRED;
+        let directory = self.path.parent().ok_or(RESTART_REQUIRED)?;
+        let text = read_private_peer_pins(directory).map_err(|_| RESTART_REQUIRED)?;
+        if state.expected != Some(*blake3::hash(text.as_bytes()).as_bytes()) {
+            self.stale.store(true, Ordering::Release);
+            return Err(RESTART_REQUIRED.into());
+        }
+        Ok(text)
+    }
+}
+
+/// A complete pin file with one more line.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+struct ExtendedPins {
+    text: String,
+    fingerprints: BTreeMap<String, [u8; 32]>,
+}
+
+/// `old` with one new pin. Everything else stays byte for byte, and the result
+/// must read back as exactly the old pins and the new one.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn extended_pins(
+    old: &str,
+    fingerprints: &BTreeMap<String, [u8; 32]>,
+    node: &NodeId,
+    public_key: &[u8],
+    key: [u8; 32],
+) -> Result<ExtendedPins, String> {
+    let refused = || "the new peer pin cannot be stored".to_owned();
+    let mut text = old.to_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(node.as_str());
+    text.push('|');
+    text.push_str(&data_encoding::HEXLOWER.encode(public_key));
+    text.push('\n');
+    if text.len() > POLICY_MAX_BYTES {
+        return Err(refused());
+    }
+    let text = validate_peer_pin_text(text).map_err(|_| refused())?;
+    let mut expected = fingerprints.clone();
+    expected.insert(node.as_str().to_owned(), key);
+    if crate::session_listener::peer_key_fingerprints(&text) != expected {
+        return Err(refused());
+    }
+    Ok(ExtendedPins {
+        text,
+        fingerprints: expected,
+    })
 }
 
 struct PolicyIdentityMapper {
@@ -747,7 +1037,7 @@ impl IdentityMapper for PolicyIdentityMapper {
         };
         self.proof_only_hub.as_ref() != Some(node)
             && self.pins.current()
-            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.pins.fingerprint(node.as_str()) == Some(key)
             && self.mapper.enrolled_terminal_identity(identity)
     }
 
@@ -777,7 +1067,7 @@ impl IdentityMapper for PolicyIdentityMapper {
         };
         self.proof_only_hub.as_ref() != Some(node)
             && self.pins.current()
-            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.pins.fingerprint(node.as_str()) == Some(key)
             && self.mapper.enrolled_human_identity(identity)
     }
 
@@ -790,7 +1080,7 @@ impl IdentityMapper for PolicyIdentityMapper {
         };
         self.proof_only_hub.as_ref() != Some(node)
             && self.pins.current()
-            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.pins.fingerprint(node.as_str()) == Some(key)
             && self.mapper.enrolled_for_files(identity)
     }
 
@@ -821,8 +1111,8 @@ impl IdentityMapper for PolicyIdentityMapper {
         if self.proof_only_hub.as_ref() == Some(&peer.node_id) || !self.pins.current() {
             return Box::pin(async { Err(harw_node_listener::ListenerError::UnknownPeer) });
         }
-        let fingerprint = self.pins.fingerprints.get(peer.node_id.as_str()).copied();
-        if self.pins.expected.is_some() && fingerprint.is_none() {
+        let fingerprint = self.pins.fingerprint(peer.node_id.as_str());
+        if self.pins.bound() && fingerprint.is_none() {
             return Box::pin(async { Err(harw_node_listener::ListenerError::UnknownPeer) });
         }
         let mapped = self.mapper.map(peer, connection);
@@ -1575,6 +1865,10 @@ async fn start_remote_composed(
         .transpose()
         .map_err(|error| format!("remote listener address: {error}"))?;
     let pins = Arc::new(PeerPolicyGate::open(config)?);
+    pins.reserve(
+        local.node_id(),
+        node_key_fingerprint(&local.identity.public_key),
+    );
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     let placement_authority = config
         .direct_owner_status_instance
@@ -1701,6 +1995,10 @@ async fn start_remote_composed(
         .map(|(authority, _)| authority.hub_node().clone());
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     let proof_hub = proof_hub.or_else(|| readiness.as_ref().map(|lane| lane.hub().clone()));
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    if let Some(hub) = &proof_hub {
+        pins.reserve(hub, None);
+    }
     // Validate bounded owner policy before accepting authenticated connections.
     let devices = DeviceRegistry::new(&remote_dir)
         .scan_bounded(POLICY_MAX_BYTES)
@@ -1719,14 +2017,14 @@ async fn start_remote_composed(
     {
         return Err("the proof-only Hub must not appear in the session device registry".into());
     }
+    let keys = pins.fingerprints();
     if config.direct_owner_status_instance.is_some()
-        && (pins.expected.is_none()
+        && (!pins.bound()
             || !pins.current()
             || !devices.rejected.is_empty()
             || !devices.records.iter().any(|row| {
                 !row.revoked
-                    && pins
-                        .fingerprints
+                    && keys
                         .get(row.node_id.as_str())
                         .is_some_and(|fingerprint| *fingerprint != [0; 32])
             }))
@@ -1875,8 +2173,7 @@ async fn start_remote_composed(
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         let node_listener = if let Some((authority, custody)) = placement_authority {
             if devices
-                .records
-                .iter()
+                .known()
                 .any(|row| !row.revoked && &row.node_id == authority.hub_node())
             {
                 return Err(
@@ -2030,8 +2327,9 @@ async fn start_remote_composed(
 
 /// Revalidate owner policy on a bounded poll. Policy edits cut old connection
 /// authority, including detached creators; fresh authentication uses the new
-/// registry. Explicit revocation remains permanent. Immutable pin changes latch
-/// closed until restart, including for future mappings.
+/// registry. Explicit revocation remains permanent. A pin that this gateway adds
+/// itself changes nothing here. Any other pin change latches closed until
+/// restart, including for future mappings.
 async fn watch_revocations(
     revoker: HostRevoker,
     registry_dir: PathBuf,

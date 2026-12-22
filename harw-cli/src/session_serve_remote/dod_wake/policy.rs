@@ -2,10 +2,12 @@
 //! users, reads the registry or receives any part of this binding.
 
 use std::{
+    collections::VecDeque,
     fs::File,
+    io::Read as _,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use harw_fsutil::{OpenMode, open_beneath};
@@ -119,15 +121,216 @@ fn generation(dir: &File, name: &str) -> Result<Generation, PortError> {
     })
 }
 
-fn enrollment(dir: &File) -> Result<[Generation; 3], PortError> {
+/// Generations of the three policy files, in the order of [`PolicyFile`].
+type Sample = [Generation; 3];
+
+fn enrollment(dir: &File) -> Result<Sample, PortError> {
     Ok([
-        generation(dir, REGISTRY_FILE)?,
-        generation(dir, PEERS_FILE)?,
-        generation(dir, "user-device-membership-v1.json")?,
+        generation(dir, PolicyFile::Registry.name())?,
+        generation(dir, PolicyFile::Peers.name())?,
+        generation(dir, PolicyFile::Members.name())?,
     ])
 }
 
+/// The one policy file that a change of this gateway replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::session_serve_remote) enum PolicyFile {
+    Registry,
+    Peers,
+    Members,
+}
+
+impl PolicyFile {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Registry => REGISTRY_FILE,
+            Self::Peers => PEERS_FILE,
+            Self::Members => "user-device-membership-v1.json",
+        }
+    }
+
+    /// Whether the two samples differ in no other file.
+    fn only_change(self, before: &Sample, after: &Sample) -> bool {
+        [Self::Registry, Self::Peers, Self::Members]
+            .into_iter()
+            .zip(before.iter().zip(after))
+            .all(|(file, (before, after))| file == self || before == after)
+    }
+}
+
+/// More changes than this end every older consent, as a foreign edit does.
+const MAX_OWN_CHANGES: usize = 512;
+/// How often a recorded change asks for the shared policy lock afterwards. Each
+/// attempt waits by itself.
+const LOCK_ATTEMPTS: usize = 20;
+const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The policy changes of this gateway, so that adding a device does not end a
+/// consent which this device does not concern.
+///
+/// Each step connects the exact file generations before and after one change.
+/// A consent survives only along an unbroken chain of them. A foreign edit
+/// before, between or after the steps breaks the chain, also when it restores
+/// the same content. The one limit: an edit exactly between the two lock holds
+/// of [`Self::record`] is recognized by its content only.
+#[derive(Default)]
+pub(in crate::session_serve_remote) struct OwnChanges(Mutex<Chain>);
+
+#[derive(Default)]
+struct Chain {
+    steps: VecDeque<(Sample, Sample)>,
+    writing: Option<(PolicyFile, Sample)>,
+}
+
+/// One change that has begun. Without [`Self::finish`] it counts as foreign.
+pub(in crate::session_serve_remote) struct Step<'a> {
+    own: &'a OwnChanges,
+    open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// The start state, changed at most by this gateway itself.
+    Same,
+    /// This gateway is changing one file now. Nothing is decided yet.
+    Writing,
+    Changed,
+}
+
+impl OwnChanges {
+    /// Start one change of `file`. The caller holds the policy lock while it
+    /// calls this. `None` when the files cannot be sampled, for example before
+    /// the first membership, or while another change runs: the change is then
+    /// done without a record.
+    pub(in crate::session_serve_remote) fn begin(
+        &self,
+        dir: &File,
+        file: PolicyFile,
+    ) -> Option<Step<'_>> {
+        let mut chain = self.0.lock().ok()?;
+        if chain.writing.is_some() {
+            return None;
+        }
+        chain.writing = Some((file, enrollment(dir).ok()?));
+        Some(Step {
+            own: self,
+            open: true,
+        })
+    }
+
+    /// Follow the chain from `start`. Sampled under the same short lock that
+    /// begins and finishes a step, so that none is seen halfway.
+    fn standing(&self, dir: &File, start: &Sample) -> Standing {
+        let Ok(chain) = self.0.lock() else {
+            return Standing::Changed;
+        };
+        let now = enrollment(dir);
+        let mut at = *start;
+        for (before, after) in &chain.steps {
+            if *before == at {
+                at = *after;
+            }
+        }
+        if now.as_ref().is_ok_and(|now| *now == at) {
+            return Standing::Same;
+        }
+        match &chain.writing {
+            Some((file, before))
+                if *before == at
+                    && now
+                        .as_ref()
+                        .is_ok_and(|now| file.only_change(before, now)) =>
+            {
+                Standing::Writing
+            }
+            _ => Standing::Changed,
+        }
+    }
+
+    /// Run a change that takes the exclusive policy lock itself, and record it
+    /// if `exact` confirms the old and the new text of `file`.
+    ///
+    /// The caller holds no policy guard. `change` runs at most once, and its
+    /// result is returned unchanged.
+    ///
+    /// # Errors
+    /// The first lock was busy. Nothing was changed.
+    pub(in crate::session_serve_remote) fn record<T>(
+        &self,
+        remote: &Path,
+        file: PolicyFile,
+        exact: impl FnOnce(&str, &str) -> bool,
+        change: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let dir = open_private(remote).map_err(|_| "the device policy cannot be read")?;
+        let (step, old) = {
+            let _policy = lock_current_remote(remote, &dir)?;
+            // Read before sampling is no gap: both happen under the lock.
+            (self.begin(&dir, file), policy_text(&dir, file))
+        };
+        let result = change();
+        if let (Some(step), Some(old)) = (step, old) {
+            let policy = (0..LOCK_ATTEMPTS).find_map(|_| lock_current_remote(remote, &dir).ok());
+            if policy.is_some() && policy_text(&dir, file).is_some_and(|new| exact(&old, &new)) {
+                step.finish(&dir, true);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Step<'_> {
+    /// Record the change, if exactly the announced file was replaced and
+    /// `exact` says that its content differs by this change only.
+    pub(in crate::session_serve_remote) fn finish(mut self, dir: &File, exact: bool) {
+        self.open = false;
+        let mut chain = self
+            .own
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((file, before)) = chain.writing.take() else {
+            return;
+        };
+        let Ok(after) = enrollment(dir) else {
+            return;
+        };
+        if exact && before != after && file.only_change(&before, &after) {
+            if chain.steps.len() == MAX_OWN_CHANGES {
+                chain.steps.pop_front();
+            }
+            chain.steps.push_back((before, after));
+        }
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.own
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .writing = None;
+        }
+    }
+}
+
+/// One policy file as text. Read only to compare it with its next version.
+fn policy_text(dir: &File, file: PolicyFile) -> Option<String> {
+    let file = open_beneath(dir.as_fd(), Path::new(file.name()), OpenMode::read_only()).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_POLICY_BYTES).then_some(text)
+}
+
 /// Shared identity generation only. No wake or DoD authority crosses domains.
+/// Strict on purpose: here every change counts, also one of this gateway.
 pub(in crate::session_serve_remote) fn enrollment_revision(
     dir: &File,
 ) -> Result<ContentDigest, PortError> {
@@ -139,7 +342,7 @@ pub(super) struct Policy {
     home: PathBuf,
     path: PathBuf,
     directory: File,
-    enrolled: [Generation; 3],
+    enrolled: Sample,
     pins: Arc<PeerPolicyGate>,
     member: VerifiedUserMembership,
 }
@@ -159,8 +362,8 @@ impl Policy {
             .and_then(|registry| registry.owner_provisioning_membership(&device))
             .map_err(|_| PortError::Revoked)?;
         if !settings.grant.matches_member(&member)
-            || pins.expected.is_none()
-            || pins.fingerprints.get(member.node.as_str()) != Some(&member.key_fingerprint)
+            || !pins.bound()
+            || pins.fingerprint(member.node.as_str()) != Some(member.key_fingerprint)
             || member.issued_revision == 0
         {
             return Err(PortError::Revoked);
@@ -212,9 +415,18 @@ impl Policy {
         if member != &self.member
             || !self.pins.current()
             || remote_state_dir(&self.home).ok().as_ref() != Some(&self.path)
-            || !self.same_enrollment()
-            || !active_device(&self.path, member)
-                .is_ok_and(|device| device.tier == PermissionTier::Owner)
+        {
+            return Err(PortError::Revoked);
+        }
+        match self.standing() {
+            Standing::Same => {}
+            Standing::Writing => {
+                return Err(PortError::Busy("the device policy is changing".into()));
+            }
+            Standing::Changed => return Err(PortError::Revoked),
+        }
+        if !active_device(&self.path, member)
+            .is_ok_and(|device| device.tier == PermissionTier::Owner)
         {
             return Err(PortError::Revoked);
         }
@@ -222,16 +434,23 @@ impl Policy {
     }
 
     /// A rewritten policy or replacement directory invalidates old consent,
-    /// even if the operator immediately restores the old display values.
+    /// even if the operator immediately restores the old display values. Only
+    /// the recorded changes of this gateway do not, nor one that is running.
     pub(super) fn same_enrollment(&self) -> bool {
+        self.standing() != Standing::Changed
+    }
+
+    fn standing(&self) -> Standing {
         let Ok(current) = open_private(&self.path).and_then(|file| file.metadata()) else {
-            return false;
+            return Standing::Changed;
         };
         let Ok(mounted) = self.directory.metadata() else {
-            return false;
+            return Standing::Changed;
         };
-        (mounted.dev(), mounted.ino()) == (current.dev(), current.ino())
-            && enrollment(&self.directory).is_ok_and(|now| now == self.enrolled)
+        if (mounted.dev(), mounted.ino()) != (current.dev(), current.ino()) {
+            return Standing::Changed;
+        }
+        self.pins.own.standing(&self.directory, &self.enrolled)
     }
 
     pub(super) fn with_owner(
@@ -250,3 +469,6 @@ impl Policy {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod own_change_tests;

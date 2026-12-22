@@ -895,6 +895,7 @@ mod tests {
         };
         Ok(())
     }
+
     #[test]
     fn only_a_message_of_the_assistant_takes_feedback_and_it_never_raises() -> TestResult {
         let id = format!("uia-opening-v1-{}", "ab".repeat(32));

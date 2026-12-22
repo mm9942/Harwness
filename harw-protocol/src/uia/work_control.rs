@@ -1,6 +1,6 @@
-//! Admit, stop or steer one job of the selected assistant. Each right is
-//! granted separately and off by default. No tool, workspace path, budget,
-//! approval or replay of an uncertain effect can enter this channel.
+//! Admit, stop, pause, resume or steer one job of the selected assistant. Each
+//! right is granted separately and off by default. No tool, workspace path,
+//! budget, approval or replay of an uncertain effect can enter this channel.
 
 use std::num::NonZeroU64;
 
@@ -19,6 +19,8 @@ use super::{
 
 pub const ASSISTANT_WORK_INSTRUCTION_BYTES: usize = 4096;
 const MAX_THREAD_BYTES: usize = 96;
+/// Workspaces the host may offer for new work.
+const MAX_WORKSPACES: usize = 4;
 
 /// Rights of this device, reported only here and never in the v1 permission
 /// reply.
@@ -27,6 +29,7 @@ const MAX_THREAD_BYTES: usize = 96;
 pub struct AssistantWorkRights {
     pub admit: bool,
     pub cancel: bool,
+    /// Also permits to pause and resume.
     pub steer: bool,
 }
 
@@ -36,7 +39,9 @@ impl AssistantWorkRights {
         match operation {
             AssistantWorkOperation::Admit => self.admit,
             AssistantWorkOperation::Cancel => self.cancel,
-            AssistantWorkOperation::Steer => self.steer,
+            AssistantWorkOperation::Steer
+            | AssistantWorkOperation::Pause
+            | AssistantWorkOperation::Resume => self.steer,
         }
     }
 }
@@ -47,6 +52,8 @@ pub enum AssistantWorkOperation {
     Admit,
     Cancel,
     Steer,
+    Pause,
+    Resume,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,6 +83,19 @@ pub enum AssistantWorkChange {
         lease_epoch: u64,
         text: String,
     },
+    /// Hold the job at its next safe point. Its time budget keeps running.
+    Pause {
+        work: String,
+        expected: u64,
+        lease_epoch: u64,
+    },
+    /// Continue a job that the owner paused. It never answers a question of
+    /// the job.
+    Resume {
+        work: String,
+        expected: u64,
+        lease_epoch: u64,
+    },
 }
 
 impl AssistantWorkChange {
@@ -85,14 +105,19 @@ impl AssistantWorkChange {
             Self::Admit { .. } => AssistantWorkOperation::Admit,
             Self::Cancel { .. } => AssistantWorkOperation::Cancel,
             Self::Steer { .. } => AssistantWorkOperation::Steer,
+            Self::Pause { .. } => AssistantWorkOperation::Pause,
+            Self::Resume { .. } => AssistantWorkOperation::Resume,
         }
     }
 
-    /// The existing job of a stop or an instruction.
+    /// The existing job of every change except an admission.
     fn work(&self) -> Option<&str> {
         match self {
             Self::Admit { .. } => None,
-            Self::Cancel { work, .. } | Self::Steer { work, .. } => Some(work),
+            Self::Cancel { work, .. }
+            | Self::Steer { work, .. }
+            | Self::Pause { work, .. }
+            | Self::Resume { work, .. } => Some(work),
         }
     }
 
@@ -112,7 +137,9 @@ impl AssistantWorkChange {
                     && body(objective, ASSISTANT_WORK_INSTRUCTION_BYTES)
                     && workspace.as_deref().is_none_or(id_valid)
             }
-            Self::Cancel { work, expected, .. } => work_handle(work) && *expected < u64::MAX,
+            Self::Cancel { work, expected, .. }
+            | Self::Pause { work, expected, .. }
+            | Self::Resume { work, expected, .. } => work_handle(work) && *expected < u64::MAX,
             Self::Steer {
                 work,
                 expected,
@@ -140,6 +167,15 @@ pub struct AssistantWorkControlTarget {
     pub lease_epoch: u64,
     pub can_cancel: bool,
     pub can_steer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_pause: bool,
+    /// Only for a pause of the owner, never for a question of the job.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_resume: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AssistantWorkControlTarget {
@@ -148,35 +184,41 @@ impl AssistantWorkControlTarget {
         work_handle(&self.work)
             && self.title.as_deref().is_none_or(label)
             && (!self.can_cancel || (rights.cancel && open))
-            && (!self.can_steer || (rights.steer && open))
+            && (!(self.can_steer || self.can_pause || self.can_resume) || (rights.steer && open))
     }
 
-    /// Whether this is exactly the job state that the change names.
+    /// Whether this is still the attempt that the change names. A heartbeat
+    /// raises the revision inside one attempt, so only the lease epoch must be
+    /// equal. An older revision than the displayed one is never accepted.
     fn matches(&self, change: &AssistantWorkChange) -> bool {
-        match change {
-            AssistantWorkChange::Admit { .. } => false,
+        let (possible, work, expected, lease_epoch) = match change {
+            AssistantWorkChange::Admit { .. } => return false,
             AssistantWorkChange::Cancel {
                 work,
                 expected,
                 lease_epoch,
-            } => {
-                self.can_cancel
-                    && self.work == *work
-                    && self.revision == *expected
-                    && self.lease_epoch == *lease_epoch
-            }
+            } => (self.can_cancel, work, expected, lease_epoch),
             AssistantWorkChange::Steer {
                 work,
                 expected,
                 lease_epoch,
                 ..
-            } => {
-                self.can_steer
-                    && self.work == *work
-                    && self.revision == *expected
-                    && self.lease_epoch == *lease_epoch
-            }
-        }
+            } => (self.can_steer, work, expected, lease_epoch),
+            AssistantWorkChange::Pause {
+                work,
+                expected,
+                lease_epoch,
+            } => (self.can_pause, work, expected, lease_epoch),
+            AssistantWorkChange::Resume {
+                work,
+                expected,
+                lease_epoch,
+            } => (self.can_resume, work, expected, lease_epoch),
+        };
+        possible
+            && self.work == *work
+            && self.revision >= *expected
+            && self.lease_epoch == *lease_epoch
     }
 }
 
@@ -248,8 +290,11 @@ pub enum AssistantWorkOutcome {
     /// Accepted, but not proof of a stop. The client follows the job and
     /// never repeats the request.
     Requested,
+    /// Handed to the next step of the job, not proof that it was followed.
     Delivered,
     Cancelled,
+    Paused,
+    Resumed,
     AlreadyTerminal,
     /// The effect is unknown and must not be repeated.
     Unconfirmed,
@@ -273,7 +318,7 @@ pub struct AssistantWorkReceipt {
 
 impl AssistantWorkReceipt {
     fn valid(&self, checked_at: Timestamp) -> bool {
-        use AssistantWorkOperation::{Admit, Cancel, Steer};
+        use AssistantWorkOperation::{Admit, Cancel, Pause, Resume, Steer};
         use AssistantWorkOutcome::*;
         valid_request_id(&self.request_id)
             && work_handle(&self.work)
@@ -286,6 +331,8 @@ impl AssistantWorkReceipt {
                         Requested | Cancelled | AlreadyTerminal | Unconfirmed
                     )
                     | (Steer, Requested | Delivered | AlreadyTerminal | Unconfirmed)
+                    | (Pause, Requested | Paused | AlreadyTerminal | Unconfirmed)
+                    | (Resume, Requested | Resumed | AlreadyTerminal | Unconfirmed)
             )
     }
 }
@@ -297,6 +344,11 @@ pub enum AssistantWorkControlResult {
         /// Present for exactly an inspection that named a job.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Box<AssistantWorkControlTarget>>,
+        /// Names of the workspaces for new work. The host issues them, and
+        /// only an inspection without a job and with the right to admit
+        /// returns them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        workspaces: Vec<String>,
     },
     Review {
         review: String,
@@ -348,9 +400,14 @@ impl AssistantWorkControlReply {
         }
         let current = |until| reviewable(until, self.checked_at, self.expires_at);
         let valid = match (&request.action, &self.result) {
-            (A::Inspect { work }, R::View { target }) => match (work, target) {
-                (None, None) => true,
-                (Some(work), Some(target)) => target.work == *work && target.valid(self.rights),
+            (A::Inspect { work }, R::View { target, workspaces }) => match (work, target) {
+                (None, None) => {
+                    workspaces.is_empty()
+                        || (self.rights.admit && workspaces_valid(workspaces.as_slice()))
+                }
+                (Some(work), Some(target)) => {
+                    workspaces.is_empty() && target.work == *work && target.valid(self.rights)
+                }
                 _ => false,
             },
             (
@@ -376,7 +433,10 @@ impl AssistantWorkControlReply {
                             None => named.is_none(),
                         },
                         (
-                            AssistantWorkChange::Cancel { .. } | AssistantWorkChange::Steer { .. },
+                            AssistantWorkChange::Cancel { .. }
+                            | AssistantWorkChange::Steer { .. }
+                            | AssistantWorkChange::Pause { .. }
+                            | AssistantWorkChange::Resume { .. },
                             Some(target),
                         ) => {
                             workspace.is_none()
@@ -412,6 +472,14 @@ impl AssistantWorkControlReply {
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
+}
+
+fn workspaces_valid(names: &[String]) -> bool {
+    names.len() <= MAX_WORKSPACES
+        && names
+            .iter()
+            .enumerate()
+            .all(|(index, name)| id_valid(name) && !names[..index].contains(name))
 }
 
 #[cfg(test)]
@@ -451,6 +519,32 @@ mod tests {
         }
     }
 
+    fn pause() -> AssistantWorkChange {
+        AssistantWorkChange::Pause {
+            work: "job".into(),
+            expected: 4,
+            lease_epoch: 2,
+        }
+    }
+
+    fn resume() -> AssistantWorkChange {
+        AssistantWorkChange::Resume {
+            work: "job".into(),
+            expected: 4,
+            lease_epoch: 2,
+        }
+    }
+
+    fn view(
+        target: Option<AssistantWorkControlTarget>,
+        workspaces: &[&str],
+    ) -> AssistantWorkControlResult {
+        AssistantWorkControlResult::View {
+            target: target.map(Box::new),
+            workspaces: workspaces.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
     fn apply(change: AssistantWorkChange) -> TestResult<AssistantWorkControlRequest> {
         select(AssistantWorkControlAction::Apply {
             request_id: "once".into(),
@@ -470,6 +564,8 @@ mod tests {
             lease_epoch: 2,
             can_cancel: true,
             can_steer: true,
+            can_pause: false,
+            can_resume: false,
         }
     }
 
@@ -532,8 +628,12 @@ mod tests {
                 .is_ok_and(|reply| reply.validate_for(&request).is_ok())
         })?;
         assert!(review(target(), 91)?.validate_for(&request).is_err());
+        // A heartbeat raised the revision. It is still the same attempt.
+        let mut beaten = target();
+        beaten.revision = 5;
+        review(beaten, 90)?.validate_for(&request)?;
         let mut wrong = target();
-        wrong.revision = 5;
+        wrong.revision = 3;
         assert!(review(wrong, 90)?.validate_for(&request).is_err());
         let mut wrong = target();
         wrong.lease_epoch = 3;
@@ -566,7 +666,7 @@ mod tests {
 
     #[test]
     fn only_possible_outcomes_with_the_same_request_id_are_receipts() -> TestResult {
-        use AssistantWorkOperation::{Admit, Cancel, Steer};
+        use AssistantWorkOperation::{Admit, Cancel, Pause, Resume, Steer};
         use AssistantWorkOutcome::*;
         for (operation, change, allowed) in [
             (Admit, admit()?, vec![Admitted, Unconfirmed]),
@@ -580,6 +680,16 @@ mod tests {
                 steer(),
                 vec![Requested, Delivered, AlreadyTerminal, Unconfirmed],
             ),
+            (
+                Pause,
+                pause(),
+                vec![Requested, Paused, AlreadyTerminal, Unconfirmed],
+            ),
+            (
+                Resume,
+                resume(),
+                vec![Requested, Resumed, AlreadyTerminal, Unconfirmed],
+            ),
         ] {
             let request = apply(change)?;
             assert!(request.action.writes());
@@ -588,6 +698,8 @@ mod tests {
                 Requested,
                 Delivered,
                 Cancelled,
+                Paused,
+                Resumed,
                 AlreadyTerminal,
                 Unconfirmed,
             ] {
@@ -655,25 +767,90 @@ mod tests {
     #[test]
     fn rights_can_be_read_without_naming_a_job() -> TestResult {
         let request = select(AssistantWorkControlAction::Inspect { work: None })?;
-        reply(&request, AssistantWorkControlResult::View { target: None })?
-            .validate_for(&request)?;
+        reply(&request, view(None, &[]))?.validate_for(&request)?;
         let named = select(AssistantWorkControlAction::Inspect {
             work: Some("job".into()),
         })?;
         for (result, valid) in [
-            (AssistantWorkControlResult::View { target: None }, false),
-            (
-                AssistantWorkControlResult::View {
-                    target: Some(Box::new(target())),
-                },
-                true,
-            ),
+            (view(None, &[]), false),
+            (view(Some(target()), &[]), true),
+            (view(Some(target()), &["notes"]), false),
             (AssistantWorkControlResult::Protected, true),
             (AssistantWorkControlResult::Conflict, false),
         ] {
             let answer = reply(&named, result)?;
             assert_eq!(answer.validate_for(&named).is_ok(), valid);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pause_and_resume_need_the_steer_right_and_their_own_flag() -> TestResult {
+        for change in [pause(), resume()] {
+            let paused = matches!(change, AssistantWorkChange::Pause { .. });
+            let request = select(AssistantWorkControlAction::Preview { change })?;
+            round(&request)?;
+            strict(&request, &["", "/action", "/action/change"])?;
+            let review = |can_pause, can_resume| {
+                reply(
+                    &request,
+                    AssistantWorkControlResult::Review {
+                        review: "cd".repeat(32),
+                        review_until: at(150)?,
+                        target: Some(Box::new(AssistantWorkControlTarget {
+                            can_pause,
+                            can_resume,
+                            ..target()
+                        })),
+                        workspace: None,
+                    },
+                )
+            };
+            let answer = review(paused, !paused)?;
+            round(&answer)?;
+            strict(&answer, &["/result", "/result/target"])?;
+            answer.validate_for(&request)?;
+            assert!(review(!paused, paused)?.validate_for(&request).is_err());
+            let mut denied = answer;
+            denied.rights.steer = false;
+            assert!(denied.validate_for(&request).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_names_belong_to_an_inspection_with_the_right_to_admit() -> TestResult {
+        let request = select(AssistantWorkControlAction::Inspect { work: None })?;
+        for (names, valid) in [
+            (&["notes", "offers"][..], true),
+            (&["notes", "notes"], false),
+            (&["/srv/notes"], false),
+            (&["a", "b", "c", "d"], true),
+            (&["a", "b", "c", "d", "e"], false),
+        ] {
+            let answer = reply(&request, view(None, names))?;
+            round(&answer)?;
+            assert_eq!(answer.validate_for(&request).is_ok(), valid, "{names:?}");
+        }
+        let mut denied = reply(&request, view(None, &["notes"]))?;
+        strict(&denied, &["/result"])?;
+        denied.rights.admit = false;
+        assert!(denied.validate_for(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_without_the_newer_flags_keeps_its_wire_form() -> TestResult {
+        let old = json!({
+            "work": "job", "kind": "job", "title": "Compare offers", "state": "running",
+            "revision": 4, "lease_epoch": 2, "can_cancel": true, "can_steer": true,
+        });
+        assert!(serde_json::from_value::<AssistantWorkControlTarget>(old.clone())? == target());
+        assert_eq!(serde_json::to_value(target())?, old);
+        assert_eq!(
+            serde_json::to_value(view(None, &[]))?,
+            json!({"kind": "view"})
+        );
         Ok(())
     }
 }

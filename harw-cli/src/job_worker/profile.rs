@@ -138,9 +138,10 @@ fn approved_cycle(jobs: &JobStore, row: &StoredJob, cwd: Option<&Path>) -> bool 
     input.workspace_root.as_deref() == Some(cwd.as_path())
 }
 
-// The memory of a cycle checks the owner of the part again and does not know
-// every assistant. A claim would only fail the job, so it stays `Ready`.
-fn cycle_finds_its_part(jobs: &JobStore, root: Option<&JobRuntimeRoot>, stored: &StoredJob) -> bool {
+// The memory of a cycle, and of a run with released sources, checks the owner
+// of the part again and does not know every assistant. A claim would only fail
+// the job, so it stays `Ready`.
+fn job_finds_its_part(jobs: &JobStore, root: Option<&JobRuntimeRoot>, stored: &StoredJob) -> bool {
     !is_part_ledger(jobs)
         || root.is_some_and(|root| {
             !matches!(
@@ -158,17 +159,19 @@ pub(super) fn may_serve(
     stored: &StoredJob,
 ) -> bool {
     let cwd = root.map(|root| root.cwd.as_path());
-    let Ok((effective, _)) = effective_job(stored) else {
+    let Ok((effective, released)) = effective_job(stored) else {
         return false;
     };
     let row = effective.as_ref();
     if intent_cycle_job::is_intent_cycle_kind(&row.job.kind) {
-        return approved_cycle(jobs, row, cwd) && cycle_finds_its_part(jobs, root, stored);
+        return approved_cycle(jobs, row, cwd) && job_finds_its_part(jobs, root, stored);
     }
     if !work_driver_job::is_work_driver_kind(&row.job.kind) {
         return true;
     }
-    if !crate::chat_work_driver::serve_can_claim(jobs, cwd, &row.job.id) {
+    if !crate::chat_work_driver::serve_can_claim(jobs, cwd, &row.job.id)
+        || (released.is_some() && !job_finds_its_part(jobs, root, stored))
+    {
         return false;
     }
     match jobs.work_driver_launch_digest(&row.job.id) {

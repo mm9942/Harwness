@@ -24,6 +24,8 @@ mod child_info_outbox;
 #[cfg(unix)]
 mod child_info_receipt;
 #[cfg(unix)]
+mod client_visit;
+#[cfg(unix)]
 mod object;
 #[cfg(unix)]
 mod replay;
@@ -47,6 +49,10 @@ pub use child_info_outbox::{
 #[cfg(unix)]
 pub use child_info_receipt::{
     sign_child_info_receipt, sign_committed_child_info_receipt, sign_rejected_child_info_receipt,
+};
+#[cfg(unix)]
+pub use client_visit::{
+    ClientVisitDestination, ClientVisitReservation, open_client_visit, seal_client_visit,
 };
 #[cfg(unix)]
 pub use issuing::{AttemptIssue, EndpointIssue, EndpointIssuer};

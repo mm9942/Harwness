@@ -266,7 +266,7 @@ impl<'wire> AuthenticatedSealedControl<'wire> {
         .map_err(SealedControlOpenError::reason)
     }
 
-    fn open_exact(
+    pub(super) fn open_exact(
         self,
         key: &SealedRecipientKey,
         now_ms: u64,

@@ -134,6 +134,7 @@ use harw_agent_dsl::roles::AgentRoleId;
 use harw_core::{ModelProvider, StateStore, TurnInput, TurnOutcome, run_turn};
 use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, WorkId};
 use harw_ops::kanban::{RoleAccess, role_access};
+use harw_ops::memory_job::{JobMemory, effective_job, is_released_source_kind};
 use harw_ops::work_driver::{
     DEFAULT_WORK_DRIVER_WALL as DEFAULT_RUN_WALL, WORK_DRIVER_INPUT_SCHEMA_VERSION,
     WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput, WorkDriverPlanJobInput,
@@ -2603,6 +2604,16 @@ pub(super) async fn execute_work_driver_claim(
             };
         }
     };
+    // Ein Lauf mit freigegebenen Quellen läuft wie der enthaltene; `record`
+    // bleibt der gespeicherte Job.
+    let declared = match effective_job(&record) {
+        Ok((run, _)) => check_input_declared_scope(&claim.scope, &run.input),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(reason) = declared {
+        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver job rejected before any model call");
+        return JobOutcome::Failed { reason };
+    }
     let driver_input = match WorkDriverRunInput::from_job(&record) {
         Ok(input) => input,
         Err(_) => {
@@ -2615,6 +2626,13 @@ pub(super) async fn execute_work_driver_claim(
         return JobOutcome::Blocked {
             reason: MISSING_RUNTIME_ROOT.to_owned(),
         };
+    };
+    let project_guard = match ProjectGuard::of(runtime_root, &job_store, &record) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver project memory refused");
+            return JobOutcome::Failed { reason };
+        }
     };
     let (target, goals, tenant) = match &driver_input {
         WorkDriverRunInput::Goal(input) => {
@@ -2753,6 +2771,7 @@ pub(super) async fn execute_work_driver_claim(
         plan: plan_services,
         tenant,
         parent: None,
+        project: project_guard.clone(),
     }
     .with_parent_claim(
         Arc::clone(&job_store),
@@ -2772,6 +2791,11 @@ pub(super) async fn execute_work_driver_claim(
     }
     let budgeted = gate.provider(budgeted);
     let tool_meter = gate.meter(tool_meter);
+    // Außen: ein Lauf ohne sein Projektgedächtnis reserviert nichts mehr.
+    let (budgeted, tool_meter) = match project_guard.as_ref() {
+        Some(guard) => (guard.provider(budgeted), guard.meter(tool_meter)),
+        None => (budgeted, tool_meter),
+    };
     let spawner = JobTurnSpawner {
         context,
         runtime_root,
@@ -2867,6 +2891,14 @@ pub(super) async fn execute_work_driver_claim(
         && let Err(reason) = gate.validate().await
     {
         needs_input(&reason)
+    } else {
+        outcome
+    };
+    let outcome = if matches!(outcome, JobOutcome::Succeeded { .. })
+        && let Some(guard) = project_guard.as_ref()
+        && let Err(reason) = guard.check()
+    {
+        JobOutcome::Failed { reason }
     } else {
         outcome
     };
@@ -3084,7 +3116,11 @@ fn open_goal_store(
 ) -> Result<Arc<dyn GoalStore>, String> {
     let prepared = has_admitted_launch(record);
     let goals_dir = project_goals_directory(runtime_root, jobs)?;
-    let root = worker_goal_root(&goals_dir, goal_id, prepared);
+    // Arbeit aus einer Chat-Nachricht hat ein eigenes Ziel neben dem
+    // Job-Speicher; es verdrängt nie das Ziel des Projekts.
+    let private = crate::chat_work_driver::message_goal_root(jobs, goal_id)
+        .filter(|root| prepared && root.is_dir());
+    let root = private.unwrap_or_else(|| worker_goal_root(&goals_dir, goal_id, prepared));
     let store = FileGoalStore::new(&root)
         .map_err(|error| {
             // Der Fehler nennt den Pfad und damit den Teil.
@@ -3119,6 +3155,112 @@ fn worker_goal_root(goals_dir: &Path, goal_id: &str, prepared: bool) -> PathBuf 
     }
 }
 
+/// Prüft das Projektgedächtnis eines Laufs vor jeder Wirkung erneut.
+///
+/// Ein gewöhnlicher Lauf eines gewöhnlichen Projekts hat keines.
+enum ProjectGuard {
+    /// Ein Lauf mit freigegebenen Quellen; endet mit der Freigabe.
+    Released(Box<JobMemory>),
+    /// Ein Lauf im Teil eines isolierten Projekts.
+    Part(Arc<harw_home::ResolvedHomeContext>),
+}
+
+impl ProjectGuard {
+    /// `stored` ist der gespeicherte Job, nicht die enthaltene Arbeit.
+    fn of(
+        root: &JobRuntimeRoot,
+        jobs: &JobStore,
+        stored: &harw_job_runtime::StoredJob,
+    ) -> Result<Option<Arc<Self>>, String> {
+        if is_released_source_kind(&stored.job.kind) {
+            return JobMemory::open(jobs, &root.home, &root.cwd, stored)
+                .map(|memory| Some(Arc::new(Self::Released(Box::new(memory)))))
+                .map_err(|error| error.to_string());
+        }
+        Ok(match ledger_memory(&root.home, &root.cwd, jobs)? {
+            LedgerMemory::Part(part) => Some(Arc::new(Self::Part(part.context))),
+            LedgerMemory::Profile => None,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Released(memory) => memory.check().map_err(|error| error.to_string()),
+            Self::Part(context) => {
+                harw_runtime::recheck(context).map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    fn provider(self: &Arc<Self>, inner: Arc<dyn ModelProvider>) -> Arc<dyn ModelProvider> {
+        Arc::new(ProjectGuardedProvider {
+            guard: Arc::clone(self),
+            inner,
+        })
+    }
+
+    fn meter(
+        self: &Arc<Self>,
+        inner: Arc<dyn harw_core::ToolCallMeter>,
+    ) -> Arc<dyn harw_core::ToolCallMeter> {
+        Arc::new(ProjectGuardedMeter {
+            guard: Arc::clone(self),
+            inner,
+        })
+    }
+}
+
+/// Äußerster Provider eines Laufs mit [`ProjectGuard`].
+struct ProjectGuardedProvider {
+    guard: Arc<ProjectGuard>,
+    inner: Arc<dyn ModelProvider>,
+}
+
+impl ModelProvider for ProjectGuardedProvider {
+    fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            self.guard
+                .check()
+                .map_err(harw_core::ModelError::RequestFailed)?;
+            self.inner.respond(request).await
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &SessionId,
+    ) -> Option<harw_core::model::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
+}
+
+/// Äußerster Werkzeugzähler eines Laufs mit [`ProjectGuard`].
+struct ProjectGuardedMeter {
+    guard: Arc<ProjectGuard>,
+    inner: Arc<dyn harw_core::ToolCallMeter>,
+}
+
+impl harw_core::ToolCallMeter for ProjectGuardedMeter {
+    fn admit_tool_call<'a>(&'a self, tool: &'a str) -> harw_core::ToolCallAdmissionFuture<'a> {
+        Box::pin(async move {
+            self.guard.check()?;
+            self.inner.admit_tool_call(tool).await
+        })
+    }
+}
+
 enum GoalStoreSource {
     Bound(Arc<dyn GoalStore>),
     PlanOnly(PathBuf),
@@ -3133,6 +3275,8 @@ struct StoreGoalAccess {
     /// mandantenlose Goals bleiben sichtbar).
     tenant: Option<TenantId>,
     parent: Option<ParentClaimAccess>,
+    /// Vor jeder Evidenz geprüft; `None` ohne eigenes Projektgedächtnis.
+    project: Option<Arc<ProjectGuard>>,
 }
 
 struct ParentClaimAccess {
@@ -3169,6 +3313,7 @@ impl StoreGoalAccess {
             plan,
             tenant: input.tenant.clone(),
             parent: None,
+            project: None,
         }
     }
 
@@ -3420,6 +3565,9 @@ impl GoalAccess for StoreGoalAccess {
                 .map(|parent| parent.jobs.hold_live_lease(&parent.token))
                 .transpose()
                 .map_err(|_| "WorkDriver lease lost before evidence publication.")?;
+            if let Some(project) = self.project.as_ref() {
+                project.check()?;
+            }
             let event = scoped
                 .apply_guarded(
                     GoalAction::AttachEvidence {
@@ -4397,6 +4545,213 @@ mod tests {
         assert!(goals.starts_with(&layout.root));
         assert!(project_goals_directory(&garden, &profile).is_err());
         assert!(project_goals_directory(&shop, &jobs).is_err());
+        Ok(())
+    }
+
+    /// Ein bereiter `work_driver`-Job für `driver_input`.
+    fn driver_row(id: WorkId, driver_input: &WorkDriverJobInput) -> TestResult<StoredJob> {
+        let now = Timestamp::now();
+        let mut job = Job::new(
+            id,
+            JobKind::Custom(WORK_DRIVER_JOB_KIND.to_owned()),
+            Budget::unbounded(),
+            RetryPolicy {
+                max_attempts: 1,
+                base_delay: SignedDuration::from_secs(1),
+                factor: 1.0,
+                max_delay: SignedDuration::from_secs(1),
+                jitter: 0.0,
+            },
+            now,
+        );
+        job.mark_ready(now).map_err(ctx("mark ready"))?;
+        Ok(StoredJob {
+            job,
+            scope: JobScope::new(
+                TenantId::from_str("tenant"),
+                WorkspaceId::from_str("workspace"),
+                ApprovalActor::Operator {
+                    id: "operator".to_owned(),
+                },
+            ),
+            input: serde_json::to_value(driver_input).map_err(ctx("input json"))?,
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+    }
+
+    /// Umhüllt `row` mit einer Quelle, die kein Projekt freigegeben hat.
+    fn with_unknown_source(row: StoredJob) -> TestResult<StoredJob> {
+        let project =
+            |digit: &str| harw_memory::ProjectId::parse(&digit.repeat(32)).map_err(ctx("project"));
+        let source = harw_ops::memory_job::ReleasedSourceRef {
+            project: project("a")?,
+            part: harw_memory::PartId::parse(&"b".repeat(64)).map_err(ctx("part"))?,
+            epoch: 1,
+        };
+        harw_ops::memory_job::wrap_released_source(row, project("c")?, vec![source])
+            .map_err(ctx("wrap"))
+    }
+
+    #[test]
+    fn a_prepared_message_job_opens_its_own_goal_and_never_creates_it() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+        use harw_types::ContentDigest;
+
+        let world = World::new()?;
+        let shop = JobRuntimeRoot {
+            home: world.home.clone(),
+            cwd: world.folder("shop")?,
+        };
+        let jobs = JobStore::new(&world.profile_dir());
+        let mut driver_input = input(2);
+        driver_input.goal_id = format!("message-{}", ContentDigest::of(b"one message"));
+        let private = some_or(
+            crate::chat_work_driver::message_goal_root(&jobs, &driver_input.goal_id),
+            "message goal root",
+        )?;
+        // Dieselbe Kennung, die `work_driver.enqueue` für Revision 1 bildet.
+        let mut proposal = b"harw/work-driver/approved-proposal/v1\0".to_vec();
+        serde_json::to_writer(
+            &mut proposal,
+            &(
+                "tenant",
+                "workspace",
+                driver_input.goal_id.as_str(),
+                1_u64,
+                None::<(&str, u64)>,
+            ),
+        )
+        .map_err(ctx("proposal"))?;
+        let id = WorkId::from_str(format!("work-driver-{}", ContentDigest::of(&proposal)));
+        let unprepared = driver_row(id, &driver_input)?;
+        let mut prepared = unprepared.clone();
+        prepared.input["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(b"launch"));
+
+        // Ohne das Verzeichnis gilt der bisherige Ort, der das Ziel nicht hat.
+        assert!(open_goal_store(&shop, &jobs, &driver_input.goal_id, &prepared).is_err());
+        assert!(!private.exists());
+
+        let mut message = goal(vec![]);
+        message.id = GoalId::new(driver_input.goal_id.as_str());
+        FileGoalStore::new(&private)
+            .map_err(ctx("message goal store"))?
+            .apply(GoalAction::Set { goal: message }, "human:alice")
+            .map_err(ctx("set message goal"))?;
+        let opened = open_goal_store(&shop, &jobs, &driver_input.goal_id, &prepared)
+            .map_err(TestError::Unexpected)?;
+        let current = opened.current().map_err(ctx("message goal"))?;
+        assert_eq!(current.id.as_str(), driver_input.goal_id);
+
+        // Ein direkter Job sucht weiter nur bei den Zielen des Projekts.
+        let opened = open_goal_store(&shop, &jobs, &driver_input.goal_id, &unprepared)
+            .map_err(TestError::Unexpected)?;
+        assert!(opened.current().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_run_with_its_own_project_memory_is_guarded_and_it_fails_closed() -> TestResult {
+        use crate::job_worker::prompt_claim_guard_tests::empty_request;
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let root_of = |cwd: PathBuf| JobRuntimeRoot {
+            home: world.home.clone(),
+            cwd,
+        };
+        let profile = JobStore::new(&world.profile_dir());
+        let shop = root_of(world.folder("shop")?);
+        let plain = driver_row(WorkId::from_str("plain"), &input(2))?;
+        let guard = ProjectGuard::of(&shop, &profile, &plain).map_err(TestError::Unexpected)?;
+        assert!(guard.is_none(), "an ordinary run has no guard");
+
+        let wrapped = with_unknown_source(plain.clone())?;
+        let refused = some_or(ProjectGuard::of(&shop, &profile, &wrapped).err(), "refusal")?;
+        assert_eq!(
+            refused,
+            harw_ops::memory_job::JobMemoryError::ReleaseEnded.to_string()
+        );
+
+        let garden = root_of(world.isolated("garden")?);
+        let chat = world.memory(&garden.cwd)?;
+        let layout = some_or(chat.context().memory.part_layout(), "part of the chat")?;
+        let jobs = JobStore::new(&layout.root);
+        let guard = some_or(
+            ProjectGuard::of(&garden, &jobs, &plain).map_err(TestError::Unexpected)?,
+            "guard of the part",
+        )?;
+        let model = Arc::new(harw_core::RecordingModelProvider::new());
+        let guarded = guard.provider(Arc::clone(&model) as Arc<dyn ModelProvider>);
+        assert!(guarded.respond(empty_request()).await.is_ok());
+        assert_eq!(model.recorded().len(), 1);
+
+        world.damage_registry()?;
+        assert!(guard.check().is_err());
+        assert!(guarded.respond(empty_request()).await.is_err());
+        assert_eq!(model.recorded().len(), 1, "no call without the memory");
+        let goals = Arc::new(InMemoryGoalStore::new());
+        goals
+            .apply(GoalAction::Set { goal: goal(vec![]) }, "human:alice")
+            .map_err(ctx("set goal"))?;
+        let mut access =
+            StoreGoalAccess::for_input(Arc::clone(&goals) as Arc<dyn GoalStore>, None, &input(2));
+        access.project = Some(guard);
+        assert!(
+            access
+                .attach_evidence("g-utf8", &[evidence("cargo test")])
+                .is_err()
+        );
+        let kept = goals.current().map_err(ctx("goal"))?;
+        assert!(kept.evidence.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_run_whose_release_ended_fails_without_a_model_call() -> TestResult {
+        use crate::runtime_entry::memory_fixture::World;
+
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        let jobs = Arc::new(JobStore::new(&world.profile_dir()));
+        let row = with_unknown_source(driver_row(WorkId::from_str("ended"), &input(2))?)?;
+        jobs.admit(&row).map_err(ctx("admit"))?;
+        let model = Arc::new(harw_core::RecordingModelProvider::new());
+        let services = crate::job_worker::WorkerServices::new(
+            Arc::clone(&jobs),
+            Arc::new(harw_core::JobExecutionRegistry::new()),
+            Arc::clone(&model) as Arc<dyn ModelProvider>,
+            None,
+            Arc::new(JobWorkerContext {
+                transcript_root: world.profile_dir().join("jobs/transcripts"),
+                configured_submitters: Arc::new(BTreeSet::new()),
+                runtime_root: Some(JobRuntimeRoot {
+                    home: world.home.clone(),
+                    cwd: shop,
+                }),
+                knowledge: None,
+                verify_runner: None,
+            }),
+        );
+        assert!(
+            services
+                .run_one(row.job.id.clone(), row.input.clone(), None)
+                .await
+        );
+        let stored = jobs.get(&row.job.id).map_err(ctx("job"))?;
+        assert_eq!(
+            stored.completion.map(|completion| completion.outcome),
+            Some(JobOutcome::Failed {
+                reason: harw_ops::memory_job::JobMemoryError::ReleaseEnded.to_string(),
+            })
+        );
+        assert!(model.recorded().is_empty());
         Ok(())
     }
 
@@ -7374,6 +7729,7 @@ mod tests {
             plan: None,
             tenant,
             parent: None,
+            project: None,
         };
         access
             .require_plan_unbound(&plan)
@@ -7404,6 +7760,7 @@ mod tests {
             plan: None,
             tenant: foreign_plan.tenant.clone(),
             parent: None,
+            project: None,
         };
         foreign
             .require_plan_unbound(&foreign_plan)

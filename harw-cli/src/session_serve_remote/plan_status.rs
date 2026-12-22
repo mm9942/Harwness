@@ -116,7 +116,7 @@ pub(super) fn mount(
     public_key: &[u8],
 ) {
     if config.private_remote_writer
-        || pins.expected.is_none()
+        || !pins.bound()
         || remote_state_dir(&config.home).ok() != Some(config.remote_dir())
     {
         return;
@@ -170,8 +170,7 @@ impl Source {
         let grant = &held.lease.grant;
         allow(
             self.pins.current()
-                && self.pins.fingerprints.get(member.node.as_str())
-                    == Some(&member.key_fingerprint)
+                && self.pins.fingerprint(member.node.as_str()) == Some(member.key_fingerprint)
                 && held.lease.recipient
                     == self.owner.recipient(
                         &self.home,

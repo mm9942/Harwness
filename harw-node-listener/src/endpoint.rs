@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{ClientStreamScope, identity::IdentityMapper};
 
 mod standing;
-use standing::{Standing, owners, standing_viewer};
+use standing::{Standing, owners};
 
 /// A separately mounted, explicitly authorized local server source.
 /// Implementations must read the local grant on every descriptor lookup,

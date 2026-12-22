@@ -923,6 +923,18 @@
     "vi": "Bỏ bản nháp này",
     "hi": "यह मसौदा छोड़ें"
   },
+  "uia_topics.to_draft": {
+    "en": "Back to the draft",
+    "de": "Zurück zum Entwurf",
+    "es": "Volver al borrador",
+    "fr": "Retour au brouillon",
+    "pt": "Voltar ao rascunho",
+    "ja": "下書きに戻る",
+    "zh-CN": "返回草稿",
+    "ko": "초안으로 돌아가기",
+    "vi": "Quay lại bản nháp",
+    "hi": "मसौदे पर लौटें"
+  },
   "uia_topics.checks_hint": {
     "en": "Choose a finished check of this device. No new check starts.",
     "de": "Wähle eine fertige Prüfung dieses Geräts. Es startet keine neue Prüfung.",
