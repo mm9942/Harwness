@@ -2,6 +2,8 @@
 //! An activation keeps a versioned reference only. The client never asks a
 //! peer to enumerate records or to run a search over a remote index.
 
+#[cfg(not(feature = "onion-internal-probe"))]
+mod absent;
 #[cfg(feature = "onion-internal-probe")]
 mod client;
 #[cfg(feature = "onion-internal-probe")]
@@ -13,16 +15,29 @@ mod network;
 #[cfg(all(test, feature = "onion-internal-probe"))]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use harw_protocol::{
     internal_probe::{InternalDestination, InternalEndpoint},
     uia::AssistantInstanceId,
 };
+use harw_types::NodeId;
 
 use super::{inference::Destination, mutations::Outcome, *};
 
+#[cfg(not(feature = "onion-internal-probe"))]
+pub(super) use absent::{Approved, Fetched};
+#[cfg(feature = "onion-internal-probe")]
+pub(super) use client::{Approved, Fetched};
+
 const MAX_REMOTE: usize = 64;
+const MAX_SOURCES: usize = 4;
+
+/// Whether this build can reach another host at all.
+pub(super) const AVAILABLE: bool = cfg!(feature = "onion-internal-probe");
+pub(super) const UNSUPPORTED: &str =
+    "Für Fernquellen wird die Funktion onion-internal-probe benötigt.";
+pub(super) const NOT_PRIVATE: &str = "Private Speicher können keine Fernquellen verwenden.";
 
 #[derive(Debug, Subcommand, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -166,7 +181,7 @@ impl Offer {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
     Shared,
     Project,
     Profile,
@@ -213,6 +228,39 @@ struct Attachment {
     expires_at: Timestamp,
 }
 
+/// Exact release that a local question used. It names no text and stays valid
+/// only as long as this device holds the same ticket under the same name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoteSource {
+    pub(super) alias: String,
+    pub(super) ticket: ContentDigest,
+    pub(super) revision: NonZeroU64,
+    pub(super) expires_at: Timestamp,
+}
+
+/// The same release as the owner sees it in a preview.
+#[derive(Serialize)]
+pub(super) struct Described {
+    #[serde(flatten)]
+    pub(super) source: RemoteSource,
+    pub(super) host: NodeId,
+    pub(super) kind: Kind,
+    pub(super) selector: RecordSelector,
+    pub(super) updated: Timestamp,
+}
+
+pub(super) fn valid_sources(sources: &[RemoteSource]) -> bool {
+    sources.len() <= MAX_SOURCES
+        && sources.iter().all(|source| valid_fact_name(&source.alias))
+        && sources
+            .iter()
+            .map(|source| &source.alias)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == sources.len()
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Federation {
@@ -247,6 +295,27 @@ impl Federation {
             &row.ticket.selector != selector
                 || read.is_some_and(|id| id != row.ticket.read_revision)
         });
+    }
+
+    fn held(&self, source: &RemoteSource) -> Option<&Attachment> {
+        self.attached
+            .get(&source.alias)
+            .filter(|row| row.ticket.id().is_ok_and(|id| id == source.ticket))
+    }
+
+    pub(super) fn holds(&self, source: &RemoteSource) -> bool {
+        self.held(source).is_some()
+    }
+
+    pub(super) fn describe(&self, source: &RemoteSource) -> Option<Described> {
+        let ticket = &self.held(source)?.ticket;
+        Some(Described {
+            source: source.clone(),
+            host: ticket.offer.source.identity.node.clone(),
+            kind: ticket.kind.clone(),
+            selector: ticket.selector.clone(),
+            updated: ticket.updated,
+        })
     }
 
     /// Releases of own records to other hosts.
@@ -284,6 +353,27 @@ impl Federation {
 }
 
 impl State {
+    /// End of the given releases, if this device still holds exactly these for
+    /// this processor. Local only: a withdrawal at the source is not seen here.
+    pub(super) fn current_sources(
+        &self,
+        context: &Context<'_>,
+        expected: &[RemoteSource],
+        processor: &Destination,
+    ) -> Result<Timestamp, HostError> {
+        let Some(deadline) = expected.iter().map(|source| source.expires_at).min() else {
+            return Ok(Timestamp::MAX);
+        };
+        let names = expected
+            .iter()
+            .map(|source| source.alias.clone())
+            .collect::<Vec<_>>();
+        if self.approved_sources(context, &names, processor)? != expected {
+            return Err(HostError::Revoked);
+        }
+        Ok(deadline)
+    }
+
     pub(super) fn remote_change(
         &mut self,
         context: &Context<'_>,
@@ -293,6 +383,9 @@ impl State {
     ) -> Result<Outcome, HostError> {
         #[cfg(not(feature = "onion-internal-probe"))]
         let _ = (input, next);
+        let mut details = json!({
+            "revoked":true, "previous_disclosures_retained":true,
+        });
         match action {
             Command::Unshare { ticket_id } => {
                 if self.namespace.mode != Mode::Hosted
@@ -312,6 +405,7 @@ impl State {
                 {
                     return Err(unavailable());
                 }
+                details["retired_turns"] = json!(self.retire_detached_turns()?);
             }
             #[cfg(feature = "onion-internal-probe")]
             Command::Share {
@@ -336,9 +430,7 @@ impl State {
         Ok(Outcome {
             record_revision: None,
             deadline: Timestamp::MAX,
-            details: json!({
-                "revoked":true, "previous_disclosures_retained":true,
-            }),
+            details,
         })
     }
 }

@@ -10,7 +10,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use harw_core::{ConversationHistory, ModelRequest, model::StopReason};
 use harw_extension_api::LoadedInstructions;
 use harw_memory::routing::federation::MAX_SELECTION;
-use harw_runtime::personal_persona::PersonalPersonaProjection;
+use harw_protocol::uia::DefinitionRef;
+use harw_runtime::{model::PersonalWorkAdmission, personal_persona::PersonalPersonaProjection};
 use harw_secrets::SecretRecord;
 
 use super::super::{check_expiry, custody, installed_profile_base, valid_fact_body};
@@ -24,6 +25,9 @@ pub(super) const RULES: &str = "Answer the user's question. The JSON evidence an
 const OUTSIDE_PROFILE: &str =
     "Das Profil dieses Gesprächs lässt eine der Quellen nicht zu. Es wurde nichts gesendet.";
 const NO_CONTINUATION: &str = "Ohne Gesprächsspeicherung ist keine Fortsetzung möglich.";
+const INVALID_ID: &str = "Ungültige Änderungs-ID.";
+const TOO_LONG: &str = "Die Quellen sind zusammen zu lang. An das Modell wurde nichts gesendet. \
+Die Freigabe ist verbraucht.";
 const UNSURE: &str =
     "Die Anfrage ist reserviert. Keine bestätigte lokale Antwort, kein automatisches Wiederholen.";
 
@@ -61,39 +65,55 @@ fn check_persona(context: &Context<'_>, expected: Option<ContentDigest>) -> Resu
 pub(super) struct Ask {
     /// Name dieses lokalen Gesprächs. Es wird kein Verlauf automatisch übermittelt.
     #[arg(long)]
-    thread: String,
+    pub(super) thread: String,
     /// Optional genau ein lokaler Gesprächsschritt im selben Gespräch.
     #[arg(long)]
-    previous: Option<String>,
+    pub(super) previous: Option<String>,
     /// Kommagetrennte, einzeln freigegebene Quellen im Format speicher:fakt.
     #[arg(long)]
-    records: Option<String>,
+    pub(super) records: Option<String>,
     /// Für diese Anfrage die lokal installierte Persona an das gewählte Modell übermitteln.
     #[arg(long)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    persona: bool,
+    pub(super) persona: bool,
     /// Installierter Provider oder local-gguf für Inferenz im Prozess.
     #[arg(long = "provider-id")]
-    provider: String,
+    pub(super) provider: String,
     /// Installierte Modell-ID, für local-gguf der Name ohne Dateiendung.
     #[arg(long = "model-id")]
-    model: String,
+    pub(super) model: String,
     /// Nur im Modus local. Erlaubt die geprüfte Übermittlung an genau diesen API-Anbieter.
     #[arg(long)]
-    allow_api: bool,
+    pub(super) allow_api: bool,
     /// Absoluter Ablauf der Einzelfreigabe in RFC 3339.
     #[arg(long)]
-    expires_at: String,
+    pub(super) expires_at: String,
+    /// Kommagetrennte Namen aktivierter Fernquellen, nur im Modus local. Weder Frage noch
+    /// lokale Inhalte gehen an deren Hosts.
+    #[arg(long, value_delimiter = ',')]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sources: Vec<String>,
+    /// Frage und Antwort trotz Fernquellen lokal speichern. Ohne Wirkung, wenn der Speicher
+    /// keine Gespräche behält.
+    #[arg(long, requires = "sources")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) store_turn: bool,
+}
+
+impl Ask {
+    pub(super) fn uses_sources(&self) -> bool {
+        !self.sources.is_empty()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Source {
-    selector: RecordSelector,
-    revision: NonZeroU64,
+pub(super) struct Source {
+    pub(super) selector: RecordSelector,
+    pub(super) revision: NonZeroU64,
     digest: ContentDigest,
     read_grant: NonZeroU64,
-    updated: Timestamp,
+    pub(super) updated: Timestamp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,7 +125,12 @@ pub(super) struct Turn {
     persona: Option<ContentDigest>,
     destination: Destination,
     sources: Vec<Source>,
+    /// Releases of other hosts that the answer depends on, never their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remote: Vec<remote::RemoteSource>,
     question: ContentDigest,
+    /// With remote sources this covers the local part only. Their text is
+    /// unknown when the question is reserved.
     payload: ContentDigest,
     confirmation: ContentDigest,
     requested: Timestamp,
@@ -131,6 +156,7 @@ impl Turn {
                 .is_none_or(|old| old != id && valid_fact_name(old))
             && self.sources.len() <= MAX_SELECTION
             && self.sources.iter().all(|s| s.selector.valid())
+            && remote::valid_sources(&self.remote)
             && self.reserved.get() <= revision
             && self.requested < self.expires_at
     }
@@ -157,7 +183,7 @@ impl Turn {
             }
             deadline = deadline.min(expires);
         }
-        Ok(deadline)
+        Ok(deadline.min(state.current_sources(context, &self.remote, &self.destination)?))
     }
 
     fn open(&self, context: &Context<'_>, state: &State, id: &str) -> Result<Exchange, HostError> {
@@ -274,11 +300,13 @@ impl State {
             .previous
             .as_ref()
             .filter(|id| self.kept_turn(id).is_some());
-        Ok(
-            json!({"thread":turn.thread, "turn":id, "mode":self.namespace.mode,
+        let mut report = json!({"thread":turn.thread, "turn":id, "mode":self.namespace.mode,
             "processor":turn.destination,"sources":turn.sources, "previous":previous,
-            "question":exchange.question, "answer":exchange.answer, "automatic_sync":false}),
-        )
+            "question":exchange.question, "answer":exchange.answer, "automatic_sync":false});
+        if !turn.remote.is_empty() {
+            report["remote_sources"] = json!(turn.remote);
+        }
+        Ok(report)
     }
 
     pub(super) fn forget_turn(&mut self, id: &str) -> Result<usize, HostError> {
@@ -318,11 +346,29 @@ impl State {
         }
     }
 
+    /// Remove turns that used a remote source this device no longer holds,
+    /// with everything that follows from them.
+    pub(super) fn retire_detached_turns(&mut self) -> Result<usize, HostError> {
+        let mut removed = 0;
+        while let Some(id) = self
+            .turns
+            .iter()
+            .find(|(_, turn)| turn.remote.iter().any(|source| !self.remote.holds(source)))
+            .map(|(id, _)| id.clone())
+        {
+            removed += self.forget_turn(&id)?;
+        }
+        Ok(removed)
+    }
+
+    /// The local part of a question. `remote` are approved releases of other
+    /// hosts. They limit it, but their text is never part of it.
     fn payload(
         &self,
         context: &Context<'_>,
         ask: &Ask,
         question: &str,
+        remote: &[remote::RemoteSource],
     ) -> Result<Payload, HostError> {
         if self.namespace.mode == Mode::Hosted
             || !valid_fact_name(&ask.thread)
@@ -335,9 +381,24 @@ impl State {
             Some(raw) => RecordSelector::selection(raw).ok_or_else(unavailable)?,
             None => Vec::new(),
         };
-        let mut deadline = Timestamp::MAX;
+        let mut deadline = remote
+            .iter()
+            .map(|source| source.expires_at)
+            .min()
+            .unwrap_or(Timestamp::MAX);
         let mut sources = Vec::new();
-        let profile = self.effective(context, profile::Conversation::Thread(&ask.thread))?;
+        let conversation = profile::Conversation::Thread(&ask.thread);
+        let profile = self.effective(context, conversation)?;
+        // A narrowed pin names every source of its conversation, and the name
+        // of a remote source cannot be among them.
+        if !remote.is_empty()
+            && (!profile.mounts
+                || self
+                    .pin(&context.identity, conversation)?
+                    .is_some_and(|pin| pin.narrowed.is_some()))
+        {
+            return Err(HostError::Denied(OUTSIDE_PROFILE.into()));
+        }
         // Check the whole selection before opening even the first value. A
         // previous step uses only sources of this selection, checked below.
         for selector in &selectors {
@@ -368,6 +429,7 @@ impl State {
             if row.thread != ask.thread
                 || (row.persona.is_some() && row.persona != persona)
                 || !row.sources.iter().all(|old| sources.contains(old))
+                || !row.remote.iter().all(|old| remote.contains(old))
             {
                 return Err(HostError::Revoked);
             }
@@ -419,9 +481,9 @@ struct Attempt {
     revision: NonZeroU64,
     owner: ContentDigest,
     approval: ContentDigest,
-    route: Resolved,
-    /// The turn of a store that keeps none. It exists only here, and neither
-    /// the question nor the answer is written anywhere.
+    route: Arc<Resolved>,
+    /// The turn of a question that is not kept. It exists only here, and
+    /// neither the question nor the answer is written anywhere.
     unsaved: Option<Turn>,
 }
 
@@ -526,13 +588,24 @@ impl Attempt {
         )
     }
 
-    fn infer(self: Arc<Self>, prompt: &str) -> Result<Zeroizing<String>, String> {
+    /// `sources` asks the other hosts again. The local check follows once
+    /// more, because that can take a while. No lock is held meanwhile.
+    fn infer(
+        self: Arc<Self>,
+        prompt: &str,
+        sources: Option<PersonalWorkAdmission>,
+    ) -> Result<Zeroizing<String>, String> {
         let guard = Arc::clone(&self);
         self.route.infer(
             &self.home,
             prompt,
             self.query.persona,
-            Arc::new(move || guard.current(None).is_ok()),
+            Arc::new(move || {
+                guard.current(None).is_ok()
+                    && sources
+                        .as_ref()
+                        .is_none_or(|fresh| fresh() && guard.current(None).is_ok())
+            }),
         )
     }
 }
@@ -543,7 +616,7 @@ impl Resolved {
         home: &Path,
         prompt: &str,
         persona: bool,
-        current: harw_runtime::model::PersonalWorkAdmission,
+        current: PersonalWorkAdmission,
     ) -> Result<Zeroizing<String>, String> {
         if prompt.len() > MAX_INPUT {
             return Err(UNSURE.into());
@@ -591,24 +664,149 @@ impl Resolved {
     }
 }
 
-enum Reservation {
-    Report(Value),
+/// One question of the owner at this device. It holds private text, so
+/// neither this nor any result below has a `Debug` form.
+pub(super) struct Request<'a> {
+    pub(super) home: &'a Path,
+    pub(super) device: &'a DeviceId,
+    pub(super) requested: Option<&'a str>,
+    pub(super) mode: Mode,
+    pub(super) id: &'a str,
+    pub(super) query: &'a Ask,
+    pub(super) question: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// This build cannot reach another host.
+    Unsupported,
+    /// Nothing was fetched or sent. The same request tells whether it is
+    /// reserved.
+    Refused(String),
+    /// The approval is used. Never repeat this automatically.
+    Spent(String),
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Unsupported => remote::UNSUPPORTED.into(),
+            Refusal::Refused(text) | Refusal::Spent(text) => text,
+        }
+    }
+}
+
+pub(super) enum Prepared {
+    Review(Box<Review>),
+    Replayed(Replayed),
+}
+
+pub(super) enum Reply {
+    Answered(Answer),
+    Replayed(Replayed),
+}
+
+/// Everything that one confirmation approves.
+pub(super) struct Review {
+    pub(super) thread: String,
+    pub(super) profile: Shown,
+    pub(super) turn: String,
+    pub(super) mode: Mode,
+    pub(super) question_digest: ContentDigest,
+    pub(super) sources: Vec<Source>,
+    pub(super) remote_sources: Vec<remote::Described>,
+    pub(super) persona_digest: Option<ContentDigest>,
+    pub(super) persona_definition: Option<DefinitionRef>,
+    pub(super) previous: Option<String>,
+    pub(super) processor: Destination,
+    pub(super) provider_retention_possible: bool,
+    pub(super) expires_at: Timestamp,
+    pub(super) transcript: settings::TranscriptPolicy,
+    /// Whether question and answer stay in the local store.
+    pub(super) stores_turn: bool,
+    pub(super) confirmation: String,
+}
+
+impl Review {
+    pub(super) fn report(&self) -> Value {
+        let mut report = json!({"state":"preview", "thread":self.thread, "profile":self.profile,
+            "turn":self.turn,"mode":self.mode, "question_digest":self.question_digest,
+            "sources":self.sources, "persona_digest":self.persona_digest,
+            "persona_definition":self.persona_definition,
+            "previous":self.previous, "processor":self.processor,
+            "provider_retention_possible":self.provider_retention_possible,
+            "expires_at":self.expires_at,
+            "automatic_sync":false, "canonical_history":false, "tools":false,
+            "transcript":self.transcript, "stores_turn":self.stores_turn,
+            "confirmation":self.confirmation});
+        if !self.remote_sources.is_empty() {
+            report["remote_sources"] = json!(self.remote_sources);
+            report["question_sent_to_sources"] = json!(false);
+        }
+        report
+    }
+}
+
+pub(super) struct Answer {
+    pub(super) thread: String,
+    pub(super) turn: String,
+    pub(super) mode: Mode,
+    pub(super) processor: Destination,
+    pub(super) text: Zeroizing<String>,
+    pub(super) stored: bool,
+    pub(super) remote_sources: Vec<remote::RemoteSource>,
+}
+
+impl Answer {
+    pub(super) fn report(&self) -> Value {
+        let mut report = json!({"state":"answered","thread":self.thread,"turn":self.turn,
+            "mode":self.mode, "processor":self.processor,"answer":self.text.as_str(),
+            "stored":self.stored, "automatic_sync":false});
+        if !self.remote_sources.is_empty() {
+            report["remote_sources"] = json!(self.remote_sources);
+        }
+        report
+    }
+}
+
+/// An already reserved request. It is never sent again.
+pub(super) struct Replayed {
+    pub(super) turn: String,
+    pub(super) reserved_revision: NonZeroU64,
+    pub(super) answered: bool,
+    pub(super) stored: bool,
+}
+
+impl Replayed {
+    pub(super) fn report(&self) -> Value {
+        json!({"state":"replayed", "turn":self.turn,
+            "reserved_revision":self.reserved_revision, "answered":self.answered,
+            "stored":self.stored, "sent_again":false})
+    }
+}
+
+pub(super) enum Reservation {
+    Replayed(Replayed),
+    Review(Box<Review>),
     Pending(Box<Pending>),
 }
 
-struct Pending {
+pub(super) struct Pending {
     owner: ContentDigest,
     revision: NonZeroU64,
     approval: ContentDigest,
     namespace: Namespace,
     payload: Payload,
+    remote: Vec<remote::RemoteSource>,
+    /// Present exactly if the question names remote sources.
+    approved: Option<remote::Approved>,
     unsaved: Option<Turn>,
 }
 
 /// Profile that a question works under, as shown and bound in its approval.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Shown {
+pub(super) enum Shown {
     Held(profile::Held),
     /// Without a stored turn there is no thread to pin.
     Loose {
@@ -616,6 +814,336 @@ enum Shown {
         revision: u64,
         new: bool,
     },
+}
+
+impl Request<'_> {
+    /// What can be refused before a route is resolved or a store opened.
+    fn check(&self) -> Result<(), Refusal> {
+        if !valid_fact_name(self.id) {
+            return Err(Refusal::Refused(INVALID_ID.into()));
+        }
+        if self.query.uses_sources() {
+            if self.mode != Mode::Local {
+                return Err(Refusal::Refused(remote::NOT_PRIVATE.into()));
+            }
+            if !remote::AVAILABLE {
+                return Err(Refusal::Unsupported);
+            }
+        }
+        Ok(())
+    }
+
+    fn decide(&self, token: Option<&str>) -> Result<(Arc<Resolved>, Reservation), Refusal> {
+        self.check()?;
+        // Resolving a route does not create a provider or acquire credentials.
+        // GGUF file hashing happens before opening any membership or space lock.
+        let route = Resolved::load(self.home, self.mode, self.query).map_err(Refusal::Refused)?;
+        let reservation = local::with_live(
+            self.home,
+            self.device,
+            self.requested,
+            self.mode,
+            &Action::Ask(self.query.clone()),
+            |context, namespace, owner, check| {
+                self.reserve(
+                    &route.destination,
+                    token,
+                    context,
+                    namespace,
+                    owner,
+                    &|| {
+                        if !route.current(self.home) {
+                            return Err(HostError::Revoked);
+                        }
+                        check()
+                    },
+                )
+            },
+        )
+        .map_err(Refusal::Refused)?;
+        Ok((Arc::new(route), reservation))
+    }
+
+    /// Without a token this writes nothing. The right one commits exactly one
+    /// receipt, before anything is fetched or sent.
+    pub(super) fn reserve(
+        &self,
+        destination: &Destination,
+        token: Option<&str>,
+        context: &Context<'_>,
+        namespace: &Namespace,
+        owner: ContentDigest,
+        live: &dyn Fn() -> Result<(), HostError>,
+    ) -> Result<Reservation, HostError> {
+        let (id, query) = (self.id, self.query);
+        let mut store = store::Store::open(context.instance, namespace, token.is_some())?;
+        let mut state = store.read()?;
+        let key = digest(&("uia-space-mutation/v1", namespace, id))?.to_string();
+        let input = ContentDigest::of(self.question.as_bytes());
+        let request = digest(&("uia-local-question/v1", namespace, id, query, input))?;
+        if let Some(receipt) = state.receipts.get(&key) {
+            if receipt.request != request
+                || token.is_some_and(|token| token != receipt.confirmation)
+            {
+                return Err(HostError::Revoked);
+            }
+            let turn = state.kept_turn(id);
+            return Ok(Reservation::Replayed(Replayed {
+                turn: id.to_owned(),
+                reserved_revision: receipt.revision,
+                answered: turn.is_some_and(|t| t.answer.is_some()),
+                stored: turn.is_some(),
+            }));
+        }
+        if state.turn_id_used(id)? {
+            return Err(HostError::Denied(
+                "Die Änderungs-ID ist bereits anders belegt.".into(),
+            ));
+        }
+        if !state.transcript.stores() && query.previous.is_some() {
+            return Err(HostError::Denied(NO_CONTINUATION.into()));
+        }
+        // The rule of the store wins over the wish of one question.
+        let stores = state.transcript.stores() && (!query.uses_sources() || query.store_turn);
+        // Turns past their end go in the commit of this question.
+        state.retire_due_turns(context.now);
+        // Both the reservation and its later answer need a slot. Without
+        // a stored turn there is only the receipt of the question.
+        if (stores && state.turns.len() >= MAX_TURNS)
+            || !state.make_room(if stores { 2 } else { 1 }, false)
+        {
+            return Err(HostError::Busy(
+                "Lokales Gesprächskontingent ausgeschöpft.".into(),
+            ));
+        }
+        let remote = if query.uses_sources() {
+            state.approved_sources(context, &query.sources, destination)?
+        } else {
+            Vec::new()
+        };
+        let payload = state.payload(context, query, self.question, &remote)?;
+        // Commits only together with the turn of this question.
+        let profile = if stores {
+            Shown::Held(state.hold_thread(context, &query.thread)?)
+        } else {
+            let conversation = profile::Conversation::Thread(&query.thread);
+            let effective = state.effective(context, conversation)?;
+            Shown::Loose {
+                preset: effective.preset,
+                revision: effective.revision,
+                new: false,
+            }
+        };
+        let rendered = ContentDigest::of(payload.rendered.as_bytes());
+        let approval = digest(&(
+            "uia-local-inference/v1",
+            request,
+            destination,
+            owner,
+            store.head(),
+            state.revision,
+            &payload.sources,
+            rendered,
+            rules(query.persona),
+            &profile,
+        ))?;
+        // The owner also approves whether this question is kept.
+        let approval = if state.transcript.is_default() {
+            approval
+        } else {
+            digest(&("uia-local-transcript/v1", approval, &state.transcript))?
+        };
+        let approval = if remote.is_empty() {
+            approval
+        } else {
+            digest(&("uia-local-sources/v1", approval, &remote, stores))?
+        };
+        let Some(token) = token else {
+            return Ok(Reservation::Review(Box::new(Review {
+                thread: query.thread.clone(),
+                profile,
+                turn: id.to_owned(),
+                mode: namespace.mode,
+                question_digest: input,
+                sources: payload.sources,
+                remote_sources: remote
+                    .iter()
+                    .map(|source| state.remote.describe(source).ok_or_else(unavailable))
+                    .collect::<Result<_, _>>()?,
+                persona_digest: payload.persona,
+                persona_definition: query.persona.then(|| context.catalog.definition.clone()),
+                previous: query.previous.clone(),
+                processor: destination.clone(),
+                provider_retention_possible: query.allow_api,
+                expires_at: payload.expires_at,
+                transcript: state.transcript,
+                stores_turn: stores,
+                confirmation: approval.to_string(),
+            })));
+        };
+        if token != approval.to_string() {
+            return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+        }
+        destination.authorize(context, &state, &payload.sources)?;
+        let revision = state
+            .revision
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(unavailable)?;
+        state.revision = revision.get();
+        state.previous = store.head();
+        state.receipts.insert(
+            key,
+            model::Receipt {
+                request,
+                confirmation: token.to_owned(),
+                revision,
+                record_revision: None,
+            },
+        );
+        let turn = Turn {
+            thread: query.thread.clone(),
+            previous: query.previous.clone(),
+            persona: payload.persona,
+            destination: destination.clone(),
+            sources: payload.sources.clone(),
+            remote: remote.clone(),
+            question: input,
+            payload: rendered,
+            confirmation: approval,
+            requested: context.now,
+            expires_at: payload.expires_at,
+            reserved: revision,
+            answer: None,
+        };
+        let unsaved = if stores {
+            state.turns.insert(id.to_owned(), turn);
+            None
+        } else {
+            Some(turn)
+        };
+        // Bound to the revision that this reservation commits.
+        let approved = (!remote.is_empty())
+            .then(|| {
+                state.approve_sources(
+                    context,
+                    self.requested,
+                    &query.sources,
+                    destination,
+                    payload.expires_at,
+                )
+            })
+            .transpose()?;
+        store.commit(&state, payload.expires_at, || {
+            check_persona(context, payload.persona)?;
+            live()
+        })?;
+        Ok(Reservation::Pending(Box::new(Pending {
+            owner,
+            revision,
+            approval,
+            namespace: namespace.clone(),
+            payload,
+            remote,
+            approved,
+            unsaved,
+        })))
+    }
+}
+
+/// Preview of a local question, with or without remote sources. Writes
+/// nothing and uses no network.
+pub(super) fn prepare_mixed(request: &Request<'_>) -> Result<Prepared, Refusal> {
+    match request.decide(None)?.1 {
+        Reservation::Review(review) => Ok(Prepared::Review(review)),
+        Reservation::Replayed(row) => Ok(Prepared::Replayed(row)),
+        Reservation::Pending(_) => Err(Refusal::Refused(unavailable().to_string())),
+    }
+}
+
+/// Ask once, with the exact confirmation of the review. Every failure after
+/// the reservation is final and nothing is repeated. This starts its own
+/// runtimes, so never call it on a thread that drives one.
+pub(super) fn dispatch_mixed(request: &Request<'_>, confirmation: &str) -> Result<Reply, Refusal> {
+    let (route, reservation) = request.decide(Some(confirmation))?;
+    let Pending {
+        owner,
+        revision,
+        approval,
+        namespace,
+        payload,
+        remote,
+        approved,
+        unsaved,
+    } = match reservation {
+        Reservation::Pending(pending) => *pending,
+        Reservation::Replayed(row) => return Ok(Reply::Replayed(row)),
+        Reservation::Review(_) => return Err(Refusal::Refused(unavailable().to_string())),
+    };
+    let stored = unsaved.is_none();
+    let attempt = Arc::new(Attempt {
+        home: request.home.to_owned(),
+        device: request.device.clone(),
+        requested: request.requested.map(str::to_owned),
+        query: request.query.clone(),
+        namespace,
+        id: request.id.to_owned(),
+        revision,
+        owner,
+        approval,
+        route: Arc::clone(&route),
+        unsaved,
+    });
+    let fetched = approved
+        .map(|sources| sources.fetch(route))
+        .transpose()
+        .map_err(Refusal::Spent)?;
+    let prompt = prompt(payload.rendered, fetched.as_ref())?;
+    let text = Arc::clone(&attempt)
+        .infer(&prompt, fetched.as_ref().map(remote::Fetched::admission))
+        .map_err(Refusal::Spent)?;
+    // The commit of the answer changes the revision that the sources are bound
+    // to. They are asked for the last time before it.
+    if fetched.as_ref().is_some_and(|sources| !sources.current()) {
+        return Err(Refusal::Spent(UNSURE.into()));
+    }
+    attempt
+        .current(Some((request.question, &text)))
+        .map_err(|_| Refusal::Spent(UNSURE.into()))?;
+    Ok(Reply::Answered(Answer {
+        thread: request.query.thread.clone(),
+        turn: request.id.to_owned(),
+        mode: request.mode,
+        processor: attempt.route.destination.clone(),
+        text,
+        stored,
+        remote_sources: remote,
+    }))
+}
+
+/// Remote text joins the local evidence only here, on its way to the model.
+fn prompt(
+    rendered: Zeroizing<String>,
+    fetched: Option<&remote::Fetched>,
+) -> Result<Zeroizing<String>, Refusal> {
+    let Some(fetched) = fetched else {
+        return Ok(rendered);
+    };
+    let joined =
+        join(&rendered, fetched.evidence()).ok_or_else(|| Refusal::Spent(UNSURE.into()))?;
+    if joined.len() > MAX_INPUT {
+        return Err(Refusal::Spent(TOO_LONG.into()));
+    }
+    Ok(joined)
+}
+
+fn join(rendered: &str, remote: &[Value]) -> Option<Zeroizing<String>> {
+    let mut input: Value = serde_json::from_str(rendered).ok()?;
+    input
+        .get_mut("evidence")?
+        .as_array_mut()?
+        .extend(remote.iter().cloned());
+    serde_json::to_string(&input).ok().map(Zeroizing::new)
 }
 
 pub(super) fn run(
@@ -626,195 +1154,25 @@ pub(super) fn run(
     query: &Ask,
     question: &str,
 ) -> Result<Value, String> {
-    let id = args
-        .mutation_id
-        .as_deref()
-        .filter(|id| valid_fact_name(id))
-        .ok_or("Ungültige Änderungs-ID.")?;
-    // Resolving a route does not create a provider or acquire credentials.
-    // GGUF file hashing happens before opening any membership or space lock.
-    let route = Resolved::load(home, args.mode, query)?;
-    let reservation = local::with_live(
+    let request = Request {
         home,
         device,
         requested,
-        args.mode,
-        &args.action,
-        |context, namespace, owner, check| {
-            let mut store =
-                store::Store::open(context.instance, namespace, args.confirm.is_some())?;
-            let mut state = store.read()?;
-            let key = digest(&("uia-space-mutation/v1", namespace, id))?.to_string();
-            let input = ContentDigest::of(question.as_bytes());
-            let request = digest(&("uia-local-question/v1", namespace, id, query, input))?;
-            if let Some(receipt) = state.receipts.get(&key) {
-                if receipt.request != request
-                    || args
-                        .confirm
-                        .as_ref()
-                        .is_some_and(|token| token != &receipt.confirmation)
-                {
-                    return Err(HostError::Revoked);
-                }
-                let turn = state.kept_turn(id);
-                return Ok(Reservation::Report(json!({"state":"replayed", "turn":id,
-                    "reserved_revision":receipt.revision, "answered":turn.is_some_and(|t| t.answer.is_some()),
-                    "stored":turn.is_some(), "sent_again":false})));
-            }
-            if state.turn_id_used(id)? {
-                return Err(HostError::Denied(
-                    "Die Änderungs-ID ist bereits anders belegt.".into(),
-                ));
-            }
-            let stores = state.transcript.stores();
-            if !stores && query.previous.is_some() {
-                return Err(HostError::Denied(NO_CONTINUATION.into()));
-            }
-            // Turns past their end go in the commit of this question.
-            state.retire_due_turns(context.now);
-            // Both the reservation and its later answer need a slot. Without
-            // a stored turn there is only the receipt of the question.
-            if (stores && state.turns.len() >= MAX_TURNS)
-                || !state.make_room(if stores { 2 } else { 1 }, false)
-            {
-                return Err(HostError::Busy(
-                    "Lokales Gesprächskontingent ausgeschöpft.".into(),
-                ));
-            }
-            let payload = state.payload(context, query, question)?;
-            // Commits only together with the turn of this question.
-            let profile = if stores {
-                Shown::Held(state.hold_thread(context, &query.thread)?)
-            } else {
-                let conversation = profile::Conversation::Thread(&query.thread);
-                let effective = state.effective(context, conversation)?;
-                Shown::Loose {
-                    preset: effective.preset,
-                    revision: effective.revision,
-                    new: false,
-                }
-            };
-            let rendered = ContentDigest::of(payload.rendered.as_bytes());
-            let approval = digest(&(
-                "uia-local-inference/v1",
-                request,
-                &route.destination,
-                owner,
-                store.head(),
-                state.revision,
-                &payload.sources,
-                rendered,
-                rules(query.persona),
-                &profile,
-            ))?;
-            // The owner also approves whether this question is kept.
-            let approval = if state.transcript.is_default() {
-                approval
-            } else {
-                digest(&("uia-local-transcript/v1", approval, &state.transcript))?
-            };
-            let Some(token) = &args.confirm else {
-                return Ok(Reservation::Report(
-                    json!({"state":"preview", "thread":query.thread, "profile":profile,
-                    "turn":id,"mode":args.mode, "question_digest":input, "sources":payload.sources,
-                    "persona_digest":payload.persona,
-                    "persona_definition":query.persona.then_some(&context.catalog.definition),
-                    "previous":query.previous, "processor":route.destination,
-                    "provider_retention_possible":query.allow_api, "expires_at":payload.expires_at,
-                    "automatic_sync":false, "canonical_history":false, "tools":false,
-                    "transcript":state.transcript, "confirmation":approval}),
-                ));
-            };
-            if token != &approval.to_string() {
-                return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
-            }
-            route
-                .destination
-                .authorize(context, &state, &payload.sources)?;
-            let revision = state
-                .revision
-                .checked_add(1)
-                .and_then(NonZeroU64::new)
-                .ok_or_else(unavailable)?;
-            state.revision = revision.get();
-            state.previous = store.head();
-            state.receipts.insert(
-                key,
-                model::Receipt {
-                    request,
-                    confirmation: token.clone(),
-                    revision,
-                    record_revision: None,
-                },
-            );
-            let turn = Turn {
-                thread: query.thread.clone(),
-                previous: query.previous.clone(),
-                persona: payload.persona,
-                destination: route.destination.clone(),
-                sources: payload.sources.clone(),
-                question: input,
-                payload: rendered,
-                confirmation: approval,
-                requested: context.now,
-                expires_at: payload.expires_at,
-                reserved: revision,
-                answer: None,
-            };
-            let unsaved = if stores {
-                state.turns.insert(id.to_owned(), turn);
-                None
-            } else {
-                Some(turn)
-            };
-            store.commit(&state, payload.expires_at, || {
-                check_persona(context, payload.persona)?;
-                check()
-            })?;
-            Ok(Reservation::Pending(Box::new(Pending {
-                owner,
-                revision,
-                approval,
-                namespace: namespace.clone(),
-                payload,
-                unsaved,
-            })))
-        },
-    )?;
-    let Pending {
-        owner,
-        revision,
-        approval,
-        namespace,
-        payload,
-        unsaved,
-    } = match reservation {
-        Reservation::Report(report) => return Ok(report),
-        Reservation::Pending(pending) => *pending,
+        mode: args.mode,
+        id: args.mutation_id.as_deref().ok_or(INVALID_ID)?,
+        query,
+        question,
     };
-    let stored = unsaved.is_none();
-    let attempt = Arc::new(Attempt {
-        home: home.to_owned(),
-        device: device.clone(),
-        requested: requested.map(str::to_owned),
-        query: query.clone(),
-        namespace,
-        id: id.to_owned(),
-        revision,
-        owner,
-        approval,
-        route,
-        unsaved,
-    });
-    let text = Arc::clone(&attempt).infer(&payload.rendered)?;
-    attempt
-        .current(Some((question, &text)))
-        .map_err(|_| UNSURE)?;
-    Ok(
-        json!({"state":"answered","thread":query.thread,"turn":id,"mode":args.mode,
-        "processor":attempt.route.destination,"answer":text.as_str(),"stored":stored,
-        "automatic_sync":false}),
-    )
+    Ok(match &args.confirm {
+        None => match prepare_mixed(&request)? {
+            Prepared::Review(review) => review.report(),
+            Prepared::Replayed(row) => row.report(),
+        },
+        Some(token) => match dispatch_mixed(&request, token)? {
+            Reply::Answered(answer) => answer.report(),
+            Reply::Replayed(row) => row.report(),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -876,8 +1234,10 @@ communication_style = "Calm and clear"
             .now
             .checked_add(jiff::SignedDuration::from_secs(300))?
             .to_string(),
+        sources: Vec::new(),
+        store_turn: false,
     };
-    let request = state.payload(&context, &ask, "Hello")?;
+    let request = state.payload(&context, &ask, "Hello", &[])?;
     let input: Value = serde_json::from_str(&request.rendered)?;
     assert_eq!(input["persona"]["name"], "Offline fixture");
     assert_eq!(input["persona"]["communication_style"], "Calm and clear");
@@ -886,9 +1246,9 @@ communication_style = "Calm and clear"
     check_persona(&context, request.persona)?;
     fs::write(&file, source.replace("Offline fixture", "Changed fixture"))?;
     assert!(check_persona(&context, request.persona).is_err());
-    assert!(state.payload(&context, &ask, "Hello").is_err());
+    assert!(state.payload(&context, &ask, "Hello", &[]).is_err());
     ask.persona = false;
-    let unstylized = state.payload(&context, &ask, "Hello")?;
+    let unstylized = state.payload(&context, &ask, "Hello", &[])?;
     assert!(unstylized.persona.is_none());
     assert!(!unstylized.rendered.contains("persona"));
     Ok(())
@@ -909,6 +1269,7 @@ pub(super) fn fixture_turn(
             "api":"local-gguf", "binding":mark,
         }))?,
         sources: Vec::new(),
+        remote: Vec::new(),
         question: mark,
         payload: mark,
         confirmation: mark,
@@ -945,13 +1306,15 @@ fn a_question_outside_the_pin_of_its_thread_is_refused() -> Result<(), Box<dyn s
             .now
             .checked_add(jiff::SignedDuration::from_secs(300))?
             .to_string(),
+        sources: Vec::new(),
+        store_turn: false,
     };
-    assert!(state.payload(&context, &ask, "Is it cold?").is_ok());
+    assert!(state.payload(&context, &ask, "Is it cold?", &[]).is_ok());
     assert_eq!(
         json!(state.hold_thread(&context, "home")?),
         json!({"preset":"local_shared", "revision":1, "new":true})
     );
-    assert!(state.payload(&context, &ask, "Is it cold?").is_ok());
+    assert!(state.payload(&context, &ask, "Is it cold?", &[]).is_ok());
     for pin in state.pins.values_mut() {
         pin.narrowed = Some(harw_protocol::uia::AssistantMemoryNarrowing {
             read: Vec::new(),
@@ -959,7 +1322,7 @@ fn a_question_outside_the_pin_of_its_thread_is_refused() -> Result<(), Box<dyn s
         });
     }
     assert!(matches!(
-        state.payload(&context, &ask, "Is it cold?"),
+        state.payload(&context, &ask, "Is it cold?", &[]),
         Err(HostError::Denied(text)) if text == OUTSIDE_PROFILE
     ));
     // Another thread is another conversation.
@@ -967,7 +1330,7 @@ fn a_question_outside_the_pin_of_its_thread_is_refused() -> Result<(), Box<dyn s
         thread: "office".into(),
         ..ask
     };
-    assert!(state.payload(&context, &other, "Is it cold?").is_ok());
+    assert!(state.payload(&context, &other, "Is it cold?", &[]).is_ok());
     Ok(())
 }
 
@@ -1101,4 +1464,168 @@ fn a_record_past_its_end_takes_every_turn_that_follows_from_it()
     assert_eq!((removed.records, removed.turns), (1, 2));
     assert!(state.turns.keys().eq(["alone"]));
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn fixture_ask(thread: &str, now: Timestamp) -> Result<Ask, Box<dyn std::error::Error>> {
+    Ok(Ask {
+        thread: thread.into(),
+        previous: None,
+        records: None,
+        persona: false,
+        provider: "local-gguf".into(),
+        model: "fixture".into(),
+        allow_api: false,
+        expires_at: now
+            .checked_add(jiff::SignedDuration::from_secs(120))?
+            .to_string(),
+        sources: Vec::new(),
+        store_turn: false,
+    })
+}
+
+/// Seal an answer to a stored turn as the commit after the model does.
+#[cfg(all(test, feature = "onion-internal-probe"))]
+pub(super) fn fixture_answer(
+    context: &Context<'_>,
+    state: &mut State,
+    id: &str,
+    question: &str,
+) -> Result<(), HostError> {
+    let namespace = state.namespace.clone();
+    let turn = state.turns.get_mut(id).ok_or_else(unavailable)?;
+    let data = serde_json::to_vec(&json!({"question":question,"answer":"Both."}))
+        .map_err(|_| unavailable())?;
+    let sealed = custody::seal(
+        context.instance,
+        &namespace.purpose(),
+        turn.scope(&namespace, id)?.as_bytes(),
+        &data,
+    )?;
+    turn.answer = Some(serde_json::from_slice(&sealed).map_err(|_| unavailable())?);
+    Ok(())
+}
+
+/// Old receipts and stores keep their digests, so nothing new may appear in
+/// a question or a turn without remote sources.
+#[cfg(test)]
+#[test]
+fn a_question_without_remote_sources_keeps_its_form() -> Result<(), Box<dyn std::error::Error>> {
+    let now = Timestamp::now();
+    let mut ask = fixture_ask("home", now)?;
+    let old = serde_json::to_value(&ask)?;
+    assert!(old.get("sources").is_none() && old.get("store_turn").is_none());
+    ask.sources = vec!["palette".into()];
+    ask.store_turn = true;
+    let new = serde_json::to_value(&ask)?;
+    assert_eq!(new["sources"], json!(["palette"]));
+    assert_eq!(new["store_turn"], true);
+
+    let old = serde_json::to_value(fixture_turn("home", now)?)?;
+    assert!(old.get("remote").is_none());
+    let read: Turn = serde_json::from_value(old.clone())?;
+    assert!(read.remote.is_empty() && read.valid("first", 1));
+    let source = |alias: &str| {
+        json!({"alias":alias, "ticket":ContentDigest::of(b"ticket"),
+            "revision":1, "expires_at":now})
+    };
+    for (aliases, valid) in [
+        (vec!["a", "b", "c", "d"], true),
+        (vec!["a", "a"], false),
+        (vec!["../a"], false),
+        (vec!["a", "b", "c", "d", "e"], false),
+    ] {
+        let mut stored = old.clone();
+        stored["remote"] = aliases.iter().copied().map(source).collect();
+        let turn: Turn = serde_json::from_value(stored)?;
+        assert_eq!(turn.valid("first", 1), valid, "{aliases:?}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn remote_text_only_extends_the_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    let local = json!({"evidence":[{"text":"local"}], "previous_exchange":null,
+        "question":"Which one?"});
+    let joined = join(&local.to_string(), &[json!({"text":"remote"})]).ok_or("not joined")?;
+    let mut expected = local.clone();
+    expected["evidence"] = json!([{"text":"local"}, {"text":"remote"}]);
+    assert_eq!(serde_json::from_str::<Value>(&joined)?, expected);
+    assert!(join("{}", &[]).is_none());
+    // Without remote sources the approved bytes go out unchanged.
+    let sent = prompt(Zeroizing::new(local.to_string()), None).map_err(String::from)?;
+    assert_eq!(sent.as_str(), local.to_string());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn remote_sources_are_refused_before_a_route_or_store_is_opened()
+-> Result<(), Box<dyn std::error::Error>> {
+    let device = DeviceId::try_from_str("fixture-device")?;
+    let mut ask = fixture_ask("home", Timestamp::now())?;
+    ask.sources = vec!["palette".into()];
+    let request = |mode, id| Request {
+        home: Path::new("/no-uia-fixture-here"),
+        device: &device,
+        requested: None,
+        mode,
+        id,
+        query: &ask,
+        question: "Which one?",
+    };
+    let refused = |request: Request<'_>, text: &str| {
+        let expected = Refusal::Refused(text.into());
+        prepare_mixed(&request).err() == Some(expected.clone())
+            && dispatch_mixed(&request, "0").err() == Some(expected)
+    };
+    assert!(refused(request(Mode::Local, "../first"), INVALID_ID));
+    assert!(refused(
+        request(Mode::Private, "first"),
+        remote::NOT_PRIVATE
+    ));
+    #[cfg(not(feature = "onion-internal-probe"))]
+    {
+        let request = request(Mode::Local, "first");
+        assert!(matches!(prepare_mixed(&request), Err(Refusal::Unsupported)));
+        assert!(matches!(
+            dispatch_mixed(&request, "0"),
+            Err(Refusal::Unsupported)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_stored_turn_is_a_choice_only_next_to_remote_sources() {
+    use clap::Parser as _;
+
+    let parse = |tail: &[&str]| {
+        let base = [
+            "harw",
+            "uia",
+            "memory",
+            "--device",
+            "device-a",
+            "spaces",
+            "--memory-mode",
+            "local",
+            "ask",
+            "--thread",
+            "art",
+            "--provider-id",
+            "local-gguf",
+            "--model-id",
+            "model",
+            "--expires-at",
+            "2027-01-02T03:04:05Z",
+        ];
+        crate::cli::Cli::try_parse_from([base.as_slice(), tail].concat())
+    };
+    assert!(parse(&[]).is_ok());
+    assert!(parse(&["--sources", "a,b"]).is_ok());
+    assert!(parse(&["--sources", "a,b", "--store-turn"]).is_ok());
+    assert!(parse(&["--store-turn"]).is_err());
 }

@@ -3,6 +3,8 @@
 //! with no remote cache, implicit history, listener, tools or write access.
 
 mod ask;
+mod mixed;
+pub(in crate::personal_uia_memory::spaces) use mixed::{Approved, Fetched};
 
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -19,8 +21,6 @@ use super::{
     network::{ERROR, Pool},
     *,
 };
-
-const MAX_SOURCES: usize = 4;
 
 pub(super) fn admissible_text(text: &str) -> bool {
     valid_fact_body(text) && !looks_like_instruction(text)

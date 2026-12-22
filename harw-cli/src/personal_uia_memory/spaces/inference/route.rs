@@ -625,6 +625,8 @@ mod tests {
             provider: "loopback".into(),
             allow_api: true,
             expires_at: "2090-01-01T00:00:00Z".into(),
+            sources: Vec::new(),
+            store_turn: false,
         };
         let absent = Path::new("/no-uia-fixture-here");
         assert!(Resolved::load(absent, Mode::Private, &question).is_err());

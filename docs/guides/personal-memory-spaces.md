@@ -439,6 +439,33 @@ late answer. A pending attempt after interruption is never resubmitted
 automatically. Inspect `history` for its status. Forgetting a local turn
 also removes its dependent continuations.
 
+### Add approved sources of another host
+
+One question can combine local records with sources of another host:
+
+```sh
+local_memory ask --thread art --provider-id "$PROVIDER" --model-id "$MODEL" \
+  --allow-api --records ideas:sketch --sources palette-model --store-turn \
+  --expires-at "$EXPIRY" --mutation-id question-two
+```
+
+Each name in `--sources` needs its own model grant for exactly this processor. Set it up under
+[Selective reads across hosts](#selective-reads-across-hosts). You can name up to four.
+
+- One preview lists the local records and the remote sources, and one confirmation covers both.
+- Your question and your local records never go to a source host. The processor receives the
+  question, the local records and the remote text together.
+- If one source fails, the model is not called. The approval is used, so ask again with a new
+  mutation ID.
+- Without `--store-turn` only the receipt is kept. If the store keeps no transcripts,
+  `--store-turn` has no effect.
+- A stored turn opens only while the same ticket is attached here and has not expired. This device
+  does not notice a withdrawal on the source host when it opens a stored turn.
+- `remote detach` also removes the turns that used the source, with their continuations.
+- Private mode, the preset `local-independent` and a pin with `--reads`, `--write-to` or
+  `--no-memory` refuse remote sources.
+- An older Harwness version cannot open a store that holds such a turn.
+
 ## Strict offline model
 
 Use a build with `uia-local-llama`. Install one trusted compatible GGUF file
@@ -600,7 +627,7 @@ memory_spaces backup restore --file /media/backup/memory-1 --key-file /media/key
 
 Except for `verify`, check the preview and repeat the command with `--confirm`. Existing files are never overwritten. The key is never displayed.
 
-A backup holds one store. The shared memory is not part of an assistant's backup, so back it up separately with `--shared-store`. The private store also needs `--include-private`. Local conversation turns that use no entry are included only with `--include-turns`. Entries derived from other entries are left out, because their approval ends. Temporary chats, named facts of the first memory form, the Persona and transcripts are not included.
+A backup holds one store. The shared memory is not part of an assistant's backup, so back it up separately with `--shared-store`. The private store also needs `--include-private`. Local conversation turns that use no entry and no remote source are included only with `--include-turns`. Entries derived from other entries are left out, because their approval ends. Temporary chats, named facts of the first memory form, the Persona and transcripts are not included.
 
 A backup fits only the same store of the same assistant. For local and private stores it also fits only the same device enrollment. After a restore:
 

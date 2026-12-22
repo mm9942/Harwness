@@ -483,8 +483,11 @@ pub(super) fn run(
     {
         return Err("Diese Gesprächsoperation erfordert den lokalen oder privaten Modus.".into());
     }
-    if matches!(args.action, Action::Remote(_)) && args.mode == Mode::Private {
-        return Err("Private Speicher können keine Fernquellen verwenden.".into());
+    if args.mode == Mode::Private
+        && (matches!(args.action, Action::Remote(_))
+            || matches!(&args.action, Action::Ask(query) if query.uses_sources()))
+    {
+        return Err(remote::NOT_PRIVATE.into());
     }
     // Never hold membership, grant, catalog or file locks while waiting for stdin.
     let body = if matches!(&args.action, Action::Remote(c) if c.input())

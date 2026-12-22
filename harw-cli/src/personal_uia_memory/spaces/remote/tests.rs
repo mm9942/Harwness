@@ -1,6 +1,8 @@
 //! Two isolated sealed stores. Only the authenticated channel proof is
 //! substituted. The grants, replay checks and source releases are production.
 
+mod mixed;
+
 use std::{cell::Cell, error::Error};
 
 use clap::Parser;

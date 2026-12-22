@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use harw_protocol::internal_probe::memory::MemoryPage;
+
 use super::*;
 
 enum Decision {
@@ -124,14 +126,7 @@ impl Access {
         };
         let pool = Pool::open(runtime, selection)?;
         let pages = runtime.block_on(pool.fetch(Operation::Read));
-        let mut evidence = Vec::new();
-        for ((alias, row), page) in pool.selection().rows.iter().zip(pages) {
-            let body = page.and_then(|page| page.text).ok_or(ERROR)?;
-            // Local labels and versioned provenance, no bearer identifiers,
-            // account, keys, remote address, thread or surrounding transcript.
-            evidence.push(json!({"source":alias,"revision":row.ticket.record_revision,
-                "updated":row.ticket.updated,"text":body}));
-        }
+        let evidence = evidence(pool.selection(), pages)?;
         let payload = Zeroizing::new(
             serde_json::to_string(&json!({
                 "question":question,"evidence":evidence,
@@ -160,17 +155,33 @@ impl Access {
     }
 }
 
-struct Gate {
-    pool: Arc<Pool>,
-    route: Arc<inference::Resolved>,
-    network: tokio::runtime::Handle,
+/// One missing page fails the whole question.
+pub(super) fn evidence(
+    selection: &Selection,
+    pages: Vec<Option<MemoryPage>>,
+) -> Result<Vec<Value>, String> {
+    let mut evidence = Vec::new();
+    for ((alias, row), page) in selection.rows.iter().zip(pages) {
+        let body = page.and_then(|page| page.text).ok_or(ERROR)?;
+        // Local labels and versioned provenance, no bearer identifiers,
+        // account, keys, remote address, thread or surrounding transcript.
+        evidence.push(json!({"source":alias,"revision":row.ticket.record_revision,
+            "updated":row.ticket.updated,"text":body}));
+    }
+    Ok(evidence)
+}
+
+pub(super) struct Gate {
+    pub(super) pool: Arc<Pool>,
+    pub(super) route: Arc<inference::Resolved>,
+    pub(super) network: tokio::runtime::Handle,
 }
 
 impl Gate {
     /// The synchronous processor admission hook can run on a Tokio thread.
     /// The network pool runs independently of the model runtime. Never nest
     /// runtimes, wait on a remote peer under a storage lock or cache a pass.
-    fn current(&self) -> bool {
+    pub(super) fn current(&self) -> bool {
         let local =
             || self.route.current(&self.pool.selection().access.home) && self.pool.current();
         if !local() {
