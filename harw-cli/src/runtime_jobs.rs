@@ -47,6 +47,8 @@ use harw_home::{
     ResolvedHomeContext, SessionBinding, UiaPrincipal, active_profile_name, discover_project,
     profile_dir, project_parts_dir,
 };
+use harw_job_runtime::StoredJob;
+use harw_ops::memory_job::{JobMemory, JobMemoryError};
 use harw_plan::PlanNodeKind;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_runtime::contributors::AssemblyContributor;
@@ -264,6 +266,25 @@ pub(crate) fn ledger_memory(
         })
 }
 
+/// Löst das Gedächtnis des Jobs `stored` auf. Den Besitzer eines Teils bestimmt
+/// [`ledger_memory`], weil ein lokaler Assistent ohne gespeicherte Regeln nicht
+/// in der Registry steht.
+///
+/// # Errors
+/// Wie [`JobMemory::open`].
+pub(crate) fn open_job_memory(
+    home: &Path,
+    cwd: &Path,
+    jobs: &JobStore,
+    stored: &StoredJob,
+) -> Result<JobMemory, JobMemoryError> {
+    let owner = match ledger_memory(home, cwd, jobs) {
+        Ok(LedgerMemory::Part(part)) => Some(part.principal),
+        Ok(LedgerMemory::Profile) | Err(_) => None,
+    };
+    JobMemory::open_for(jobs, home, cwd, stored, owner.as_ref())
+}
+
 fn part_ledger_memory(home: &Path, cwd: &Path, jobs: &JobStore) -> Option<PartMemory> {
     let place = ProfilePlace::active(home)?;
     let parts = project_parts_dir(&place.dir);
@@ -318,8 +339,7 @@ pub(crate) fn part_owner<'r>(
     part: &PartId,
 ) -> Option<(&'r ProjectRecord, UiaPrincipal)> {
     let profile = place.name.as_str();
-    let isolated =
-        |record: &&'r ProjectRecord| record.is_isolated() && record.pending.is_none();
+    let isolated = |record: &&'r ProjectRecord| record.is_isolated() && record.pending.is_none();
     let root = UiaPrincipal::profile_root(profile).ok();
     for record in registry.records().iter().filter(isolated) {
         let owner = record

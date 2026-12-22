@@ -62,4 +62,6 @@
     <string name="shell_stream_ended">El flujo terminó. Actualiza la fuente original para revisar el recibo.</string>
     <string name="shell_input_refused">El servidor no aceptó la entrada. No se reenviará nada.</string>
     <string name="shell_paste_terminator">El texto contiene una secuencia de fin de pegado del terminal.</string>
+    <string name="shell_directory_unavailable">La carpeta de inicio no existe o no está permitida. No se inició nada.</string>
+    <string name="shell_update_required">El servicio de terminal del host necesita una actualización. No se inició nada.</string>
 </resources>

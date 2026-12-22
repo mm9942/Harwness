@@ -67,57 +67,71 @@ mod slots;
 pub use reviews::{
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
-    MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileWeekday,
-    MobileLearningProposal, MobileLearningScope, MobileLearningValue, MobileMemoryAccess,
-    MobileMemoryRight, MobileMemoryRow, MobileMemorySource, MobileOutreachChange,
-    MobileOutreachContact, MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage,
-    MobilePersonalUiaOwnerResult, MobilePersonalUiaOwnerReview, MobilePlanningItem,
-    MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange, MobileSharedMemoryGrant,
+    MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileLearningProposal,
+    MobileLearningScope, MobileLearningValue, MobileMemoryAccess, MobileMemoryRight,
+    MobileMemoryRow, MobileMemorySource, MobileOutreachChange, MobileOutreachContact,
+    MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage, MobilePersonalUiaOwnerResult,
+    MobilePersonalUiaOwnerReview, MobilePlanningItem, MobilePlanningSummary,
+    MobileReviewedSchedule, MobileScheduleChange, MobileSharedMemoryGrant,
     MobileSharedMemoryPurpose, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
-    MobileSharedMemoryRight, MobileSharedMemorySpace, MobileSharedMemoryState,
+    MobileSharedMemoryRight, MobileSharedMemorySpace, MobileSharedMemoryState, MobileWeekday,
 };
 mod workbench;
 pub use setup::{
     MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal,
 };
 pub use slots::{
+    MobileBlockedReason, MobileCheckOutcome, MobileContactChange, MobileContactCommand,
+    MobileContactFeedback, MobileContactKind, MobileContactMode, MobileContactPage,
+    MobileContactQuiet, MobileContactResult, MobileContactReview, MobileContactRule,
+    MobileContactSource, MobileContactTopic, MobileContribution, MobileContributionCheck,
+    MobileContributionDraft, MobileContributionKind, MobileContributionOutput,
+    MobileContributionReceipt, MobileContributionSpec, MobileContributionState,
     MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
     MobileDefenseGrant, MobileDefenseHumanAction, MobileDefenseLimits, MobileDefensePage,
     MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult, MobileDefenseReview,
-    MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
-    MobileBlockedReason, MobileCheckOutcome, MobileContactChange, MobileContactCommand,
-    MobileContactMode, MobileContactPage, MobileContactQuiet, MobileContactResult,
-    MobileContactReview, MobileContribution, MobileContributionCheck, MobileContributionDraft,
-    MobileContributionKind, MobileContributionOutput, MobileContributionReceipt,
-    MobileContributionSpec, MobileContributionState, MobileEvidenceStance, MobileEvidenceState,
-    MobileHypothesis, MobileHypothesisActor, MobileHypothesisProposal, MobileHypothesisStatus,
-    MobileHypothesisStep, MobileOpenWork, MobileOpenWorkState, MobilePersonaAge,
-    MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference, MobilePersonaDocument,
-    MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative, MobilePersonaLeapDay,
-    MobilePersonaLearnedDifference, MobilePersonaLearnedValue, MobilePersonaMonthDay,
-    MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal, MobilePersonaResult,
-    MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow, MobilePersonaSource,
-    MobilePersonaUnmapped, MobilePersonaValue, MobilePersonalUiaLive, MobilePersonalUiaLiveEvent,
-    MobilePersonalUiaLiveStatus, MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate,
-    MobileProvisioningAssistant, MobileProvisioningCommand, MobileProvisioningDefinition,
-    MobileProvisioningPage, MobileProvisioningRefusal, MobileProvisioningResult,
-    MobileProvisioningReview, MobileResultDecisionCheck, MobileResultDecisionCommand,
-    MobileResultDecisionContent, MobileResultDecisionKind, MobileResultDecisionOutcome,
-    MobileResultDecisionOutput, MobileResultDecisionPage, MobileResultDecisionRecord,
-    MobileResultDecisionResult, MobileResultDecisionReview, MobileResultDecisionRow,
-    MobileRetirementArea, MobileRetirementCount, MobileRetirementInventory, MobileTeam,
-    MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
-    MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
-    MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
-    MobileTeamsSection, MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
-    MobileTopicEvidence, MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun,
-    MobileTopicState, MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
-    MobileTopicsReview,
-    MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview, MobilePersonalUiaFunction, MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource, MobilePersonalUiaNotices, MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting,
+    MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms, MobileEvidenceStance,
+    MobileEvidenceState, MobileHypothesis, MobileHypothesisActor, MobileHypothesisProposal,
+    MobileHypothesisStatus, MobileHypothesisStep, MobileOpenWork, MobileOpenWorkState,
+    MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference,
+    MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative,
+    MobilePersonaLeapDay, MobilePersonaLearnedDifference, MobilePersonaLearnedValue,
+    MobilePersonaMonthDay, MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal,
+    MobilePersonaResult, MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow,
+    MobilePersonaSource, MobilePersonaUnmapped, MobilePersonaValue, MobilePersonalUiaDevice,
+    MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices,
+    MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview, MobilePersonalUiaFunction,
+    MobilePersonalUiaLive, MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus,
+    MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate, MobilePersonalUiaNotice,
+    MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind,
+    MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource,
+    MobilePersonalUiaNotices, MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason,
+    MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause,
+    MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter,
+    MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList,
+    MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan,
+    MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow,
+    MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage,
+    MobilePersonalUiaWorkWaiting, MobileProvisioningAssistant, MobileProvisioningCommand,
+    MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningRefusal,
+    MobileProvisioningResult, MobileProvisioningReview, MobileResultDecisionCheck,
+    MobileResultDecisionCommand, MobileResultDecisionContent, MobileResultDecisionKind,
+    MobileResultDecisionOutcome, MobileResultDecisionOutput, MobileResultDecisionPage,
+    MobileResultDecisionRecord, MobileResultDecisionResult, MobileResultDecisionReview,
+    MobileResultDecisionRow, MobileRetirementArea, MobileRetirementCount,
+    MobileRetirementInventory, MobileTeam, MobileTeamContent, MobileTeamDraft, MobileTeamEvidence,
+    MobileTeamGoal, MobileTeamGrant, MobileTeamMember, MobileTeamProposal, MobileTeamRole,
+    MobileTeamSharedItem, MobileTeamStep, MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage,
+    MobileTeamsResult, MobileTeamsReview, MobileTeamsSection, MobileTopicChange, MobileTopicCheck,
+    MobileTopicContent, MobileTopicDetail, MobileTopicEvidence, MobileTopicHypothesisDraft,
+    MobileTopicRow, MobileTopicRun, MobileTopicState, MobileTopicTarget, MobileTopicsCommand,
+    MobileTopicsPage, MobileTopicsResult, MobileTopicsReview,
 };
 pub use workbench::{
-    MobilePersonalUiaChecklistItem, MobilePersonalUiaFullNote, MobilePersonalUiaNoteChange, MobilePersonalUiaNoteContent, MobilePersonalUiaNoteSchedule, MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind, MobilePersonalUiaNoteScheduleStatus,
-    MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
+    MobilePersonalUiaChecklistItem, MobilePersonalUiaFullNote, MobilePersonalUiaNote,
+    MobilePersonalUiaNoteChange, MobilePersonalUiaNoteContent, MobilePersonalUiaNoteSchedule,
+    MobilePersonalUiaNoteScheduleChoice, MobilePersonalUiaNoteScheduleKind,
+    MobilePersonalUiaNoteScheduleStatus, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
     MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
     MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,
 };
@@ -559,10 +573,15 @@ impl<T> PersonalUiaCarrier<T> {
         let slots = shared
             .personal_uia_carriers
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
-        let slot = Arc::clone(slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable())?;
+        let mut waiting = std::pin::pin!(Arc::clone(slots).acquire_owned());
+        let slot = tokio::select! {
+            biased;
+            slot = &mut waiting => slot,
+            // Queued first, so the live view that gives way cannot take the
+            // free slot again.
+            () = async { slots::make_room() } => waiting.await,
+        }
+        .map_err(|_| unavailable())?;
         if !current() {
             return Err(MobileError::Disconnected.into());
         }

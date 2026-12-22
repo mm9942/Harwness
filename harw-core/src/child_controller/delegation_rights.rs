@@ -455,12 +455,7 @@ impl ManagedAgentSpawner {
     /// Whether a temporary right could open `target` for `caller`: a worker
     /// the matrix allows and the root does not deny. Seats of the user
     /// interface and orchestrators are never opened.
-    fn openable(
-        &self,
-        caller: &DelegationCaller,
-        target_role: AgentRoleId,
-        target: &str,
-    ) -> bool {
+    fn openable(&self, caller: &DelegationCaller, target_role: AgentRoleId, target: &str) -> bool {
         target_role == AgentRoleId::Worker
             && self.spawn_permitted(
                 caller.role,
@@ -927,9 +922,7 @@ impl ManagedAgentSpawner {
         missing
             .tools
             .retain(|tool| policy.permission_of(tool).is_some());
-        if !missing.target_not_granted
-            && missing.tools.is_empty()
-            && missing.permissions.is_empty()
+        if !missing.target_not_granted && missing.tools.is_empty() && missing.permissions.is_empty()
         {
             return None;
         }
@@ -1118,12 +1111,8 @@ impl ManagedAgentSpawner {
         let root_grants = self
             .user_interface_grants(&manager, giver)
             .ok_or_else(|| "only the user interface can give a temporary right".to_owned())?;
-        let root = self.delegation_caller(
-            &manager,
-            giver,
-            AgentRoleId::UserInterface,
-            &root_grants,
-        );
+        let root =
+            self.delegation_caller(&manager, giver, AgentRoleId::UserInterface, &root_grants);
         let caller = self.delegation_caller(&manager, &receiver, role, &[]);
         let own_denials = manager
             .get(&receiver)
@@ -1429,6 +1418,33 @@ impl ManagedAgentSpawner {
                 Err(Self::reject(NO_SUCH_GRANT))
             };
         };
+        let cancelled = self.stop_grant_workers(workers);
+        for worker in &cancelled {
+            self.explain_revocation(&receiver, worker, explanation);
+        }
+        Ok(GrantRevocation {
+            id: id.to_owned(),
+            cancelled,
+        })
+    }
+
+    /// Ends the temporary rights the run of `session` held and stops the
+    /// workers started with them. A worker in the background has a cancel
+    /// token of its own, so the end of its parent alone would not reach it.
+    ///
+    /// # Concurrency
+    /// Short locks, one after the other; must not be called while `active`
+    /// or `cancellations` is held.
+    pub(super) fn end_grants_of_run(&self, session: &SessionId) {
+        let workers = self.grants.run_ended(session, Instant::now());
+        self.stop_grant_workers(workers);
+    }
+
+    /// Cancels `workers` and everything below them.
+    ///
+    /// # Returns
+    /// Those that were still working.
+    fn stop_grant_workers(&self, workers: Vec<SessionId>) -> Vec<SessionId> {
         let mut cancelled = Vec::new();
         for worker in workers {
             for descendant in self.list_descendants_for(&worker) {
@@ -1438,14 +1454,10 @@ impl ManagedAgentSpawner {
                 .child_record(&worker)
                 .is_some_and(|record| !record.status.is_terminal());
             if self.request_cancellation_with_reason(&worker, CancelReason::Parent) && working {
-                self.explain_revocation(&receiver, &worker, explanation);
                 cancelled.push(worker);
             }
         }
-        Ok(GrantRevocation {
-            id: id.to_owned(),
-            cancelled,
-        })
+        cancelled
     }
 
     /// Tells `receiver` why its `worker` was cancelled. Never through

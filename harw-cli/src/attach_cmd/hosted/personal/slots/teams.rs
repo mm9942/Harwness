@@ -5,20 +5,24 @@
 use std::{num::NonZeroU64, time::Instant};
 
 use harw_config::UiLanguage;
-use harw_protocol::uia::{AssistantStepEvidence, AssistantStepProposal};
+use harw_protocol::uia::{
+    AssistantContributionResult, AssistantResultComparison, AssistantStepEvidence,
+    AssistantStepProposal, AssistantTaskOutcome,
+};
 use harw_tui::{
     hosted::personal::{
         NoteEditor, OwnerEditor,
         slots::{
             Domain,
             teams::{
-                Action, CoordinatorForm, Field, Form, GroupForm, Input, RequestForm, blocked,
-                field, kind, outcome, role, state, title,
+                Action, CoordinatorForm, Field, Form, GroupForm, Input, RequestForm, TaskForm,
+                blocked, field, kind, outcome, role, state, title,
             },
         },
     },
     i18n::{tr_args_for, tr_for},
 };
+use harw_types::WorkId;
 use harwness_sdk::{
     ASSISTANT_COOPERATION_ROWS, AssistantBlockedReason, AssistantContribution,
     AssistantContributionKind as Kind, AssistantContributionReceipt, AssistantContributionSpec,
@@ -56,6 +60,8 @@ enum Refusal {
     NotShared,
     /// The release of the shown page is no longer the current one.
     Changed,
+    /// Nothing can be compared with this contribution.
+    NoComparison,
 }
 
 enum Answer {
@@ -89,6 +95,18 @@ fn refusal(error: &SdkError, bound: bool) -> Option<Refusal> {
         }),
         _ => None,
     }
+}
+
+/// A result of a compared file has no task, and an answer can be gone.
+fn incomparable(action: &Call, error: &SdkError) -> Option<Refusal> {
+    matches!(
+        (action, error),
+        (
+            Call::Compare { .. },
+            SdkError::RemoteCall(RemoteCallErrorKind::NotFound)
+        )
+    )
+    .then_some(Refusal::NoComparison)
 }
 
 /// Binds a page and its rows to the exact selection, grant and release.
@@ -169,6 +187,24 @@ fn change(form: &Form) -> Result<Option<Change>, String> {
                 spec: Box::new(spec),
             }
         }
+        Form::Task(form) => {
+            let Some((recipients, task)) = form.task() else {
+                return Ok(None);
+            };
+            Change::AssignTask {
+                request_id: digest(&(
+                    "harw.cli.personal.teams.task.v1",
+                    &form.group,
+                    form.kind,
+                    &recipients,
+                    &task,
+                ))?,
+                group: form.group.clone(),
+                kind: form.kind,
+                recipients,
+                task: Box::new(task),
+            }
+        }
         // Each member is its own change, see `coordinators`.
         Form::Coordinator(_) => return Ok(None),
     };
@@ -182,6 +218,8 @@ struct Context<'a> {
     review: &'a str,
     writable: bool,
     checked: Timestamp,
+    /// Name of this device in a command for the server.
+    device: &'a str,
 }
 
 type Shown = (Vec<String>, Vec<OptionRow>);
@@ -598,6 +636,21 @@ impl Context<'_> {
                 ));
             }
         }
+        let open: Vec<_> = rows
+            .iter()
+            .filter(|row| requestable(row, self.own, self.writable))
+            .collect();
+        for form in TaskForm::offers(&open, self.checked) {
+            let label = self.with(
+                "uia_teams.task_offer",
+                "Give one task to several assistants: {kind}, grants: {count}",
+                &[
+                    ("kind", kind(self.language, form.kind)),
+                    ("count", &form.parts.len().to_string()),
+                ],
+            );
+            options.push(self.draft(label, Form::Task(form)));
+        }
         let group = group.map(str::to_owned);
         options.extend(self.more(next, |offset| Call::Grants { group, offset }));
         options.push(self.reload());
@@ -648,6 +701,24 @@ impl Context<'_> {
         vec![head, detail, time]
     }
 
+    fn receipt_of(&self, number: &str, row: &AssistantContribution) -> OptionRow {
+        let label = self.with(
+            "uia_teams.open_receipt",
+            "Open contribution {number}",
+            &[("number", number)],
+        );
+        let contribution = row.id.clone();
+        self.call(label, Call::Receipt { contribution }, None)
+    }
+
+    /// A compared file has no answer that could differ.
+    fn compare(&self, label: String, row: &AssistantContribution) -> Option<OptionRow> {
+        (row.kind != Kind::VerifyArtifact).then(|| {
+            let contribution = row.id.clone();
+            self.call(label, Call::Compare { contribution }, None)
+        })
+    }
+
     fn cancel(&self, label: String, row: &AssistantContribution) -> OptionRow {
         self.preview(
             label,
@@ -675,17 +746,13 @@ impl Context<'_> {
             let mut lines = self.contribution(row);
             lines[0].insert_str(0, &format!("{number} · "));
             text.extend(lines);
-            options.push(self.call(
-                self.with(
-                    "uia_teams.open_receipt",
-                    "Open contribution {number}",
-                    &[("number", &number)],
-                ),
-                Call::Receipt {
-                    contribution: row.id.clone(),
-                },
-                None,
-            ));
+            options.push(self.receipt_of(&number, row));
+            let label = self.with(
+                "uia_teams.compare_row",
+                "Compare all answers to the task of contribution {number}",
+                &[("number", &number)],
+            );
+            options.extend(self.compare(label, row));
             if row.can_cancel {
                 let label = self.with(
                     "uia_teams.cancel",
@@ -713,21 +780,7 @@ impl Context<'_> {
                 )
                 .into(),
             );
-            listed(
-                &mut text,
-                self.text("uia_teams.findings", "Findings"),
-                &output.findings,
-            );
-            listed(
-                &mut text,
-                self.text("uia_teams.limitations", "Limitations"),
-                &output.limitations,
-            );
-            listed(
-                &mut text,
-                self.text("uia_teams.questions", "Open questions"),
-                &output.open_questions,
-            );
+            self.statements(output, &mut text);
             let checks: Vec<_> = output
                 .checks
                 .iter()
@@ -750,12 +803,206 @@ impl Context<'_> {
             text.push(none.into());
         }
         let mut options = Vec::new();
+        options.extend(self.compare(self.compare_label(), row));
         if row.can_cancel {
             let label = self.text("uia_teams.cancel_this", "Cancel this contribution");
             options.push(self.cancel(label.into(), row));
         }
         options.push(self.reload());
         (text, options)
+    }
+
+    fn compare_label(&self) -> String {
+        self.text("uia_teams.compare", "Compare all answers to this task")
+            .into()
+    }
+
+    fn statements(&self, output: &AssistantContributionResult, text: &mut Vec<String>) {
+        listed(
+            text,
+            self.text("uia_teams.findings", "Findings"),
+            &output.findings,
+        );
+        listed(
+            text,
+            self.text("uia_teams.limitations", "Limitations"),
+            &output.limitations,
+        );
+        listed(
+            text,
+            self.text("uia_teams.questions", "Open questions"),
+            &output.open_questions,
+        );
+    }
+
+    /// Every answer to one task next to each other. Differences stay open, and
+    /// no answer is preferred.
+    fn comparison(&self, found: &AssistantResultComparison) -> Shown {
+        let task = &found.task;
+        let mut text = vec![
+            format!(
+                "{} · {} · {}",
+                task.group.as_deref().unwrap_or("—"),
+                self.assistant(&task.issuer),
+                kind(self.language, task.kind)
+            ),
+            format!("{}:", field(self.language, Field::Brief)),
+        ];
+        indented(&mut text, &task.brief);
+        text.push(
+            self.text(
+                "uia_teams.compare_hint",
+                "Every answer is a statement of its assistant and unverified. Nothing here decides which one is right.",
+            )
+            .into(),
+        );
+        if found.rows.len() == 1 {
+            let single = self.text(
+                "uia_teams.compare_single",
+                "There is no other answer to this task yet.",
+            );
+            text.push(single.into());
+        }
+        if found.limited {
+            let limited = self.text(
+                "uia_teams.compare_limited",
+                "There are more answers than one comparison shows.",
+            );
+            text.push(limited.into());
+        }
+        let missing = self.text("uia_teams.mark_missing", "without a result");
+        for (index, criterion) in task.criteria.iter().enumerate() {
+            let mut head = criterion.clone();
+            for (marked, key, english) in [
+                (
+                    found.disagreement(index),
+                    "uia_teams.mark_disagreement",
+                    "disagreement",
+                ),
+                (
+                    found.unresolved(index),
+                    "uia_teams.mark_unresolved",
+                    "unresolved",
+                ),
+            ] {
+                if marked {
+                    head.push_str(" · ");
+                    head.push_str(self.text(key, english));
+                }
+            }
+            text.push(head);
+            for row in &found.rows {
+                let result = row
+                    .outcomes
+                    .get(index)
+                    .map_or(missing, |found| outcome(self.language, *found));
+                text.push(format!(
+                    "  {}: {result}",
+                    self.assistant(&row.contribution.recipient)
+                ));
+            }
+        }
+        let mut options = Vec::new();
+        for (index, row) in found.rows.iter().enumerate() {
+            let number = (index + 1).to_string();
+            let mut lines = self.contribution(&row.contribution);
+            lines[0].insert_str(0, &format!("{number} · "));
+            text.extend(lines);
+            text.push(self.used(row.tokens, row.wall_secs));
+            match &row.output {
+                Some(output) => self.statements(output, &mut text),
+                None if row.omitted => text.push(
+                    self.text(
+                        "uia_teams.compare_omitted",
+                        "This result is too long for the comparison. Open the contribution to read it.",
+                    )
+                    .into(),
+                ),
+                None => text.push(format!("  {missing}")),
+            }
+            options.push(self.receipt_of(&number, &row.contribution));
+        }
+        self.critiques(found, &mut text, &mut options);
+        options.push(self.reload());
+        (text, options)
+    }
+
+    /// A critique uses an existing grant like every other request. Without one
+    /// the owner has to create it on the server.
+    fn critiques(
+        &self,
+        found: &AssistantResultComparison,
+        text: &mut Vec<String>,
+        options: &mut Vec<OptionRow>,
+    ) {
+        let before = options.len();
+        for row in &found.critiques {
+            let shared = found.rows.iter().position(|answer| {
+                let result = answer.contribution.result;
+                answer.contribution.recipient != row.recipient
+                    && row.artifacts.iter().any(|item| Some(item.digest) == result)
+            });
+            if let Some(shared) = shared
+                && requestable(row, self.own, self.writable)
+                && let Some(form) = RequestForm::new(row, self.checked)
+            {
+                let label = self.with(
+                    "uia_teams.critique",
+                    "Let {member} check the result of contribution {number}",
+                    &[
+                        ("member", &self.assistant(&row.recipient)),
+                        ("number", &(shared + 1).to_string()),
+                    ],
+                );
+                options.push(self.draft(label, Form::Request(form)));
+            }
+        }
+        let results: Vec<_> = found
+            .rows
+            .iter()
+            .filter(|row| row.output.is_some() || row.omitted)
+            .collect();
+        if options.len() > before || results.is_empty() {
+            return;
+        }
+        text.push(
+            self.text(
+                "uia_teams.critique_command",
+                "No unused grant lets another assistant check one of these results. This command on the server drafts one and grants nothing yet:",
+            )
+            .into(),
+        );
+        for row in results {
+            text.push(format!(
+                "  harw uia team --device {} compare critique --contribution {} --recipient ASSISTANT --max-tokens N --wall-secs N --expires-at TIME --result FILE --grant FILE",
+                self.device, row.contribution.id
+            ));
+        }
+    }
+
+    /// One line for each assistant of a task. A part without accepted work is
+    /// neither failed nor repeated.
+    fn assigned(&self, rows: &[AssistantTaskOutcome], saved: String) -> Vec<String> {
+        let mut text = vec![if rows.iter().all(|row| row.contribution.is_some()) {
+            saved
+        } else {
+            self.text(
+                "uia_teams.task_partial",
+                "The task was not accepted for every assistant. Nothing is repeated by itself.",
+            )
+            .into()
+        }];
+        for row in rows {
+            match &row.contribution {
+                Some(contribution) => text.extend(self.contribution(contribution)),
+                None => text.push(self.with(
+                    "uia_teams.task_none",
+                    "{member}: no accepted work is recorded",
+                    &[("member", &self.assistant(&row.recipient))],
+                )),
+            }
+        }
+        text
     }
 
     fn proposals(
@@ -863,6 +1110,18 @@ impl Context<'_> {
                 },
                 None,
             ));
+            // The host knows whether this result has a task to compare.
+            options.push(self.call(
+                self.with(
+                    "uia_teams.compare_result",
+                    "Compare all answers to the task of result {number}",
+                    &[("number", &number)],
+                ),
+                Call::Compare {
+                    contribution: row.contribution.clone(),
+                },
+                None,
+            ));
         }
         let group = group.map(str::to_owned);
         options.extend(self.more(next, |offset| Call::Evidence { group, offset }));
@@ -871,29 +1130,49 @@ impl Context<'_> {
     }
 
     fn spec(&self, spec: &AssistantContributionSpec) -> Vec<String> {
+        let mut rows = self.instructions(&spec.brief, &spec.criteria, &spec.dependencies);
+        rows.push(self.limits(spec.max_tokens.get(), spec.wall_secs.get().into()));
+        rows.push(self.deadline(spec.deadline));
+        rows
+    }
+
+    fn instructions(&self, brief: &str, criteria: &[String], works: &[WorkId]) -> Vec<String> {
         let mut rows = vec![format!("{}:", field(self.language, Field::Brief))];
-        indented(&mut rows, &spec.brief);
+        indented(&mut rows, brief);
         listed(
             &mut rows,
             &format!("{}:", field(self.language, Field::Criteria)),
-            &spec.criteria,
+            criteria,
         );
-        let works: Vec<_> = spec.dependencies.iter().map(ToString::to_string).collect();
+        let works: Vec<_> = works.iter().map(ToString::to_string).collect();
         listed(
             &mut rows,
             &format!("{}:", field(self.language, Field::Dependencies)),
             &works,
         );
-        rows.push(self.with(
+        rows
+    }
+
+    fn limits(&self, tokens: u64, seconds: u64) -> String {
+        self.with(
             "uia_teams.limits_line",
             "  At most: tokens {tokens}, seconds {seconds}",
             &[
-                ("tokens", &spec.max_tokens.to_string()),
-                ("seconds", &spec.wall_secs.to_string()),
+                ("tokens", &tokens.to_string()),
+                ("seconds", &seconds.to_string()),
             ],
-        ));
-        rows.push(self.deadline(spec.deadline));
-        rows
+        )
+    }
+
+    fn total(&self, tokens: u64, seconds: u64) -> String {
+        self.with(
+            "uia_teams.task_total",
+            "All together at most: tokens {tokens}, seconds {seconds}",
+            &[
+                ("tokens", &tokens.to_string()),
+                ("seconds", &seconds.to_string()),
+            ],
+        )
     }
 
     /// The whole change in words, never only its name.
@@ -994,6 +1273,51 @@ impl Context<'_> {
                 rows.extend(self.spec(spec));
                 rows
             }
+            Change::AssignTask {
+                request_id,
+                group,
+                kind: asked,
+                recipients,
+                task,
+            } => {
+                let mut rows = vec![
+                    self.with(
+                        "uia_teams.do_task",
+                        "Give one task to {count} assistants in team {id}: {kind}",
+                        &[
+                            ("count", &recipients.len().to_string()),
+                            ("id", group),
+                            ("kind", kind(self.language, *asked)),
+                        ],
+                    ),
+                    self.with(
+                        "uia_teams.request_id",
+                        "  Request {id}",
+                        &[("id", request_id)],
+                    ),
+                ];
+                rows.extend(self.instructions(&task.brief, &task.criteria, &task.dependencies));
+                let mut total = Some((0_u64, 0_u64));
+                for to in recipients {
+                    let (tokens, seconds) = (to.max_tokens.get(), u64::from(to.wall_secs.get()));
+                    total = total.and_then(|sum| {
+                        Some((sum.0.checked_add(tokens)?, sum.1.checked_add(seconds)?))
+                    });
+                    rows.push(self.assistant(&to.recipient));
+                    rows.push(self.with(
+                        "uia_teams.request_grant",
+                        "  Grant {id}, revision {revision}",
+                        &[
+                            ("id", &to.grant),
+                            ("revision", &to.grant_revision.to_string()),
+                        ],
+                    ));
+                    rows.push(self.limits(tokens, seconds));
+                    rows.push(self.deadline(to.deadline));
+                }
+                rows.extend(total.map(|(tokens, seconds)| self.total(tokens, seconds)));
+                rows
+            }
             Change::ProposeSteps {
                 group,
                 plan_revision,
@@ -1040,15 +1364,23 @@ impl Context<'_> {
         if let Some(about) = about.filter(|about| !about.is_empty()) {
             rows.insert(1, format!("  {about}"));
         }
-        if matches!(change, Change::RequestContribution { .. }) {
+        let task = matches!(change, Change::AssignTask { .. });
+        if task || matches!(change, Change::RequestContribution { .. }) {
             if shared.is_empty() {
                 let none = self.text("uia_teams.shares_nothing", "No content is shared.");
                 rows.push(none.into());
             } else {
-                let heading = self.text(
-                    "uia_teams.shares",
-                    "The recipient can then read this content:",
-                );
+                let heading = if task {
+                    self.text(
+                        "uia_teams.task_shares",
+                        "Every one of these assistants can then read this content:",
+                    )
+                } else {
+                    self.text(
+                        "uia_teams.shares",
+                        "The recipient can then read this content:",
+                    )
+                };
                 rows.push(heading.into());
             }
             for item in shared {
@@ -1119,6 +1451,7 @@ impl Context<'_> {
                 rows.extend(self.contribution(contribution));
                 rows
             }
+            Outcome::TaskAssigned { rows, replay } => self.assigned(rows, saved(replay)),
             Outcome::StepsProposed { proposals, .. } => vec![self.with(
                 "uia_teams.steps_proposed",
                 "Open suggestions for this plan revision: {count}",
@@ -1160,6 +1493,7 @@ impl Context<'_> {
             | Outcome::Grants { .. }
             | Outcome::Contributions { .. }
             | Outcome::Receipt { .. }
+            | Outcome::Comparison { .. }
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
             | Outcome::Review { .. } => return None,
@@ -1172,10 +1506,19 @@ impl Context<'_> {
             label: self.with(
                 "uia_teams.enter",
                 "Enter: {field}",
-                &[("field", field(self.language, entry))],
+                &[("field", &self.entry(form, entry))],
             ),
             command: Command::EditNote(NoteEditor::Owner(OwnerEditor::Teams(input))),
             confirmation: None,
+        }
+    }
+
+    /// Name of an entry, with its assistant if it is not for all.
+    fn entry(&self, form: &Form, entry: Field) -> String {
+        let name = field(self.language, entry);
+        match form.recipient(entry) {
+            Some(recipient) => format!("{name} · {}", self.assistant(recipient)),
+            None => name.to_owned(),
         }
     }
 
@@ -1344,7 +1687,7 @@ impl Context<'_> {
     fn values(&self, form: &Form, fields: &[Field], text: &mut Vec<String>) {
         for entry in fields {
             let value = form.value(*entry);
-            let name = field(self.language, *entry);
+            let name = self.entry(form, *entry);
             if value.is_empty() {
                 text.push(format!("{name}: —"));
             } else if value.contains('\n') {
@@ -1391,19 +1734,113 @@ impl Context<'_> {
             ),
         ];
         self.values(&whole, &FIELDS, &mut text);
-        text.push(
+        text.push(if form.listed {
+            self.listed_hint()
+        } else {
             self.text(
                 "uia_teams.artifacts_hint",
                 "List exactly the content that the grant approves. The server refuses any other list.",
             )
-            .into(),
-        );
+            .into()
+        });
         let mut options = Vec::new();
         options.extend(self.check(&whole, ready, &mut text));
-        options.extend(FIELDS.map(|entry| self.input(&whole, entry)));
+        let open = FIELDS
+            .into_iter()
+            .filter(|entry| !(form.listed && *entry == Field::Artifacts));
+        options.extend(open.map(|entry| self.input(&whole, entry)));
         options.push(self.draft(
             self.lifetime(form.deadline()),
             Form::Request(form.clone().turn_deadline()),
+        ));
+        options.push(self.discard());
+        (text, options)
+    }
+
+    fn listed_hint(&self) -> String {
+        self.text(
+            "uia_teams.artifacts_listed",
+            "The grant approves exactly this shared content. It is sent like this and cannot be changed.",
+        )
+        .into()
+    }
+
+    /// One task with its own limits for every chosen assistant.
+    fn task_form(&self, form: &TaskForm, ready: bool) -> Shown {
+        const SHARED: [Field; 3] = [Field::Brief, Field::Criteria, Field::Dependencies];
+        let whole = Form::Task(form.clone());
+        let mut text = vec![self.with(
+            "uia_teams.form_task",
+            "Draft for one task for several assistants in team {id}: {kind}. Nothing is sent yet.",
+            &[
+                ("id", &form.group),
+                ("kind", kind(self.language, form.kind)),
+            ],
+        )];
+        self.values(&whole, &SHARED, &mut text);
+        self.values(&whole, &[Field::Artifacts], &mut text);
+        text.push(self.listed_hint());
+        text.push(
+            self.text(
+                "uia_teams.task_pick",
+                "Choose at least two assistants. Each one gets the same task with its own limits.",
+            )
+            .into(),
+        );
+        let mut picks = Vec::new();
+        for (at, part) in form.parts.iter().enumerate() {
+            let number = (at + 1).to_string();
+            let member = self.assistant(&part.recipient);
+            let choice = if part.chosen {
+                self.text("uia_teams.task_chosen", "chosen")
+            } else {
+                self.text("uia_teams.task_not_chosen", "not chosen")
+            };
+            text.push(format!("{number} · {member} · {choice}"));
+            text.push(format!(
+                "  {}",
+                self.with(
+                    "uia_teams.grant_maximum",
+                    "The grant allows at most: tokens {tokens}, seconds {seconds}",
+                    &[
+                        ("tokens", &self.number(part.token_limit)),
+                        ("seconds", &self.number(part.wall_limit)),
+                    ],
+                )
+            ));
+            let args = [("number", number.as_str()), ("member", member.as_str())];
+            let label = if part.chosen {
+                self.with("uia_teams.task_out", "Leave out {number}: {member}", &args)
+            } else {
+                self.with("uia_teams.task_in", "Choose {number}: {member}", &args)
+            };
+            picks.push(self.draft(label, Form::Task(form.clone().turn(at))));
+            if part.chosen
+                && let Ok(at) = u8::try_from(at)
+            {
+                let limits = [Field::TokensOf(at), Field::TimeOf(at)];
+                self.values(&whole, &limits, &mut text);
+                text.extend(form.deadline(part).map(|deadline| self.deadline(deadline)));
+                picks.extend(limits.map(|entry| self.input(&whole, entry)));
+            }
+        }
+        text.extend(
+            form.total()
+                .map(|(tokens, seconds)| self.total(tokens, seconds)),
+        );
+        let mut options = Vec::new();
+        options.extend(self.check(&whole, ready, &mut text));
+        options.extend(SHARED.map(|entry| self.input(&whole, entry)));
+        options.extend(picks);
+        // A grant that ends earlier keeps its own, earlier deadline.
+        let latest = form
+            .parts
+            .iter()
+            .filter_map(|part| form.deadline(part))
+            .max();
+        options.push(self.draft(
+            self.lifetime(latest),
+            Form::Task(form.clone().turn_deadline()),
         ));
         options.push(self.discard());
         (text, options)
@@ -1508,7 +1945,7 @@ impl Chat {
     }
 
     fn teams_context<'a>(
-        &self,
+        &'a self,
         own: &'a AssistantInstanceId,
         review: &'a str,
         writable: bool,
@@ -1520,6 +1957,7 @@ impl Chat {
             review,
             writable,
             checked,
+            device: self.source.enrollment.local.node_id().as_str(),
         }
     }
 
@@ -1549,6 +1987,7 @@ impl Chat {
         let shown = match form {
             Form::Group(form) => context.group_form(form, ready, &known),
             Form::Request(form) => context.request_form(form, ready),
+            Form::Task(form) => context.task_form(form, ready),
             Form::Coordinator(form) => context.coordinators(form),
         };
         self.teams_page(json!({ "status": "draft" }), shown)
@@ -1604,7 +2043,9 @@ impl Chat {
         let reply = match tokio::time::timeout_at(deadline.into(), call).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if !writes => {
-                let refused = refusal(&error, sharing_revision.is_some()).ok_or(failure)?;
+                let refused = refusal(&error, sharing_revision.is_some())
+                    .or_else(|| incomparable(&request.action, &error))
+                    .ok_or(failure)?;
                 self.verify().await?;
                 return Ok(Answer::Refused(refused));
             }
@@ -1701,6 +2142,16 @@ impl Chat {
                     .into(),
                 ],
             ),
+            Refusal::NoComparison => (
+                "no_comparison",
+                vec![
+                    self.label(
+                        "uia_teams.no_comparison",
+                        "This contribution has no task whose answers could be compared, or it no longer exists.",
+                    )
+                    .into(),
+                ],
+            ),
             Refusal::NotShared => {
                 let command = format!(
                     "harw uia team --device {} share --instance {} --access manage",
@@ -1755,6 +2206,9 @@ fn teams_shown(
             context.evidence(rows, *next_offset, group.as_deref())
         }
         (Call::Receipt { .. }, Outcome::Receipt { receipt }) => context.receipt(receipt),
+        (Call::Compare { .. }, Outcome::Comparison { comparison }) => {
+            context.comparison(comparison)
+        }
         (
             Call::Preview { change },
             Outcome::Review {
@@ -1790,7 +2244,14 @@ fn teams_shown(
             (summary, vec![apply, context.discard()])
         }
         (Call::Preview { .. } | Call::Apply { .. }, result) => {
-            (context.answered(result)?, vec![context.reload()])
+            let text = context.answered(result)?;
+            let mut options = Vec::new();
+            if let Outcome::TaskAssigned { rows, .. } = result {
+                let first = rows.iter().find_map(|row| row.contribution.as_ref());
+                options.extend(first.and_then(|row| context.compare(context.compare_label(), row)));
+            }
+            options.push(context.reload());
+            (text, options)
         }
         _ => return None,
     })
@@ -1837,6 +2298,7 @@ mod tests {
             review: "7.token",
             writable,
             checked: Timestamp::UNIX_EPOCH,
+            device: "phone",
         }
     }
 
@@ -2036,6 +2498,133 @@ mod tests {
         let empty = RequestForm::new(&grant(true)?, Timestamp::UNIX_EPOCH).ok_or("grant")?;
         assert!(change(&Form::Request(empty))?.is_none());
         Ok(())
+    }
+
+    /// Unused grants for both assistants with the same content.
+    fn task_grants() -> TestResult<Vec<Grant>> {
+        let mut rows = vec![grant(true)?, grant(true)?];
+        rows[1].id = "ac".repeat(32);
+        rows[1].recipient = id("three")?;
+        for row in &mut rows {
+            row.artifacts = vec![serde_json::from_value(
+                json!({ "digest": "12".repeat(32) }),
+            )?];
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn a_task_is_previewed_with_every_assistant_and_the_sum() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let rows = task_grants()?;
+        let (_, options) = context.grants(&rows, None, None);
+        // One draft for each grant and one for both together.
+        assert_eq!(drafts(&options), 3);
+        let open: Vec<_> = rows.iter().collect();
+        let forms = TaskForm::offers(&open, Timestamp::UNIX_EPOCH);
+        let form = forms.into_iter().next().ok_or("task")?;
+        assert!(change(&Form::Task(form.clone().turn(0)))?.is_none());
+        let form = Form::Task(form.turn(0).turn(1))
+            .with(Field::Brief, "Compare both routes")
+            .ok_or("brief")?;
+        let asked = change(&form)?.ok_or("complete")?;
+        assert!(change(&form)?.is_some_and(|again| again == asked));
+        let Form::Task(draft) = &form else {
+            return Err("task".into());
+        };
+        let (text, _) = context.task_form(draft, true);
+        assert!(text.iter().any(|row| row.contains(&"12".repeat(32))));
+
+        let text = context
+            .summary(&asked, None, &rows[0].artifacts, 0, Timestamp::UNIX_EPOCH)
+            .join("\n");
+        for expected in [
+            "two",
+            "three",
+            "Compare both routes",
+            "All together at most: tokens 1000, seconds 120",
+            "Every one of these",
+            "size unknown",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        let answer = Outcome::TaskAssigned {
+            rows: serde_json::from_value(json!([
+                {"recipient": "two", "contribution": contribution(false)?},
+                {"recipient": "three"}
+            ]))?,
+            replay: false,
+        };
+        let text = context.answered(&answer).ok_or("answer")?.join("\n");
+        assert!(text.contains("three: no accepted work is recorded"));
+        assert!(!text.contains("Saved") && !text.contains("Failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_marks_differences_and_offers_only_existing_grants() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let row = |recipient: &str, outcomes: serde_json::Value| {
+            json!({
+                "contribution": {
+                    "id": "cd".repeat(32), "revision": 4, "issuer": "one",
+                    "recipient": recipient, "kind": "analysis", "state": "completed",
+                    "result": "12".repeat(32), "can_cancel": false
+                },
+                "outcomes": outcomes, "omitted": true, "tokens": 0
+            })
+        };
+        let mut found: AssistantResultComparison = serde_json::from_value(json!({
+            "task": {
+                "issuer": "one", "kind": "analysis", "brief": "Compare both routes",
+                "criteria": ["Times fit", "Costs fit"]
+            },
+            "rows": [
+                row("two", json!(["met", "met"])),
+                row("three", json!(["not_met", "unresolved"])),
+                {
+                    "contribution": contribution(false)?,
+                    "omitted": false
+                }
+            ],
+            "limited": false
+        }))?;
+        let (text, options) = context.comparison(&found);
+        assert!(text.contains(&"Times fit · disagreement".to_owned()));
+        assert!(text.contains(&"Costs fit · unresolved".to_owned()));
+        assert!(text.iter().any(|row| row == "  two: without a result"));
+        assert!(text.iter().any(|row| row.contains("tokens 0, seconds unknown")));
+        assert!(text.iter().any(|row| row.contains("compare critique")));
+        assert_eq!(drafts(&options), 0);
+
+        let mut critique = task_grants()?.remove(1);
+        critique.recipient = id("four")?;
+        critique.kind = Kind::Review;
+        found.critiques.push(critique);
+        found.rows.truncate(1);
+        let (text, options) = context.comparison(&found);
+        assert_eq!(drafts(&options), 1);
+        assert!(!text.iter().any(|row| row.contains("compare critique")));
+        assert!(text.iter().any(|row| row.contains("no other answer")));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_missing_comparison_is_an_expected_answer() {
+        let contribution = || "cd".repeat(32);
+        let missing = SdkError::RemoteCall(RemoteCallErrorKind::NotFound);
+        let compare = Call::Compare {
+            contribution: contribution(),
+        };
+        let receipt = Call::Receipt {
+            contribution: contribution(),
+        };
+        assert!(incomparable(&compare, &missing).is_some());
+        assert!(incomparable(&receipt, &missing).is_none());
+        let lost = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+        assert!(incomparable(&compare, &lost).is_none());
     }
 
     #[test]

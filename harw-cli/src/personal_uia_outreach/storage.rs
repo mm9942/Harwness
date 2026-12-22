@@ -407,6 +407,7 @@ mod tests {
             binding: ContentDigest::of(b"binding"),
             expires_at: Timestamp::MAX,
             revision,
+            epoch: None,
         });
         journal.save()?;
         Ok(())

@@ -448,8 +448,6 @@ impl Dialer {
     /// `AssistantLiveConnection::is_unavailable` is true keeps the ordinary
     /// submit path.
     #[cfg(feature = "onion")]
-    // The live client slot calls this from its own module.
-    #[allow(dead_code)]
     pub(super) async fn connect_assistant_live(
         &self,
         route: &OptionalOnionRoute,

@@ -3681,9 +3681,8 @@ impl ManagedAgentSpawner {
         }
         // Befristete Rechte: als Empfänger verliert es alles, als Worker, der
         // nie lief, gibt es seinen Start zurück.
-        let now = Instant::now();
-        self.grants.run_ended(child, now);
-        self.grants.worker_gone(child, now);
+        self.end_grants_of_run(child);
+        self.grants.worker_gone(child, Instant::now());
     }
 
     /// Registriert den Live-Kanal, über den dieses Kind gedrosselte
@@ -5025,7 +5024,7 @@ impl ManagedAgentSpawner {
             ),
         }
         if status.is_terminal() {
-            self.grants.run_ended(child, Instant::now());
+            self.end_grants_of_run(child);
         }
     }
 
@@ -6103,7 +6102,7 @@ impl ManagedAgentSpawner {
             record.status = ChildStatus::Cancelled;
         }
         // Ein abgebrochener Orchestrator gibt nichts mehr weiter.
-        self.grants.run_ended(child, Instant::now());
+        self.end_grants_of_run(child);
         true
     }
 

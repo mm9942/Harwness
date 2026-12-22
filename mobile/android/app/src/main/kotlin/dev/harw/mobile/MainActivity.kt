@@ -397,6 +397,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             })
         }
         super.onCreate(savedInstanceState)
+        DeviceMemoryNative.install(applicationContext)
         if (savedInstanceState == null && this !is SessionWindowActivity && this !is DodWakeActivity) {
             window.assistantStart = if (plainStart) AssistantStartIntent.Plain else AssistantStartIntent.Explicit
         }
@@ -531,7 +532,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     onBack = { window.closeRemoteTerminal(terminalPresentation) },
                                 )
                             } else if (commands == null) {
-                                Workspace()
+                                CompositionLocalProvider(LocalDeviceMemoryProtection provides ::preparePrivateWindow) {
+                                    Workspace()
+                                }
                                 DodDestinationOverlay()
                             } else {
                                 OperatorCommandsScreen(commands, window::closeOperatorCommands) { text ->
@@ -1464,6 +1467,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
         DeviceApprovalHost()
+        DeviceMemoryApprovalHost(window.deviceMemory)
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
         // auch wenn gerade die Lokal-Ansicht offen ist (der On-Device-Host kennt keine Verwaltung).
         val manageRoute = settingsRoute == SettingsRoute.Hub || settingsRoute == SettingsRoute.Models ||
@@ -1840,6 +1844,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@opened
                                     val sessionSlot = ChatFileSlot(fileSlot.owner, id)
                                     window.chatFiles.move(fileSlot, sessionSlot)
+                                    window.deviceMemory.move(fileSlot, sessionSlot)
                                     viewChosen = true
                                     viewLocal = draft.local
                                     window.queueFirstMessage(
@@ -2343,6 +2348,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+    val deviceMemory = DeviceMemoryTurns()
     val workspacePick = WorkspaceDocumentPick()
     val statusHubFile = StatusHubFilePick<Uri>()
     val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()
@@ -2506,6 +2512,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     private fun clearNewChatFiles(id: String) {
         chatFileRequests.discardWhere { it.newChat && it.id == id }
         chatFiles.clearNew(id)
+        deviceMemory.clearNew(id)
     }
 
     fun openNewChat(local: Boolean, projectKey: String?) {
@@ -2815,6 +2822,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         if (key in rewriting || !connection.exactRewindAvailable(id, generation, requireReceipt = resolving)) {
             return false
         }
+        if (connection.state.value.local) DeviceMemoryNative.release(id)
         rewriting[key] = Unit
         val admitted = connection.submit(id, generation, pending.attempt) { result ->
             rewriting.remove(key)
@@ -2853,7 +2861,50 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     fun submit(connection: HarwConnection, slot: ChatFileSlot, generation: Long, head: SessionCursor) {
-        submitPrepared(connection, slot, generation, head)
+        if (!slot.owner.local) {
+            submitPrepared(connection, slot, generation, head)
+            return
+        }
+        val original = draft(slot)
+        if (original.sending || original.uncertain) return
+        if (deviceMemory.picks(slot).isEmpty()) {
+            // Memories armed for an earlier message must not meet this one.
+            DeviceMemoryNative.release(slot.id)
+            submitPrepared(connection, slot, generation, head)
+            return
+        }
+        if (original.attempt != null) return
+        if (original.rewindBefore != null || original.text.isBlank()) {
+            deviceMemory.fail(slot, R.string.device_memory_needs_text)
+            return
+        }
+        val files = chatFiles[slot]
+        // Blocks the composer while the destination is checked and perhaps asked for.
+        val marked = original.copy(sending = true, error = null)
+        drafts = drafts + (slot to marked)
+        viewModelScope.launch {
+            var unchanged = false
+            val prepared = try {
+                deviceMemory.prepare(slot, slot.id, original.text)
+            } finally {
+                val latest = drafts[slot]
+                unchanged = latest == marked && chatFiles[slot] == files
+                if (latest == marked) {
+                    drafts = drafts + (slot to original)
+                } else if (latest != null && latest.sending && latest.attempt == null) {
+                    drafts = drafts + (slot to latest.copy(sending = false))
+                }
+            }
+            when (prepared) {
+                // The head of the tap: a chat that moved on meanwhile refuses the message as stale.
+                DeviceMemoryPrepared.Ready -> if (!unchanged || !submitPrepared(connection, slot, generation, head)) {
+                    DeviceMemoryNative.release(slot.id)
+                    deviceMemory.fail(slot, R.string.device_memory_not_sent)
+                }
+                DeviceMemoryPrepared.Cancelled -> Unit
+                is DeviceMemoryPrepared.Failed -> deviceMemory.fail(slot, prepared.problem)
+            }
+        }
     }
 
     /** Called only by the manual send path after the exact remote Library lookup. */
@@ -2892,6 +2943,11 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
             chatFiles[slot].isNotEmpty() || firstMessage(slot) != null || sessionId != slot.id ||
             slot.owner != ChatFileOwner.of(connection.state.value)
         ) return FollowUpAdd.NotReady
+        // The queue sends later and by itself, so it cannot take memories along.
+        if (deviceMemory.picks(slot).isNotEmpty()) {
+            deviceMemory.fail(slot, R.string.device_memory_wait_for_answer)
+            return FollowUpAdd.NotReady
+        }
         val added = connection.followUps.add(slot, current.text, current.images)
         if (added == FollowUpAdd.Added) drafts = drafts - slot
         return added
@@ -2940,9 +2996,12 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
                         connection.followUps.watchImages(fileSlot, sent)
                     }
                     chatFiles.clear(fileSlot)
+                    deviceMemory.clear(fileSlot)
                     drafts - fileSlot
                 }
                 is DraftResult.Rejected -> {
+                    // An unknown delivery may still answer with its memories and is never sent again.
+                    if (result.ambiguous) deviceMemory.clear(fileSlot) else DeviceMemoryNative.release(id)
                     for (file in chatFiles[fileSlot]) {
                         if (file.phase == ChatFilePhase.Uploaded || file.phase == ChatFilePhase.Uploading) {
                             chatFiles.progress(fileSlot, file.id, ChatFilePhase.Ready)

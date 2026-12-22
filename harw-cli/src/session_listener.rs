@@ -82,8 +82,8 @@ use harw_config::{RequiredTransportToml, SessionListenerSection};
 use harw_core::ModelProvider;
 use harw_infra_client::{AuthHubClient, KeyRef};
 use harw_node_transport::{
-    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeIdentity, PinnedPeers, SignFuture, SignerError,
-    TranscriptWrappedVerifier, TransportClass,
+    AuthHubNodeSigner, AuthHubSign, LivePinnedPeers, LocalNode, NodeIdentity, PinnedPeers,
+    SignFuture, SignerError, TranscriptWrappedVerifier, TransportClass,
 };
 use harw_session_host::index::ShareMode;
 use harw_types::{DeviceId, NodeId, PermissionTier};
@@ -720,6 +720,22 @@ pub async fn start_from_config(
         config.owner_onion_ingress = plan.onion;
     }
     let remote_dir = state_dir.join("remote");
+    // Approved roles and new devices that the last process could not complete.
+    // Before the pins are read, so that this start already includes them.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        let (home, remote) = (home.to_owned(), remote_dir.clone());
+        let own_key = harw_node_transport::node_key_fingerprint(&local.identity.public_key);
+        let applied = tokio::task::spawn_blocking(move || {
+            crate::session_serve_remote::device_join::apply_waiting_at_start(
+                &home, &remote, own_key,
+            )
+        })
+        .await;
+        if !matches!(applied, Ok(Ok(()))) {
+            tracing::warn!("approved device changes could not be completed at start");
+        }
+    }
     let peers_text = crate::session_serve_remote::read_peer_pins(&remote_dir.join(PEERS_FILE))?;
     config.peer_pins_digest = Some(*blake3::hash(peers_text.as_bytes()).as_bytes());
     let (peers, skipped) = parse_peers(&peers_text);
@@ -729,7 +745,9 @@ pub async fn start_from_config(
             "session_listener: ignored malformed lines in {PEERS_FILE}"
         );
     }
-    let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+    // The gateway may add a new device to these pins while it runs.
+    let live_peers = LivePinnedPeers::new(peers);
+    let verifier = Arc::new(TranscriptWrappedVerifier::new(live_peers.clone()));
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let rollover =
         crate::onion_rollover::ConfiguredRollover::load(&local.identity, verifier.as_ref())?;
@@ -813,6 +831,12 @@ pub async fn start_from_config(
             &local.identity,
             |node, fingerprint| prepared.admits_peer_pin(node, fingerprint),
         )?;
+    }
+    // An embedded gateway is bound to its exact pin file, and mounted agent
+    // tools end for good when it changes. There a new device needs a restart.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if !crate::embedded_uia::gateway_selected() && config.mounted_agent_tools.is_none() {
+        config.live_peers = Some(crate::session_serve_remote::LivePeers(live_peers));
     }
     let listener = if let Some(addr) = plan.addr {
         Some(

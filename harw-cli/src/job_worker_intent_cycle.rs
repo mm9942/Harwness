@@ -175,7 +175,8 @@ use super::{
     check_claim_fence, check_input_declared_scope, job_state_store, sanitize_failure,
 };
 use crate::runtime_jobs::{
-    JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox, withhold_part,
+    JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox, open_job_memory,
+    withhold_part,
 };
 
 /// Output cap of one proposal (one small JSON object).
@@ -353,7 +354,7 @@ pub(super) async fn execute_intent_cycle_claim(
     }
     let authority = sandbox.authority().clone();
     let is_personal = harw_plan_bridge::cycle_job::needs_personal_launcher(record);
-    let memory = match JobMemory::open(&job_store, &runtime_root.home, &runtime_root.cwd, &stored) {
+    let memory = match open_job_memory(&runtime_root.home, &runtime_root.cwd, &job_store, &stored) {
         Ok(memory) => Arc::new(memory),
         Err(error) => return memory_refused(&claim, error, is_personal),
     };

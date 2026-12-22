@@ -10,9 +10,6 @@
 //! by the same request ID. A marker without its job means that the outcome is
 //! unknown, and such a request is never admitted again.
 
-// The first caller is the work-control provider, which lands separately.
-#![allow(dead_code)]
-
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -490,6 +487,26 @@ fn start(target: &Arc<Target>, workspace: &Path, work: &WorkId) {
     {
         tracing::warn!(error = ?error.kind(), "message_work.start_failed");
     }
+}
+
+/// Start the worker of message work again, after the owner released its pause.
+/// A worker that still waits for the release keeps the job, and work which no
+/// message asked for is left to its own launcher.
+///
+/// # Errors
+/// A revoked device and unreadable records.
+pub(crate) fn restart(target: &Arc<Target>, work: &WorkId) -> Result<(), HostError> {
+    let request = target.with_current_work_directory(|directory, record| {
+        let listed = WorkRequest::list(directory, record, MAX_RECOVERED)?;
+        Ok(listed
+            .requests
+            .into_iter()
+            .find(|request| request.work == *work))
+    })?;
+    if let Some(request) = request {
+        start(target, Path::new(&request.content.workspace), work);
+    }
+    Ok(())
 }
 
 fn launch(target: &Target, workspace: &Path, work: &WorkId) -> Result<(), String> {

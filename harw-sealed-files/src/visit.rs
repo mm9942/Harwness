@@ -68,7 +68,7 @@ impl Window {
         match self.highest {
             Some(highest) if counter <= highest => {
                 let age = highest - counter;
-                age < WINDOW && self.seen & (1 << age) == 0
+                age < WINDOW && self.seen & (1_u64 << age) == 0
             }
             _ => true,
         }
@@ -77,11 +77,11 @@ impl Window {
     /// Only for an authenticated counter that [`Self::admits`] allowed.
     fn mark(&mut self, counter: u64) {
         match self.highest {
-            Some(highest) if counter <= highest => self.seen |= 1 << (highest - counter),
+            Some(highest) if counter <= highest => self.seen |= 1_u64 << (highest - counter),
             highest => {
                 let ahead = highest.map_or(WINDOW, |highest| counter - highest);
                 self.seen = if ahead < WINDOW {
-                    self.seen << ahead | 1
+                    (self.seen << ahead) | 1
                 } else {
                     1
                 };
@@ -129,21 +129,13 @@ fn record_nonce(counter: u64) -> Nonce {
 }
 
 impl Records {
-    fn new(
-        commitment: &ContentDigest,
-        secret: &[u8; 32],
-        side: Side,
-    ) -> Result<Self, VisitError> {
+    fn new(commitment: &ContentDigest, secret: &[u8; 32], side: Side) -> Result<Self, VisitError> {
         let context = commitment.as_bytes();
-        let other = match side {
-            Side::Host => Side::Client,
-            Side::Client => Side::Host,
-        };
         Ok(Self {
             context: *context,
             side,
             sealing: record_cipher(context, secret, side)?,
-            opening: record_cipher(context, secret, other)?,
+            opening: record_cipher(context, secret, side.other())?,
             sent: 0,
             received: Window::default(),
         })
@@ -215,11 +207,7 @@ impl Records {
         if counter >= MAX_RECORDS || !self.received.admits(counter) {
             return Err(VisitError::Refused);
         }
-        let sender = match self.side {
-            Side::Host => Side::Client,
-            Side::Client => Side::Host,
-        };
-        let aad = self.aad(sender, counter, answers);
+        let aad = self.aad(self.side.other(), counter, answers);
         let mut clear = Zeroizing::new(sealed.to_vec());
         self.opening
             .decrypt_in_place(&record_nonce(counter), &aad, &mut *clear)
@@ -335,8 +323,7 @@ impl HostVisit {
             return Err(VisitError::Refused);
         };
         let refused = |_| VisitError::Refused;
-        let host =
-            verified_own(&card, self.cards.route(), Side::Host, now_ms).map_err(refused)?;
+        let host = verified_own(&card, self.cards.route(), Side::Host, now_ms).map_err(refused)?;
         let client = self.cards.verified(now_ms).map_err(refused)?;
         let key = self.keys.recipient().map_err(|_| VisitError::Refused)?;
         let (secret, commitment) = open_client_visit(
@@ -432,11 +419,7 @@ pub struct ClientVisit {
     state: ClientState,
 }
 
-fn client_card(
-    keys: &FileKeys,
-    route: &FileRoute,
-    now_ms: u64,
-) -> Result<KeyCard, VisitError> {
+fn client_card(keys: &FileKeys, route: &FileRoute, now_ms: u64) -> Result<KeyCard, VisitError> {
     let mut route = route.clone();
     route
         .tenant
@@ -823,7 +806,7 @@ mod tests {
         let (first, first_request) = client.seal_record(b"first")?;
         let (second, second_request) = client.seal_record(b"second")?;
         assert_eq!(
-            client.open_record(first, &first_request).err(),
+            client.open_record(second, &second_request).err(),
             Some(VisitError::Refused)
         );
         host.open_record(&first_request, NOW)?;
@@ -831,7 +814,7 @@ mod tests {
         let first_answer = host.seal_record(first, b"one", NOW)?;
         let second_answer = host.seal_record(second, b"two", NOW)?;
         assert_eq!(
-            host.open_record(&first_answer, NOW).err(),
+            host.open_record(&second_answer, NOW).err(),
             Some(VisitError::Refused)
         );
         assert!(client.open_record(first, &second_answer).is_err());

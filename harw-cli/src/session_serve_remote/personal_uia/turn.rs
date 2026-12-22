@@ -53,7 +53,7 @@ type Prepare = fn(
 ) -> Option<Preparation>;
 type Listen = fn(&Submission, &PersonalForegroundMessage) -> Option<FollowUp>;
 
-const BEFORE: [Prepare; 7] = [
+const BEFORE: [Prepare; 8] = [
     checkpoint::prepare,
     topic_recall::prepare,
     working_context::prepare,
@@ -61,6 +61,7 @@ const BEFORE: [Prepare; 7] = [
     lessons::prepare,
     setup::prepare,
     defense::prepare,
+    contact::prepare,
 ];
 const AFTER: [Listen; 4] = [
     intents::listen,

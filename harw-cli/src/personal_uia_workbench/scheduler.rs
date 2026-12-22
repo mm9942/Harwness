@@ -2,11 +2,18 @@
 //! Only the network request leaves the short authority transaction.
 //! Recovery proceeds by the original job, then the original inbox event.
 
-use std::{os::fd::AsFd as _, path::Path, time::Duration};
+use std::{
+    os::fd::AsFd as _,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_knowledge::workbench::assistant::Notebook;
 use harw_ops::workbench::agenda::{Action, Binding, Entry, MAX_ACTIVE, Notification, Run, Status};
-use harw_protocol::uia::{AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource};
+use harw_protocol::uia::{
+    AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource,
+};
 use harw_session_host::HostError;
 use harw_session_store::JobStore;
 use harw_types::{ContentDigest, DeviceId, WorkId};
@@ -18,6 +25,9 @@ use crate::{
     personal_uia_outreach::{
         enqueue_reminder,
         notices::{self, Writer},
+    },
+    personal_uia_policy::{
+        self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Reservation, Usage, Want,
     },
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::personal_uia::load_profile,
@@ -38,6 +48,12 @@ const RECURRING_RETRY: SignedDuration = SignedDuration::from_hours(7 * 24);
 /// Reserved wall time of one check, equal to the job budgets in `jobs.rs`.
 const RESEARCH_WALL: Duration = Duration::from_secs(45);
 const SETUP_WALL: Duration = Duration::from_secs(90);
+/// A pause holds a requested reminder no longer than until this close to its
+/// end. Then it still reaches the pull-only inbox instead of expiring.
+const LAST_CHANCE: SignedDuration = SignedDuration::from_hours(1);
+/// Retention removes a settled check at the earliest after this time, so the
+/// same reviewed command cannot revive it.
+const SETTLED_AFTER: SignedDuration = SignedDuration::from_hours(48);
 
 #[derive(Default)]
 struct Routes {
@@ -119,9 +135,59 @@ pub(crate) async fn tick(
 }
 
 enum Advance {
-    /// The reservation is settled once the result is recorded.
-    Fetch(Attempt, Started, Option<Box<Permit>>),
+    /// The reservations are settled once the result is recorded.
+    Fetch(Attempt, Started, Charge),
     Done(Option<Run>),
+}
+
+/// Reservations of one check in the shared pool and in its own policy.
+struct Charge {
+    pool: Option<Box<Permit>>,
+    policy: Option<Reservation>,
+    web_requests: u64,
+    started: Instant,
+}
+
+impl Charge {
+    fn new(web_requests: u64) -> Self {
+        Self {
+            pool: None,
+            policy: None,
+            web_requests,
+            started: Instant::now(),
+        }
+    }
+
+    /// Only for a check which was never attempted.
+    fn release(self) {
+        if let Some(pool) = self.pool {
+            pool.release();
+        }
+        if let Some(policy) = self.policy {
+            policy.release();
+        }
+    }
+
+    /// The attempt is over, recorded or not.
+    fn settle_check(self) {
+        if let Some(pool) = self.pool {
+            pool.settle_check();
+        }
+        if let Some(policy) = self.policy {
+            policy.settle(Usage {
+                wall_seconds: Some(whole_seconds(self.started.elapsed())),
+                web_requests: Some(self.web_requests),
+                wakes: Some(1),
+                ..Usage::default()
+            });
+        }
+    }
+}
+
+/// Rounded up.
+fn whole_seconds(time: Duration) -> u64 {
+    time.as_secs()
+        .saturating_add(u64::from(time.subsec_nanos() > 0))
 }
 
 /// A manual pass cannot force an early occurrence, enlarge a budget or skip
@@ -165,7 +231,7 @@ pub(super) async fn run_due(
         });
         let result = match advance {
             Ok(Advance::Done(result)) => Ok(result),
-            Ok(Advance::Fetch(attempt, request, permit)) => {
+            Ok(Advance::Fetch(attempt, request, charge)) => {
                 fetch_started = true;
                 let observation = request.observe().await;
                 let result = with_owner(home, target, mount, |owner, session| {
@@ -181,9 +247,7 @@ pub(super) async fn run_due(
                     let receipt = jobs::complete(owner, row, &attempt, observation)?;
                     record(owner, session, &id, receipt, deadline).map(Some)
                 });
-                if let Some(permit) = permit {
-                    permit.settle_check();
-                }
+                charge.settle_check();
                 result
             }
             Err(reason) => Err(reason),
@@ -280,12 +344,24 @@ fn begin_current(
         Action::SetupHealth { .. } => Some(SETUP_WALL),
         Action::Reminder | Action::PersonaAnniversary { .. } => None,
     };
+    // Held rows are not saved, so they stay due and use no daily web slot.
+    let policy = personal_uia_policy::current(owner.catalog, owner.record);
+    let held = match wall {
+        Some(_) => !allows_check(&policy, row, &session.state.notes),
+        None => {
+            !already_reserved && holds_reminder(&policy, expiry.min(deadline).duration_since(now))
+        }
+    };
+    if held {
+        return Ok(Advance::Done(None));
+    }
     // A check is new work and stays due. A reminder or an anniversary is
-    // contact with the owner, which has its own pause.
+    // contact with the owner, which this switch does not hold.
     if !already_reserved && wall.is_some() && owner.catalog.work_intake(owner.record)?.paused {
         return Ok(Advance::Done(None));
     }
     // The same before and after the calendar reservation and a restart.
+    let web_requests = u64::from(row.plan.research());
     let check = match wall {
         Some(wall) => Some((
             digest(&(
@@ -308,38 +384,103 @@ fn begin_current(
     else {
         return Ok(Advance::Done(None));
     };
-    let permit = match check {
-        Some((occurrence, wall)) => match shared_budget(owner, occurrence, wall)? {
-            CheckBudget::Unmetered => None,
-            CheckBudget::Reserved(permit) => Some(permit),
+    let mut charge = Charge::new(web_requests);
+    if let Some((occurrence, wall)) = check {
+        match shared_budget(owner, occurrence, wall)? {
+            CheckBudget::Unmetered => {}
+            CheckBudget::Reserved(permit) => charge.pool = Some(permit),
             // The calendar changed only in memory. Without a save the
             // occurrence stays due and uses no daily web slot.
             CheckBudget::Waiting => return Ok(Advance::Done(None)),
-        },
-        None => None,
-    };
+        }
+        match own_budget(owner, occurrence, wall, web_requests) {
+            Ok(Decision::Unmetered) => {}
+            Ok(Decision::Granted(reservation)) => charge.policy = Some(reservation),
+            Ok(Decision::Waiting(reason)) => {
+                tracing::debug!(%reason, "scheduled check stays due");
+                charge.release();
+                return Ok(Advance::Done(None));
+            }
+            Err(error) => {
+                charge.release();
+                return Err(error);
+            }
+        }
+    }
     if !already_reserved {
         // Persist the logical slot and rolling charge before the job outbox.
         if let Err(error) = session.save(expiry.min(owner.grant.expires_at)) {
-            if let Some(permit) = permit {
-                permit.release();
-            }
+            charge.release();
             return Err(error);
         }
     }
     let mut attempted = false;
     let mut advance = dispatch(owner, session, id, binding, deadline, &mut attempted);
-    match (&mut advance, permit) {
-        (_, None) => {}
-        (Ok(Advance::Fetch(_, _, slot)), permit) => *slot = permit,
+    match &mut advance {
+        Ok(Advance::Fetch(_, _, slot)) => *slot = charge,
         // Waiting or cancelled. This pass claimed no attempt.
-        (Ok(Advance::Done(None)), Some(permit)) => permit.release(),
+        Ok(Advance::Done(None)) => charge.release(),
         // Refused before the claim, or an earlier result was recorded. Nothing ran.
-        (_, Some(permit)) if !attempted => permit.release(),
+        _ if !attempted => charge.release(),
         // Recorded, or failed in this process. The attempt is over.
-        (_, Some(permit)) => permit.settle_check(),
+        _ => charge.settle_check(),
     }
     advance
+}
+
+/// Whether the owner's policy allows this network or setup check now.
+fn allows_check(policy: &EffectivePolicy, row: &Entry, notes: &Notebook) -> bool {
+    let Action::Research {
+        url,
+        term,
+        source_turn,
+        ..
+    } = &row.plan.action
+    else {
+        return policy.runs(AssistantBackgroundMode::Observe);
+    };
+    // A detached schedule outlives its note. Then only the term is left.
+    let note = notes.resolve(&row.plan.source);
+    let labels: Vec<&str> = note
+        .and_then(|note| note.title.as_deref())
+        .into_iter()
+        .chain(note.into_iter().flat_map(|note| &note.tags).map(String::as_str))
+        .chain([term.as_str()])
+        .collect();
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    policy.research(&host, &labels, source_turn.is_none())
+}
+
+/// Only a readable pause holds a requested reminder or an anniversary, and
+/// never until it would be lost.
+fn holds_reminder(policy: &EffectivePolicy, left: SignedDuration) -> bool {
+    policy.paused() && left >= LAST_CHANCE
+}
+
+/// Ask the budget of this assistant once. Like the shared one it runs under
+/// the notebook locks and does not wait for a turn.
+fn own_budget(
+    owner: &Owner<'_>,
+    occurrence: ContentDigest,
+    wall: Duration,
+    web_requests: u64,
+) -> Result<Decision, HostError> {
+    let demand = Demand {
+        wall_seconds: Bound::Known(whole_seconds(wall)),
+        web_requests: Bound::Known(web_requests),
+        wakes: Bound::Known(1),
+        ..Demand::default()
+    };
+    Budget::of(
+        owner.target.remote_dir(),
+        owner.dir,
+        owner.catalog,
+        owner.record,
+    )?
+    .reserve(&format!("check-{occurrence}"), &demand, Want::Observe)
 }
 
 /// Ask the shared owner budget once. This runs under the notebook locks and
@@ -373,7 +514,7 @@ fn dispatch(
     let row = authorized(owner, session, binding, id)?;
     match jobs::begin(owner, row, attempted)? {
         Step::Waiting => Ok(Advance::Done(None)),
-        Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, None)),
+        Step::Fetch(attempt, request) => Ok(Advance::Fetch(attempt, request, Charge::new(1))),
         Step::Cancelled => {
             let row = session
                 .state
@@ -579,9 +720,92 @@ pub(super) fn invalidate(
     Ok(())
 }
 
+impl Expiry<'_> {
+    /// Count or remove settled research and setup checks with their evidence.
+    /// Their number of runs drives the recurrence of an active schedule, so
+    /// its evidence stays until it ends. Reminders and anniversaries stay.
+    pub(crate) fn research(&self, apply: bool) -> Result<u32, HostError> {
+        let scope = super::notebook_scope(self.record)?;
+        let Some(mut session) = Session::existing(self.dir, scope)? else {
+            return Ok(0);
+        };
+        let now = Timestamp::now();
+        let removed: Vec<WorkId> = session
+            .state
+            .agenda
+            .entries
+            .iter()
+            .filter(|row| expired_check(row, self.before, now))
+            .map(|row| row.plan.id.clone())
+            .collect();
+        if apply && !removed.is_empty() {
+            let state = &mut session.state;
+            state
+                .agenda
+                .entries
+                .retain(|row| !removed.contains(&row.plan.id));
+            // A scheduling grant may only list schedules that still exist.
+            for grant in &mut state.scheduling {
+                grant.reminders.retain(|id| !removed.contains(id));
+            }
+            // This save also marks the topic evidence of the runs as expired.
+            session.save(Timestamp::MAX)?;
+        }
+        Ok(u32::try_from(removed.len()).unwrap_or(u32::MAX))
+    }
+}
+
+/// Whether nothing can run, publish or show this check again and its last
+/// result is over age.
+fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
+    let ended = match &row.plan.action {
+        Action::Research { .. } => true,
+        Action::SetupHealth { .. } => now >= row.plan.expires_at,
+        Action::Reminder | Action::PersonaAnniversary { .. } => false,
+    };
+    ended
+        && !row.status.active()
+        && row.reservation.is_none()
+        && row.wake().is_none()
+        && row.runs.last().is_some_and(|run| {
+            run.completed_at < before
+                && run
+                    .completed_at
+                    .checked_add(SETTLED_AFTER)
+                    .is_ok_and(|end| end <= now)
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    use harw_protocol::uia::AssistantPolicyStatus;
+    use harw_session_host::uia_catalog::PersonalUiaPolicy;
+
     use super::*;
+
+    #[test]
+    fn a_pause_holds_a_reminder_only_while_it_cannot_be_lost() {
+        let policy = |paused| EffectivePolicy {
+            status: AssistantPolicyStatus::Stored,
+            stored: Some(PersonalUiaPolicy {
+                revision: 1,
+                paused,
+                ..PersonalUiaPolicy::default()
+            }),
+        };
+        let (long, short) = (
+            SignedDuration::from_hours(2),
+            SignedDuration::from_mins(59),
+        );
+        assert!(holds_reminder(&policy(true), long));
+        assert!(!holds_reminder(&policy(true), short));
+        assert!(!holds_reminder(&policy(false), long));
+        let unreadable = EffectivePolicy {
+            status: AssistantPolicyStatus::Unreadable,
+            stored: None,
+        };
+        assert!(!holds_reminder(&unreadable, long));
+    }
 
     #[test]
     fn only_checked_results_leave_the_reminder_path() {

@@ -178,7 +178,7 @@ use super::{
 };
 use crate::runtime_jobs::{
     JobAssemblyInputs, JobEntry, LedgerMemory, is_part_ledger, job_assembly, job_principal,
-    job_sandbox, ledger_memory, withhold_part,
+    job_sandbox, ledger_memory, open_job_memory, withhold_part,
 };
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -3098,9 +3098,9 @@ fn project_goals_directory(root: &JobRuntimeRoot, jobs: &JobStore) -> Result<Pat
     if let LedgerMemory::Part(part) = ledger_memory(&root.home, &root.cwd, jobs)? {
         return Ok(part.context.project_home.goals_dir());
     }
-    if crate::runtime_entry::profile_memory_context(&root.home, &root.cwd).is_ok_and(|context| {
-        context.memory.state() == harw_home::ProjectMemoryState::Isolated
-    }) {
+    if crate::runtime_entry::profile_memory_context(&root.home, &root.cwd)
+        .is_ok_and(|context| context.memory.state() == harw_home::ProjectMemoryState::Isolated)
+    {
         return Err("the project has its own memory; this job is not part of it".to_owned());
     }
     let project = harw_home::project::discover_project(&root.cwd, &[])
@@ -3173,7 +3173,7 @@ impl ProjectGuard {
         stored: &harw_job_runtime::StoredJob,
     ) -> Result<Option<Arc<Self>>, String> {
         if is_released_source_kind(&stored.job.kind) {
-            return JobMemory::open(jobs, &root.home, &root.cwd, stored)
+            return open_job_memory(&root.home, &root.cwd, jobs, stored)
                 .map(|memory| Some(Arc::new(Self::Released(Box::new(memory)))))
                 .map_err(|error| error.to_string());
         }

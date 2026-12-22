@@ -1,0 +1,982 @@
+//! Learning control for owner devices: what is learned, from what and since
+//! when, and the reviewed ways to narrow, correct or forget it. A device can
+//! never create a policy, permit automatic learning, a model or a work field,
+//! or go beyond the policy that the owner approved for it on the coordinator.
+//! Reading and narrowing keep working while learning is paused or while the
+//! conversation is excluded.
+
+use harw_protocol::{
+    channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
+    uia::{
+        ASSISTANT_LEARNING_ACTIVITY_PAGE, ASSISTANT_REVIEW_SECS, AssistantConversationMemory,
+        AssistantLearnedField, AssistantLearnedPreference, AssistantLearnedValue,
+        AssistantLearningActivityReason as Reason, AssistantLearningActivityRow,
+        AssistantLearningActivityState as Progress, AssistantLearningControlAction as Action,
+        AssistantLearningControlChange as Change, AssistantLearningControlReply as Reply,
+        AssistantLearningControlRequest as Request, AssistantLearningControlResult as Outcome,
+        AssistantLearningEvidence, AssistantLearningFieldRow, AssistantLearningMode,
+        AssistantLearningPolicy, AssistantLearningRefusal as Refusal, AssistantLearningScope,
+        AssistantLearningSlot, AssistantLearningSlotRow, AssistantLearningSource,
+        AssistantSensitivity, AssistantThreadId,
+    },
+};
+use harw_runtime::personal_persona::{PersonalPersonaOverrides, PreferenceField};
+use harw_session_host::AssistantLearningControlProvider;
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
+
+use super::super::{
+    Evidence,
+    conversation::{Conversation, remembered},
+    state::Request as Mark,
+};
+use super::*;
+use crate::personal_uia_grant::require_permanent_owner;
+
+#[cfg(test)]
+mod tests;
+
+/// The carrier also needs room for its own envelope.
+const MAX_REPLY_BYTES: usize = MAX_ASSISTANT_REVIEW_MESSAGE_BYTES - 4096;
+
+const SCOPES: [PreferenceScope; 6] = [
+    PreferenceScope::Instance,
+    PreferenceScope::Converse,
+    PreferenceScope::Explain,
+    PreferenceScope::ExploreIdea,
+    PreferenceScope::Draft,
+    PreferenceScope::Plan,
+];
+
+struct Fleet {
+    sources: Sources,
+    /// Only for reviews. A restart ends every open review.
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// Install the learning control for the mounted instances.
+pub(crate) fn install(
+    host: &SessionHost,
+    home: &Path,
+    remote: &Path,
+    pinned: &File,
+    profile: &str,
+    catalog: &Arc<PersonalUiaCatalog>,
+    instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>, PathBuf)>,
+) -> Result<(), HostError> {
+    let sources = sources(home, remote, pinned, profile, catalog, instances)?;
+    let mut key = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut key[..]).map_err(|_| HostError::Revoked)?;
+    host.install_persistent_uia_learning_control(Arc::new(Fleet { sources, key }))
+}
+
+impl AssistantLearningControlProvider for Fleet {
+    fn execute(
+        &self,
+        admission: &AssistantAdmission,
+        record: &PersonalUiaRecord,
+        request: &Request,
+        attached: &dyn Fn() -> bool,
+    ) -> Result<(Reply, Box<dyn AssistantNotebookWitness>), HostError> {
+        let source = self
+            .sources
+            .get(admission.instance())
+            .ok_or(HostError::NotFound)?;
+        let member = admission.member();
+        request.validate().map_err(|_| HostError::Revoked)?;
+        if request.instance != source.instance
+            || request.grant_revision != admission.grant_revision()
+            || request.definition != record.definition
+            || request.config_revision != record.config_revision
+        {
+            return Err(HostError::Revoked);
+        }
+        source.current(record)?;
+        require_delegate_owner(&source.remote, member)?;
+        require_permanent_owner(&source.remote, member, admission.expires_at())?;
+        let (snapshot, state) = store::peek_learning(&source.directory, record)?;
+        if !attached() {
+            return Err(HostError::Revoked);
+        }
+        let (base, _) = installed_profile_base(&source.home, &source.profile, record)?;
+        // The deadline comes first, so that the reply never lasts too long.
+        let deadline = Deadline::new(admission.expires_at())?;
+        let control = Control {
+            device: Device {
+                profile: &source.profile,
+                identity: source.identity,
+                member,
+                record,
+                grant: admission.grant_revision(),
+                expires_at: admission.expires_at(),
+            },
+            instance: &source.instance,
+            directory: &source.directory,
+            path: &source.path,
+            base: &base,
+            snapshot,
+            state,
+            key: &self.key,
+            now: Timestamp::now(),
+            until: deadline.wall,
+        };
+        let live = || {
+            source.current(record).is_ok()
+                && require_delegate_owner(&source.remote, member).is_ok()
+                && attached()
+                && deadline.active()
+        };
+        let (reply, snapshot) = control.reply(request, &live)?;
+        if !attached() || !deadline.active() {
+            return Err(HostError::Revoked);
+        }
+        let witness = Witness {
+            source: Arc::clone(source),
+            record: record.clone(),
+            member: member.clone(),
+            snapshot,
+            generation: reply.generation,
+            deadline,
+        };
+        Ok((reply, Box::new(witness)))
+    }
+}
+
+/// Fit the reply into one message. Only a list can continue on a next page.
+fn bounded(mut reply: Reply, offset: u16) -> Result<Reply, HostError> {
+    loop {
+        let bytes = Zeroizing::new(serde_json::to_vec(&reply).map_err(|_| HostError::Revoked)?);
+        if bytes.len() <= MAX_REPLY_BYTES {
+            return Ok(reply);
+        }
+        match &mut reply.result {
+            Outcome::Activity { rows, next_offset } if rows.len() > 1 => {
+                rows.pop();
+                *next_offset = Some(position(usize::from(offset) + rows.len())?);
+            }
+            _ => return Err(HostError::Revoked),
+        }
+    }
+}
+
+fn position(index: usize) -> Result<u16, HostError> {
+    u16::try_from(index).map_err(|_| HostError::Revoked)
+}
+
+/// The control itself. Its caller has checked the device and its grant.
+struct Control<'a> {
+    device: Device<'a>,
+    instance: &'a AssistantInstanceRef,
+    directory: &'a File,
+    path: &'a Path,
+    base: &'a PersonalPersonaProjection,
+    snapshot: Snapshot,
+    state: State,
+    key: &'a [u8; 32],
+    now: Timestamp,
+    until: Timestamp,
+}
+
+/// The complete next state of one change.
+struct Candidate {
+    state: State,
+    fields: PersonalPersonaOverrides,
+    /// Set only by the switch of the conversation.
+    remember: Option<bool>,
+}
+
+struct Apply<'a> {
+    expected: u64,
+    change: &'a Change,
+    review: &'a str,
+    review_until: Timestamp,
+    request_id: &'a str,
+}
+
+impl Control<'_> {
+    fn reply(
+        &self,
+        request: &Request,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(Reply, Snapshot), HostError> {
+        let (result, snapshot, generation) = self.run(&request.action, live)?;
+        let offset = match &request.action {
+            Action::Activity { offset, .. } => *offset,
+            _ => 0,
+        };
+        let reply = bounded(
+            Reply {
+                instance: request.instance.clone(),
+                definition: request.definition.clone(),
+                config_revision: request.config_revision,
+                grant_revision: request.grant_revision,
+                generation,
+                persona_revision: snapshot.revision,
+                checked_at: self.now,
+                expires_at: self.until,
+                writable: true,
+                result,
+            },
+            offset,
+        )?;
+        reply
+            .validate_for(request)
+            .map_err(|_| HostError::Revoked)?;
+        Ok((reply, snapshot))
+    }
+
+    /// The answer with the state after it.
+    fn run(
+        &self,
+        action: &Action,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(Outcome, Snapshot, u64), HostError> {
+        let outcome = match action {
+            Action::Status { thread } => self.status(thread.as_ref())?,
+            Action::Activity { offset, expected } => {
+                if expected.is_some_and(|expected| expected != self.state.generation) {
+                    Outcome::Conflict {}
+                } else {
+                    self.activity(*offset)?
+                }
+            }
+            Action::Preview { expected, change } => self.preview(*expected, change)?,
+            Action::Apply {
+                expected,
+                change,
+                review,
+                review_until,
+                request_id,
+            } => {
+                let apply = Apply {
+                    expected: *expected,
+                    change,
+                    review,
+                    review_until: *review_until,
+                    request_id,
+                };
+                return self.apply(&apply, live);
+            }
+        };
+        Ok(self.answered(outcome))
+    }
+
+    /// An answer that changed nothing.
+    fn answered(&self, outcome: Outcome) -> (Outcome, Snapshot, u64) {
+        (outcome, self.snapshot.clone(), self.state.generation)
+    }
+
+    fn conversation(&self) -> Conversation<'_> {
+        Conversation {
+            directory: self.directory,
+            path: self.path,
+            record: self.device.record,
+            // A remote answer carries no text of an error.
+            language: harw_config::UiLanguage::English,
+        }
+    }
+
+    fn policy(&self, slot: Slot) -> Option<Policy> {
+        self.state
+            .policies
+            .iter()
+            .find(|policy| policy.slot == slot)
+            .copied()
+    }
+
+    fn past(&self, time: Timestamp) -> Option<Timestamp> {
+        // A clock that went back must not show a time to come.
+        Some(time).filter(|time| *time <= self.now)
+    }
+
+    fn status(&self, thread: Option<&AssistantThreadId>) -> Result<Outcome, HostError> {
+        let owner = self.snapshot.fields.owner();
+        let mut fields = Vec::new();
+        let mut slots = Vec::new();
+        for field in PreferenceField::ALL {
+            fields.push(AssistantLearningFieldRow {
+                field: field_to_wire(field),
+                ceiling: self.ceiling(field),
+                owner_set: owner.owns(field),
+                pinned: self.state.pins.contains(&field),
+            });
+            for slot in SCOPES.map(|scope| Slot { field, scope }) {
+                if slot.valid() {
+                    slots.push(self.slot_row(slot)?);
+                }
+            }
+        }
+        let preferences = self
+            .snapshot
+            .fields
+            .preferences()
+            .iter()
+            .map(|row| {
+                let slot = Slot {
+                    field: row.value.field(),
+                    scope: row.scope,
+                };
+                AssistantLearnedPreference {
+                    slot: slot_to_wire(slot),
+                    value: value_to_wire(row.value),
+                    reference: row.source,
+                    explicit: row.explicit,
+                    evidence: self
+                        .state
+                        .checks
+                        .iter()
+                        .find(|check| check.id == row.source)
+                        .map(|check| self.evidence(check)),
+                    // Nothing classifies a learned preference or limits it.
+                    sensitivity: AssistantSensitivity::Unspecified,
+                    valid_until: None,
+                }
+            })
+            .collect();
+        let pending = self
+            .state
+            .pending
+            .iter()
+            .filter(|row| !row.expired(self.now))
+            .count();
+        Ok(Outcome::Status {
+            paused: self.state.paused,
+            fields,
+            slots,
+            preferences,
+            pending: position(pending)?,
+            // Only the canonical conversation is known here. For any other one
+            // and for an unreadable choice the answer stays open.
+            conversation: match thread {
+                None => remembered(self.directory, &self.device.record.canonical_session)
+                    .ok()
+                    .map(|remember| AssistantConversationMemory {
+                        thread: None,
+                        remember,
+                    }),
+                Some(_) => None,
+            },
+        })
+    }
+
+    fn ceiling(&self, field: PreferenceField) -> AssistantLearningMode {
+        let work = Slot {
+            field,
+            scope: PreferenceScope::Instance,
+        }
+        .work();
+        if !work && self.base.permits_learning(field, true) {
+            AssistantLearningMode::Automatic
+        } else if self.base.permits_learning(field, false) {
+            AssistantLearningMode::Propose
+        } else {
+            AssistantLearningMode::Manual
+        }
+    }
+
+    /// A policy of another device is shown without naming that device.
+    fn slot_row(&self, slot: Slot) -> Result<AssistantLearningSlotRow, HostError> {
+        let policy = self.policy(slot);
+        Ok(AssistantLearningSlotRow {
+            slot: slot_to_wire(slot),
+            mode: match policy.map(|policy| policy.mode) {
+                None => AssistantLearningMode::Manual,
+                Some(Mode::Propose) => AssistantLearningMode::Propose,
+                Some(Mode::Automatic) => AssistantLearningMode::Automatic,
+            },
+            policy: match policy {
+                None => None,
+                Some(policy) => Some(AssistantLearningPolicy {
+                    sources: vec![source_of(slot)],
+                    interval_seconds: policy.interval_seconds,
+                    remaining: policy.remaining,
+                    expires_at: policy.expires_at,
+                    allow_model: policy.allow_model,
+                    allow_remote_review: self.device.approved(policy)?,
+                }),
+            },
+            last_check: self
+                .state
+                .checks
+                .iter()
+                .rev()
+                .find(|check| check.slot == slot)
+                .and_then(|check| self.past(check.checked_at)),
+            incomplete: self.state.incomplete.contains(&slot),
+        })
+    }
+
+    fn evidence(&self, check: &Check) -> AssistantLearningEvidence {
+        AssistantLearningEvidence {
+            source: source_of(check.slot),
+            observed_at: self.past(check.checked_at),
+            message: check.message.clone(),
+        }
+    }
+
+    /// What waits comes first, then the checks with the newest first. Expired
+    /// rows stay in the list, so that the positions hold for one generation.
+    fn activity(&self, offset: u16) -> Result<Outcome, HostError> {
+        let start = usize::from(offset);
+        let included = may_remember(self.directory, &self.device.record.canonical_session);
+        let rows: Vec<_> = self
+            .state
+            .pending
+            .iter()
+            .map(|queued| self.waiting(queued, included))
+            .chain(self.state.checks.iter().rev().map(|check| self.done(check)))
+            .skip(start)
+            .take(ASSISTANT_LEARNING_ACTIVITY_PAGE)
+            .collect();
+        let end = start + rows.len();
+        let total = self.state.pending.len() + self.state.checks.len();
+        Ok(Outcome::Activity {
+            next_offset: (!rows.is_empty() && end < total)
+                .then(|| position(end))
+                .transpose()?,
+            rows,
+        })
+    }
+
+    fn waiting(&self, queued: &ingest::Queued, included: bool) -> AssistantLearningActivityRow {
+        let slot = queued.event.slot;
+        let policy = self.policy(slot);
+        let reason = if !included {
+            Some(Reason::NotRemembered)
+        } else if self.state.pins.contains(&slot.field) {
+            Some(Reason::Pinned)
+        } else if queued.expired(self.now)
+            || policy.is_some_and(|policy| policy.expires_at <= self.now)
+        {
+            Some(Reason::Expired)
+        } else if policy.is_some_and(|policy| policy.remaining == 0) {
+            Some(Reason::BudgetUsed)
+        } else {
+            None
+        };
+        AssistantLearningActivityRow {
+            id: queued.event.id,
+            slot: slot_to_wire(slot),
+            state: if reason.is_some() {
+                Progress::Blocked
+            } else {
+                Progress::Running
+            },
+            reason,
+            evidence: Some(AssistantLearningEvidence {
+                source: source_of(slot),
+                observed_at: None,
+                message: Some(queued.source.user_message.clone()),
+            }),
+            checked_at: None,
+            before: queued.revision,
+            after: queued.revision,
+            receipt: None,
+        }
+    }
+
+    fn done(&self, check: &Check) -> AssistantLearningActivityRow {
+        let (state, reason) = match check.verdict {
+            Verdict::Applied => (Progress::Completed, None),
+            Verdict::Unchanged => (Progress::NoChange, None),
+            Verdict::Rejected => (Progress::NoChange, Some(Reason::Rejected)),
+            Verdict::Inconclusive => (Progress::NoChange, Some(Reason::Inconclusive)),
+            Verdict::ModelDeclined => (Progress::NoChange, Some(Reason::ModelDeclined)),
+            Verdict::Reserved => (Progress::Running, None),
+            Verdict::ModelUnavailable => (Progress::Failed, Some(Reason::ModelUnavailable)),
+        };
+        AssistantLearningActivityRow {
+            id: check.id,
+            slot: slot_to_wire(check.slot),
+            state,
+            reason,
+            evidence: Some(self.evidence(check)),
+            checked_at: self.past(check.checked_at),
+            before: check.before,
+            after: check.after,
+            receipt: Some(check.receipt),
+        }
+    }
+
+    fn preview(&self, expected: u64, change: &Change) -> Result<Outcome, HostError> {
+        if expected != self.state.generation {
+            return Ok(Outcome::Conflict {});
+        }
+        // The real identity of a correction exists only in the request that
+        // applies it. It does not decide whether the correction is possible.
+        let unnamed = ContentDigest::of(b"learning control preview");
+        let next = match self.candidate(change, unnamed, unnamed)? {
+            Ok(next) => next,
+            Err(outcome) => return Ok(outcome),
+        };
+        let kept = next.fields.preferences();
+        let removed = self
+            .snapshot
+            .fields
+            .preferences()
+            .iter()
+            .filter(|old| {
+                !kept
+                    .iter()
+                    .any(|new| new.scope == old.scope && new.value.field() == old.value.field())
+            })
+            .count();
+        let discards = self.state.pending.len() - next.state.pending.len();
+        Ok(Outcome::Review {
+            review: self.review(change, self.until)?,
+            review_until: self.until,
+            discards: position(discards)?,
+            preferences_removed: position(removed)?,
+        })
+    }
+
+    /// The exact device, its enrolment and its grant on this instance.
+    fn binding(&self) -> Result<ContentDigest, HostError> {
+        let member = self.device.member;
+        digest(&(
+            "harw.personal-uia.learning-control.binding/v1",
+            (
+                self.device.profile,
+                self.device.identity,
+                identity(self.directory)?,
+                self.instance,
+            ),
+            (
+                &member.tenant,
+                &member.user_id,
+                &member.device,
+                &member.node,
+                member.key_fingerprint,
+                member.issued_revision,
+            ),
+            (self.device.grant, self.device.expires_at),
+        ))
+    }
+
+    /// Only this process can create a review, and it covers the exact state,
+    /// the change, the device and the end of the review.
+    fn review(&self, change: &Change, until: Timestamp) -> Result<String, HostError> {
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(
+                "harw.personal-uia.learning-control.review/v1",
+                self.binding()?,
+                self.device.record,
+                (&self.snapshot, self.snapshot.fields.preferences()),
+                self.state.generation,
+                change,
+                until,
+            ))
+            .map_err(|_| HostError::Revoked)?,
+        );
+        Ok(blake3::keyed_hash(self.key, &bytes).to_hex().to_string())
+    }
+
+    fn apply(
+        &self,
+        request: &Apply<'_>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(Outcome, Snapshot, u64), HostError> {
+        let member = self.device.member;
+        let record = self.device.record;
+        let id = digest(&(
+            "harw.personal-uia.learning-control.request/v1",
+            &record.instance,
+            &member.device,
+            member.key_fingerprint,
+            request.request_id,
+        ))?;
+        let content = digest(&(
+            request.expected,
+            request.change,
+            request.review,
+            request.review_until,
+        ))?;
+        if let Some(known) = self.state.request(id) {
+            // One request ID names one change for ever.
+            if known.content != content {
+                return Err(HostError::Revoked);
+            }
+            return Ok(self.answered(Outcome::Applied {
+                revision: known.revision,
+                receipt: known.receipt,
+                replayed: true,
+            }));
+        }
+        if request.expected != self.state.generation {
+            return Ok(self.answered(Outcome::Conflict {}));
+        }
+        let receipt = digest(&(
+            "harw.personal-uia.learning-control.receipt/v1",
+            (self.binding()?, id, content),
+            (&self.snapshot, self.snapshot.fields.preferences()),
+            self.state.generation,
+        ))?;
+        let mut next = match self.candidate(request.change, id, receipt)? {
+            Ok(next) => next,
+            Err(outcome) => return Ok(self.answered(outcome)),
+        };
+        let latest = self
+            .now
+            .checked_add(SignedDuration::from_secs(ASSISTANT_REVIEW_SECS))
+            .map_err(|_| HostError::Revoked)?;
+        let review = self.review(request.change, request.review_until)?;
+        if request.review_until <= self.now
+            || request.review_until > latest
+            || !bool::from(request.review.as_bytes().ct_eq(review.as_bytes()))
+        {
+            return Err(HostError::Revoked);
+        }
+        let revision = self
+            .state
+            .generation
+            .checked_add(1)
+            .ok_or(HostError::Revoked)?;
+        next.state.remember_request(Mark {
+            id,
+            content,
+            revision,
+            receipt,
+        });
+        let live = || live() && Timestamp::now() < request.review_until;
+        // An uncertain write is an error here and is never repeated. The
+        // request ID finds its result later.
+        let stored = match next.remember {
+            Some(remember) => self.conversation().commit(
+                remember,
+                &self.snapshot,
+                next.state,
+                receipt,
+                &live,
+            )?,
+            None => store::commit_learning_guarded(
+                self.directory,
+                self.path,
+                record,
+                &self.snapshot,
+                next.state,
+                next.fields,
+                receipt,
+                &live,
+            )?,
+        };
+        let outcome = Outcome::Applied {
+            revision,
+            receipt,
+            replayed: false,
+        };
+        Ok((outcome, stored, revision))
+    }
+
+    /// Compute the next state again from the stored one. `Err` holds the
+    /// answer when there is nothing to review.
+    fn candidate(
+        &self,
+        change: &Change,
+        request: ContentDigest,
+        receipt: ContentDigest,
+    ) -> Result<Result<Candidate, Outcome>, HostError> {
+        let mut state = self.state.clone();
+        let mut fields = self.snapshot.fields.clone();
+        let mut remember = None;
+        match change {
+            Change::Configure { .. } => {
+                if let Some(reason) = self.configure(&mut state, change)? {
+                    return Ok(Err(Outcome::Refused { reason }));
+                }
+            }
+            Change::SetManual { slot } => {
+                let slot = slot_from_wire(*slot);
+                state.policies.retain(|policy| policy.slot != slot);
+                state.pending.retain(|row| row.event.slot != slot);
+                state.incomplete.remove(&slot);
+            }
+            Change::Pause {} => state.paused = true,
+            Change::Resume {} => state.paused = false,
+            Change::Pin { field } => {
+                state.pins.insert(field_from_wire(*field));
+            }
+            Change::Unpin { field } => {
+                state.pins.remove(&field_from_wire(*field));
+            }
+            Change::Correct {
+                slot,
+                value,
+                replaces,
+            } => {
+                let correction = Observation {
+                    id: request,
+                    witness: digest(&(
+                        "harw.personal-uia.learning-control.correction/v1",
+                        request,
+                        change,
+                    ))?,
+                    slot: slot_from_wire(*slot),
+                    evidence: Evidence::OwnerCorrection { request },
+                    value: Some(value_from_wire(*value)),
+                    replaces: Some(*replaces),
+                };
+                match self.correct(&mut state, correction, receipt)? {
+                    Ok(corrected) => fields = corrected,
+                    Err(outcome) => return Ok(Err(outcome)),
+                }
+            }
+            Change::Forget { slot } => {
+                fields = state.forget(&self.snapshot, slot_from_wire(*slot));
+            }
+            Change::Conversation {
+                thread: Some(_), ..
+            } => {
+                return Ok(Err(Outcome::Refused {
+                    reason: Refusal::NotSupported,
+                }));
+            }
+            Change::Conversation {
+                thread: None,
+                remember: included,
+            } => {
+                if !included {
+                    state.exclude_conversation();
+                }
+                remember = Some(*included);
+            }
+        }
+        let changed = match remember {
+            Some(included) => self.conversation().changes(&self.state, included)?,
+            None => state != self.state,
+        };
+        if !changed {
+            return Ok(Err(Outcome::Unchanged {}));
+        }
+        Ok(Ok(Candidate {
+            state,
+            fields,
+            remember,
+        }))
+    }
+
+    /// Why the owner's own choices or the pause stand against the slot.
+    fn protected(&self, slot: Slot) -> Option<Refusal> {
+        if self.snapshot.fields.owner().owns(slot.field) {
+            Some(Refusal::OwnerSet)
+        } else if self.state.pins.contains(&slot.field) {
+            Some(Refusal::Pinned)
+        } else if self.state.paused {
+            Some(Refusal::Paused)
+        } else {
+            None
+        }
+    }
+
+    /// Narrow a policy that the owner approved for exactly this device. Its
+    /// binding, code and approval stay, because none of them names the values
+    /// that change here.
+    fn configure(&self, state: &mut State, change: &Change) -> Result<Option<Refusal>, HostError> {
+        let Change::Configure {
+            slot,
+            mode,
+            sources: _,
+            interval_seconds,
+            budget,
+            expires_at,
+            allow_model,
+            allow_remote_review,
+        } = change
+        else {
+            return Err(HostError::Revoked);
+        };
+        let slot = slot_from_wire(*slot);
+        let Some(policy) = state.policies.iter_mut().find(|policy| policy.slot == slot) else {
+            return Ok(Some(Refusal::NotPermitted));
+        };
+        if slot.work()
+            || *mode != AssistantLearningMode::Propose
+            || *allow_model
+            || policy.mode != Mode::Propose
+            || !self.device.approved(*policy)?
+            || !self.base.permits_learning(slot.field, false)
+        {
+            return Ok(Some(Refusal::NotPermitted));
+        }
+        if let Some(reason) = self.protected(slot) {
+            return Ok(Some(reason));
+        }
+        if *expires_at <= self.now || *expires_at > policy.expires_at {
+            return Ok(Some(Refusal::OutsideTime));
+        }
+        if *budget > policy.remaining || *interval_seconds < policy.interval_seconds {
+            return Ok(Some(Refusal::NotPermitted));
+        }
+        policy.expires_at = *expires_at;
+        policy.remaining = *budget;
+        policy.interval_seconds = *interval_seconds;
+        if !allow_remote_review {
+            policy.remote = None;
+        }
+        Ok(None)
+    }
+
+    /// Replace one active value under the same limits as a reviewed message.
+    /// Waiting messages of the slot are older than this decision and are
+    /// discarded. The last checked message stays the floor for later ones.
+    fn correct(
+        &self,
+        state: &mut State,
+        event: Observation,
+        receipt: ContentDigest,
+    ) -> Result<Result<PersonalPersonaOverrides, Outcome>, HostError> {
+        let refused = |reason| Ok(Err(Outcome::Refused { reason }));
+        let slot = event.slot;
+        if slot.work() {
+            return refused(Refusal::NotSupported);
+        }
+        if !may_remember(self.directory, &self.device.record.canonical_session) {
+            return refused(Refusal::NotPermitted);
+        }
+        let policy = match self.policy(slot) {
+            Some(policy) if self.device.approved(policy)? => policy,
+            _ => return refused(Refusal::NotPermitted),
+        };
+        if let Some(reason) = self.protected(slot) {
+            return refused(reason);
+        }
+        if policy.expires_at <= self.now {
+            return refused(Refusal::OutsideTime);
+        }
+        let active = self
+            .snapshot
+            .fields
+            .preferences()
+            .iter()
+            .find(|row| slot.matches(row))
+            .map(|row| row.source);
+        if active.is_none()
+            || active != event.replaces
+            || !proposals::allowed(
+                &self.device,
+                (&self.snapshot, &self.state),
+                self.base,
+                policy,
+            )?
+        {
+            return refused(Refusal::NotPermitted);
+        }
+        match self.state.preflight(event, policy, self.now) {
+            Ok(None) => {}
+            // The next check of this slot is not due yet.
+            Err(HostError::Busy(_)) => return refused(Refusal::OutsideTime),
+            Ok(Some(_)) => return Err(HostError::Revoked),
+            Err(error) => return Err(error),
+        }
+        match Context::gate(&self.snapshot, event, self.base, policy)? {
+            Verdict::Applied => {}
+            Verdict::Unchanged => return Ok(Err(Outcome::Unchanged {})),
+            _ => return Err(HostError::Revoked),
+        }
+        let before = self.snapshot.revision;
+        let check = Check {
+            id: event.id,
+            witness: event.witness,
+            slot,
+            evidence: event.evidence,
+            policy: policy.code,
+            checked_at: self.now,
+            before,
+            after: before.checked_add(1).ok_or(HostError::Revoked)?,
+            verdict: Verdict::Applied,
+            receipt,
+            processor: None,
+            reservation: None,
+            message: None,
+        };
+        let fields = state.record(&self.snapshot, event, policy, check, false)?;
+        validate_all(self.base, &fields, self.now)?;
+        state.pending.retain(|row| row.event.slot != slot);
+        Ok(Ok(fields))
+    }
+}
+
+fn source_of(slot: Slot) -> AssistantLearningSource {
+    if slot.work() {
+        AssistantLearningSource::VerifiedWork
+    } else {
+        AssistantLearningSource::OwnerMessages
+    }
+}
+
+fn slot_to_wire(slot: Slot) -> AssistantLearningSlot {
+    AssistantLearningSlot {
+        field: field_to_wire(slot.field),
+        scope: match slot.scope {
+            PreferenceScope::Instance => AssistantLearningScope::Instance,
+            PreferenceScope::Converse => AssistantLearningScope::Converse,
+            PreferenceScope::Explain => AssistantLearningScope::Explain,
+            PreferenceScope::ExploreIdea => AssistantLearningScope::ExploreIdea,
+            PreferenceScope::Draft => AssistantLearningScope::Draft,
+            PreferenceScope::Plan => AssistantLearningScope::Plan,
+        },
+    }
+}
+
+fn slot_from_wire(slot: AssistantLearningSlot) -> Slot {
+    Slot {
+        field: field_from_wire(slot.field),
+        scope: match slot.scope {
+            AssistantLearningScope::Instance => PreferenceScope::Instance,
+            AssistantLearningScope::Converse => PreferenceScope::Converse,
+            AssistantLearningScope::Explain => PreferenceScope::Explain,
+            AssistantLearningScope::ExploreIdea => PreferenceScope::ExploreIdea,
+            AssistantLearningScope::Draft => PreferenceScope::Draft,
+            AssistantLearningScope::Plan => PreferenceScope::Plan,
+        },
+    }
+}
+
+fn field_to_wire(field: PreferenceField) -> AssistantLearnedField {
+    match field {
+        PreferenceField::CommunicationStyle => AssistantLearnedField::CommunicationStyle,
+        PreferenceField::Interests => AssistantLearnedField::Interests,
+        PreferenceField::SelfDescription => AssistantLearnedField::SelfDescription,
+        PreferenceField::WorkingStyle => AssistantLearnedField::WorkingStyle,
+    }
+}
+
+fn field_from_wire(field: AssistantLearnedField) -> PreferenceField {
+    match field {
+        AssistantLearnedField::CommunicationStyle => PreferenceField::CommunicationStyle,
+        AssistantLearnedField::Interests => PreferenceField::Interests,
+        AssistantLearnedField::SelfDescription => PreferenceField::SelfDescription,
+        AssistantLearnedField::WorkingStyle => PreferenceField::WorkingStyle,
+    }
+}
+
+fn value_to_wire(value: PreferenceValue) -> AssistantLearnedValue {
+    match value {
+        PreferenceValue::Concise => AssistantLearnedValue::Concise,
+        PreferenceValue::Detailed => AssistantLearnedValue::Detailed,
+        PreferenceValue::Conversational => AssistantLearnedValue::Conversational,
+        PreferenceValue::Formal => AssistantLearnedValue::Formal,
+        PreferenceValue::Music => AssistantLearnedValue::Music,
+        PreferenceValue::Science => AssistantLearnedValue::Science,
+        PreferenceValue::Literature => AssistantLearnedValue::Literature,
+        PreferenceValue::Art => AssistantLearnedValue::Art,
+        PreferenceValue::VerifiedCheckpoint => AssistantLearnedValue::VerifiedCheckpoint,
+        PreferenceValue::EvidenceFirst => AssistantLearnedValue::EvidenceFirst,
+        PreferenceValue::AttemptAware => AssistantLearnedValue::AttemptAware,
+    }
+}
+
+fn value_from_wire(value: AssistantLearnedValue) -> PreferenceValue {
+    match value {
+        AssistantLearnedValue::Concise => PreferenceValue::Concise,
+        AssistantLearnedValue::Detailed => PreferenceValue::Detailed,
+        AssistantLearnedValue::Conversational => PreferenceValue::Conversational,
+        AssistantLearnedValue::Formal => PreferenceValue::Formal,
+        AssistantLearnedValue::Music => PreferenceValue::Music,
+        AssistantLearnedValue::Science => PreferenceValue::Science,
+        AssistantLearnedValue::Literature => PreferenceValue::Literature,
+        AssistantLearnedValue::Art => PreferenceValue::Art,
+        AssistantLearnedValue::VerifiedCheckpoint => PreferenceValue::VerifiedCheckpoint,
+        AssistantLearnedValue::EvidenceFirst => PreferenceValue::EvidenceFirst,
+        AssistantLearnedValue::AttemptAware => PreferenceValue::AttemptAware,
+    }
+}

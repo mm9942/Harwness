@@ -5,17 +5,21 @@ mod containment;
 mod defense_audit;
 mod handoff;
 mod incident;
+mod origin;
 mod owner;
 mod progress;
 mod snapshot;
 mod source;
 mod triage;
 
+pub use advisory::{
+    AssessedSecurity, AssessmentBudget, AssessmentError, SecurityInput, SecurityProcessor, assess,
+};
 pub use defense_audit::checked_defense_audit;
 pub use handoff::{DodHandoff, HandoffState, handoff_owner};
 pub use incident::{
-    IncidentError, IncidentFacts, IncidentOwner, ObservedGrouping, OwnedIncident, append_candidate,
-    hand_over, read_incident, record_incident,
+    IncidentError, IncidentFacts, IncidentOwner, ObservedGrouping, OwnedIncident,
+    append_assessment, append_candidate, hand_over, read_incident, record_incident,
 };
 pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
 pub use progress::{DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason};

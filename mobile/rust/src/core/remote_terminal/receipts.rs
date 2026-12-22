@@ -212,6 +212,7 @@ mod tests {
             account: "nonroot".into(),
             rows: 24,
             cols: 80,
+            start_directory: None,
         };
         let invoked = std::cell::Cell::new(0);
         assert_eq!(
@@ -267,6 +268,7 @@ mod tests {
             account: "nonroot".into(),
             rows: 24,
             cols: 80,
+            start_directory: None,
         };
         let open = |scope| Receipts::new(dir.path().into(), scope).unwrap();
         open(original.clone()).save(&receipt).unwrap();
@@ -281,6 +283,47 @@ mod tests {
             assert_ne!(other.recovery_scope, binding);
             assert!(other.list().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_saved_start_folder_survives_and_older_records_stay_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            server: "server".into(),
+            server_pin: "original".into(),
+            caller: "phone".into(),
+            caller_pin: "phone-pin".into(),
+            enrollment: None,
+        };
+        let chosen = MobileTerminalReceipt {
+            request_id: "04".repeat(16),
+            node_id: "server".into(),
+            profile: "ops".into(),
+            account: "nonroot".into(),
+            rows: 24,
+            cols: 80,
+            start_directory: Some("/srv/project".into()),
+        };
+        let store = Receipts::new(dir.path().into(), scope.clone()).unwrap();
+        store.save(&chosen).unwrap();
+        let reopened = Receipts::new(dir.path().into(), scope).unwrap();
+        assert_eq!(reopened.list().unwrap(), vec![chosen]);
+
+        let id = "05".repeat(16);
+        let old = format!(
+            r#"{{"scope":{{"server":"server","server_pin":"original","caller":"phone","caller_pin":"phone-pin"}},"receipt":{{"request_id":"{id}","node_id":"server","profile":"ops","account":"nonroot","rows":24,"cols":80}}}}"#
+        );
+        let path = store.directory.join(format!("{id}.json"));
+        fs::write(&path, &old).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = reopened.list().unwrap();
+        let loaded = loaded.iter().find(|row| row.request_id == id).unwrap();
+        assert_eq!(loaded.start_directory, None);
+
+        // A receipt without a folder is still written exactly as before.
+        fs::remove_file(&path).unwrap();
+        store.save(loaded).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
     }
 
     #[test]
@@ -304,6 +347,7 @@ mod tests {
             account: "nonroot".into(),
             rows: 24,
             cols: 80,
+            start_directory: None,
         };
         store.save(&receipt).unwrap();
         let valid = store.directory.join(format!("{}.json", receipt.request_id));

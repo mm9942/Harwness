@@ -120,6 +120,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                         }
                     },
                     onVerifying = { phase = context.getString(R.string.provider_screen_chatgpt_verifying) },
+                    failureText = { id, _ -> context.getString(id) },
                 )
                 phase = context.getString(R.string.provider_screen_connecting_account)
                 status = withContext(Dispatchers.IO) {

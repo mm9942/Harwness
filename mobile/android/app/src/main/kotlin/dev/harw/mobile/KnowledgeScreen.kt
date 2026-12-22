@@ -43,6 +43,7 @@ internal fun KnowledgeScreen(state: WorkspaceState, connection: HarwConnection, 
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            DeviceMemorySection()
             Text(stringResource(R.string.knowledge_cloud_profile), style = MaterialTheme.typography.titleSmall)
             StatusMessage(
                 stringResource(

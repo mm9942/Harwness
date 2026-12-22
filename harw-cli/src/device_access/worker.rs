@@ -24,9 +24,9 @@ use jiff::Timestamp;
 use tokio::{sync::watch, task::JoinHandle};
 
 use super::{
-    Desk, Device, Draft, Mounted, RESTART_REQUIRED, Standing, World, WorkerLock, audit, changed,
-    enrolled_key, grant_matches, grant_now, inadmissible, join_draft, role_applied, set_failure,
-    standing, take_worker_lock, unix_now,
+    Desk, Device, Draft, IDENTITY_TAKEN, Mounted, RESTART_REQUIRED, Standing, World, WorkerLock,
+    audit, changed, enrolled_key, grant_matches, grant_now, inadmissible, join_draft,
+    role_applied, set_failure, standing, take_worker_lock, unix_now,
 };
 use super::{
     ledger::{Book, Identity, MAX_OPEN, Stored, has_assistant},
@@ -134,7 +134,7 @@ enum Fit<T> {
     Unknown,
 }
 
-enum Applied {
+pub(super) enum Applied {
     Done,
     Failed(FailureCode),
     Later,
@@ -373,13 +373,13 @@ impl Desk {
         Ok(true)
     }
 
-    fn record_outcome(&self, stored: &Stored) {
+    pub(super) fn record_outcome(&self, stored: &Stored) {
         if let Some(decision) = &stored.row.decision {
             audit(&self.home, &decision.by, stored.row.kind, stored.row.state);
         }
     }
 
-    fn apply_role_part(
+    pub(super) fn apply_role_part(
         &self,
         stored: &Stored,
         approval: &Approval,
@@ -409,6 +409,10 @@ impl Desk {
             Fit::InEffect => Applied::Done,
             Fit::Failed(code) => Applied::Failed(code),
             Fit::Ready(()) | Fit::Unknown => {
+                // Proven before the first write, and no retry can change it.
+                if matches!(&error, HostError::Denied(text) if text == IDENTITY_TAKEN) {
+                    return Ok(Applied::Failed(FailureCode::Internal));
+                }
                 if matches!(&error, HostError::Busy(text) if text == RESTART_REQUIRED) {
                     self.ledger.update(|book| {
                         book.change(&stored.row.id, |stored| {
@@ -500,9 +504,15 @@ impl Desk {
                 Fit::Unknown => return Applied::Later,
                 Fit::Ready(GrantStep::Membership) => {
                     let issued = stored.user.as_ref().is_some_and(|user| {
-                        self.registry
-                            .issue_same_owner(device, stored.key_fingerprint, user)
-                            .is_ok()
+                        let mut issue = || {
+                            self.registry
+                                .issue_same_owner(device, stored.key_fingerprint, user)
+                                .is_ok()
+                        };
+                        match &self.effects {
+                            Some(effects) => effects.membership_change(device, &mut issue),
+                            None => issue(),
+                        }
                     });
                     if !issued {
                         // The next attempt reads the state again.

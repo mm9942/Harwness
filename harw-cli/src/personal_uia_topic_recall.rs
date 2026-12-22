@@ -99,44 +99,64 @@ const OPENING: &[&str] = &[
     "revenons aux",
     "qu est ce qu on a dit sur",
 ];
-/// Function and request words that never name a topic. The lists above count
-/// too, and shorter words are left out anyway.
-const STOP: &str = "about after again ago all also and any anything are because been being but \
-    can chat come coming continue could did does doing don for get getting goes going gone had \
-    has have having her here hey his how into its just know last let lets like little maybe mean \
-    might more much must need not now okay old once one ones only other our please previous \
-    quick quickly really regarding said say saying see shall she should some something start \
-    still such take tell than thanks that the their then there these they thing things think \
-    this those time too very want wanted was were what when where which while who why will with \
-    would yes yet your \
-    aber alle alles als auch auf aus bei bin bist bitte damals dann darauf darüber das dass \
-    davon dein deine deinem deinen deiner dem den denn der des dich die dies diese diesem diesen \
-    dieser dieses dir doch dort drauf durch ein eine einem einen einer eines einmal etwas euch \
-    euer eure für ganz geh gehen gemacht gern gerne gesagt gestern hab habe haben hast hat hatte \
-    hatten hattest ich ihm ihn ihnen ihr ihre immer ist jene jenem jenen jener jenes jetzt kann \
-    kannst kein keine komm komme kommen kommt können könnte könnten könntest lass lassen lasst \
-    letzte letzten letzter mal man mein meine meinem meinen meiner meinst meinte mich mir mit \
-    möchte möchten möchtest nach nicht noch nochmal nochmals nun nur oben oder ohne reden sagen \
-    schon sehr sei sein seine seinem seinen seiner sich sie sind sollen sollte sollten sprechen \
-    über übers und uns unser unsere unserem unseren unserer vom von vor vorher vorhin waren \
-    warum weil weiter weitermachen welche welchem welchen welcher welches wenn wer werden wieder \
-    wird wollen wollte wollten worüber wurde würde würden zuerst zum zur zwar \
-    ahora algo alguna alguno antes aquel aquella aquellas aquello aquellos aquí así aún bien \
-    como cómo con cual cuál cuando cuándo del desde dijiste donde dónde era eran eres esa esas \
-    ese eso esos esta está estaba estamos estas este esto estos favor fue gracias había habíamos \
-    hablado hablando hablar hacer hacia hasta hay hemos hola las les los luego más mis misma \
-    mismo muy nos nosotros nuestra nuestras nuestro nuestros otra otro para pero poder podemos \
-    podríamos podrías por porque puede puedes que queremos quería quieres quiero quisiera sea \
-    según ser sin sobre son sus también tan tengo tenía tenías tienes toda todo tus una unas uno \
-    unos usted vamos vez voy \
-    alors après assez aujourd aussi autre aux avais avait avant avec avez avions avoir avons bon \
-    car cela celle celui ces cet cette ceux chose comme comment dans déjà depuis des dire disais \
-    disait disions dit donc dont elle elles encore ensuite est étaient était êtes être eux faire \
-    faut hui ici ils les leur leurs lui maintenant mais même merci mes moi mon nos notre ont par \
-    parce parle parler pas peu peut peux plait plaît plus pour pourquoi pourrais pourrait \
-    pourrions pouvez pouvons puis quand quel quelle quelles quels qui quoi sans ses soit sommes \
-    sont sous sur tes toi ton tous tout toute toutes très une vais vas vers veut veux vos votre \
-    voudrais voulais voulez";
+/// Function words, openers and request words that never name a topic. The lists
+/// above count too, and shorter words are left out anyway.
+const STOP: &str = "about actually after again ago all alright also and any anything anyway are \
+    because been being better bring but can chat come coming continue cool could day did does \
+    doing don exactly first for get getting goes going gone good great guess had has have having \
+    hello her here hey his hmm hope how initial instead into its just know last let lets like \
+    little love maybe mean might month more much must need nice not now okay old once one ones \
+    only original other our perfect perhaps please previous quick quickly rather really recently \
+    regarding right said say saying second see shall she should some something sorry start still \
+    such sure take tell than thanks that the their then there these they thing things think this \
+    those time today told too very wait want wanted was week well were what when where which while \
+    who why will wish with would yeah yep yes yet your \
+    aber ach alle alles als auch auf aus bei besser bin bist bitte damals danke dann darauf \
+    darüber das dass davon dein deine deinem deinen deiner dem den denn der des dich die dies \
+    diese diesem diesen dieser dieses dir doch dort drauf durch eigentlich ein eine einem einen \
+    einer eines einmal erste ersten erster etwas euch euer eure für ganz geh gehen gemacht genau \
+    gern gerne gesagt gestern gut hab habe haben hallo hast hat hatte hatten hattest heute ich ihm \
+    ihn ihnen ihr ihre immer ist jene jenem jenen jener jenes jetzt kann kannst kehre kehren kein \
+    keine klar komm komme kommen kommt können könnte könnten könntest kurz lass lassen lasst \
+    letzte letzten letzter lieber mal man mein meine meinem meinen meiner meinst meinte mich mir \
+    mit möchte möchten möchtest moment nach naja neulich nicht noch nochmal nochmals nun nur oben \
+    oder ohne prima reden richtig sagen schon sehr sei sein seine seinem seinen seiner sich sie \
+    sind sollen sollte sollten sprechen springen stimmt super über übers übrigens und uns unser \
+    unsere unserem unseren unserer ursprüngliche ursprünglichen vielleicht vom von vor vorher \
+    vorhin waren warte warum wechseln weil weiter weitermachen welche welchem welchen welcher \
+    welches wenn wer werden wieder wird woche wollen wollte wollten worüber wurde würde würden \
+    zuerst zum zur zwar zweite zweiten \
+    ahora algo alguna alguno anterior antes aquel aquella aquellas aquello aquellos aquí así aún \
+    bien buena bueno claro como cómo con cual cuál cuando cuándo del desde dijiste donde dónde \
+    entonces era eran eres esa esas ese eso esos espera esta está estaba estamos estas este esto \
+    estos exacto favor fue gracias había habíamos hablado hablando hablar hacer hacia hasta hay \
+    hemos hola hoy las les los luego más mejor mis misma mismo muy nos nosotros nuestra nuestras \
+    nuestro nuestros otra otro para pasada pasado perfecto pero podemos poder podríamos podrías \
+    por porque primer primera primero puede puedes pues que queremos quería quieres quiero \
+    quisiera quizá quizás sea según segunda segundo semana ser sin sobre son sus también tan tengo \
+    tenía tenías tienes toda todo tus última último una unas uno unos usted vale vamos vez voy \
+    alors après assez attendez attends aujourd aussi autre aux avais avait avant avec avez avions \
+    avoir avons bon bonjour bref car cela celle celui ces cet cette ceux chose comme comment dans \
+    déjà depuis dernier dernière deuxième dire disais disait disions dit donc dont elle elles \
+    encore enfin ensuite est étaient était êtes être eux exactement faire faut finalement hui ici \
+    ils initiale jour leur leurs lui maintenant mais même merci mes mieux moi mon non notre ont \
+    oui par parce parfait parle parler pas peu peut peux plait plaît plus plutôt pour pourquoi \
+    pourrais pourrait pourrions pouvez pouvons premier première précédent précédente puis quand \
+    quel quelle quelles quels qui quoi salut sans seconde semaine ses soit sommes sont sous sur \
+    tes toi ton tous tout toute toutes très une vais vas vers veut veux voilà vos votre voudrais \
+    voulais voulez";
+
+/// Request phrases with a word that names a topic elsewhere: "the light switch",
+/// "the spring trip", "l'accord".
+const PHRASES: &[&str] = &[
+    "jump back",
+    "jump to",
+    "switch back",
+    "switch to",
+    "spring zurück",
+    "wechsel zurück",
+    "d accord",
+];
 
 fn has(list: &str, word: &str) -> bool {
     list.split(' ').any(|entry| entry == word)
@@ -218,13 +238,27 @@ fn refers_back(words: &[String]) -> bool {
             && !search_terms(words).is_empty())
 }
 
+/// Whether the word at this place belongs to one of the two-word [`PHRASES`].
+fn in_phrase(words: &[String], at: usize) -> bool {
+    PHRASES.iter().any(|phrase| {
+        starts_with(&words[at..], phrase)
+            || at
+                .checked_sub(1)
+                .is_some_and(|before| starts_with(&words[before..], phrase))
+    })
+}
+
 fn search_terms(words: &[String]) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
-    for word in words {
+    for (at, word) in words.iter().enumerate() {
         if terms.len() == MAX_TERMS {
             break;
         }
-        if word.chars().count() >= 3 && !terms.contains(word) && !is_stop(word) {
+        if word.chars().count() >= 3
+            && !terms.contains(word)
+            && !is_stop(word)
+            && !in_phrase(words, at)
+        {
             terms.push(word.clone());
         }
     }
@@ -734,6 +768,48 @@ mod tests {
         assert!(!unnamed.named && !unnamed.is_searchable());
         let idea = Reference::parse("go back to that idea").expect("back-reference");
         assert!(!idea.named && idea.is_searchable());
+    }
+
+    #[test]
+    fn openers_and_request_words_do_not_become_the_topic() {
+        for text in [
+            "Actually, let's go back to that idea",
+            "Well, go back to that idea",
+            "Nice, now go back to that idea",
+            "I'd rather go back to the original idea",
+            "I would love to go back to the first idea",
+            "Switch back to that idea",
+            "Gut, zurück zu der Idee",
+            "Eigentlich würde ich gern zurück zu der ersten Idee",
+            "Spring zurück zu der Idee",
+            "Bueno, volvamos a esa idea",
+            "Vale, volvamos a la primera idea",
+            "D'accord, revenons à cette idée",
+            "Finalement, revenons à cette idée",
+            "Let's go back to that other idea you told me about",
+            "¿Podemos volver a la idea de la semana pasada?",
+            "Volvamos a la última idea",
+            "Peut-on revenir à l'idée de la semaine dernière ?",
+            "Revenons à l'idée précédente",
+        ] {
+            let reference = Reference::parse(text).expect("back-reference");
+            assert!(!reference.named && reference.is_searchable(), "{text}");
+        }
+        assert_eq!(
+            terms("Actually, let's go back to that idea. The one with the garden."),
+            ["garden"]
+        );
+        assert_eq!(
+            terms("Nice, go back to the idea with the garden"),
+            ["garden"]
+        );
+        // The same words still name a topic outside a request phrase.
+        assert_eq!(
+            terms("Go back to the idea with the light switch"),
+            ["light", "switch"]
+        );
+        assert_eq!(terms("Back to the spring trip"), ["spring", "trip"]);
+        assert_eq!(terms("Revenons à l'accord"), ["accord"]);
     }
 
     #[test]

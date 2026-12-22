@@ -35,6 +35,13 @@ internal class PersonalUiaAccess(
     /** Functions the selected coordinator offers on this visit now. A retired visit offers none. */
     fun offeredFunctions() = if (current()) visit.offeredFunctions() else emptyList()
 
+    /** The view of a reply while it is written. The caller closes it. Null without one. */
+    fun liveReply(): uniffi.harw_mobile_ffi.MobilePersonalUiaLive? = if (current()) visit.liveReply() else null
+
+    /** Whether the shown page lacks the newest saved message the live view knows. */
+    fun liveReplyMissing(live: uniffi.harw_mobile_ffi.MobilePersonalUiaLive): Boolean =
+        current() && visit.liveReplyMissing(live)
+
     fun reference() = if (current()) visit.selection() else null
 
     private fun matchesSelection(entry: PersonalUiaEntry) = current() &&

@@ -218,18 +218,19 @@ fn enrollment(
     journal: &Reminders,
     expected: Option<NonZeroU64>,
 ) -> Result<NonZeroU64, HostError> {
-    let binding = visit.binding(RELEASE)?;
-    journal
+    let row = journal
         .sharing
         .iter()
         .find(|row| {
             row.device == visit.member.device
-                && row.binding == binding
                 && row.expires_at == visit.expires_at
                 && expected.is_none_or(|revision| row.revision == revision)
         })
-        .map(|row| row.revision)
-        .ok_or(HostError::Revoked)
+        .ok_or(HostError::Revoked)?;
+    if !visit.released(RELEASE, row.binding, row.epoch)? {
+        return Err(HostError::Revoked);
+    }
+    Ok(row.revision)
 }
 
 /// Current grant revision of every device that may still write for this owner.
@@ -1048,13 +1049,7 @@ mod tests {
         let shown: Vec<_> = page.rows.iter().map(|row| row.text.as_deref()).collect();
         assert_eq!(shown, [Some("opening 8"), Some("opening 7")]);
         // Without the grant the transcript is not even read.
-        let board = Board::new(
-            &record,
-            &rows,
-            Some(&outbox),
-            &Writers::new(),
-            at(1000)?,
-        );
+        let board = Board::new(&record, &rows, Some(&outbox), &Writers::new(), at(1000)?);
         let page = read(board.page(None, 20, false, |_| Err(HostError::Revoked))?)?;
         assert!(page.rows.iter().all(|row| row.protected));
         assert_eq!((page.rows.len(), page.unread), (2, Some(0)));

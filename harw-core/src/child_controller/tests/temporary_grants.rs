@@ -621,9 +621,8 @@ fn a_host_needs_the_root_and_the_network_permission() -> TestResult {
 fn a_grant_goes_from_the_root_to_its_own_orchestrator() -> TestResult {
     let tree = tree()?;
     let reader = started(tree.start("reader", &tree.coding))?;
-    let arguments = |run: &SessionId| {
-        json!({"run": run.as_str(), "targets": ["executor"], "reason": "x"})
-    };
+    let arguments =
+        |run: &SessionId| json!({"run": run.as_str(), "targets": ["executor"], "reason": "x"});
     let call = ToolCallId::new();
     let unknown = refusal(tree.review(&call, &arguments(&SessionId::new())))?;
     assert_eq!(
@@ -752,6 +751,55 @@ fn a_grant_ends_with_its_time_and_with_the_run_of_its_receiver() -> TestResult {
     Ok(())
 }
 
+/// However the run of the receiver ends, a worker that got its right from it
+/// stops as well, also in the background with a cancel token of its own. A
+/// worker started without a grant is left to the usual rules.
+#[test]
+fn a_worker_with_a_grant_does_not_outlive_the_run_of_the_receiver() -> TestResult {
+    let ends: [(&str, fn(&Tree)); 4] = [
+        ("completed", |tree| {
+            tree.spawner
+                .set_status(&tree.coding, ChildStatus::Completed);
+        }),
+        ("failed", |tree| {
+            tree.spawner.set_status(&tree.coding, ChildStatus::Failed);
+        }),
+        ("cancelled", |tree| {
+            tree.spawner.request_cancellation(&tree.coding);
+        }),
+        ("released", |tree| tree.spawner.close_child(&tree.coding)),
+    ];
+    for (name, end) in ends {
+        let tree = tree()?;
+        tree.give(&json!({
+            "run": tree.coding.as_str(),
+            "targets": ["executor"],
+            "until_run_ends": true,
+            "reason": "x",
+        }))
+        .map_err(TestError::Unexpected)?;
+        let executor = started(tree.start("executor", &tree.coding))?;
+        let reader = started(tree.start("reader", &tree.coding))?;
+        for worker in [&executor, &reader] {
+            assert!(tree.spawner.detach_cancel_token(worker), "{name}");
+            tree.spawner
+                .mark_running(worker)
+                .map_err(ctx("the worker runs"))?;
+        }
+        let stopped = |worker: &SessionId| {
+            tree.spawner
+                .child_cancel_token(worker)
+                .map(|token| token.is_cancelled())
+        };
+
+        end(&tree);
+        assert_eq!(stopped(&executor), Some(true), "{name}");
+        assert_eq!(stopped(&reader), Some(false), "{name}");
+        assert!(tree.view(&tree.root).rights.is_empty(), "{name}");
+    }
+    Ok(())
+}
+
 /// The worker cannot get more time than its grant has left.
 #[test]
 fn a_worker_runs_no_longer_than_its_grant() -> TestResult {
@@ -835,11 +883,7 @@ async fn a_later_start_does_not_inherit_the_grant() -> TestResult {
     tree.give_executor(1)?;
     let worker = started(tree.start("executor", &tree.coding))?;
     tree.spawner
-        .run_child(
-            &worker,
-            &InMemoryStateStore::new(),
-            TurnInput::user("work"),
-        )
+        .run_child(&worker, &InMemoryStateStore::new(), TurnInput::user("work"))
         .await
         .map_err(ctx("the worker runs"))?;
     tree.spawner

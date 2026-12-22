@@ -131,13 +131,19 @@ pub(super) fn snapshot(
     let live = verified_current_capture
         .then(super::containment::Collector::open)
         .flatten();
-    let finding_row = |row: &harw_dod_client::FindingLine| {
-        project_finding(
-            row,
-            verified && !source_unstable,
+    let users = request.include_origin.then(super::origin::Users::load);
+    let finding_row = |line: &harw_dod_client::FindingLine| {
+        let verified = verified && !source_unstable;
+        let mut row = project_finding(
+            line,
+            verified,
             live.as_ref()
-                .and_then(|collector| collector.sample(row, now)),
-        )
+                .and_then(|collector| collector.sample(line, now)),
+        );
+        row.origin = users
+            .as_ref()
+            .map(|users| super::origin::of(line, verified, users));
+        row
     };
     let (findings_retained_total, findings_retained_severity) =
         retained_counts(snapshot.findings.as_ref(), verified, source_unstable).unzip();
@@ -264,11 +270,10 @@ pub(super) fn snapshot(
             Ok(report) => (Some(report), false),
             Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
         };
-    // Owner state belongs to the inbox right. A stopped owner has no inbox to
-    // show, but the reader must still learn that and why it stopped.
-    let follow = owner
-        .filter(|_| request.include_inbox)
-        .map(super::DodWatch::follow);
+    // Every reader of the snapshot learns what the dispatcher does and why it
+    // stopped. A stopped owner has no inbox to show. Source positions stay with
+    // the inbox.
+    let follow = owner.map(super::DodWatch::follow);
     let halted = follow.as_ref().is_some_and(|follow| {
         matches!(
             follow.state,
@@ -279,7 +284,14 @@ pub(super) fn snapshot(
             }
         )
     });
-    let result = wire::Snapshot {
+    let mut dispatcher = follow.map(dispatcher_view);
+    if !request.include_inbox
+        && let Some(gap) = dispatcher.as_mut().and_then(|view| view.gap.as_mut())
+    {
+        gap.after = None;
+        gap.before = None;
+    }
+    let mut result = wire::Snapshot {
         assignments: Vec::new(),
         defense_audit,
         defense_audit_unreadable,
@@ -291,7 +303,7 @@ pub(super) fn snapshot(
         },
         verified_empty,
         owner_status: Some(owner_status.to_owned()),
-        dispatcher: follow.map(dispatcher_view),
+        dispatcher,
         installed: status.suite_installed(),
         warden: match status.warden {
             harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
@@ -371,6 +383,13 @@ pub(super) fn snapshot(
         },
         history: None,
     };
+    if request.include_origin {
+        super::origin::bound(
+            &mut result,
+            super::origin::MAX_ORIGINS,
+            super::origin::MAX_SNAPSHOT,
+        );
+    }
     result.validate()?;
     result.validate_replay(request.feed.as_ref())?;
     result.validate_verdict_page(request.verdict_before.as_ref())?;
@@ -623,11 +642,13 @@ fn health_coverage(
 mod tests {
     use super::super::tests::{fixture, line, tail};
     use super::super::{
-        DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason,
+        DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, DodSystemSource,
+        GapReason, progress::Loss,
     };
     use super::{dispatcher_view, project_finding, retained_counts, sensor_detail, sensor_state};
     use harw_protocol::dod::{self as wire, MAX_FINDINGS, SeverityCounts};
-    use harw_types::ImpactSeverity;
+    use harw_types::{HostId, ImpactSeverity};
+    use std::os::unix::fs::MetadataExt as _;
 
     #[test]
     fn attribution_needs_a_verified_boot_scoped_record() -> Result<(), Box<dyn std::error::Error>> {
@@ -867,7 +888,107 @@ mod tests {
         assert_eq!(view.state, wire::DispatcherState::Stopped);
         assert_eq!(view.stop, Some(wire::DispatcherStop::RunUnsettled));
         assert!(view.since_unix.is_some());
-        assert_eq!(read(false)?.dispatcher, None);
+        let ordinary = read(false)?;
+        assert_eq!(ordinary.inbox, None);
+        assert_eq!(ordinary.dispatcher, Some(view));
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_shows_its_source_positions_only_with_the_inbox()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let after = harw_dod_client::FindingsCursor::of(&line(3, 4)?);
+        let before = harw_dod_client::FindingsCursor::of(&line(9, 4)?);
+        assert!(after.is_some() && before.is_some());
+        owner.live.lock().map_err(|_| "lock")?.header.gaps.note(
+            5,
+            after.as_ref(),
+            &Loss {
+                reason: GapReason::UnreadableLine,
+                lines: 2,
+                before: before.as_ref(),
+                missing: Some(5),
+                lost: true,
+            },
+        );
+        let read = |include_inbox| {
+            super::snapshot(
+                temp.path(),
+                wire::SnapshotRequest {
+                    include_inbox,
+                    ..Default::default()
+                },
+                Default::default(),
+                Some(&owner),
+            )
+        };
+        let full = read(true)?.dispatcher.ok_or("dispatcher")?;
+        let gap = full.gap.clone().ok_or("gap")?;
+        assert_eq!(gap.after.map(|at| at.sequence), Some(3));
+        assert_eq!(gap.before.map(|at| at.sequence), Some(9));
+
+        let mut ordinary = read(false)?.dispatcher.ok_or("dispatcher")?;
+        let gap = ordinary.gap.as_mut().ok_or("gap")?;
+        assert_eq!((&gap.after, &gap.before), (&None, &None));
+        assert_eq!(gap.reason, wire::DispatcherGapReason::UnreadableLine);
+        assert_eq!((gap.at_unix, gap.closed_unix), (Some(5), None));
+        assert_eq!((gap.skipped_lines, gap.missing_rows), (2, Some(5)));
+        // Nothing but the two positions differs.
+        gap.after = after.as_ref().map(super::super::progress::wire_cursor);
+        gap.before = before.as_ref().map(super::super::progress::wire_cursor);
+        assert_eq!(ordinary, full);
+        Ok(())
+    }
+
+    #[test]
+    fn an_origin_is_sent_only_when_requested() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let export = temp.path().join("export");
+        std::fs::create_dir(&export)?;
+        let mut row = line(1, 4)?;
+        row.observed_at = time::OffsetDateTime::now_utc();
+        std::fs::write(
+            export.join("findings.jsonl"),
+            format!("{}\n", serde_json::to_string(&row)?),
+        )?;
+        let uid = export.metadata()?.uid();
+        let mut owner = fixture(temp.path())?;
+        owner.source = Some(DodSystemSource::open_verified(
+            &export,
+            uid,
+            HostId::try_from_str("host-a")?,
+        )?);
+        let read = |include_origin| {
+            super::snapshot(
+                temp.path(),
+                wire::SnapshotRequest {
+                    include_origin,
+                    feed: Some(wire::FeedRequest { after: None }),
+                    ..Default::default()
+                },
+                Default::default(),
+                Some(&owner),
+            )
+        };
+        let rows = |view: wire::Snapshot| -> Result<_, Box<dyn std::error::Error>> {
+            assert_eq!(view.source, wire::ExportSource::System);
+            let [finding] = <[_; 1]>::try_from(view.findings).map_err(|_| "findings")?;
+            let [feed] = <[_; 1]>::try_from(view.feed.ok_or("feed")?.rows).map_err(|_| "rows")?;
+            assert_eq!(finding, feed);
+            Ok(finding)
+        };
+        let plain = rows(read(false)?)?;
+        assert_eq!(plain.origin, None);
+
+        let mut shown = rows(read(true)?)?;
+        let origin = shown.origin.take().ok_or("origin")?;
+        let host = origin.facts.first().ok_or("host")?;
+        assert_eq!(host.kind, wire::OriginKind::Host);
+        assert_eq!(host.value.as_deref(), Some("host-a"));
+        assert_eq!(origin.occurrences, Some(1));
+        assert_eq!(shown, plain);
         Ok(())
     }
 

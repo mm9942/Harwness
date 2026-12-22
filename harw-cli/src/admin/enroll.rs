@@ -18,11 +18,13 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use harw_node_listener::{DeviceRecord, DeviceRegistry};
+use harw_node_listener::{DeviceRecord, DeviceRegistry, RegistryScan};
 use harw_node_transport::{
     ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeVerifier as _, PinnedPeers,
     enrollment_proof_message,
 };
+#[cfg(all(target_os = "linux", feature = "onion"))]
+use harw_protocol::device_access::Enrollment;
 use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -615,17 +617,37 @@ impl EnrollState {
 }
 
 const MAX_APPROVAL_STORE_BYTES: usize = 8 * 1024 * 1024;
+/// The gateway refuses a larger peer file, so an addition never creates one.
+const MAX_GATEWAY_PEERS_BYTES: usize = 1024 * 1024;
 
-fn approved_record(
+/// The public part of a new device: what its pin and its registry row need.
+#[derive(Clone, Copy)]
+pub(crate) struct NewDevice<'a> {
+    pub(crate) node_id: &'a str,
+    pub(crate) public_key: &'a [u8],
+    pub(crate) label: &'a str,
+}
+
+impl<'a> From<&'a Pending> for NewDevice<'a> {
+    fn from(pending: &'a Pending) -> Self {
+        Self {
+            node_id: &pending.node_id,
+            public_key: &pending.public_key,
+            label: &pending.label,
+        }
+    }
+}
+
+pub(crate) fn approved_record<'a>(
     tenant: &str,
-    pending: &Pending,
+    device: impl Into<NewDevice<'a>>,
     tier: PermissionTier,
     approve_optin: bool,
 ) -> Result<DeviceRecord, String> {
-    let node_id =
-        NodeId::try_from_str(&pending.node_id).map_err(|_| "Node-ID ungültig".to_owned())?;
+    let new = device.into();
+    let node_id = NodeId::try_from_str(new.node_id).map_err(|_| "Node-ID ungültig".to_owned())?;
     let device =
-        DeviceId::try_from_str(&pending.node_id).map_err(|_| "Geräte-ID ungültig".to_owned())?;
+        DeviceId::try_from_str(new.node_id).map_err(|_| "Geräte-ID ungültig".to_owned())?;
     let tenant = TenantId::try_from_str(tenant)
         .map_err(|_| "[admin] tenant ist keine gültige Mandanten-ID".to_owned())?;
     Ok(DeviceRecord {
@@ -634,13 +656,19 @@ fn approved_record(
         tenant,
         tier,
         revoked: false,
-        label: pending.label.replace('|', "/"),
+        label: new.label.replace('|', "/"),
         approve_optin,
     })
 }
 
-fn require_exact_pin(text: &str, pending: &Pending) -> Result<bool, String> {
-    let expected = hex_of(&pending.public_key);
+/// Whether `text` already holds exactly this pin. A file in which the node or
+/// the key is bound differently is refused.
+pub(crate) fn require_exact_pin<'a>(
+    text: &str,
+    device: impl Into<NewDevice<'a>>,
+) -> Result<bool, String> {
+    let new = device.into();
+    let expected = hex_of(new.public_key);
     let invalid =
         || "Die Peer-Datei hat eine ungültige oder mehrdeutige Schlüsselbindung.".to_owned();
     if text.len() > MAX_APPROVAL_STORE_BYTES || crate::session_listener::parse_peers(text).1 != 0 {
@@ -656,47 +684,55 @@ fn require_exact_pin(text: &str, pending: &Pending) -> Result<bool, String> {
     {
         let (node, key) = line.split_once('|').ok_or_else(invalid)?;
         let (node, key) = (node.trim(), key.trim().to_ascii_lowercase());
-        if (node == pending.node_id) != (key == expected)
+        if (node == new.node_id) != (key == expected)
             || !nodes.insert(node)
             || !keys.insert(key)
         {
             return Err(invalid());
         }
-        found |= node == pending.node_id;
+        found |= node == new.node_id;
     }
     Ok(found)
 }
 
-fn approval_registry_records(registry: &DeviceRegistry) -> Result<Vec<DeviceRecord>, String> {
+/// The complete registry. One unreadable line refuses all of it.
+pub(crate) fn approval_scan(registry: &DeviceRegistry) -> Result<RegistryScan, String> {
     let scan = registry
         .scan_bounded(MAX_APPROVAL_STORE_BYTES)
         .map_err(|error| format!("Geräte-Registry nicht lesbar: {error}"))?;
     if !scan.rejected.is_empty() {
         return Err("Geräte-Registry enthält ungültige Einträge.".to_owned());
     }
-    Ok(scan.records)
+    Ok(scan)
 }
 
-fn approval_peers_text(path: &Path) -> Result<String, String> {
+fn approval_registry_records(registry: &DeviceRegistry) -> Result<Vec<DeviceRecord>, String> {
+    approval_scan(registry).map(|scan| scan.records)
+}
+
+pub(crate) fn approval_peers_text(path: &Path) -> Result<String, String> {
+    policy_text(path, PEERS_FILE)
+}
+
+/// One policy file as text. A missing file is empty.
+fn policy_text(path: &Path, name: &str) -> Result<String, String> {
     let file = match harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_only()) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(format!("{PEERS_FILE} nicht lesbar: {error}")),
+        Err(error) => return Err(format!("{name} nicht lesbar: {error}")),
     };
     let metadata = file
         .metadata()
-        .map_err(|error| format!("{PEERS_FILE} nicht prüfbar: {error}"))?;
+        .map_err(|error| format!("{name} nicht prüfbar: {error}"))?;
     if !metadata.is_file() || metadata.len() > MAX_APPROVAL_STORE_BYTES as u64 {
-        return Err(format!(
-            "{PEERS_FILE} ist keine reguläre Datei oder zu groß."
-        ));
+        return Err(format!("{name} ist keine reguläre Datei oder zu groß."));
     }
     let mut text = String::new();
     file.take(MAX_APPROVAL_STORE_BYTES as u64 + 1)
         .read_to_string(&mut text)
-        .map_err(|error| format!("{PEERS_FILE} nicht lesbar: {error}"))?;
+        .map_err(|error| format!("{name} nicht lesbar: {error}"))?;
     if text.len() > MAX_APPROVAL_STORE_BYTES {
-        return Err(format!("{PEERS_FILE} ist zu groß."));
+        return Err(format!("{name} ist zu groß."));
     }
     Ok(text)
 }
@@ -724,9 +760,11 @@ pub(crate) fn verify_approval(
     require_exact_pin(&peers, pending)
 }
 
+/// Also a device whose role has ended is present: it is renewed, not added
+/// again.
 fn require_absent_record(registry: &DeviceRegistry, record: &DeviceRecord) -> Result<(), String> {
-    if approval_registry_records(registry)?
-        .iter()
+    if approval_scan(registry)?
+        .known()
         .any(|r| r.node_id == record.node_id || r.device == record.device)
     {
         return Err("Dieses Gerät ist bereits in der Registry eingetragen.".to_owned());
@@ -735,17 +773,98 @@ fn require_absent_record(registry: &DeviceRegistry, record: &DeviceRecord) -> Re
 }
 
 /// Do not journal an approval for a pre-existing enrollment, exact or otherwise.
-pub(crate) fn preflight_approval(
+pub(crate) fn preflight_approval<'a>(
     remote_dir: &Path,
     tenant: &str,
-    pending: &Pending,
+    device: impl Into<NewDevice<'a>>,
     tier: PermissionTier,
     approve_optin: bool,
 ) -> Result<(), String> {
-    let record = approved_record(tenant, pending, tier, approve_optin)?;
+    let new = device.into();
+    let record = approved_record(tenant, new, tier, approve_optin)?;
     require_absent_record(&DeviceRegistry::new(remote_dir), &record)?;
     let text = approval_peers_text(&remote_dir.join(PEERS_FILE))?;
-    require_exact_pin(&text, pending).map(|_| ())
+    require_exact_pin(&text, new).map(|_| ())
+}
+
+/// Replace one policy file as a whole and make the change durable. The caller
+/// holds the exclusive policy lock.
+fn write_policy(path: &Path, text: &str) -> Result<(), String> {
+    write_private_atomic(path, text.as_bytes())?;
+    #[cfg(unix)]
+    if let Some(directory) = path.parent() {
+        sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> Result<(), String> {
+    File::open(directory)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("Geräte-Verzeichnis nicht synchronisierbar: {error}"))
+}
+
+fn push_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+    text.push('\n');
+}
+
+/// Pin the key of a device that has no registry row yet. An already exact pin
+/// is an interrupted addition. Takes the exclusive policy lock itself, so the
+/// caller must hold no policy guard.
+///
+/// A running gateway accepts this file only after a restart. It adds a pin by
+/// itself instead.
+pub(crate) fn add_pin(
+    remote_dir: &Path,
+    record: &DeviceRecord,
+    device: NewDevice<'_>,
+) -> Result<(), String> {
+    let registry = DeviceRegistry::new(remote_dir);
+    #[cfg(target_os = "linux")]
+    let _policy = registry
+        .lock_policy_for_write()
+        .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
+    require_absent_record(&registry, record)?;
+    let path = remote_dir.join(PEERS_FILE);
+    let mut text = approval_peers_text(&path)?;
+    if require_exact_pin(&text, device)? {
+        // Perhaps written just before a crash and not durable yet.
+        #[cfg(unix)]
+        sync_directory(remote_dir)?;
+        return Ok(());
+    }
+    push_line(
+        &mut text,
+        &format!("{}|{}", device.node_id, hex_of(device.public_key)),
+    );
+    if text.len() > MAX_GATEWAY_PEERS_BYTES || !require_exact_pin(&text, device)? {
+        return Err("Der neue Peer-Pin wurde nicht eindeutig gebunden.".to_owned());
+    }
+    write_policy(&path, &text)
+}
+
+/// Add the registry row of a new device, as the last step of its addition.
+/// Takes the exclusive policy lock itself, so the caller must hold no policy
+/// guard. All other lines stay as they are.
+pub(crate) fn add_record(remote_dir: &Path, record: &DeviceRecord) -> Result<(), String> {
+    let line = record.render();
+    if line.contains(['\n', '\r']) || DeviceRecord::parse(&line).as_ref() != Some(record) {
+        return Err("Der neue Geräte-Eintrag ist nicht eindeutig darstellbar.".to_owned());
+    }
+    let registry = DeviceRegistry::new(remote_dir);
+    #[cfg(target_os = "linux")]
+    let _policy = registry
+        .lock_policy_for_write()
+        .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
+    require_absent_record(&registry, record)?;
+    let mut text = policy_text(registry.path(), "Geräte-Registry")?;
+    push_line(&mut text, &line);
+    write_policy(registry.path(), &text)
 }
 
 /// Apply only the freshly journaled in-process decision. Never call this from
@@ -761,52 +880,8 @@ pub(crate) fn apply_approval(
     let record = approved_record(tenant, pending, approval.tier, approval.approve_optin)?;
     std::fs::create_dir_all(remote_dir)
         .map_err(|error| format!("{} nicht anlegbar: {error}", remote_dir.display()))?;
-    let registry = DeviceRegistry::new(remote_dir);
-    {
-        #[cfg(target_os = "linux")]
-        let _policy = registry
-            .lock_policy_for_write()
-            .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
-        require_absent_record(&registry, &record)?;
-        let peers_path = remote_dir.join(PEERS_FILE);
-        let mut text = approval_peers_text(&peers_path)?;
-        if !require_exact_pin(&text, pending)? {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&format!(
-                "{}|{}\n",
-                pending.node_id,
-                hex_of(&pending.public_key)
-            ));
-            if !require_exact_pin(&text, pending)? {
-                return Err("Der neue Peer-Pin wurde nicht eindeutig gebunden.".to_owned());
-            }
-            write_private_atomic(&peers_path, text.as_bytes())?;
-        }
-    }
-    registry
-        .enroll(&record)
-        .map_err(|error| format!("Geräte-Registry nicht schreibbar: {error}"))?;
-    let registry_file =
-        harw_fsutil::open_nofollow(registry.path(), harw_fsutil::OpenMode::read_write()).map_err(
-            |error| format!("Geräte-Registry nicht zur Synchronisierung lesbar: {error}"),
-        )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        registry_file
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("Geräte-Registry nicht privat setzbar: {error}"))?;
-    }
-    registry_file
-        .sync_all()
-        .map_err(|error| format!("Geräte-Registry nicht synchronisierbar: {error}"))?;
-    #[cfg(unix)]
-    File::open(remote_dir)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| format!("Geräte-Verzeichnis nicht synchronisierbar: {error}"))?;
-    Ok(())
+    add_pin(remote_dir, &record, pending.into())?;
+    add_record(remote_dir, &record)
 }
 
 /// The least privileged tier. The guided setup never offers another one.
@@ -840,6 +915,47 @@ pub(crate) fn pending_for_setup(
         })
         .ok_or(SETUP_REQUEST)?;
     Ok((ContentDigest::of(binding.as_bytes()), request))
+}
+
+/// The new devices that wait for a decision and were verified by exactly this
+/// server for this tenant. Takes no lock, creates nothing and changes nothing.
+///
+/// # Errors
+/// A list that is not private, too large, damaged or bound to another server.
+/// It is never reported as empty.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn waiting_snapshot(
+    home: &Path,
+    server: &ServerIdentity,
+    tenant: &str,
+) -> Result<Vec<Enrollment>, String> {
+    const UNREADABLE: &str = "Die wartenden Geräteanfragen sind nicht lesbar.";
+    let path = admin_dir(home).join(PENDING_FILE);
+    if !private_file_if_present(&path)? {
+        return Ok(Vec::new());
+    }
+    let mut data = Vec::new();
+    harw_fsutil::open_nofollow(&path, harw_fsutil::OpenMode::read_only())
+        .and_then(|file| {
+            // The same file as checked, or at least an equally private one.
+            harw_fsutil::ensure_private_regular(&file)?;
+            file.take(MAX_PENDING_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+        })
+        .map_err(|_| UNREADABLE)?;
+    let (_, pending) = decode_pending(&data, Some(&pending_binding(server, tenant)))?;
+    Ok(pending
+        .into_iter()
+        .filter(|request| request.approval.is_none() && !request.remaining().is_zero())
+        .filter_map(|request| {
+            let enrollment = Enrollment {
+                label: request.label,
+                node: NodeId::try_from_str(&request.node_id).ok()?,
+                public_key_hex: hex_of(&request.public_key),
+            };
+            enrollment.validate().is_ok().then_some(enrollment)
+        })
+        .collect())
 }
 
 /// What [`pending_for_setup`] returns for requests this server verified.
@@ -942,8 +1058,48 @@ pub(crate) struct ServerIdentity {
 }
 
 impl ServerIdentity {
+    /// The identity of the running gateway, with the same rules as the admin
+    /// page but without needing its account.
+    ///
+    /// # Errors
+    /// No endpoint that a phone could use.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn of_gateway(
+        home: &Path,
+        config: &harw_config::ResolvedConfig,
+        node_id: &NodeId,
+        public_key: &[u8],
+    ) -> Result<Self, String> {
+        let listener = &config.harness.session_listener;
+        let endpoint = config
+            .harness
+            .admin
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| listener.listen.clone());
+        let usable = endpoint
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| !addr.ip().is_unspecified() && addr.port() != 0);
+        if !usable {
+            return Err("Profil-Endpunkt ist unbrauchbar: [admin] public_endpoint setzen".into());
+        }
+        let onion_locator_file = listener
+            .onion
+            .then(|| super::client_onion_dir(home, config))
+            .transpose()?
+            .map(|dir| dir.join(crate::session_listener::ONION_LOCATOR_FILE));
+        Ok(Self {
+            node_id: node_id.as_str().to_owned(),
+            public_key_hex: hex_of(public_key),
+            endpoint,
+            onion_locator_file,
+            rollover_config: std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").map(PathBuf::from),
+            admin_url: readiness(home, config).ok().and_then(|ready| ready.base),
+        })
+    }
+
     /// Profil-JSON, wie `parseServerProfile` der App es erwartet.
-    fn profile_json(&self, remote: &Path, tenant: &str) -> Result<String, &'static str> {
+    pub(crate) fn profile_json(&self, remote: &Path, tenant: &str) -> Result<String, &'static str> {
         let mut profile = json!({
             "version": 1,
             "label": format!("Harw {}", self.node_id),
@@ -1074,6 +1230,81 @@ mod setup_tests {
         // A recorded decision is read back, never applied again.
         approve(&pending.public_key)?;
         assert_eq!(std::fs::read_to_string(remote.join(PEERS_FILE))?, pins);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn the_snapshot_shows_only_open_requests_of_this_server() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let now = unix_ms().ok_or("clock")?;
+        // Without a list there is nothing to wait for, and nothing is created.
+        assert!(waiting_snapshot(home, &server(), "mobile")?.is_empty());
+        assert_eq!(std::fs::read_dir(home)?.count(), 0);
+
+        let fresh = request(now);
+        store(home, &fresh)?;
+        std::fs::remove_file(admin_dir(home).join(PENDING_LOCK))?;
+        let waiting = waiting_snapshot(home, &server(), "mobile")?;
+        let [found] = waiting.as_slice() else {
+            return Err("one waiting device".into());
+        };
+        assert_eq!(found.node.as_str(), fresh.node_id);
+        assert_eq!(found.public_key_hex, hex_of(&fresh.public_key));
+        assert_eq!(found.label, fresh.label);
+        assert!(!admin_dir(home).join(PENDING_LOCK).exists());
+
+        // A list of another server or tenant is an error, never an empty list.
+        let mut other = server();
+        other.node_id = "other-gateway".into();
+        assert!(waiting_snapshot(home, &other, "mobile").is_err());
+        assert!(waiting_snapshot(home, &server(), "other").is_err());
+
+        let path = admin_dir(home).join(PENDING_FILE);
+        let data = std::fs::read(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        assert!(waiting_snapshot(home, &server(), "mobile").is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::write(&path, vec![b' '; MAX_PENDING_BYTES + 1])?;
+        assert!(waiting_snapshot(home, &server(), "mobile").is_err());
+        std::fs::write(&path, &data)?;
+        assert_eq!(waiting_snapshot(home, &server(), "mobile")?.len(), 1);
+
+        store(home, &request(now - REQUEST_TTL_MS))?;
+        assert!(waiting_snapshot(home, &server(), "mobile")?.is_empty());
+        let mut decided = fresh;
+        decided.approval = Some(RecordedApproval {
+            tier: SETUP_TIER,
+            approve_optin: false,
+            phase: ApprovalPhase::Applying,
+        });
+        store(home, &decided)?;
+        assert!(waiting_snapshot(home, &server(), "mobile")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_row_keeps_every_other_line_and_never_repeats_a_device() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let remote = temp.path();
+        let registry = DeviceRegistry::new(remote);
+        // An edit by hand left no final line break.
+        let old = "# devices\nboss-node|boss|mobile|owner|active|Boss";
+        std::fs::write(registry.path(), old)?;
+        let pending = request(0);
+        let record = approved_record("mobile", &pending, PermissionTier::Observer, false)?;
+        add_pin(remote, &record, (&pending).into())?;
+        add_record(remote, &record)?;
+        let text = format!("{old}\n{}\n", record.render());
+        assert_eq!(std::fs::read_to_string(registry.path())?, text);
+        registry.mark_revoked(&record.device)?;
+        let revoked = std::fs::read_to_string(registry.path())?;
+        assert!(add_pin(remote, &record, (&pending).into()).is_err());
+        assert!(add_record(remote, &record).is_err());
+        assert_eq!(std::fs::read_to_string(registry.path())?, revoked);
         Ok(())
     }
 }

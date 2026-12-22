@@ -387,3 +387,72 @@ pub(crate) fn with_outreach_fact<T>(
         )
     })
 }
+
+/// One remembered topic exactly as the outreach policy recorded it.
+pub(crate) struct OutreachFact<'a> {
+    pub space: &'a str,
+    pub fact: &'a str,
+    pub revision: u64,
+    pub digest: ContentDigest,
+    pub grant_revision: NonZeroU64,
+    pub processor: &'a str,
+}
+
+/// Whether exactly this fact still has its read and outreach rights. Returns
+/// only their end, never the text. The caller already holds the device grant
+/// `send`, so this does not take it again.
+pub(crate) fn outreach_fact_stands(
+    home: &Path,
+    remote: &Path,
+    directory: &File,
+    catalog: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    send: (NonZeroU64, Timestamp),
+    fact: &OutreachFact<'_>,
+) -> Result<Timestamp, HostError> {
+    let selector = RecordSelector {
+        space: fact.space.to_owned(),
+        fact: fact.fact.to_owned(),
+    };
+    if !selector.valid()
+        || !catalog.is_active()
+        || !crate::personal_uia_lifecycle::hosted_here(home, catalog)
+    {
+        return Err(unavailable());
+    }
+    require_owner(remote, member)?;
+    let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
+    let context = Context {
+        home,
+        instance: directory,
+        catalog,
+        member,
+        identity: Identity::from_member(member),
+        send: None,
+        device_grant: Some(send),
+        processor: Some(fact.processor),
+        source_epoch: None,
+        now: Timestamp::now(),
+    };
+    let destination = Destination {
+        right: Right::Outreach,
+        send_revision: send.0,
+        send_expiry: send.1,
+        processor: fact.processor,
+    };
+    let mut store = store::Store::open(directory, &namespace, false)?;
+    let state = store.read()?;
+    let approval = state.destination_right(&context, &destination, &selector)?;
+    let (_, value) = state.live_record(&selector)?;
+    store.current()?;
+    let deadline = approval.deadline.min(send.1);
+    if !value.origins.is_empty()
+        || approval.record_revision.get() != fact.revision
+        || approval.digest != fact.digest
+        || approval.disclosure_revision != fact.grant_revision
+        || Timestamp::now() >= deadline
+    {
+        return Err(unavailable());
+    }
+    Ok(deadline)
+}

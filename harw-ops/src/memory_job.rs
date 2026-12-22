@@ -1149,10 +1149,27 @@ impl JobMemory {
         cwd: &Path,
         record: &StoredJob,
     ) -> Result<Self, JobMemoryError> {
+        Self::open_for(jobs, home, cwd, record, None)
+    }
+
+    /// Wie [`Self::open`], mit dem schon bestimmten Besitzer des Anteils.
+    ///
+    /// Ein lokaler Assistent ohne gespeicherte Regeln steht nicht in der
+    /// Registry. `owner` gilt nur, wenn die Kennung des Anteils zu ihm gehört.
+    ///
+    /// # Errors
+    /// Wie [`Self::open`].
+    pub fn open_for(
+        jobs: &JobStore,
+        home: &Path,
+        cwd: &Path,
+        record: &StoredJob,
+        owner: Option<&UiaPrincipal>,
+    ) -> Result<Self, JobMemoryError> {
         let (_, released) = effective_job(record)?;
         let ledger = ledger_part(jobs)?;
         let request = match &ledger {
-            Some((_, parts_root, part)) => part_request(home, cwd, parts_root, part)?,
+            Some((_, parts_root, part)) => part_request(home, cwd, parts_root, part, owner)?,
             None => ordinary_request(jobs, home, cwd, released.as_ref())?,
         };
         let context =
@@ -1358,16 +1375,24 @@ fn part_request(
     cwd: &Path,
     parts_root: &Path,
     part: &PartId,
+    given: Option<&UiaPrincipal>,
 ) -> Result<MemoryRequest, JobMemoryError> {
     let base = parts_root.parent().ok_or(JobMemoryError::Unavailable)?;
     let registry = registry(home, base)?.ok_or(JobMemoryError::Unavailable)?;
-    let profile = profile_of(home, base).and_then(|name| UiaPrincipal::profile_root(name).ok());
+    let name = profile_of(home, base);
+    // Nur ein lokaler Assistent desselben Profils kann hier Besitzer sein.
+    let given = given.filter(|principal| {
+        matches!(principal, UiaPrincipal::LocalDefinition { profile, .. }
+            if Some(profile) == name.as_ref())
+    });
+    let profile = name.and_then(|name| UiaPrincipal::profile_root(name).ok());
     let owner = |record: &ProjectRecord| {
         record
             .policies
             .iter()
             .map(|policy| &policy.principal)
             .chain(profile.as_ref())
+            .chain(given)
             .find(|principal| record.part_id(principal).as_str() == part.as_str())
             .cloned()
     };

@@ -144,6 +144,27 @@ fn matches_only_the_current_verified_occurrence_and_live_kernel_identity() -> Te
 }
 
 #[test]
+fn a_displayed_origin_is_no_part_of_the_join() -> TestResult {
+    let case = Case::new()?;
+    let now = case.row.observed_at;
+    let plain = case.sample(&case.view, BOOT, now);
+    assert!(plain.as_ref().is_some_and(|links| links.len() == 1));
+    let mut shown = case.view.clone();
+    shown.findings.first_mut().ok_or("row")?.origin = Some(wire::FindingOrigin {
+        facts: vec![wire::OriginFact {
+            kind: wire::OriginKind::Host,
+            value: Some("host-a".into()),
+            certainty: wire::OriginCertainty::Observed,
+            reason: None,
+        }],
+        first_seen_unix: None,
+        occurrences: Some(1),
+    });
+    assert_eq!(case.sample(&shown, BOOT, now), plain);
+    Ok(())
+}
+
+#[test]
 fn refuses_duplicate_records_outside_the_visible_page_and_sequence_gaps() -> TestResult {
     let mut case = Case::new()?;
     let mut rows = Vec::new();
@@ -218,6 +239,7 @@ fn remote_owner_never_converts_wire_targets_to_local_observations() -> TestResul
             directory: File::open(root)?,
             path: root.to_owned(),
         }),
+        legacy: Arc::default(),
     });
     assert!(remote.observed_workloads(&case.view).is_empty());
     Ok(())

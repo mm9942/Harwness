@@ -179,6 +179,14 @@ impl LiveReply {
         self.turn.get_or_insert_with(|| LiveTurnText::new(id))
     }
 
+    /// Ends the shown turn with the outcome of its own send. The later frame
+    /// of this end then changes nothing.
+    pub fn conclude(&mut self, end: LiveEnd) {
+        if let Some(turn) = &mut self.turn {
+            turn.finish(end);
+        }
+    }
+
     /// Drops all provisional text.
     pub fn clear(&mut self) {
         self.turn = None;
@@ -279,10 +287,7 @@ pub enum LiveLine {
 #[must_use]
 pub fn notice_text(language: UiLanguage, notice: LiveNotice) -> &'static str {
     let (key, english) = match notice {
-        LiveNotice::Stopped => (
-            "uia_live.stopped",
-            "Reply stopped. Running jobs continue.",
-        ),
+        LiveNotice::Stopped => ("uia_live.stopped", "Reply stopped. Running jobs continue."),
         LiveNotice::AlreadySaved => (
             "uia_live.already_saved",
             "Too late to stop. The reply is already saved.",
@@ -292,14 +297,10 @@ pub fn notice_text(language: UiLanguage, notice: LiveNotice) -> &'static str {
             "uia_live.stop_unknown",
             "It is unclear whether the reply was stopped. Check the history.",
         ),
-        LiveNotice::Withdrawn => (
-            "uia_live.withdrawn",
-            "Message withdrawn before it started.",
-        ),
-        LiveNotice::AlreadyStarted => (
-            "uia_live.already_started",
-            "The reply has already started.",
-        ),
+        LiveNotice::Withdrawn => ("uia_live.withdrawn", "Message withdrawn before it started."),
+        LiveNotice::AlreadyStarted => {
+            ("uia_live.already_started", "The reply has already started.")
+        }
         LiveNotice::WithdrawUnknown => (
             "uia_live.withdraw_unknown",
             "It is unclear whether the message was withdrawn. Check the history.",
@@ -328,16 +329,10 @@ fn phase_text(language: UiLanguage, phase: LivePhase, sending: bool) -> Option<S
             ("uia_live.waiting_unknown", "Waiting · position unknown")
         }
         LivePhase::Connecting => ("uia_live.connecting", "Connecting to the live reply…"),
-        LivePhase::Writing => (
-            "uia_live.writing",
-            "Reply is being written · not saved yet",
-        ),
+        LivePhase::Writing => ("uia_live.writing", "Reply is being written · not saved yet"),
         LivePhase::Saved => ("uia_live.saved", "Reply saved · F5 loads the history"),
         LivePhase::Stopped => return Some(notice_text(language, LiveNotice::Stopped).to_owned()),
-        LivePhase::Failed => (
-            "uia_live.failed",
-            "No reply was saved. Check the history.",
-        ),
+        LivePhase::Failed => ("uia_live.failed", "No reply was saved. Check the history."),
         LivePhase::Reload => (
             "uia_live.reload",
             "The live reply has to start again · F5 loads the history",
@@ -438,7 +433,11 @@ mod tests {
 
     #[test]
     fn repeated_text_appears_once() {
-        let mut reply = read(&[started(FIRST, Some("own")), delta(0, "Hallo "), delta(6, "du")]);
+        let mut reply = read(&[
+            started(FIRST, Some("own")),
+            delta(0, "Hallo "),
+            delta(6, "du"),
+        ]);
         for frame in [started(FIRST, None), delta(0, "Hallo "), delta(4, "o du")] {
             reply.apply(&frame);
         }
@@ -498,8 +497,10 @@ mod tests {
             },
         ]);
         assert_eq!(reply.text(), "Text");
-        assert!(matches!(reply.end(), Some(LiveEnd::Saved { assistant_message })
-            if assistant_message.as_str() == "answer"));
+        assert!(
+            matches!(reply.end(), Some(LiveEnd::Saved { assistant_message })
+            if assistant_message.as_str() == "answer")
+        );
         reply.apply(&started(FIRST.saturating_add(1), None));
         assert!(reply.running() && reply.text().is_empty());
         assert_eq!(reply.request_id(), None);

@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_protocol::uia::{AssistantStepEvidence, AssistantStepProposal};
+use harw_protocol::uia::{
+    AssistantContributionResult, AssistantResultComparison, AssistantStepEvidence,
+    AssistantStepProposal, AssistantTask, AssistantTaskOutcome, AssistantTaskRecipient,
+};
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::{ContentDigest, WorkId};
 use harwness_sdk::{
@@ -78,7 +81,10 @@ struct Visit {
     checked: Timestamp,
     own: AssistantInstanceId,
     people: Vec<Person>,
+    /// The rows of the page and after them those of the last comparison.
     rows: Vec<(String, Row)>,
+    /// How many of the rows belong to the page.
+    listed: usize,
     /// The following page of the same section.
     next: Option<Call>,
 }
@@ -121,6 +127,10 @@ enum Operation {
     },
     Next {},
     Receipt {
+        row: String,
+    },
+    /// Every answer to the task of one shown contribution.
+    Compare {
         row: String,
     },
     Preview {
@@ -187,9 +197,28 @@ enum Wish {
         /// Without a duration as long as the grant.
         lifetime_secs: Option<u32>,
     },
+    /// The same task for the assistants of several shown grants.
+    Assign {
+        rows: Vec<Share>,
+        brief: String,
+        criteria: Vec<String>,
+        dependencies: Vec<String>,
+        artifacts: Vec<String>,
+        /// Without a duration as long as each grant.
+        lifetime_secs: Option<u32>,
+    },
     Approve {
         row: String,
     },
+}
+
+/// One assistant of a task, named by its grant, with its own limits.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Share {
+    row: String,
+    max_tokens: String,
+    wall_secs: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -233,6 +262,7 @@ impl Wish {
             | Self::Update { .. }
             | Self::Reassign { .. }
             | Self::Request { .. }
+            | Self::Assign { .. }
             | Self::Approve { .. }
             | Self::Propose { .. }
             | Self::Link { .. } => true,
@@ -316,6 +346,7 @@ async fn handle(
             page(session, home, next, Some(visit.share)).await
         }
         Operation::Receipt { row } => receipt(session, home, &row).await,
+        Operation::Compare { row } => compare(session, home, &row).await,
         Operation::Preview { change } => preview(session, home, &change).await,
         Operation::Apply { review, change } => {
             let proposal = proposal.ok_or(Failure::Review)?;
@@ -365,7 +396,10 @@ fn at(call: &Call, offset: u16) -> Option<Call> {
             group: group.clone(),
             offset,
         },
-        Call::Receipt { .. } | Call::Preview { .. } | Call::Apply { .. } => return None,
+        Call::Receipt { .. }
+        | Call::Compare { .. }
+        | Call::Preview { .. }
+        | Call::Apply { .. } => return None,
     })
 }
 
@@ -409,6 +443,17 @@ fn missing(error: &SdkError, bound: bool) -> Option<Missing> {
         }),
         _ => None,
     }
+}
+
+/// A result of a compared file has no task, and an answer can be gone.
+fn incomparable(action: &Call, error: &SdkError) -> bool {
+    matches!(
+        (action, error),
+        (
+            Call::Compare { .. },
+            SdkError::RemoteCall(RemoteCallErrorKind::NotFound)
+        )
+    )
 }
 
 fn uncertain() -> Value {
@@ -478,6 +523,9 @@ async fn exchange(
     let reply = match result {
         Ok(reply) => reply,
         Err(_) if writing => return Ok(Answer::Status(uncertain())),
+        Err(error) if incomparable(&request.action, &error) => {
+            return Ok(Answer::Status(json!({"status":"no_comparison"})));
+        }
         Err(error) => {
             return refused(session, error, share.is_some())
                 .await
@@ -615,9 +663,10 @@ async fn page(
         | Call::Contributions { group, offset }
         | Call::Proposals { group, offset }
         | Call::Evidence { group, offset } => (*offset, false, group.clone()),
-        Call::Receipt { .. } | Call::Preview { .. } | Call::Apply { .. } => {
-            return Err(Failure::Changed);
-        }
+        Call::Receipt { .. }
+        | Call::Compare { .. }
+        | Call::Preview { .. }
+        | Call::Apply { .. } => return Err(Failure::Changed),
     };
     let mut visit = Visit {
         grant: reply.grant_revision,
@@ -627,6 +676,7 @@ async fn page(
         own,
         people: people(session),
         rows: Vec::with_capacity(rows.len()),
+        listed: rows.len(),
         next: next.and_then(|offset| at(&call, offset)),
     };
     for row in rows {
@@ -689,6 +739,44 @@ async fn receipt(session: &mut Session, home: &Path, row: &str) -> Result<Value>
     };
     let data = json!({
         "status":"receipt", "valid_ms":millis(until), "receipt":visit.show_receipt(receipt),
+    });
+    session.teams.visit = Some(visit);
+    Ok(data)
+}
+
+/// Shows the answers of several assistants next to each other. Their rows and
+/// the existing grants for a critique can be named afterwards like the rows of
+/// the page.
+async fn compare(session: &mut Session, home: &Path, row: &str) -> Result<Value> {
+    let grant = grant_revision(session)?;
+    let Some(mut visit) = session.teams.visit.take().filter(|v| v.grant == grant) else {
+        return Ok(changed());
+    };
+    let contribution = match visit.row(row) {
+        Some(Row::Contribution(row)) if row.kind != Kind::VerifyArtifact => row.id.clone(),
+        Some(Row::Evidence(row)) => row.contribution.clone(),
+        _ => return Err(Failure::Invalid),
+    };
+    let action = Call::Compare { contribution };
+    let (reply, start) = match exchange(session, home, Some(visit.share), action, None).await? {
+        Answer::Reply(reply, start) => (*reply, start),
+        Answer::Status(status) => {
+            // Nothing changed, so the page stays usable.
+            if status["status"] == "no_comparison" {
+                session.teams.visit = Some(visit);
+            }
+            return Ok(status);
+        }
+    };
+    let until = deadline(session, &reply, reply.expires_at, start)?;
+    let Outcome::Comparison { comparison } = reply.result else {
+        return Err(Failure::Changed);
+    };
+    visit.checked = reply.checked_at;
+    visit.writable = reply.writable;
+    let shown = visit.compared(&comparison)?;
+    let data = json!({
+        "status":"comparison", "valid_ms":millis(until), "comparison":shown,
     });
     session.teams.visit = Some(visit);
     Ok(data)
@@ -794,7 +882,7 @@ async fn apply(
     review: &str,
     wish: &Wish,
 ) -> Result<Value> {
-    let visit = session.teams.visit.take().ok_or(Failure::Review)?;
+    let mut visit = session.teams.visit.take().ok_or(Failure::Review)?;
     let grant = grant_revision(session)?;
     let digest = proof(session, grant, proposal.share, wish)?;
     if !proposal.matches(review, grant, digest, wish.needs_device()) {
@@ -823,7 +911,14 @@ async fn apply(
     )
     .await?
     {
-        Answer::Reply(reply, _) => visit.outcome(&reply.result),
+        Answer::Reply(reply, _) => {
+            let mut answer = visit.outcome(&reply.result)?;
+            if let Outcome::TaskAssigned { rows, .. } = reply.result {
+                visit.assigned(rows, &mut answer);
+                session.teams.visit = Some(visit);
+            }
+            Ok(answer)
+        }
         Answer::Status(status) => Ok(status),
     }
 }
@@ -874,6 +969,19 @@ fn summary(change: &Change) -> String {
             spec.max_tokens,
             spec.deadline
         ),
+        Change::AssignTask {
+            recipients, task, ..
+        } => format!(
+            "Teamaufgabe an {} Assistenten: geteilte Inhalte {} · Tokens {}{}",
+            recipients.len(),
+            task.artifacts.len(),
+            total(recipients).0,
+            recipients
+                .iter()
+                .map(|to| to.deadline)
+                .max()
+                .map_or_else(String::new, |until| format!(" · bis {until}"))
+        ),
         Change::ProposeSteps { plan_revision, .. } => {
             format!("Team, Schritte der Planrevision {plan_revision} vorschlagen")
         }
@@ -881,6 +989,52 @@ fn summary(change: &Change) -> String {
             format!("Team, Ergebnisse an Planrevision {plan_revision} anhängen")
         }
     }
+}
+
+/// Tokens and seconds of all assistants of a task. The wider type always holds
+/// the sum.
+fn total(recipients: &[AssistantTaskRecipient]) -> (u128, u128) {
+    recipients.iter().fold((0, 0), |sum, to| {
+        (
+            sum.0 + u128::from(to.max_tokens.get()),
+            sum.1 + u128::from(to.wall_secs.get()),
+        )
+    })
+}
+
+/// Limits that stay within those of the grant.
+fn allowed(row: &Grant, max_tokens: &str, wall_secs: u32) -> Result<AssistantGroupBudget> {
+    let limit = budget(max_tokens, wall_secs)?;
+    let over = |limit: Option<u64>, asked: u64| limit.is_some_and(|most| asked > most);
+    if over(row.max_tokens, limit.max_tokens.get())
+        || over(row.wall_secs, u64::from(limit.wall_secs.get()))
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok(limit)
+}
+
+fn works(texts: &[String]) -> Result<Vec<WorkId>> {
+    texts
+        .iter()
+        .map(|work| WorkId::try_from_str(work.as_str()).map_err(|_| Failure::Invalid))
+        .collect()
+}
+
+fn digests(texts: &[String]) -> Result<Vec<ContentDigest>> {
+    texts
+        .iter()
+        .map(|digest| digest.parse().map_err(|_| Failure::Invalid))
+        .collect()
+}
+
+/// Whether these are exactly the artifacts that the grant lists.
+fn covers(row: &Grant, artifacts: &[ContentDigest]) -> bool {
+    row.artifacts.len() == artifacts.len()
+        && row
+            .artifacts
+            .iter()
+            .all(|item| artifacts.contains(&item.digest))
 }
 
 /// Exact decimal text of the browser, without a sign or leading zeros.
@@ -1105,33 +1259,20 @@ impl Visit {
                     Some(Row::Grant(row)) if self.requestable(row) => row,
                     _ => return Err(Failure::Invalid),
                 };
-                let limit = budget(max_tokens, *wall_secs)?;
-                let over = |limit: Option<u64>, asked: u64| limit.is_some_and(|most| asked > most);
-                if over(row.max_tokens, limit.max_tokens.get())
-                    || over(row.wall_secs, u64::from(limit.wall_secs.get()))
-                {
+                let limit = allowed(row, max_tokens, *wall_secs)?;
+                let artifacts = digests(artifacts)?;
+                // An empty list only means that the host does not name them.
+                if !row.artifacts.is_empty() && !covers(row, &artifacts) {
                     return Err(Failure::Invalid);
                 }
                 let spec = AssistantContributionSpec {
                     brief: brief.clone(),
                     criteria: criteria.clone(),
-                    dependencies: dependencies
-                        .iter()
-                        .map(|work| WorkId::try_from_str(work.as_str()))
-                        .collect::<std::result::Result<_, _>>()
-                        .map_err(|_| Failure::Invalid)?,
-                    artifacts: artifacts
-                        .iter()
-                        .map(|digest| digest.parse::<ContentDigest>())
-                        .collect::<std::result::Result<_, _>>()
-                        .map_err(|_| Failure::Invalid)?,
+                    dependencies: works(dependencies)?,
+                    artifacts,
                     max_tokens: limit.max_tokens,
                     wall_secs: limit.wall_secs,
-                    // A request never outlives its grant.
-                    deadline: match lifetime_secs {
-                        Some(lifetime) => end(self.checked, *lifetime)?.min(row.expires_at),
-                        None => row.expires_at,
-                    },
+                    deadline: self.until(row, *lifetime_secs)?,
                 };
                 Change::RequestContribution {
                     // The same request always has the same name, so the host
@@ -1147,9 +1288,120 @@ impl Visit {
                     spec: Box::new(spec),
                 }
             }
+            Wish::Assign {
+                rows,
+                brief,
+                criteria,
+                dependencies,
+                artifacts,
+                lifetime_secs,
+            } => {
+                let artifacts = digests(artifacts)?;
+                let mut terms = None;
+                let mut recipients = Vec::with_capacity(rows.len());
+                for share in rows {
+                    let row = match self.row(&share.row) {
+                        Some(Row::Grant(row)) if self.requestable(row) => row,
+                        _ => return Err(Failure::Invalid),
+                    };
+                    let (group, kind) = *terms.get_or_insert((&row.group, row.kind));
+                    if *group != row.group || kind != row.kind || !covers(row, &artifacts) {
+                        return Err(Failure::Invalid);
+                    }
+                    let limit = allowed(row, &share.max_tokens, share.wall_secs)?;
+                    recipients.push(AssistantTaskRecipient {
+                        grant: row.id.clone(),
+                        grant_revision: row.revision,
+                        recipient: row.recipient.clone(),
+                        max_tokens: limit.max_tokens,
+                        wall_secs: limit.wall_secs,
+                        deadline: self.until(row, *lifetime_secs)?,
+                    });
+                }
+                let (group, kind) = terms.ok_or(Failure::Invalid)?;
+                let group = group.clone().ok_or(Failure::Invalid)?;
+                let task = AssistantTask {
+                    brief: brief.clone(),
+                    criteria: criteria.clone(),
+                    dependencies: works(dependencies)?,
+                    artifacts,
+                };
+                Change::AssignTask {
+                    request_id: hashed(&("web/teams/task/v1", &group, kind, &recipients, &task))?
+                        .to_hex()
+                        .to_string(),
+                    group,
+                    kind,
+                    recipients,
+                    task: Box::new(task),
+                }
+            }
         };
         change.validate().map_err(|_| Failure::Invalid)?;
         Ok(change)
+    }
+
+    /// A request never outlives its grant.
+    fn until(&self, row: &Grant, lifetime: Option<u32>) -> Result<Timestamp> {
+        Ok(match lifetime {
+            Some(lifetime) => end(self.checked, lifetime)?.min(row.expires_at),
+            None => row.expires_at,
+        })
+    }
+
+    /// The accepted parts of a task replace the rows of the page, because
+    /// their grants are used now. A part without a row cannot be opened here.
+    fn assigned(&mut self, rows: Vec<AssistantTaskOutcome>, answer: &mut Value) {
+        self.rows.clear();
+        self.listed = 0;
+        self.next = None;
+        for (index, row) in rows.into_iter().enumerate() {
+            if let (Some(row), Ok(handle)) = (row.contribution, token()) {
+                answer["answers"][index]["row"] = json!(handle);
+                self.rows.push((handle, Row::Contribution(row)));
+            }
+        }
+    }
+
+    /// Names the rows and critique grants of a comparison and shows it.
+    fn compared(&mut self, found: &AssistantResultComparison) -> Result<Value> {
+        self.rows.truncate(self.listed);
+        let mut rows = Vec::with_capacity(found.rows.len());
+        for row in &found.rows {
+            let handle = token()?;
+            let answered = row.output.is_some() || row.omitted;
+            rows.push(json!({
+                "row":handle, "contribution":self.show_contribution(&row.contribution),
+                // Only text for a command on the server. It is never read back.
+                "critique":answered.then_some(&row.contribution.id),
+                "output":row.output.as_ref().map(Self::show_output), "omitted":row.omitted,
+                "tokens":count(row.tokens), "wall_secs":count(row.wall_secs),
+            }));
+            let row = Row::Contribution(row.contribution.clone());
+            self.rows.push((handle, row));
+        }
+        let mut critiques = Vec::with_capacity(found.critiques.len());
+        for grant in &found.critiques {
+            let row = Row::Grant(grant.clone());
+            let handle = token()?;
+            let mut value = self.show(&row);
+            value["row"] = json!(handle);
+            critiques.push(value);
+            self.rows.push((handle, row));
+        }
+        let task = &found.task;
+        Ok(json!({
+            "team":task.group, "issuer":self.who(&task.issuer), "kind":task.kind,
+            "brief":task.brief,
+            "criteria":task.criteria.iter().enumerate().map(|(index, criterion)| json!({
+                "criterion":criterion,
+                "disagreement":found.disagreement(index), "unresolved":found.unresolved(index),
+                // Null is an answer without a result, in the order of the rows.
+                "outcomes":found.rows.iter()
+                    .map(|row| row.outcomes.get(index)).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "rows":rows, "critiques":critiques, "limited":found.limited,
+        }))
     }
 
     fn who(&self, instance: &AssistantInstanceId) -> Value {
@@ -1206,14 +1458,18 @@ impl Visit {
         json!({
             "contribution":self.show_contribution(&receipt.contribution),
             // Null is no text to show, which is not an empty result.
-            "output":receipt.output.as_ref().map(|output| json!({
-                "findings":output.findings, "limitations":output.limitations,
-                "open_questions":output.open_questions,
-                "checks":output.checks.iter().map(|check| json!({
-                    "criterion":check.criterion, "outcome":check.outcome, "note":check.note,
-                })).collect::<Vec<_>>(),
-            })),
+            "output":receipt.output.as_ref().map(Self::show_output),
             "tokens":count(receipt.tokens), "wall_secs":count(receipt.wall_secs),
+        })
+    }
+
+    fn show_output(output: &AssistantContributionResult) -> Value {
+        json!({
+            "findings":output.findings, "limitations":output.limitations,
+            "open_questions":output.open_questions,
+            "checks":output.checks.iter().map(|check| json!({
+                "criterion":check.criterion, "outcome":check.outcome, "note":check.note,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -1235,6 +1491,8 @@ impl Visit {
                 "plan_revision":row.plan_revision.to_string(), "step":row.step,
                 "max_bytes":count(row.max_bytes), "max_tokens":count(row.max_tokens),
                 "wall_secs":count(row.wall_secs), "expires_at":row.expires_at.to_string(),
+                // Empty if the host does not name them.
+                "artifacts":row.artifacts.iter().map(|item| item.digest).collect::<Vec<_>>(),
                 "revoked":row.revoked, "revocable":row.can_revoke,
                 "requestable":self.requestable(row),
             }),
@@ -1317,6 +1575,27 @@ impl Visit {
                 "kind":"request", "team":group, "revision":grant_revision.to_string(),
                 "recipient":self.who(recipient), "work":kind, "spec":Self::show_spec(spec),
             }),
+            Change::AssignTask {
+                group,
+                kind,
+                recipients,
+                task,
+                ..
+            } => {
+                let (tokens, secs) = total(recipients);
+                json!({
+                    "kind":"assign", "team":group, "work":kind,
+                    "brief":task.brief, "criteria":task.criteria,
+                    "dependencies":task.dependencies,
+                    "recipients":recipients.iter().map(|to| json!({
+                        "recipient":self.who(&to.recipient),
+                        "revision":to.grant_revision.to_string(),
+                        "max_tokens":to.max_tokens.to_string(), "wall_secs":to.wall_secs,
+                        "deadline":to.deadline.to_string(),
+                    })).collect::<Vec<_>>(),
+                    "total_tokens":tokens.to_string(), "total_secs":secs.to_string(),
+                })
+            }
             Change::ProposeSteps {
                 group,
                 plan_revision,
@@ -1344,6 +1623,15 @@ impl Visit {
                 "status":"saved", "what":"contribution", "replay":replay,
                 "contribution":self.show_contribution(contribution),
             }),
+            Outcome::TaskAssigned { rows, replay } => json!({
+                "status":"saved", "what":"task", "replay":replay,
+                // Null is a part without accepted work, which did not fail.
+                "answers":rows.iter().map(|row| json!({
+                    "row":null, "recipient":self.who(&row.recipient),
+                    "contribution":row.contribution.as_ref()
+                        .map(|row| self.show_contribution(row)),
+                })).collect::<Vec<_>>(),
+            }),
             Outcome::StepsProposed { proposals, .. } => {
                 json!({"status":"saved", "what":"steps", "replay":false, "count":proposals})
             }
@@ -1364,6 +1652,7 @@ impl Visit {
             | Outcome::Grants { .. }
             | Outcome::Contributions { .. }
             | Outcome::Receipt { .. }
+            | Outcome::Comparison { .. }
             | Outcome::Proposals { .. }
             | Outcome::Evidence { .. }
             | Outcome::Review { .. } => return Err(Failure::Changed),
@@ -1426,6 +1715,7 @@ mod tests {
             })
         };
         Ok(Visit {
+            listed: rows.len(),
             grant: NonZeroU64::MIN,
             share: NonZeroU64::MIN,
             writable: true,
@@ -1459,6 +1749,26 @@ mod tests {
         })
     }
 
+    fn assign(rows: &[(&str, &str)], artifacts: &[&str]) -> Value {
+        json!({
+            "kind":"assign", "brief":"Compare both routes", "criteria":["Times fit"],
+            "dependencies":[], "lifetime_secs":60,
+            "artifacts":artifacts.iter().map(|byte| byte.repeat(32)).collect::<Vec<_>>(),
+            "rows":rows.iter().map(|(row, tokens)| json!({
+                "row":row, "max_tokens":tokens, "wall_secs":60,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Unused grant for this assistant that names its content.
+    fn listed(id: &str, recipient: &str) -> TestResult<Grant> {
+        let mut row = grant()?;
+        row.id = id.repeat(32);
+        row.recipient = AssistantInstanceId::parse(recipient)?;
+        row.artifacts = vec![serde_json::from_value(json!({"digest":"12".repeat(32)}))?];
+        Ok(row)
+    }
+
     fn planned(visit: &Visit, wish: Value) -> TestResult<Option<Change>> {
         Ok(visit.change(&serde_json::from_value(wish)?).ok())
     }
@@ -1479,6 +1789,7 @@ mod tests {
             ),
             (json!({"kind":"reassign", "row":"g", "member":"p2"}), true),
             (request("500", Value::Null), true),
+            (assign(&[("g", "500"), ("h", "50")], &["12"]), true),
             (with("approve"), true),
             (with("propose"), true),
             (with("link"), true),
@@ -1509,6 +1820,7 @@ mod tests {
             json!({"op":"section", "section":"grants", "group":"travel"}),
             json!({"op":"section", "section":"secrets"}),
             json!({"op":"receipt", "contribution":"cd"}),
+            json!({"op":"compare", "contribution":"cd"}),
             json!({"op":"preview", "change":{"kind":"archive", "row":"g", "expected":"5"}}),
             json!({"op":"preview", "change":{"kind":"grant", "row":"g"}}),
             json!({"op":"preview", "change":{"kind":"create", "form":{"name":"x"}}}),
@@ -1584,6 +1896,137 @@ mod tests {
         }
         assert!(planned(&visit, request("501", Value::Null))?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_task_names_every_assistant_and_exactly_the_listed_content() -> TestResult {
+        let mut other = listed("ae", "two")?;
+        other.kind = Kind::Review;
+        let mut silent = listed("af", "two")?;
+        silent.artifacts.clear();
+        let visit = visit(vec![
+            ("g", Row::Grant(listed("ab", "two")?)),
+            ("h", Row::Grant(listed("ac", "three")?)),
+            ("again", Row::Grant(listed("ad", "two")?)),
+            ("other", Row::Grant(other)),
+            ("silent", Row::Grant(silent)),
+        ])?;
+        let change = planned(&visit, assign(&[("g", "500"), ("h", "50")], &["12"]))?
+            .ok_or("task")?;
+        let shown = visit.show_change(&change);
+        assert_eq!(shown["kind"], json!("assign"));
+        assert_eq!(shown["recipients"][0]["recipient"]["name"], json!("TWO"));
+        assert_eq!(shown["recipients"][1]["max_tokens"], json!("50"));
+        assert_eq!(shown["total_tokens"], json!("550"));
+        assert_eq!(shown["total_secs"], json!("120"));
+        assert!(summary(&change).contains("2 Assistenten"));
+        let again = planned(&visit, assign(&[("g", "500"), ("h", "50")], &["12"]))?;
+        assert!(again.is_some_and(|again| again == change));
+        for refused in [
+            assign(&[("g", "500")], &["12"]),
+            assign(&[("g", "500"), ("h", "501")], &["12"]),
+            assign(&[("g", "500"), ("h", "50")], &["34"]),
+            assign(&[("g", "500"), ("h", "50")], &[]),
+            assign(&[("g", "500"), ("again", "50")], &["12"]),
+            assign(&[("h", "500"), ("other", "50")], &["12"]),
+            assign(&[("h", "500"), ("silent", "50")], &["12"]),
+        ] {
+            assert!(planned(&visit, refused.clone())?.is_none(), "{refused}");
+        }
+        // A single request also keeps to the listed content.
+        let mut single = request("500", json!(60));
+        assert!(planned(&visit, single.clone())?.is_none());
+        single["artifacts"] = json!(["12".repeat(32)]);
+        assert!(planned(&visit, single)?.is_some());
+        let shown = visit.show(&Row::Grant(listed("ab", "two")?));
+        assert_eq!(shown["artifacts"], json!(["12".repeat(32)]));
+        Ok(())
+    }
+
+    #[test]
+    fn an_assigned_task_shows_the_part_without_accepted_work() -> TestResult {
+        let mut visit = visit(vec![("g", Row::Grant(grant()?))])?;
+        let rows: Vec<AssistantTaskOutcome> = serde_json::from_value(json!([
+            {"recipient":"two", "contribution":contribution(false)?},
+            {"recipient":"three"},
+        ]))?;
+        let result = Outcome::TaskAssigned {
+            rows: rows.clone(),
+            replay: false,
+        };
+        let mut answer = visit.outcome(&result).map_err(|_| "answer")?;
+        visit.assigned(rows, &mut answer);
+        assert_eq!(answer["what"], json!("task"));
+        assert_eq!(answer["answers"][1]["contribution"], Value::Null);
+        assert_eq!(answer["answers"][1]["row"], Value::Null);
+        let handle = answer["answers"][0]["row"].as_str().ok_or("row")?;
+        assert!(matches!(visit.row(handle), Some(Row::Contribution(_))));
+        assert!(visit.row("g").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_names_its_rows_and_keeps_the_page() -> TestResult {
+        let mut visit = visit(vec![("c", Row::Contribution(contribution(false)?))])?;
+        let mut critique = listed("ac", "two")?;
+        critique.kind = Kind::Review;
+        let done = |id: &str, recipient: &str, outcome: &str| {
+            json!({
+                "contribution":{
+                    "id":id.repeat(32), "revision":4, "issuer":"one", "recipient":recipient,
+                    "kind":"analysis", "state":"completed", "result":"12".repeat(32),
+                    "can_cancel":false,
+                },
+                "outcomes":[outcome], "omitted":true, "tokens":0,
+            })
+        };
+        let found: AssistantResultComparison = serde_json::from_value(json!({
+            "task":{
+                "issuer":"one", "kind":"analysis", "brief":"Compare both routes",
+                "criteria":["Times fit"],
+            },
+            "rows":[
+                done("d1", "three", "met"),
+                {"contribution":contribution(false)?, "omitted":false},
+                done("d2", "two", "not_met"),
+            ],
+            "critiques":[critique], "limited":false,
+        }))?;
+        let shown = visit.compared(&found).map_err(|_| "comparison")?;
+        assert_eq!(
+            shown["criteria"][0]["outcomes"],
+            json!(["met", null, "not_met"])
+        );
+        assert_eq!(shown["criteria"][0]["disagreement"], json!(true));
+        assert_eq!(shown["rows"][0]["tokens"], json!("0"));
+        assert_eq!(shown["rows"][0]["wall_secs"], Value::Null);
+        assert_eq!(shown["rows"][1]["critique"], Value::Null);
+        let handle = shown["critiques"][0]["row"].as_str().ok_or("critique")?;
+        let mut wish = request("500", json!(60));
+        wish["row"] = json!(handle);
+        wish["artifacts"] = shown["critiques"][0]["artifacts"].clone();
+        assert!(planned(&visit, wish)?.is_some());
+        // The next comparison replaces only the rows of this one.
+        visit.compared(&found).map_err(|_| "comparison")?;
+        assert!(visit.row(handle).is_none());
+        assert!(visit.row("c").is_some() && visit.rows.len() == 5);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_missing_comparison_keeps_the_page() {
+        let contribution = || "cd".repeat(32);
+        let missing = SdkError::RemoteCall(RemoteCallErrorKind::NotFound);
+        let compare = Call::Compare {
+            contribution: contribution(),
+        };
+        let receipt = Call::Receipt {
+            contribution: contribution(),
+        };
+        assert!(incomparable(&compare, &missing));
+        assert!(!incomparable(&receipt, &missing));
+        let lost = SdkError::RemoteCall(RemoteCallErrorKind::Transport);
+        assert!(!incomparable(&compare, &lost));
     }
 
     #[test]

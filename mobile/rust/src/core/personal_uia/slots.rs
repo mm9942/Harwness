@@ -27,8 +27,9 @@ mod work_list;
 
 use super::MobilePersonalUiaVisit;
 pub use contact::{
-    MobileContactChange, MobileContactCommand, MobileContactMode, MobileContactPage,
-    MobileContactQuiet, MobileContactResult, MobileContactReview,
+    MobileContactChange, MobileContactCommand, MobileContactFeedback, MobileContactKind,
+    MobileContactMode, MobileContactPage, MobileContactQuiet, MobileContactResult,
+    MobileContactReview, MobileContactRule, MobileContactSource, MobileContactTopic,
 };
 pub use defense::{
     MobileDefenseAssignment, MobileDefenseChange, MobileDefenseCommand, MobileDefenseDuty,
@@ -36,12 +37,21 @@ pub use defense::{
     MobileDefenseProcessor, MobileDefenseQuiet, MobileDefenseResult, MobileDefenseReview,
     MobileDefenseScope, MobileDefenseSeverity, MobileDefenseTerms,
 };
-pub use devices::{MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview};
+pub use devices::{
+    MobilePersonalUiaDevice, MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState,
+    MobilePersonalUiaDevices, MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview,
+};
+#[cfg(feature = "onion")]
+pub(super) use live::make_room;
 pub use live::{
     MobilePersonalUiaLive, MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus,
     MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate,
 };
-pub use notices::{MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource, MobilePersonalUiaNotices};
+pub use notices::{
+    MobilePersonalUiaNotice, MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer,
+    MobilePersonalUiaNoticeKind, MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview,
+    MobilePersonalUiaNoticeSource, MobilePersonalUiaNotices,
+};
 pub use persona_editor::{
     MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference,
     MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative,
@@ -53,8 +63,8 @@ pub use persona_editor::{
 pub use provisioning::{
     MobileOpenWork, MobileOpenWorkState, MobileProvisioningAssistant, MobileProvisioningCommand,
     MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningRefusal,
-    MobileProvisioningResult, MobileProvisioningReview, MobileRetirementArea, MobileRetirementCount,
-    MobileRetirementInventory,
+    MobileProvisioningResult, MobileProvisioningReview, MobileRetirementArea,
+    MobileRetirementCount, MobileRetirementInventory,
 };
 pub use result_decision::{
     MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,
@@ -75,10 +85,19 @@ pub use topics::{
     MobileEvidenceStance, MobileEvidenceState, MobileHypothesis, MobileHypothesisActor,
     MobileHypothesisProposal, MobileHypothesisStatus, MobileHypothesisStep, MobileTopicChange,
     MobileTopicCheck, MobileTopicContent, MobileTopicDetail, MobileTopicEvidence,
-    MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun, MobileTopicState, MobileTopicTarget,
-    MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult, MobileTopicsReview,
+    MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun, MobileTopicState,
+    MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
+    MobileTopicsReview,
 };
-pub use work_list::{MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting};
+pub use work_list::{
+    MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState,
+    MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail,
+    MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap,
+    MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen,
+    MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind,
+    MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState,
+    MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting,
+};
 
 /// One separately mounted function of an assistant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

@@ -365,8 +365,8 @@ internal fun PersonalUiaScreen(
     val scroll = rememberScrollState()
     LaunchedEffect(selected) { scroll.scrollTo(0) }
     // Stay at the newest message until the owner scrolls away.
-    LaunchedEffect(conversation.history) {
-        if (conversation.history == null) return@LaunchedEffect
+    LaunchedEffect(conversation.history, conversation.send != null) {
+        if (conversation.history == null && conversation.send == null) return@LaunchedEffect
         var placed = scroll.value
         snapshotFlow { scroll.maxValue }.collect { end ->
             if (scroll.value == minOf(placed, end)) {
@@ -1410,6 +1410,26 @@ private fun PersonalUiaConversationControls(
             }
         },
         slots = slots,
+    )
+    PersonalUiaLiveReply(
+        access = selected,
+        name = name,
+        page = view,
+        sending = state.conversation.send != null,
+        idle = state::conversationIdle,
+        // Only the newest page, and never while the owner is writing.
+        mayRefresh = {
+            current() && unlocked() && !state.conversation.older && state.conversation.edit == null &&
+                state.conversation.retainedDraft == null && view?.permit?.draft.isNullOrEmpty()
+        },
+        onRefresh = {
+            val interactive = view?.interactive ?: !state.selection.writingRefused
+            requestPersonalUiaHistory(
+                connection, lifecycle, state, onProtectHistory,
+                older = false, interactive = interactive, afterReply = interactive,
+            )
+        },
+        onStopped = { state.conversation.followUps.pauseAll() },
     )
     OutlinedButton(enabled = state.conversationIdle(), onClick = {
         if (state.conversation.history === view) {

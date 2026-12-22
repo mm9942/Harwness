@@ -470,6 +470,34 @@ impl AssistantConversationV2Connection {
         })
     }
 
+    /// Encode the request identity for protected, platform-local storage
+    /// before dispatch. This grants no send authority and contains no message
+    /// text.
+    ///
+    /// # Errors
+    /// Refuses an intent of another proof, selection or visit.
+    pub fn encode_submit_checkpoint(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        intent: &AssistantSubmitV2Intent,
+    ) -> Result<Vec<u8>, PortError> {
+        if !self.can_submit()
+            || !self.proof.as_ref().is_some_and(|proof| {
+                proof.matches(expected, config_revision, intent.request.thread_id.as_ref())
+                    && Arc::ptr_eq(&proof.generation, &intent.proof)
+            })
+        {
+            return Err(PortError::Denied("Assistant conversation changed".into()));
+        }
+        let source = self.channel.receipt_recovery_scope()?;
+        intent.receipt.encode_recovery_checkpoint(
+            expected,
+            config_revision,
+            source.binding_digest(),
+        )
+    }
+
     /// Attempt the exact prepared message once. A stop before the write sends
     /// nothing and keeps the proof. A later one is sent once and never ends or
     /// repeats the submission itself. A lost, late or uncorrelated reply is

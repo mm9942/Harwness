@@ -334,6 +334,12 @@ pub fn run_chat(
             // through `TuiSessionController`; keep the assembly config's
             // generic defaults untouched so one-shot and worker paths retain
             // their intentional defaults.
+            //
+            // Der Work-Driver findet den Teil eines isolierten Projekts über den
+            // eingestellten Agenten.
+            let other_agent = startup.agent.as_ref().is_some_and(|agent| {
+                config.harness.active_agent_definition.as_ref() != Some(agent)
+            });
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
 
             let local_memory = inputs.local_memory.clone();
@@ -417,9 +423,8 @@ pub fn run_chat(
                     .sandbox()
                     .permissions()
                     .contains(harw_authority::Permission::ExecuteProcess)
-                // Der abgetrennte Work-Driver arbeitet nur auf dem Ledger des
-                // Profils.
-                && !local_memory.is_isolated()
+                // Mit einem anderen `--agent` fände er einen fremden Teil.
+                && !(local_memory.is_isolated() && other_agent)
             {
                 // `launcher` nimmt offene Starts sofort wieder auf.
                 cap_worker_logs(&home);

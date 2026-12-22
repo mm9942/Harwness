@@ -22,8 +22,8 @@ use std::{
 use harw_fsutil::same_file_at;
 use harw_ops::dod_assignment::DodFinding;
 use harw_protocol::uia::{
-    AssistantDefenseDuty, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
-    CoordinatorRef,
+    AssistantDefenseDuty, AssistantDefenseProcessor, AssistantInstanceKey, AssistantInstanceRef,
+    AssistantScope, CoordinatorRef,
 };
 use harw_session_host::{
     HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
@@ -362,6 +362,12 @@ impl Assignment {
             || vec![self.principal.rule.clone()],
             |terms| terms.covered.clone(),
         )
+    }
+
+    /// The model chosen by the owner for security assessments. None is local
+    /// handling without any model.
+    pub fn processor(&self) -> Option<&AssistantDefenseProcessor> {
+        self.terms.as_ref()?.processor.as_ref()
     }
 
     /// For owner commands before a finding is known.

@@ -455,8 +455,9 @@ impl AssistantWorkControlReply {
                 },
                 R::Receipt { receipt },
             ) => {
+                // An earlier act keeps its receipt after the review ended.
                 self.rights.permits(change.operation())
-                    && current(*review_until)
+                    && (receipt.replay || current(*review_until))
                     && receipt.valid(self.checked_at)
                     && receipt.request_id == *request_id
                     && receipt.operation == change.operation()
@@ -739,6 +740,27 @@ mod tests {
                 .validate_for(&applied)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_replayed_receipt_outlives_its_review() -> TestResult {
+        let mut request = apply(cancel())?;
+        if let AssistantWorkControlAction::Apply { review_until, .. } = &mut request.action {
+            *review_until = at(99)?;
+        }
+        for replay in [false, true] {
+            let mut stored = receipt(
+                AssistantWorkOperation::Cancel,
+                AssistantWorkOutcome::Requested,
+            )?;
+            stored.replay = replay;
+            let result = AssistantWorkControlResult::Receipt {
+                receipt: Box::new(stored),
+            };
+            let answer = reply(&request, result)?;
+            assert_eq!(answer.validate_for(&request).is_ok(), replay);
+        }
         Ok(())
     }
 

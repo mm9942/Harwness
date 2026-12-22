@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, denied, digest, show_end,
+    Action, Frame, Result, commit, denied, digest, processor, show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -372,7 +372,7 @@ impl Evidence {
         }
     }
 
-    fn uncertainty(&self) -> Vec<Uncertainty> {
+    pub(super) fn uncertainty(&self) -> Vec<Uncertainty> {
         [
             (self.gap, Uncertainty::SourceGap),
             (!self.sensor_bound, Uncertainty::SensorUnbound),
@@ -407,7 +407,7 @@ impl Evidence {
         })
     }
 
-    fn supporting(&self, as_of: i64) -> Result<Vec<EvidenceRef>> {
+    pub(super) fn supporting(&self, as_of: i64) -> Result<Vec<EvidenceRef>> {
         let whole = |source, digest, observed_unix| EvidenceRef {
             source,
             digest,
@@ -454,7 +454,7 @@ impl Evidence {
     }
 
     /// Answers of an operator who did not treat this exact finding as harmful.
-    fn contradicting(&self, frame: &Frame) -> Result<Vec<EvidenceRef>> {
+    pub(super) fn contradicting(&self, frame: &Frame) -> Result<Vec<EvidenceRef>> {
         let inbox = frame.inbox()?;
         let record = self.record.to_string();
         let mut list: Vec<EvidenceRef> = Vec::new();
@@ -699,11 +699,14 @@ fn remember(
     )
 }
 
+/// `outcome` is the finished assessment of an `orient`. No lock was held for it
+/// and nothing here calls a model.
 pub(super) fn present(
     locked: &Locked<'_>,
     action: &Action,
     frame: &Frame,
     evidence: &Evidence,
+    outcome: Option<&processor::Outcome>,
 ) -> Result<Value> {
     let a = locked.current.current(&locked.principal)?;
     let grant = a.authorize(&locked.principal, action, now())?;
@@ -727,7 +730,7 @@ pub(super) fn present(
     });
     // The record is additional. Only a stored recommendation depends on it.
     let owner = incident_owner(locked).ok();
-    let observed = owner
+    let mut observed = owner
         .as_ref()
         .ok_or_else(|| incident_error(IncidentError::Storage))
         .and_then(|owner| observe_incident(owner, locked, frame, evidence, now()));
@@ -739,6 +742,10 @@ pub(super) fn present(
                 json!({"id":record.id, "revision":record.revision})
             },
         );
+        // The exact values for the owner. Only `orient` sends them.
+        if let Some(chosen) = a.processor() {
+            result["processing"] = processor::preview(chosen, &locked.rule, frame, evidence);
+        }
         return Ok(result);
     }
     result["orientation"] = json!({
@@ -795,6 +802,12 @@ pub(super) fn present(
         result["incident"] = json!(incident.record().view(now()));
         return Ok(result);
     }
+    // Stored first, so that the record shown below contains the entry.
+    if let Some(outcome) = outcome.filter(|_| matches!(action, Action::Orient(_))) {
+        let assistant = a.principal.assistant.key.instance_id.as_str();
+        result["processing"] =
+            processor::settle(outcome, assistant, evidence, observed.as_mut().ok());
+    }
     result["incident"] = observed.map_or_else(
         |_| json!({"state":"unknown"}),
         |incident| json!(incident.record().view(now())),
@@ -818,10 +831,10 @@ pub(super) fn present(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn evidence() -> Evidence {
+    pub(in crate::personal_uia_defense) fn evidence() -> Evidence {
         let target = ContentDigest::of(b"target");
         Evidence {
             position: FeedCursor {

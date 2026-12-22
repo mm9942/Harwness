@@ -62,4 +62,6 @@
     <string name="shell_stream_ended">Terminaldatenstrom beendet. Aktualisiere die ursprüngliche Quelle und prüfe den Beleg.</string>
     <string name="shell_input_refused">Der Host hat keine Eingabe angenommen. Es wird nichts erneut gesendet.</string>
     <string name="shell_paste_terminator">Der eingefügte Text enthält eine Abschlusssequenz für den Einfügemodus.</string>
+    <string name="shell_directory_unavailable">Der Startordner fehlt oder ist nicht erlaubt. Es wurde nichts gestartet.</string>
+    <string name="shell_update_required">Der Terminaldienst auf dem Host muss aktualisiert werden. Es wurde nichts gestartet.</string>
 </resources>

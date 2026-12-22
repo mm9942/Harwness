@@ -130,6 +130,9 @@ pub(super) struct NoticeShare {
     pub(super) binding: ContentDigest,
     pub(super) expires_at: Timestamp,
     pub(super) revision: NonZeroU64,
+    /// Start of the host that a release until revoked was given at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) epoch: Option<NonZeroU64>,
 }
 
 fn never_shared(revision: &u64) -> bool {

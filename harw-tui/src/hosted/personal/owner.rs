@@ -40,6 +40,7 @@ pub enum OwnerEditor {
     Timing(super::TimingEditor),
     Teams(super::slots::teams::Input),
     Persona(super::slots::persona_editor::Input),
+    Topics(super::slots::topics::Input),
     Goal {
         id: String,
         expected: u64,
@@ -74,6 +75,7 @@ impl OwnerEditor {
             Self::Timing(input) => input.prompt(),
             Self::Teams(input) => input.prompt(),
             Self::Persona(input) => input.prompt(),
+            Self::Topics(input) => input.prompt(),
             Self::Search { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -94,6 +96,7 @@ impl OwnerEditor {
             Self::Timing(input) => input.limit(),
             Self::Teams(input) => input.limit(),
             Self::Persona(input) => input.limit(),
+            Self::Topics(input) => input.limit(),
             Self::Search { .. } => 256,
             Self::Create { .. } => ASSISTANT_MEMORY_BYTES + 61,
             Self::Replace { .. } => ASSISTANT_MEMORY_BYTES,
@@ -106,6 +109,7 @@ impl OwnerEditor {
             Self::Timing(input) => input.heading(),
             Self::Teams(input) => input.open(draft),
             Self::Persona(input) => input.open(draft),
+            Self::Topics(input) => input.open(draft),
             Self::Search { .. } => tr("personal.fact_search", "Search memories").into(),
             Self::Create { space, .. } => format!(
                 "{space} · {}",
@@ -155,6 +159,12 @@ impl OwnerEditor {
                     .ok_or(invalid);
             }
             Self::Persona(input) => {
+                return input
+                    .finish(draft)
+                    .map(|command| (command, None))
+                    .ok_or(invalid);
+            }
+            Self::Topics(input) => {
                 return input
                     .finish(draft)
                     .map(|command| (command, None))

@@ -227,6 +227,11 @@ pub(super) fn review_json(
             if !matches_source(&source, record, epoch) {
                 return Err(HostError::Revoked);
             }
+            crate::personal_uia_persona::learning::require_remembered(
+                &home,
+                directory,
+                &record.canonical_session,
+            )?;
             let transcripts = TranscriptStore::new(&target.instance_dir().join("transcripts"));
             let receipt = read_persistent_uia_completed_receipt(
                 catalog,

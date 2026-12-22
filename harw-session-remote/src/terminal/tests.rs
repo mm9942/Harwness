@@ -190,8 +190,15 @@ async fn attached_pair(
 }
 
 #[tokio::test]
-async fn v2_can_send_a_resize_between_keystrokes_without_waiting_for_receipts() -> TestResult {
-    let (mut client, mut peer) = attached_pair(TerminalVersion::V2).await?;
+async fn since_v2_a_resize_goes_between_keystrokes_without_waiting_for_receipts() -> TestResult {
+    for version in [TerminalVersion::V2, TerminalVersion::V3] {
+        resize_between_keystrokes(version).await?;
+    }
+    Ok(())
+}
+
+async fn resize_between_keystrokes(version: TerminalVersion) -> TestResult {
+    let (mut client, mut peer) = attached_pair(version).await?;
     let requested = TerminalSize { rows: 26, cols: 86 };
     client.send_immediate_input(b"ab").await?;
     assert!(client.can_send_immediate_resize());
@@ -329,8 +336,15 @@ async fn resize_keeps_the_input_discontinuity_guard_for_later_keystrokes() -> Te
 }
 
 #[tokio::test]
-async fn v2_typing_pipelines_behind_resize_and_survives_its_definite_refusal() -> TestResult {
-    let (mut client, mut peer) = attached_pair(TerminalVersion::V2).await?;
+async fn since_v2_typing_pipelines_behind_resize_and_survives_its_refusal() -> TestResult {
+    for version in [TerminalVersion::V2, TerminalVersion::V3] {
+        typing_behind_a_refused_resize(version).await?;
+    }
+    Ok(())
+}
+
+async fn typing_behind_a_refused_resize(version: TerminalVersion) -> TestResult {
+    let (mut client, mut peer) = attached_pair(version).await?;
     let requested = TerminalSize { rows: 26, cols: 86 };
     client.begin_resize(requested).await?;
     assert_eq!(
@@ -723,6 +737,130 @@ async fn ungranted_profile_never_sends_an_open() -> TestResult {
     Ok(())
 }
 
+const FOLDER: &str = "/srv/project";
+
+fn open_in(intent: &OpenIntent) -> Client {
+    Client::OpenIn {
+        request_id: intent.request_id().into(),
+        profile: "ops".into(),
+        size: SIZE,
+        directory: FOLDER.into(),
+    }
+}
+
+#[tokio::test]
+async fn v3_sends_a_chosen_folder_and_otherwise_the_ordinary_open() -> TestResult {
+    let mut opened = snapshot_at(1, TerminalState::Attached);
+    opened.input_offset = 0;
+    for folder in [true, false] {
+        let (mut client, mut peer) = pair_with_version(TerminalVersion::V3).await?;
+        assert!(client.supports_directory());
+        let mut intent = OpenIntent::new("ops", SIZE)?;
+        let expected = if folder {
+            let request_id = intent.request_id().to_owned();
+            intent = intent.with_directory(FOLDER)?;
+            assert_eq!(intent.request_id(), request_id);
+            open_in(&intent)
+        } else {
+            Client::Open {
+                request_id: intent.request_id().into(),
+                profile: "ops".into(),
+                size: SIZE,
+            }
+        };
+        client.begin_open(&mut intent).await?;
+        assert_eq!(request(&mut peer).await?, expected);
+        opened.open_request_id = intent.request_id().into();
+        text(
+            &mut peer,
+            Server::Opened {
+                session: opened.clone(),
+            },
+        )
+        .await?;
+        assert!(
+            matches!(client.next_event().await?, TerminalEvent::Opened(session) if session == opened)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_host_never_receives_a_folder_and_the_intent_stays_usable() -> TestResult {
+    for version in [TerminalVersion::V1, TerminalVersion::V2] {
+        let (mut client, mut peer) = pair_with_version(version).await?;
+        assert!(!client.supports_directory());
+        let mut intent = OpenIntent::new("ops", SIZE)?.with_directory(FOLDER)?;
+        assert_eq!(
+            client.begin_open(&mut intent).await,
+            Err(TerminalError::Refused(Refusal::UpdateRequired))
+        );
+        client.begin_list().await?;
+        assert_eq!(request(&mut peer).await?, Client::List);
+
+        let (mut newer, mut peer) = pair_with_version(TerminalVersion::V3).await?;
+        newer.begin_open(&mut intent).await?;
+        assert_eq!(request(&mut peer).await?, open_in(&intent));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chosen_folder_is_absolute_bounded_and_without_relative_parts() -> TestResult {
+    let too_long = format!("/{}", "a".repeat(1024));
+    for invalid in ["", "srv/project", "/a/../b", "/a\nb", too_long.as_str()] {
+        assert!(matches!(
+            OpenIntent::new("ops", SIZE)?.with_directory(invalid),
+            Err(TerminalError::Invalid)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_folder_keeps_the_connection_usable() -> TestResult {
+    let (mut client, mut peer) = pair_with_version(TerminalVersion::V3).await?;
+    for code in [Refusal::DirectoryUnavailable, Refusal::UpdateRequired] {
+        let mut intent = OpenIntent::new("ops", SIZE)?.with_directory(FOLDER)?;
+        client.begin_open(&mut intent).await?;
+        assert_eq!(request(&mut peer).await?, open_in(&intent));
+        text(&mut peer, Server::Error { code }).await?;
+        assert!(
+            matches!(client.next_event().await?, TerminalEvent::Refused(refused) if refused == code)
+        );
+        assert!(!client.has_pending());
+    }
+    client.begin_list().await?;
+    assert_eq!(request(&mut peer).await?, Client::List);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_folder_open_stays_unknown_and_is_never_submitted_again() -> TestResult {
+    let (mut client, mut peer) = pair_with_version(TerminalVersion::V3).await?;
+    let mut intent = OpenIntent::new("ops", SIZE)?.with_directory(FOLDER)?;
+    client.begin_open(&mut intent).await?;
+    assert_eq!(request(&mut peer).await?, open_in(&intent));
+    drop(peer);
+    assert!(matches!(
+        client.next_event().await,
+        Err(TerminalError::OutcomeUnknown(Disconnect::Transport))
+    ));
+
+    let (mut reconnected, mut peer) = pair_with_version(TerminalVersion::V3).await?;
+    assert_eq!(
+        reconnected.begin_open(&mut intent).await,
+        Err(TerminalError::Invalid)
+    );
+    reconnected.begin_list().await?;
+    assert_eq!(request(&mut peer).await?, Client::List);
+    assert!(matches!(
+        intent.with_directory(FOLDER),
+        Err(TerminalError::Invalid)
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn hello_denial_does_not_create_a_terminal_connection() -> TestResult {
     let (a, b) = tokio::io::duplex(8192);
@@ -883,7 +1021,18 @@ async fn due_pair(
     Peer,
     TerminalRenewal<DuplexStream>,
 )> {
-    let (mut client, peer) = attached_pair(TerminalVersion::V2).await?;
+    due_pair_with_version(TerminalVersion::V2, next).await
+}
+
+async fn due_pair_with_version(
+    version: TerminalVersion,
+    next: TerminalConnection<DuplexStream>,
+) -> TestResult<(
+    TerminalConnection<DuplexStream>,
+    Peer,
+    TerminalRenewal<DuplexStream>,
+)> {
+    let (mut client, peer) = attached_pair(version).await?;
     client.budget = Arc::new(Renewal::new(DUE));
     let mut next = Some(next);
     let renewal = client.renew_with(move || std::future::ready(next.take().ok_or(())))?;
@@ -986,6 +1135,79 @@ async fn handover_moves_the_writer_without_repeating_input_or_output() -> TestRe
             offset: 10,
             bytes: b"k".to_vec()
         }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successor_with_the_same_or_a_newer_version_takes_over() -> TestResult {
+    for (old, new) in [
+        (TerminalVersion::V3, TerminalVersion::V3),
+        (TerminalVersion::V2, TerminalVersion::V3),
+    ] {
+        let (next, mut new_peer) = pair_with_version(new).await?;
+        let (mut client, mut old_peer, mut renewal) = due_pair_with_version(old, next).await?;
+        prepared(&mut renewal, &mut new_peer).await?;
+        let (moved, served) = tokio::join!(
+            client.hand_over(&mut renewal),
+            serve_handover(&mut old_peer, &mut new_peer, 4, 10)
+        );
+        served?;
+        assert_eq!(moved?, Some(snapshot_at(3, TerminalState::Attached)));
+        assert!(client.supports_directory());
+        // The next renewal cannot fall back to the version before this one.
+        assert_eq!(renewal.writer.version, new);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_successor_is_dropped_without_a_request() -> TestResult {
+    let (next, mut new_peer) = pair_with_version(TerminalVersion::V2).await?;
+    let (mut client, mut old_peer, mut renewal) =
+        due_pair_with_version(TerminalVersion::V3, next).await?;
+    let dropped = tokio::select! {
+        () = renewal.prepare() => false,
+        dropped = ended_silently(&mut new_peer) => dropped,
+    };
+    assert!(dropped);
+    assert!(!renewal.is_prepared());
+    assert_eq!(client.hand_over(&mut renewal).await, Ok(None));
+    client.send_input(b"a").await?;
+    // The input is the first frame, so no detach was sent.
+    assert_eq!(input_block(&mut old_peer).await?.offset, 10);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_detached_socket_can_close_the_same_generation() -> TestResult {
+    let (mut client, mut peer) = attached_pair(TerminalVersion::V3).await?;
+    let handle = snapshot_at(2, TerminalState::Attached).handle;
+    client.begin_detach().await?;
+    assert_eq!(request(&mut peer).await?, Client::Detach);
+    let detached = snapshot_at(2, TerminalState::Detached);
+    text(
+        &mut peer,
+        Server::Detached {
+            session: detached.clone(),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(client.next_event().await?, TerminalEvent::Detached(session) if session == detached)
+    );
+    client.begin_close(&handle).await?;
+    assert_eq!(request(&mut peer).await?, Client::Close { handle });
+    let closing = snapshot_at(2, TerminalState::Closing);
+    text(
+        &mut peer,
+        Server::Status {
+            session: closing.clone(),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(client.next_event().await?, TerminalEvent::Status(session) if session == closing)
     );
     Ok(())
 }

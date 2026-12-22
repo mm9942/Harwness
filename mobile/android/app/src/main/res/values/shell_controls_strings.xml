@@ -62,4 +62,6 @@
     <string name="shell_stream_ended">Terminal stream ended. Refresh the original source to check the receipt.</string>
     <string name="shell_input_refused">The host accepted no input. Nothing will be resent.</string>
     <string name="shell_paste_terminator">Paste contains a terminal paste terminator.</string>
+    <string name="shell_directory_unavailable">The start folder is missing or not allowed. Nothing was started.</string>
+    <string name="shell_update_required">The terminal service on the host needs an update. Nothing was started.</string>
 </resources>

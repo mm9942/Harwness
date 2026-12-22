@@ -1148,6 +1148,9 @@ pub struct RemoteIngress {
     personal_events: Option<personal_uia::EventDrivers>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     wake_driver: Option<JoinHandle<()>>,
+    /// Applies recorded device decisions.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    device_worker: Option<JoinHandle<()>>,
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1409,6 +1412,8 @@ impl RemoteIngress {
             personal_events,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             wake_driver,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            device_worker,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1419,6 +1424,11 @@ impl RemoteIngress {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(driver) = wake_driver {
             let _ = driver.await;
+        }
+        // A started device change is finished first.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(worker) = device_worker {
+            let _ = worker.await;
         }
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(drivers) = personal_events {
@@ -2043,11 +2053,34 @@ async fn start_remote_composed(
     let mut personal_uia_events = None;
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut assigned = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut device_requests = None;
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
         Ok(resolver) => {
             let resolver = Arc::new(resolver);
             host.install_user_memberships(resolver.clone())
                 .map_err(|error| format!("remote membership composition: {error}"))?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            if !config.private_remote_writer {
+                let worker = device_join::GatewayEffects::live(
+                    config,
+                    Arc::clone(&pins),
+                    &authenticated_local_node,
+                    server.local_public_key(),
+                )
+                .and_then(|effects| {
+                    crate::device_access::mount(
+                        &config.home,
+                        &remote_dir,
+                        &host,
+                        Arc::new(effects),
+                    )
+                });
+                match worker {
+                    Ok(worker) => device_requests = Some(worker),
+                    Err(_) => tracing::warn!("Device access requests could not be mounted"),
+                }
+            }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             plan_status::mount(
                 config,
@@ -2283,6 +2316,9 @@ async fn start_remote_composed(
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let wake_driver =
         wake.map(|mount| mount.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
+    // Every service has reserved its nodes and keys by now.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let device_worker = device_requests.map(|worker| worker.spawn(shutdown.subscribe()));
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let personal_events = personal_uia_events
         .map(|mount| mount.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
@@ -2316,6 +2352,8 @@ async fn start_remote_composed(
         personal_events,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         wake_driver,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        device_worker,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -5130,5 +5168,445 @@ mod tests {
         };
         assert!(open_share(&config).is_err());
         Ok(())
+    }
+
+    /// New devices of a running gateway.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    mod live_additions {
+        use super::*;
+        use crate::device_access::{IDENTITY_TAKEN, LocalOwner, RESTART_REQUIRED};
+        use harw_node_transport::LivePinnedPeers;
+        use harw_protocol::{
+            SessionFrame, TurnEvent,
+            device_access::{Approval, Choice, DecidedBy, Enrollment, Reply, Term},
+            session_wire::{AttachParams, CreateParams, SubmitParams, SubmitResult},
+        };
+        use harw_session_host::{HostError, driver::DriverEvent};
+        use harw_types::{ThreadId, TurnId};
+        use tokio::sync::Notify;
+
+        fn row(node: &TestNode) -> String {
+            format!(
+                "{}|{}",
+                node.id.as_str(),
+                data_encoding::HEXLOWER.encode(&node.identity.public_key)
+            )
+        }
+
+        /// A configuration bound to `text`, as after a start with this file.
+        fn bind(config: &mut RemoteServeConfig, text: &str) -> LivePinnedPeers {
+            let live = LivePinnedPeers::new(crate::session_listener::parse_peers(text).0);
+            config.peer_pins_digest = Some(*blake3::hash(text.as_bytes()).as_bytes());
+            config.live_peers = Some(LivePeers(live.clone()));
+            live
+        }
+
+        /// A gate over one pinned phone. The file has no final line break.
+        struct Fixture {
+            _temp: tempfile::TempDir,
+            config: RemoteServeConfig,
+            path: PathBuf,
+            text: String,
+            live: LivePinnedPeers,
+        }
+
+        impl Fixture {
+            fn new() -> TestResult<Self> {
+                let temp = tempfile::tempdir()?;
+                let mut config = RemoteServeConfig::new(temp.path(), temp.path(), temp.path());
+                private_dir(&config.remote_dir())?;
+                let path = config
+                    .remote_dir()
+                    .join(crate::session_listener::PEERS_FILE);
+                let text = format!("# owner pins\n{}", row(&node("phone", 2)?));
+                fixture_key(&path, text.as_bytes())?;
+                let live = bind(&mut config, &text);
+                Ok(Self {
+                    _temp: temp,
+                    config,
+                    path,
+                    text,
+                    live,
+                })
+            }
+
+            fn read(&self) -> TestResult<String> {
+                Ok(std::fs::read_to_string(&self.path)?)
+            }
+        }
+
+        fn add(gate: &PeerPolicyGate, new: &TestNode) -> Result<(), String> {
+            gate.commit_addition(&new.id, &new.identity.public_key)
+        }
+
+        #[test]
+        fn additions_extend_file_gate_and_verifier_together() -> TestResult {
+            let mut f = Fixture::new()?;
+            let gate = PeerPolicyGate::open(&f.config)?;
+            let (tablet, laptop) = (node("tablet", 3)?, node("laptop", 4)?);
+            gate.check_addition(&tablet.id, &tablet.identity.public_key)?;
+            assert_eq!(f.read()?, f.text, "a check writes nothing");
+            assert!(!f.live.is_known(&tablet.id));
+
+            add(&gate, &tablet)?;
+            assert!(gate.current());
+            add(&gate, &laptop)?;
+            // A repeated call finds everything done.
+            add(&gate, &tablet)?;
+            assert!(gate.current());
+            let text = format!("{}\n{}\n{}\n", f.text, row(&tablet), row(&laptop));
+            assert_eq!(f.read()?, text);
+            for new in [&tablet, &laptop] {
+                assert!(f.live.is_known(&new.id));
+                assert_eq!(
+                    gate.fingerprint(new.id.as_str()),
+                    node_key_fingerprint(&new.identity.public_key)
+                );
+            }
+            // The next start accepts the same file.
+            bind(&mut f.config, &text);
+            assert!(PeerPolicyGate::open(&f.config)?.current());
+            Ok(())
+        }
+
+        #[test]
+        fn a_taken_node_or_key_is_refused_without_a_write() -> TestResult {
+            let f = Fixture::new()?;
+            let gate = PeerPolicyGate::open(&f.config)?;
+            let (gateway, hub) = (node("gateway", 1)?, node("hub", 5)?);
+            gate.reserve(
+                &gateway.id,
+                node_key_fingerprint(&gateway.identity.public_key),
+            );
+            gate.reserve(&hub.id, None);
+            for taken in [
+                node("phone", 3)?,
+                node("another-phone", 2)?,
+                node("gateway", 6)?,
+                node("another-gateway", 1)?,
+                node("hub", 7)?,
+            ] {
+                assert_eq!(
+                    gate.check_addition(&taken.id, &taken.identity.public_key),
+                    Err(IDENTITY_TAKEN.to_owned())
+                );
+                assert_eq!(add(&gate, &taken), Err(IDENTITY_TAKEN.to_owned()));
+            }
+            let short = NodeId::try_from_str("short-key")?;
+            assert!(gate.commit_addition(&short, &[1; 32]).is_err());
+            assert_eq!(f.read()?, f.text);
+            assert!(gate.current());
+            Ok(())
+        }
+
+        #[test]
+        fn a_foreign_edit_blocks_until_a_restart_also_after_an_own_addition() -> TestResult {
+            for own_first in [false, true] {
+                let mut f = Fixture::new()?;
+                let gate = PeerPolicyGate::open(&f.config)?;
+                if own_first {
+                    add(&gate, &node("tablet", 3)?)?;
+                    assert!(gate.current());
+                }
+                let before = f.read()?;
+                let edited = format!("{}\n# edited\n", before.trim_end());
+                std::fs::write(&f.path, &edited)?;
+                // The addition itself notices the edit and keeps it.
+                assert_eq!(
+                    add(&gate, &node("laptop", 4)?),
+                    Err(RESTART_REQUIRED.to_owned())
+                );
+                assert_eq!(f.read()?, edited);
+                assert!(!gate.current());
+                std::fs::write(&f.path, &before)?;
+                assert!(!gate.current());
+                assert!(add(&gate, &node("laptop", 4)?).is_err());
+                assert_eq!(f.read()?, before);
+                bind(&mut f.config, &before);
+                let restarted = PeerPolicyGate::open(&f.config)?;
+                add(&restarted, &node("laptop", 4)?)?;
+                assert!(restarted.current());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn without_live_pins_an_addition_waits_for_a_restart() -> TestResult {
+            let mut f = Fixture::new()?;
+            // As for an embedded gateway or one with mounted agent tools.
+            f.config.live_peers = None;
+            let gate = PeerPolicyGate::open(&f.config)?;
+            let tablet = node("tablet", 3)?;
+            assert_eq!(
+                gate.check_addition(&tablet.id, &tablet.identity.public_key),
+                Err(RESTART_REQUIRED.to_owned())
+            );
+            assert_eq!(add(&gate, &tablet), Err(RESTART_REQUIRED.to_owned()));
+            assert_eq!(f.read()?, f.text);
+            assert!(gate.current());
+            Ok(())
+        }
+
+        #[test]
+        fn no_concurrent_reader_sees_a_half_finished_addition() -> TestResult {
+            let f = Fixture::new()?;
+            let gate = PeerPolicyGate::open(&f.config)?;
+            let devices = (10..20)
+                .map(|seed| node(&format!("device-{seed}"), seed))
+                .collect::<TestResult<Vec<_>>>()?;
+            let done = AtomicBool::new(false);
+            let (added, steady) = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut steady = true;
+                            while !done.load(Ordering::Acquire) {
+                                steady &= gate.current();
+                            }
+                            steady && gate.current()
+                        })
+                    })
+                    .collect();
+                let added: Result<(), String> =
+                    devices.iter().try_for_each(|new| add(&gate, new));
+                done.store(true, Ordering::Release);
+                let steady = readers
+                    .into_iter()
+                    .all(|reader| reader.join().unwrap_or(false));
+                (added, steady)
+            });
+            added?;
+            assert!(steady, "a reader lost the pins during an addition");
+            assert_eq!(gate.fingerprints().len(), 1 + devices.len());
+            Ok(())
+        }
+
+        /// Runs one turn until the test ends it.
+        #[derive(Default)]
+        struct HeldDriver {
+            started: Notify,
+            finish: Notify,
+        }
+
+        impl TurnDriver for HeldDriver {
+            // This test double performs no privileged runtime/tool effects.
+            fn prepare_execution(
+                &self,
+                _: &SessionId,
+                _: harw_session_host::driver::ExecutionAdmission,
+            ) -> DriverFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn run_turn(
+                &self,
+                input: TurnInput,
+                mut cancel: CancelSignal,
+                sink: Arc<dyn EventSink>,
+            ) -> DriverFuture<'_, TurnOutcome> {
+                Box::pin(async move {
+                    sink.emit(DriverEvent::Turn(TurnEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                        thread_id: ThreadId::from_str(input.session_id.as_str()),
+                    }));
+                    self.started.notify_one();
+                    tokio::select! {
+                        _ = cancel.wait_for(|cancel| *cancel) => Ok(TurnOutcome::Interrupted),
+                        () = self.finish.notified() => Ok(TurnOutcome::Completed),
+                    }
+                })
+            }
+            fn resume_after_approval(
+                &self,
+                _: &SessionId,
+                _: CancelSignal,
+                _: Arc<dyn EventSink>,
+            ) -> DriverFuture<'_, TurnOutcome> {
+                Box::pin(async { Ok(TurnOutcome::Completed) })
+            }
+            fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn model_name(&self, _: &SessionId) -> Option<String> {
+                None
+            }
+        }
+
+        /// Repeat a call of the local owner while a short lock is busy.
+        fn settled<T>(call: impl Fn() -> Result<T, HostError>) -> Result<T, HostError> {
+            for _ in 0..100 {
+                match call() {
+                    Err(HostError::Busy(_)) => std::thread::sleep(Duration::from_millis(50)),
+                    other => return other,
+                }
+            }
+            call()
+        }
+
+        /// What the owner does on the machine of the running gateway.
+        fn approve(home: &Path, new: &Enrollment) -> Result<(), String> {
+            let text = |error: HostError| error.to_string();
+            let owner = LocalOwner::open(home, DecidedBy::Local).map_err(text)?;
+            let choice = Choice::Approve(Approval {
+                term: Term::Seconds(86_400),
+                role: Some(PermissionTier::Operator),
+                approvals: false,
+                assistant: None,
+            });
+            let Reply::Row { row, .. } = settled(|| owner.propose(new.clone())).map_err(text)?
+            else {
+                return Err("the request was not recorded".into());
+            };
+            let Reply::Reviewed { review, .. } =
+                settled(|| owner.review(row.id.clone(), row.revision, choice.clone()))
+                    .map_err(text)?
+            else {
+                return Err("the request was not reviewed".into());
+            };
+            settled(|| owner.decide(row.id.clone(), row.revision, choice.clone(), review))
+                .map_err(text)
+                .map(drop)
+        }
+
+        /// A connection that the gateway really serves.
+        async fn connected(addr: SocketAddr, gateway: &TestNode, new: &TestNode) -> bool {
+            match dial(addr, gateway, new).await {
+                Ok(port) => port.list().await.is_ok(),
+                Err(_) => false,
+            }
+        }
+
+        #[tokio::test]
+        async fn an_approved_device_connects_while_another_answer_keeps_running() -> TestResult {
+            let limit = Duration::from_secs(30);
+            let pause = Duration::from_millis(50);
+            let temp = tempfile::tempdir()?;
+            let home = temp.path().canonicalize()?.join("home");
+            let remote = remote_state_dir(&home)?;
+            private_dir(&remote)?;
+            fixture_key(
+                &home.join("config.toml"),
+                b"[session_listener]\nnode_id = \"gateway-live\"\n[admin]\ntenant = \"tenant-live\"\n",
+            )?;
+            let gateway = node("gateway-live", 1)?;
+            let phone = node("phone-live", 2)?;
+            // The node ID of a new device follows from its key.
+            let key = node("tablet", 3)?.identity.public_key;
+            let id = blake3::hash(&key).to_hex();
+            let tablet = node(
+                &format!("phone-{}", id.as_str().get(..32).ok_or("node ID")?),
+                3,
+            )?;
+            let mut config =
+                RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, temp.path());
+            config.revocation_poll = Duration::from_millis(10);
+            let pins = row(&phone) + "\n";
+            fixture_key(
+                &remote.join(crate::session_listener::PEERS_FILE),
+                pins.as_bytes(),
+            )?;
+            let live = bind(&mut config, &pins);
+            let registry = DeviceRegistry::new(&remote);
+            fixture_key(
+                registry.path(),
+                b"phone-live|dev-live|tenant-live|operator|active|Phone\n",
+            )?;
+            let driver = Arc::new(HeldDriver::default());
+            let ingress = start_remote_with_driver(
+                &config,
+                driver.clone(),
+                gateway.local.clone(),
+                Arc::new(live),
+                TcpListener::bind("127.0.0.1:0").await?,
+            )
+            .await?;
+            let addr = ingress.addr().ok_or("test ingress has no TCP address")?;
+
+            // The phone waits for an answer.
+            let port = dial(addr, &gateway, &phone).await?;
+            let session_id = port.create(CreateParams::default()).await?.session_id;
+            let (ack, mut frames) = port
+                .attach(AttachParams {
+                    session_id: session_id.clone(),
+                    from: None,
+                    profile: Default::default(),
+                    tail_items: 1,
+                })
+                .await?;
+            let submitted = port
+                .submit(SubmitParams {
+                    session_id,
+                    text: "hello".into(),
+                    expect_head: ack.head,
+                    client_msg_id: "held-turn".into(),
+                    force: false,
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    rewind_before: None,
+                })
+                .await?;
+            assert!(matches!(submitted, SubmitResult::Accepted { .. }));
+            tokio::time::timeout(limit, driver.started.notified()).await?;
+            assert!(!connected(addr, &gateway, &tablet).await);
+
+            let new = Enrollment {
+                label: "tablet".into(),
+                node: tablet.id.clone(),
+                public_key_hex: data_encoding::HEXLOWER.encode(&key),
+            };
+            let owner_home = home.clone();
+            tokio::task::spawn_blocking(move || approve(&owner_home, &new)).await??;
+            tokio::time::timeout(limit, async {
+                while !connected(addr, &gateway, &tablet).await {
+                    tokio::time::sleep(pause).await;
+                }
+            })
+            .await?;
+
+            // An ended role closes only its own connections, and a renewal
+            // needs no restart.
+            let device = DeviceId::try_from_str(tablet.id.as_str())?;
+            let open = dial(addr, &gateway, &tablet).await?;
+            assert!(open.list().await.is_ok());
+            registry.set_role_end(&device, Some(1))?;
+            tokio::time::timeout(limit, async {
+                while open.list().await.is_ok() {
+                    tokio::time::sleep(pause).await;
+                }
+            })
+            .await?;
+            assert!(!connected(addr, &gateway, &tablet).await);
+            registry.set_role(&device, PermissionTier::Observer, Some(4_000_000_000))?;
+            tokio::time::timeout(limit, async {
+                while !connected(addr, &gateway, &tablet).await {
+                    tokio::time::sleep(pause).await;
+                }
+            })
+            .await?;
+
+            // The first connection and its answer never noticed any of it.
+            assert!(port.list().await.is_ok());
+            driver.finish.notify_one();
+            tokio::time::timeout(limit, async {
+                loop {
+                    match frames.next().await {
+                        Ok(Some(frame)) => match frame.frame {
+                            SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => return Ok(()),
+                            SessionFrame::Turn(
+                                TurnEvent::TurnFailed { .. } | TurnEvent::TurnAborted { .. },
+                            ) => return Err("the answer was cut off"),
+                            _ => {}
+                        },
+                        _ => return Err("the attachment was cut off"),
+                    }
+                }
+            })
+            .await??;
+            drop((port, open, frames));
+            ingress.shutdown().await;
+            Ok(())
+        }
     }
 }

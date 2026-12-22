@@ -1,12 +1,14 @@
 //! Optional local, rule-scoped DoD assistance. Only the authenticated owner
 //! enters this path. No assistant tool, remote caller, incident text or learned
 //! preference can turn it into an operator answer, service change or signature.
-//! An owner device reaches the assignment itself only through `remote`.
+//! An owner device reaches the assignment itself only through `remote`. Only a
+//! processor chosen by the owner may receive the bounded summary of an incident.
 
 mod analysis;
 mod assessment;
 pub(crate) mod ending;
 mod preferences;
+mod processor;
 mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
 pub(crate) mod remote;
@@ -252,18 +254,18 @@ impl<'a> Session<'a> {
                     {
                         return Err(HostError::Revoked);
                     }
-                    change(locked, &self.args.action, Some(&frame))
+                    change(self, locked, &self.args.action, Some(&frame))
                 })
             }
             Action::Assign { .. } | Action::Grant { .. } => {
                 let frame = self.frame(None)?;
-                self.locked(|locked| change(locked, &self.args.action, Some(&frame)))
+                self.locked(|locked| change(self, locked, &self.args.action, Some(&frame)))
             }
             Action::Revoke(_)
             | Action::Unassign(_)
             | Action::Forget(_)
             | Action::Decision { .. } => {
-                self.locked(|locked| change(locked, &self.args.action, None))
+                self.locked(|locked| change(self, locked, &self.args.action, None))
             }
             Action::Share { access, review } => remote::manage(self, *access, review),
             Action::Analyze { occurrence, review } => analysis::run(self, occurrence, review),
@@ -276,11 +278,21 @@ impl<'a> Session<'a> {
             | Action::Recover(occurrence)
             | Action::Learn { occurrence, .. } => {
                 let (state, frame, evidence) = self.acquire(occurrence)?;
+                let frame = Arc::new(frame);
+                // Outside of every lock, the last check of the request takes
+                // them itself. A right revoked meanwhile discards the answer.
+                let outcome = matches!(self.args.action, Action::Orient(_))
+                    .then(|| processor::run(self, &state, &frame, &evidence));
                 self.locked(|locked| {
                     let assignment = self.require(&locked, &state)?;
                     frame.revalidate(&assignment.source)?;
-                    let mut value =
-                        assessment::present(&locked, &self.args.action, &frame, &evidence)?;
+                    let mut value = assessment::present(
+                        &locked,
+                        &self.args.action,
+                        &frame,
+                        &evidence,
+                        outcome.as_ref(),
+                    )?;
                     // The assignment names its leading rule, the finding its own.
                     if value.get("rule").is_some() {
                         value["rule"] = json!(self.args.rule);
@@ -527,8 +539,12 @@ fn grant_view(grant: &Grant) -> Value {
 }
 
 fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> Result<Value> {
+    let (home, profile) = (&session.home, session.target.profile_name());
     let Some(a) = &locked.current.assignment else {
-        return Ok(json!({"state":"disabled", "revision":locked.current.revision}));
+        return Ok(json!({
+            "state":"disabled", "revision":locked.current.revision,
+            "available_processors":processor::offered(home, profile, &[]),
+        }));
     };
     if a.principal != locked.principal {
         return Ok(
@@ -536,6 +552,10 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         );
     }
     let at = now();
+    let stored = a
+        .processor()
+        .map(std::slice::from_ref)
+        .unwrap_or_default();
     let grant = a
         .grant
         .as_ref()
@@ -547,7 +567,10 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         "revision": locked.current.revision, "assignment_revision":a.revision,
         "principal": a.principal, "source":a.source,
         "expires_unix": shown_end(a.expires_unix), "until_revoked": a.permanent(),
-        "grant":grant.map(grant_view), "destination":"local_only", "defense_authority":false,
+        "grant":grant.map(grant_view), "destination":processor::destination(a.processor()),
+        "processing":a.processor().map(|chosen| processor::described(home, profile, chosen)),
+        "available_processors":processor::offered(home, profile, stored),
+        "defense_authority":false,
         "learning": grant.filter(|g| g.learn).and_then(|_|frame)
             .and_then(|frame|preferences::retained(a,frame,at).ok())
             .map(|rows| rows.into_iter().map(assessment::Decision::view).collect::<Vec<_>>()),
@@ -582,7 +605,7 @@ fn severity(value: DodSeverity) -> ImpactSeverity {
 }
 
 /// None keeps the assignment at exactly the one requested rule.
-fn terms(args: &DodAssignmentTerms, rule: &str) -> Result<Option<Terms>> {
+fn terms(session: &Session<'_>, args: &DodAssignmentTerms, rule: &str) -> Result<Option<Terms>> {
     if !args.requested() {
         return Ok(None);
     }
@@ -614,10 +637,28 @@ fn terms(args: &DodAssignmentTerms, rule: &str) -> Result<Option<Terms>> {
         },
         retain_secs: args.retain_secs,
     };
-    Terms::new(scope, policy).map(Some)
+    let mut terms = Terms::new(scope, policy)?;
+    if let Some(name) = &args.processor {
+        if terms.policy.max_tokens == 0 {
+            return Err(denied(
+                "Ein Modell für Sicherheitsbewertungen benötigt --max-tokens über 0.",
+            ));
+        }
+        let profile = session.target.profile_name();
+        terms.processor = Some(processor::chosen(&session.home, profile, name)?);
+        if !terms.valid() {
+            return Err(HostError::Revoked);
+        }
+    }
+    Ok(Some(terms))
 }
 
-fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<Value> {
+fn change(
+    session: &Session<'_>,
+    locked: Locked<'_>,
+    action: &Action,
+    frame: Option<&Frame>,
+) -> Result<Value> {
     let at = now();
     let current = &locked.current;
     let edited = || -> Result<State> {
@@ -634,7 +675,7 @@ fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<
             let frame = frame.ok_or(HostError::Revoked)?;
             let source = frame.installation()?;
             frame.revalidate(&source)?;
-            let limits = terms(limits, &locked.rule)?;
+            let limits = terms(session, limits, &locked.rule)?;
             let end = expires_at
                 .as_deref()
                 .map_or_else(|| Ok(unlimited()), |value| expiry(value, at))?;
@@ -738,6 +779,13 @@ fn change(locked: Locked<'_>, action: &Action, frame: Option<&Frame>) -> Result<
     if let Some(terms) = next.assignment.as_ref().and_then(|a| a.terms.as_ref()) {
         view["terms"] = json!(terms);
     }
+    // Part of the confirmation, so that a changed route needs a new preview.
+    if matches!(purpose, "assign" | "grant_read")
+        && let Some(chosen) = next.assignment.as_ref().and_then(Assignment::processor)
+    {
+        let profile = session.target.profile_name();
+        view["processing"] = processor::described(&session.home, profile, chosen);
+    }
     commit(&locked, next, purpose, review, view)
 }
 
@@ -763,9 +811,14 @@ fn commit(
             &details,
         ))
     };
+    // Only these two decide where a later `orient` may send its summary.
+    let chosen = matches!(purpose, "assign" | "grant_read")
+        .then(|| next.assignment.as_ref().and_then(Assignment::processor))
+        .flatten();
     let mut out = json!({
         "action":purpose, "principal":locked.principal, "revision":next.revision,
-        "details":details, "destination":"local_only", "defense_authority":false,
+        "details":details, "destination":processor::destination(chosen),
+        "defense_authority":false,
     });
     // The only command which starts work of its own. The counters stay out
     // of the token, a full budget refuses the unchanged preview as well.

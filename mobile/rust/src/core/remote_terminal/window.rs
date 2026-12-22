@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use harwness_sdk::{
-    TerminalConnection, TerminalEvent, TerminalRefusal, TerminalSize, TerminalSnapshot,
+    TerminalConnection, TerminalEvent, TerminalRef, TerminalRefusal, TerminalSize, TerminalSnapshot,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::Instant;
@@ -94,6 +94,15 @@ pub struct MobileTerminalPartialInput {
     pub consumed_bytes: u32,
     pub requested_bytes: u32,
     pub later_input_unconfirmed: bool,
+}
+
+/// Result of [`MobileTerminalWindow::end_remote`].
+#[derive(Clone, uniffi::Record)]
+pub struct MobileTerminalEnd {
+    /// Last known state. `Unknown` if the host did not report one.
+    pub status: MobileTerminalStatus,
+    /// The host accepted the end (`Closing`) or reported a final state.
+    pub confirmed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, uniffi::Enum)]
@@ -304,6 +313,12 @@ struct Control {
     source: Arc<MobileTerminalSource>,
     display_epoch: AtomicU64,
     stop: CancellationToken,
+    /// The terminal is being ended. No queued command is sent any more.
+    ending: CancellationToken,
+    /// The worker sent a close whose outcome it did not learn.
+    end_sent: AtomicBool,
+    /// The last confirmed generation of this window's terminal.
+    terminal: Mutex<TerminalRef>,
     focus: Mutex<Focus>,
     // Always locked before the parser, never while holding it.
     text: Mutex<TextSlot>,
@@ -353,6 +368,8 @@ pub struct MobileTerminalWindow {
     resize_requests: AtomicU64,
     // Weak, so the live text goes away with the worker.
     parser: Weak<Mutex<VtBuffer>>,
+    // Admits one end at a time and remembers the last state it saw.
+    ended: tokio::sync::Mutex<Option<MobileTerminalStatus>>,
 }
 
 enum Command {
@@ -622,12 +639,139 @@ enum Pending {
     Detach,
 }
 
-// Whether the renewed attachment continues exactly this window. The parser has
-// rendered output up to `rendered`; the rest still follows on the new socket.
-fn continues(current: &MobileTerminalStatus, next: &MobileTerminalStatus, rendered: u64) -> bool {
+fn same_terminal(current: &MobileTerminalStatus, next: &MobileTerminalStatus) -> bool {
     next.terminal_id == current.terminal_id
         && next.request_id == current.request_id
         && next.profile == current.profile
+}
+
+// The host accepted the end or already reported a final state.
+fn is_ended(phase: Phase) -> bool {
+    match phase {
+        Phase::Closing | Phase::Exited | Phase::Revoked | Phase::Lost => true,
+        Phase::Attached | Phase::Detached | Phase::Unknown => false,
+    }
+}
+
+/// A fresh connection for one end. It attaches nothing.
+trait EndLink {
+    /// Asks for the current state, or requests the end of exactly this terminal.
+    fn request(&mut self, end: bool) -> impl Future<Output = Result<MobileTerminalStatus>> + Send;
+}
+
+/// Ends a terminal over a fresh connection. It asks for the state first and
+/// sends at most one close. `sent` means that an earlier close may have arrived,
+/// so this call only observes.
+async fn end_elsewhere<L: EndLink>(
+    dial: impl Future<Output = Result<L>>,
+    last: MobileTerminalStatus,
+    sent: bool,
+) -> Result<MobileTerminalEnd> {
+    let looked_up = async {
+        let mut link = dial.await?;
+        let observed = link.request(false).await?;
+        Ok::<_, Error>((link, observed))
+    }
+    .await;
+    let (mut link, observed) = match looked_up {
+        Ok(found) => found,
+        Err(_) if sent => {
+            return Ok(MobileTerminalEnd {
+                status: last,
+                confirmed: false,
+            });
+        }
+        // A status query has no effect, so nothing is unknown about it.
+        Err(Error::Unknown) => return Err(Error::Unavailable),
+        Err(error) => return Err(error),
+    };
+    if sent || is_ended(observed.phase) {
+        return Ok(MobileTerminalEnd {
+            confirmed: is_ended(observed.phase),
+            status: observed,
+        });
+    }
+    match link.request(true).await {
+        Ok(status) => Ok(MobileTerminalEnd {
+            confirmed: is_ended(status.phase),
+            status,
+        }),
+        Err(Error::Unknown) => Ok(MobileTerminalEnd {
+            status: observed,
+            confirmed: false,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+struct FreshLink {
+    source: Arc<MobileTerminalSource>,
+    connection: TerminalConnection,
+    terminal: TerminalRef,
+    last: MobileTerminalStatus,
+}
+
+impl FreshLink {
+    // Needs no window permit, because nothing is attached.
+    async fn dial(
+        source: Arc<MobileTerminalSource>,
+        terminal: TerminalRef,
+        last: MobileTerminalStatus,
+    ) -> Result<Self> {
+        let connection = source.connected().await?;
+        source.require_account(&connection, &last.profile, &last.account)?;
+        Ok(Self {
+            source,
+            connection,
+            terminal,
+            last,
+        })
+    }
+}
+
+impl EndLink for FreshLink {
+    async fn request(&mut self, end: bool) -> Result<MobileTerminalStatus> {
+        let Self {
+            source,
+            connection,
+            terminal,
+            last,
+        } = self;
+        let event = source
+            .live(Error::Unknown, async {
+                if end {
+                    connection.begin_close(terminal).await?;
+                } else {
+                    connection.begin_status(terminal).await?;
+                }
+                connection.next_event().await
+            })
+            .await??;
+        match event {
+            TerminalEvent::Status(snapshot) => {
+                let observed = status(
+                    &last.node_id,
+                    &last.account,
+                    &snapshot,
+                    last.start_directory.as_deref(),
+                );
+                if !same_terminal(last, &observed) {
+                    return Err(Error::Unknown);
+                }
+                // A lookup accepts an older generation, a close needs this one.
+                *terminal = snapshot.terminal().clone();
+                Ok(observed)
+            }
+            TerminalEvent::Refused(code) => Err(super::refusal(code)),
+            _ => Err(Error::Unknown),
+        }
+    }
+}
+
+// Whether the renewed attachment continues exactly this window. The parser has
+// rendered output up to `rendered`; the rest still follows on the new socket.
+fn continues(current: &MobileTerminalStatus, next: &MobileTerminalStatus, rendered: u64) -> bool {
+    same_terminal(current, next)
         && next.phase == Phase::Attached
         && next.writer_epoch > current.writer_epoch
         && (next.rows, next.cols) == (current.rows, current.cols)
@@ -654,6 +798,7 @@ impl MobileTerminalWindow {
     pub(super) fn spawn(
         source: Arc<MobileTerminalSource>,
         connection: TerminalConnection,
+        terminal: TerminalRef,
         mut status: MobileTerminalStatus,
         offset: u64,
         slot: OwnedSemaphorePermit,
@@ -669,6 +814,9 @@ impl MobileTerminalWindow {
             source: source.clone(),
             display_epoch: AtomicU64::new(0),
             stop: CancellationToken::new(),
+            ending: CancellationToken::new(),
+            end_sent: AtomicBool::new(false),
+            terminal: Mutex::new(terminal),
             focus: Mutex::new(Focus {
                 epoch: status.writer_epoch,
                 writer: WriterGate::new(status.writer_epoch, replay_through),
@@ -724,7 +872,35 @@ impl MobileTerminalWindow {
             input_limit,
             resize_requests: AtomicU64::new(0),
             parser: text_parser,
+            ended: tokio::sync::Mutex::new(None),
         }))
+    }
+
+    // The worker and the platform's frame observer both stop this window once
+    // the worker has finished, so only the source decides about the rest.
+    async fn end(&self) -> Result<MobileTerminalEnd> {
+        let mut ended = self.ended.try_lock().map_err(|_| Error::Busy)?;
+        self.control.ending.cancel();
+        self.control.focus().clear();
+        // The worker drops the publisher after its last frame. Each of its
+        // steps is bounded by a reply deadline.
+        let mut frames = self.frames.clone();
+        while frames.changed().await.is_ok() {}
+        let remembered = ended.clone();
+        let last = remembered.unwrap_or_else(|| frames.borrow().status.clone());
+        if is_ended(last.phase) {
+            return Ok(MobileTerminalEnd {
+                status: last,
+                confirmed: true,
+            });
+        }
+        let sent = self.control.end_sent.swap(false, Ordering::AcqRel);
+        let source = Arc::clone(&self.control.source);
+        let terminal = locked(&self.control.terminal).clone();
+        let dial = FreshLink::dial(source, terminal, last.clone());
+        let end = end_elsewhere(dial, last, sent).await?;
+        *ended = Some(end.status.clone());
+        Ok(end)
     }
 }
 
@@ -732,7 +908,7 @@ impl MobileTerminalWindow {
 impl MobileTerminalWindow {
     pub fn focus_writer(&self, epoch: u64) -> Option<u64> {
         let mut focus = self.control.focus();
-        if !self.control.live() || epoch != focus.epoch {
+        if !self.control.live() || self.control.ending.is_cancelled() || epoch != focus.epoch {
             return None;
         }
         focus.clear();
@@ -898,6 +1074,23 @@ impl MobileTerminalWindow {
         submitted
     }
 
+    /// Ends exactly this terminal on its host, over the attached connection or,
+    /// if that is gone, over a fresh one. Queued input is not sent any more and
+    /// the window closes. The state is the last known one.
+    ///
+    /// An error means that this call sent no end request or that the host
+    /// definitely refused it. A result without `confirmed` means that the
+    /// request may have arrived. Each call sends at most one end request with
+    /// an uncertain outcome. A new call asks for the state first.
+    pub async fn end_remote(self: Arc<Self>) -> Result<MobileTerminalEnd> {
+        let window = self.clone();
+        super::on_runtime(
+            &self.control.source.runtime,
+            async move { window.end().await },
+        )
+        .await
+    }
+
     pub fn stop_terminal(&self) {
         self.control.stop.cancel();
         self.control.text().clear();
@@ -1036,6 +1229,10 @@ impl Worker {
             async move { source.connected().await }
         })?;
         loop {
+            let ending = self.control.ending.is_cancelled();
+            if ending && self.pending.is_empty() {
+                return self.end_attached().await;
+            }
             if renewal.is_prepared() && self.pending.is_empty() {
                 // Show what has arrived. The move takes a few round trips.
                 if std::mem::take(&mut self.dirty) {
@@ -1065,7 +1262,8 @@ impl Worker {
                 render.reset();
             }
             // New input waits until the outstanding receipts allow the move.
-            let holding = renewal.is_prepared();
+            // Once the end has begun, queued commands are never sent.
+            let holding = ending || renewal.is_prepared();
             if frame_due {
                 command_before_frame(&mut deferred, &mut self.inbox)?;
             }
@@ -1182,6 +1380,8 @@ impl Worker {
             let next_event = self.connection.next_event();
             tokio::select! { biased;
                 () = self.control.retired() => return Err(Error::Unknown),
+                // Wakes an idle worker to end the terminal.
+                () = self.control.ending.cancelled(), if !ending => {},
                 // A stale FIFO head must not hold up the next writer while an
                 // already submitted input or resize is waiting for its receipt.
                 () = deferred_focus_revoked(deferred_focus.as_ref()) => {},
@@ -1217,10 +1417,69 @@ impl Worker {
         }
     }
 
+    async fn end_attached(&mut self) -> Result<()> {
+        let control = Arc::clone(&self.control);
+        tokio::select! { biased;
+            () = control.retired() => Err(Error::Unknown),
+            ended = self.detach_and_close() => ended,
+        }
+    }
+
+    /// Only an unattached connection can close a terminal, so this detaches
+    /// first. The detached generation is the one this window was writing to.
+    async fn detach_and_close(&mut self) -> Result<()> {
+        self.connection.begin_detach().await?;
+        loop {
+            let event = self.connection.next_event().await?;
+            if self.update(event)? {
+                break;
+            }
+        }
+        if self.status.phase != Phase::Detached {
+            // The terminal ended by itself.
+            return Ok(());
+        }
+        let terminal = locked(&self.control.terminal).clone();
+        self.control.end_sent.store(true, Ordering::Release);
+        if let Err(error) = self.connection.begin_close(&terminal).await {
+            let error = Error::from(error);
+            // Any other error comes before the first byte of the request.
+            self.control
+                .end_sent
+                .store(error == Error::Unknown, Ordering::Release);
+            return Err(error);
+        }
+        match self.connection.next_event().await? {
+            TerminalEvent::Status(snapshot) => {
+                let closed = status(
+                    &self.status.node_id,
+                    &self.status.account,
+                    &snapshot,
+                    self.status.start_directory.as_deref(),
+                );
+                if !same_terminal(&self.status, &closed) {
+                    return Err(Error::Unknown);
+                }
+                self.status = closed;
+                Ok(())
+            }
+            TerminalEvent::Refused(code) => {
+                self.control.end_sent.store(false, Ordering::Release);
+                Err(super::refusal(code))
+            }
+            _ => Err(Error::Unknown),
+        }
+    }
+
     /// Continues this window as the next writer. The screen, its row diffs and
     /// the rendered output offset stay; the rest of the output still follows.
     fn renewed(&mut self, snapshot: &TerminalSnapshot) -> Result<()> {
-        let next = status(&self.status.node_id, &self.status.account, snapshot);
+        let next = status(
+            &self.status.node_id,
+            &self.status.account,
+            snapshot,
+            self.status.start_directory.as_deref(),
+        );
         let rendered = locked(&self.parser).offset;
         if !continues(&self.status, &next, rendered) {
             return Err(Error::Unknown);
@@ -1229,6 +1488,7 @@ impl Worker {
         self.control
             .focus()
             .renew(next.writer_epoch, next.output_end)?;
+        *locked(&self.control.terminal) = snapshot.terminal().clone();
         self.status.writer_epoch = next.writer_epoch;
         self.status.input_offset = next.input_offset;
         self.dirty = false;
@@ -1444,7 +1704,12 @@ impl Worker {
                 }
             }
             TerminalEvent::State(snapshot) | TerminalEvent::Detached(snapshot) => {
-                let final_status = status(&self.status.node_id, &self.status.account, &snapshot);
+                let final_status = status(
+                    &self.status.node_id,
+                    &self.status.account,
+                    &snapshot,
+                    self.status.start_directory.as_deref(),
+                );
                 if final_status.terminal_id != self.status.terminal_id
                     || final_status.writer_epoch != self.status.writer_epoch
                     || final_status.request_id != self.status.request_id
@@ -1678,7 +1943,158 @@ mod tests {
             output_end: 6,
             exit_code: None,
             signal: None,
+            start_directory: None,
         }
+    }
+
+    fn in_phase(phase: Phase) -> MobileTerminalStatus {
+        MobileTerminalStatus {
+            phase,
+            start_directory: Some("/srv/project".into()),
+            ..attached_status()
+        }
+    }
+
+    /// Answers in order and records whether each request was an end.
+    struct FakeHost {
+        replies: VecDeque<Result<Phase>>,
+        requests: Vec<bool>,
+    }
+
+    impl FakeHost {
+        fn new(replies: impl IntoIterator<Item = Result<Phase>>) -> Self {
+            Self {
+                replies: replies.into_iter().collect(),
+                requests: Vec::new(),
+            }
+        }
+
+        fn closes(&self) -> usize {
+            self.requests.iter().filter(|end| **end).count()
+        }
+
+        async fn end(&mut self, last: Phase, sent: bool) -> Result<MobileTerminalEnd> {
+            let dial = async move { Ok(FakeLink(self)) };
+            end_elsewhere(dial, in_phase(last), sent).await
+        }
+    }
+
+    struct FakeLink<'a>(&'a mut FakeHost);
+
+    impl EndLink for FakeLink<'_> {
+        async fn request(&mut self, end: bool) -> Result<MobileTerminalStatus> {
+            self.0.requests.push(end);
+            self.0.replies.pop_front().unwrap().map(in_phase)
+        }
+    }
+
+    fn ended_as(end: Result<MobileTerminalEnd>, phase: Phase, confirmed: bool) -> bool {
+        end.is_ok_and(|end| {
+            end.status.phase == phase
+                && end.confirmed == confirmed
+                && end.status.start_directory.as_deref() == Some("/srv/project")
+        })
+    }
+
+    #[test]
+    fn only_an_accepted_or_final_state_counts_as_ended() {
+        for phase in [Phase::Closing, Phase::Exited, Phase::Revoked, Phase::Lost] {
+            assert!(is_ended(phase));
+        }
+        for phase in [Phase::Attached, Phase::Detached, Phase::Unknown] {
+            assert!(!is_ended(phase));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_is_an_error_only_while_no_close_was_sent() {
+        let dial = |error| async move { Err::<FakeLink<'static>, _>(error) };
+        for (error, reported) in [
+            (Error::Unavailable, Error::Unavailable),
+            (Error::Unknown, Error::Unavailable),
+            (Error::ProfileChanged, Error::ProfileChanged),
+        ] {
+            let unsent = end_elsewhere(dial(error), in_phase(Phase::Unknown), false).await;
+            assert_eq!(unsent.err(), Some(reported));
+            let sent = end_elsewhere(dial(error), in_phase(Phase::Unknown), true).await;
+            assert!(ended_as(sent, Phase::Unknown, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_terminal_is_closed_exactly_once() {
+        let mut host = FakeHost::new([Ok(Phase::Detached), Ok(Phase::Closing)]);
+        assert!(ended_as(
+            host.end(Phase::Unknown, false).await,
+            Phase::Closing,
+            true
+        ));
+        assert_eq!(host.requests, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_sent_close_is_only_observed_and_an_ended_terminal_never_closed_again() {
+        let mut running = FakeHost::new([Ok(Phase::Detached)]);
+        assert!(ended_as(
+            running.end(Phase::Unknown, true).await,
+            Phase::Detached,
+            false
+        ));
+        assert_eq!(running.requests, [false]);
+
+        for sent in [false, true] {
+            let mut exited = FakeHost::new([Ok(Phase::Exited)]);
+            assert!(ended_as(
+                exited.end(Phase::Unknown, sent).await,
+                Phase::Exited,
+                true
+            ));
+            assert_eq!(exited.requests, [false]);
+        }
+
+        let mut lost = FakeHost::new([Err(Error::Unknown), Err(Error::Unknown)]);
+        assert!(ended_as(
+            lost.end(Phase::Unknown, true).await,
+            Phase::Unknown,
+            false
+        ));
+        assert_eq!(
+            lost.end(Phase::Unknown, false).await.err(),
+            Some(Error::Unavailable)
+        );
+        assert_eq!(lost.closes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_close_reply_is_unconfirmed_and_the_next_call_asks_first() {
+        let mut host = FakeHost::new([
+            Ok(Phase::Detached),
+            Err(Error::Unknown),
+            Ok(Phase::Detached),
+            Ok(Phase::Closing),
+        ]);
+        assert!(ended_as(
+            host.end(Phase::Unknown, false).await,
+            Phase::Detached,
+            false
+        ));
+        assert_eq!(host.closes(), 1);
+        assert!(ended_as(
+            host.end(Phase::Detached, false).await,
+            Phase::Closing,
+            true
+        ));
+        assert_eq!(host.requests, [false, true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_definite_refusal_of_the_close_is_an_error() {
+        let mut host = FakeHost::new([Ok(Phase::Attached), Err(Error::Stale)]);
+        assert_eq!(
+            host.end(Phase::Unknown, false).await.err(),
+            Some(Error::Stale)
+        );
+        assert_eq!(host.closes(), 1);
     }
 
     #[test]

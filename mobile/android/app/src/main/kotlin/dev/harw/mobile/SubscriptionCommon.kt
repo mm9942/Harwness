@@ -15,6 +15,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 
@@ -47,13 +49,22 @@ internal fun SubscriptionModelPicker(
         OutlinedTextField(
             value = query,
             onValueChange = { onQueryChange(it.trim().take(256)) },
-            label = { Text(if (models.isEmpty()) "Modell-ID" else "Modelle suchen oder Modell-ID eintragen") },
+            label = {
+                Text(stringResource(if (models.isEmpty()) {
+                    R.string.provider_screen_model_id
+                } else {
+                    R.string.provider_screen_model_search_or_id
+                }))
+            },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         val shown = models.filter { it.contains(query, ignoreCase = true) }
         if (models.isNotEmpty()) {
-            Text("${shown.size} von ${models.size} Modellen", style = MaterialTheme.typography.labelMedium)
+            Text(
+                pluralStringResource(R.plurals.provider_screen_models_shown, models.size, shown.size, models.size),
+                style = MaterialTheme.typography.labelMedium,
+            )
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             shown.take(MODEL_LIMIT).forEach { id ->
@@ -61,7 +72,9 @@ internal fun SubscriptionModelPicker(
             }
         }
         if (query.isNotEmpty() && query !in models) {
-            OutlinedButton(enabled = enabled, onClick = { onPick(query) }) { Text("Modell „$query“ verwenden") }
+            OutlinedButton(enabled = enabled, onClick = { onPick(query) }) {
+                Text(stringResource(R.string.provider_screen_use_model, query))
+            }
         }
     }
 }

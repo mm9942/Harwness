@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 
 const MAX_OBSERVATIONS: usize = 1024;
+const MAX_REQUESTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +46,11 @@ pub(super) enum Evidence {
         checkpoint: NonZeroU64,
         criteria: std::num::NonZeroU32,
         outcome: Outcome,
+    },
+    /// A reviewed correction by an owner device. It names its request and has
+    /// no place in the order of the messages.
+    OwnerCorrection {
+        request: ContentDigest,
     },
 }
 
@@ -89,6 +95,21 @@ pub(super) struct Check {
     pub processor: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation: Option<model::Reservation>,
+    /// The user message behind this check. Older checks and work have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<ItemId>,
+}
+
+/// One applied remote request without its content, so that a repeated one finds
+/// its result. A dropped row cannot run twice, because every request also names
+/// the exact generation it was reviewed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    pub id: ContentDigest,
+    pub content: ContentDigest,
+    pub revision: u64,
+    pub receipt: ContentDigest,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +129,9 @@ pub(in crate::personal_uia_persona) struct State {
     // non-replayable receipts, per-source sequence floors and the owner seed.
     records: BTreeMap<ContentDigest, ScopedPreference>,
     versions: BTreeMap<u64, Vec<ContentDigest>>,
+    /// The newest applied remote requests, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requests: Vec<Request>,
 }
 
 impl State {
@@ -147,6 +171,15 @@ impl State {
     pub(in crate::personal_uia_persona) fn validate(&self, revision: u64) -> Result<(), HostError> {
         let mut policies = BTreeSet::new();
         let mut observations = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        if self.requests.len() > MAX_REQUESTS
+            || self
+                .requests
+                .iter()
+                .any(|row| !requests.insert(row.id) || row.revision > self.generation)
+        {
+            return Err(HostError::Revoked);
+        }
         if self.checks.len() > MAX_OBSERVATIONS
             || self.pending.len() > ingest::MAX_PENDING
             || self.pending.iter().any(|entry| {
@@ -265,6 +298,24 @@ impl State {
         }
     }
 
+    pub(super) fn request(&self, id: ContentDigest) -> Option<&Request> {
+        self.requests.iter().find(|row| row.id == id)
+    }
+
+    pub(super) fn remember_request(&mut self, request: Request) {
+        if self.requests.len() >= MAX_REQUESTS {
+            self.requests.remove(0);
+        }
+        self.requests.push(request);
+    }
+
+    /// Discard what still waits from the conversation. Only one conversation
+    /// feeds this journal, so that is every waiting message.
+    pub(super) fn exclude_conversation(&mut self) {
+        self.pending.clear();
+        self.incomplete.clear();
+    }
+
     pub(super) fn forget(&mut self, snapshot: &Snapshot, slot: Slot) -> PersonalPersonaOverrides {
         self.pending.retain(|entry| entry.event.slot != slot);
         self.incomplete.remove(&slot);
@@ -317,7 +368,7 @@ impl State {
             return Ok(Some(known));
         }
         if let Evidence::OwnerMessage { sequence, .. } = event.evidence
-            && self.pending.iter().any(|entry| entry.event.slot == event.slot && matches!(
+            && self.pending.iter().any(|entry| entry.event.slot == event.slot && !entry.expired(now) && matches!(
                 entry.event.evidence, Evidence::OwnerMessage { sequence:older, .. } if older < sequence
             ))
         {
@@ -333,22 +384,28 @@ impl State {
                 "Lernbudget für dieses Feld ist ausgeschöpft.".into(),
             ));
         }
+        // The floor is the last checked message. A correction in between has no
+        // sequence and must not make older messages usable again.
+        if let Evidence::OwnerMessage { sequence, .. } = event.evidence
+            && self
+                .checks
+                .iter()
+                .rev()
+                .filter(|check| check.slot == event.slot)
+                .find_map(|check| match check.evidence {
+                    Evidence::OwnerMessage { sequence, .. } => Some(sequence),
+                    Evidence::VerifiedWork { .. } | Evidence::OwnerCorrection { .. } => None,
+                })
+                .is_some_and(|previous| sequence <= previous)
+        {
+            return Err(HostError::Revoked);
+        }
         if let Some(last) = self
             .checks
             .iter()
             .rev()
             .find(|check| check.slot == event.slot)
         {
-            if let (
-                Evidence::OwnerMessage {
-                    sequence: previous, ..
-                },
-                Evidence::OwnerMessage { sequence, .. },
-            ) = (last.evidence, event.evidence)
-                && sequence <= previous
-            {
-                return Err(HostError::Revoked);
-            }
             let due = last
                 .checked_at
                 .checked_add(SignedDuration::from_secs(i64::from(

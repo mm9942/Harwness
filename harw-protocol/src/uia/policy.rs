@@ -165,6 +165,16 @@ pub struct AssistantPolicySettings {
 }
 
 impl AssistantPolicySettings {
+    /// The same bounds as on the wire, for a host which stores the settings.
+    ///
+    /// # Errors
+    /// Refuses a list, name or retention outside its bounds.
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.valid()
+            .then_some(())
+            .ok_or(UiaProtocolError::Capabilities)
+    }
+
     fn valid(&self) -> bool {
         listed(self.topics.as_deref(), MAX_TOPICS, |topic| {
             !topic.is_empty() && topic.trim() == topic && text_valid(topic, MAX_TOPIC_BYTES, false)

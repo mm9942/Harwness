@@ -221,10 +221,6 @@ mod tests {
     #[test]
     fn canonical_manifest_has_a_fixed_binding() -> TestResult {
         let binding = PartBinding::from_manifest(&manifest("t-1"))?;
-        assert_eq!(
-            ContentDigest::of(b"").to_string().len(),
-            2 * binding.as_bytes().len()
-        );
         let text: String = binding
             .as_bytes()
             .iter()

@@ -21,7 +21,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harw_fsutil::{
@@ -63,7 +63,7 @@ pub enum DodOwnerHandle {
 }
 
 /// Read options derived by the authenticated session host.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DodOwnerReadOptions {
     pub question_paging: bool,
@@ -180,6 +180,8 @@ pub struct RemoteDodOwner {
     socket: PathBuf,
     owner_uid: u32,
     decisions: Arc<DecisionLog>,
+    /// Generation of an owner service that closes on the newer read fields.
+    legacy: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +433,7 @@ impl RemoteDodOwner {
             socket: config.socket,
             owner_uid: config.owner_uid,
             decisions: Arc::new(DecisionLog::open(&config.decision_dir)?),
+            legacy: Arc::default(),
         };
         // Type=simple can start the gateway while the owner is restoring its
         // checkpoint. Only absent/refused sockets get a short startup retry.
@@ -471,14 +474,45 @@ impl RemoteDodOwner {
         request: wire::SnapshotRequest,
         options: DodOwnerReadOptions,
     ) -> Result<wire::Snapshot, PortError> {
+        self.snapshot_over(request, options, || self.open())
+    }
+
+    /// An older owner service refuses unknown request fields by closing without
+    /// a reply. Such a read is repeated once without them. It changes nothing,
+    /// so the repetition is safe. An answer is never repeated.
+    fn snapshot_over(
+        &self,
+        request: wire::SnapshotRequest,
+        options: DodOwnerReadOptions,
+        mut open: impl FnMut() -> io::Result<(UnixStream, String)>,
+    ) -> Result<wire::Snapshot, PortError> {
         request.validate()?;
-        let (mut stream, _) = self.open().map_err(|_| unavailable())?;
-        let query = Request::Snapshot {
-            request: request.clone(),
-            options,
+        let query = |request: wire::SnapshotRequest| Request::Snapshot {
+            request,
+            options: options.clone(),
         };
-        send(&mut stream, &query, MAX_REQUEST).map_err(|_| unavailable())?;
-        match receive(&mut stream, MAX_REPLY).map_err(|_| unavailable())? {
+        let older = wire::SnapshotRequest {
+            include_origin: false,
+            history: None,
+            ..request.clone()
+        };
+        let (mut stream, generation) = open().map_err(|_| unavailable())?;
+        let legacy = self
+            .legacy
+            .lock()
+            .is_ok_and(|legacy| legacy.as_deref() == Some(generation.as_str()));
+        let sent = if legacy { &older } else { &request };
+        let mut reply = exchange(&mut stream, &query(sent.clone()))?;
+        if reply.is_none() && *sent != older {
+            let (mut stream, _) = open().map_err(|_| unavailable())?;
+            reply = exchange(&mut stream, &query(older))?;
+            if reply.is_some()
+                && let Ok(mut legacy) = self.legacy.lock()
+            {
+                *legacy = Some(generation);
+            }
+        }
+        match reply.ok_or_else(unavailable)? {
             Reply::Snapshot(snapshot) => {
                 snapshot.validate()?;
                 snapshot.validate_replay(request.feed.as_ref())?;
@@ -541,6 +575,34 @@ impl RemoteDodOwner {
             _ => Err(unknown_answer()),
         }
     }
+}
+
+/// Whether the owner closed the connection before the first reply byte. This
+/// waits for that byte. A timeout is an error, so a read never waits twice.
+fn closed_before_reply(stream: &UnixStream) -> io::Result<bool> {
+    use rustix::io::Errno;
+    use rustix::net::{RecvFlags, recv};
+
+    let mut byte = [0];
+    loop {
+        match recv(stream, &mut byte, RecvFlags::PEEK) {
+            Err(Errno::INTR) => {}
+            Ok((0, _)) | Err(Errno::CONNRESET) => return Ok(true),
+            Ok(_) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Send one read. `None` means that the owner closed without any reply.
+fn exchange(stream: &mut UnixStream, query: &Request) -> Result<Option<Reply>, PortError> {
+    send(stream, query, MAX_REQUEST).map_err(|_| unavailable())?;
+    if closed_before_reply(stream).map_err(|_| unavailable())? {
+        return Ok(None);
+    }
+    receive(stream, MAX_REPLY)
+        .map(Some)
+        .map_err(|_| unavailable())
 }
 
 fn commit_prepared(
@@ -880,6 +942,10 @@ fn serve_answer(
 ) -> io::Result<()> {
     let mut live = watch.live.lock().map_err(|_| invalid())?;
     let prepared = (|| {
+        // The owner can stop after it sent Ready.
+        if live.poisoned {
+            return Err(unavailable());
+        }
         if let Some(receipt) = watch.exact_answer_receipt(&live, actor, &request)? {
             return Ok(Err(receipt));
         }
@@ -952,8 +1018,7 @@ fn serve_answer(
         Err(error) => {
             // Never ingest over a possibly committed stage. Leave its exact
             // bytes for the next process to reconcile before serving.
-            live.poisoned = true;
-            live.last_poll = None;
+            live.halt(super::DispatcherStop::StateNotDurable);
             Err(error)
         }
     }

@@ -146,7 +146,12 @@ fn a_full_inbox_retires_only_the_oldest_settled_rows() -> TestResult {
     let kept = ids(&inbox);
     assert_eq!(
         kept[..4],
-        ["reminder-003", "reminder-005", "reminder-007", "reminder-009"]
+        [
+            "reminder-003",
+            "reminder-005",
+            "reminder-007",
+            "reminder-009"
+        ]
     );
     assert_eq!(kept.last().map(String::as_str), Some("reminder-511"));
     assert!(kept.is_sorted() && inbox.valid());
@@ -428,6 +433,7 @@ fn notice_shares_are_unique_and_never_ahead_of_their_counter() -> TestResult {
             binding: ContentDigest::of(device.as_bytes()),
             expires_at: Timestamp::MAX,
             revision: NonZeroU64::new(revision).ok_or("revision")?,
+            epoch: None,
         })
     };
     let valid = |sharing| {

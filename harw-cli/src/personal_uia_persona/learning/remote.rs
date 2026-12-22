@@ -1,6 +1,7 @@
 //! Review only a pending preference message locally enabled for the same
 //! owner, device, grant and field. Nothing here opens a model or work session.
 
+pub(crate) mod control;
 mod proposals;
 mod tickets;
 
@@ -22,12 +23,13 @@ use harw_session_host::{
     AssistantAdmission, AssistantLearningProvider, AssistantNotebookWitness, SessionHost,
     membership::VerifiedUserMembership,
 };
+use harw_types::ItemId;
 
 use super::{
     Arc, Check, ContentDigest, Context, File, HostError, Mode, NonZeroU64, Observation, Path,
     PathBuf, PersonalPersonaProjection, PersonalUiaCatalog, PersonalUiaRecord, Policy,
     PreferenceScope, PreferenceValue, SignedDuration, Slot, Snapshot, State, Timestamp, Verdict,
-    digest, event, ingest, store, validate_all,
+    digest, event, ingest, may_remember, store, validate_all,
 };
 use crate::{
     personal_uia_grant::require_delegate_owner,
@@ -61,6 +63,37 @@ pub(super) fn approval(
         expires_at,
         scope,
     ))
+}
+
+/// One device with its grant, as the local approval of a policy names it.
+struct Device<'a> {
+    profile: &'a str,
+    identity: (u64, u64),
+    member: &'a VerifiedUserMembership,
+    record: &'a PersonalUiaRecord,
+    grant: NonZeroU64,
+    expires_at: Timestamp,
+}
+
+impl Device<'_> {
+    /// Whether the owner approved the remote review of this policy for exactly
+    /// this device. The approval names the slot and the owner binding, not the
+    /// end or the budget of the policy, so a narrower policy keeps it.
+    fn approved(&self, policy: Policy) -> Result<bool, HostError> {
+        let Some(remote) = policy.remote else {
+            return Ok(false);
+        };
+        let current = approval(
+            self.profile,
+            self.identity,
+            self.member,
+            self.record,
+            self.grant,
+            self.expires_at,
+            (policy.slot, policy.binding),
+        )?;
+        Ok(remote == current)
+    }
 }
 
 fn identity(file: &File) -> Result<(u64, u64), HostError> {
@@ -111,7 +144,9 @@ impl Source {
     }
 }
 
-struct Fleet(HashMap<AssistantInstanceRef, Arc<Source>>);
+type Sources = HashMap<AssistantInstanceRef, Arc<Source>>;
+
+struct Fleet(Sources);
 
 pub(crate) fn install(
     host: &SessionHost,
@@ -122,6 +157,18 @@ pub(crate) fn install(
     catalog: &Arc<PersonalUiaCatalog>,
     instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>, PathBuf)>,
 ) -> Result<(), HostError> {
+    let sources = sources(home, remote, pinned, profile, catalog, instances)?;
+    host.install_persistent_uia_learning(Arc::new(Fleet(sources)))
+}
+
+fn sources(
+    home: &Path,
+    remote: &Path,
+    pinned: &File,
+    profile: &str,
+    catalog: &Arc<PersonalUiaCatalog>,
+    instances: impl Iterator<Item = (AssistantInstanceRef, Arc<File>, PathBuf)>,
+) -> Result<Sources, HostError> {
     let mut sources = HashMap::new();
     let identity = identity(pinned)?;
     for (instance, directory, path) in instances {
@@ -140,7 +187,7 @@ pub(crate) fn install(
             return Err(HostError::Revoked);
         }
     }
-    host.install_persistent_uia_learning(Arc::new(Fleet(sources)))
+    Ok(sources)
 }
 
 struct Witness {
@@ -197,7 +244,10 @@ impl AssistantLearningProvider for Fleet {
         source.current(record)?;
         require_delegate_owner(&source.remote, admission.member())?;
         let (snapshot, state) = store::peek_learning(&source.directory, record)?;
-        if !attached() || state.paused {
+        if !attached()
+            || state.paused
+            || !may_remember(&source.directory, &record.canonical_session)
+        {
             return Err(HostError::Revoked);
         }
         let (base, _) = installed_profile_base(&source.home, &source.profile, record)?;

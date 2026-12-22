@@ -1,9 +1,9 @@
 //! Receipt adapter for an explicit, exact owner preference. Ordinary text
 //! never opens storage, marks a field dirty or causes a second model turn.
 
+use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::AssistantOwnerWorkReference;
 use harw_session_host::AssistantAdmission;
-use harw_types::ItemId;
 
 use super::*;
 
@@ -16,6 +16,24 @@ pub(super) struct Queued {
     pub source: AssistantOwnerWorkReference,
     pub policy: ContentDigest,
     pub revision: u64,
+    /// Nothing classifies a waiting message, so this stays unspecified.
+    #[serde(default, skip_serializing_if = "unspecified")]
+    pub sensitivity: Sensitivity,
+    /// The end of the policy it waits for. None means no known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<Timestamp>,
+}
+
+fn unspecified(sensitivity: &Sensitivity) -> bool {
+    *sensitivity == Sensitivity::Unspecified
+}
+
+impl Queued {
+    /// An expired row is kept until the next change, but it is neither offered
+    /// nor approved and blocks nothing.
+    pub(super) fn expired(&self, now: Timestamp) -> bool {
+        self.valid_until.is_some_and(|until| until <= now)
+    }
 }
 
 pub(crate) struct Signal {
@@ -146,6 +164,8 @@ impl Signal {
                 return Ok(false);
             }
             let mut next = ctx.state.clone();
+            let now = Timestamp::now();
+            next.pending.retain(|row| !row.expired(now));
             if next.pending.len() >= MAX_PENDING {
                 // Coverage is explicitly incomplete. Do not advance the
                 // cursor when the original receipt must be replayed manually.
@@ -156,6 +176,9 @@ impl Signal {
                     source: source.clone(),
                     policy: policy.code,
                     revision: ctx.snapshot.revision,
+                    sensitivity: Sensitivity::default(),
+                    valid_until: (policy.expires_at != Timestamp::MAX)
+                        .then_some(policy.expires_at),
                 });
             }
             if next != ctx.state {
@@ -202,6 +225,9 @@ impl Context<'_> {
             .iter()
             .find(|policy| policy.slot == slot && policy.code == queued.policy)
             .ok_or(HostError::Revoked)?;
+        if !reject && queued.expired(Timestamp::now()) {
+            return Err(HostError::Revoked);
+        }
         if policy.mode == Mode::Automatic && self.snapshot.revision != queued.revision && !reject {
             return Err(HostError::Revoked);
         }

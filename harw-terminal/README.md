@@ -35,7 +35,7 @@ An active launcher unit is not proof of readiness: the launcher keeps listening 
 
 ## Terminal links and recovery
 
-Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path over the authenticated node transport. The upgrade offers `harw.terminal.v2, harw.terminal.v1`. The gateway also accepts `harw.terminal.v3`, which this client offer does not include yet. Match the Hello feature to the selected subprotocol. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
+Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path over the authenticated node transport. The upgrade offers `harw.terminal.v3, harw.terminal.v2, harw.terminal.v1`. An older gateway selects v2 or v1. The client then refuses a chosen start folder before it sends anything, and ordinary terminals open as before. Match the Hello feature to the selected subprotocol. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
 
 | Selected subprotocol | Hello feature | Input and resizing |
 |---|---|---|

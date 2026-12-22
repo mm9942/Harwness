@@ -2,6 +2,8 @@
 //! explicit, bounded directives. Work evaluation uses a separate owner action.
 mod access;
 pub(crate) use access::review_access;
+mod conversation;
+pub(crate) use conversation::{may_remember, require_remembered};
 mod event;
 mod ingest;
 mod model;
@@ -16,6 +18,7 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
+use harw_config::UiLanguage;
 use harw_runtime::{
     personal_persona::{
         PersonalPersonaOverrides, PersonalPersonaProjection, PreferenceField, PreferenceScope,
@@ -28,12 +31,13 @@ use harw_session_host::{
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantState,
 };
-use harw_types::ContentDigest;
+use harw_tui::i18n::tr_for;
+use harw_types::{ContentDigest, ItemId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{Snapshot, Target, installed_persona_base, store};
+use super::{Snapshot, Target, installed_persona_base, language, store};
 pub(super) use event::validate_all;
 pub(crate) use ingest::Signal;
 pub(super) use state::State;
@@ -235,6 +239,20 @@ enum Action {
     Revoke(SlotControl),
     /// Remove the selected learned values from current and restorable projections.
     Forget(SlotControl),
+    /// Choose whether the canonical conversation may be learned from and summarised.
+    /// Excluding it discards its pending messages and its stored summary.
+    Conversation {
+        #[arg(long, value_enum)]
+        memory: ConversationMemory,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ConversationMemory {
+    On,
+    Off,
 }
 
 #[derive(Debug, Args)]
@@ -325,6 +343,7 @@ impl Context<'_> {
         let mut fields = self.snapshot.fields.clone();
         let mut send = None;
         let mut route = None;
+        let mut remember = None;
         let (operation, confirmation) = match action {
             Action::Configure {
                 slot,
@@ -445,6 +464,17 @@ impl Context<'_> {
                 fields = next.forget(&self.snapshot, args.slot);
                 ("forget", &args.confirm)
             }
+            Action::Conversation { memory, confirm } => {
+                let included = *memory == ConversationMemory::On;
+                remember = Some(included);
+                // The names differ, so no confirmation fits the other direction.
+                if included {
+                    ("include-conversation", confirm)
+                } else {
+                    next.exclude_conversation();
+                    ("exclude-conversation", confirm)
+                }
+            }
             _ => return Err(HostError::Revoked),
         };
         let token = self.token(&(operation, &next, fields.preferences()))?;
@@ -452,7 +482,18 @@ impl Context<'_> {
             revision: self.snapshot.revision + u64::from(fields != self.snapshot.fields),
             fields,
         };
-        let changed = next != self.state;
+        let path = self.target.instance_dir();
+        let conversation = conversation::Conversation {
+            directory: self.directory,
+            path: &path,
+            record: self.record,
+            language: language(self.home),
+        };
+        let changed = match remember {
+            Some(remember) => conversation.changes(&self.state, remember)?,
+            None => next != self.state,
+        };
+        let discards = self.state.pending.len() - next.pending.len();
         let mut apply = || -> Result<Value, HostError> {
             let state = match confirmation.as_deref() {
                 Some(used) if used != token.to_string() => return Err(HostError::Revoked),
@@ -466,7 +507,16 @@ impl Context<'_> {
                         getrandom::fill(&mut random).map_err(|_| HostError::Revoked)?;
                         policy.code = ContentDigest::of(&random);
                     }
-                    self.write(next.clone(), proposed.fields.clone(), token)?;
+                    match remember {
+                        Some(remember) => conversation.commit(
+                            remember,
+                            &self.snapshot,
+                            next.clone(),
+                            token,
+                            &|| true,
+                        )?,
+                        None => self.write(next.clone(), proposed.fields.clone(), token)?,
+                    };
                     "stored"
                 }
                 Some(_) => "unchanged",
@@ -481,13 +531,18 @@ impl Context<'_> {
             } else {
                 None
             };
-            Ok(json!({
+            let mut report = json!({
                 "state":state, "action":operation, "instance":self.record.instance.instance_id,
                 "previous":self.state.status(&self.snapshot), "proposed":next.status(&proposed),
                 "persona_revision":if confirmation.is_some() { proposed.revision } else { self.snapshot.revision },
                 "processor_route":route, "directive":directive,
                 "confirmation":confirmation.is_none().then_some(token),
-            }))
+            });
+            if let Some(remember) = remember {
+                report["remember"] = json!(remember);
+                report["discards"] = json!(discards);
+            }
+            Ok(report)
         };
         match &send {
             Some(send) => self.target.with_current_recall_grant(send, apply),
@@ -541,6 +596,8 @@ pub(crate) fn run(
             Action::Status => Ok(json!({
                 "instance":record.instance.instance_id, "persona_revision":ctx.snapshot.revision,
                 "learning":ctx.state.status(&ctx.snapshot), "checks":ctx.state.checks,
+                // Null means unreadable, which counts as not remembered.
+                "remember":conversation::remembered(directory, &record.canonical_session).ok(),
             })),
             Action::Resolve { scope, once } => {
                 if once.is_some_and(|value| value.field() != PreferenceField::CommunicationStyle) {

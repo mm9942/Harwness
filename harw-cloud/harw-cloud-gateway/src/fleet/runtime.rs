@@ -7,8 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use harw_node_transport::{NodeBody, OwnerProcessChannelBinding, node_key_fingerprint};
+use harw_node_transport::{NodeBody, NodeIdentity, OwnerProcessChannelBinding, node_key_fingerprint};
 use harw_onion::AcceptedOnionIngress;
+// Fleet has its own probe path, which is a different route.
+use harw_protocol::onion_rollover::{
+    CandidateChallenge, CandidateResponse, HUB_ADDRESS_PATH, HubAddressReply, HubAddressRequest,
+    MAX_ROLLOVER_STATE, PROBE_PATH as ADDRESS_PROBE_PATH,
+};
 use http::{Request, Response};
 use http_body_util::BodyExt;
 use serde::Serialize;
@@ -231,6 +236,9 @@ impl FleetRuntime {
         if path != PROBE_PATH && !self.trust.role_is_current() {
             return refusal();
         }
+        if !answers(&path, self.serves_address(&ingress).await) {
+            return refusal();
+        }
         #[cfg(feature = "hub-fleet-compile")]
         if matches!(
             path.as_str(),
@@ -315,6 +323,43 @@ impl FleetRuntime {
                 self.from_worker(&path, request.into_body(), ingress.clone(), peer)
                     .await
             }
+            HUB_ADDRESS_PATH => {
+                let Some(peer) = self
+                    .authenticate_service(&ingress, Role::HubCandidate, false)
+                    .await
+                else {
+                    return refusal();
+                };
+                match decode::<HubAddressRequest, _>(request.into_body(), MAX_ROLLOVER_STATE).await
+                {
+                    Ok(request) => {
+                        // The body may arrive slowly. Check the Hub again.
+                        let current = self
+                            .authenticate_service(&ingress, Role::HubCandidate, false)
+                            .await;
+                        if current.as_ref() != Some(&peer) {
+                            return refusal();
+                        }
+                        reply(self.change_address(&peer, request).await)
+                    }
+                    Err(error) => reply::<()>(Err(error)),
+                }
+            }
+            ADDRESS_PROBE_PATH => {
+                if !matches!(self.authority, Authority::Hub { .. }) {
+                    return refusal();
+                }
+                let Some((role, peer)) = self.authenticate_address_peer(&ingress).await else {
+                    return refusal();
+                };
+                match decode(request.into_body(), MAX_ROLLOVER_STATE).await {
+                    Ok(challenge) => reply(
+                        self.answer_address_probe(ingress.clone(), role, peer, challenge)
+                            .await,
+                    ),
+                    Err(error) => reply::<()>(Err(error)),
+                }
+            }
             _ => return refusal(),
         };
         if ingress.live() && (path == PROBE_PATH || self.trust.role_is_current()) {
@@ -322,6 +367,74 @@ impl FleetRuntime {
         } else {
             refusal()
         }
+    }
+
+    /// Ask trust about the accepted publication. The answer can wait for a
+    /// lock, and a failed check does not serve.
+    async fn serves_address(&self, ingress: &Ingress) -> bool {
+        let trust = self.trust.clone();
+        let ingress = ingress.clone();
+        let local = self.local().clone();
+        tokio::task::spawn_blocking(move || {
+            let publication = ingress.onion.publication();
+            trust.serves_address(
+                &local,
+                publication.locator_generation(),
+                publication.locator(),
+            )
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Every enrolled service can check the reachability of a new address.
+    async fn authenticate_address_peer(&self, ingress: &Ingress) -> Option<(Role, PeerBinding)> {
+        for role in [Role::Worker, Role::HubCandidate] {
+            if let Some(peer) = self.authenticate_service(ingress, role, false).await {
+                return Some((role, peer));
+            }
+        }
+        None
+    }
+
+    /// Generation and locator come from the accepted publication, never from
+    /// the request.
+    async fn answer_address_probe(
+        &self,
+        ingress: Ingress,
+        role: Role,
+        peer: PeerBinding,
+        challenge: CandidateChallenge,
+    ) -> Result<CandidateResponse> {
+        let trust = self.trust.clone();
+        tokio::task::spawn_blocking(move || -> Result<CandidateResponse> {
+            ingress.require_peer(trust.as_ref(), role, &peer)?;
+            let publication = ingress.onion.publication();
+            trust.address_probe(
+                &peer,
+                challenge,
+                publication.locator_generation(),
+                publication.locator(),
+            )
+        })
+        .await
+        .map_err(|_| FleetError::Unavailable)?
+    }
+
+    /// The step may already be durable when its answer is unusable, so that is
+    /// never reported as a denial.
+    async fn change_address(
+        &self,
+        peer: &PeerBinding,
+        request: HubAddressRequest,
+    ) -> Result<HubAddressReply> {
+        request.validate().map_err(|_| FleetError::Invalid)?;
+        let reply = self
+            .trust
+            .address_change(peer, request, &self.dialer)
+            .await?;
+        reply.validate().map_err(|_| FleetError::Unavailable)?;
+        Ok(reply)
     }
 
     async fn authenticate_service(
@@ -1254,17 +1367,37 @@ impl FleetRuntime {
         path: &'static str,
         input: &I,
     ) -> Result<O> {
-        let (trust, binding) = (self.trust.clone(), target.clone());
-        let remote = tokio::task::spawn_blocking(move || trust.service_identity(&binding, role))
-            .await
-            .map_err(|_| FleetError::Unavailable)?
-            .ok_or(FleetError::Denied)?;
+        let (remote, endpoint) = self.dial_target(target, role).await?;
         self.dialer
-            .call_while(target, &remote, path, input, || {
+            .call_while(&endpoint, &remote, path, input, || {
                 self.trust.role_is_current()
                     && self.trust.service_identity(target, role).as_ref() == Some(&remote)
             })
             .await
+    }
+
+    /// The pinned identity of a peer and the address to dial it at. Only the
+    /// Onion locator may differ from the paired binding.
+    async fn dial_target(
+        &self,
+        target: &PeerBinding,
+        role: Role,
+    ) -> Result<(NodeIdentity, PeerBinding)> {
+        let (trust, binding) = (self.trust.clone(), target.clone());
+        tokio::task::spawn_blocking(move || -> Result<(NodeIdentity, PeerBinding)> {
+            let remote = trust
+                .service_identity(&binding, role)
+                .ok_or(FleetError::Denied)?;
+            let endpoint = trust
+                .dial_endpoint(&binding)
+                .ok_or(FleetError::Unavailable)?;
+            if endpoint.node != binding.node || endpoint.fingerprint != binding.fingerprint {
+                return Err(FleetError::Denied);
+            }
+            Ok((remote, endpoint))
+        })
+        .await
+        .map_err(|_| FleetError::Unavailable)?
     }
 
     fn observe(&self, peer: &PeerBinding) {
@@ -1273,6 +1406,12 @@ impl FleetRuntime {
             contact.insert(peer.clone(), Instant::now());
         }
     }
+}
+
+/// A publication that does not serve answers only the reachability probe of an
+/// address change. Fleet's own probe is ordinary work here.
+fn answers(path: &str, serves: bool) -> bool {
+    serves || path == ADDRESS_PROBE_PATH
 }
 
 fn current_candidate_service(
@@ -1370,3 +1509,7 @@ fn nonce() -> Result<Digest> {
         .map_err(|_| FleetError::Unavailable)?;
     Ok(nonce)
 }
+
+#[cfg(all(test, feature = "hub-fleet-protected-service"))]
+#[path = "runtime_tests.rs"]
+mod tests;

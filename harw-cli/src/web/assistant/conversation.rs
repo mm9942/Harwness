@@ -233,7 +233,9 @@ impl Chat {
         if older.is_some() || !page.parts.is_empty() {
             self.page = Some(page);
         }
-        Ok(json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|row| &row.token)}))
+        Ok(
+            json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|row| &row.token)}),
+        )
     }
 
     /// Replay only the cursor chain already traversed by this browser. A
@@ -370,7 +372,13 @@ impl Chat {
         self.receipt = Some(intent.receipt_handle());
         self.pending = true;
         match chat.submit_prepared(intent).await {
-            Ok(AssistantSubmitOutcome::Completed { .. }) => {
+            Ok(AssistantSubmitOutcome::Completed {
+                assistant_message, ..
+            }) => {
+                if let Some(follow) = &follow {
+                    let saved = LiveEnd::Saved { assistant_message };
+                    follow.change(|reading| reading.conclude(saved));
+                }
                 self.complete()?;
                 Ok(json!({"delivery":"completed"}))
             }
@@ -446,19 +454,29 @@ impl Chat {
         self.pending = true;
         // A stop goes through the live view, which answers it.
         let stop = AssistantSubmitStop::new();
+        let conclude = |end| follow.change(|reading| reading.conclude(end));
         let ended = match chat.submit_prepared(intent, &stop).await {
-            Ok(AssistantSubmitV2Outcome::Completed { .. }) => {
+            Ok(AssistantSubmitV2Outcome::Completed {
+                assistant_message, ..
+            }) => {
+                conclude(LiveEnd::Saved { assistant_message });
                 self.complete()?;
                 return Ok(json!({"delivery":"completed"}));
             }
             Ok(AssistantSubmitV2Outcome::RefreshRequired) => return Err(self.uncertain()),
-            Ok(AssistantSubmitV2Outcome::Stopped { .. }) => "stopped",
+            Ok(AssistantSubmitV2Outcome::Stopped { .. }) => {
+                conclude(LiveEnd::Stopped);
+                "stopped"
+            }
             Ok(AssistantSubmitV2Outcome::Withdrawn) => "withdrawn_message",
             Ok(AssistantSubmitV2Outcome::QueueFull) => "queue_full",
             Ok(
                 AssistantSubmitV2Outcome::AttachmentRefused { .. }
                 | AssistantSubmitV2Outcome::Failed { .. },
-            ) => "failed",
+            ) => {
+                conclude(LiveEnd::Failed);
+                "failed"
+            }
             Err(error) => {
                 self.complete()?;
                 self.receipt = None;
@@ -650,7 +668,8 @@ struct Reading {
     serial: u64,
     /// Rises whenever the saved history has news.
     reload: u64,
-    /// Newest message of the page beside the view, if one was loaded.
+    /// Newest message of the page beside the view, if one was loaded, or the
+    /// newest one a frame has reported since.
     known: Option<harw_types::ItemId>,
     asked: Instant,
     checked: Instant,
@@ -674,7 +693,15 @@ impl Reading {
 
     fn adopt(&mut self, events: &[AssistantLiveEvent]) {
         for event in events {
+            // The outcome of the own send may have told this end already.
+            let ended = self.reply.end().is_some() && self.reply.turn() == event.frame.turn();
             self.reply.apply(&event.frame);
+            if let AssistantLiveFrame::Committed {
+                assistant_message, ..
+            } = &event.frame
+            {
+                self.known = Some(assistant_message.clone());
+            }
             match &event.frame {
                 AssistantLiveFrame::Snapshot { head: Some(head) }
                     if self.known.as_ref().is_some_and(|known| known != head) =>
@@ -691,11 +718,31 @@ impl Reading {
                         own.started = true;
                     }
                 }
-                AssistantLiveFrame::Committed { .. } | AssistantLiveFrame::Ended { .. } => {
+                AssistantLiveFrame::Committed { .. } | AssistantLiveFrame::Ended { .. }
+                    if !ended =>
+                {
                     self.reload += 1;
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Ends the shown reply with the certain outcome of the own send, which
+    /// usually arrives before the frame. Without this the page would show a
+    /// saved reply a second time as unfinished text. The first conversation
+    /// version names no message, so there any own reply counts, unless the
+    /// frame of this pair was read before.
+    fn conclude(&mut self, end: LiveEnd) {
+        let known = matches!(&end, LiveEnd::Saved { assistant_message }
+            if self.known.as_ref() == Some(assistant_message));
+        let own = self.reply.request_id().is_some_and(|id| {
+            let own = self.own.as_ref();
+            own.is_none_or(|own| own.request.as_str() == id)
+        });
+        if own && !known && self.reply.running() {
+            self.reply.conclude(end);
+            self.reload += 1;
         }
     }
 
@@ -1468,10 +1515,7 @@ mod tests {
                 csrf: "x".into(),
                 ..viewer()
             },
-            Viewer {
-                uid: 0,
-                ..viewer()
-            },
+            Viewer { uid: 0, ..viewer() },
         ] {
             assert!(matches!(
                 check(&scope(), &wrong, &selected, "view"),
@@ -1553,6 +1597,58 @@ mod tests {
             request_id: None,
         }]));
         assert_eq!(reading.stop("2").err(), Some("not_running"));
+    }
+
+    #[test]
+    fn a_known_outcome_ends_the_own_reply_before_its_frame() {
+        let started = |turn, id: &str| AssistantLiveFrame::Started {
+            turn,
+            request_id: Some(id.into()),
+        };
+        let delta = |offset, text: &str| AssistantLiveFrame::Delta {
+            turn: FIRST,
+            offset,
+            text: text.into(),
+        };
+        let committed = || AssistantLiveFrame::Committed {
+            turn: FIRST,
+            user_message: harw_types::ItemId::from_str("question"),
+            assistant_message: harw_types::ItemId::from_str("answer"),
+        };
+        let saved = || LiveEnd::Saved {
+            assistant_message: harw_types::ItemId::from_str("answer"),
+        };
+        let mut reading = Reading::new(None);
+        reading.own = Some(own(false));
+        reading.adopt(&frames(vec![
+            started(FIRST, "secret-request"),
+            delta(0, "Half"),
+        ]));
+        reading.conclude(saved());
+        reading.adopt(&frames(vec![delta(4, " more"), committed()]));
+        let state = reading.json("view", 1);
+        assert_eq!(state["turn"]["state"], json!("saved"));
+        assert_eq!(state["turn"]["saved"], json!("answer"));
+        assert_eq!(state["turn"]["text"], json!("Half"));
+        // The late frame tells the page nothing new.
+        assert_eq!(state["reload"], json!(1));
+
+        // Another own message is not ended by this outcome.
+        let mut other = Reading::new(None);
+        other.own = Some(own(false));
+        other.adopt(&frames(vec![started(FIRST, "other-request")]));
+        other.conclude(LiveEnd::Stopped);
+        assert_eq!(other.json("view", 1)["turn"]["state"], json!("writing"));
+
+        // Without a name, a pair whose frame was read ends no later reply.
+        let mut first = Reading::new(None);
+        first.adopt(&frames(vec![
+            started(FIRST, "first-version"),
+            committed(),
+            started(FIRST.saturating_add(1), "next"),
+        ]));
+        first.conclude(saved());
+        assert_eq!(first.json("view", 1)["turn"]["state"], json!("writing"));
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub enum MobileTerminalError {
     Storage,
     #[error("Terminal outcome is unknown. Refresh the original source and check the receipt")]
     Unknown,
+    #[error("The start folder is missing or not allowed. Nothing was started")]
+    DirectoryUnavailable,
+    #[error("The terminal service on the host needs an update. Nothing was started")]
+    UpdateRequired,
 }
 
 impl From<ConnectFailure> for MobileTerminalError {
@@ -128,6 +132,8 @@ fn refusal(code: TerminalRefusal) -> MobileTerminalError {
         TerminalRefusal::Unavailable => E::Unavailable,
         TerminalRefusal::Busy | TerminalRefusal::Backpressure => E::Busy,
         TerminalRefusal::Stale | TerminalRefusal::NotFound => E::Stale,
+        TerminalRefusal::DirectoryUnavailable => E::DirectoryUnavailable,
+        TerminalRefusal::UpdateRequired => E::UpdateRequired,
         _ => E::Invalid,
     }
 }
@@ -147,6 +153,10 @@ pub struct MobileTerminalReceipt {
     pub account: String,
     pub rows: u16,
     pub cols: u16,
+    /// The chosen start folder. Absent in old records and for an ordinary open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub start_directory: Option<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, uniffi::Enum)]
@@ -176,9 +186,18 @@ pub struct MobileTerminalStatus {
     pub output_end: u64,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    /// Known only from this phone's own receipt. None means unknown, not the
+    /// home folder.
+    #[uniffi(default = None)]
+    pub start_directory: Option<String>,
 }
 
-fn status(node_id: &str, account: &str, snapshot: &TerminalSnapshot) -> MobileTerminalStatus {
+fn status(
+    node_id: &str,
+    account: &str,
+    snapshot: &TerminalSnapshot,
+    start_directory: Option<&str>,
+) -> MobileTerminalStatus {
     let size = snapshot.size();
     MobileTerminalStatus {
         request_id: snapshot.open_request_id().into(),
@@ -203,7 +222,21 @@ fn status(node_id: &str, account: &str, snapshot: &TerminalSnapshot) -> MobileTe
         output_end: snapshot.output_end(),
         exit_code: snapshot.exit_code(),
         signal: snapshot.signal(),
+        start_directory: start_directory.map(str::to_owned),
     }
+}
+
+/// The start folder this phone saved for exactly this opened terminal.
+fn saved_directory(
+    saved: &[MobileTerminalReceipt],
+    request_id: &str,
+    profile: &str,
+) -> Option<String> {
+    saved
+        .iter()
+        .find(|receipt| receipt.request_id == request_id && receipt.profile == profile)?
+        .start_directory
+        .clone()
 }
 
 fn dimensions(rows: u16, cols: u16) -> Result<TerminalSize> {
@@ -470,14 +503,19 @@ impl MobileTerminalSource {
                 })
                 .await??;
             source.require_live()?;
+            // A storage error must not hide the sessions. Their folders are then unknown.
+            let saved = source.receipts.list().unwrap_or_default();
             let choices = sessions
                 .into_iter()
                 .filter_map(|snapshot| {
                     let account = source.account(&connection, snapshot.profile())?.to_owned();
+                    let start_directory =
+                        saved_directory(&saved, snapshot.open_request_id(), snapshot.profile());
                     Some(Arc::new(MobileTerminalChoice {
                         source: source.clone(),
                         account,
                         snapshot,
+                        start_directory,
                     }))
                 })
                 .collect();
@@ -485,6 +523,7 @@ impl MobileTerminalSource {
                 source,
                 profiles,
                 choices,
+                supports_directory: connection.supports_directory(),
             }))
         })
         .await
@@ -505,6 +544,7 @@ pub struct MobileTerminalDirectory {
     source: Arc<MobileTerminalSource>,
     profiles: Vec<MobileTerminalProfile>,
     choices: Vec<Arc<MobileTerminalChoice>>,
+    supports_directory: bool,
 }
 
 #[uniffi::export]
@@ -515,6 +555,10 @@ impl MobileTerminalDirectory {
     pub fn choices(&self) -> Vec<Arc<MobileTerminalChoice>> {
         self.choices.clone()
     }
+    /// Whether this host can start a terminal in a chosen folder.
+    pub fn supports_directory(&self) -> bool {
+        self.supports_directory
+    }
 
     pub fn prepare_open(
         &self,
@@ -522,16 +566,46 @@ impl MobileTerminalDirectory {
         rows: u16,
         cols: u16,
     ) -> Result<Arc<MobileTerminalOpen>> {
+        self.prepare(&profile_id, rows, cols, None)
+    }
+
+    /// Like `prepare_open`, but starts in this absolute folder on the host.
+    /// An older host gives `UpdateRequired`. The folder is never dropped.
+    pub fn prepare_open_in(
+        &self,
+        profile_id: String,
+        rows: u16,
+        cols: u16,
+        directory: String,
+    ) -> Result<Arc<MobileTerminalOpen>> {
+        self.prepare(&profile_id, rows, cols, Some(directory))
+    }
+}
+
+impl MobileTerminalDirectory {
+    fn prepare(
+        &self,
+        profile_id: &str,
+        rows: u16,
+        cols: u16,
+        start_directory: Option<String>,
+    ) -> Result<Arc<MobileTerminalOpen>> {
         self.source.require_live()?;
+        if start_directory.is_some() && !self.supports_directory {
+            return Err(MobileTerminalError::UpdateRequired);
+        }
         let profile = self
             .profiles
             .iter()
             .find(|profile| profile.id == profile_id)
             .ok_or(MobileTerminalError::ProfileChanged)?;
-        let intent = self
+        let mut intent = self
             .source
             .client
             .prepare_open(&profile.id, dimensions(rows, cols)?)?;
+        if let Some(directory) = &start_directory {
+            intent = intent.with_directory(directory)?;
+        }
         let receipt = MobileTerminalReceipt {
             request_id: intent.request_id().into(),
             node_id: self.source.client.node_id().into(),
@@ -539,6 +613,7 @@ impl MobileTerminalDirectory {
             account: profile.account.clone(),
             rows,
             cols,
+            start_directory,
         };
         Ok(Arc::new(MobileTerminalOpen {
             source: self.source.clone(),
@@ -580,6 +655,10 @@ impl MobileTerminalOpen {
             let slot = source.reserve_window()?;
             let mut connection = source.connected().await?;
             source.require_account(&connection, &plan.receipt.profile, &plan.receipt.account)?;
+            // This fresh connection can reach an older host than the directory did.
+            if plan.receipt.start_directory.is_some() && !connection.supports_directory() {
+                return Err(MobileTerminalError::UpdateRequired);
+            }
             source.require_live()?;
             source
                 .receipts
@@ -604,11 +683,17 @@ impl MobileTerminalOpen {
             {
                 return Err(MobileTerminalError::Unknown);
             }
-            let observed = status(source.client.node_id(), &plan.receipt.account, &snapshot);
+            let observed = status(
+                source.client.node_id(),
+                &plan.receipt.account,
+                &snapshot,
+                plan.receipt.start_directory.as_deref(),
+            );
             let window = if attached {
                 Some(MobileTerminalWindow::spawn(
                     source.clone(),
                     connection,
+                    snapshot.terminal().clone(),
                     observed.clone(),
                     0,
                     slot,
@@ -630,12 +715,13 @@ pub struct MobileTerminalChoice {
     source: Arc<MobileTerminalSource>,
     snapshot: TerminalSnapshot,
     account: String,
+    start_directory: Option<String>,
 }
 
 #[uniffi::export]
 impl MobileTerminalChoice {
     pub fn observed(&self) -> MobileTerminalStatus {
-        status(self.source.client.node_id(), &self.account, &self.snapshot)
+        self.status_of(&self.snapshot)
     }
 
     pub async fn attach(self: Arc<Self>) -> Result<Arc<MobileTerminalWindow>> {
@@ -662,9 +748,15 @@ impl MobileTerminalChoice {
                 .map_err(|_| MobileTerminalError::Unknown)?;
             match event {
                 TerminalEvent::Attached(snapshot) if selected.same_terminal(&snapshot) => {
-                    let observed = status(source.client.node_id(), &selected.account, &snapshot);
-                    MobileTerminalWindow::spawn(source.clone(), connection, observed, offset, slot)
-                        .map_err(|_| MobileTerminalError::Unknown)
+                    MobileTerminalWindow::spawn(
+                        source.clone(),
+                        connection,
+                        snapshot.terminal().clone(),
+                        selected.status_of(&snapshot),
+                        offset,
+                        slot,
+                    )
+                    .map_err(|_| MobileTerminalError::Unknown)
                 }
                 TerminalEvent::Refused(code) => Err(refusal(code)),
                 _ => Err(MobileTerminalError::Unknown),
@@ -682,6 +774,15 @@ impl MobileTerminalChoice {
 }
 
 impl MobileTerminalChoice {
+    fn status_of(&self, snapshot: &TerminalSnapshot) -> MobileTerminalStatus {
+        status(
+            self.source.client.node_id(),
+            &self.account,
+            snapshot,
+            self.start_directory.as_deref(),
+        )
+    }
+
     fn same_terminal(&self, snapshot: &TerminalSnapshot) -> bool {
         snapshot.terminal().id() == self.snapshot.terminal().id()
             && snapshot.open_request_id() == self.snapshot.open_request_id()
@@ -713,11 +814,9 @@ impl MobileTerminalChoice {
                 .await??;
             source.require_live().map_err(|_| retired)?;
             match event {
-                TerminalEvent::Status(snapshot) if selected.same_terminal(&snapshot) => Ok(status(
-                    source.client.node_id(),
-                    &selected.account,
-                    &snapshot,
-                )),
+                TerminalEvent::Status(snapshot) if selected.same_terminal(&snapshot) => {
+                    Ok(selected.status_of(&snapshot))
+                }
                 TerminalEvent::Refused(code) => Err(refusal(code)),
                 _ => Err(MobileTerminalError::Unknown),
             }
@@ -729,6 +828,44 @@ impl MobileTerminalChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_folder_refusals_have_their_own_errors() {
+        assert_eq!(
+            refusal(TerminalRefusal::DirectoryUnavailable),
+            MobileTerminalError::DirectoryUnavailable
+        );
+        assert_eq!(
+            refusal(TerminalRefusal::UpdateRequired),
+            MobileTerminalError::UpdateRequired
+        );
+    }
+
+    #[test]
+    fn a_saved_folder_belongs_to_exactly_one_opened_terminal() {
+        let receipt = |id: &str, profile: &str, folder: Option<&str>| MobileTerminalReceipt {
+            request_id: id.into(),
+            node_id: "server".into(),
+            profile: profile.into(),
+            account: "nonroot".into(),
+            rows: 24,
+            cols: 80,
+            start_directory: folder.map(Into::into),
+        };
+        let saved = [
+            receipt("first", "ops", Some("/srv/first")),
+            receipt("second", "ops", Some("/srv/second")),
+            receipt("old", "ops", None),
+        ];
+        assert_eq!(
+            saved_directory(&saved, "second", "ops").as_deref(),
+            Some("/srv/second")
+        );
+        for (id, profile) in [("second", "other"), ("old", "ops"), ("foreign", "ops")] {
+            assert_eq!(saved_directory(&saved, id, profile), None);
+        }
+        assert_eq!(saved_directory(&[], "first", "ops"), None);
+    }
 
     #[test]
     fn remote_terminal_requires_an_existing_onion_owner() {

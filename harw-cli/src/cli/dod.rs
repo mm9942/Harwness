@@ -168,6 +168,11 @@ pub struct DodAssignmentTerms {
     /// Mit 0 ist kein Modellaufruf erlaubt (Standard).
     #[arg(long)]
     pub max_tokens: Option<u32>,
+    /// Modell für Sicherheitsbewertungen, unabhängig vom Chatmodell. Ohne Angabe bleibt alles
+    /// lokal und ohne Modell. Benötigt --max-tokens über 0. Die Vorschau zeigt Ziel und
+    /// gesendete Felder.
+    #[arg(long, value_name = "PROVIDER/MODELL")]
+    pub processor: Option<String>,
     /// Höchstzahl gleichzeitiger Läufe (Standard 1).
     #[arg(long)]
     pub concurrency: Option<u8>,
@@ -327,7 +332,8 @@ pub enum DodAssistantAction {
     },
     /// Zeigt einen bestätigten Vorfall ohne Rohtext des Sensors.
     Observe(DodOccurrence),
-    /// Verknüpft den Befund lokal mit dem verfügbaren Triage- und Schutzverlauf.
+    /// Verknüpft den Befund mit dem verfügbaren Triage- und Schutzverlauf. Mit einem gewählten
+    /// Modell für Sicherheitsbewertungen geht eine begrenzte Zusammenfassung an das angezeigte Ziel.
     Orient(DodOccurrence),
     /// Bereitet einen befristeten Vorschlag zur unabhängigen manuellen Prüfung vor.
     Recommend(DodOccurrence),
@@ -529,6 +535,13 @@ mod tests {
         assert!(
             DodAssignmentTerms {
                 max_runs: Some(24),
+                ..DodAssignmentTerms::default()
+            }
+            .requested()
+        );
+        assert!(
+            DodAssignmentTerms {
+                processor: Some("local/small".into()),
                 ..DodAssignmentTerms::default()
             }
             .requested()

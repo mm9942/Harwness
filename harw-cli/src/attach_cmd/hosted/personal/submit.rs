@@ -1,9 +1,7 @@
 //! A foreground send is attempted once. Only a verified completed pair
 //! yields an export. Recovery never prepares a new message or starts work.
 
-use std::{
-    fs::File, io::Write as _, num::NonZeroU64, os::fd::AsFd as _, path::Path, pin::pin,
-};
+use std::{fs::File, io::Write as _, num::NonZeroU64, os::fd::AsFd as _, path::Path, pin::pin};
 
 use harw_fsutil::{
     OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow,
@@ -135,7 +133,10 @@ enum Unsent {
 }
 
 enum Sent {
-    Completed { user: ItemId, assistant: ItemId },
+    Completed {
+        user: ItemId,
+        assistant: ItemId,
+    },
     Uncertain,
     Ended(Unsent),
     /// Refused before dispatch.
@@ -499,7 +500,7 @@ impl Chat {
                     file.write(&bytes)
                 });
                 self.completed = Some(receipt);
-                self.live.reply.clear();
+                self.live.forget_text();
                 self.clear_pending()?;
                 let exported = exported.map(|result| result.is_ok());
                 let mut report = match self.history(None, None, None).await {
@@ -547,8 +548,10 @@ impl Chat {
             }
             Sent::Ended(end) => {
                 self.clear_pending()?;
-                // The outcome of the send also answers the control.
-                self.live.reply.clear();
+                // The outcome of the send also answers the control. The next
+                // view starts after this end, which would otherwise reload
+                // the page and remove the status below.
+                self.live.forget_text();
                 self.live.notice = None;
                 let (state, status) = self.unsent_label(end);
                 match self.history(None, None, None).await {
@@ -579,10 +582,7 @@ impl Chat {
 
     fn unsent_label(&self, end: Unsent) -> (&'static str, &'static str) {
         match end {
-            Unsent::Stopped => (
-                "stopped",
-                notice_text(self.language, LiveNotice::Stopped),
-            ),
+            Unsent::Stopped => ("stopped", notice_text(self.language, LiveNotice::Stopped)),
             Unsent::Withdrawn => (
                 "withdrawn",
                 notice_text(self.language, LiveNotice::Withdrawn),

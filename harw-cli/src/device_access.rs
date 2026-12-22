@@ -13,8 +13,8 @@
 //!
 //! IDs, names, keys, digests and people never reach a log or the audit entry.
 
-// Mounted by the gateway, the admin page and the device command (plan 26,
-// OA-4 to OA-7). Until then only the permanent approvals are in use.
+// The gateway mounts the list and its worker. `LocalOwner` still waits for the
+// admin page and the device command (plan 26, OA-5 to OA-7).
 #![allow(dead_code)]
 
 mod assistant;
@@ -62,6 +62,7 @@ use ledger::{Book, Ledger, MAX_OPEN, Stored};
 use terms::{
     DAY, HOUR, end_at, end_of, key_code, owner_only, remaining, safe_label, wire_order,
 };
+use worker::Applied;
 
 pub(crate) use ledger::{Permanent, WorkerLock, take_worker_lock, worker_running};
 pub(crate) use terms::{
@@ -79,6 +80,12 @@ pub(crate) const CHANGED: &str = "the device access request has changed";
 /// An effect answers `Busy` with this text when only a gateway restart can
 /// complete it. The decision stays recorded and is completed at the next start.
 pub(crate) const RESTART_REQUIRED: &str = "a gateway restart is required";
+
+/// An effect answers `Denied` with this text when the node or key of a new
+/// device already belongs to a service of this gateway or to another peer. No
+/// later attempt can change that.
+pub(crate) const IDENTITY_TAKEN: &str =
+    "this node or key already belongs to a service or peer of the gateway";
 
 const REVIEW: &str = "harw.device-access.review/v1";
 const MAX_POLICY_BYTES: usize = 1024 * 1024;
@@ -136,6 +143,11 @@ pub(crate) trait DeviceEffect: Send + Sync {
     ) -> Result<(), HostError>;
     /// The public server profile that a new device imports.
     fn profile(&self) -> Result<String, HostError>;
+    /// Run `change`, which adds only the membership of `device`, as a change
+    /// of the gateway itself. False when it did not run or failed.
+    fn membership_change(&self, _device: &DeviceId, change: &mut dyn FnMut() -> bool) -> bool {
+        change()
+    }
 }
 
 /// Who is calling. Never derived from a value of the request.
@@ -522,7 +534,7 @@ impl Draft<'_> {
 
 /// The node ID and full key fingerprint of a new device. The ID is derived
 /// from the key, so no device can claim the ID of another one.
-fn enrolled_key(enrollment: &Enrollment) -> Result<[u8; 32], HostError> {
+pub(crate) fn enrolled_key(enrollment: &Enrollment) -> Result<[u8; 32], HostError> {
     let refused = || HostError::Denied("the device key does not match its node ID".into());
     enrollment.validate().map_err(|_| refused())?;
     let key = data_encoding::HEXLOWER
@@ -1430,6 +1442,59 @@ pub(crate) fn finish(
         }
         Ok(())
     })
+}
+
+/// Complete the approved roles and new devices before a starting gateway reads
+/// its policy. Every row keeps its recorded end, and one that cannot be
+/// completed stays for the worker without stopping the others.
+///
+/// The caller holds the worker lock and no policy guard.
+///
+/// # Errors
+/// The first error, without any identifier.
+pub(crate) fn apply_waiting(
+    home: &Path,
+    remote_dir: &Path,
+    effects: Arc<dyn DeviceEffect>,
+) -> Result<(), String> {
+    let waiting = take_applying(remote_dir).map_err(|error| error.to_string())?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let desk = Desk::open(home, remote_dir, Some(effects))?;
+    let mut result = Ok(());
+    for row in waiting {
+        let applied = desk.apply_waiting_row(&row.id);
+        if result.is_ok() {
+            result = applied.map_err(|error| error.to_string());
+        }
+    }
+    result
+}
+
+impl Desk {
+    fn apply_waiting_row(&self, id: &RequestId) -> Result<(), HostError> {
+        let book = self.ledger.load()?;
+        let stored = book.find(id).ok_or(HostError::NotFound)?;
+        let decision = stored.row.decision.as_ref().ok_or_else(changed)?;
+        let (Choice::Approve(approval), Some(end)) = (&decision.choice, decision.end) else {
+            return Err(changed());
+        };
+        // The worker closes a row whose end has passed.
+        if matches!(end, End::At(at) if at <= unix_now()) {
+            return Ok(());
+        }
+        let result = match self.apply_role_part(stored, approval, end)? {
+            Applied::Done => Ok(end),
+            Applied::Failed(code) => Err(code),
+            Applied::Later => return Ok(()),
+        };
+        finish(&self.remote_dir, id, result)?;
+        if let Some(closed) = self.ledger.load()?.find(id).filter(|row| !row.is_open()) {
+            self.record_outcome(closed);
+        }
+        Ok(())
+    }
 }
 
 fn set_failure(stored: &mut Stored, failure: Option<FailureCode>) {

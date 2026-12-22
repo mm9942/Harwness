@@ -4,7 +4,8 @@
 //! backpressure only: every ticket, grant and claim check stays with its
 //! launcher. Without a configured pool nothing here reads further, waits or
 //! creates a file. A scheduled check asks once and stays due, it never waits
-//! here.
+//! here. The policy of a single assistant can narrow its own work further. It
+//! is asked together with the pool, and a job starts only if both agree.
 
 use std::{
     collections::BTreeMap,
@@ -23,9 +24,12 @@ use harw_job_store::{
     },
 };
 use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope};
-use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
+use harw_session_host::{
+    HostError,
+    uia_catalog::{PersonalUiaRecord, PolicyScope},
+};
 use harw_session_store::{JobListQuery, JobStore};
-use harw_types::{ContentDigest, DeviceId, PermissionTier, WorkId};
+use harw_types::{ContentDigest, DeviceId, PermissionTier, SessionId, WorkId};
 use jiff::{Timestamp, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,8 +39,10 @@ use crate::{
     cli::GlobalArgs,
     job_worker::measured_tokens,
     output::Printer,
+    personal_uia_capabilities::workspace_fingerprint,
     personal_uia_cycle::require_local_writer,
     personal_uia_grant::{Target, active_device},
+    personal_uia_policy::{self, Bound, Decision, Demand, Refusal, Reservation, Usage, Want},
     personal_uia_provision::{
         INVALID_CONFIRMATION, STORAGE_ERROR, STORE, open_private, private_child,
     },
@@ -125,7 +131,7 @@ struct Quota {
 }
 
 /// Exact decimal dollars, never a float.
-fn micro_usd(value: &str) -> Result<u64, String> {
+pub(crate) fn micro_usd(value: &str) -> Result<u64, String> {
     let invalid = || "Gib einen Dollarbetrag mit höchstens sechs Nachkommastellen an.".to_owned();
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
@@ -418,6 +424,32 @@ impl Pool {
     }
 }
 
+/// What the pool fixes for the policy of one instance.
+pub(crate) struct PoolTerms {
+    pub(crate) zone: String,
+    /// Upper price per million tokens in micro dollars.
+    pub(crate) price: Option<u64>,
+    pub(crate) quota: Option<BudgetLimits>,
+}
+
+/// `None` without a pool of this owner. This creates and changes nothing.
+pub(crate) fn pool_terms(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+) -> Result<Option<PoolTerms>, String> {
+    let Some(store) = open(remote_dir)? else {
+        return Ok(None);
+    };
+    let policy = store
+        .policy(&owner_id(&instance.scope)?)
+        .map_err(|error| error.to_string())?;
+    Ok(policy.map(|policy| PoolTerms {
+        price: policy.max_cost_per_mtok_micro_usd,
+        quota: policy.quotas.get(instance.instance_id.as_str()).copied(),
+        zone: policy.zone,
+    }))
+}
+
 fn request(instance: &AssistantInstanceKey, job: &StoredJob) -> Result<BudgetRequest, String> {
     let prior = job.job.usage.tokens;
     let ceiling = job.job.budget.max_tokens.or_else(|| {
@@ -446,6 +478,19 @@ fn seconds(duration: Duration) -> u64 {
         .saturating_add(u64::from(duration.subsec_nanos() > 0))
 }
 
+/// The same request for the policy of the assistant. A job does not say how
+/// often it will call its model, and only its tokens can bound its cost.
+fn demand(request: &BudgetRequest) -> Demand {
+    let bound = |known: Option<u64>| known.map_or(Bound::Unknown, Bound::Known);
+    Demand {
+        model_calls: Bound::Unknown,
+        tokens: bound(request.tokens),
+        cost_micro_usd: Bound::Unknown,
+        wall_seconds: bound(request.wall_secs),
+        ..Demand::default()
+    }
+}
+
 /// Refuse a job which can never fit, before any ticket or process exists.
 /// This neither reserves nor waits.
 pub(crate) fn preflight(
@@ -453,87 +498,214 @@ pub(crate) fn preflight(
     instance: &AssistantInstanceKey,
     job: &StoredJob,
 ) -> Result<(), String> {
-    let Some(pool) = Pool::configured(remote_dir, instance)? else {
-        return Ok(());
+    let project = personal_uia_policy::job_project(job);
+    let scope = PolicyScope {
+        project: project.as_deref(),
+        session: None,
     };
-    pool.store
-        .check(&pool.owner, &request(instance, job)?)
-        .map_err(|error| error.to_string())
+    preflight_in(remote_dir, instance, job, scope)
+}
+
+/// As [`preflight`] for a caller which knows the project and session. A pause
+/// or a used up day is no refusal here, because [`admit_in`] waits for both.
+pub(crate) fn preflight_in(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+    job: &StoredJob,
+    scope: PolicyScope<'_>,
+) -> Result<(), String> {
+    let request = request(instance, job)?;
+    if let Some(pool) = Pool::configured(remote_dir, instance)? {
+        pool.store
+            .check(&pool.owner, &request)
+            .map_err(|error| error.to_string())?;
+    }
+    let policy = personal_uia_policy::Budget::open(remote_dir, instance)
+        .map_err(|error| error.to_string())?;
+    match policy.check(&demand(&request), Want::Work(scope)) {
+        Err(refusal) if !refusal.waits() => Err(refusal.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The reservation in the shared pool.
+struct PoolHold {
+    store: FsOwnerBudgetStore,
+    lease: BudgetLease,
+    _seat: BudgetSeat,
+}
+
+/// One attempt of a job in the durable record.
+struct AttemptRef {
+    work: WorkId,
+    attempt: u64,
+    prior_tokens: u64,
+}
+
+impl AttemptRef {
+    fn of(request: &BudgetRequest) -> Self {
+        Self {
+            work: request.work.clone(),
+            attempt: request.attempt,
+            prior_tokens: request.prior_tokens,
+        }
+    }
 }
 
 /// One granted reservation. Dropping it without [`Permit::settle`] keeps the
 /// charge until a later pass reconciles it with the durable job record.
 #[must_use]
 pub(crate) struct Permit {
-    store: FsOwnerBudgetStore,
-    lease: BudgetLease,
-    _seat: BudgetSeat,
+    pool: Option<PoolHold>,
+    policy: Option<Reservation>,
+    attempt: AttemptRef,
     started: Instant,
 }
 
 /// Wait for the shared budget before any profile lane and claim. `current`
 /// rechecks the launch before each attempt, and no pool lock is held during
-/// it or while waiting. `None` means that no pool is configured.
+/// it or while waiting. `None` means that no pool and no policy is configured.
 pub(crate) fn admit(
     remote_dir: &Path,
     instance: &AssistantInstanceKey,
     jobs: &JobStore,
     job: &StoredJob,
+    current: impl FnMut() -> Result<(), String>,
+) -> Result<Option<Permit>, String> {
+    let project = personal_uia_policy::job_project(job);
+    let scope = PolicyScope {
+        project: project.as_deref(),
+        session: None,
+    };
+    admit_in(remote_dir, instance, jobs, job, scope, current)
+}
+
+/// As [`admit`] for a caller which knows the project and session. A paused
+/// assistant or a used up day waits like a full pool. A mode or list which
+/// does not cover the job ends the wait.
+pub(crate) fn admit_in(
+    remote_dir: &Path,
+    instance: &AssistantInstanceKey,
+    jobs: &JobStore,
+    job: &StoredJob,
+    scope: PolicyScope<'_>,
     mut current: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Permit>, String> {
-    let Some(Pool { store, owner }) = Pool::configured(remote_dir, instance)? else {
+    let pool = Pool::configured(remote_dir, instance)?;
+    let policy = personal_uia_policy::Budget::open(remote_dir, instance)
+        .map_err(|error| error.to_string())?;
+    if pool.is_none() && !policy.has_policy() {
         return Ok(None);
-    };
+    }
     // The remaining wall time shrinks. Keep one request for the whole wait,
     // so an unchanged poll does not rewrite the ledger.
     let request = request(instance, job)?;
+    let demand = demand(&request);
+    let want = Want::Work(scope);
+    let entry = format!(
+        "job-{}-{}",
+        ContentDigest::of(request.work.as_str().as_bytes()),
+        request.attempt
+    );
     let start = Instant::now();
-    let seat = loop {
-        current()?;
-        if let Some(seat) = store
-            .seat(&request.work)
-            .map_err(|error| error.to_string())?
-        {
-            break seat;
-        }
-        if start.elapsed() >= SEAT_WAIT {
-            return Err("This Personal UIA job is already being started.".into());
-        }
+    let pool = match pool {
+        None => None,
+        Some(pool) => loop {
+            current()?;
+            if let Some(seat) = pool
+                .store
+                .seat(&request.work)
+                .map_err(|error| error.to_string())?
+            {
+                break Some((pool, seat));
+            }
+            if start.elapsed() >= SEAT_WAIT {
+                return Err("This Personal UIA job is already being started.".into());
+            }
+        },
     };
     let mut shown = None;
+    let mut held_back = None;
+    let mut policy_waits = |refusal: Refusal| -> Result<(), String> {
+        if !refusal.waits() {
+            return Err(refusal.to_string());
+        }
+        if held_back.replace(refusal) != Some(refusal) {
+            tracing::info!(?refusal, "Personal UIA job waits for the assistant policy");
+        }
+        Ok(())
+    };
     loop {
         if remaining_wall(job).is_zero() {
             return Err("The approved job budget elapsed before the owner budget was free.".into());
         }
         current()?;
-        match reconcile_abandoned(
-            remote_dir,
-            &instance.scope,
-            &store,
-            &owner,
-            Some(&seat),
-            jobs,
-        )
-        .and_then(|()| store.reserve(&owner, &seat, &request, Timestamp::now))
-        {
-            Ok(BudgetDecision::Granted(lease)) => {
-                return Ok(Some(Permit {
+        // Asking first keeps a held back job from taking a turn in the pool.
+        if let Err(refusal) = policy.check(&demand, want) {
+            policy_waits(refusal)?;
+            std::thread::sleep(POLL.min(remaining_wall(job)));
+            continue;
+        }
+        let lease = match &pool {
+            None => None,
+            Some((Pool { store, owner }, seat)) => {
+                match reconcile_abandoned(
+                    remote_dir,
+                    &instance.scope,
                     store,
-                    lease,
-                    _seat: seat,
-                    started: Instant::now(),
-                }));
-            }
-            Ok(BudgetDecision::Waiting(reason)) => {
-                if shown.replace(reason) != Some(reason) {
-                    tracing::info!(
-                        ?reason,
-                        "Personal UIA job waits for the shared owner budget"
-                    );
+                    owner,
+                    Some(seat),
+                    jobs,
+                )
+                .and_then(|()| store.reserve(owner, seat, &request, Timestamp::now))
+                {
+                    Ok(BudgetDecision::Granted(lease)) => Some(lease),
+                    Ok(BudgetDecision::Waiting(reason)) => {
+                        if shown.replace(reason) != Some(reason) {
+                            tracing::info!(
+                                ?reason,
+                                "Personal UIA job waits for the shared owner budget"
+                            );
+                        }
+                        None
+                    }
+                    Err(BudgetError::Store(StoreError::Contended { .. })) => None,
+                    Err(error) => return Err(error.to_string()),
                 }
             }
-            Err(BudgetError::Store(StoreError::Contended { .. })) => {}
-            Err(error) => return Err(error.to_string()),
+        };
+        if pool.is_none() || lease.is_some() {
+            let refused = match policy.reserve(&entry, &demand, want) {
+                Ok(Decision::Waiting(refusal)) => Ok(refusal),
+                Err(error) => Err(error.to_string()),
+                Ok(granted) => {
+                    let policy = match granted {
+                        Decision::Granted(reservation) => Some(reservation),
+                        Decision::Unmetered | Decision::Waiting(_) => None,
+                    };
+                    let pool = match (pool, lease) {
+                        (Some((pool, seat)), Some(lease)) => Some(PoolHold {
+                            store: pool.store,
+                            lease,
+                            _seat: seat,
+                        }),
+                        _ => None,
+                    };
+                    return Ok(Some(Permit {
+                        pool,
+                        policy,
+                        attempt: AttemptRef::of(&request),
+                        started: Instant::now(),
+                    }));
+                }
+            };
+            // Nothing started, so the pool gets its turn back.
+            if let (Some((pool, _)), Some(lease)) = (&pool, &lease) {
+                pool.store
+                    .reconcile(lease, BudgetEvidence::NeverStarted)
+                    .map_err(|error| error.to_string())?;
+            }
+            policy_waits(refused?)?;
         }
         std::thread::sleep(POLL.min(remaining_wall(job)));
     }
@@ -595,9 +767,14 @@ pub(crate) fn reserve_check(
     let answer = ask();
     match answer {
         Ok(Some((lease, seat))) => Ok(CheckBudget::Reserved(Box::new(Permit {
-            store,
-            lease,
-            _seat: seat,
+            attempt: AttemptRef::of(&request),
+            pool: Some(PoolHold {
+                store,
+                lease,
+                _seat: seat,
+            }),
+            // The scheduler asks the policy itself.
+            policy: None,
             started: Instant::now(),
         }))),
         Ok(None) => Ok(CheckBudget::Waiting),
@@ -620,8 +797,12 @@ impl Permit {
     /// Charge the finished attempt once and release the rest. Uncertain use
     /// keeps the whole reservation.
     pub(crate) fn settle(self, jobs: &JobStore) {
-        let Some(evidence) = judge(jobs, &self.lease, Some(self.started.elapsed())) else {
+        let elapsed = Some(self.started.elapsed());
+        let Some(evidence) = judge_attempt(jobs, &self.attempt, elapsed) else {
             tracing::warn!("Personal UIA job use is uncertain, its owner budget stays reserved");
+            if let Some(policy) = self.policy {
+                policy.settle(Usage::default());
+            }
             return;
         };
         self.close(evidence);
@@ -644,8 +825,20 @@ impl Permit {
     }
 
     fn close(self, evidence: BudgetEvidence) {
-        if let Err(error) = self.store.reconcile(&self.lease, evidence) {
+        if let Some(pool) = &self.pool
+            && let Err(error) = pool.store.reconcile(&pool.lease, evidence)
+        {
             tracing::warn!(%error, "could not settle the owner budget of a Personal UIA job");
+        }
+        match (self.policy, evidence) {
+            (None, _) => {}
+            (Some(policy), BudgetEvidence::NeverStarted) => policy.release(),
+            (Some(policy), BudgetEvidence::Ended(used)) => policy.settle(Usage {
+                tokens: used.tokens,
+                cost_micro_usd: used.cost_micro_usd,
+                wall_seconds: used.wall_secs,
+                ..Usage::default()
+            }),
         }
     }
 }
@@ -657,20 +850,28 @@ fn judge(
     lease: &BudgetLease,
     elapsed: Option<Duration>,
 ) -> Option<BudgetEvidence> {
-    let work = &lease.request.work;
+    judge_attempt(jobs, &AttemptRef::of(&lease.request), elapsed)
+}
+
+fn judge_attempt(
+    jobs: &JobStore,
+    attempt: &AttemptRef,
+    elapsed: Option<Duration>,
+) -> Option<BudgetEvidence> {
+    let work = &attempt.work;
     let row = jobs.get(work).ok()?;
     let unknown = MeasuredUse::default();
-    if row.lease_epoch < lease.request.attempt {
+    if row.lease_epoch < attempt.attempt {
         return Some(BudgetEvidence::NeverStarted);
     }
-    if row.lease_epoch > lease.request.attempt {
+    if row.lease_epoch > attempt.attempt {
         return Some(BudgetEvidence::Ended(unknown));
     }
     if row.job.state != JobState::Running {
         return Some(BudgetEvidence::Ended(MeasuredUse {
             // The record is cumulative. Earlier attempts are already charged.
             tokens: measured_tokens(jobs, work)
-                .and_then(|total| total.checked_sub(lease.request.prior_tokens)),
+                .and_then(|total| total.checked_sub(attempt.prior_tokens)),
             cost_micro_usd: None,
             wall_secs: elapsed.map(seconds),
         }));
@@ -785,6 +986,9 @@ fn reconcile_abandoned(
 pub(crate) struct WorkOwner {
     remote_dir: PathBuf,
     instance: AssistantInstanceKey,
+    /// `None` if this process cannot prove the project of the job.
+    project: Option<String>,
+    session: Option<SessionId>,
 }
 
 #[derive(Deserialize)]
@@ -795,25 +999,66 @@ struct RouteView {
 #[derive(Deserialize)]
 struct RouteWork {
     instance: AssistantInstanceKey,
+    #[serde(default)]
+    session: Option<SessionId>,
+    #[serde(default)]
+    workspace: Option<ContentDigest>,
+}
+
+/// A WorkDriver job does not record its root. The launcher and the worker run
+/// in it, and only the fingerprint approved with the job proves that.
+fn proven_project(profile_root: &Path, approved: ContentDigest) -> Option<String> {
+    let home = profile_root.parent()?.parent()?;
+    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    (workspace_fingerprint(home, &cwd).ok()? == approved)
+        .then(|| personal_uia_policy::project_id(&cwd))
 }
 
 impl WorkOwner {
-    /// `None` without any budget directory. The origin is not read then.
+    /// `None` without any budget directory and without a policy. The origin
+    /// is not read if this profile has no personal store either.
     pub(crate) fn from_route(profile_root: &Path, bytes: &[u8]) -> Result<Option<Self>, String> {
         let remote_dir = profile_root.join(STATE_DIR_NAME).join("remote");
-        if open(&remote_dir)?.is_none() {
+        let pool = open(&remote_dir)?.is_some();
+        let store = match remote_dir.join(STORE).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return Err(STORAGE_ERROR.into()),
+            Ok(_) => true,
+        };
+        if !pool && !store {
             return Ok(None);
         }
         let view: RouteView =
             serde_json::from_slice(bytes).map_err(|_| "Invalid WorkDriver personal origin.")?;
+        let RouteWork {
+            instance,
+            session,
+            workspace,
+        } = view.work;
+        if !pool
+            && !personal_uia_policy::Budget::open(&remote_dir, &instance)
+                .map_err(|error| error.to_string())?
+                .has_policy()
+        {
+            return Ok(None);
+        }
         Ok(Some(Self {
             remote_dir,
-            instance: view.work.instance,
+            instance,
+            project: workspace.and_then(|digest| proven_project(profile_root, digest)),
+            session,
         }))
     }
 
+    fn scope(&self) -> PolicyScope<'_> {
+        PolicyScope {
+            project: self.project.as_deref(),
+            session: self.session.as_ref(),
+        }
+    }
+
     pub(crate) fn preflight(&self, job: &StoredJob) -> Result<(), String> {
-        preflight(&self.remote_dir, &self.instance, job)
+        preflight_in(&self.remote_dir, &self.instance, job, self.scope())
     }
 
     pub(crate) fn admit(
@@ -822,7 +1067,8 @@ impl WorkOwner {
         job: &StoredJob,
         current: impl FnMut() -> Result<(), String>,
     ) -> Result<Option<Permit>, String> {
-        admit(&self.remote_dir, &self.instance, jobs, job, current)
+        let (remote_dir, instance) = (&self.remote_dir, &self.instance);
+        admit_in(remote_dir, instance, jobs, job, self.scope(), current)
     }
 }
 
@@ -838,7 +1084,10 @@ mod tests {
     use jiff::SignedDuration;
 
     use super::*;
-    use crate::session_serve_remote::personal_uia::{CONFIG_FILE, Config};
+    use crate::{
+        personal_uia_policy::tests as policy_fixture,
+        session_serve_remote::personal_uia::{CONFIG_FILE, Config},
+    };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1060,6 +1309,95 @@ mod tests {
     }
 
     const WALL: Duration = Duration::from_secs(45);
+
+    #[test]
+    fn an_assistant_policy_alone_reserves_and_settles_a_job() -> TestResult {
+        let (_root, remote, record) = policy_fixture::instance()?;
+        let jobs = JobStore::new(&remote);
+        let job = admitted(&jobs, "job", Timestamp::now())?;
+        let key = &record.instance;
+        assert!(admit(&remote, key, &jobs, &job, || Err("not called".into()))?.is_none());
+
+        policy_fixture::store_policy(&remote, &record, |policy| {
+            policy.settings.budget.tokens = Some(499);
+        })?;
+        assert!(preflight(&remote, key, &job).is_err());
+        assert!(admit(&remote, key, &jobs, &job, || Ok(())).is_err());
+        policy_fixture::store_policy(&remote, &record, |policy| {
+            policy.settings.budget.tokens = Some(550);
+        })?;
+        preflight(&remote, key, &job)?;
+        let permit = admit(&remote, key, &jobs, &job, || Ok(()))?.ok_or("no reservation")?;
+        assert!(permit.pool.is_none() && permit.policy.is_some());
+        let token = claim(&jobs, "job", Timestamp::now())?;
+        finish(&jobs, token, 70)?;
+        permit.settle(&jobs);
+
+        // 480 tokens are left, so the next job of 500 waits for its next day.
+        let next = admitted(&jobs, "next", Timestamp::now())?;
+        preflight(&remote, key, &next)?;
+        let mut rounds = 0;
+        let waited = admit(&remote, key, &jobs, &next, || {
+            rounds += 1;
+            if rounds > 1 {
+                return Err("cancelled".into());
+            }
+            Ok(())
+        });
+        assert_eq!(waited.err().as_deref(), Some("cancelled"));
+
+        // A mode or list which excludes the work never waits.
+        policy_fixture::store_policy(&remote, &record, |policy| {
+            policy.settings.sessions = Some(vec![record.canonical_session.clone()]);
+        })?;
+        assert!(preflight(&remote, key, &next).is_err());
+        let own = PolicyScope {
+            project: None,
+            session: Some(&record.canonical_session),
+        };
+        preflight_in(&remote, key, &next, own)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_held_back_by_its_assistant_takes_no_place_in_the_pool() -> TestResult {
+        let (_root, remote, record) = policy_fixture::instance()?;
+        let jobs = JobStore::new(&remote);
+        let job = admitted(&jobs, "job", Timestamp::now())?;
+        let key = &record.instance;
+        let pool = pool(
+            &remote,
+            key,
+            BudgetLimits {
+                concurrency: Some(1),
+                ..BudgetLimits::default()
+            },
+        )?;
+        policy_fixture::store_policy(&remote, &record, |policy| policy.paused = true)?;
+        // A pause is no refusal of the start itself.
+        preflight(&remote, key, &job)?;
+        let mut rounds = 0;
+        let waited = admit(&remote, key, &jobs, &job, || {
+            rounds += 1;
+            // The first call belongs to the seat of the job.
+            if rounds > 2 {
+                return Err("cancelled".into());
+            }
+            Ok(())
+        });
+        assert_eq!(waited.err().as_deref(), Some("cancelled"));
+        let held = state(&pool)?;
+        assert!(held.held.is_empty() && held.waiting.is_empty());
+
+        policy_fixture::store_policy(&remote, &record, |_| {})?;
+        let permit = admit(&remote, key, &jobs, &job, || Ok(()))?.ok_or("no reservation")?;
+        assert!(permit.pool.is_some() && permit.policy.is_some());
+        assert_eq!(state(&pool)?.held.len(), 1);
+        // The job was never claimed.
+        permit.settle(&jobs);
+        assert!(state(&pool)?.held.is_empty());
+        Ok(())
+    }
 
     fn private_dir() -> TestResult<tempfile::TempDir> {
         Ok(tempfile::Builder::new()

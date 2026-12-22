@@ -62,4 +62,6 @@
     <string name="shell_stream_ended">Flux terminé. Actualisez la source d’origine pour vérifier le reçu.</string>
     <string name="shell_input_refused">L’hôte a refusé la saisie. Aucun renvoi.</string>
     <string name="shell_paste_terminator">Le texte contient une séquence de fin de collage du terminal.</string>
+    <string name="shell_directory_unavailable">Le dossier de départ est introuvable ou non autorisé. Rien n’a été démarré.</string>
+    <string name="shell_update_required">Le service de terminal de l’hôte doit être mis à jour. Rien n’a été démarré.</string>
 </resources>

@@ -94,6 +94,7 @@ fn share(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError> 
                     binding,
                     expires_at: grant.expires_at,
                     revision,
+                    epoch: visit.lasting_epoch(),
                 });
                 store.data.sharing_revision = revision.get();
                 store.save_guarded(now, grant.expires_at, || visit.current().is_ok())?;

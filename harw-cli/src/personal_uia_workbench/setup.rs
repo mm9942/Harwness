@@ -122,11 +122,11 @@ pub(crate) struct Source {
     pub(crate) directory: Arc<File>,
 }
 
-struct Opened<'a> {
-    session: Session<'a>,
-    snapshot: Snapshot,
-    binding: Binding,
-    scope: ContentDigest,
+pub(super) struct Opened<'a> {
+    pub(super) session: Session<'a>,
+    pub(super) snapshot: Snapshot,
+    pub(super) binding: Binding,
+    pub(super) scope: ContentDigest,
 }
 
 pub(crate) fn identity(file: &File) -> Result<(u64, u64), HostError> {
@@ -157,7 +157,7 @@ impl Source {
         Ok(())
     }
 
-    fn open(
+    pub(super) fn open(
         &self,
         record: &PersonalUiaRecord,
         member: &VerifiedUserMembership,
@@ -333,10 +333,10 @@ fn project(
     ))
 }
 
-struct Witness {
-    source: Source,
-    snapshot: Snapshot,
-    until: Timestamp,
+pub(super) struct Witness {
+    pub(super) source: Source,
+    pub(super) snapshot: Snapshot,
+    pub(super) until: Timestamp,
 }
 
 impl AssistantNotebookWitness for Witness {

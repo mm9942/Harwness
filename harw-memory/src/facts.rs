@@ -7,6 +7,10 @@
 //! Markdown-Dokument aus strengem YAML-ähnlichem Frontmatter plus Freitext.
 //! Es implementiert:
 //! - [`FactType`], [`FactScope`], [`Fact`] — die Datentypen aus §3.
+//! - [`Sensitivity`], [`FactTerms`] — wie vertraulich ein Fakt ist und bis
+//!   wann er gilt. Ein abgelaufener Fakt fehlt in Liste, Suche, Index und
+//!   Abruf. Nur [`FactStore::read`], [`FactStore::terms`] und
+//!   [`FactStore::delete`] erreichen ihn noch über seinen Namen.
 //! - [`slugify`] — stabile Dateinamen aus Titeln.
 //! - [`redact`] — Muster-basierte Schwärzung von Geheimnissen vor jedem
 //!   Schreiben (§3: „Kein Geheimnis im Fakt").
@@ -16,8 +20,10 @@
 //! Kein Modellaufruf, keine `serde_yaml`-Abhängigkeit: das Frontmatter kennt
 //! nur die in §3 gezeigten Schlüssel (`name`, `description`, `type`, `scope`,
 //! `created`, `updated`, `confidence`, `sources`, `tags`) und wird von Hand
-//! geparst/serialisiert. Unbekannte Schlüssel werden beim Lesen ignoriert und
-//! beim Schreiben verworfen — ein Fakt trägt nur, was dieses Modul kennt.
+//! geparst/serialisiert. `sensitivity` und `valid_until` kommen nur dazu, wenn
+//! sie gesetzt sind; ältere Dateien behalten so ihre Bytes. Unbekannte
+//! Schlüssel werden beim Lesen ignoriert und beim Schreiben verworfen — ein
+//! Fakt trägt nur, was dieses Modul kennt.
 //!
 //! # Nebenläufigkeit
 //! Alle Schreibvorgänge laufen über [`harw_fsutil::write_atomic`] (Tempdatei
@@ -183,6 +189,89 @@ impl FromStr for FactScope {
                 value: other.to_owned(),
             }),
         }
+    }
+}
+
+/// Wie vertraulich ein Fakt ist. `Unspecified` ist nicht `Normal`: niemand hat
+/// den Fakt bisher eingestuft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    /// Keine Einstufung vorhanden.
+    #[default]
+    Unspecified,
+    /// Unbedenklich, darf automatisch abgerufen werden.
+    Normal,
+    /// Vertraulich, nie automatisch abrufen.
+    Sensitive,
+}
+
+impl Sensitivity {
+    /// Kanonischer Frontmatter-Wert (`sensitivity: <as_str>`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Normal => "normal",
+            Self::Sensitive => "sensitive",
+        }
+    }
+}
+
+impl fmt::Display for Sensitivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Sensitivity {
+    type Err = MemoryError;
+
+    /// Parst den Frontmatter-Wert von `sensitivity`.
+    ///
+    /// # Errors
+    /// [`MemoryError::InvalidEnumValue`], wenn `s` keiner Variante entspricht.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unspecified" => Ok(Self::Unspecified),
+            "normal" => Ok(Self::Normal),
+            "sensitive" => Ok(Self::Sensitive),
+            other => Err(MemoryError::InvalidEnumValue {
+                field: "sensitivity",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Einstufung und Gültigkeit eines Fakts. Sie stehen neben [`Fact`] in
+/// derselben Datei, siehe [`FactStore::terms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactTerms {
+    /// Vertraulichkeit; ohne Angabe [`Sensitivity::Unspecified`].
+    pub sensitivity: Sensitivity,
+    /// Ende der Gültigkeit; `None` heißt kein bekanntes Ende.
+    pub valid_until: Option<OffsetDateTime>,
+}
+
+impl FactTerms {
+    /// Ob nichts gesetzt ist.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Ob die Gültigkeit zu `now` schon zu Ende ist.
+    #[must_use]
+    pub fn expired(&self, now: OffsetDateTime) -> bool {
+        self.valid_until.is_some_and(|until| until <= now)
+    }
+
+    /// Ob der Fakt ohne ausdrückliche Wahl abgerufen werden darf. Das gilt
+    /// nur für [`Sensitivity::Normal`], nie für eine fehlende Einstufung.
+    #[must_use]
+    pub fn auto_recall(&self, now: OffsetDateTime) -> bool {
+        self.sensitivity == Sensitivity::Normal && !self.expired(now)
     }
 }
 
@@ -868,20 +957,47 @@ fn fact_from_fields(
     })
 }
 
+/// Baut die [`FactTerms`] aus geparsten Frontmatter-Feldern; fehlende
+/// Schlüssel heißen nicht eingestuft und ohne Ende.
+///
+/// # Errors
+/// Textbeschreibung bei einem unlesbaren Wert, auch bei einem leeren oder
+/// einer Liste. Er darf nicht als unbegrenzte Gültigkeit durchgehen.
+fn terms_from_fields(fields: &HashMap<String, RawValue>) -> Result<FactTerms, String> {
+    let scalar = |key: &str| match fields.get(key) {
+        None => Ok(None),
+        Some(RawValue::Scalar(raw)) if !raw.is_empty() => Ok(Some(raw)),
+        Some(_) => Err(format!("ungültiger Wert für {key:?}")),
+    };
+    Ok(FactTerms {
+        sensitivity: match scalar("sensitivity")? {
+            Some(raw) => raw
+                .parse::<Sensitivity>()
+                .map_err(|_| format!("unbekannte sensitivity: {raw:?}"))?,
+            None => Sensitivity::default(),
+        },
+        valid_until: scalar("valid_until")?
+            .map(|raw| parse_rfc3339(raw))
+            .transpose()?,
+    })
+}
+
 /// Parst ein vollständiges `facts/<name>.md`-Dokument.
 ///
 /// # Errors
 /// Textbeschreibung bei fehlerhaftem Frontmatter (siehe
 /// [`split_frontmatter`], [`parse_frontmatter_fields`],
-/// [`fact_from_fields`]) — nie ein Panic.
+/// [`fact_from_fields`], [`terms_from_fields`]) — nie ein Panic.
 fn fact_from_markdown(
     raw: &str,
     fallback_name: &str,
     default_scope: FactScope,
-) -> Result<Fact, String> {
+) -> Result<(Fact, FactTerms), String> {
     let (frontmatter, body) = split_frontmatter(raw)?;
     let fields = parse_frontmatter_fields(&frontmatter)?;
-    fact_from_fields(&fields, body, fallback_name, default_scope)
+    let terms = terms_from_fields(&fields)?;
+    let fact = fact_from_fields(&fields, body, fallback_name, default_scope)?;
+    Ok((fact, terms))
 }
 
 // ---------------------------------------------------------------------
@@ -915,13 +1031,14 @@ fn format_rfc3339(ts: OffsetDateTime) -> String {
         .unwrap_or_else(|_| ts.unix_timestamp().to_string())
 }
 
-/// Serialisiert einen [`Fact`] als vollständiges Markdown-Dokument
-/// (`---\n<frontmatter>\n---\n\n<body>`).
+/// Serialisiert einen [`Fact`] mit seinen [`FactTerms`] als vollständiges
+/// Markdown-Dokument (`---\n<frontmatter>\n---\n\n<body>`).
 ///
-/// Schreibt ausschließlich die in Design §3 gezeigten Schlüssel — jedes
+/// Schreibt ausschließlich die in Design §3 gezeigten Schlüssel, dazu
+/// `sensitivity` und `valid_until`, wenn sie gesetzt sind — jedes
 /// unbekannte Feld eines zuvor gelesenen Dokuments ist damit beim Schreiben
 /// verloren (siehe Modul-Doku).
-fn to_markdown(fact: &Fact) -> String {
+fn to_markdown(fact: &Fact, terms: FactTerms) -> String {
     let mut fm = String::new();
     fm.push_str(&format!("name: {}\n", fact.name));
     fm.push_str(&format!(
@@ -948,6 +1065,12 @@ fn to_markdown(fact: &Fact) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     fm.push_str(&format!("tags: [{tags}]\n"));
+    if terms.sensitivity != Sensitivity::Unspecified {
+        fm.push_str(&format!("sensitivity: {}\n", terms.sensitivity));
+    }
+    if let Some(until) = terms.valid_until {
+        fm.push_str(&format!("valid_until: {}\n", format_rfc3339(until)));
+    }
 
     let body = if fact.body.ends_with('\n') || fact.body.is_empty() {
         fact.body.clone()
@@ -1290,7 +1413,9 @@ impl FactStore {
     /// Reservierte Einträge in `fact.sources` (`project:`, `promoted_from:`)
     /// werden verworfen. Die Herkunft kommt aus [`Self::with_origin`]; bleibt
     /// der Inhalt eines vorhandenen Fakts gleich, bleibt auch dessen Herkunft
-    /// samt Vermerk, sonst werden beide Herkünfte zusammengeführt.
+    /// samt Vermerk, sonst werden beide Herkünfte zusammengeführt. Einstufung
+    /// und Gültigkeit einer vorhandenen Datei bleiben unverändert, siehe
+    /// [`Self::write_with_terms`].
     ///
     /// # Errors
     /// [`MemoryError::InvalidFactName`] bei ungültigem `fact.name`;
@@ -1299,7 +1424,28 @@ impl FactStore {
     /// [`MemoryError::Io`] bei Schreibfehlern; Fehler von
     /// [`Self::read`]/[`Self::write_index`] werden durchgereicht.
     pub fn write(&self, fact: &Fact) -> MemoryResult<()> {
-        self.write_with_sources(fact, |existing, to_write| {
+        self.write_with_sources(fact, None, |existing, to_write| {
+            self.sources_for_write(existing, to_write)
+        })
+    }
+
+    /// Wie [`Self::write`], setzt aber zugleich Einstufung und Gültigkeit.
+    ///
+    /// # Errors
+    /// Wie [`Self::write`]; [`MemoryError::InvalidEnumValue`], wenn sich
+    /// `terms.valid_until` nicht als RFC 3339 ausdrücken lässt (nichts wird
+    /// geschrieben).
+    pub fn write_with_terms(&self, fact: &Fact, terms: FactTerms) -> MemoryResult<()> {
+        if let Some(until) = terms.valid_until {
+            let value = format_rfc3339(until);
+            if parse_rfc3339(&value).is_err() {
+                return Err(MemoryError::InvalidEnumValue {
+                    field: "valid_until",
+                    value,
+                });
+            }
+        }
+        self.write_with_sources(fact, Some(terms), |existing, to_write| {
             self.sources_for_write(existing, to_write)
         })
     }
@@ -1311,7 +1457,7 @@ impl FactStore {
     /// # Errors
     /// Wie [`Self::write`].
     pub(crate) fn write_with_provenance(&self, fact: &Fact, origin: &Origin) -> MemoryResult<()> {
-        self.write_with_sources(fact, |_, to_write| {
+        self.write_with_sources(fact, None, |_, to_write| {
             labelled_sources(&to_write.sources, origin)
         })
     }
@@ -1346,17 +1492,23 @@ impl FactStore {
         labelled_sources(&sources, &origin)
     }
 
-    /// Gemeinsamer Ablauf von [`Self::write`] und
+    /// Gemeinsamer Ablauf von [`Self::write`], [`Self::write_with_terms`] und
     /// [`Self::write_with_provenance`]; `sources` bestimmt die Belege aus der
-    /// vorhandenen Datei und dem geschwärzten neuen Fakt.
+    /// vorhandenen Datei und dem geschwärzten neuen Fakt. Ohne `terms` gelten
+    /// die der vorhandenen Datei weiter.
     fn write_with_sources(
         &self,
         fact: &Fact,
+        terms: Option<FactTerms>,
         sources: impl FnOnce(Option<&Fact>, &Fact) -> Vec<String>,
     ) -> MemoryResult<()> {
         validate_name(&fact.name)?;
         let path = self.path_for(&fact.name)?;
-        let existing = self.read(&fact.name)?;
+        let (existing, stored) = self
+            .read_record(&fact.name, FactRead::Ordinary)?
+            .map_or((None, FactTerms::default()), |(fact, terms)| {
+                (Some(fact), terms)
+            });
         let created = match &existing {
             Some(existing) => existing.created,
             None => fact.created,
@@ -1392,7 +1544,7 @@ impl FactStore {
             }
         }
 
-        let markdown = to_markdown(&to_write);
+        let markdown = to_markdown(&to_write, terms.unwrap_or(stored));
         harw_fsutil::write_atomic(
             &path,
             markdown.as_bytes(),
@@ -1407,9 +1559,11 @@ impl FactStore {
 
     /// Schreibt `fact` ohne `created`/`updated`-Pflege und ohne erneute
     /// Redaction — genutzt von [`Self::decay`], das nur `confidence` ändert
-    /// und keine „Nutzung" des Inhalts darstellt.
+    /// und keine „Nutzung" des Inhalts darstellt. Die [`FactTerms`] der
+    /// vorhandenen Datei bleiben; ist sie nicht lesbar, wird nichts geschrieben.
     fn write_raw(&self, fact: &Fact) -> MemoryResult<()> {
         let path = self.path_for(&fact.name)?;
+        let terms = self.terms(&fact.name)?.unwrap_or_default();
         // Auch der Rohpfad redigiert: ein bereits (vor dem Härten von
         // `redact`) abgelegtes Geheimnis wird beim Verfall nicht
         // weitergeschrieben.
@@ -1417,7 +1571,7 @@ impl FactStore {
         safe.description = redact(&safe.description);
         safe.body = redact(&safe.body);
         safe.tags = safe.tags.iter().map(|t| redact(t)).collect();
-        let markdown = to_markdown(&safe);
+        let markdown = to_markdown(&safe, terms);
         harw_fsutil::write_atomic(
             &path,
             markdown.as_bytes(),
@@ -1426,7 +1580,8 @@ impl FactStore {
         .map_err(|e| MemoryError::Io { path, source: e })
     }
 
-    /// Liest `facts/<name>.md`, `Ok(None)` wenn die Datei fehlt.
+    /// Liest `facts/<name>.md`, `Ok(None)` wenn die Datei fehlt. Auch ein
+    /// abgelaufener Fakt kommt zurück, damit ihn der Eigentümer verwalten kann.
     ///
     /// # Errors
     /// [`MemoryError::InvalidFactName`] bei ungültigem `name`;
@@ -1434,27 +1589,45 @@ impl FactStore {
     /// [`MemoryError::Io`] bei sonstigen Lesefehlern (auch: `name` zeigt auf
     /// einen Symlink — das letzte Pfadglied wird nie verfolgt).
     pub fn read(&self, name: &str) -> MemoryResult<Option<Fact>> {
-        self.read_record(name, FactRead::Ordinary)
+        Ok(self
+            .read_record(name, FactRead::Ordinary)?
+            .map(|(fact, _)| fact))
+    }
+
+    /// Einstufung und Gültigkeit von `facts/<name>.md`, `Ok(None)` wenn die
+    /// Datei fehlt. Ein abgelaufener Fakt ist hier noch lesbar.
+    ///
+    /// # Errors
+    /// Wie [`Self::read`].
+    pub fn terms(&self, name: &str) -> MemoryResult<Option<FactTerms>> {
+        Ok(self
+            .read_record(name, FactRead::Ordinary)?
+            .map(|(_, terms)| terms))
     }
 
     /// Decode one bounded, already-authorized record opened through a
     /// caller-held directory descriptor. Neither the file name nor its
-    /// embedded scope may redirect an existing mount.
+    /// embedded scope may redirect an existing mount. An expired record is None.
     #[must_use]
     pub fn decode_mounted(scope: FactScope, name: &str, bytes: &[u8]) -> Option<Fact> {
         if !Self::is_valid_name(name) || bytes.len() > 16 * 1024 {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
-        let fact = fact_from_markdown(text, name, scope).ok()?;
-        (fact.name == name && fact.scope == scope).then_some(fact)
+        let (fact, terms) = fact_from_markdown(text, name, scope).ok()?;
+        (fact.name == name && fact.scope == scope && !terms.expired(OffsetDateTime::now_utc()))
+            .then_some(fact)
     }
 
+    /// An expired record reads like a missing one.
     pub(crate) fn read_mounted(&self, name: &str, max_bytes: usize) -> MemoryResult<Option<Fact>> {
-        self.read_record(name, FactRead::Mounted { max_bytes })
+        Ok(self
+            .read_record(name, FactRead::Mounted { max_bytes })?
+            .filter(|(_, terms)| !terms.expired(OffsetDateTime::now_utc()))
+            .map(|(fact, _)| fact))
     }
 
-    fn read_record(&self, name: &str, mode: FactRead) -> MemoryResult<Option<Fact>> {
+    fn read_record(&self, name: &str, mode: FactRead) -> MemoryResult<Option<(Fact, FactTerms)>> {
         let path = self.path_for(name)?;
         let Some(bytes) = read_optional_no_symlink(&path, mode)? else {
             return Ok(None);
@@ -1468,7 +1641,8 @@ impl FactStore {
             .map_err(|reason| MemoryError::FrontmatterInvalid { path, reason })
     }
 
-    /// Listet alle Fakten, sortiert nach `updated` absteigend.
+    /// Listet alle gültigen Fakten, sortiert nach `updated` absteigend.
+    /// Abgelaufene fehlen, und damit auch in Suche, Index und Verfall.
     ///
     /// Beschädigte oder ungültig benannte Dateien werden übersprungen und
     /// per `tracing::warn!` gemeldet, statt den gesamten Aufruf scheitern zu
@@ -1478,6 +1652,7 @@ impl FactStore {
     /// [`MemoryError::Io`], wenn `facts/` selbst nicht gelesen werden kann.
     pub fn list(&self) -> MemoryResult<Vec<Fact>> {
         let dir = self.root.join("facts");
+        let now = OffsetDateTime::now_utc();
         let mut out = Vec::new();
         let entries = fs::read_dir(&dir).map_err(|e| MemoryError::Io {
             path: dir.clone(),
@@ -1495,8 +1670,9 @@ impl FactStore {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            match self.read(stem) {
-                Ok(Some(fact)) => out.push(fact),
+            match self.read_record(stem, FactRead::Ordinary) {
+                Ok(Some((_, terms))) if terms.expired(now) => {}
+                Ok(Some((fact, _))) => out.push(fact),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
@@ -2696,7 +2872,7 @@ mod tests {
             .map_err(ctx("read"))?
             .ok_or(TestError::Missing("legacy"))?;
         stored.body = "DSN postgres://u:topsecret@h/db".to_owned();
-        fs::write(&path, to_markdown(&stored)).map_err(ctx("plant"))?;
+        fs::write(&path, to_markdown(&stored, FactTerms::default())).map_err(ctx("plant"))?;
         store
             .decay(90, OffsetDateTime::now_utc() + Duration::days(200))
             .map_err(ctx("decay"))?;
@@ -3004,7 +3180,8 @@ mod tests {
         ] {
             // Wie eine Datei aus dem Repository, am Store vorbei.
             fact.sources = vec![source];
-            fs::write(root.join("facts/repo.md"), to_markdown(&fact)).map_err(ctx("repo file"))?;
+            let markdown = to_markdown(&fact, FactTerms::default());
+            fs::write(root.join("facts/repo.md"), markdown).map_err(ctx("repo file"))?;
             let read = read_fact(&labelled, "repo")?;
             assert_eq!(labelled.origin_of(&read, |_| true), expected);
             assert_eq!(plain.origin_of(&read, |_| true), Origin::Unknown);
@@ -3040,5 +3217,148 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    // -- sensitivity / valid_until ----------------------------------------
+
+    #[test]
+    fn a_file_without_terms_is_unspecified_and_keeps_its_keys() -> TestResult {
+        let root = tmp_root("terms-old");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        assert_eq!(store.terms("old").map_err(ctx("missing"))?, None);
+        let fact = sample_fact("old");
+        let path = store.path_for("old").map_err(ctx("path"))?;
+        let old = to_markdown(&fact, FactTerms::default());
+        assert!(!old.contains("sensitivity") && !old.contains("valid_until"));
+        fs::write(&path, &old).map_err(ctx("plant"))?;
+        let terms = store
+            .terms("old")
+            .map_err(ctx("terms"))?
+            .ok_or(TestError::Missing("old"))?;
+        assert!(terms.is_default());
+        store.write(&fact).map_err(ctx("write"))?;
+        let rewritten = fs::read_to_string(&path).map_err(ctx("read file"))?;
+        assert!(!rewritten.contains("sensitivity") && !rewritten.contains("valid_until"));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn terms_survive_ordinary_writes_and_decay() -> TestResult {
+        let root = tmp_root("terms-kept");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let terms = FactTerms {
+            sensitivity: Sensitivity::Sensitive,
+            valid_until: Some(OffsetDateTime::now_utc() + Duration::days(400)),
+        };
+        let mut fact = sample_fact("kept");
+        store
+            .write_with_terms(&fact, terms)
+            .map_err(ctx("write terms"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        fact.body = "Neuer Text.\n".to_owned();
+        store.write(&fact).map_err(ctx("write"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        store
+            .write_with_provenance(&fact, &Origin::Unknown)
+            .map_err(ctx("provenance"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        store
+            .decay(90, OffsetDateTime::now_utc() + Duration::days(200))
+            .map_err(ctx("decay"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        assert!(read_fact(&store, "kept")?.confidence < 0.8);
+        // Nur der ausdrückliche Weg setzt sie zurück.
+        store
+            .write_with_terms(&fact, FactTerms::default())
+            .map_err(ctx("reset"))?;
+        assert_eq!(
+            store.terms("kept").map_err(ctx("terms"))?,
+            Some(FactTerms::default())
+        );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_fact_is_reachable_only_by_its_name() -> TestResult {
+        let root = tmp_root("terms-expired");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        store.write(&sample_fact("valid")).map_err(ctx("valid"))?;
+        let ended = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: Some(OffsetDateTime::now_utc() - Duration::seconds(1)),
+        };
+        store
+            .write_with_terms(&sample_fact("ended"), ended)
+            .map_err(ctx("ended"))?;
+        let names = |facts: Vec<Fact>| facts.into_iter().map(|fact| fact.name).collect::<Vec<_>>();
+        assert_eq!(names(store.list().map_err(ctx("list"))?), ["valid"]);
+        assert_eq!(
+            names(store.search(&["freigabe"], 10).map_err(ctx("search"))?),
+            ["valid"]
+        );
+        let index = fs::read_to_string(root.join("MEMORY.md")).map_err(ctx("index"))?;
+        assert!(index.contains("facts/valid.md") && !index.contains("facts/ended.md"));
+        let mounted = |name| store.read_mounted(name, 16 * 1024).map_err(ctx("mounted"));
+        assert!(mounted("valid")?.is_some() && mounted("ended")?.is_none());
+        for (name, shown) in [("valid", true), ("ended", false)] {
+            let path = store.path_for(name).map_err(ctx("path"))?;
+            let bytes = fs::read(path).map_err(ctx("bytes"))?;
+            let decoded = FactStore::decode_mounted(FactScope::Project, name, &bytes);
+            assert_eq!(decoded.is_some(), shown);
+        }
+        assert_eq!(read_fact(&store, "ended")?.name, "ended");
+        assert_eq!(store.terms("ended").map_err(ctx("terms"))?, Some(ended));
+        assert!(store.delete("ended").map_err(ctx("delete"))?);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_terms_are_refused_and_never_reset() -> TestResult {
+        let root = tmp_root("terms-malformed");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let fact = sample_fact("broken");
+        let path = store.path_for("broken").map_err(ctx("path"))?;
+        for line in [
+            "sensitivity: secret",
+            "sensitivity: [normal]",
+            "valid_until: tomorrow",
+            "valid_until:",
+        ] {
+            let text = to_markdown(&fact, FactTerms::default())
+                .replace("\ntags:", &format!("\n{line}\ntags:"));
+            fs::write(&path, &text).map_err(ctx("plant"))?;
+            assert!(matches!(
+                store.read("broken"),
+                Err(MemoryError::FrontmatterInvalid { .. })
+            ));
+            assert!(store.terms("broken").is_err() && store.write(&fact).is_err());
+            assert!(store.list().map_err(ctx("list"))?.is_empty());
+            assert_eq!(fs::read_to_string(&path).map_err(ctx("read file"))?, text);
+        }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_normal_and_valid_fact_is_recalled_automatically() {
+        let now = OffsetDateTime::now_utc();
+        for (sensitivity, recalled) in [
+            (Sensitivity::Unspecified, false),
+            (Sensitivity::Normal, true),
+            (Sensitivity::Sensitive, false),
+        ] {
+            let mut terms = FactTerms {
+                sensitivity,
+                valid_until: None,
+            };
+            assert_eq!(terms.auto_recall(now), recalled);
+            let parsed = sensitivity.as_str().parse::<Sensitivity>();
+            assert_eq!(parsed.ok(), Some(sensitivity));
+            terms.valid_until = Some(now);
+            assert!(terms.expired(now) && !terms.auto_recall(now));
+        }
     }
 }

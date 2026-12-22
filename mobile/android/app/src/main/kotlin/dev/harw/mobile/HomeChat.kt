@@ -696,7 +696,15 @@ internal fun NewChatScreen(
             onAttachImage = if (imagesSupported) onAttach else null,
             onDetachImage = onDetach,
             onImageError = onImageError,
-            beforeInput = { if (imageTarget != null) ChatImageTargetLine(imageTarget) },
+            beforeInput = {
+                if (draft.local) {
+                    DeviceMemoryComposerBar(
+                        window.deviceMemory, fileSlot, DeviceMemoryTarget.NewChat(draft.model, effectiveUia),
+                        enabled = !busy,
+                    )
+                }
+                if (imageTarget != null) ChatImageTargetLine(imageTarget)
+            },
         )
     }
 }

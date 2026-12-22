@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="l10n_connection_chatgpt_not_configured">Dieser Server ist für die Verknüpfung eines ChatGPT-Abos nicht eingerichtet: provider_link_device ist nicht konfiguriert.</string>
+    <string name="l10n_connection_chatgpt_not_link_device">Dieses Telefon ist nicht das ChatGPT-Verknüpfungsgerät dieses Servers (provider_link_device).</string>
+    <string name="l10n_connection_chatgpt_reach_openai">Harw konnte OpenAI nicht erreichen. Prüfe die Verbindung dieses Telefons und versuche es erneut.</string>
+    <string name="l10n_connection_chatgpt_unreadable">OpenAI hat eine Anmeldeantwort geliefert, die Harw nicht lesen konnte. Starte erneut in Harw.</string>
+    <string name="l10n_connection_chatgpt_check_failed">Harw konnte das ChatGPT-Konto auf diesem Server nicht prüfen.</string>
+    <string name="l10n_connection_chatgpt_unlink_failed">Harw konnte nicht bestätigen, dass das Konto getrennt wurde. Prüfe den Kontostatus des Servers.</string>
+    <string name="l10n_connection_chatgpt_link_failed">Harw konnte die ChatGPT-Verknüpfung nicht abschließen. Prüfe den Browser und den Kontostatus des Servers.</string>
+    <string name="l10n_connection_siwc_declined">Die ChatGPT-Anmeldung oder die Abo-Berechtigung wurde abgelehnt.</string>
+    <string name="l10n_connection_siwc_scope_unconfirmed">OpenAI hat die erteilten Berechtigungen nicht bestätigt.</string>
+    <string name="l10n_connection_siwc_plan_not_granted">Die Berechtigung für das ChatGPT-Abo wurde nicht erteilt.</string>
+    <string name="l10n_connection_siwc_bad_expiry">OpenAI hat ein ungültiges Ablaufdatum der Anmeldedaten geliefert.</string>
+    <string name="l10n_connection_siwc_bad_credential_type">OpenAI hat einen nicht unterstützten Typ von Anmeldedaten geliefert.</string>
+    <string name="l10n_connection_siwc_other_account">OpenAI hat ein anderes ChatGPT-Konto geliefert als das hier registrierte.</string>
+    <string name="l10n_connection_siwc_timed_out">Die ChatGPT-Anmeldung hat zu lange gedauert. Starte erneut in Harw.</string>
+    <string name="l10n_connection_siwc_exchange_failed">OpenAI konnte die Anmeldung nicht abschließen. Starte erneut in Harw.</string>
+    <string name="l10n_connection_siwc_oversized">OpenAI hat eine zu große Antwort geliefert.</string>
+    <string name="l10n_connection_siwc_incomplete">OpenAI hat unvollständige oder ungültige Anmeldedaten geliefert.</string>
+    <string name="l10n_connection_siwc_id_token">Das ID-Token von OpenAI konnte für diese Anmeldung nicht geprüft werden.</string>
+    <string name="l10n_connection_siwc_client_mismatch">OpenAI hat eine andere Client-Registrierung geliefert als die hier ausgewählte.</string>
+    <string name="l10n_connection_siwc_registration_mismatch">OpenAI hat eine andere Registrierung eines ChatGPT-Kontos geliefert als die hier ausgewählte.</string>
+    <string name="l10n_connection_siwc_saved_changed">Die gespeicherte ChatGPT-Anmeldung für das Gateway hat sich geändert. Starte die Anmeldung erneut.</string>
+    <string name="l10n_connection_siwc_callback_return">Kehre zu Harw zurück, um die Verknüpfung deines ChatGPT-Kontos abzuschließen.</string>
+    <string name="l10n_connection_siwc_callback_canceled">Die Anmeldung wurde abgebrochen. Du kannst zu Harw zurückkehren.</string>
+    <string name="l10n_connection_siwc_callback_rejected">Diese Anfrage konnte die Harw-Anmeldung nicht abschließen.</string>
+    <string name="l10n_connection_onion_invalid_role">Ungültige öffentliche Rolle für den Onion-Rollover.</string>
+    <string name="l10n_connection_onion_role_unverifiable">Die gespeicherte Onion-Rollover-Rolle kann nicht geprüft werden.</string>
+    <string name="l10n_connection_onion_selection_changed">Der ausgewählte Server oder die Geräteregistrierung hat sich geändert.</string>
+    <string name="l10n_connection_onion_other_role">Für dieses Profil ist bereits eine andere Onion-Rollover-Rolle registriert.</string>
+    <string name="l10n_connection_onion_needs_recovery">Eine frühere Registrierung für den Onion-Rollover muss wiederhergestellt werden.</string>
+    <string name="l10n_connection_onion_recovery_service_changed">Der gespeicherte Wiederherstellungsdienst hat sich geändert.</string>
+    <string name="l10n_connection_onion_reviewed_service_changed">Der geprüfte Wiederherstellungsdienst hat sich geändert.</string>
+    <string name="l10n_connection_onion_role_changed">Die registrierte Onion-Rollover-Rolle hat sich geändert.</string>
+    <string name="l10n_connection_onion_checkpoint_unavailable">Der gespeicherte Prüfpunkt des Onion-Rollovers ist nicht verfügbar.</string>
+    <string name="l10n_connection_onion_role_ambiguous">Die gespeicherte Onion-Rollover-Rolle ist nicht eindeutig.</string>
+    <string name="l10n_connection_onion_key_unavailable">Der Prüfpunktschlüssel des Geräts ist nicht verfügbar.</string>
+    <string name="l10n_connection_vpn_source_policy">Das VPN behält die gewählte App- und DNS-Richtlinie, wenn die Sitzungsquelle wechselt.</string>
+    <string name="l10n_connection_cloud_session">Cloud-Session</string>
+</resources>

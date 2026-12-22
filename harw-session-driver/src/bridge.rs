@@ -50,8 +50,22 @@
 //!
 //! [`CoreRuntime::session_limits`] answers from its own table and never waits
 //! for a running turn.
+//!
+//! # Child agents
+//! Only the core that is published for a session records its spawner, gets the
+//! approval broker and the result watcher, and opens the recovery of its child
+//! jobs. A core that lost the race or failed the last check does none of this.
+//!
+//! Every way of dropping a published core goes through
+//! `HarwCoreRuntime::retire`: it stops the child agents, refuses what they wait
+//! for and keeps their finished results for the next turn.
+//!
+//! Lock order: admissions, slots, then one of the other tables. Those are leaf
+//! locks. The synchronous methods run under the host's slot lock, which the
+//! sinks take too, so they never emit.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -83,6 +97,7 @@ use harw_session_host::driver::{
 use harw_session_store::{
     ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError,
 };
+use harw_types::background_result::{BackgroundResult, BackgroundSource};
 use harw_types::{
     ApprovalActor, ApprovalId, ItemId, ModelId, ReasoningEffort, ReviewDecision, RiskLevel,
     SessionId, ToolCallId, TurnId, WorkId,
@@ -90,6 +105,7 @@ use harw_types::{
 use tokio::sync::mpsc;
 
 use crate::DriverBridgeError;
+use crate::children::{self, ChildApprovals, ChildLink, HostedApprovalBroker};
 use crate::retry::{POLL_INTERVAL, RetryNotices};
 
 /// What the bridge needs to assemble a core runtime.
@@ -287,6 +303,61 @@ pub trait CoreRuntime: Send + Sync + 'static {
     /// Requests cancellation of a child agent below `session_id`; `true` when
     /// a running agent was signalled. Default: no agent known.
     fn stop_agent(&self, _session_id: &SessionId, _agent_id: &str) -> bool {
+        false
+    }
+
+    // The methods below follow the contract of the same methods of
+    // [`TurnDriver`]: they may run under the host's slot lock and never emit.
+
+    /// Whether [`Self::select_agent`] can start sessions with a definition.
+    fn supports_agent_selection(&self) -> bool {
+        false
+    }
+
+    /// Use this agent definition from the next turn on, `None` for the default.
+    ///
+    /// # Errors
+    /// Refuses a change that is not possible now; the earlier choice stays.
+    fn select_agent(
+        &self,
+        _session_id: &SessionId,
+        agent: Option<&str>,
+    ) -> Result<(), DriverBridgeError> {
+        match agent {
+            None => Ok(()),
+            Some(_) => Err(DriverBridgeError::NotImplemented("agent selection")),
+        }
+    }
+
+    /// Results of finished child agents that no turn has delivered yet.
+    fn has_background_results(&self, _session_id: &SessionId) -> bool {
+        false
+    }
+
+    /// Whether child agents of the session still run.
+    fn has_running_agents(&self, _session_id: &SessionId) -> bool {
+        false
+    }
+
+    /// Request cancellation of every child agent below the session; returns
+    /// how many were signalled.
+    fn stop_all_agents(&self, _session_id: &SessionId) -> usize {
+        0
+    }
+
+    /// Whether a live child agent waits for exactly this request.
+    fn child_approval_waiting(&self, _session_id: &SessionId, _request: &ApprovalId) -> bool {
+        false
+    }
+
+    /// Hand the recorded decision to the waiting child agent, at most once.
+    fn resolve_child_approval(
+        &self,
+        _session_id: &SessionId,
+        _request: &ApprovalId,
+        _decision: ReviewDecision,
+        _reason: Option<&str>,
+    ) -> bool {
         false
     }
 }
@@ -699,7 +770,7 @@ impl CoreTurnDriver {
     }
 }
 
-fn wire_value(value: &ApprovalRequest) -> Result<serde_json::Value, DriverBridgeError> {
+pub(crate) fn wire_value(value: &ApprovalRequest) -> Result<serde_json::Value, DriverBridgeError> {
     serde_json::to_value(value).map_err(|error| DriverBridgeError::Store(error.to_string()))
 }
 
@@ -733,10 +804,10 @@ fn forward(sink: &Arc<dyn EventSink>, event: CoreEvent) {
 }
 
 /// Shared cell holding the sink of the most recent leg of one session.
-type LiveSink = Arc<Mutex<Option<Arc<dyn EventSink>>>>;
+pub(crate) type LiveSink = Arc<Mutex<Option<Arc<dyn EventSink>>>>;
 
-/// Aborts the per-slot forwarder when its slot is dropped.
-struct LiveForwarder(tokio::task::AbortHandle);
+/// Aborts its task when its owner is dropped.
+pub(crate) struct LiveForwarder(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for LiveForwarder {
     fn drop(&mut self) {
@@ -817,7 +888,7 @@ async fn forward_live(
 ///
 /// # Returns
 /// `tool '<tool>' requires approval`, plus `; <reason>` when a reason exists.
-fn approval_summary(tool: &str, reason: Option<&str>) -> String {
+pub(crate) fn approval_summary(tool: &str, reason: Option<&str>) -> String {
     match reason {
         Some(reason) => format!("tool '{tool}' requires approval; {reason}"),
         None => format!("tool '{tool}' requires approval"),
@@ -1119,19 +1190,92 @@ impl TurnDriver for CoreTurnDriver {
         let stopped = self.runtime.stop_agent(session_id, agent_id);
         Box::pin(async move { Ok(stopped) })
     }
+
+    fn supports_agent_selection(&self) -> bool {
+        self.runtime.supports_agent_selection()
+    }
+
+    fn select_agent(&self, session_id: &SessionId, agent: Option<&str>) -> Result<(), HostError> {
+        self.runtime
+            .select_agent(session_id, agent)
+            .map_err(HostError::from)
+    }
+
+    fn run_background_turn(
+        &self,
+        session_id: &SessionId,
+        mut cancel: CancelSignal,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, TurnOutcome> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            if !self.runtime.has_background_results(&session_id) {
+                return Ok(TurnOutcome::Completed);
+            }
+            let retry = ModelRetryProgress::default();
+            let control = TurnControl::new().with_retry_progress(retry.clone());
+            let token = control.cancel_token().clone();
+            self.remember_control(
+                &session_id,
+                LegControl {
+                    control: control.clone(),
+                    retry: retry.clone(),
+                },
+            )?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut core_input = CoreTurnInput::default().with_control(control);
+            core_input.background_only = true;
+            self.runtime.bind_live_sink(&session_id, Arc::clone(&sink));
+            let leg = self.runtime.run_turn(&session_id, core_input, tx);
+            let result = Self::pump(leg, rx, &mut cancel, &token, retry, &sink).await;
+            self.settle(&session_id, &sink, result)
+                .await
+                .map_err(HostError::from)
+        })
+    }
+
+    fn has_background_results(&self, session_id: &SessionId) -> bool {
+        self.runtime.has_background_results(session_id)
+    }
+
+    fn has_running_agents(&self, session_id: &SessionId) -> bool {
+        self.runtime.has_running_agents(session_id)
+    }
+
+    fn stop_all_agents(&self, session_id: &SessionId) -> usize {
+        self.runtime.stop_all_agents(session_id)
+    }
+
+    fn child_approval_waiting(&self, session_id: &SessionId, request: &ApprovalId) -> bool {
+        self.runtime.child_approval_waiting(session_id, request)
+    }
+
+    fn resolve_child_approval(
+        &self,
+        session_id: &SessionId,
+        request: &ApprovalId,
+        decision: ReviewDecision,
+        reason: Option<&str>,
+    ) -> bool {
+        self.runtime
+            .resolve_child_approval(session_id, request, decision, reason)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Production runtime over harw-core
 // ---------------------------------------------------------------------------
 
-/// Channels a factory must wire into the session it builds.
+/// Channels and choices a factory must wire into the session it builds.
 #[derive(Debug)]
 pub struct SessionWiring {
     /// Pass to `AgentSession::new_with_id` (session lifecycle events).
     pub event_tx: mpsc::UnboundedSender<SessionEvent>,
     /// Pass to `AgentSession::with_turn_event_sink` (turn events).
     pub turn_tx: mpsc::UnboundedSender<TurnEvent>,
+    /// Agent definition the user chose as root of the session; `None` = the
+    /// default root. It selects a definition and never widens a right.
+    pub agent: Option<String>,
 }
 
 /// One assembled core session.
@@ -1193,6 +1337,8 @@ struct Slot {
     session_events: mpsc::UnboundedReceiver<SessionEvent>,
     turn_events: mpsc::UnboundedReceiver<TurnEvent>,
     _live: Option<LiveForwarder>,
+    /// Reports finished child agents to the host.
+    _results: Option<LiveForwarder>,
     /// Mode of the last durable session state (as hydrated or persisted).
     persisted_mode: InteractionMode,
     /// Mode selection taken by the current turn, until that turn ends.
@@ -1380,7 +1526,9 @@ pub struct HarwCoreRuntime {
     approvals: ApprovalStore,
     slots: Mutex<SlotMap>,
     models: Mutex<HashMap<SessionId, String>>,
-    live_sinks: Mutex<HashMap<SessionId, LiveSink>>,
+    /// Live sink of every session and what its child agents reported there.
+    /// Leaf lock, like the tables below.
+    links: Mutex<HashMap<SessionId, Arc<ChildLink>>>,
     /// Child-agent spawner of every built session (global agent views).
     spawners: Mutex<HashMap<SessionId, Arc<harw_core::ManagedAgentSpawner>>>,
     /// Settings for the next turn start; they outlive the cached slot.
@@ -1388,6 +1536,13 @@ pub struct HarwCoreRuntime {
     /// Leaf lock: never held across an await or while taking another lock.
     /// An entry outlives the cached slot.
     limits_view: Mutex<HashMap<SessionId, LimitsSnapshot>>,
+    /// Approvals the child agents of all sessions wait for.
+    child_approvals: Arc<ChildApprovals>,
+    /// Agent definition chosen per session; no entry = the default root.
+    /// Written only under the admission lock.
+    agents: Mutex<HashMap<SessionId, String>>,
+    /// Finished results of retired cores, until a turn has taken them.
+    carried: Mutex<HashMap<SessionId, Vec<BackgroundResult>>>,
 }
 
 impl std::fmt::Debug for HarwCoreRuntime {
@@ -1406,10 +1561,13 @@ impl HarwCoreRuntime {
             approvals: ApprovalStore::new(sessions_root),
             slots: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
-            live_sinks: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
             spawners: Mutex::new(HashMap::new()),
             selections: Mutex::new(HashMap::new()),
             limits_view: Mutex::new(HashMap::new()),
+            child_approvals: Arc::default(),
+            agents: Mutex::new(HashMap::new()),
+            carried: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1513,12 +1671,133 @@ impl HarwCoreRuntime {
             })
     }
 
-    /// The shared live-sink cell of `session` (fresh and unshared when the
-    /// table is poisoned).
-    fn live_sink(&self, session: &SessionId) -> LiveSink {
-        match self.live_sinks.lock() {
+    /// The hosted session whose subtree the child agent `agent` belongs to.
+    #[must_use]
+    pub fn root_of_agent(&self, agent: &SessionId) -> Option<SessionId> {
+        let spawners: Vec<_> = self
+            .spawners
+            .lock()
+            .ok()?
+            .iter()
+            .map(|(session, spawner)| (session.clone(), Arc::clone(spawner)))
+            .collect();
+        spawners
+            .into_iter()
+            .find(|(session, spawner)| spawner.owns_descendant(session, agent))
+            .map(|(session, _)| session)
+    }
+
+    fn spawner_of(&self, session: &SessionId) -> Option<Arc<harw_core::ManagedAgentSpawner>> {
+        self.spawners.lock().ok()?.get(session).cloned()
+    }
+
+    /// The shared live-sink cell of `session` and its child reports (fresh and
+    /// unshared when the table is poisoned).
+    fn link(&self, session: &SessionId) -> Arc<ChildLink> {
+        match self.links.lock() {
             Ok(mut table) => Arc::clone(table.entry(session.clone()).or_default()),
-            Err(_) => LiveSink::default(),
+            Err(_) => Arc::default(),
+        }
+    }
+
+    fn agent_choice(&self, session: &SessionId) -> Result<Option<String>, DriverBridgeError> {
+        Ok(self
+            .agents
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("agent table poisoned".into()))?
+            .get(session)
+            .cloned())
+    }
+
+    /// Take the cached core of `session` out of service: stop its child
+    /// agents, refuse what they wait for and keep their finished results for
+    /// the next turn. Without a cached core only waiting approvals are left.
+    ///
+    /// The caller holds the admission table and has made an in-flight
+    /// hydration unpublishable.
+    fn retire(&self, session: &SessionId) -> Result<(), DriverBridgeError> {
+        let retired = self.slots()?.remove(session);
+        let spawner = self
+            .spawners
+            .lock()
+            .ok()
+            .and_then(|mut spawners| spawners.remove(session));
+        if let Some(spawner) = spawner {
+            spawner.detach_child_approval_broker();
+            children::cancel_descendants(&spawner, session, CancelReason::Parent);
+            self.carry(
+                session,
+                children::pending_results(
+                    spawner.background_children(),
+                    spawner.child_comms(),
+                    session,
+                ),
+            );
+        }
+        let refused = self.child_approvals.reject_all(session);
+        // Not from here: this runs under the host's slot lock.
+        if !refused.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let sink = Arc::clone(&self.link(session).sink);
+            runtime.spawn(async move {
+                let sink = sink.lock().ok().and_then(|cell| cell.clone());
+                if let Some(sink) = sink {
+                    for request in refused {
+                        sink.emit(DriverEvent::ChildApprovalClosed { request });
+                    }
+                }
+            });
+        }
+        drop(retired);
+        Ok(())
+    }
+
+    /// Keep results a retired core did not deliver. A question is left out:
+    /// its child was cancelled and nobody can answer it any more.
+    fn carry(&self, session: &SessionId, results: Vec<BackgroundResult>) {
+        let results: Vec<_> = results
+            .into_iter()
+            .filter(|result| {
+                !matches!(
+                    result.source(),
+                    BackgroundSource::ChildMessage { question: true, .. }
+                )
+            })
+            .collect();
+        if results.is_empty() {
+            return;
+        }
+        if let Ok(mut carried) = self.carried.lock() {
+            let kept = carried.entry(session.clone()).or_default();
+            for result in results {
+                if !kept.iter().any(|old| old.id() == result.id()) {
+                    kept.push(result);
+                }
+            }
+        }
+    }
+
+    fn carried_results(&self, session: &SessionId) -> Vec<BackgroundResult> {
+        self.carried
+            .lock()
+            .ok()
+            .and_then(|carried| carried.get(session).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Forget exactly the carried results a turn has stored.
+    fn settle_carried(&self, session: &SessionId, ids: &[ItemId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut carried) = self.carried.lock()
+            && let Some(kept) = carried.get_mut(session)
+        {
+            kept.retain(|result| !ids.contains(result.id()));
+            if kept.is_empty() {
+                carried.remove(session);
+            }
         }
     }
 
@@ -1802,12 +2081,16 @@ impl HarwCoreRuntime {
         }
         let (event_tx, session_events) = mpsc::unbounded_channel();
         let (turn_tx, turn_events) = mpsc::unbounded_channel();
-        let admission = self
-            .admissions
-            .lock()
-            .map_err(|_| DriverBridgeError::Runtime("admission table poisoned".into()))?
-            .get(session_id)
-            .cloned();
+        let (admission, agent) = {
+            let admissions = self
+                .admissions
+                .lock()
+                .map_err(|_| DriverBridgeError::Runtime("admission table poisoned".into()))?;
+            (
+                admissions.get(session_id).cloned(),
+                self.agent_choice(session_id)?,
+            )
+        };
         // A recorded rollback is not a never-admitted legacy session. Never
         // recreate a wider legacy runtime from the durable tombstone.
         if admission
@@ -1818,7 +2101,11 @@ impl HarwCoreRuntime {
                 "session admission was discarded; trusted re-admission required".into(),
             ));
         }
-        let wiring = SessionWiring { event_tx, turn_tx };
+        let wiring = SessionWiring {
+            event_tx,
+            turn_tx,
+            agent: agent.clone(),
+        };
         let factory = Arc::clone(&self.factory);
         let id = session_id.clone();
         let title = title.map(str::to_owned);
@@ -1843,38 +2130,10 @@ impl HarwCoreRuntime {
         // A selection still waiting for its turn is newer than the default
         // the factory put into the rebuilt session.
         let selected = self.sticky_selection(session_id)?;
-        let selected_model = selected.model;
-        self.note_model(
-            session_id,
-            selected_model.as_ref().or(core.session.active_model()),
-        );
-        self.note_spawner(session_id, core.spawner.clone());
         let ceiling = core.session.default_turn_limits();
         let delegation = core.spawner.is_some();
         let policy = core.session.auto_compact().copied();
-        let live = core.session.agent_events().map(|hub| {
-            LiveForwarder(
-                tokio::spawn(forward_live(
-                    hub.subscribe(),
-                    session_id.clone(),
-                    self.live_sink(session_id),
-                ))
-                .abort_handle(),
-            )
-        });
-        let slot = Arc::new(tokio::sync::Mutex::new(Slot {
-            core,
-            session_events,
-            turn_events,
-            _live: live,
-            persisted_mode,
-            taken_mode: None,
-            applied_model: None,
-            applied_effort: None,
-            ceiling,
-            factory_percent: policy.and_then(|policy| policy.user_threshold_percent()),
-            limits: SessionLimits::default(),
-        }));
+        let submitter = core.session.registry().agent_job_submitter().cloned();
         // Hydration awaits external storage. Admission may have changed while
         // it ran; never publish a legacy/wider core under a newer admission.
         // Keep the admission lock through insertion (the same lock order as
@@ -1888,15 +2147,94 @@ impl HarwCoreRuntime {
                 "execution admission changed during session hydration; retry with current authority".into(),
             ));
         }
-        Ok(Arc::clone(
-            self.slots()?.entry(session_id.clone()).or_insert_with(|| {
+        // A session without an admission has no generation that would tell.
+        if self.agent_choice(session_id)? != agent {
+            return Err(DriverBridgeError::Runtime(
+                "agent selection changed during session hydration; retry".into(),
+            ));
+        }
+        let published = match self.slots()?.entry(session_id.clone()) {
+            // Another build won: this core must not leave a trace.
+            Entry::Occupied(winner) => return Ok(Arc::clone(winner.get())),
+            Entry::Vacant(vacant) => {
                 self.publish_limits(session_id, policy, ceiling, delegation);
                 if let Some(limits) = selected.limits {
                     self.note_limits(session_id, |view| view.narrow(&limits));
                 }
-                slot
-            }),
-        ))
+                self.note_model(
+                    session_id,
+                    selected.model.as_ref().or(core.session.active_model()),
+                );
+                self.note_spawner(session_id, core.spawner.clone());
+                let link = self.link(session_id);
+                let live = core.session.agent_events().map(|hub| {
+                    LiveForwarder(
+                        tokio::spawn(forward_live(
+                            hub.subscribe(),
+                            session_id.clone(),
+                            Arc::clone(&link.sink),
+                        ))
+                        .abort_handle(),
+                    )
+                });
+                let results = core.spawner.as_ref().map(|spawner| {
+                    self.attach_broker(session_id, spawner, &core.session, &link);
+                    LiveForwarder(
+                        tokio::spawn(children::watch_results(
+                            Arc::clone(spawner.background_children()),
+                            Arc::clone(spawner.child_comms()),
+                            session_id.clone(),
+                            Arc::clone(&link),
+                        ))
+                        .abort_handle(),
+                    )
+                });
+                Arc::clone(vacant.insert(Arc::new(tokio::sync::Mutex::new(Slot {
+                    core,
+                    session_events,
+                    turn_events,
+                    _live: live,
+                    _results: results,
+                    persisted_mode,
+                    taken_mode: None,
+                    applied_model: None,
+                    applied_effort: None,
+                    ceiling,
+                    factory_percent: policy.and_then(|policy| policy.user_threshold_percent()),
+                    limits: SessionLimits::default(),
+                }))))
+            }
+        };
+        drop(admissions);
+        // Earlier jobs of this session may run again only now that their
+        // approvals and results have a way to the host.
+        if let Some(submitter) = submitter {
+            submitter.start_recovery();
+        }
+        Ok(published)
+    }
+
+    /// Without an approval actor nobody could answer: the broker stays away
+    /// and every approval of a child is refused.
+    fn attach_broker(
+        &self,
+        session_id: &SessionId,
+        spawner: &harw_core::ManagedAgentSpawner,
+        session: &AgentSession,
+        link: &ChildLink,
+    ) {
+        let actor = session
+            .spawn_context()
+            .and_then(|context| context.approval_actor.clone());
+        if let Some(actor) = actor {
+            spawner.attach_child_approval_broker(Arc::new(HostedApprovalBroker {
+                root: session_id.clone(),
+                actor,
+                store: self.approvals.clone(),
+                sink: Arc::clone(&link.sink),
+                waiting: Arc::clone(&self.child_approvals),
+            }));
+        }
     }
 
     async fn existing_slot(
@@ -1905,6 +2243,21 @@ impl HarwCoreRuntime {
     ) -> Result<Arc<tokio::sync::Mutex<Slot>>, DriverBridgeError> {
         self.slot(session_id, None).await
     }
+}
+
+/// Bump the generation of a recorded admission, so that an in-flight hydration
+/// cannot publish its core. Never creates an entry: one without an admission
+/// is the tombstone of a discarded session.
+fn bump_generation(
+    admissions: &mut HashMap<SessionId, AdmissionState>,
+    session: &SessionId,
+) -> Result<(), DriverBridgeError> {
+    if let Some(state) = admissions.get_mut(session) {
+        state.generation = state.generation.checked_add(1).ok_or_else(|| {
+            DriverBridgeError::Runtime("admission generation exhausted".into())
+        })?;
+    }
+    Ok(())
 }
 
 /// Reports the start of each model call of one leg.
@@ -2050,18 +2403,20 @@ impl CoreRuntime for HarwCoreRuntime {
             .admissions
             .lock()
             .map_err(|_| DriverBridgeError::Runtime("admission table poisoned".into()))?;
-        match admissions
+        let previous = admissions
             .get(session_id)
-            .and_then(|state| state.admission.as_ref())
-        {
-            Some(previous) if previous == &admission => return Ok(()),
-            Some(_) => {
-                return Err(DriverBridgeError::Runtime(
-                    "creator authority changed; cached runtime cannot safely reuse its permissions"
-                        .into(),
-                ));
-            }
-            None => {}
+            .and_then(|state| state.admission.as_ref());
+        if previous == Some(&admission) {
+            return Ok(());
+        }
+        if previous.is_some() {
+            // The recorded admission stays, but nothing goes on under it.
+            bump_generation(&mut admissions, session_id)?;
+            self.retire(session_id)?;
+            return Err(DriverBridgeError::Runtime(
+                "creator authority changed; cached runtime cannot safely reuse its permissions"
+                    .into(),
+            ));
         }
         // Recovery may already have hydrated a dedicated-host session for
         // transcript/approval inspection. Rehydrate it with trusted authority
@@ -2071,8 +2426,7 @@ impl CoreRuntime for HarwCoreRuntime {
             .map_or(0, |state| state.generation)
             .checked_add(1)
             .ok_or_else(|| DriverBridgeError::Runtime("admission generation exhausted".into()))?;
-        self.slots()?.remove(session_id);
-        self.note_spawner(session_id, None);
+        self.retire(session_id)?;
         admissions.insert(
             session_id.clone(),
             AdmissionState {
@@ -2093,8 +2447,7 @@ impl CoreRuntime for HarwCoreRuntime {
             .map_or(0, |state| state.generation)
             .checked_add(1)
             .ok_or_else(|| DriverBridgeError::Runtime("admission generation exhausted".into()))?;
-        self.slots()?.remove(session_id);
-        self.note_spawner(session_id, None);
+        self.retire(session_id)?;
         // Keep a tombstone so an older asynchronous hydration cannot publish
         // after rollback (including the None -> scoped -> None ABA case).
         admissions.insert(
@@ -2108,8 +2461,14 @@ impl CoreRuntime for HarwCoreRuntime {
             .lock()
             .map_err(|_| DriverBridgeError::Runtime("model table poisoned".into()))?
             .remove(session_id);
-        if let Ok(mut sinks) = self.live_sinks.lock() {
-            sinks.remove(session_id);
+        if let Ok(mut links) = self.links.lock() {
+            links.remove(session_id);
+        }
+        if let Ok(mut agents) = self.agents.lock() {
+            agents.remove(session_id);
+        }
+        if let Ok(mut carried) = self.carried.lock() {
+            carried.remove(session_id);
         }
         drop(admissions);
         self.selections()?.remove(session_id);
@@ -2127,13 +2486,8 @@ impl CoreRuntime for HarwCoreRuntime {
             .map_err(|_| DriverBridgeError::Runtime("admission table poisoned".into()))?;
         // Bump the generation so an in-flight hydration cannot publish the
         // forgotten core; the admission itself stays (no tombstone).
-        if let Some(state) = admissions.get_mut(session_id) {
-            state.generation = state.generation.checked_add(1).ok_or_else(|| {
-                DriverBridgeError::Runtime("admission generation exhausted".into())
-            })?;
-        }
-        self.slots()?.remove(session_id);
-        self.note_spawner(session_id, None);
+        bump_generation(&mut admissions, session_id)?;
+        self.retire(session_id)?;
         // `selections` stays: the operator chose those settings for the next
         // turn, which runs on the rehydrated core. So does `limits_view`: the
         // last turn is still the last turn.
@@ -2219,6 +2573,18 @@ impl CoreRuntime for HarwCoreRuntime {
         Box::pin(async move {
             let slot = self.existing_slot(session_id).await?;
             let mut guard = slot.lock().await;
+            // The core refuses such a turn without a history, and without a
+            // result there is nothing to say.
+            if input.background_only
+                && (guard.core.session.history().is_empty()
+                    || !self.has_background_results(session_id))
+            {
+                return Ok(CoreOutcome::Completed);
+            }
+            let carried = self.carried_results(session_id);
+            let carried_ids: Vec<ItemId> =
+                carried.iter().map(|result| result.id().clone()).collect();
+            input.background_results.extend(carried);
             self.start_turn(session_id, &mut guard, input.rewind_before.is_some())
                 .await?;
             input.control = self.begin_turn_budget(session_id, &guard, input.control);
@@ -2242,7 +2608,13 @@ impl CoreRuntime for HarwCoreRuntime {
             let observe =
                 |event: &TurnEvent| self.note_limits(session_id, |view| view.observe(event));
             let result = drive(leg, session_events, turn_events, &events, &observe).await;
-            self.end_leg(session_id, &mut guard, result).await
+            let result = self.end_leg(session_id, &mut guard, result).await;
+            // They were stored before the first model call. After an error that
+            // is uncertain; the same id keeps a repeat from doubling them.
+            if result.is_ok() {
+                self.settle_carried(session_id, &carried_ids);
+            }
+            result
         })
     }
 
@@ -2526,10 +2898,83 @@ impl CoreRuntime for HarwCoreRuntime {
     }
 
     fn bind_live_sink(&self, session_id: &SessionId, sink: Arc<dyn EventSink>) {
-        let cell = self.live_sink(session_id);
-        if let Ok(mut bound) = cell.lock() {
-            *bound = Some(sink);
+        self.link(session_id).bind(sink);
+    }
+
+    fn supports_agent_selection(&self) -> bool {
+        true
+    }
+
+    fn select_agent(
+        &self,
+        session_id: &SessionId,
+        agent: Option<&str>,
+    ) -> Result<(), DriverBridgeError> {
+        let mut admissions = self
+            .admissions
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("admission table poisoned".into()))?;
+        if self.agent_choice(session_id)?.as_deref() == agent {
+            return Ok(());
         }
+        if self.has_running_agents(session_id) {
+            return Err(DriverBridgeError::Runtime(
+                "child agents of this session are still running".into(),
+            ));
+        }
+        bump_generation(&mut admissions, session_id)?;
+        self.retire(session_id)?;
+        let mut agents = self
+            .agents
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("agent table poisoned".into()))?;
+        match agent {
+            Some(agent) => agents.insert(session_id.clone(), agent.to_owned()),
+            None => agents.remove(session_id),
+        };
+        Ok(())
+    }
+
+    fn has_background_results(&self, session_id: &SessionId) -> bool {
+        let carried = self
+            .carried
+            .lock()
+            .is_ok_and(|carried| carried.get(session_id).is_some_and(|kept| !kept.is_empty()));
+        carried
+            || self.spawner_of(session_id).is_some_and(|spawner| {
+                !children::pending_results(
+                    spawner.background_children(),
+                    spawner.child_comms(),
+                    session_id,
+                )
+                .is_empty()
+            })
+    }
+
+    fn has_running_agents(&self, session_id: &SessionId) -> bool {
+        self.spawner_of(session_id)
+            .is_some_and(|spawner| children::has_running(&spawner, session_id))
+    }
+
+    fn stop_all_agents(&self, session_id: &SessionId) -> usize {
+        self.spawner_of(session_id).map_or(0, |spawner| {
+            children::cancel_descendants(&spawner, session_id, CancelReason::User)
+        })
+    }
+
+    fn child_approval_waiting(&self, session_id: &SessionId, request: &ApprovalId) -> bool {
+        self.child_approvals.is_waiting(session_id, request)
+    }
+
+    fn resolve_child_approval(
+        &self,
+        session_id: &SessionId,
+        request: &ApprovalId,
+        decision: ReviewDecision,
+        reason: Option<&str>,
+    ) -> bool {
+        self.child_approvals
+            .resolve(session_id, request, decision, reason)
     }
 }
 

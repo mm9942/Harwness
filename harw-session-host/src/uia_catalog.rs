@@ -29,6 +29,9 @@ pub use avatar::{MAX_AVATAR_INPUT_BYTES, PersonalAvatar};
 mod lifecycle;
 pub use lifecycle::{LifecycleChange, PersonalUiaLifecycle, PersonalUiaState};
 
+mod policy;
+pub use policy::{PersonalUiaPolicy, PolicyScope};
+
 mod settings;
 pub use settings::PersonalUiaDeviceChoices;
 
@@ -484,9 +487,13 @@ impl PersonalUiaCatalog {
     }
 
     fn encode(entry: &impl Serialize) -> Result<Vec<u8>, HostError> {
+        Self::encode_within(entry, MAX_RECORD_BYTES)
+    }
+
+    fn encode_within(entry: &impl Serialize, max: usize) -> Result<Vec<u8>, HostError> {
         let bytes = serde_json::to_vec(entry)
             .map_err(|_| HostError::Protocol("could not encode personal UIA metadata".into()))?;
-        if bytes.len() > MAX_RECORD_BYTES {
+        if bytes.len() > max {
             return Err(HostError::Protocol(
                 "personal UIA metadata exceeds limit".into(),
             ));
@@ -581,6 +588,14 @@ impl PersonalUiaCatalog {
     }
 
     fn read_private<T: DeserializeOwned>(&self, name: &Path) -> Result<Option<T>, HostError> {
+        self.read_private_within(name, MAX_RECORD_BYTES)
+    }
+
+    fn read_private_within<T: DeserializeOwned>(
+        &self,
+        name: &Path,
+        max: usize,
+    ) -> Result<Option<T>, HostError> {
         let fd = self.directory.as_fd();
         let file = match open_beneath(fd, name, OpenMode::read_only()) {
             Ok(file) => file,
@@ -594,9 +609,8 @@ impl PersonalUiaCatalog {
             ));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_RECORD_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_RECORD_BYTES {
+        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > max {
             return Err(HostError::Storage(
                 "personal UIA catalog record exceeds limit".into(),
             ));

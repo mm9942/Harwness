@@ -430,5 +430,77 @@
     "ko": "목록으로 돌아가기",
     "vi": "Quay lại danh sách",
     "hi": "सूची पर वापस जाएँ"
+  },
+  "uia_notices.work_verified": {
+    "en": "Work is finished and passed all its checks. You can review the result and decide on it.",
+    "de": "Eine Arbeit ist fertig und hat alle Prüfungen bestanden. Du kannst das Ergebnis ansehen und darüber entscheiden.",
+    "es": "Un trabajo ha terminado y ha superado todas sus comprobaciones. Puedes revisar el resultado y decidir sobre él.",
+    "fr": "Un travail est terminé et a réussi toutes ses vérifications. Vous pouvez examiner le résultat et statuer.",
+    "pt": "Um trabalho terminou e passou em todas as verificações. Você pode revisar o resultado e decidir sobre ele.",
+    "ja": "作業が完了し、すべての確認に合格しました。結果を確認して決定できます。",
+    "zh-CN": "一项工作已完成并通过了所有检查。你可以查看结果并作出决定。",
+    "ko": "작업이 끝났고 모든 검사를 통과했습니다. 결과를 검토하고 결정할 수 있습니다.",
+    "vi": "Một công việc đã hoàn tất và vượt qua mọi kiểm tra. Bạn có thể xem kết quả và quyết định.",
+    "hi": "एक कार्य पूरा हो गया और उसकी सभी जाँचें सफल रहीं। आप परिणाम देखकर उस पर निर्णय ले सकते हैं।"
+  },
+  "uia_notices.work_reported": {
+    "en": "Work was reported as finished. Its result has not been checked independently.",
+    "de": "Eine Arbeit wurde als fertig gemeldet. Ihr Ergebnis wurde nicht unabhängig geprüft.",
+    "es": "Se ha informado de que un trabajo ha terminado. Su resultado no se ha comprobado de forma independiente.",
+    "fr": "Un travail a été signalé comme terminé. Son résultat n’a pas été vérifié de façon indépendante.",
+    "pt": "Um trabalho foi informado como concluído. O resultado não foi verificado de forma independente.",
+    "ja": "作業の完了が報告されました。結果は独立して確認されていません。",
+    "zh-CN": "一项工作被报告为已完成。其结果尚未经过独立检查。",
+    "ko": "작업이 끝났다고 보고되었습니다. 결과는 독립적으로 검사되지 않았습니다.",
+    "vi": "Một công việc được báo là đã hoàn tất. Kết quả chưa được kiểm tra độc lập.",
+    "hi": "एक कार्य के पूरा होने की सूचना मिली है। उसके परिणाम की स्वतंत्र जाँच नहीं हुई है।"
+  },
+  "uia_notices.work_failed": {
+    "en": "Work failed. The work list shows its current state.",
+    "de": "Eine Arbeit ist fehlgeschlagen. Die Auftragsliste zeigt den aktuellen Stand.",
+    "es": "Un trabajo ha fallado. La lista de tareas muestra su estado actual.",
+    "fr": "Un travail a échoué. La liste des tâches indique son état actuel.",
+    "pt": "Um trabalho falhou. A lista de tarefas mostra o estado atual.",
+    "ja": "作業が失敗しました。現在の状態はジョブ一覧で確認できます。",
+    "zh-CN": "一项工作失败了。任务列表显示其当前状态。",
+    "ko": "작업이 실패했습니다. 작업 목록에서 현재 상태를 볼 수 있습니다.",
+    "vi": "Một công việc đã thất bại. Danh sách công việc cho biết trạng thái hiện tại.",
+    "hi": "एक कार्य विफल हो गया। कार्य सूची में उसकी वर्तमान स्थिति दिखती है।"
+  },
+  "uia_notices.work_timed_out": {
+    "en": "Work ran out of time. The work list shows its current state.",
+    "de": "Bei einer Arbeit ist die Zeit abgelaufen. Die Auftragsliste zeigt den aktuellen Stand.",
+    "es": "A un trabajo se le ha agotado el tiempo. La lista de tareas muestra su estado actual.",
+    "fr": "Un travail a dépassé le temps imparti. La liste des tâches indique son état actuel.",
+    "pt": "O tempo de um trabalho se esgotou. A lista de tarefas mostra o estado atual.",
+    "ja": "作業が時間切れになりました。現在の状態はジョブ一覧で確認できます。",
+    "zh-CN": "一项工作已超时。任务列表显示其当前状态。",
+    "ko": "작업 시간이 초과되었습니다. 작업 목록에서 현재 상태를 볼 수 있습니다.",
+    "vi": "Một công việc đã hết thời gian. Danh sách công việc cho biết trạng thái hiện tại.",
+    "hi": "एक कार्य का समय समाप्त हो गया। कार्य सूची में उसकी वर्तमान स्थिति दिखती है।"
+  },
+  "uia_notices.work_blocked": {
+    "en": "Work has stopped and cannot continue on its own. The work list shows its current state.",
+    "de": "Eine Arbeit ist angehalten und kommt allein nicht weiter. Die Auftragsliste zeigt den aktuellen Stand.",
+    "es": "Un trabajo se ha detenido y no puede continuar por sí solo. La lista de tareas muestra su estado actual.",
+    "fr": "Un travail s’est arrêté et ne peut pas continuer seul. La liste des tâches indique son état actuel.",
+    "pt": "Um trabalho parou e não consegue continuar sozinho. A lista de tarefas mostra o estado atual.",
+    "ja": "作業が停止し、自動では続行できません。現在の状態はジョブ一覧で確認できます。",
+    "zh-CN": "一项工作已停止，无法自行继续。任务列表显示其当前状态。",
+    "ko": "작업이 멈췄고 스스로 계속할 수 없습니다. 작업 목록에서 현재 상태를 볼 수 있습니다.",
+    "vi": "Một công việc đã dừng và không thể tự tiếp tục. Danh sách công việc cho biết trạng thái hiện tại.",
+    "hi": "एक कार्य रुक गया है और अपने आप आगे नहीं बढ़ सकता। कार्य सूची में उसकी वर्तमान स्थिति दिखती है।"
+  },
+  "uia_notices.work_waiting": {
+    "en": "Work has stopped and is waiting for your decision. The work list shows its current state.",
+    "de": "Eine Arbeit ist angehalten und wartet auf deine Entscheidung. Die Auftragsliste zeigt den aktuellen Stand.",
+    "es": "Un trabajo se ha detenido y espera tu decisión. La lista de tareas muestra su estado actual.",
+    "fr": "Un travail s’est arrêté et attend votre décision. La liste des tâches indique son état actuel.",
+    "pt": "Um trabalho parou e aguarda sua decisão. A lista de tarefas mostra o estado atual.",
+    "ja": "作業が停止し、あなたの決定を待っています。現在の状態はジョブ一覧で確認できます。",
+    "zh-CN": "一项工作已停止，正在等待你的决定。任务列表显示其当前状态。",
+    "ko": "작업이 멈췄고 결정을 기다리고 있습니다. 작업 목록에서 현재 상태를 볼 수 있습니다.",
+    "vi": "Một công việc đã dừng và đang chờ quyết định của bạn. Danh sách công việc cho biết trạng thái hiện tại.",
+    "hi": "एक कार्य रुक गया है और आपके निर्णय की प्रतीक्षा कर रहा है। कार्य सूची में उसकी वर्तमान स्थिति दिखती है।"
   }
 }

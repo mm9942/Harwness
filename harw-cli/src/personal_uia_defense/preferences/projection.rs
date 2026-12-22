@@ -190,6 +190,52 @@ fn project(a: &Assignment, policies: &Preferences, target: Holdout<'_>) -> (Valu
     )
 }
 
+impl Preferences {
+    /// Reviewed choices to explain in the chat, one entry per live field. A
+    /// chat has no receipt of the current operator, so this only accepts
+    /// decisions of one person and names none of them. None without such a
+    /// person. Unlike [`advice`] it never accompanies a proposal.
+    pub(in crate::personal_uia_defense) fn reviewed(
+        &self,
+        a: &Assignment,
+        at: i64,
+    ) -> Option<Value> {
+        a.grant
+            .as_ref()
+            .filter(|grant| grant.learn && at < grant.expires_unix)?;
+        let usable: Vec<_> = a
+            .decisions
+            .iter()
+            .filter(|d| {
+                d.expires_unix > at && d.usage != DodDecisionUse::Ignore && d.actor.is_some()
+            })
+            .collect();
+        let actor = usable.first()?.actor;
+        if usable.iter().any(|d| d.actor != actor) {
+            return None;
+        }
+        let prior: Vec<_> = usable
+            .into_iter()
+            .filter(|d| {
+                !self
+                    .fields
+                    .iter()
+                    .any(|p| p.expires_unix > at && one_off(p, d))
+            })
+            .collect();
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .filter_map(|p| {
+                let mut view = summarize(p, &prior, at)?;
+                view["support"] = json!(view["support"].as_array().map_or(0, Vec::len));
+                Some(view)
+            })
+            .collect();
+        Some(json!(fields))
+    }
+}
+
 pub(in crate::personal_uia_defense) fn advice(
     result: &mut Value,
     locked: &Locked<'_>,
@@ -237,3 +283,124 @@ pub(in crate::personal_uia_defense) fn advice(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reviewed_tests {
+    use harw_protocol::dod::{AnswerDisposition, AnswerRequest, QuestionTicket};
+
+    use super::*;
+    use crate::personal_uia_defense::{Duty, state::fixture};
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    const ALLOW: TriageAnswer = TriageAnswer::AllowCurrent;
+    const LOW: TriageAnswer = TriageAnswer::TreatAsLow;
+
+    fn decision(index: u8, answer: TriageAnswer) -> Decision {
+        let dispatcher = "0b4dac99-8300-42da-bb65-c44740a638d4";
+        Decision {
+            context: ContentDigest::of(b"context"),
+            position: FeedCursor {
+                instance: dispatcher.into(),
+                sequence: index.into(),
+            },
+            receipt: AnswerReceipt {
+                request: AnswerRequest {
+                    request_id: format!("01234567-89ab-4cde-afe1-{index:012}"),
+                    ticket: QuestionTicket {
+                        owner_epoch: dispatcher.into(),
+                        finding_id: format!("01234567-89ab-4cde-aed1-{index:012}"),
+                        record_digest: ContentDigest::of(&[index]).to_string(),
+                        revision: index.into(),
+                    },
+                    answer,
+                },
+                accepted_unix: 10 + i64::from(index),
+                disposition: AnswerDisposition::SkippedCurrentTriage,
+            },
+            expires_unix: 80,
+            usage: DodDecisionUse::Normal,
+            actor: Some(ContentDigest::of(b"operator")),
+        }
+    }
+
+    /// Every decision is an observed choice of one field until 70.
+    fn learned(duty: Duty, decisions: Vec<Decision>) -> TestResult<(Assignment, Preferences)> {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let state =
+            fixture::assigned(&principal, None, 90)?.granted(&principal, &[duty], 80, 10)?;
+        let mut a = state.current(&principal)?.clone();
+        a.decisions = decisions;
+        let mut rows = Vec::new();
+        for d in &a.decisions {
+            rows.push(Observation {
+                source: source(d)?,
+                value: Choice::Observed,
+                revision: 1,
+                id: ContentDigest::of(b"row"),
+            });
+        }
+        let mut preferences = Preferences::default();
+        preferences.fields.push(Policy {
+            field: Field::DecisionPattern,
+            enrollment: ContentDigest::of(b"enrollment"),
+            expires_unix: 70,
+            pinned: false,
+            rows,
+        });
+        Ok((a, preferences))
+    }
+
+    fn view(decisions: Vec<Decision>) -> TestResult<Option<Value>> {
+        let (a, preferences) = learned(Duty::Learn, decisions)?;
+        Ok(preferences.reviewed(&a, 50))
+    }
+
+    #[test]
+    fn a_chat_learns_the_strength_of_past_choices_but_no_receipt() -> TestResult {
+        let single = view(vec![decision(1, ALLOW)])?.ok_or("single")?;
+        assert_eq!(single[0]["confidence"], "single_decision");
+        assert_eq!(single[0]["support"], 1);
+        assert!(single[0].get("historical_choice").is_none());
+
+        let pattern = view(vec![decision(1, ALLOW), decision(2, ALLOW)])?.ok_or("pattern")?;
+        assert_eq!(pattern[0]["confidence"], "tentative_pattern");
+        assert_eq!(pattern[0]["historical_choice"], "allow_current");
+        assert_eq!(pattern[0]["support"], 2);
+        assert_eq!(pattern[0]["valid_until_unix"], 70);
+        let text = pattern.to_string();
+        for hidden in ["01234567", "request_id", "occurrence", "decided_unix"] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
+
+        let conflict = view(vec![decision(1, ALLOW), decision(2, LOW)])?.ok_or("conflict")?;
+        assert_eq!(conflict[0]["confidence"], "conflicting_evidence");
+        assert!(conflict[0].get("historical_choice").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_usable_decisions_of_one_person_count() -> TestResult {
+        let mut other = decision(2, ALLOW);
+        other.actor = Some(ContentDigest::of(b"another operator"));
+        assert!(view(vec![decision(1, ALLOW), other.clone()])?.is_none());
+
+        // An ignored or expired decision neither supports nor contradicts.
+        other.usage = DodDecisionUse::Ignore;
+        let mut expired = decision(3, LOW);
+        expired.expires_unix = 50;
+        let kept = view(vec![decision(1, ALLOW), other.clone(), expired.clone()])?;
+        let kept = kept.ok_or("kept")?;
+        assert_eq!(kept[0]["confidence"], "single_decision");
+        assert_eq!(kept[0]["support"], 1);
+        assert!(view(vec![other, expired])?.is_none());
+
+        // Neither another duty nor an ended grant or field shows anything.
+        let (a, preferences) = learned(Duty::Orient, vec![decision(1, ALLOW)])?;
+        assert!(preferences.reviewed(&a, 50).is_none());
+        let (a, preferences) = learned(Duty::Learn, vec![decision(1, ALLOW)])?;
+        assert_eq!(preferences.reviewed(&a, 70), Some(json!([])));
+        assert!(preferences.reviewed(&a, 80).is_none());
+        Ok(())
+    }
+}

@@ -342,6 +342,25 @@ impl<'selection> AssistantConversationV2<'selection> {
         Ok(AssistantSubmitV2Intent { inner, receipt })
     }
 
+    /// Obtain the lookup-only identity before attempting the send. Encrypt
+    /// these bytes in platform-local storage before dispatch. Never transmit
+    /// them to another client, include them in logs or treat them as consent.
+    ///
+    /// # Errors
+    /// Fails for a retired visit or an intent prepared on a different proof.
+    pub fn encode_submit_checkpoint(
+        &self,
+        intent: &AssistantSubmitV2Intent,
+    ) -> crate::Result<Vec<u8>> {
+        self.channel
+            .encode_submit_checkpoint(
+                &self.selection.instance,
+                self.selection.config_revision,
+                &intent.inner,
+            )
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
     /// Attempt this exact prepared message once. `stop` can end it from another
     /// task. A RefreshRequired outcome leaves submission disabled until the
     /// newest authorized page is read. Never send the message again by itself.

@@ -147,7 +147,7 @@ impl AssistantDefensePolicy {
 }
 
 /// An approved model route and the place where the redacted summary goes.
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantDefenseProcessor {
     pub route: String,

@@ -47,6 +47,7 @@ fn check(event: Observation, before: u64, now: Timestamp, verdict: Verdict) -> C
         receipt: ContentDigest::of(b"verified observation"),
         processor: None,
         reservation: None,
+        message: None,
     }
 }
 
@@ -409,6 +410,13 @@ fn operator_flags_cannot_turn_into_session_overrides() -> TestResult {
     assert!(parse(&["pin", "--field", "initiative"]).is_err());
     assert!(parse(&["resolve", "--scope", "plan", "--once", "launch-a-tool"]).is_err());
     assert!(parse(&["status", "--source", "private.json"]).is_err());
+    for memory in ["on", "off"] {
+        parse(&["conversation", "--memory", memory])?;
+        parse(&["conversation", "--memory", memory, "--confirm", "token"])?;
+    }
+    assert!(parse(&["conversation"]).is_err());
+    assert!(parse(&["conversation", "--memory", "maybe"]).is_err());
+    assert!(parse(&["conversation", "--memory", "off", "--thread", "other"]).is_err());
     Ok(())
 }
 
@@ -459,5 +467,35 @@ fn independent_review_needs_local_opt_in_and_checked_head_publication() -> TestR
     );
     let (persisted, after) = store::peek_learning(&instance, &record)?;
     assert!(persisted == current && after == previous);
+    Ok(())
+}
+
+#[test]
+fn added_journal_members_stay_out_of_older_entries() -> TestResult {
+    let mut state = State::default();
+    assert!(state.is_empty());
+    let stored = serde_json::to_value(&state)?;
+    assert!(stored.get("requests").is_none());
+    let checked = check(message(3), 0, Timestamp::UNIX_EPOCH, Verdict::Applied);
+    assert!(serde_json::to_value(&checked)?.get("message").is_none());
+
+    state.generation = 40;
+    let request = |revision: u64| state::Request {
+        id: ContentDigest::of(&revision.to_be_bytes()),
+        content: ContentDigest::of(b"content"),
+        revision,
+        receipt: ContentDigest::of(b"receipt"),
+    };
+    for revision in 1..=40 {
+        state.remember_request(request(revision));
+    }
+    state.validate(0)?;
+    assert!(state.request(request(8).id).is_none());
+    assert_eq!(state.request(request(9).id), Some(&request(9)));
+    let mut future = state.clone();
+    future.remember_request(request(41));
+    assert!(future.validate(0).is_err());
+    state.remember_request(request(40));
+    assert!(state.validate(0).is_err(), "one ID names one request");
     Ok(())
 }

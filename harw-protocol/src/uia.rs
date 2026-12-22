@@ -178,14 +178,15 @@ pub use cooperation::{
     ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
     ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_CONTRIBUTION_FINDINGS,
     ASSISTANT_COOPERATION_PAGE, ASSISTANT_COOPERATION_ROWS, ASSISTANT_GROUP_MEMBERS,
-    ASSISTANT_PROPOSAL_PAGE, AssistantBlockedReason, AssistantCheckOutcome, AssistantContribution,
-    AssistantContributionCheck, AssistantContributionKind, AssistantContributionReceipt,
-    AssistantContributionResult, AssistantContributionSpec, AssistantContributionState,
-    AssistantCooperationAction, AssistantCooperationChange, AssistantCooperationGrant,
-    AssistantCooperationReply, AssistantCooperationRequest, AssistantCooperationResult,
-    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-    AssistantGroupMember, AssistantGroupRole, AssistantProposalGrant, AssistantSharedItem,
-    AssistantStepEvidence, AssistantStepProposal,
+    ASSISTANT_PROPOSAL_PAGE, AssistantBlockedReason, AssistantCheckOutcome, AssistantComparedTask,
+    AssistantComparisonRow, AssistantContribution, AssistantContributionCheck,
+    AssistantContributionKind, AssistantContributionReceipt, AssistantContributionResult,
+    AssistantContributionSpec, AssistantContributionState, AssistantCooperationAction,
+    AssistantCooperationChange, AssistantCooperationGrant, AssistantCooperationReply,
+    AssistantCooperationRequest, AssistantCooperationResult, AssistantGroup, AssistantGroupBudget,
+    AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole,
+    AssistantProposalGrant, AssistantResultComparison, AssistantSharedItem, AssistantStepEvidence,
+    AssistantStepProposal,
 };
 mod defense;
 pub use defense::{

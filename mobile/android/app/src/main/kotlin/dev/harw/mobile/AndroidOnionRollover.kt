@@ -17,6 +17,7 @@ import android.util.AtomicFile
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -113,6 +114,17 @@ private val RolloverLock = Any()
 /** Outlives the screen that started a recovery, which may still read its file. */
 private val RecoveryCleanup by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
 
+/** A failure whose visible text is a resource; the message stays English. */
+internal interface LocalizedFailure {
+    val textRes: Int
+}
+
+internal class LocalizedStateFailure(@StringRes override val textRes: Int, message: String) :
+    IllegalStateException(message), LocalizedFailure
+
+internal class LocalizedArgumentFailure(@StringRes override val textRes: Int, message: String) :
+    IllegalArgumentException(message), LocalizedFailure
+
 internal data class OnionRolloverProfileVisit(
     val profile: ServerProfile,
     val deviceNodeId: String,
@@ -155,9 +167,17 @@ internal fun onionRotation(profileKey: String, status: MobileOnionRolloverStatus
     offerExpiresAtMs = status.offerExpiresAtMs,
 )
 
-internal fun readOnionRolloverRole(input: InputStream): String =
-    readBounded(input, MaxRoleBytes, "Invalid public Onion rollover role.")
-        .decodeToString(throwOnInvalidSequence = true)
+internal fun readOnionRolloverRole(input: InputStream): String {
+    val bytes = try {
+        readBounded(input, MaxRoleBytes, "Invalid public Onion rollover role.")
+    } catch (_: IllegalArgumentException) {
+        throw LocalizedArgumentFailure(
+            R.string.l10n_connection_onion_invalid_role,
+            "Invalid public Onion rollover role.",
+        )
+    }
+    return bytes.decodeToString(throwOnInvalidSequence = true)
+}
 
 internal fun readOnionRolloverRecovery(input: InputStream, invalid: String): ByteArray =
     readBounded(input, MaxRecoveryBundleBytes, invalid)
@@ -192,7 +212,12 @@ internal class AndroidOnionRollover(context: Context) {
         val location = File(directory, profileKey)
         val record = File(location, "role.json")
         if (marker == null) {
-            check(Files.notExists(location.toPath(), NOFOLLOW_LINKS)) { "The saved Onion rollover role cannot be verified." }
+            if (!Files.notExists(location.toPath(), NOFOLLOW_LINKS)) {
+                throw LocalizedStateFailure(
+                    R.string.l10n_connection_onion_role_unverifiable,
+                    "The saved Onion rollover role cannot be verified.",
+                )
+            }
             return@synchronized null
         }
         requireMarker(store, marker)
@@ -235,13 +260,23 @@ internal class AndroidOnionRollover(context: Context) {
 
     fun install(core: MobileCore, profile: ServerProfile, consent: ReviewedOnionRollover) = synchronized(RolloverLock) {
         val checked = core.reviewOnionRollover(profile, consent.publicRole)
-        check(checked == consent.review) { "The selected server or device enrollment changed." }
+        if (checked != consent.review) {
+            throw LocalizedStateFailure(
+                R.string.l10n_connection_onion_selection_changed,
+                "The selected server or device enrollment changed.",
+            )
+        }
         require(Digest.matches(checked.profileKey) && Digest.matches(checked.roleKey))
         val rolePrefix = "$RolePrefix${checked.profileKey}."
         val marker = rolePrefix + checked.roleKey
         val store = keyStore()
         val previous = aliases(store, rolePrefix, limit = 2).singleOrNullOrThrow()
-        check(previous == null || previous == marker) { "This profile already has a different enrolled Onion rollover role." }
+        if (previous != null && previous != marker) {
+            throw LocalizedStateFailure(
+                R.string.l10n_connection_onion_other_role,
+                "This profile already has a different enrolled Onion rollover role.",
+            )
+        }
 
         val location = File(directory, checked.profileKey)
         val record = File(location, "role.json")
@@ -249,8 +284,11 @@ internal class AndroidOnionRollover(context: Context) {
         ensureDirectory(directory)
         ensureDirectory(location)
         if (previous == null) {
-            check(Files.notExists(record.toPath(), NOFOLLOW_LINKS) && Files.notExists(journal.toPath(), NOFOLLOW_LINKS)) {
-                "An earlier Onion rollover enrollment requires recovery."
+            if (!Files.notExists(record.toPath(), NOFOLLOW_LINKS) || !Files.notExists(journal.toPath(), NOFOLLOW_LINKS)) {
+                throw LocalizedStateFailure(
+                    R.string.l10n_connection_onion_needs_recovery,
+                    "An earlier Onion rollover enrollment requires recovery.",
+                )
             }
             // Persist opt-in first. A lost role file may never restore v1 routing.
             createMarker(store, marker)
@@ -259,8 +297,11 @@ internal class AndroidOnionRollover(context: Context) {
         if (Files.notExists(record.toPath(), NOFOLLOW_LINKS)) {
             writeRole(record, consent.publicRole)
         } else {
-            check(core.reviewOnionRollover(profile, readRole(record)) == checked) {
-                "This profile already has a different enrolled Onion rollover role."
+            if (core.reviewOnionRollover(profile, readRole(record)) != checked) {
+                throw LocalizedStateFailure(
+                    R.string.l10n_connection_onion_other_role,
+                    "This profile already has a different enrolled Onion rollover role.",
+                )
             }
         }
         val stored = readRole(record)
@@ -288,18 +329,29 @@ internal class AndroidOnionRollover(context: Context) {
         core: MobileCore, profile: ServerProfile, roleKey: String,
         document: String, reviewed: MobileOnionRecoveryEndpoint, replaces: String?,
     ) = synchronized(RolloverLock) {
-        check(recoveryEndpoint(core, profile, roleKey)?.second?.endpointKey == replaces) {
-            "The saved recovery service changed."
+        if (recoveryEndpoint(core, profile, roleKey)?.second?.endpointKey != replaces) {
+            throw LocalizedStateFailure(
+                R.string.l10n_connection_onion_recovery_service_changed,
+                "The saved recovery service changed.",
+            )
         }
-        check(core.reviewOnionRecoveryEndpoint(profile, roleKey, document) == reviewed) {
-            "The reviewed recovery service changed."
+        if (core.reviewOnionRecoveryEndpoint(profile, roleKey, document) != reviewed) {
+            throw LocalizedStateFailure(
+                R.string.l10n_connection_onion_reviewed_service_changed,
+                "The reviewed recovery service changed.",
+            )
         }
         writeRole(recoveryRecord(core, profile, roleKey), document)
     }
 
     private fun recoveryRecord(core: MobileCore, profile: ServerProfile, roleKey: String): File {
         // Also proves the marker, so this never creates a directory for an unenrolled profile.
-        check(mountRoleKey(core, profile) == roleKey) { "The enrolled Onion rollover role changed." }
+        if (mountRoleKey(core, profile) != roleKey) {
+            throw LocalizedStateFailure(
+                R.string.l10n_connection_onion_role_changed,
+                "The enrolled Onion rollover role changed.",
+            )
+        }
         val profileKey = checkNotNull(core.onionRolloverProfileKey(profile))
         require(Digest.matches(profileKey))
         return File(File(directory, profileKey), "recovery-endpoint.json")
@@ -385,7 +437,12 @@ internal fun clearOnionRotationNotices(context: Context) {
 internal fun shouldProvisionOnionRollover(newRoleMarker: Boolean, hasFloor: Boolean): Boolean {
     // An existing opt-in can outlive the journal and the checkpoint. Their
     // absence cannot authorize a return to the original locator generation.
-    check(newRoleMarker || hasFloor) { "The saved Onion rollover checkpoint is unavailable." }
+    if (!newRoleMarker && !hasFloor) {
+        throw LocalizedStateFailure(
+            R.string.l10n_connection_onion_checkpoint_unavailable,
+            "The saved Onion rollover checkpoint is unavailable.",
+        )
+    }
     return !hasFloor
 }
 
@@ -485,7 +542,12 @@ private fun aliases(store: KeyStore, prefix: String, limit: Int): List<String> =
     store.aliases().asSequence().filter { it.startsWith(prefix) }.take(limit).toList()
 
 private fun List<String>.singleOrNullOrThrow(): String? {
-    check(size <= 1) { "The saved Onion rollover role is ambiguous." }
+    if (size > 1) {
+        throw LocalizedStateFailure(
+            R.string.l10n_connection_onion_role_ambiguous,
+            "The saved Onion rollover role is ambiguous.",
+        )
+    }
     return singleOrNull()
 }
 
@@ -501,7 +563,10 @@ private fun createMarker(store: KeyStore, alias: String) {
 }
 
 private fun requireMarker(store: KeyStore, alias: String) {
-    val key = store.getKey(alias, null) as? SecretKey ?: error("The device checkpoint key is unavailable.")
+    val key = store.getKey(alias, null) as? SecretKey ?: throw LocalizedStateFailure(
+        R.string.l10n_connection_onion_key_unavailable,
+        "The device checkpoint key is unavailable.",
+    )
     // A listed key may still be locked or invalidated. Exercise the local key
     // without exporting it or signing anything.
     Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, key)

@@ -33,8 +33,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use super::{
     ApprovalActor, ApprovedWorkDriver, AssistantInstanceRef, ContentDigest, HostError, JobOutcome,
     JobState, JobStore, NonZeroU64, ObservedDriver, PersonalUiaRecord, SessionStoreError,
-    StoredJob, Timestamp, VerifiedUserMembership, WorkDriverRunInput, WorkId, matches_proposal,
-    observe_linked, origin, workbench::cycle_state,
+    StoredJob, Timestamp, VerifiedUserMembership, WorkDriverRunInput, WorkId, control,
+    matches_proposal, observe_linked, origin, workbench::cycle_state,
 };
 use crate::{
     personal_uia_cycle::trigger_key,
@@ -79,7 +79,7 @@ pub(crate) enum WorkTarget {
 
 impl WorkTarget {
     /// Opaque to clients. It reveals neither the source nor the stored ID.
-    fn handle(&self, instance: &AssistantInstanceKey) -> Result<String, HostError> {
+    pub(crate) fn handle(&self, instance: &AssistantInstanceKey) -> Result<String, HostError> {
         let (source, id) = match self {
             Self::Driver { job } => ("driver", job),
             Self::Cycle { job, .. } => ("cycle", job),
@@ -327,8 +327,10 @@ impl Reader<'_> {
         let target = WorkTarget::Driver {
             job: job.job.id.clone(),
         };
+        // A pause of the owner is no question to the owner.
         let parked = job.job.state == JobState::Blocked
-            && matches!(self.input.jobs.work_driver_pause(job), Ok(Some(_)));
+            && matches!(self.input.jobs.work_driver_pause(job), Ok(Some(_)))
+            && !control::is_owner_pause(self.input.jobs, job);
         let row = AssistantWorkRow {
             started_at: started_at(job),
             attempt: attempt(driver.attempt),

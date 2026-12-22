@@ -518,8 +518,10 @@ internal data class ChatgptAccountState(
     val unavailable: String? = null,
 )
 
-internal fun ChatgptProviderStatus.toAccountState(): ChatgptAccountState =
-    ChatgptAccountState(linked = linked, unavailable = chatgptUnavailableMessage(availability))
+internal fun ChatgptProviderStatus.toAccountState(
+    text: (Int, String) -> String = { _, english -> english },
+): ChatgptAccountState =
+    ChatgptAccountState(linked = linked, unavailable = chatgptUnavailableMessage(availability, text))
 
 internal fun ChatgptAccountState.canStartSignIn(): Boolean = linked == false && unavailable == null
 
@@ -1676,7 +1678,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = current.generation ?: return
         runChatgpt(ChatgptTarget(profile, generation), ChatgptOperation.Checking) { native, target ->
             val status = withContext(Dispatchers.IO) { native.chatgptProviderStatus(target.profile) }
-            status.toAccountState()
+            status.toAccountState(::chatgptText)
         }
     }
 
@@ -1714,19 +1716,28 @@ internal class HarwConnection(private val context: Context, private val localBac
                 beforeTokenExchange = { issuedClient ->
                     storageLock.withLock {
                         ensureChatgptTarget(captured)
-                        val pending = persisted.beforeExchange(issuedClient)
-                        store.saveChatgptGatewayRegistration(key, persisted, pending)
+                        val pending = siwcStep(R.string.l10n_connection_siwc_client_mismatch) {
+                            persisted.beforeExchange(issuedClient)
+                        }
+                        siwcStep(R.string.l10n_connection_siwc_saved_changed) {
+                            store.saveChatgptGatewayRegistration(key, persisted, pending)
+                        }
                         persisted = pending
                     }
                     ensureChatgptTarget(captured)
                 },
+                failureText = ::chatgptText,
             )
             ensureChatgptTarget(captured)
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     ensureChatgptTarget(captured)
-                    val confirmed = persisted.afterVerification(tokens.clientId, tokens.identity.subject)
-                    store.saveChatgptGatewayRegistration(key, persisted, confirmed)
+                    val confirmed = siwcStep(R.string.l10n_connection_siwc_registration_mismatch) {
+                        persisted.afterVerification(tokens.clientId, tokens.identity.subject)
+                    }
+                    siwcStep(R.string.l10n_connection_siwc_saved_changed) {
+                        store.saveChatgptGatewayRegistration(key, persisted, confirmed)
+                    }
                 }
             }
             ensureChatgptTarget(captured)
@@ -1772,7 +1783,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     ensureChatgptTarget(captured)
-                    store.saveChatgptGatewayRegistration(key, registration, registration.afterUnlink())
+                    siwcStep(R.string.l10n_connection_siwc_saved_changed) {
+                        store.saveChatgptGatewayRegistration(key, registration, registration.afterUnlink())
+                    }
                 }
             }
             ChatgptAccountState(linked = false, error = warning)
@@ -1802,7 +1815,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (isChatgptTarget(target)) {
-                    val detail = chatgptFailureMessage(operation, error)
+                    val detail = chatgptFailureMessage(operation, error, ::chatgptText)
                     Log.w(LogTag, "ChatGPT ${operation.name} failed: ${error.javaClass.simpleName}")
                     changeChatgpt { it.copy(operation = null, error = detail) }
                 }
@@ -4992,6 +5005,16 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun statusText(@StringRes id: Int, vararg args: Any): String =
         context.harwDisplayContext().getString(id, *args)
 
+    @Suppress("UNUSED_PARAMETER")
+    private fun chatgptText(@StringRes id: Int, english: String): String = statusText(id)
+
+    /** Registration steps fail with English text; show it in the app's language instead. */
+    private inline fun <T> siwcStep(@StringRes id: Int, block: () -> T): T = try {
+        block()
+    } catch (_: SiwcFailure) {
+        throw SiwcFailure(statusText(id))
+    }
+
     private fun labelledError(label: String, error: Throwable): String =
         statusText(R.string.connection_status_labelled_error, label, error.displayMessage())
 
@@ -5058,5 +5081,6 @@ private fun Throwable.displayMessageIn(display: Context): String = when (this) {
     is MobileException.Disconnected -> display.getString(R.string.connection_status_connection_lost)
     is MobileException.Revoked -> display.getString(R.string.connection_status_authorization_stopped)
     is AdminServiceException -> display.getString(textRes, *args)
+    is LocalizedFailure -> display.getString(textRes)
     else -> localizedMessage ?: display.getString(R.string.connection_status_operation_failed)
 }

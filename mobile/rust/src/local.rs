@@ -1861,6 +1861,108 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_picked_memory_reaches_one_request_and_never_the_history() -> TestResult {
+        use crate::device_memory::test_support::{contains, files, pick};
+        use crate::{DeviceMemoryStore, MobileDeviceMemorySpace, MobileDeviceMemoryTurnState};
+        use harw_protocol::session_wire::{CommandRunParams, features};
+
+        const TEXT: &str = "Prefers oat milk zq-memory";
+        let filler = "long prompt ".repeat(2_000);
+        let question = format!("What do I drink {filler}end");
+        let next = format!("What did I ask {filler}end");
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        // Large enough that no turn compacts on its own.
+        store.set_route_context_window("xai".into(), 128_000)?;
+        let memory =
+            DeviceMemoryStore::new(dir.path().to_string_lossy().into_owned(), keystore.clone())?;
+        let manage = vec![features::MANAGE.into()];
+        let backend = open_local_home(home, keystore, manage, (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+
+        let row = memory.save(
+            MobileDeviceMemorySpace::Personal,
+            None,
+            0,
+            TEXT.into(),
+            "create-1".into(),
+        )?;
+        let shown = memory.destination_for_session(session.as_str().into())?;
+        assert!(!shown.approved && shown.model == "grok-4.6");
+        memory.approve_destination(session.as_str().into(), shown.destination.clone())?;
+        let select = |message: &str| {
+            memory.select_for_turn(
+                session.as_str().into(),
+                message.into(),
+                vec![pick(&row)],
+                shown.destination.clone(),
+            )
+        };
+        let used = || memory.turn_use(session.as_str().into()).map(|used| used.state);
+        select(&question)?;
+
+        let request = capture_fixture_turn(port, &listener, &session, &question).await?;
+        assert!(request["messages"].to_string().contains(TEXT));
+        wait_for_fixture_idle(port, &session).await?;
+        assert_eq!(used(), Some(MobileDeviceMemoryTurnState::Sent));
+
+        // Nothing was picked for the next message, and the history has no memory.
+        let request = capture_fixture_turn(port, &listener, &session, &next).await?;
+        assert!(!request["messages"].to_string().contains(TEXT));
+        wait_for_fixture_idle(port, &session).await?;
+        let (ack, replay) = port
+            .attach(AttachParams {
+                session_id: session.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 1,
+            })
+            .await?;
+        let history = port
+            .history(HistoryParams {
+                session_id: session.clone(),
+                before: ack.head,
+                limit: 100,
+            })
+            .await?;
+        drop(replay);
+        let history = serde_json::to_string(&history)?;
+        assert!(history.contains("What do I drink") && !history.contains("zq-memory"));
+        for file in files(dir.path())? {
+            assert!(!contains(&std::fs::read(&file)?, "zq-memory"));
+        }
+
+        // A summary of the chat is not the message the memory was picked for.
+        select(&next)?;
+        let (request, started) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    Ok(port
+                        .command_run(CommandRunParams {
+                            session_id: Some(session.clone()),
+                            line: "/compact".into(),
+                            client_msg_id: "compact-1".into(),
+                        })
+                        .await?)
+                }
+            )
+        })
+        .await??;
+        assert!(started.ok, "{}", started.text);
+        assert!(!request["messages"].to_string().contains(TEXT));
+        assert_eq!(used(), Some(MobileDeviceMemoryTurnState::Waiting));
+        wait_for_fixture_idle(port, &session).await?;
+        Ok(())
+    }
+
     /// Runs one answered turn and returns the request body the provider saw.
     async fn capture_fixture_turn(
         port: &dyn SessionPort,

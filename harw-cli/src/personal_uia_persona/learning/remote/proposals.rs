@@ -41,34 +41,43 @@ struct Pending {
     binding: ContentDigest,
     policy: Policy,
     event: Observation,
+    message: ItemId,
     verdict: Verdict,
     proposal: Proposal,
 }
 
+/// Whether this device may decide on the preference messages of the policy.
+pub(super) fn allowed(
+    device: &Device<'_>,
+    (snapshot, state): (&Snapshot, &State),
+    base: &PersonalPersonaProjection,
+    policy: Policy,
+) -> Result<bool, HostError> {
+    let slot = policy.slot;
+    if slot.work()
+        || policy.mode != Mode::Propose
+        || state.pins.contains(&slot.field)
+        || snapshot.fields.owner().owns(slot.field)
+        || !base.permits_learning(slot.field, false)
+        || policy.expires_at <= Timestamp::now()
+        || policy.remaining == 0
+    {
+        return Ok(false);
+    }
+    device.approved(policy)
+}
+
 impl Review<'_> {
     fn allowed(&self, policy: Policy) -> Result<bool, HostError> {
-        let slot = policy.slot;
-        if slot.work()
-            || policy.mode != Mode::Propose
-            || policy.remote.is_none()
-            || self.state.pins.contains(&slot.field)
-            || self.snapshot.fields.owner().owns(slot.field)
-            || !self.base.permits_learning(slot.field, false)
-            || policy.expires_at <= Timestamp::now()
-            || policy.remaining == 0
-        {
-            return Ok(false);
-        }
-        let current = approval(
-            &self.source.profile,
-            self.source.identity,
-            self.admission.member(),
-            self.record,
-            self.admission.grant_revision(),
-            self.admission.expires_at(),
-            (slot, policy.binding),
-        )?;
-        Ok(policy.remote == Some(current))
+        let device = Device {
+            profile: &self.source.profile,
+            identity: self.source.identity,
+            member: self.admission.member(),
+            record: self.record,
+            grant: self.admission.grant_revision(),
+            expires_at: self.admission.expires_at(),
+        };
+        allowed(&device, (&self.snapshot, &self.state), &self.base, policy)
     }
 
     fn candidates(&self) -> Result<(Vec<Pending>, Timestamp), HostError> {
@@ -89,6 +98,7 @@ impl Review<'_> {
                 .pending
                 .iter()
                 .filter(|row| row.event.slot == policy.slot && row.policy == policy.code)
+                .filter(|row| !row.expired(Timestamp::now()))
             {
                 match self
                     .state
@@ -158,6 +168,7 @@ impl Review<'_> {
             binding,
             policy,
             event,
+            message: queued.source.user_message.clone(),
             verdict,
             proposal,
         })
@@ -196,6 +207,7 @@ impl Review<'_> {
         let Pending {
             policy,
             event,
+            message,
             verdict,
             ..
         } = matches.next().ok_or(HostError::Revoked)?;
@@ -228,6 +240,7 @@ impl Review<'_> {
             receipt,
             reservation: None,
             processor: None,
+            message: Some(message),
         };
         let mut next = self.state.clone();
         let fields = next.record(&self.snapshot, event, policy, check, false)?;

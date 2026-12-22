@@ -44,6 +44,7 @@ use crate::{
 
 pub(crate) use calendar::CalendarContact;
 pub(crate) use driver::tick;
+pub(crate) use feedback::{Outlook as ContactOutlook, Signal as ContactFeedback};
 use inbox::Kind;
 pub(crate) use inbox::{enqueue_reminder, withdraw_reminder};
 pub(crate) use local::install_proactive;

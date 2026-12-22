@@ -29,6 +29,7 @@ mod work_list;
 pub(super) use contact::Arguments as ContactArguments;
 pub(super) use defense::State as DefenseState;
 pub(super) use result_decision::Arguments as ResultArguments;
+pub(super) use topics::{Arguments as TopicsArguments, State as TopicsState};
 
 use std::pin::Pin;
 

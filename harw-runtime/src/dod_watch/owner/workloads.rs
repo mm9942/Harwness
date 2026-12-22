@@ -147,7 +147,10 @@ fn collect(
     for (row, visible) in capture.tail.lines.iter().rev().zip(&view.findings) {
         // Check the exact redacted fields. The optional target must also
         // match both the export's identity and the live pinned mount.
-        if snapshot::project_finding(row, true, visible.containment.clone()) != *visible {
+        // The origin is display only and no part of the equality key.
+        let mut shown = visible.clone();
+        shown.origin = None;
+        if snapshot::project_finding(row, true, visible.containment.clone()) != shown {
             return None;
         }
         if let Some(link) = eligible(row, visible, &health, now)

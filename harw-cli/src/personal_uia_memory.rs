@@ -48,8 +48,8 @@ pub(crate) use persona::{
 pub(crate) use spaces::MemorySource;
 pub(crate) use spaces::ending;
 pub(crate) use spaces::install_memory;
+pub(crate) use spaces::{OutreachFact, SpaceSelection, outreach_fact_stands, with_outreach_fact};
 pub(crate) use spaces::{SetupSpace, setup_space};
-pub(crate) use spaces::{SpaceSelection, with_outreach_fact};
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
 pub(crate) use storage::{MemoryRecord, RecallDirectory, StandingPersona};

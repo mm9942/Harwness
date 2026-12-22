@@ -178,7 +178,7 @@ internal fun rememberChatFileSaver(
     val app = LocalContext.current.applicationContext
     val requests = window.chatFileRequests
     var launchId by rememberSaveable { mutableStateOf<String?>(null) }
-    fun notice(id: Int) = Toast.makeText(app, id, Toast.LENGTH_LONG).show()
+    fun notice(id: Int) = Toast.makeText(app, app.harwDisplayContext().getString(id), Toast.LENGTH_LONG).show()
 
     val picker = rememberLauncherForActivityResult(CreateChatDocument) { uri ->
         val id = launchId
@@ -242,7 +242,7 @@ internal fun rememberChatFileSaver(
             connection.saveChatFile(slot, generation, row, path)
         }, current = { target.current(window, connection) }, failure = { notice(R.string.chat_file_save_failed) })
         if (started != null) {
-            Toast.makeText(app, app.getString(R.string.chat_file_downloading, row.file.name), Toast.LENGTH_SHORT).show()
+            Toast.makeText(app, app.harwDisplayContext().getString(R.string.chat_file_downloading, row.file.name), Toast.LENGTH_SHORT).show()
         } else {
             notice(if (requests.save != null) R.string.chat_file_save_busy else R.string.chat_file_save_failed)
         }

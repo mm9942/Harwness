@@ -128,7 +128,8 @@ where
 }
 
 /// Accepts only a fresh connection to the same node that speaks the same or a
-/// newer version, offers the same profile and account and sees the running terminal in its current generation.
+/// newer version, offers the same profile and account and sees the running
+/// terminal in its current generation.
 async fn preflight<S>(
     mut next: TerminalConnection<S>,
     writer: &Writer,

@@ -1354,5 +1354,7 @@ private fun terminalIssue(error: Exception): Int = when (error) {
     is MobileTerminalException.Busy -> R.string.shell_busy
     is MobileTerminalException.Storage -> R.string.shell_storage
     is MobileTerminalException.Unknown -> R.string.shell_outcome_unknown
+    is MobileTerminalException.DirectoryUnavailable -> R.string.shell_directory_unavailable
+    is MobileTerminalException.UpdateRequired -> R.string.shell_update_required
     else -> R.string.shell_unavailable
 }

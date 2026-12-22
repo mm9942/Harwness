@@ -189,6 +189,11 @@ impl Context<'_> {
             return Err(HostError::Revoked);
         }
         self.target.with_current_recall_grant(&send, || {
+            conversation::require_remembered(
+                self.home,
+                self.directory,
+                &self.record.canonical_session,
+            )?;
             let now = Timestamp::now();
             let policy = self.state.policy(slot, self.binding(Some(&send))?, now)?;
             self.require_policy_owner(policy.mode == Mode::Automatic, policy.allow_model)?;
@@ -294,8 +299,12 @@ impl Context<'_> {
         };
         self.authorized(slot, |policy| {
             let mut work_source = None;
+            let mut message = None;
             let event = match input {
-                Input::Message { source, value, replaces, .. } => self.message(source, policy, value, replaces)?,
+                Input::Message { source, value, replaces, .. } => {
+                    message = Some(source.user_message.clone());
+                    self.message(source, policy, value, replaces)?
+                }
                 Input::Work { trigger, work, outcome, .. } => {
                     let trigger = WorkId::try_from_str(trigger).map_err(|_| HostError::NotFound)?;
                     let work = WorkId::try_from_str(work).map_err(|_| HostError::NotFound)?;
@@ -337,6 +346,7 @@ impl Context<'_> {
                 checked_at:now, before:self.snapshot.revision,
                 after:self.snapshot.revision + u64::from(verdict == Verdict::Applied),
                 verdict, receipt, reservation:None, processor:route.as_ref().map(|value| ContentDigest::of(value.as_bytes())),
+                message,
             };
             let mut next = self.state.clone();
             let proposed = next.record(&self.snapshot, event, policy, check.clone(), false)?;

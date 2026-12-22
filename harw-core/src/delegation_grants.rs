@@ -16,7 +16,8 @@
 //! 2. **Active:** it admits starts while uses and time are left. Without uses
 //!    it stays in force for the workers it already started.
 //! 3. **Ended:** by time, by being taken back or because the receiver's run
-//!    ended. The entry is kept only while a started worker is still admitted.
+//!    ended. Its workers are stopped then. The entry is kept only while a
+//!    started worker is still admitted.
 //!
 //! The book lives in memory only. Nothing of it is written to a session, a
 //! definition, a lease or a recovery record.
@@ -197,13 +198,7 @@ impl GrantCall {
             return Err("a reason is required".to_owned());
         }
         let limits = GrantLimits {
-            uses: limit(
-                raw.uses,
-                raw.until_run_ends,
-                DEFAULT_USES,
-                USES_MAX,
-                "uses",
-            )?,
+            uses: limit(raw.uses, raw.until_run_ends, DEFAULT_USES, USES_MAX, "uses")?,
             minutes: limit(
                 raw.minutes,
                 raw.until_run_ends,
@@ -215,10 +210,7 @@ impl GrantCall {
         let mut hosts = BTreeSet::new();
         for host in names(raw.hosts, "hosts")? {
             hosts.insert(exact_host(&host).ok_or_else(|| {
-                format!(
-                    "hosts: '{}' is not an exact host name",
-                    display_name(&host)
-                )
+                format!("hosts: '{}' is not an exact host name", display_name(&host))
             })?);
         }
         Ok(Self {
@@ -600,7 +592,9 @@ pub(crate) fn widened_sandbox(
     let complete = permissions
         .iter()
         .all(|permission| widened.permissions().contains(*permission))
-        && hosts.iter().all(|host| widened.network_scope().allows(host));
+        && hosts
+            .iter()
+            .all(|host| widened.network_scope().allows(host));
     (complete && parent.ensure_child_of(&widened).is_ok() && widened.ensure_child_of(root).is_ok())
         .then_some(widened)
 }
@@ -639,9 +633,8 @@ fn start_rights<'g>(
                     }),
             );
         }
-        let has = |permission: Permission| {
-            held.contains(permission) || permissions.contains(&permission)
-        };
+        let has =
+            |permission: Permission| held.contains(permission) || permissions.contains(&permission);
         // A tool without its permission would be useless.
         let mut tools = chosen.tools.clone();
         tools.extend(
@@ -924,21 +917,19 @@ impl BookState {
             if !own_full && self.requests.len() < REQUESTS_MAX {
                 return true;
             }
-            let concerned =
-                |entry: &RequestEntry| !own_full || &entry.request.session == session;
-            let position = self
-                .requests
-                .iter()
-                .position(|entry| concerned(entry) && !entry.is_open())
-                .or_else(|| {
-                    self.requests.iter().position(|entry| {
-                        concerned(entry)
-                            && !self
-                                .prepared
-                                .iter()
-                                .any(|call| call.request_id() == Some(entry.request.id.as_str()))
-                    })
-                });
+            let concerned = |entry: &RequestEntry| !own_full || &entry.request.session == session;
+            let position =
+                self.requests
+                    .iter()
+                    .position(|entry| concerned(entry) && !entry.is_open())
+                    .or_else(|| {
+                        self.requests.iter().position(|entry| {
+                            concerned(entry)
+                                && !self.prepared.iter().any(|call| {
+                                    call.request_id() == Some(entry.request.id.as_str())
+                                })
+                        })
+                    });
             let Some(position) = position else {
                 return false;
             };
@@ -1087,7 +1078,11 @@ impl GrantBook {
             giver: prepared.giver,
             receiver: checked.receiver,
             receiver_role: checked.receiver_role,
-            path: checked.path.into_iter().map(|(session, _)| session).collect(),
+            path: checked
+                .path
+                .into_iter()
+                .map(|(session, _)| session)
+                .collect(),
             rights: checked.rights,
             uses_left: limits.uses,
             end: limits
@@ -1173,9 +1168,10 @@ impl GrantBook {
 
     /// Whether `receiver` holds any grant with a use left.
     pub(crate) fn has_unspent(&self, receiver: &SessionId, now: Instant) -> bool {
-        self.state_at(now).grants.iter().any(|grant| {
-            !grant.ended && &grant.receiver == receiver && grant.uses_left != Some(0)
-        })
+        self.state_at(now)
+            .grants
+            .iter()
+            .any(|grant| !grant.ended && &grant.receiver == receiver && grant.uses_left != Some(0))
     }
 
     /// What grants would add to this start, without using them.
@@ -1282,20 +1278,32 @@ impl GrantBook {
     }
 
     /// Drops everything the run of `session` received or asked for.
-    pub(crate) fn run_ended(&self, session: &SessionId, now: Instant) {
+    ///
+    /// # Returns
+    /// The workers started with its grants that are still admitted. They run
+    /// on their own and must be stopped by the caller.
+    #[must_use]
+    pub(crate) fn run_ended(&self, session: &SessionId, now: Instant) -> Vec<SessionId> {
         let mut state = self.state();
+        let mut workers: Vec<SessionId> = Vec::new();
         state
             .prepared
             .retain(|call| &call.checked.receiver != session);
         for grant in &mut state.grants {
             if &grant.receiver == session {
                 grant.finish("run");
+                for worker in &grant.workers {
+                    if !workers.contains(&worker.child) {
+                        workers.push(worker.child.clone());
+                    }
+                }
             }
         }
         state
             .requests
             .retain(|entry| &entry.request.session != session);
         state.sweep(now);
+        workers
     }
 
     // ── Missing rights ──
@@ -1601,7 +1609,10 @@ mod tests {
                 root: SessionId::new(),
                 receiver: SessionId::new(),
                 delegable,
-                sandbox: sandbox(&[Permission::ReadWorkspace, Permission::ExecuteProcess], &[])?,
+                sandbox: sandbox(
+                    &[Permission::ReadWorkspace, Permission::ExecuteProcess],
+                    &[],
+                )?,
                 now: Instant::now(),
             })
         }
@@ -1735,7 +1746,10 @@ mod tests {
             json!({"request_id": "r", "targets": ["executor"], "reason": "x"}),
             json!({"request_id": "r", "workers": ["reader"], "reason": "x"}),
         ] {
-            assert!(parse(more.clone())?.wanted(Some(&record)).is_err(), "{more}");
+            assert!(
+                parse(more.clone())?.wanted(Some(&record)).is_err(),
+                "{more}"
+            );
         }
         Ok(())
     }
@@ -1932,19 +1946,11 @@ mod tests {
         )?;
         let parent = sandbox(&[Permission::ReadWorkspace], &[])?;
         let permissions = BTreeSet::from([Permission::ExecuteProcess]);
-        let widened = widened_sandbox(
-            &root,
-            &parent,
-            &permissions,
-            &set(&["docs.example.org"]),
-        )
-        .ok_or(TestError::Missing("a widened sandbox"))?;
+        let widened = widened_sandbox(&root, &parent, &permissions, &set(&["docs.example.org"]))
+            .ok_or(TestError::Missing("a widened sandbox"))?;
         assert_eq!(
             widened.permissions(),
-            &PermissionSet::from_policy([
-                Permission::ReadWorkspace,
-                Permission::ExecuteProcess
-            ])
+            &PermissionSet::from_policy([Permission::ReadWorkspace, Permission::ExecuteProcess])
         );
         assert!(widened.network_scope().allows("docs.example.org"));
         assert!(!widened.network_scope().allows("other.example.org"));

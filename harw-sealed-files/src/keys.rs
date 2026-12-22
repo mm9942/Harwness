@@ -79,6 +79,15 @@ pub enum Side {
     Client,
 }
 
+impl Side {
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Host => Self::Client,
+            Self::Client => Self::Host,
+        }
+    }
+}
+
 /// How a card reached this end.
 #[derive(Clone, Copy)]
 pub enum Arrival<'a> {

@@ -13,11 +13,12 @@ use crate::i18n::{tr, tr_for};
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
     ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
-    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, AssistantBlockedReason,
-    AssistantCheckOutcome, AssistantContributionKind, AssistantContributionSpec,
-    AssistantContributionState, AssistantCooperationAction, AssistantCooperationGrant,
-    AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-    AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
+    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, ASSISTANT_TASK_RECIPIENTS,
+    AssistantBlockedReason, AssistantCheckOutcome, AssistantContributionKind,
+    AssistantContributionSpec, AssistantContributionState, AssistantCooperationAction,
+    AssistantCooperationGrant, AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
+    AssistantGroupMember, AssistantGroupRole, AssistantInstanceId, AssistantTask,
+    AssistantTaskRecipient,
 };
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
@@ -31,6 +32,8 @@ const REQUEST_SPANS: [u32; 5] = [HOUR, 6 * HOUR, DAY, 7 * DAY, 30 * DAY];
 const CRITERION_BYTES: usize = 256;
 const WORK_BYTES: usize = 192;
 const DIGEST_CHARS: usize = 64;
+/// How many assistants one task has.
+const TASK_RECIPIENTS: std::ops::RangeInclusive<usize> = 2..=ASSISTANT_TASK_RECIPIENTS;
 
 /// Typed inputs of this function. The driver checks each one against its
 /// live selection.
@@ -71,6 +74,7 @@ pub enum Form {
     Group(GroupForm),
     Coordinator(CoordinatorForm),
     Request(RequestForm),
+    Task(TaskForm),
 }
 
 #[derive(Clone)]
@@ -117,8 +121,11 @@ pub struct RequestForm {
     pub brief: String,
     pub criteria: Vec<String>,
     pub dependencies: Vec<WorkId>,
-    /// Typed by the owner, because the listed grant does not name them.
+    /// The approved content of the grant. The owner types it only if the host
+    /// does not list it.
     pub artifacts: Vec<ContentDigest>,
+    /// The grant names its content, so the list cannot be changed.
+    pub listed: bool,
     pub tokens: Option<NonZeroU64>,
     pub wall_secs: Option<NonZeroU32>,
     /// Limits of the grant. None if it states none.
@@ -128,6 +135,38 @@ pub struct RequestForm {
     pub lifetime: Option<u32>,
     grant_end: Timestamp,
     checked: Timestamp,
+}
+
+/// One task for several assistants. Every one of them has its own grant with
+/// the same kind and content.
+#[derive(Clone)]
+pub struct TaskForm {
+    pub group: String,
+    pub kind: AssistantContributionKind,
+    pub brief: String,
+    pub criteria: Vec<String>,
+    pub dependencies: Vec<WorkId>,
+    /// Exactly the content that each of the grants approves.
+    pub artifacts: Vec<ContentDigest>,
+    /// Every assistant that can be chosen, at most one page of grants.
+    pub parts: Vec<TaskPart>,
+    /// None is as long as each grant.
+    pub lifetime: Option<u32>,
+    checked: Timestamp,
+}
+
+#[derive(Clone)]
+pub struct TaskPart {
+    pub grant: String,
+    pub grant_revision: NonZeroU64,
+    pub recipient: AssistantInstanceId,
+    pub chosen: bool,
+    pub tokens: Option<NonZeroU64>,
+    pub wall_secs: Option<NonZeroU32>,
+    /// Limits of the grant. None if it states none.
+    pub token_limit: Option<u64>,
+    pub wall_limit: Option<u64>,
+    grant_end: Timestamp,
 }
 
 /// Whole seconds after the check of the host. The local clock never counts.
@@ -353,6 +392,30 @@ fn empty_plan() -> AssistantGroupGoal {
     }
 }
 
+fn approved(row: &AssistantCooperationGrant) -> Vec<ContentDigest> {
+    row.artifacts.iter().map(|item| item.digest).collect()
+}
+
+fn whole_wall(row: &AssistantCooperationGrant) -> Option<NonZeroU32> {
+    let secs = row.wall_secs?;
+    u32::try_from(secs).ok().and_then(NonZeroU32::new)
+}
+
+/// A typed limit that stays within the one of the grant.
+fn tokens_within(line: &str, limit: Option<u64>) -> Option<NonZeroU64> {
+    let tokens: NonZeroU64 = line.parse().ok()?;
+    limit
+        .is_none_or(|limit| tokens.get() <= limit)
+        .then_some(tokens)
+}
+
+fn wall_within(line: &str, limit: Option<u64>) -> Option<NonZeroU32> {
+    let secs: NonZeroU32 = line.parse().ok()?;
+    limit
+        .is_none_or(|limit| u64::from(secs.get()) <= limit)
+        .then_some(secs)
+}
+
 impl RequestForm {
     /// None if the grant belongs to no existing team.
     #[must_use]
@@ -367,12 +430,10 @@ impl RequestForm {
             brief: String::new(),
             criteria: Vec::new(),
             dependencies: Vec::new(),
-            artifacts: Vec::new(),
+            artifacts: approved(row),
+            listed: !row.artifacts.is_empty(),
             tokens: row.max_tokens.and_then(NonZeroU64::new),
-            wall_secs: row
-                .wall_secs
-                .and_then(|secs| u32::try_from(secs).ok())
-                .and_then(NonZeroU32::new),
+            wall_secs: whole_wall(row),
             token_limit: row.max_tokens,
             wall_limit: row.wall_secs,
             lifetime: Some(DAY),
@@ -421,6 +482,157 @@ impl RequestForm {
     }
 }
 
+impl TaskForm {
+    /// One draft for every kind and content that two or more assistants of
+    /// these grants can work on.
+    #[must_use]
+    pub fn offers(grants: &[&AssistantCooperationGrant], checked: Timestamp) -> Vec<Self> {
+        let mut open = grants.to_vec();
+        let mut found = Vec::new();
+        while let Some(first) = open.first().copied() {
+            found.extend(Self::new(&open, checked));
+            // A grant without a team fits no other one, not even itself.
+            open.remove(0);
+            open.retain(|row| !same_terms(first, row));
+        }
+        found
+    }
+
+    /// All assistants that the first grant and the others could give the same
+    /// task to. None if there are fewer than two of them, or if the host does
+    /// not list the approved content.
+    #[must_use]
+    pub fn new(grants: &[&AssistantCooperationGrant], checked: Timestamp) -> Option<Self> {
+        let first = *grants.first()?;
+        let rows: Vec<_> = grants
+            .iter()
+            .filter(|row| same_terms(first, row))
+            .take(ASSISTANT_TASK_RECIPIENTS)
+            .collect();
+        if first.artifacts.is_empty() || !rows.iter().any(|row| row.recipient != first.recipient) {
+            return None;
+        }
+        Some(Self {
+            group: first.group.clone()?,
+            kind: first.kind,
+            brief: String::new(),
+            criteria: Vec::new(),
+            dependencies: Vec::new(),
+            artifacts: approved(first),
+            parts: rows
+                .into_iter()
+                .map(|row| TaskPart {
+                    grant: row.id.clone(),
+                    grant_revision: row.revision,
+                    recipient: row.recipient.clone(),
+                    chosen: false,
+                    tokens: row.max_tokens.and_then(NonZeroU64::new),
+                    wall_secs: whole_wall(row),
+                    token_limit: row.max_tokens,
+                    wall_limit: row.wall_secs,
+                    grant_end: row.expires_at,
+                })
+                .collect(),
+            lifetime: Some(DAY),
+            checked,
+        })
+    }
+
+    /// Take an assistant in or out. It has only one part in a task, so another
+    /// grant for it is given up.
+    #[must_use]
+    pub fn turn(mut self, at: usize) -> Self {
+        if let Some((recipient, chosen)) = self
+            .parts
+            .get(at)
+            .map(|part| (part.recipient.clone(), !part.chosen))
+        {
+            for (index, part) in self.parts.iter_mut().enumerate() {
+                if index == at {
+                    part.chosen = chosen;
+                } else if part.recipient == recipient {
+                    part.chosen = false;
+                }
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn turn_deadline(mut self) -> Self {
+        let mut offered: Vec<_> = REQUEST_SPANS.map(Some).to_vec();
+        offered.push(None);
+        self.lifetime = next(self.lifetime, &offered);
+        self
+    }
+
+    /// Never later than the end of the grant for this assistant.
+    #[must_use]
+    pub fn deadline(&self, part: &TaskPart) -> Option<Timestamp> {
+        match self.lifetime {
+            Some(lifetime) => Some(end(self.checked, lifetime)?.min(part.grant_end)),
+            None => Some(part.grant_end),
+        }
+    }
+
+    pub fn chosen(&self) -> impl Iterator<Item = &TaskPart> {
+        self.parts.iter().filter(|part| part.chosen)
+    }
+
+    /// Tokens and seconds of all chosen assistants. None if a value is missing
+    /// or the sum is too large.
+    #[must_use]
+    pub fn total(&self) -> Option<(u64, u64)> {
+        self.chosen().try_fold((0_u64, 0_u64), |sum, part| {
+            Some((
+                sum.0.checked_add(part.tokens?.get())?,
+                sum.1.checked_add(u64::from(part.wall_secs?.get()))?,
+            ))
+        })
+    }
+
+    /// None while a value is missing or fewer than two assistants are chosen.
+    /// The driver validates the rest.
+    #[must_use]
+    pub fn task(&self) -> Option<(Vec<AssistantTaskRecipient>, AssistantTask)> {
+        let recipients = self
+            .chosen()
+            .map(|part| {
+                Some(AssistantTaskRecipient {
+                    grant: part.grant.clone(),
+                    grant_revision: part.grant_revision,
+                    recipient: part.recipient.clone(),
+                    max_tokens: part.tokens?,
+                    wall_secs: part.wall_secs?,
+                    deadline: self.deadline(part)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        TASK_RECIPIENTS.contains(&recipients.len()).then(|| {
+            let task = AssistantTask {
+                brief: self.brief.clone(),
+                criteria: self.criteria.clone(),
+                dependencies: self.dependencies.clone(),
+                artifacts: self.artifacts.clone(),
+            };
+            (recipients, task)
+        })
+    }
+}
+
+/// Whether two grants allow the same task: one team, one issuer, one kind and
+/// exactly the same content.
+fn same_terms(a: &AssistantCooperationGrant, b: &AssistantCooperationGrant) -> bool {
+    a.group.is_some()
+        && a.group == b.group
+        && a.issuer == b.issuer
+        && a.kind == b.kind
+        && a.artifacts.len() == b.artifacts.len()
+        && a.artifacts
+            .iter()
+            .all(|item| b.artifacts.iter().any(|other| other.digest == item.digest))
+}
+
 /// One typed value of a draft.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Field {
@@ -435,6 +647,9 @@ pub enum Field {
     Criteria,
     Dependencies,
     Artifacts,
+    /// Limits of one assistant of a task, by its place in the draft.
+    TokensOf(u8),
+    TimeOf(u8),
 }
 
 impl Field {
@@ -452,6 +667,21 @@ impl Field {
 }
 
 impl Form {
+    fn part(&self, field: Field) -> Option<&TaskPart> {
+        match (self, field) {
+            (Self::Task(form), Field::TokensOf(at) | Field::TimeOf(at)) => {
+                form.parts.get(usize::from(at))
+            }
+            _ => None,
+        }
+    }
+
+    /// The assistant that this entry belongs to, if it is not for all.
+    #[must_use]
+    pub fn recipient(&self, field: Field) -> Option<&AssistantInstanceId> {
+        self.part(field).map(|part| &part.recipient)
+    }
+
     /// The present entry as it opens in the editor.
     #[must_use]
     pub fn value(&self, field: Field) -> String {
@@ -475,10 +705,24 @@ impl Form {
             | (Self::Request(RequestForm { wall_secs, .. }), Field::Time) => {
                 wall_secs.map_or_else(String::new, |secs| secs.to_string())
             }
-            (Self::Request(form), Field::Brief) => form.brief.clone(),
-            (Self::Request(form), Field::Criteria) => form.criteria.join("\n"),
-            (Self::Request(form), Field::Dependencies) => joined(&form.dependencies),
-            (Self::Request(form), Field::Artifacts) => joined(&form.artifacts),
+            (Self::Request(RequestForm { brief, .. }), Field::Brief)
+            | (Self::Task(TaskForm { brief, .. }), Field::Brief) => brief.clone(),
+            (Self::Request(RequestForm { criteria, .. }), Field::Criteria)
+            | (Self::Task(TaskForm { criteria, .. }), Field::Criteria) => criteria.join("\n"),
+            (Self::Request(RequestForm { dependencies, .. }), Field::Dependencies)
+            | (Self::Task(TaskForm { dependencies, .. }), Field::Dependencies) => {
+                joined(dependencies)
+            }
+            (Self::Request(RequestForm { artifacts, .. }), Field::Artifacts)
+            | (Self::Task(TaskForm { artifacts, .. }), Field::Artifacts) => joined(artifacts),
+            (Self::Task(_), Field::TokensOf(_)) => self
+                .part(field)
+                .and_then(|part| part.tokens)
+                .map_or_else(String::new, |tokens| tokens.to_string()),
+            (Self::Task(_), Field::TimeOf(_)) => self
+                .part(field)
+                .and_then(|part| part.wall_secs)
+                .map_or_else(String::new, |secs| secs.to_string()),
             _ => String::new(),
         }
     }
@@ -535,45 +779,45 @@ impl Form {
                 *wall_secs = Some(line.parse().ok()?);
             }
             (Self::Request(form), Field::Tokens) => {
-                let tokens: NonZeroU64 = line.parse().ok()?;
-                if form.token_limit.is_some_and(|limit| tokens.get() > limit) {
-                    return None;
-                }
-                form.tokens = Some(tokens);
+                form.tokens = Some(tokens_within(line, form.token_limit)?);
             }
             (Self::Request(form), Field::Time) => {
-                let secs: NonZeroU32 = line.parse().ok()?;
-                if form
-                    .wall_limit
-                    .is_some_and(|limit| u64::from(secs.get()) > limit)
-                {
-                    return None;
-                }
-                form.wall_secs = Some(secs);
+                form.wall_secs = Some(wall_within(line, form.wall_limit)?);
             }
-            (Self::Request(form), Field::Brief) => {
+            (Self::Task(form), Field::TokensOf(at)) => {
+                let part = form.parts.get_mut(usize::from(at))?;
+                part.tokens = Some(tokens_within(line, part.token_limit)?);
+            }
+            (Self::Task(form), Field::TimeOf(at)) => {
+                let part = form.parts.get_mut(usize::from(at))?;
+                part.wall_secs = Some(wall_within(line, part.wall_limit)?);
+            }
+            (Self::Request(RequestForm { brief, .. }), Field::Brief)
+            | (Self::Task(TaskForm { brief, .. }), Field::Brief) => {
                 if line.is_empty() {
                     return None;
                 }
-                line.clone_into(&mut form.brief);
+                line.clone_into(brief);
             }
-            (Self::Request(form), Field::Criteria) => {
-                form.criteria = lines(
+            (Self::Request(RequestForm { criteria, .. }), Field::Criteria)
+            | (Self::Task(TaskForm { criteria, .. }), Field::Criteria) => {
+                *criteria = lines(
                     draft,
                     ASSISTANT_CONTRIBUTION_CRITERIA,
                     CRITERION_BYTES,
                     |line| Some(line.to_owned()),
                 )?;
             }
-            (Self::Request(form), Field::Dependencies) => {
-                form.dependencies = lines(
+            (Self::Request(RequestForm { dependencies, .. }), Field::Dependencies)
+            | (Self::Task(TaskForm { dependencies, .. }), Field::Dependencies) => {
+                *dependencies = lines(
                     draft,
                     ASSISTANT_CONTRIBUTION_DEPENDENCIES,
                     WORK_BYTES,
                     |line| WorkId::try_from_str(line).ok(),
                 )?;
             }
-            (Self::Request(form), Field::Artifacts) => {
+            (Self::Request(form), Field::Artifacts) if !form.listed => {
                 form.artifacts = lines(
                     draft,
                     ASSISTANT_CONTRIBUTION_ARTIFACTS,
@@ -625,7 +869,7 @@ impl Input {
             Field::Name => 320,
             Field::Goal => 1_024,
             Field::Plan => 96 + WORK_BYTES + 32,
-            Field::Tokens | Field::Time => 24,
+            Field::Tokens | Field::Time | Field::TokensOf(_) | Field::TimeOf(_) => 24,
             Field::Brief => ASSISTANT_BRIEF_BYTES,
             Field::Criteria => ASSISTANT_CONTRIBUTION_CRITERIA * (CRITERION_BYTES + 1),
             Field::Dependencies => ASSISTANT_CONTRIBUTION_DEPENDENCIES * (WORK_BYTES + 1),
@@ -635,7 +879,12 @@ impl Input {
 
     pub(in super::super) fn open(&mut self, draft: &mut Zeroizing<String>) -> String {
         *draft = Zeroizing::new(self.form.value(self.field));
-        format!("{}\n{}", tr_field(self.field), hint(self.field))
+        let name = tr_field(self.field);
+        let hint = hint(self.field);
+        match self.form.recipient(self.field) {
+            Some(recipient) => format!("{name} · {}\n{hint}", recipient.as_str()),
+            None => format!("{name}\n{hint}"),
+        }
     }
 
     pub(in super::super) fn finish(&self, draft: &str) -> Option<Command> {
@@ -672,8 +921,10 @@ const fn field_text(field: Field) -> (&'static str, &'static str) {
         Field::Name => ("uia_teams.field_name", "Name"),
         Field::Goal => ("uia_teams.field_goal", "Goal"),
         Field::Plan => ("uia_teams.field_plan", "Plan as goal"),
-        Field::Tokens => ("uia_teams.field_tokens", "Token limit"),
-        Field::Time => ("uia_teams.field_time", "Working time limit in seconds"),
+        Field::Tokens | Field::TokensOf(_) => ("uia_teams.field_tokens", "Token limit"),
+        Field::Time | Field::TimeOf(_) => {
+            ("uia_teams.field_time", "Working time limit in seconds")
+        }
         Field::Brief => ("uia_teams.field_brief", "Task"),
         Field::Criteria => ("uia_teams.field_criteria", "Criteria"),
         Field::Dependencies => (
@@ -696,8 +947,8 @@ fn hint(field: Field) -> &'static str {
             "uia_teams.hint_plan",
             "Three lines: project, plan ID, plan revision",
         ),
-        Field::Tokens => ("uia_teams.hint_tokens", "Whole number from 1"),
-        Field::Time => (
+        Field::Tokens | Field::TokensOf(_) => ("uia_teams.hint_tokens", "Whole number from 1"),
+        Field::Time | Field::TimeOf(_) => (
             "uia_teams.hint_time",
             "Whole seconds from 1. 3600 is one hour.",
         ),
@@ -799,6 +1050,7 @@ pub fn outcome(language: UiLanguage, outcome: AssistantCheckOutcome) -> &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harw_protocol::uia::AssistantSharedItem;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -818,6 +1070,7 @@ mod tests {
             max_bytes: None,
             max_tokens: Some(500),
             wall_secs: Some(60),
+            artifacts: Vec::new(),
             expires_at: Timestamp::from_second(10_000)?,
             revoked: false,
             can_revoke: true,
@@ -961,6 +1214,92 @@ mod tests {
         // The wrong kind of draft has no such entry.
         assert!(request()?.with(Field::Name, "Travel").is_none());
         assert!(Form::Group(group()?).with(Field::Brief, "Text").is_none());
+        Ok(())
+    }
+
+    /// A grant for this assistant that names its content.
+    fn listed(recipient: &str, content: &[u8]) -> TestResult<AssistantCooperationGrant> {
+        Ok(AssistantCooperationGrant {
+            id: ContentDigest::of(recipient.as_bytes()).to_string(),
+            recipient: AssistantInstanceId::parse(recipient)?,
+            artifacts: vec![AssistantSharedItem {
+                digest: ContentDigest::of(content),
+                bytes: None,
+            }],
+            ..grant()?
+        })
+    }
+
+    #[test]
+    fn the_content_of_a_grant_is_taken_over_and_kept() -> TestResult {
+        let checked = Timestamp::from_second(100)?;
+        let row = listed("two", b"content")?;
+        let form = RequestForm::new(&row, checked).ok_or("grant")?;
+        assert_eq!(form.artifacts, [row.artifacts[0].digest]);
+        let form = Form::Request(form);
+        let other = ContentDigest::of(b"other").to_string();
+        assert!(form.with(Field::Artifacts, &other).is_none());
+        assert!(form.with(Field::Artifacts, "").is_none());
+        // Only a host that does not list it leaves it to the owner.
+        assert!(request()?.with(Field::Artifacts, &other).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_needs_two_assistants_with_the_same_content() -> TestResult {
+        let checked = Timestamp::from_second(100)?;
+        let (two, three) = (listed("two", b"content")?, listed("three", b"content")?);
+        let other = listed("four", b"other")?;
+        let silent = grant()?;
+        assert!(TaskForm::new(&[&two, &other], checked).is_none());
+        assert!(TaskForm::new(&[&two, &two], checked).is_none());
+        assert!(TaskForm::new(&[&silent, &silent], checked).is_none());
+
+        let mut again = listed("two", b"content")?;
+        again.id = "cd".repeat(32);
+        again.expires_at = Timestamp::from_second(200)?;
+        let rows = [&two, &other, &three, &again];
+        let form = TaskForm::new(&rows, checked).ok_or("task")?;
+        assert_eq!(form.parts.len(), 3);
+        let one = form.turn(0);
+        assert!(one.task().is_none());
+        // One assistant has only one part.
+        let both = one.turn(2).turn(1);
+        let chosen: Vec<_> = both.parts.iter().map(|part| part.chosen).collect();
+        assert_eq!(chosen, [false, true, true]);
+        assert_eq!(both.total(), Some((1_000, 120)));
+
+        let form = Form::Task(both);
+        assert!(form.with(Field::TokensOf(1), "501").is_none());
+        assert!(form.with(Field::TimeOf(1), "61").is_none());
+        assert!(form.with(Field::TokensOf(3), "5").is_none());
+        assert!(form.with(Field::Tokens, "5").is_none());
+        assert!(form.with(Field::Artifacts, "").is_none());
+        assert_eq!(
+            form.recipient(Field::TokensOf(1)),
+            Some(&AssistantInstanceId::parse("three")?)
+        );
+        let form = form
+            .with(Field::TokensOf(1), "50")
+            .and_then(|form| form.with(Field::Brief, "Compare both routes"))
+            .ok_or("entries")?;
+        let Form::Task(form) = form else {
+            return Err("task".into());
+        };
+        let (recipients, task) = form.task().ok_or("complete")?;
+        let limits: Vec<_> = recipients
+            .iter()
+            .map(|to| (to.recipient.as_str(), to.max_tokens.get(), to.deadline))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("three", 50, Timestamp::from_second(10_000)?),
+                ("two", 500, Timestamp::from_second(200)?),
+            ]
+        );
+        assert_eq!(task.brief, "Compare both routes");
+        assert_eq!(task.artifacts, [ContentDigest::of(b"content")]);
         Ok(())
     }
 

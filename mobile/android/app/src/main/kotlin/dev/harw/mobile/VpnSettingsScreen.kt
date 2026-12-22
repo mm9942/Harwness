@@ -222,7 +222,7 @@ internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthoriz
                     if (Build.VERSION.SDK_INT < 29) R.string.vpn_requires_android else R.string.vpn_requires_onion,
                 ))
                 if (selectedPolicy != null && selectedPolicy != profile?.routePreferenceKey()) {
-                    Text("The VPN keeps its selected app and DNS policy when the session source changes.")
+                    Text(stringResource(R.string.l10n_connection_vpn_source_policy))
                 }
                 if (lockdown) Text(stringResource(R.string.vpn_lockdown_scope))
                 error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }

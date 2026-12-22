@@ -7,6 +7,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const CHILD_HOME: &str = "HARW_TEST_DOD_OWNER_HOME";
 const CHILD_GATEWAY_UID: &str = "HARW_TEST_DOD_GATEWAY_UID";
+const CHILD_STOPPED: &str = "HARW_TEST_DOD_OWNER_STOPPED";
 
 fn fixture_log(home: &Path) -> io::Result<DecisionLog> {
     let path = home.join("decisions");
@@ -34,6 +35,9 @@ fn isolated_owner_child() -> TestResult {
         } = &mut *live;
         recover_answer(&owner.ns, header, dispatcher, owner.config, &decisions)?;
         *last_poll = Some(Instant::now());
+    }
+    if std::env::var_os(CHILD_STOPPED).is_some() {
+        owner.invalidate();
     }
     let path = home.join("owner.sock");
     let listener = UnixListener::bind(&path)?;
@@ -67,17 +71,25 @@ impl Drop for OwnerProcess {
 
 impl OwnerProcess {
     fn start(home: &Path, gateway_uid: u32) -> TestResult<Self> {
+        Self::spawn(home, gateway_uid, false)
+    }
+
+    fn spawn(home: &Path, gateway_uid: u32, stopped: bool) -> TestResult<Self> {
         let test = format!(
             "{}::isolated_owner_child",
             module_path!().split_once("::").ok_or_else(invalid)?.1
         );
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD_HOME, home)
+            .env(CHILD_GATEWAY_UID, gateway_uid.to_string())
+            .stdout(Stdio::null());
+        if stopped {
+            command.env(CHILD_STOPPED, "1");
+        }
         let mut process = Self {
-            child: Command::new(std::env::current_exe()?)
-                .args(["--exact", &test, "--nocapture"])
-                .env(CHILD_HOME, home)
-                .env(CHILD_GATEWAY_UID, gateway_uid.to_string())
-                .stdout(Stdio::null())
-                .spawn()?,
+            child: command.spawn()?,
             socket: home.join("owner.sock"),
         };
         let deadline = Instant::now() + IO_TIMEOUT;
@@ -340,5 +352,208 @@ fn ipc_rejects_wrong_kernel_peer_and_oversized_request() -> TestResult {
     assert!(receive::<Reply>(&mut stream, MAX_REPLY).is_err());
     // A bad frame cannot make readiness lie or poison another connection.
     owner.connect()?;
+    Ok(())
+}
+
+#[test]
+fn ipc_stopped_owner_says_why_and_refuses_an_answer() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let request = seed(home.path())?;
+    let log = fixture_log(home.path())?;
+    let owner = OwnerProcess::spawn(home.path(), rustix::process::geteuid().as_raw(), true)?;
+    let (mut stream, _) = owner.connect()?;
+    send(
+        &mut stream,
+        &Request::Snapshot {
+            request: wire::SnapshotRequest {
+                include_inbox: true,
+                ..Default::default()
+            },
+            options: DodOwnerReadOptions::default(),
+        },
+        MAX_REQUEST,
+    )?;
+    let Reply::Snapshot(snapshot) = receive(&mut stream, MAX_REPLY)? else {
+        return Err("a stopped owner did not answer a read".into());
+    };
+    snapshot.validate()?;
+    assert_eq!(snapshot.inbox, None);
+    let dispatcher = snapshot.dispatcher.ok_or("dispatcher")?;
+    assert_eq!(dispatcher.state, wire::DispatcherState::Stopped);
+    assert_eq!(dispatcher.stop, Some(wire::DispatcherStop::RunUnsettled));
+
+    let (_stream, _lock, reply) = prepare(&owner, &log, &request)?;
+    assert!(matches!(reply, Reply::Error(ServiceError::Unavailable)));
+    drop(owner);
+    assert!(!has_prepared_answer(&fixture(home.path())?.ns)?);
+    Ok(())
+}
+
+#[test]
+fn an_owner_that_stops_after_ready_stages_nothing() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let request = seed(home.path())?;
+    let log = fixture_log(home.path())?;
+    let owner = fixture(home.path())?;
+    let state = owner.ns.root_path().join(STATE);
+    let before = fs::read(&state)?;
+    owner.invalidate();
+    let (mut client, mut server) = UnixStream::pair()?;
+    serve_answer(
+        &owner,
+        &log,
+        &mut server,
+        &FindingId::new().to_string(),
+        ACTOR,
+        request,
+        |_, _, _| true,
+    )?;
+    assert!(matches!(
+        receive::<Reply>(&mut client, MAX_REPLY)?,
+        Reply::Error(ServiceError::Unavailable)
+    ));
+    assert!(!has_prepared_answer(&owner.ns)?);
+    assert_eq!(fs::read(&state)?, before);
+    Ok(())
+}
+
+/// What a scripted owner service does after it received one read.
+enum Script {
+    Close,
+    HoldOpen,
+    Send(Box<Reply>),
+}
+
+struct Asked {
+    result: Result<wire::Snapshot, PortError>,
+    opens: usize,
+    /// The reads as the service received them.
+    reads: Vec<wire::SnapshotRequest>,
+}
+
+fn remote(home: &Path) -> io::Result<RemoteDodOwner> {
+    Ok(RemoteDodOwner {
+        socket: home.join("absent.sock"),
+        owner_uid: 0,
+        decisions: Arc::new(DecisionLog {
+            directory: File::open(home)?,
+            path: home.to_owned(),
+        }),
+        legacy: Arc::default(),
+    })
+}
+
+/// Read through one scripted connection per step, each with its generation.
+fn ask(
+    remote: &RemoteDodOwner,
+    request: &wire::SnapshotRequest,
+    steps: Vec<(&str, Script)>,
+) -> Asked {
+    let (seen, reads) = std::sync::mpsc::channel();
+    let mut steps = steps.into_iter();
+    let mut opens = 0;
+    let result = remote.snapshot_over(request.clone(), DodOwnerReadOptions::default(), || {
+        opens += 1;
+        let (generation, script) = steps.next().ok_or_else(invalid)?;
+        let (client, mut server) = UnixStream::pair()?;
+        client.set_read_timeout(Some(if matches!(script, Script::HoldOpen) {
+            Duration::from_millis(50)
+        } else {
+            IO_TIMEOUT
+        }))?;
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            let Ok(Request::Snapshot { request, .. }) = receive(&mut server, MAX_REQUEST) else {
+                return;
+            };
+            let _ = seen.send(request);
+            match script {
+                Script::Close => {}
+                // Returns once the client gives up and closes its end.
+                Script::HoldOpen => {
+                    let _ = server.read(&mut [0; 1]);
+                }
+                Script::Send(reply) => {
+                    let _ = send(&mut server, reply.as_ref(), MAX_REPLY);
+                }
+            }
+        });
+        Ok((client, generation.to_owned()))
+    });
+    drop(seen);
+    Asked {
+        result,
+        opens,
+        reads: reads.iter().collect(),
+    }
+}
+
+fn answered() -> Script {
+    let snapshot = Box::new(wire::Snapshot::no_assignments());
+    Script::Send(Box::new(Reply::Snapshot(snapshot)))
+}
+
+fn newer_read() -> wire::SnapshotRequest {
+    wire::SnapshotRequest {
+        include_origin: true,
+        history: Some(wire::HistoryRequest::default()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_older_owner_service_is_asked_again_once_and_remembered() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let remote = remote(home.path())?;
+    let newer = newer_read();
+    let older = wire::SnapshotRequest::default();
+
+    // Nothing is remembered while no read succeeded.
+    let asked = ask(
+        &remote,
+        &newer,
+        vec![("first", Script::Close), ("first", Script::Close)],
+    );
+    assert!(matches!(asked.result, Err(PortError::Busy(_))));
+    assert_eq!(asked.opens, 2);
+
+    let asked = ask(
+        &remote,
+        &newer,
+        vec![("first", Script::Close), ("first", answered())],
+    );
+    assert_eq!(asked.result?, wire::Snapshot::no_assignments());
+    assert_eq!(asked.opens, 2);
+    assert_eq!(asked.reads, [newer.clone(), older.clone()]);
+
+    let asked = ask(&remote, &newer, vec![("first", answered())]);
+    assert_eq!(asked.result?, wire::Snapshot::no_assignments());
+    assert_eq!(asked.opens, 1);
+    assert_eq!(asked.reads, [older]);
+
+    let asked = ask(&remote, &newer, vec![("second", answered())]);
+    assert_eq!(asked.result?, wire::Snapshot::no_assignments());
+    assert_eq!(asked.opens, 1);
+    assert_eq!(asked.reads, [newer]);
+    Ok(())
+}
+
+#[test]
+fn only_a_close_on_the_newer_fields_is_asked_again() -> TestResult {
+    let home = tempfile::tempdir()?;
+    for (request, script) in [
+        (wire::SnapshotRequest::default(), Script::Close),
+        (newer_read(), Script::HoldOpen),
+        (
+            newer_read(),
+            Script::Send(Box::new(Reply::Error(ServiceError::Unavailable))),
+        ),
+    ] {
+        let remote = remote(home.path())?;
+        let asked = ask(&remote, &request, vec![("first", script)]);
+        assert!(matches!(asked.result, Err(PortError::Busy(_))));
+        assert_eq!(asked.opens, 1);
+        assert_eq!(asked.reads, [request]);
+    }
     Ok(())
 }

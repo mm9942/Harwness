@@ -14,7 +14,10 @@ import { readDiagnostics, type Diagnostics } from "@/lib/diagnostics";
 import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
 
-export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted";
+export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
+  | "stopped" | "withdrawn_message" | "queue_full" | "failed";
+// Certain outcomes of one send. Anything else needs a receipt check.
+const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed"];
 export type State = {
   session?: Session;
   notice?: Notice;
@@ -56,8 +59,10 @@ function readable(session: Session) {
 // Operations which only read. Any other one of a function may have taken
 // effect before its answer was lost.
 const domainReads: Record<string, readonly string[]> = {
+  contact: ["inspect", "preview", "why"],
   defense: ["open", "preview"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
+  topics: ["checks", "evidence", "open", "page", "preview", "runs"],
   work_list: ["detail", "page"],
 };
 
@@ -267,7 +272,7 @@ export function useAssistant() {
           case "send":
           case "receipt": {
             const delivery = (data as { delivery: string }).delivery;
-            outcome = delivery === "completed" || delivery === "user_committed" ? delivery : "unknown";
+            outcome = deliveries.find(name => name === delivery) ?? "unknown";
             next = { session, notice: outcome };
             if (readable(session)) command = { action: "history" };
             break;

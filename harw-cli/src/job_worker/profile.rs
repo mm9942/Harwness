@@ -13,10 +13,11 @@ use harw_job_runtime::{
         profile::{ProfileAdmission, read_limits_checked, refresh_profile},
     },
 };
-use harw_ops::memory_job::{JobMemory, JobMemoryError};
+use harw_ops::memory_job::JobMemoryError;
 use harw_session_store::SessionStoreError;
 
 use super::*;
+use crate::runtime_jobs::open_job_memory;
 
 impl JobWorkerOptions {
     /// Detached jobs do not inherit lane policy from their workspace,
@@ -145,7 +146,7 @@ fn job_finds_its_part(jobs: &JobStore, root: Option<&JobRuntimeRoot>, stored: &S
     !is_part_ledger(jobs)
         || root.is_some_and(|root| {
             !matches!(
-                JobMemory::open(jobs, &root.home, &root.cwd, stored),
+                open_job_memory(&root.home, &root.cwd, jobs, stored),
                 Err(JobMemoryError::WrongLedger)
             )
         })

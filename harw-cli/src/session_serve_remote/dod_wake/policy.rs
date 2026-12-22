@@ -469,3 +469,257 @@ impl Policy {
 
 #[cfg(test)]
 mod tests;
+
+/// The consent of one device next to the own changes of the gateway.
+#[cfg(test)]
+mod own_change_tests {
+    use std::fs;
+
+    use harw_node_listener::DeviceRegistry;
+    use harw_node_transport::{LivePinnedPeers, ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
+    use harw_session_host::{
+        HostConfig, approvals::MemoryApprovals, replay::MemoryTranscripts,
+    };
+
+    use super::*;
+    use crate::{
+        session_serve::private_dir,
+        session_serve_remote::{
+            LivePeers,
+            tests::{NoopDriver, fixture_key},
+        },
+    };
+
+    type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+    type Key = [u8; ML_DSA_65_PUBLIC_KEY_LEN];
+
+    const USER: &str = "u_10000000000000000000000000000000";
+    const PHONE: Key = [7; ML_DSA_65_PUBLIC_KEY_LEN];
+    const TABLET: Key = [5; ML_DSA_65_PUBLIC_KEY_LEN];
+    const ADDED: Key = [3; ML_DSA_65_PUBLIC_KEY_LEN];
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        remote: PathBuf,
+        host: SessionHost,
+        gate: Arc<PeerPolicyGate>,
+        policy: Policy,
+    }
+
+    fn pin(node: &str, key: &Key) -> String {
+        format!("{node}|{}\n", data_encoding::HEXLOWER.encode(key))
+    }
+
+    impl Fixture {
+        /// The phone holds the consent. The tablet is the other device.
+        fn new() -> Test<Self> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let home = root.join("home");
+            let remote = remote_state_dir(&home)?;
+            private_dir(&remote)?;
+            let mut config =
+                RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, &root);
+            let pins = pin("endpoint", &PHONE) + &pin("tablet-node", &TABLET);
+            fixture_key(&remote.join(PEERS_FILE), pins.as_bytes())?;
+            config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
+            let peers = crate::session_listener::parse_peers(&pins).0;
+            config.live_peers = Some(LivePeers(LivePinnedPeers::new(peers)));
+            fixture_key(
+                &remote.join(REGISTRY_FILE),
+                b"endpoint|phone|tenant|owner|active|Phone\n\
+                  tablet-node|tablet|tenant|observer|active|Tablet\n",
+            )?;
+            fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
+            let members = serde_json::json!({
+                "version": 1, "revision": 1, "bindings": [{
+                    "user": USER,
+                    "device": {"node": "endpoint", "device": "phone", "tenant": "tenant",
+                               "fingerprint": node_key_fingerprint(&PHONE)},
+                    "issued_revision": 1, "revoked_revision": null
+                }]
+            });
+            fixture_key(
+                &remote.join(PolicyFile::Members.name()),
+                &serde_json::to_vec(&members)?,
+            )?;
+            let host = SessionHost::open(
+                HostConfig::new(root.join("host")),
+                Arc::new(NoopDriver),
+                Arc::new(MemoryTranscripts::new()),
+                Arc::new(MemoryApprovals::new()),
+            )?;
+            host.install_user_memberships(Arc::new(Registry::open(remote.clone())?))?;
+            let grant = || {
+                DodReadGrant::parse(&format!(
+                    "tenant phone endpoint {}",
+                    ContentDigest::of(&PHONE)
+                ))
+                .ok_or("grant")
+            };
+            host.install_dod_read(grant()?, Arc::new(|_, _| Err(PortError::Revoked)))?;
+            host.install_dod_wake(grant()?, Arc::new(|_, _, _| Err(PortError::Revoked)))?;
+            let settings = Settings {
+                grant: grant()?,
+                directory: root.join("custody"),
+                revision: ContentDigest::of(b"operator revision"),
+            };
+            let gate = Arc::new(PeerPolicyGate::open(&config)?);
+            let policy = Policy::open(&config, &settings, Arc::clone(&gate))?;
+            Ok(Self {
+                _temp: temp,
+                remote,
+                host,
+                gate,
+                policy,
+            })
+        }
+
+        /// The consent holds, and an effect is really admitted.
+        fn holds(&self) -> bool {
+            let mut calls = 0;
+            let sent = self.policy.with_owner(&self.host, &mut || {
+                calls += 1;
+                Ok(())
+            });
+            let holds = self.policy.same_enrollment();
+            assert_eq!((sent.is_ok(), calls), (holds, usize::from(holds)));
+            holds
+        }
+
+        /// Put another file with the same content in place.
+        fn replace(&self, file: PolicyFile) -> Test {
+            let path = self.remote.join(file.name());
+            let next = self.remote.join("replacement");
+            fixture_key(&next, &fs::read(&path)?)?;
+            fs::rename(next, path)?;
+            Ok(())
+        }
+
+        fn add_device(&self) -> Test {
+            self.gate
+                .commit_addition(&NodeId::try_from_str("added")?, &ADDED)?;
+            Ok(())
+        }
+
+        fn change_role(&self, role: PermissionTier) -> Test {
+            let tablet = DeviceId::try_from_str("tablet")?;
+            self.gate.own.record(
+                &self.remote,
+                PolicyFile::Registry,
+                |old, new| old != new,
+                || DeviceRegistry::new(&self.remote).set_role(&tablet, role, None),
+            )??;
+            Ok(())
+        }
+
+        fn issue_membership(&self) -> Test<bool> {
+            let tablet = DeviceId::try_from_str("tablet")?;
+            let key = node_key_fingerprint(&TABLET).ok_or("fingerprint")?;
+            let members = Registry::open(self.remote.clone())?;
+            Ok(self.gate.own.record(
+                &self.remote,
+                PolicyFile::Members,
+                |old, new| old != new,
+                || members.issue_same_owner(&tablet, key, USER).is_ok(),
+            )?)
+        }
+    }
+
+    #[test]
+    fn a_consent_survives_every_own_change_of_another_device() -> Test {
+        let f = Fixture::new()?;
+        assert!(f.holds());
+        let before = enrollment_revision(&f.policy.directory)?;
+        f.add_device()?;
+        assert!(f.holds());
+        f.change_role(PermissionTier::Operator)?;
+        assert!(f.holds());
+        assert!(f.issue_membership()?);
+        assert!(f.holds());
+        // A repeated change writes nothing and breaks nothing.
+        f.change_role(PermissionTier::Operator)?;
+        assert!(f.issue_membership()?);
+        assert!(f.holds());
+        // Other uses of the same files still see every change.
+        assert_ne!(before, enrollment_revision(&f.policy.directory)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_edit_before_between_or_after_own_changes_ends_the_consent() -> Test {
+        for file in [PolicyFile::Registry, PolicyFile::Members] {
+            let f = Fixture::new()?;
+            f.replace(file)?;
+            f.add_device()?;
+            f.change_role(PermissionTier::Operator)?;
+            assert!(!f.holds());
+
+            let f = Fixture::new()?;
+            f.add_device()?;
+            f.replace(file)?;
+            f.change_role(PermissionTier::Operator)?;
+            assert!(!f.holds());
+
+            let f = Fixture::new()?;
+            f.add_device()?;
+            f.change_role(PermissionTier::Operator)?;
+            f.replace(file)?;
+            assert!(!f.holds());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_that_is_not_exactly_the_announced_one_counts_as_foreign() -> Test {
+        // Another file changed during the own change.
+        let f = Fixture::new()?;
+        f.gate.own.record(
+            &f.remote,
+            PolicyFile::Registry,
+            |_, _| true,
+            || {
+                f.replace(PolicyFile::Registry)?;
+                f.replace(PolicyFile::Members)
+            },
+        )??;
+        assert!(!f.holds());
+
+        // The content differs by more than the own change.
+        let f = Fixture::new()?;
+        f.gate.own.record(
+            &f.remote,
+            PolicyFile::Registry,
+            |old, new| old != new,
+            || f.replace(PolicyFile::Registry),
+        )??;
+        assert!(!f.holds());
+        Ok(())
+    }
+
+    #[test]
+    fn a_send_during_an_own_change_is_only_delayed() -> Test {
+        let f = Fixture::new()?;
+        let own = &f.gate.own;
+        let step = own
+            .begin(&f.policy.directory, PolicyFile::Registry)
+            .ok_or("first change")?;
+        assert!(own.begin(&f.policy.directory, PolicyFile::Peers).is_none());
+        f.replace(PolicyFile::Registry)?;
+        assert!(f.policy.same_enrollment());
+        assert!(matches!(
+            f.policy.check(&f.policy.member),
+            Err(PortError::Busy(_))
+        ));
+        step.finish(&f.policy.directory, true);
+        assert!(f.holds());
+
+        // Without its end the same change is a foreign one.
+        let step = own.begin(&f.policy.directory, PolicyFile::Registry);
+        assert!(step.is_some());
+        f.replace(PolicyFile::Registry)?;
+        drop(step);
+        assert!(!f.holds());
+        Ok(())
+    }
+}

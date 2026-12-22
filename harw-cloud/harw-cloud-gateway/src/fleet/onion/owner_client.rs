@@ -1,7 +1,8 @@
 //! Fixed Owner routes on one supervised protected publisher carrier.
 
 use harw_node_transport::{LocalNode, NodeIdentity, node_key_fingerprint};
-use harw_onion::ProtectedOnionRoleClient;
+use harw_onion::{OnionLocator, ProtectedOnionRoleClient};
+use harw_protocol::onion_rollover::{HUB_ADDRESS_PATH, HubAddressReply, HubAddressRequest};
 
 use crate::fleet::{
     FleetDialer, FleetError, HubBinding, MembershipChange, PeerBinding, Result, Role,
@@ -25,9 +26,13 @@ pub struct ProtectedFleetOwnerConfig {
 
 pub struct ProtectedFleetOwnerClient {
     dialer: FleetDialer,
+    /// Signed by the Hub role. The phone's own dialer is only an Owner.
+    role: FleetDialer,
     old: HubBinding,
     old_identity: NodeIdentity,
     candidate: PeerBinding,
+    /// The candidate at the address of this client's own publication.
+    candidate_route: PeerBinding,
     candidate_identity: NodeIdentity,
     fleet: String,
 }
@@ -37,11 +42,17 @@ impl ProtectedFleetOwnerClient {
         hub: &ProtectedFleetHub,
         owner: ProtectedFleetOwnerConfig,
         lease: ProtectedOnionRoleClient,
+        address: Option<&OnionLocator>,
     ) -> Result<Self> {
         let old = hub.predecessor.as_ref().ok_or(FleetError::Denied)?;
         let candidate = hub.store.local();
         canonical_locator(&old.endpoint)?;
         canonical_locator(candidate)?;
+        let candidate_route = PeerBinding {
+            onion: address.ok_or(FleetError::Denied)?.to_string(),
+            ..candidate.clone()
+        };
+        canonical_locator(&candidate_route)?;
         let phone = &owner.phone.identity;
         let caller_pin = node_key_fingerprint(&phone.public_key).ok_or(FleetError::Denied)?;
         if [candidate, &old.endpoint]
@@ -53,10 +64,12 @@ impl ProtectedFleetOwnerClient {
             return Err(FleetError::Denied);
         }
         Ok(Self {
+            role: FleetDialer::for_protected_role(hub.role.clone(), lease.clone()),
             dialer: FleetDialer::for_protected_owner(owner.phone, lease),
             old: old.clone(),
             old_identity: owner.predecessor,
             candidate: candidate.clone(),
+            candidate_route,
             candidate_identity: hub.role.identity.clone(),
             fleet: hub.store.fleet().into(),
         })
@@ -175,7 +188,7 @@ impl ProtectedFleetOwnerClient {
     ) -> Result<TransferOutcome> {
         self.dialer
             .call_while(
-                &self.candidate,
+                &self.candidate_route,
                 &self.candidate_identity,
                 ADVANCE_PATH,
                 request,
@@ -198,6 +211,23 @@ impl ProtectedFleetOwnerClient {
                 current,
             )
             .await
+    }
+
+    /// Deliver one step of this Hub's signed address change to an enrolled
+    /// peer. A transport failure leaves its outcome uncertain at that peer.
+    pub async fn push_address(
+        &self,
+        peer: &PeerBinding,
+        identity: &NodeIdentity,
+        request: &HubAddressRequest,
+        current: impl Fn() -> bool,
+    ) -> Result<HubAddressReply> {
+        let reply: HubAddressReply = self
+            .role
+            .call_while(peer, identity, HUB_ADDRESS_PATH, request, current)
+            .await?;
+        reply.validate().map_err(|_| FleetError::Denied)?;
+        Ok(reply)
     }
 
     fn is_phone_owner(&self, member: &crate::fleet::Member) -> bool {

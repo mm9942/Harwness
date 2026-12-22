@@ -695,7 +695,8 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
-    /// Whether this terminal can resize before pending short input is acknowledged. Needs v2 or later.
+    /// Whether this terminal, since v2, can resize before pending short input
+    /// is acknowledged.
     #[must_use]
     pub fn can_send_immediate_resize(&self) -> bool {
         self.connection.can_send_immediate_resize()

@@ -36,7 +36,7 @@ use harw_session_host::{
     uia_catalog::PersonalUiaRecord,
     uia_grants::{PersonalUiaGrantState, PersonalUiaGrantStore, UNTIL_REVOKED},
 };
-use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, TenantId};
+use harw_types::{ContentDigest, DeviceId, NodeId, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
@@ -46,6 +46,7 @@ use crate::{
         audit,
         membership::{MembershipRow, Registry},
     },
+    device_access::permanent_access_current,
     personal_uia_grant::{exact_delegate_capabilities, grant_inventory, require_delegate_owner},
     personal_uia_workbench::setup::{Source, identity},
 };
@@ -124,7 +125,9 @@ struct Candidate {
 /// The current binding of a device to the owner of this assistant.
 struct Binding {
     member: VerifiedUserMembership,
-    owner: bool,
+    /// The grant has no end and is in effect: an owner device, or the stored
+    /// permanent approval for exactly this grant and role.
+    permanent: bool,
     /// An owner device that may also approve.
     delegate: bool,
     manages: bool,
@@ -448,9 +451,18 @@ impl Visit {
             }
             _ => false,
         };
+        let permanent = match grant {
+            Some(state) => permanent(
+                &self.source.remote,
+                &member,
+                &self.source.instance.key,
+                state,
+            )?,
+            None => false,
+        };
         Ok(Some(Binding {
             member,
-            owner: view.tier == PermissionTier::Owner,
+            permanent,
             delegate,
             manages,
         }))
@@ -487,6 +499,24 @@ impl Visit {
     }
 }
 
+/// The check that every use of a grant without an end passes. An unreadable
+/// approval list is an error, never a rest state.
+fn permanent(
+    remote: &Path,
+    member: &VerifiedUserMembership,
+    instance: &AssistantInstanceKey,
+    grant: &PersonalUiaGrantState,
+) -> Result<bool, HostError> {
+    if grant.expires_at != UNTIL_REVOKED {
+        return Ok(false);
+    }
+    match permanent_access_current(remote, member, instance, grant.revision, grant.expires_at) {
+        Ok(()) => Ok(true),
+        Err(HostError::Revoked) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn names(grant: &PersonalUiaGrantState, member: &VerifiedUserMembership) -> bool {
     grant.node == member.node
         && grant.key_fingerprint == member.key_fingerprint
@@ -509,7 +539,7 @@ fn standing(
     };
     if grant.expires_at <= now {
         DeviceState::Expired
-    } else if grant.expires_at == UNTIL_REVOKED && !binding.owner {
+    } else if grant.expires_at == UNTIL_REVOKED && !binding.permanent {
         DeviceState::Dormant
     } else {
         DeviceState::Active
@@ -730,6 +760,7 @@ impl AssistantNotebookWitness for Witness {
 #[cfg(test)]
 mod tests {
     use harw_protocol::uia::{AssistantInstanceId, AssistantScope};
+    use harw_types::PermissionTier;
 
     use super::*;
 
@@ -755,7 +786,7 @@ mod tests {
                 key_fingerprint: [0xab; 32],
                 issued_revision: 3,
             },
-            owner: true,
+            permanent: true,
             delegate: true,
             manages: false,
         })
@@ -803,7 +834,7 @@ mod tests {
     fn every_state_follows_the_grant_and_the_current_binding() -> TestResult {
         let owner = binding("tablet")?;
         let mut other = binding("tablet")?;
-        other.owner = false;
+        other.permanent = false;
         other.delegate = false;
 
         let missing = show(None, Some(&owner), "phone", true)?;
@@ -853,6 +884,60 @@ mod tests {
         let revoked = show(Some(moved), None, "phone", true)?;
         assert_eq!(revoked.state, DeviceState::Revoked);
         assert!(show(None, None, "phone", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_permanent_approval_keeps_a_device_active_until_its_role_changes() -> TestResult {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        use crate::device_access::{Permanent, approve_permanent};
+
+        let remote = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let registry = DeviceRegistry::new(remote.path());
+        let mut device = binding("tablet")?;
+        let member = device.member.clone();
+        registry.enroll(&DeviceRecord {
+            node_id: member.node.clone(),
+            device: member.device.clone(),
+            tenant: member.tenant.clone(),
+            tier: PermissionTier::Operator,
+            revoked: false,
+            label: "Tablet".into(),
+            approve_optin: false,
+        })?;
+        let instance = AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: NodeId::try_from_str("issuer")?,
+                issuer_key_fingerprint: [1; 32],
+                tenant: member.tenant.clone(),
+                user_id: "u_10000000000000000000000000000000".into(),
+            },
+            instance_id: AssistantInstanceId::parse("uia-example")?,
+        };
+        let state = grant(&CHAT)?;
+        device.delegate = false;
+        let mut seen = || -> TestResult<DeviceState> {
+            device.permanent = permanent(remote.path(), &member, &instance, &state)?;
+            Ok(show(Some(state.clone()), Some(&device), "phone", true)?.state)
+        };
+        assert_eq!(seen()?, DeviceState::Dormant);
+
+        approve_permanent(
+            remote.path(),
+            Permanent {
+                device: member.device.clone(),
+                key_fingerprint: member.key_fingerprint,
+                instance: instance.clone(),
+                role: PermissionTier::Operator,
+                grant_revision: state.revision,
+            },
+        )?;
+        assert_eq!(seen()?, DeviceState::Active);
+        registry.set_tier(&member.device, PermissionTier::Observer)?;
+        assert_eq!(seen()?, DeviceState::Dormant);
         Ok(())
     }
 

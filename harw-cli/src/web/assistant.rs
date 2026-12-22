@@ -112,6 +112,8 @@ fn token() -> Result<String> {
 pub(crate) struct Bridge {
     home: PathBuf,
     session: Arc<Mutex<Option<Session>>>,
+    /// Answers the live view beside a running command.
+    live: conversation::LiveDoor,
 }
 
 struct Session {
@@ -151,6 +153,7 @@ impl Bridge {
         Self {
             home,
             session: Arc::default(),
+            live: conversation::LiveDoor::default(),
         }
     }
 
@@ -228,6 +231,15 @@ impl Bridge {
         if matches!(request.command, Command::Summary {}) {
             return Box::pin(self.summary(access, request.selection.is_some())).await;
         }
+        // The live view is read, stopped and withdrawn beside a running send.
+        if let Some(reply) = Box::pin(
+            self.live
+                .answer(&self.session, &self.home, access, &request),
+        )
+        .await
+        {
+            return reply;
+        }
         // Serialize effects on this one device. Never queue another send or
         // replay a confirmation when its predecessor is still in flight.
         let mut guard = if matches!(
@@ -295,9 +307,12 @@ impl Bridge {
         }
         // Keep the outer web operation small even for commands which open
         // multiple authenticated visits or stream a conversation.
+        // A device has two connections. The live view gives way to a command.
+        let _room = self.live.make_room().await;
         let operation: std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> =
             Box::pin(session.run(&self.home, access, request.command));
         let result = operation.await;
+        self.live.publish(&session.chat);
         if session.verify(&self.home).await.is_err() {
             *guard = None;
             let _ = access.clear();

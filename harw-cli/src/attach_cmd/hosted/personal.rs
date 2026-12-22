@@ -116,6 +116,8 @@ enum Operation {
     Contact(slots::ContactArguments),
     /// Liest geprüfte Ergebnisse und entscheidet nach Vorschau darüber.
     Results(slots::ResultArguments),
+    /// Liest Recherchethemen und ändert sie nach Vorschau.
+    Topics(slots::TopicsArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
     History {
         #[arg(long, value_name = "MESSAGE", conflicts_with = "item")]
@@ -126,6 +128,9 @@ enum Operation {
         /// Liest einen weiteren Textteil dieser Nachricht, beginnend bei 2.
         #[arg(long, requires = "item", value_parser=clap::value_parser!(u16).range(2..=1025))]
         part: Option<u16>,
+        /// Zeigt danach jede neu gespeicherte Nachricht einmal. Endet mit Strg+C.
+        #[arg(long, conflicts_with_all = ["before", "item"])]
+        follow: bool,
     },
     /// Erstellt aus stdin ausschließlich einen lokalen Dokumententwurf zur Prüfung.
     Draft {
@@ -253,6 +258,9 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
         };
         if matches!(operation, Operation::Activity { follow: true }) {
             return chat.follow_activity(&printer).await;
+        }
+        if matches!(operation, Operation::History { follow: true, .. }) {
+            return chat.follow_history(&printer).await;
         }
         let mut report = chat.cli(operation).await?;
         report.view.rows.append(&mut report.cli_notes);
@@ -511,6 +519,9 @@ struct Chat {
     /// Last known work state and the entry followed in this session.
     work: activity::WorkView,
     defense: slots::DefenseState,
+    topics: slots::TopicsState,
+    /// Live view of the selected conversation.
+    live: submit::Live,
     /// The caller manages several servers and takes over a server change.
     servers: bool,
 }
@@ -585,6 +596,8 @@ impl Chat {
             following: None,
             work: activity::WorkView::default(),
             defense: slots::DefenseState::default(),
+            topics: slots::TopicsState::default(),
+            live: submit::Live::default(),
             servers: false,
         })
     }
@@ -653,6 +666,8 @@ impl Chat {
         self.following = None;
         self.work = activity::WorkView::default();
         self.defense = slots::DefenseState::default();
+        self.topics = slots::TopicsState::default();
+        self.live = submit::Live::default();
     }
 
     async fn directory(&self) -> Result<Vec<Snapshot>, String> {
@@ -902,9 +917,9 @@ impl Chat {
                 }))
                 .await
             }
-            Operation::History { before, item, part } => {
-                self.history(before.as_deref(), item.as_deref(), part).await
-            }
+            Operation::History {
+                before, item, part, ..
+            } => self.history(before.as_deref(), item.as_deref(), part).await,
             Operation::Send { review, export } => {
                 let body = read_message()?;
                 self.submit(&body, &review, export.as_deref()).await
@@ -939,6 +954,7 @@ impl Chat {
             Operation::Contact(arguments) => {
                 self.domain(Domain::Contact(arguments.action()?)).await
             }
+            Operation::Topics(arguments) => self.domain(Domain::Topics(arguments.action()?)).await,
             Operation::Results(arguments) => {
                 self.domain(Domain::ResultDecision(arguments.action()?))
                     .await
@@ -1023,7 +1039,8 @@ impl Chat {
         .map_err(|_| "Terminalansicht ist beendet.".to_owned())?
     }
 
-    /// Answers every command with exactly one view until a channel closes.
+    /// Answers every command with one view until a channel closes. A send shows
+    /// one more view while it runs.
     /// Returns a server change to a caller that manages several servers.
     async fn drive(
         &mut self,
@@ -1036,21 +1053,32 @@ impl Chat {
             if self.servers && matches!(command, Command::Servers | Command::Server { .. }) {
                 return Some(command);
             }
-            let mut result = self
-                .execute(command)
-                .await
-                .map_err(|error| self.issue(&error).to_owned());
+            let result = match command {
+                Command::Submit { text, review } => {
+                    Box::pin(self.submit_shown(&text, &review, commands, views)).await
+                }
+                command => self.execute(command).await,
+            };
+            let mut result = result.map_err(|error| self.issue(&error).to_owned());
             if result.is_err() {
                 self.retire();
             }
-            let live = result
+            let activity = result
                 .as_mut()
                 .ok()
                 .and_then(|view| self.activity_stream(view));
+            // A followed job and the live reply share this wait.
+            let live = match (&activity, &mut result) {
+                (None, Ok(view)) => self.live_stream(view),
+                _ => None,
+            };
             if views.send(result).await.is_err() {
                 return None;
             }
-            pending = self.next_command(commands, live).await;
+            pending = match live {
+                Some(live) => self.next_live(commands, live).await,
+                None => self.next_command(commands, activity).await,
+            };
         }
         None
     }

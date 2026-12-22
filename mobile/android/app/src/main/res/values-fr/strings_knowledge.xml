@@ -7,9 +7,9 @@
     <string name="knowledge_no_manage">Cette passerelle ne propose pas de gestion mobile.</string>
     <string name="knowledge_no_observe">Cet appareil ne dispose pas des droits de lecture pour la gestion mobile.</string>
     <string name="knowledge_no_store">Connexion établie, mais la passerelle ne fournit pas de lecture des données de connaissance dans cette vue.</string>
-    <string name="knowledge_no_scope">Ces paramètres ne sont liés à aucune conversation ni à aucun projet. Pour consulter les données existantes, ouvrez la session ou le projet correspondant dans le terminal Harw. Aucune donnée ne sera chargée ici.</string>
+    <string name="knowledge_no_scope">Ces paramètres ne sont liés à aucune conversation ni à aucun projet. Pour consulter les données existantes, ouvrez la session ou le projet correspondant dans le terminal Harw. Aucune donnée Cloud n’est chargée ici.</string>
     <string name="knowledge_memory">Mémoire</string>
-    <string name="knowledge_memory_scope">Aucune vue mobile ne permet de lire la mémoire dans ce périmètre.</string>
+    <string name="knowledge_memory_scope">Mémoire Cloud : aucune vue mobile ne permet de la lire dans ce périmètre.</string>
     <string name="knowledge_diary">Journal</string>
     <string name="knowledge_diary_scope">Les entrées du journal ne sont pas accessibles depuis cette vue mobile.</string>
     <string name="knowledge_session_workbench">Espace de travail de la session</string>
