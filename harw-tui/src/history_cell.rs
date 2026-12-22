@@ -254,7 +254,10 @@ impl HistoryCell for UserHistoryCell {
         let prefix_len = 2_u16;
         let text_width = width.saturating_sub(prefix_len).max(1);
         let user_style = style::user_style(theme);
-        let text = sanitize_display(&self.text);
+        let text = sanitize_display(&crate::assistant_instruction::shown(
+            crate::i18n::current_language(),
+            &self.text,
+        ));
 
         if text.is_empty() {
             return vec![Line::from(vec![Span::styled("> ", user_style)])];

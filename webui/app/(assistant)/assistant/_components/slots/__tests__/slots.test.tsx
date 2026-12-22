@@ -12,6 +12,7 @@ const names = [
   "approvals",
   "work_list",
   "work_control",
+  "sessions",
   "policy",
   "chat_settings",
   "persona_editor",
@@ -76,7 +77,7 @@ describe("Einhängestellen", () => {
     ["ohne Rechteabfrage", { domains: names, permissions_supported: false }],
   ])("zeigt %s nichts an", async (_, change) => {
     const current: Session = { ...session, ...change };
-    expect(slotTabs(current)).toEqual([]);
+    expect(slotTabs(current, {})).toEqual([]);
     await render(current);
     expect(container.childNodes).toHaveLength(0);
     expect(run).not.toHaveBeenCalled();

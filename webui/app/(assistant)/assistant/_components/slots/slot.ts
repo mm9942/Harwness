@@ -14,4 +14,6 @@ export type Slot = {
   message?: ComponentType<MessageProps>;
   tab?: Panel;
   section?: Panel;
+  /** Hides the tab until the host has reported this function. Without it an offered tab is always shown. */
+  shown?: (state: State) => boolean;
 };

@@ -109,6 +109,7 @@ pub enum NoteEditor {
     Owner(super::OwnerEditor),
     Decision(super::slots::result_decision::NoteInput),
     Work(super::slots::work_control::TextInput),
+    Chat(super::slots::sessions::TextInput),
     Create {
         review: String,
     },
@@ -218,6 +219,7 @@ impl NoteEditor {
             Self::Owner(input) => input.prompt(),
             Self::Decision(input) => input.prompt(),
             Self::Work(input) => input.prompt(),
+            Self::Chat(input) => input.prompt(),
             Self::Search { .. } | Self::FullSearch { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -234,6 +236,7 @@ impl NoteEditor {
             Self::Owner(input) => input.limit(),
             Self::Decision(input) => input.limit(),
             Self::Work(input) => input.limit(),
+            Self::Chat(input) => input.limit(),
             Self::Create { .. } => 16_384 + 81,
             Self::Replace { .. } => 16_384,
             Self::Search { .. } | Self::FullSearch { .. } => 256,
@@ -258,6 +261,7 @@ impl Screen {
             NoteEditor::Owner(input) => input.open(&mut self.draft),
             NoteEditor::Decision(input) => input.open(&mut self.draft),
             NoteEditor::Work(input) => input.open(&mut self.draft),
+            NoteEditor::Chat(input) => input.open(&mut self.draft),
             NoteEditor::Search { .. } | NoteEditor::FullSearch { .. } => {
                 tr("personal.notes_find", "Search notes").to_owned()
             }
@@ -325,6 +329,13 @@ impl Screen {
                 return None;
             }
             NoteEditor::Work(input) => {
+                match input.finish(&self.draft) {
+                    Ok(command) => return Some(command),
+                    Err(message) => self.hint = message.into(),
+                }
+                return None;
+            }
+            NoteEditor::Chat(input) => {
                 match input.finish(&self.draft) {
                     Ok(command) => return Some(command),
                     Err(message) => self.hint = message.into(),

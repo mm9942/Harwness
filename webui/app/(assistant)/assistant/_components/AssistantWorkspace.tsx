@@ -145,7 +145,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const named = conversation !== "";
   type Tab = "chat" | "work" | "notebook" | "manage" | "incidents" | "preferences" | Domain;
   const [chosen, setTab] = useState<Tab>("chat");
-  const tabs = slotTabs(session);
+  const tabs = slotTabs(session, state);
   // A withdrawn function never leaves its view open.
   const tab: Tab = isDomain(chosen) && !tabs.some(({ domain }) => domain === chosen) ? "chat" : chosen;
   const [recover, setRecover] = useState(false);

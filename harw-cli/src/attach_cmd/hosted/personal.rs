@@ -132,6 +132,8 @@ enum Operation {
     Approvals(slots::ApprovalsArguments),
     /// Startet, beendet, pausiert und steuert Aufträge nach Vorschau.
     Work(slots::WorkArguments),
+    /// Zeigt andere Chats, gibt ihnen nach Vorschau eine Anweisung oder stoppt sie.
+    Sessions(slots::SessionsArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
     History {
         #[arg(long, value_name = "MESSAGE", conflicts_with = "item")]
@@ -615,6 +617,7 @@ struct Chat {
     watches: slots::WatchesState,
     policy: slots::PolicyState,
     work_control: slots::WorkControlState,
+    sessions: slots::SessionsState,
     memory_profile: slots::MemoryProfileState,
     attachments: slots::AttachmentsState,
     /// Live view of the selected conversation.
@@ -698,6 +701,7 @@ impl Chat {
             watches: slots::WatchesState::default(),
             policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
+            sessions: slots::SessionsState::default(),
             memory_profile: slots::MemoryProfileState::default(),
             attachments: slots::AttachmentsState::default(),
             live: submit::Live::default(),
@@ -774,6 +778,7 @@ impl Chat {
         self.watches = slots::WatchesState::default();
         self.policy = slots::PolicyState::default();
         self.work_control.retire();
+        self.sessions = slots::SessionsState::default();
         self.memory_profile = slots::MemoryProfileState::default();
         self.attachments.retire();
         self.live = submit::Live::default();
@@ -1131,6 +1136,11 @@ impl Chat {
             Operation::Work(arguments) => {
                 self.domain(Domain::WorkControl(arguments.action()?)).await
             }
+            Operation::Sessions(arguments) => {
+                // Without the probe no function is known yet.
+                self.probe_sessions().await?;
+                self.domain(Domain::Sessions(arguments.action()?)).await
+            }
             Operation::Results(arguments) => {
                 self.domain(Domain::ResultDecision(arguments.action()?))
                     .await
@@ -1320,9 +1330,15 @@ impl Chat {
         }
         if !matches!(
             command,
-            Command::Domain(Domain::WorkList(_) | Domain::WorkControl(_))
+            Command::Domain(Domain::WorkList(_) | Domain::WorkControl(_) | Domain::Sessions(_))
         ) {
             self.probe_work_control().await?;
+        }
+        if !matches!(
+            command,
+            Command::Domain(Domain::WorkList(_) | Domain::WorkControl(_))
+        ) {
+            self.probe_sessions().await?;
         }
         // Best effort, once for each selection. The profile itself is read below.
         if !matches!(command, Command::Domain(_) | Command::Memory { .. }) {

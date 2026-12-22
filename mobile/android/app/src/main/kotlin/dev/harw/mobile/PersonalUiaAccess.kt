@@ -207,6 +207,38 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    val sessionsState = PersonalUiaSessionsState()
+
+    fun followsAssistantSession(request: uniffi.harw_mobile_ffi.MobileAssistantSessionRequest) = current() && visit.followsAssistantSession(request)
+
+    /** A change saved by an earlier run of the app. Null if it does not belong to this assistant. */
+    fun restoreAssistantSession(document: String): uniffi.harw_mobile_ffi.MobileAssistantSessionRequest? =
+        if (current()) visit.restoreAssistantSession(document) else null
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun assistantSessions(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileAssistantSessionsCommand,
+        review: uniffi.harw_mobile_ffi.MobileAssistantSessionsReview?,
+    ): uniffi.harw_mobile_ffi.MobileAssistantSessionsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.assistantSessions(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.close()
+        return null
+    }
+
+    suspend fun assistantSessionReceipt(
+        entry: PersonalUiaEntry, request: uniffi.harw_mobile_ffi.MobileAssistantSessionRequest,
+    ): uniffi.harw_mobile_ffi.MobileAssistantSessionsPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.assistantSessionReceipt(request)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.let { if (it !== request) it.close() }
+        return null
+    }
+
     fun followsApproval(request: uniffi.harw_mobile_ffi.MobileWorkApprovalRequest) = current() && visit.followsApproval(request)
 
     fun approvalRequest(review: uniffi.harw_mobile_ffi.MobileWorkApprovalsReview, index: UInt): uniffi.harw_mobile_ffi.MobileWorkApprovalRequest? =

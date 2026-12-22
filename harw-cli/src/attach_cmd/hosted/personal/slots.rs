@@ -18,6 +18,7 @@ mod proposals;
 mod provisioning;
 mod remember;
 mod result_decision;
+mod sessions;
 mod teams;
 mod threads;
 mod topics;
@@ -33,6 +34,7 @@ pub(super) use defense::State as DefenseState;
 pub(super) use memory_profile::State as MemoryProfileState;
 pub(super) use policy::{Arguments as PolicyArguments, State as PolicyState};
 pub(super) use result_decision::Arguments as ResultArguments;
+pub(super) use sessions::{Arguments as SessionsArguments, State as SessionsState};
 pub(super) use topics::{Arguments as TopicsArguments, State as TopicsState};
 pub(super) use watches::{Arguments as WatchesArguments, State as WatchesState};
 pub(super) use work_control::{Arguments as WorkArguments, State as WorkControlState};
@@ -128,6 +130,7 @@ mount! {
     Approvals: approvals,
     WorkList: work_list,
     WorkControl: work_control,
+    Sessions: sessions,
     Policy: policy,
     ChatSettings: chat_settings,
     PersonaEditor: persona_editor,

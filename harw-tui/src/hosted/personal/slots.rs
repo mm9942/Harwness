@@ -18,6 +18,7 @@ pub mod proposals;
 pub mod provisioning;
 pub mod remember;
 pub mod result_decision;
+pub mod sessions;
 pub mod teams;
 pub mod threads;
 pub mod topics;
@@ -34,6 +35,7 @@ pub enum Domain {
     Approvals(approvals::Action),
     WorkList(work_list::Action),
     WorkControl(work_control::Action),
+    Sessions(sessions::Action),
     Policy(policy::Action),
     ChatSettings(chat_settings::Action),
     PersonaEditor(persona_editor::Action),
@@ -105,6 +107,7 @@ mod tests {
             approvals::title,
             work_list::title,
             work_control::title,
+            sessions::title,
             policy::title,
             chat_settings::title,
             persona_editor::title,

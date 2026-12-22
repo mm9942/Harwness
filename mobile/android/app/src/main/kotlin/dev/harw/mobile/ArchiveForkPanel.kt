@@ -57,12 +57,16 @@ internal fun ArchiveForkPanel(
             items(state.rows, key = { it.locator.sequence.toString() }) { row ->
                 Column {
                     val author = if (row.role == ArchiveRowRole.USER) {
-                        stringResource(R.string.personal_uia_history_you)
+                        userMessageLabel(
+                            row.textParts.firstOrNull().orEmpty(), stringResource(R.string.personal_uia_history_you),
+                        )
                     } else {
                         "Harw"
                     }
                     Text("$author · ${row.recordedAt}")
-                    for (part in row.textParts) Text(part)
+                    row.textParts.forEachIndexed { index, part ->
+                        Text(if (index == 0 && row.role == ArchiveRowRole.USER) userMessageText(part) else part)
+                    }
                     if (row.imageCount > 0u) {
                         val checkpoint = state.checkpoint
                         if (checkpoint != null && fetchMedia != null) {

@@ -15,6 +15,7 @@ pub(crate) mod agent_tree_live;
 pub mod app;
 pub mod approval;
 pub mod approval_dialog;
+pub mod assistant_instruction;
 pub mod attach;
 #[cfg(feature = "onion-dod")]
 pub mod hosted_dod {

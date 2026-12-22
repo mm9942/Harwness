@@ -17,6 +17,7 @@ mod proposals;
 mod provisioning;
 mod remember;
 mod result_decision;
+mod sessions;
 mod teams;
 mod threads;
 mod topics;
@@ -112,6 +113,13 @@ pub use result_decision::{
     MobileResultDecisionPage, MobileResultDecisionRecord, MobileResultDecisionResult,
     MobileResultDecisionReview, MobileResultDecisionRow,
 };
+pub use sessions::{
+    MobileAssistantSessionChange, MobileAssistantSessionChat, MobileAssistantSessionMessage,
+    MobileAssistantSessionOperation, MobileAssistantSessionOutcome, MobileAssistantSessionRequest,
+    MobileAssistantSessionRights, MobileAssistantSessionRow, MobileAssistantSessionState,
+    MobileAssistantSessionsCommand, MobileAssistantSessionsPage, MobileAssistantSessionsResult,
+    MobileAssistantSessionsReview,
+};
 pub use teams::{
     MobileBlockedReason, MobileCheckOutcome, MobileComparison, MobileComparisonRow,
     MobileContribution, MobileContributionCheck, MobileContributionDraft, MobileContributionKind,
@@ -181,13 +189,14 @@ pub enum MobilePersonalUiaFunction {
     Provisioning,
     Teams,
     Defense,
+    Sessions,
 }
 
 /// Whether the selected host offers this function now. Local state only.
 type Available = fn(&MobilePersonalUiaVisit) -> bool;
 
 /// Every function once, in the order the app shows them.
-const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 23] = [
+const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 24] = [
     (MobilePersonalUiaFunction::Live, live::available),
     (MobilePersonalUiaFunction::Notices, notices::available),
     (MobilePersonalUiaFunction::Approvals, approvals::available),
@@ -235,6 +244,7 @@ const FUNCTIONS: [(MobilePersonalUiaFunction, Available); 23] = [
     ),
     (MobilePersonalUiaFunction::Teams, teams::available),
     (MobilePersonalUiaFunction::Defense, defense::available),
+    (MobilePersonalUiaFunction::Sessions, sessions::available),
 ];
 
 #[uniffi::export]

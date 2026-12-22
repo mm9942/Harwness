@@ -252,6 +252,7 @@ covers messages, notes and the remaining views.
 | `contact` | Show when the assistant may write first. Change one setting with `--contact-mode off\|follow-ups\|personal`, `--research on\|off` or `--interval-hours N`, together with `--review` from `data.review`. Less contact applies at once. More contact returns a preview. Repeat the same change with the new `data.review` to apply it. |
 | `results list\|show\|decide` | Read verified results and store a decision after a preview. A decision starts nothing. |
 | `automation inspect\|remind\|research\|edit\|resume` | Manage reminders and page checks with a timing rule. |
+| `sessions list\|show\|history\|follow\|notices\|tell\|stop` | See other chats through this assistant. `tell` and `stop` need a preview first. An unknown outcome is never sent again. `notices` only shows that an approval is open. |
 
 `tasks` and `activity --follow` only read. They need an Owner device with the
 `Discover`, `ReadConversation`, `SendMessage` and `ObserveActivity` permissions.
@@ -417,7 +418,8 @@ choose the sessions with `--allow-session ID` (up to 32 times) or
 `--allow-all-sessions`. This needs an Owner device with `approve`, `--instance`,
 `--read-conversation`, `--send-messages` and `--observe-activity`. It lasts until
 you revoke it, and the next grant replaces it. An approval notice never permits
-an answer. Steering or cancelling other sessions cannot be granted yet.
+an answer. Steering and cancelling other sessions need their own permission, see
+[Let a device see your chats through an assistant](#let-a-device-see-your-chats-through-an-assistant).
 
 To end access, preview and confirm `revoke-personal` for the same device and
 instance. A grant until revocation gives no access while the device is neither

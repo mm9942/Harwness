@@ -18,6 +18,7 @@ mod proposals;
 mod provisioning;
 mod remember;
 mod result_decision;
+mod sessions;
 mod teams;
 mod threads;
 mod topics;
@@ -30,6 +31,7 @@ pub(super) use attachments::State as AttachmentsState;
 pub(super) use defense::State as DefenseState;
 pub(super) use provisioning::State as ProvisioningState;
 pub(super) use result_decision::State as ResultDecisionState;
+pub(super) use sessions::State as SessionsState;
 pub(super) use teams::State as TeamsState;
 pub(super) use work_control::State as WorkControlState;
 
@@ -72,6 +74,7 @@ fn slot(domain: AssistantDomain) -> Slot {
         AssistantDomain::Approvals => approvals::SLOT,
         AssistantDomain::WorkList => work_list::SLOT,
         AssistantDomain::WorkControl => work_control::SLOT,
+        AssistantDomain::Sessions => sessions::SLOT,
         AssistantDomain::Policy => policy::SLOT,
         AssistantDomain::ChatSettings => chat_settings::SLOT,
         AssistantDomain::PersonaEditor => persona_editor::SLOT,

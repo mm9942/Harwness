@@ -1144,6 +1144,7 @@ internal fun SessionConversation(
                     ctx.getString(R.string.live_chat_notice_label),
                     { count -> ctx.getString(R.string.chat_slash_export_files, count) },
                     { count -> ctx.getString(R.string.chat_slash_export_images, count) },
+                    ctx.getString(R.string.uia_sessions_sent_by_assistant),
                 )) {
                     is ChatTranscriptText.Ready -> {
                         if (exportDocument(transcript.text, authorized)) window.edit(fileSlot, "")
@@ -1707,9 +1708,11 @@ private fun VerifiedRetainedTimelinePane(
             items(timeline.rows, key = { it.locator.itemId }) { row ->
                 val user = row.role == ArchiveRowRole.USER
                 val imageCount = row.imageCount.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
+                val rowText = row.textParts.joinToString("\n")
                 MessageBlock(
-                    label = stringResource(if (user) R.string.chat_slash_export_user else R.string.chat_slash_export_agent),
-                    text = row.textParts.joinToString("\n"),
+                    label = if (user) userMessageLabel(rowText, stringResource(R.string.chat_slash_export_user))
+                    else stringResource(R.string.chat_slash_export_agent),
+                    text = if (user) userMessageText(rowText) else rowText,
                     kind = if (user) TranscriptKind.USER else TranscriptKind.ASSISTANT,
                     imageCount = imageCount,
                     mediaStrip = {
@@ -1941,7 +1944,9 @@ private fun ConversationFeed(
                 return@items
             }
             val label = when (entry.kind) {
-                TranscriptKind.USER -> stringResource(R.string.personal_uia_history_you)
+                TranscriptKind.USER -> userMessageLabel(
+                    entry.userTextAndImageCount().first, stringResource(R.string.personal_uia_history_you),
+                )
                 TranscriptKind.ASSISTANT -> agentName
                 TranscriptKind.TOOL -> entry.toolState?.let { stringResource(R.string.live_chat_tool) + " · " + stringResource(it.toolLabel()) }
                     ?: stringResource(R.string.live_chat_tool)
@@ -1978,7 +1983,8 @@ private fun ConversationFeed(
                 val (shownText, count) = entry.userTextAndImageCount()
                 val forkSelection = selectedForkRow(shown, index, readOnlyFrom).takeIf { exactRow }
                 MessageBlock(
-                    label, shownText, entry.kind, imageCount = count,
+                    label, if (entry.kind == TranscriptKind.USER) userMessageText(shownText) else shownText, entry.kind,
+                    imageCount = count,
                     fileStrip = if (entry.files.isEmpty()) null else ({
                         ChatFileLinks(entry.files, if (onSaveFile != null && canAct && exactRow && isDurableRewriteItemId(entry.id)) {
                             { ordinal, file -> onSaveFile(ChatFileDownload(entry.id, ordinal.toUInt(), file)) }

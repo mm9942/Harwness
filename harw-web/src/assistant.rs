@@ -139,6 +139,7 @@ pub enum AssistantDomain {
     Approvals,
     WorkList,
     WorkControl,
+    Sessions,
     Policy,
     ChatSettings,
     PersonaEditor,
@@ -160,12 +161,13 @@ pub enum AssistantDomain {
 }
 
 impl AssistantDomain {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Live,
         Self::Notices,
         Self::Approvals,
         Self::WorkList,
         Self::WorkControl,
+        Self::Sessions,
         Self::Policy,
         Self::ChatSettings,
         Self::PersonaEditor,

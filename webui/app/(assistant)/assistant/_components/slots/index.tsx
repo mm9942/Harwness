@@ -15,6 +15,7 @@ import { proposals } from "./Proposals";
 import { provisioning } from "./Provisioning";
 import { remember } from "./Remember";
 import { resultDecision } from "./ResultDecision";
+import { sessions } from "./Sessions";
 import { teams } from "./Teams";
 import { threads } from "./Threads";
 import { topics } from "./Topics";
@@ -31,6 +32,7 @@ const slots = {
   approvals,
   work_list: workList,
   work_control: workControl,
+  sessions,
   policy,
   chat_settings: chatSettings,
   persona_editor: personaEditor,
@@ -70,8 +72,8 @@ export function isOffered(session: Session, domain: Domain) {
   return offered(session).some(slot => slot.domain === domain);
 }
 
-export function slotTabs(session: Session) {
-  return offered(session).flatMap(({ domain, slot }) => slot.tab ? [{ domain, ...slot.tab }] : []);
+export function slotTabs(session: Session, state: SlotProps["state"]) {
+  return offered(session).flatMap(({ domain, slot }) => slot.tab && (slot.shown?.(state) ?? true) ? [{ domain, ...slot.tab }] : []);
 }
 
 export function SlotHeaders(props: SlotProps) {

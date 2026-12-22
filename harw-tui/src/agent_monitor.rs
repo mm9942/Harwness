@@ -1032,10 +1032,13 @@ impl AgentMonitor {
                     ));
                 }
                 TurnItem::UserMessage(message) => {
+                    let text = content_text(&message.content);
+                    let shown =
+                        crate::assistant_instruction::shown(crate::i18n::current_language(), &text);
                     live.trace.push_status(&crate::i18n::tr_args(
                         "agents.input",
                         "Input: {p0}",
-                        &[("p0", &(content_text(&message.content)).to_string())],
+                        &[("p0", &shown)],
                     ));
                 }
             },

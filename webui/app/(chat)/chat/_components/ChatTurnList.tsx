@@ -8,6 +8,7 @@
 import type { JSX } from "react";
 
 import { DataBlock } from "@/components/ui/DataBlock";
+import { assistantInstruction, instructionLabel } from "@/lib/assistantInstruction";
 
 import type { ChatTurn } from "../_lib/types";
 
@@ -52,29 +53,33 @@ export function ChatTurnList({
 }: ChatTurnListProps): JSX.Element {
   return (
     <ol className="harw-chat-turn-list" data-testid="chat-turn-list">
-      {turns.map((turn) => (
-        <li key={turn.id} className={`harw-chat-turn harw-chat-turn-${turn.role}`}>
-          <DataBlock
-            label={turn.role === "user" ? "Du" : personal
-              ? personal.name + (personal.opening(turn.id) ? " · Gesprächsanstoss" : "")
-              : "Harwness"}
-            value={turn.text}
-          />
-          {personal?.recordedAt && <RecordedTime stamp={personal.recordedAt(turn.id)} />}
-          {personal ? personal.continuation(turn.id) : turn.role === "assistant" ? (
-            <button
-              type="button"
-              aria-label="Antwort als negativ bewerten"
-              aria-pressed={turn.feedback === "negative"}
-              disabled={turn.feedback === "negative" || feedbackRouteMissing}
-              onClick={() => onNegativeFeedback?.(turn)}
-              data-testid={`thumbs-down-${turn.id}`}
-            >
-              {turn.feedback === "negative" ? "Signal gemeldet" : "Daumen runter"}
-            </button>
-          ) : null}
-        </li>
-      ))}
+      {turns.map((turn) => {
+        // Only the display changes. An answer that quotes the marker keeps it.
+        const instruction = !personal && turn.role === "user" ? assistantInstruction(turn.text) : undefined;
+        return (
+          <li key={turn.id} className={`harw-chat-turn harw-chat-turn-${turn.role}`}>
+            <DataBlock
+              label={instruction !== undefined ? instructionLabel : turn.role === "user" ? "Du" : personal
+                ? personal.name + (personal.opening(turn.id) ? " · Gesprächsanstoss" : "")
+                : "Harwness"}
+              value={instruction ?? turn.text}
+            />
+            {personal?.recordedAt && <RecordedTime stamp={personal.recordedAt(turn.id)} />}
+            {personal ? personal.continuation(turn.id) : turn.role === "assistant" ? (
+              <button
+                type="button"
+                aria-label="Antwort als negativ bewerten"
+                aria-pressed={turn.feedback === "negative"}
+                disabled={turn.feedback === "negative" || feedbackRouteMissing}
+                onClick={() => onNegativeFeedback?.(turn)}
+                data-testid={`thumbs-down-${turn.id}`}
+              >
+                {turn.feedback === "negative" ? "Signal gemeldet" : "Daumen runter"}
+              </button>
+            ) : null}
+          </li>
+        );
+      })}
     </ol>
   );
 }

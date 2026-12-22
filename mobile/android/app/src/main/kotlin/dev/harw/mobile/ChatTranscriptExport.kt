@@ -56,6 +56,7 @@ internal fun renderChatTranscript(
     noticeLabel: String,
     fileNote: (Int) -> String,
     imageNote: (Int) -> String,
+    assistantLabel: String = userLabel,
 ): ChatTranscriptText {
     val output = StringBuilder()
     val notices = mutableSetOf<String>()
@@ -70,14 +71,17 @@ internal fun renderChatTranscript(
             else -> continue
         }
         if (entry.kind == TranscriptKind.USER && !isDurableRewriteItemId(entry.id)) continue
-        val (text, images) = if (entry.kind == TranscriptKind.USER) {
+        val (sent, images) = if (entry.kind == TranscriptKind.USER) {
             entry.userTextAndImageCount()
         } else entry.text to 0
-        if (output.length.toLong() + label.length + text.length > MaxTranscriptBytes) {
+        val instructed = entry.kind == TranscriptKind.USER && isAssistantInstruction(sent)
+        val text = if (instructed) userMessageText(sent) else sent
+        val author = if (instructed) assistantLabel else label
+        if (output.length.toLong() + author.length + text.length > MaxTranscriptBytes) {
             return ChatTranscriptText.TooLarge
         }
         if (output.isNotEmpty()) output.append("\n\n")
-        output.append(label).append(":\n").append(text)
+        output.append(author).append(":\n").append(text)
         if (images > 0) output.append('\n').append(imageNote(images))
         // Saving an original requires its own live attachment check and destination.
         if (entry.kind == TranscriptKind.USER && entry.files.isNotEmpty()) {

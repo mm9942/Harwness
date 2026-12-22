@@ -490,6 +490,14 @@ reviewed_exchange!(
     connect_assistant_work_control,
     work_control
 );
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_session_control,
+    harw_protocol::uia::AssistantSessionRequest,
+    harw_protocol::uia::AssistantSessionReply,
+    connect_assistant_session_control,
+    session_control
+);
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(

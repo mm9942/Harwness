@@ -319,7 +319,11 @@ fn write_export(
 
 /// One line that identifies an own message in the `/fork` list.
 pub(super) fn message_preview(message: &UserMessageItem) -> String {
-    let line = sanitize_inline(&visible_message_text(&message.content));
+    let text = visible_message_text(&message.content);
+    let line = sanitize_inline(&crate::assistant_instruction::shown(
+        crate::i18n::current_language(),
+        &text,
+    ));
     let mut chars = line.trim().chars();
     let mut preview: String = chars.by_ref().take(PREVIEW_CHARS).collect();
     if chars.next().is_some() {
