@@ -2,6 +2,7 @@
 //! diagnostic counters or invitations the human operator can access.
 
 use super::*;
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDescriptor as Endpoint,
 };

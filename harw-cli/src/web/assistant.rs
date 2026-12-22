@@ -728,10 +728,17 @@ impl Session {
     }
 
     async fn discover(&mut self, home: &Path) -> Result<Value> {
+        // The browser's Send future must not borrow a roster callback across
+        // an await. Each page owns its request and shares the same session.
+        let session: &Session = self;
         let snapshots = discovery::roster(
-            async || self.verify(home).await,
-            async |request: DiscoveryRequest| {
-                self.client.discover(&request).await.map_err(Failure::from)
+            move || session.verify(home),
+            move |request: DiscoveryRequest| async move {
+                session
+                    .client
+                    .discover(&request)
+                    .await
+                    .map_err(Failure::from)
             },
             || Failure::Denied,
         )

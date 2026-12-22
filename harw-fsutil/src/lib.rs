@@ -63,8 +63,8 @@ pub mod walk;
 mod test_support;
 
 pub use atomic::{
-    AtomicWriteOptions, AtomicWriteOutcome, write_atomic, write_atomic_at_with_outcome,
-    write_atomic_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, write_atomic, write_atomic_at_checked,
+    write_atomic_at_with_outcome, write_atomic_with_outcome,
 };
 pub use open::{
     OpenMode, ensure_owned_directory, entry_type_at, is_symlink_loop, mkdir_at, open_beneath,

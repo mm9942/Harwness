@@ -333,7 +333,7 @@ pub(super) fn mount_services(
             home,
             &profile,
             remote_dir,
-            remote,
+            remote.try_clone()?,
             &instances,
             Arc::clone(&catalog),
             Arc::clone(&submissions),

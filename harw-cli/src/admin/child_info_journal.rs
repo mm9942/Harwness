@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const UNAVAILABLE: &str =
     "ChildInfo-Speicher nicht verfügbar. Freigabe, Schlüssel und unabhängigen Prüfstand prüfen.";
 
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct Arguments {
     /// Absolute, private Worker-Freigabe für eine versiegelte Zustellung.
     #[arg(
@@ -28,7 +28,7 @@ pub struct Arguments {
     operation: Operation,
 }
 
-#[derive(Debug, Clone, clap::Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub(crate) enum Operation {
     /// Legt nur unveröffentlichte Speicher für ein aktuell signiertes Endpunktpaar an.
     Provision {

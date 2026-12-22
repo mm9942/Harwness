@@ -11,7 +11,7 @@ fn explicit_reminders_stay_separate_and_tombstones_survive_reordering_and_reopen
     let now = Timestamp::now();
     let message = "Practice piano at noon";
     let revision = NonZeroU64::MIN;
-    let enqueue = |actor, event, text| {
+    let enqueue = |actor: &VerifiedUserMembership, event: &WorkId, text: &str| {
         enqueue_reminder(
             &dir,
             &record,

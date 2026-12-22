@@ -220,6 +220,7 @@ impl UiaAction {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             Self::Discover { .. }
             | Self::Chat(_)
+            | Self::Avatar(_)
             | Self::WebLogin { .. }
             | Self::ProvisionPersonal { .. }
             | Self::Capabilities { .. }

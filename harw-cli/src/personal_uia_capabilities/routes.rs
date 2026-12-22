@@ -365,5 +365,6 @@ mod tests {
         authority.active = true;
         authority.epoch = None;
         assert!(authority.cycle(false) == Access::NoLiveEpoch);
+        Ok(())
     }
 }

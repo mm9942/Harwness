@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodSnapshot};
 use serde_json::json;
 
