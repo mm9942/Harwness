@@ -184,6 +184,7 @@
     <string name="cloud_edit_apply_to_new">Apply my change to the new version</string>
     <string name="cloud_edit_gone">The file is no longer on the device. Your text is still here.</string>
     <string name="cloud_edit_drafts">Unsaved texts</string>
+    <string name="cloud_edit_drafts_unread">It cannot be read right now whether there are unsaved texts on this phone. Refresh to look again.</string>
     <string name="cloud_edit_draft_restored">This is your unsaved text from this phone.</string>
     <string name="cloud_edit_draft_kept">Your unsaved text is kept on this phone.</string>
     <string name="cloud_edit_draft_pending">It is not known yet whether this was saved.</string>

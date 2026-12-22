@@ -661,7 +661,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
             native
-        }) {
+        }, cloudTransfers) {
             val now = state.value
             !localBackend && !now.forgetting && !now.forgetRequired && !now.setupPending && !now.stopping &&
                 now.profile == profile && now.deviceNodeId == device && now.sessionResetEpoch == owner.sessionResetEpoch &&

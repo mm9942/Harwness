@@ -143,6 +143,7 @@ class CloudFileEditorTest {
         for (issue in listOf(
             CloudFileIssue.Unanswered, CloudFileIssue.Busy, CloudFileIssue.Unavailable, CloudFileIssue.Reload, CloudFileIssue.NotShared,
             CloudFileIssue.Revoked, CloudFileIssue.NotWritable, CloudFileIssue.Offline, CloudFileIssue.Locked, CloudFileIssue.Cancelled,
+            CloudFileIssue.Unsupported,
         )) assertFalse("$issue", cloudAnswersRepeat(issue))
         assertTrue(cloudAnswersRepeat(CloudFileIssue.Changed))
         assertTrue(cloudAnswersRepeat(CloudFileIssue.OutcomeUnknown))
@@ -386,6 +387,11 @@ class CloudFileEditorTest {
         assertFalse(root.walk().any { it.isFile })
     }
 
+    @Test fun draftsThatCannotBeListedAreNotCalledNone() {
+        assertTrue(store(File(temporary.newFolder(), "missing")).list("phone/owner").isEmpty())
+        assertThrows(IOException::class.java) { store(temporary.newFile()).list("phone/owner") }
+    }
+
     @Test fun whatWasSentComesBackIdentical() {
         val store = store(temporary.newFolder())
         val digest = byteArrayOf(9, 8)
@@ -435,11 +441,15 @@ class CloudFileEditorTest {
     private class Host(var now: String, vararg answers: CloudFileIssue?) : CloudFilesSources {
         private val answers = ArrayDeque(answers.toList())
         val changes = mutableListOf<MobileFileChange>()
+        /** Why the present text cannot be read. */
+        @Volatile var unreadable: CloudFileIssue? = null
         private var ids = 0
         override val transfers: CloudTransfers get() = error("unused")
         override val owner = "phone/owner"
-        override suspend fun text(sourceId: String, path: MobileFilePath) =
-            MobileFileText("r-${now.length}", now.encodeToByteArray(), now)
+        override suspend fun text(sourceId: String, path: MobileFilePath): MobileFileText {
+            unreadable?.let { throw CloudFileException(it) }
+            return MobileFileText("r-${now.length}", now.encodeToByteArray(), now)
+        }
         override suspend fun change(sourceId: String, change: MobileFileChange): MobileFileChangeResult {
             changes += change
             answers.removeFirstOrNull()?.let { throw CloudFileException(it) }
@@ -523,6 +533,70 @@ class CloudFileEditorTest {
         assertFalse(second.unsaved)
         assertTrue(store(root).list("phone/owner").isEmpty())
         second.close()
+    }
+
+    @Test fun lockedKeysAndAnOlderHostDoNotAnswerForAnEarlierChange() = runBlocking {
+        val root = temporary.newFolder()
+        val host = Host("old", CloudFileIssue.Unanswered, CloudFileIssue.Locked, CloudFileIssue.Unsupported, null)
+        val editor = editor(host, store(root))
+        editor.open()
+        editor.type("new")
+        editor.reaches<CloudEditorState.Unanswered>()
+        for (reason in listOf(CloudFileIssue.Locked, CloudFileIssue.Unsupported)) {
+            delay(20)
+            editor.checkAgain()
+            withTimeout(10_000) { while ((editor.state as? CloudEditorState.Unanswered)?.reason != reason) delay(2) }
+            val kept = store(root).found().pending as CloudPending.Change
+            assertEquals("id-1", kept.change.changeId)
+            assertFalse(kept.unknown)
+        }
+        delay(20)
+        editor.checkAgain()
+        withTimeout(10_000) { while (editor.notice != R.string.cloud_edit_saved) delay(2) }
+        assertEquals(listOf("id-1"), host.changes.map { it.changeId }.distinct())
+        assertEquals("new", host.now)
+        editor.close()
+    }
+
+    @Test fun anUnknownOutcomeStaysOpenUntilTheTextCanBeRead() = runBlocking {
+        val root = temporary.newFolder()
+        val host = Host("old", CloudFileIssue.OutcomeUnknown)
+        val editor = editor(host, store(root))
+        editor.open()
+        editor.reaches<CloudEditorState.Editing>()
+        host.unreadable = CloudFileIssue.Locked
+        editor.type("new")
+        assertEquals(CloudFileIssue.Locked, editor.reaches<CloudEditorState.Unknown>().reason)
+        host.unreadable = CloudFileIssue.Unsupported
+        delay(20)
+        editor.lookAgain()
+        withTimeout(10_000) { while ((editor.state as? CloudEditorState.Unknown)?.reason != CloudFileIssue.Unsupported) delay(2) }
+        val kept = store(root).found().pending as CloudPending.Change
+        assertEquals("id-1", kept.change.changeId)
+        assertTrue(kept.unknown)
+        host.unreadable = null
+        delay(20)
+        editor.lookAgain()
+        withTimeout(10_000) { while (editor.notice != R.string.cloud_edit_not_saved) delay(2) }
+        assertEquals(1, host.changes.size)
+        editor.close()
+    }
+
+    @Test fun aTextThatCouldNotBeKeptIsWrittenTheNextTime() = runBlocking {
+        val root = temporary.newFolder()
+        var broken = true
+        val drafts = CloudDraftStore(root, { if (broken) throw IOException() else ByteArray(32) { it.toByte() } })
+        val editor = editor(Host("old"), drafts)
+        editor.open()
+        editor.reaches<CloudEditorState.Editing>()
+        editor.edit(0, "new", 3)
+        editor.keep()
+        withTimeout(10_000) { while (!editor.notKept) delay(2) }
+        broken = false
+        editor.keep()
+        withTimeout(10_000) { while (editor.notKept) delay(2) }
+        assertEquals("new", store(root).found().text)
+        editor.close()
     }
 
     @Test fun anUnknownOutcomeOnlyLeadsToReading() = runBlocking {

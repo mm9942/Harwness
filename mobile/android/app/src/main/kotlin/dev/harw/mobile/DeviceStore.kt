@@ -480,6 +480,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { followUps.eraseAll() }.exceptionOrNull(),
             runCatching { AndroidPlatformKeystore(context).delete(FollowUpKeySlot) }.exceptionOrNull(),
             runCatching { AndroidPlatformKeystore(context).delete(CloudTransferKeySlot) }.exceptionOrNull(),
+            runCatching { CloudDraftStore.eraseAll(context) }.exceptionOrNull(),
         ).filterNotNull()
         if (failures.isNotEmpty()) {
             val failure = failures.first()

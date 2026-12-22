@@ -267,8 +267,8 @@ internal class AndroidCloudFilesSources(
         dropLink(id, link)
         fileFailure(if (closed) CloudFileIssue.Cancelled else CloudFileIssue.Offline)
     }
-    private suspend fun <T> useSource(id: String, op: suspend (Link) -> T): T = fileCall {
-        val active = link(id)
+    private suspend fun <T> useSource(id: String, sealed: Boolean = false, op: suspend (Link) -> T): T = fileCall {
+        val active = if (sealed) sealedLink(id) else link(id)
         try {
             op(active).also { checkLink(active) }
         } catch (e: CloudBrowseException) {
@@ -278,19 +278,43 @@ internal class AndroidCloudFilesSources(
         }
     }
 
+    /** A link with the keys. Without them nothing reaches the host, so nothing may look like its answer. */
+    private suspend fun sealedLink(id: String): Link {
+        val first = link(id)
+        if (!first.limited) return first
+        // The keys may be open again.
+        dropLink(id, first)
+        return link(id).also { if (it.limited) fileFailure(CloudFileIssue.Locked) }
+    }
+
+    /**
+     * Runs [op] only if the host offers it, and otherwise nothing is sent. [refused] is what
+     * "unsupported" means as the answer of a host that does offer it.
+     */
+    private suspend fun <T> onHost(link: Link, refused: CloudFileIssue, op: suspend (Link) -> T): T {
+        if (!link.source.supportsChanges()) fileFailure(CloudFileIssue.Unsupported)
+        checkLink(link)
+        return try {
+            op(link)
+        } catch (_: CloudBrowseException.Unsupported) {
+            // The host can have come back with another version meanwhile.
+            fileFailure(if (link.source.supportsChanges()) refused else CloudFileIssue.Unsupported)
+        }
+    }
+    private suspend fun <T> useSealed(
+        id: String, refused: CloudFileIssue = CloudFileIssue.Unsupported, op: suspend (Link) -> T,
+    ): T = useSource(id, sealed = true) { onHost(it, refused, op) }
+
     /**
      * For what changes something. An answer is passed on even if the visit ended meanwhile, and
-     * whatever leaves the outcome open is [CloudFileIssue.Unanswered]. [refused]: the meaning of
-     * an operation that the host does not support.
+     * whatever leaves the outcome open is [CloudFileIssue.Unanswered]. [refused] is as in [onHost].
      */
     private suspend fun <T> send(id: String, refused: CloudFileIssue, op: suspend (Link) -> T): T = fileCall {
-        val active = link(id)
+        val active = sealedLink(id)
         // Nothing is sent for a pin that was forgotten while the link was made.
         checkLink(active)
         try {
-            op(active)
-        } catch (_: CloudBrowseException.Unsupported) {
-            fileFailure(refused)
+            onHost(active, refused, op)
         } catch (e: CloudBrowseException) {
             throw ended(id, active, e)
         } catch (e: IllegalStateException) {
@@ -354,17 +378,15 @@ internal class AndroidCloudFilesSources(
 
     override suspend fun directory(
         sourceId: String, export: CloudFileExport, directory: String?, hidden: Boolean, cursor: String?,
-    ) = useSource(sourceId) { link ->
-        if (export.sealed) {
-            // The host always lists the hidden names that this device may see.
-            val page = link.source.listPath(export.id, directory, cursor)
-            val entries = page.entries.map { cloudSealedEntry(directory, it) }
-            val shown = if (hidden) entries else entries.filterNot { it.label.startsWith(".") }
-            CloudFilePage(shown, page.nextCursor, page.leftOut, concealed = shown.size < entries.size)
-        } else {
-            val page = link.source.listDirectory(export.id, directory, hidden, cursor)
-            CloudFilePage(page.entries.map { CloudFileEntry(it.reference, it.label, it.directory, it.size?.toLong(), it.revision) }, page.nextCursor)
-        }
+    ): CloudFilePage = if (export.sealed) useSealed(sourceId) { link ->
+        // The host always lists the hidden names that this device may see.
+        val page = link.source.listPath(export.id, directory, cursor)
+        val entries = page.entries.map { cloudSealedEntry(directory, it) }
+        val shown = if (hidden) entries else entries.filterNot { it.label.startsWith(".") }
+        CloudFilePage(shown, page.nextCursor, page.leftOut, concealed = shown.size < entries.size)
+    } else useSource(sourceId) { link ->
+        val page = link.source.listDirectory(export.id, directory, hidden, cursor)
+        CloudFilePage(page.entries.map { CloudFileEntry(it.reference, it.label, it.directory, it.size?.toLong(), it.revision) }, page.nextCursor)
     }
     override suspend fun open(sourceId: String, exportId: String, entry: String, revision: String): CloudFileStream =
         useSource(sourceId) { link ->
@@ -379,20 +401,15 @@ internal class AndroidCloudFilesSources(
             }
         }
 
-    override suspend fun text(sourceId: String, path: MobileFilePath) = useSource(sourceId) { link ->
-        try {
-            link.source.readText(path)
-        } catch (_: CloudBrowseException.Unsupported) {
-            fileFailure(CloudFileIssue.NotText)
-        }
-    }
-    override suspend fun stat(sourceId: String, path: MobileFilePath) = useSource(sourceId) { it.source.stat(path) }
+    override suspend fun text(sourceId: String, path: MobileFilePath) =
+        useSealed(sourceId, CloudFileIssue.NotText) { it.source.readText(path) }
+    override suspend fun stat(sourceId: String, path: MobileFilePath) = useSealed(sourceId) { it.source.stat(path) }
     override suspend fun search(
         sourceId: String, export: CloudFileExport, path: String?, name: String?, text: String?,
-    ) = useSource(sourceId) { it.source.search(export.id, path, name, text) }
+    ) = useSealed(sourceId) { it.source.search(export.id, path, name, text) }
     override suspend fun trash(sourceId: String, export: CloudFileExport, after: String?) =
-        useSource(sourceId) { it.source.trash(export.id, after) }
-    override suspend fun tree(sourceId: String, path: MobileFilePath) = useSource(sourceId) { it.source.folderFiles(path) }
+        useSealed(sourceId) { it.source.trash(export.id, after) }
+    override suspend fun tree(sourceId: String, path: MobileFilePath) = useSealed(sourceId) { it.source.folderFiles(path) }
 
     override suspend fun change(sourceId: String, change: MobileFileChange) =
         send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.change(change) }

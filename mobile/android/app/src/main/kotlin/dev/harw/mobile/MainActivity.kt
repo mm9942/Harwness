@@ -957,7 +957,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         if (fileBrowser != null && !viewLocal && fileBrowser.ownerCurrent()) {
             SideEffect { preparePrivateWindow() }
-            CloudFilesScreen(fileBrowser, onBack = window::closeCloudFiles)
+            CloudFilesScreen(fileBrowser, approvalAuthorization, onBack = window::closeCloudFiles)
             return
         }
         LaunchedEffect(fileBrowser, viewLocal) {

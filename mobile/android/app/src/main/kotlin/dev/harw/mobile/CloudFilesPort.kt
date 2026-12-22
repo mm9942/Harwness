@@ -15,7 +15,8 @@ import uniffi.harw_mobile_ffi.MobileTrashPage
 
 /**
  * Only the adapter sees profile credentials, transport handles and native error details.
- * Everything from [text] on needs an export that is [CloudFileExport.sealed].
+ * Everything from [text] on needs an export that is [CloudFileExport.sealed]. There
+ * [CloudFileIssue.Locked] and [CloudFileIssue.Unsupported] are no answer to what was sent before.
  */
 internal interface CloudFilesSources : AutoCloseable {
     /** They go on after this visit. */

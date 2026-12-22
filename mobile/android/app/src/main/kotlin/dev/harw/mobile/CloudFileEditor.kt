@@ -69,6 +69,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
@@ -77,6 +78,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -443,10 +445,10 @@ internal class CloudDraftStore(
         if (removed > 0) sync(requireNotNull(file.parentFile))
     }
 
-    /** The newest first. */
+    /** The newest first. Fails if it is not known which ones there are. */
     fun list(owner: String): List<CloudDraftItem> = synchronized(Lock) {
-        val found = directory(owner).listFiles().orEmpty().flatMap { source ->
-            val files = source.listFiles().orEmpty().toList()
+        val found = filesIn(directory(owner)).flatMap { source ->
+            val files = filesIn(source)
             val items = files.filter { it.name.endsWith(DraftEnd) }.map { file ->
                 val draft = try {
                     open(file, file.name)?.let { plain ->
@@ -469,6 +471,12 @@ internal class CloudDraftStore(
             items.map { it.second }
         }
         found.sortedByDescending { it.head?.savedAtMs ?: Long.MAX_VALUE }
+    }
+
+    private fun filesIn(directory: File): List<File> {
+        directory.listFiles()?.let { return it.toList() }
+        if (!Files.notExists(directory.toPath(), NOFOLLOW_LINKS)) throw IOException()
+        return emptyList()
     }
 
     fun eraseSource(owner: String, source: String): Unit = synchronized(Lock) { erase(directory(owner, source), sync) }
@@ -789,6 +797,7 @@ internal class CloudFileEditor(
     val source: CloudFileSource, val export: CloudFileExport, path: String,
 ) {
     private class Base(val text: String, val revision: String, val digest: ByteArray?)
+    private object Stale
 
     var path by mutableStateOf(path)
         private set
@@ -822,8 +831,8 @@ internal class CloudFileEditor(
     private var base = Base("", "", null)
     private var text = CloudEditText("")
     private var pending: CloudPending? = null
-    /** The text differs from what the last draft holds. */
-    private var stale = false
+    /** Null: the draft holds the present text. [Stale]: it does not. Otherwise it is being written. */
+    private val writing = AtomicReference<Any?>(null)
     private var closed = false
     private var job: Job? = null
     private var saver: Job? = null
@@ -920,7 +929,7 @@ internal class CloudFileEditor(
         cursor = target ?: cursor
         refresh()
         unsaved = true
-        stale = true
+        writing.set(Stale)
         notice = null
         saver?.cancel()
         saver = scope.launch {
@@ -945,16 +954,22 @@ internal class CloudFileEditor(
         }
     }
 
-    /** Writes the present text without waiting for it. Also works while everything else ends. */
+    /**
+     * Writes the present text without waiting for it. Also works while everything else ends.
+     * What could not be written is tried again the next time.
+     */
     fun keep() {
         saver?.cancel()
-        if (!stale) return
-        stale = false
+        val attempt = Any()
+        if (!writing.compareAndSet(Stale, attempt)) return
         val now = draft()
         drafts.post({
             val draft = now()
             if (draft.pending == null && draft.text == draft.base) delete(draft.key) else save(draft)
-        }) { written -> notKept = !written }
+        }) { written ->
+            writing.compareAndSet(attempt, if (written) null else Stale)
+            notKept = !written
+        }
     }
 
     /** Waits until the draft with [sent] is on the disk. Otherwise nothing may be sent. */
@@ -969,10 +984,11 @@ internal class CloudFileEditor(
             throw cancelled
         } catch (_: Exception) {
             pending = old
+            writing.set(Stale)
             notKept = true
             throw CloudFileException(CloudFileIssue.Storage)
         }
-        stale = false
+        writing.set(null)
         notKept = false
     }
 
@@ -988,7 +1004,7 @@ internal class CloudFileEditor(
 
     private suspend fun dropDraft(target: CloudDraftKey) {
         saver?.cancel()
-        stale = false
+        writing.set(null)
         notKept = try {
             drafts.run { delete(target) }
             false
@@ -1331,7 +1347,7 @@ internal class CloudFileEditor(
         } catch (_: Exception) {
             throw CloudFileException(CloudFileIssue.Storage)
         }
-        stale = false
+        writing.set(null)
         // The ID must not get lost, because only it tells what became of the upload.
         val started = withContext(NonCancellable) {
             val known = try {

@@ -1246,6 +1246,7 @@ private fun CloudFilesCatalog(browser: CloudFileBrowser, modifier: Modifier) {
 
 /** Texts that only this phone has. They are found here even if their device is offline. */
 private fun LazyListScope.cloudDrafts(browser: CloudFileBrowser) {
+    if (browser.draftsUnread) item(key = "drafts-unread") { Text(stringResource(R.string.cloud_edit_drafts_unread)) }
     val drafts = browser.drafts.orEmpty()
     if (drafts.isEmpty()) return
     item(key = "drafts") { Text(stringResource(R.string.cloud_edit_drafts), style = MaterialTheme.typography.titleMedium) }

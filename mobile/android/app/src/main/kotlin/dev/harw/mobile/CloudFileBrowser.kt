@@ -491,6 +491,7 @@ internal class CloudFileBrowser(
         prefetchedHome = null
         catalog = emptyList()
         drafts = null
+        draftsUnread = false
         notices = emptyList()
         visitedCursors = emptySet()
         clearSelection()
@@ -554,6 +555,9 @@ internal class CloudFileBrowser(
     private val draftStore = CloudDraftStore(app)
     /** Texts that were not saved yet. Null: not known yet. */
     var drafts by mutableStateOf<List<CloudDraftItem>?>(null)
+        private set
+    /** The last attempt to find them failed, so there may be some. */
+    var draftsUnread by mutableStateOf(false)
         private set
 
     /** Something waits for the person or for another app, so coming back must not load anything. */
@@ -665,6 +669,8 @@ internal class CloudFileBrowser(
         treeRequest = null
         uploadRequest = null
         uploadReview = null
+        // Whether that change was made is still open, and nobody can be asked any more.
+        if (question is CloudQuestion.Again) notices = notices + CloudNotice(R.string.cloud_edit_outcome_unknown)
         question = null
         writingQuestion = null
         writingHelp = null
@@ -1605,7 +1611,9 @@ internal class CloudFileBrowser(
         } catch (_: Exception) {
             null
         }
-        if (!closed) drafts = found
+        if (closed) return
+        drafts = found
+        draftsUnread = found == null
     }
 
     fun edit(entry: CloudFileEntry) {
@@ -1631,11 +1639,20 @@ internal class CloudFileBrowser(
         val owner = port.owner
         scope.launch {
             try {
+                val stored = item.head?.let { head -> draftStore.run { load(head.key) } } as? CloudDraftLoad.Found
+                (stored?.draft?.pending as? CloudPending.Upload)?.transfer?.let { id ->
+                    // Its private file goes with the draft.
+                    try {
+                        transfers().cancel(id)
+                    } catch (_: MobileTransferException) {
+                        // It is gone already, or the list still shows it.
+                    }
+                }
                 draftStore.run { remove(owner, item) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                issue = CloudFileIssue.Storage
+            } catch (failure: Exception) {
+                issue = (failure as? CloudFileException)?.issue ?: CloudFileIssue.Storage
             }
             loadDrafts()
         }

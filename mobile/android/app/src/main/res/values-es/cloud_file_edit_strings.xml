@@ -184,6 +184,7 @@
     <string name="cloud_edit_apply_to_new">Aplicar mi cambio a la versión nueva</string>
     <string name="cloud_edit_gone">El archivo ya no está en el dispositivo. Tu texto sigue aquí.</string>
     <string name="cloud_edit_drafts">Textos sin guardar</string>
+    <string name="cloud_edit_drafts_unread">Ahora no se puede leer si hay textos sin guardar en este teléfono. Actualiza para volver a mirar.</string>
     <string name="cloud_edit_draft_restored">Este es tu texto sin guardar de este teléfono.</string>
     <string name="cloud_edit_draft_kept">Tu texto sin guardar se conserva en este teléfono.</string>
     <string name="cloud_edit_draft_pending">Todavía no se sabe si esto se guardó.</string>

@@ -184,6 +184,7 @@
     <string name="cloud_edit_apply_to_new">Appliquer ma modification à la nouvelle version</string>
     <string name="cloud_edit_gone">Le fichier n’est plus sur l’appareil. Votre texte est toujours ici.</string>
     <string name="cloud_edit_drafts">Textes non enregistrés</string>
+    <string name="cloud_edit_drafts_unread">Impossible de lire pour l’instant s’il y a des textes non enregistrés sur ce téléphone. Actualisez pour vérifier à nouveau.</string>
     <string name="cloud_edit_draft_restored">Voici votre texte non enregistré de ce téléphone.</string>
     <string name="cloud_edit_draft_kept">Votre texte non enregistré est conservé sur ce téléphone.</string>
     <string name="cloud_edit_draft_pending">On ne sait pas encore si cela a été enregistré.</string>
