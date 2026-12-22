@@ -25,7 +25,9 @@ use serde::Deserialize;
 use tokio::{runtime::Runtime, sync::watch};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use crate::{MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin, ServerProfile};
+use crate::{
+    MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin, ServerProfile,
+};
 
 use super::{AndroidFleetPublisherError, BoundAndroidFleetPublisher, network};
 pub(super) mod authority;
@@ -60,7 +62,9 @@ pub enum MobileFleetHubOwnerError {
     OutcomeUnknown,
     #[error("The confirmed Fleet review changed or is already used")]
     StaleReview,
-    #[error("Use this Worker's independently issued profile with its full node key and a distinct session Onion")]
+    #[error(
+        "Use this Worker's independently issued profile with its full node key and a distinct session Onion"
+    )]
     InvalidWorkerProfile,
     #[error("The Fleet publisher is unavailable")]
     Unavailable,
@@ -594,25 +598,40 @@ impl Run {
             origin.revision = view.original.revision;
         }
         let workers = match (view.as_ref(), local.as_ref()) {
-            (Some(view), Some((local, _))) => self.store.read(|journal| {
-                if journal.active()? != local {
-                    return Err(FleetError::Stale);
-                }
-                Ok(journal.snapshot(&view.owner)?.grants.iter()
-                    .filter(|row| row.grant.role == Role::Worker)
-                    .map(|row| {
-                        let binding = &row.grant.endpoint;
-                        worker(
-                            binding,
-                            row.revoked.is_some(),
-                            journal.worker_adopted(binding).then_some(local.generation),
-                        )
-                    })
-                    .collect::<Vec<_>>())
-            }).unwrap_or_default(),
-            (Some(view), None) => view.status.workers.iter().map(|row| worker(
-                &row.membership.grant.endpoint, row.membership.revoked.is_some(), row.adopted_generation,
-            )).collect(),
+            (Some(view), Some((local, _))) => self
+                .store
+                .read(|journal| {
+                    if journal.active()? != local {
+                        return Err(FleetError::Stale);
+                    }
+                    Ok(journal
+                        .snapshot(&view.owner)?
+                        .grants
+                        .iter()
+                        .filter(|row| row.grant.role == Role::Worker)
+                        .map(|row| {
+                            let binding = &row.grant.endpoint;
+                            worker(
+                                binding,
+                                row.revoked.is_some(),
+                                journal.worker_adopted(binding).then_some(local.generation),
+                            )
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .unwrap_or_default(),
+            (Some(view), None) => view
+                .status
+                .workers
+                .iter()
+                .map(|row| {
+                    worker(
+                        &row.membership.grant.endpoint,
+                        row.membership.revoked.is_some(),
+                        row.adopted_generation,
+                    )
+                })
+                .collect(),
             _ => Vec::new(),
         };
         let completed = *self.completed.borrow();
@@ -1099,7 +1118,10 @@ async fn observe_publication(
                                         .is_ok())
                             });
                             if eligible == Ok(true)
-                                && run.trust.prepared_at(record.request.preparation.previous.revision).is_err()
+                                && run
+                                    .trust
+                                    .prepared_at(record.request.preparation.previous.revision)
+                                    .is_err()
                             {
                                 return Phase::Revoked;
                             }

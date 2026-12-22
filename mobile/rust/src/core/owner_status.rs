@@ -2,17 +2,21 @@
 
 #[cfg(feature = "onion")]
 use super::*;
-#[cfg(feature = "onion")]
-use harw_session_remote::ChannelLiveness;
-use crate::MobileOwnerStatus;
 #[cfg(not(feature = "onion"))]
 use super::{MobileCore, MobileError, ServerProfile};
+use crate::MobileOwnerStatus;
+#[cfg(feature = "onion")]
+use harw_session_remote::ChannelLiveness;
 
 #[uniffi::export]
 impl MobileCore {
     /// Local availability for offering an explicit read in the current chat.
     /// This does not open a transport or start Tor.
-    pub fn can_read_fenced_owner_status(&self, expected: ServerProfile, session_id: String) -> bool {
+    pub fn can_read_fenced_owner_status(
+        &self,
+        expected: ServerProfile,
+        session_id: String,
+    ) -> bool {
         #[cfg(feature = "onion")]
         {
             let Ok(session) = parse_session_id(session_id) else {
@@ -20,7 +24,11 @@ impl MobileCore {
             };
             let (profile, managed_chat) = {
                 let state = self.shared.state();
-                let Some(profile) = state.profile.as_ref().filter(|profile| profile.profile == expected) else {
+                let Some(profile) = state
+                    .profile
+                    .as_ref()
+                    .filter(|profile| profile.profile == expected)
+                else {
                     return false;
                 };
                 let Ok(link) = state.active() else {
@@ -62,16 +70,23 @@ impl MobileCore {
         {
             let profile = ValidatedProfile::new(expected)?;
             let session = parse_session_id(session_id)?;
-            let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
+            let hub = profile
+                .owner_status_hub
+                .clone()
+                .ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();
             if &profile.expected_node == self.local.node_id()
                 || &hub.node == self.local.node_id()
                 || profile.profile.server_public_key_hex == self.enrollment.public_key_hex
-                || profile.profile.owner_status_hub.as_ref().is_some_and(|pin|
-                    pin.public_key_hex == self.enrollment.public_key_hex)
+                || profile
+                    .profile
+                    .owner_status_hub
+                    .as_ref()
+                    .is_some_and(|pin| pin.public_key_hex == self.enrollment.public_key_hex)
             {
                 return Err(MobileError::InvalidProfile {
-                    detail: "Owner status needs three distinct device, owner and Hub identities".into(),
+                    detail: "Owner status needs three distinct device, owner and Hub identities"
+                        .into(),
                 });
             }
             let (link, scope, attachment, attachment_stop, view_scope) = {
@@ -84,7 +99,13 @@ impl MobileCore {
                 let view = state.session_mut(&session)?;
                 let view_scope = view.owner_status_scope().ok_or(MobileError::Disconnected)?;
                 let worker = view.worker.as_ref().ok_or_else(unopened)?;
-                (link, scope, worker.task.id(), worker.stop.clone(), view_scope)
+                (
+                    link,
+                    scope,
+                    worker.task.id(),
+                    worker.stop.clone(),
+                    view_scope,
+                )
             };
             let route = self.status_route(&profile, link.backend.managed_rollover())?;
             let transport = match route {
@@ -115,16 +136,23 @@ impl MobileCore {
             };
             let route_lifetime = transport.lifetime().clone();
             // Only one explicit status request per mobile core at a time.
-            let slot = self.shared.owner_status_active
-                .get_or_init(|| Arc::new(Semaphore::new(1))).clone()
-                .try_acquire_owned().map_err(|_| MobileError::Denied {
+            let slot = self
+                .shared
+                .owner_status_active
+                .get_or_init(|| Arc::new(Semaphore::new(1)))
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| MobileError::Denied {
                     detail: "There is already an owner status request".into(),
                 })?;
             let local = self.local.clone();
             let shared = Arc::clone(&self.shared);
             let stop = link.stop.clone();
             let visit = CancellationToken::new();
-            let runtime = self.runtime.as_ref().ok_or_else(|| internal("Runtime stopped"))?;
+            let runtime = self
+                .runtime
+                .as_ref()
+                .ok_or_else(|| internal("Runtime stopped"))?;
             let task_profile = profile.clone();
             let task_session = session.clone();
             let stops = [
@@ -259,7 +287,9 @@ impl MobileCore {
         #[cfg(not(feature = "onion"))]
         {
             let _ = (expected, session_id);
-            Err(MobileError::Denied { detail: "Owner status requires Tor support".into() })
+            Err(MobileError::Denied {
+                detail: "Owner status requires Tor support".into(),
+            })
         }
     }
 }
@@ -354,25 +384,40 @@ impl MobileCore {
 }
 
 #[cfg(feature = "onion")]
-fn current(state: &CoreState, link: &Arc<Link>, profile: &ValidatedProfile, session: &SessionId) -> bool {
+fn current(
+    state: &CoreState,
+    link: &Arc<Link>,
+    profile: &ValidatedProfile,
+    session: &SessionId,
+) -> bool {
     state.phase == ConnectionPhase::Connected
         && state.same_link(link)
         && link.backend.kind() == BackendKind::Remote
         && link.backend.granted().observe
         && state.route == Some(ConnectionRoute::Onion)
-        && state.profile.as_ref().is_some_and(|selected| selected.profile == profile.profile)
-        && state.sessions.get(session).is_some_and(SessionState::can_read_owner_status)
+        && state
+            .profile
+            .as_ref()
+            .is_some_and(|selected| selected.profile == profile.profile)
+        && state
+            .sessions
+            .get(session)
+            .is_some_and(SessionState::can_read_owner_status)
         && !state.detaching.contains(session)
 }
 
 #[cfg(feature = "onion")]
 fn not_configured() -> MobileError {
-    MobileError::InvalidProfile { detail: "No independently pinned Owner Status Hub in this profile".into() }
+    MobileError::InvalidProfile {
+        detail: "No independently pinned Owner Status Hub in this profile".into(),
+    }
 }
 
 #[cfg(feature = "onion")]
 fn unavailable() -> MobileError {
-    MobileError::Session { detail: "The pinned owner and Hub did not confirm owner status".into() }
+    MobileError::Session {
+        detail: "The pinned owner and Hub did not confirm owner status".into(),
+    }
 }
 
 #[cfg(all(test, feature = "onion"))]

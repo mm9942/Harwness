@@ -61,15 +61,24 @@ impl MobileCore {
         if !is_local(&self.shared.state(), &link) {
             return Err(MobileError::Disconnected);
         }
-        if !can_rename(&link) || !link.backend.features().iter().any(|name| name == features::EXISTING_PROJECT_ASSIGNMENT_V1) {
+        if !can_rename(&link)
+            || !link
+                .backend
+                .features()
+                .iter()
+                .any(|name| name == features::EXISTING_PROJECT_ASSIGNMENT_V1)
+        {
             return Err(MobileError::Denied {
                 detail: "Existing project assignment not negotiated".into(),
             });
         }
         let shared = Arc::clone(&self.shared);
         self.run(async move {
-            link.request(link.backend.port().set_existing_project(SetProjectParams { session_id, project_key }))
-                .await?;
+            link.request(link.backend.port().set_existing_project(SetProjectParams {
+                session_id,
+                project_key,
+            }))
+            .await?;
             if !is_local(&shared.state(), &link) {
                 return Err(MobileError::Disconnected);
             }
@@ -104,8 +113,12 @@ impl MobileCore {
         self.run(async move {
             // Ordinary host checks the selected session and permits the
             // metadata update. Its ordinary result does not leave Rust.
-            link.request(link.backend.port().rename(RenameParams { session_id, title }))
-                .await?;
+            link.request(
+                link.backend
+                    .port()
+                    .rename(RenameParams { session_id, title }),
+            )
+            .await?;
             if !is_local(&shared.state(), &link) {
                 return Err(MobileError::Disconnected);
             }

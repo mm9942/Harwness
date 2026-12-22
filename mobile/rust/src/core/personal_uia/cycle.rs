@@ -9,9 +9,9 @@ use super::{
 };
 
 #[cfg(feature = "onion")]
-use std::sync::{
-    Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+use super::{
+    Duration, Instant, PersonalUiaCarrier, PersonalUiaLane, activity::ScopedActivity, recovery,
+    refresh_personal_instance,
 };
 #[cfg(feature = "onion")]
 use harw_protocol::uia::{
@@ -25,9 +25,9 @@ use harw_types::{ContentDigest, ItemId, SessionId};
 #[cfg(feature = "onion")]
 use jiff::{SignedDuration, Timestamp};
 #[cfg(feature = "onion")]
-use super::{
-    Duration, Instant, PersonalUiaCarrier, PersonalUiaLane, activity::ScopedActivity,
-    recovery, refresh_personal_instance,
+use std::sync::{
+    Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Safe review fields only. The caller must seal activity_document before
@@ -61,7 +61,8 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             self.reader.current()
-                && self.reader.link.backend.host_epoch() == self.reader.expected.coordinator.epoch.get()
+                && self.reader.link.backend.host_epoch()
+                    == self.reader.expected.coordinator.epoch.get()
                 && self.reader.profile.profile == receipt.profile
                 && self.reader.expected == receipt.expected
                 && self.config_revision == receipt.config_revision
@@ -86,7 +87,8 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             if !self.can_submit()
-                || self.reader.link.backend.host_epoch() != self.reader.expected.coordinator.epoch.get()
+                || self.reader.link.backend.host_epoch()
+                    != self.reader.expected.coordinator.epoch.get()
                 || self.reader.profile.profile != receipt.profile
                 || self.reader.expected != receipt.expected
                 || self.config_revision != receipt.config_revision
@@ -95,11 +97,14 @@ impl MobilePersonalUiaVisit {
                 return false;
             }
             let (Some(origin), Ok(binding), Ok(source)) = (
-                &receipt.cycle, self.activity_binding(), receipt.handle.export_owner_work_reference(),
+                &receipt.cycle,
+                self.activity_binding(),
+                receipt.handle.export_owner_work_reference(),
             ) else {
                 return false;
             };
-            if binding != origin.binding || source.text_digest != ContentDigest::of(text.as_bytes()) {
+            if binding != origin.binding || source.text_digest != ContentDigest::of(text.as_bytes())
+            {
                 return false;
             }
             origin.resume(&self.cycle, &receipt, &source) && self.can_preview_cycle(receipt)
@@ -160,7 +165,8 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             if !self.reader.current()
-                || self.reader.link.backend.host_epoch() != self.reader.expected.coordinator.epoch.get()
+                || self.reader.link.backend.host_epoch()
+                    != self.reader.expected.coordinator.epoch.get()
             {
                 return Err(MobileError::Disconnected);
             }
@@ -224,8 +230,14 @@ impl<R, P> Slot<R, P> {
 
     pub(super) fn matches(&self, receipt: &R) -> bool {
         !self.retired
-            && self.spent.as_ref().is_none_or(|flag| !flag.load(Ordering::Acquire))
-            && self.latest.upgrade().is_some_and(|latest| std::ptr::eq(latest.as_ref(), receipt))
+            && self
+                .spent
+                .as_ref()
+                .is_none_or(|flag| !flag.load(Ordering::Acquire))
+            && self
+                .latest
+                .upgrade()
+                .is_some_and(|latest| std::ptr::eq(latest.as_ref(), receipt))
     }
 
     fn publish(&mut self, receipt: &R, id: String, pending: P) -> Result<(), MobileError> {
@@ -252,7 +264,9 @@ impl<R, P> Slot<R, P> {
         {
             return Err(unavailable());
         }
-        let receipt = std::mem::take(&mut self.latest).upgrade().ok_or_else(unavailable)?;
+        let receipt = std::mem::take(&mut self.latest)
+            .upgrade()
+            .ok_or_else(unavailable)?;
         Ok((receipt, held))
     }
 }
@@ -314,20 +328,34 @@ impl<R, P> Origin<R, P> {
     }
 
     fn resume(
-        &self, next: &Arc<Mutex<Slot<R, P>>>, receipt: &Arc<R>, source: &AssistantOwnerWorkReference,
+        &self,
+        next: &Arc<Mutex<Slot<R, P>>>,
+        receipt: &Arc<R>,
+        source: &AssistantOwnerWorkReference,
     ) -> bool {
-        let Ok(mut current) = self.current.lock() else { return false; };
+        let Ok(mut current) = self.current.lock() else {
+            return false;
+        };
         if let Some(previous) = current.upgrade()
             && !Arc::ptr_eq(&previous, next)
             && !previous.try_lock().is_ok_and(|slot| slot.retired)
         {
             return false;
         }
-        let Ok(mut slot) = next.try_lock() else { return false; };
-        if self.spent.load(Ordering::Acquire) || slot.retired || slot.held.is_some()
-            || slot.latest.upgrade().is_some_and(|other| !Arc::ptr_eq(&other, receipt))
+        let Ok(mut slot) = next.try_lock() else {
+            return false;
+        };
+        if self.spent.load(Ordering::Acquire)
+            || slot.retired
+            || slot.held.is_some()
+            || slot
+                .latest
+                .upgrade()
+                .is_some_and(|other| !Arc::ptr_eq(&other, receipt))
             || !slot.recent.as_ref().is_some_and(|(user, answer, text)| {
-                *user == source.user_message && *answer == source.assistant_message && *text == source.text_digest
+                *user == source.user_message
+                    && *answer == source.assistant_message
+                    && *text == source.text_digest
             })
         {
             return false;
@@ -354,7 +382,10 @@ impl<R, P> Origin<R, P> {
 #[cfg(feature = "onion")]
 impl<R, P> Slot<R, P> {
     pub(super) fn retire(&mut self) {
-        *self = Self { retired: true, ..Self::default() };
+        *self = Self {
+            retired: true,
+            ..Self::default()
+        };
     }
 }
 
@@ -362,18 +393,28 @@ impl<R, P> Slot<R, P> {
 impl Slot {
     pub(super) fn attach_original(&mut self, receipt: &Arc<MobilePersonalUiaReceipt>) {
         self.replace(receipt);
-        self.spent = receipt.cycle.as_ref().map(|origin| Arc::clone(&origin.spent));
+        self.spent = receipt
+            .cycle
+            .as_ref()
+            .map(|origin| Arc::clone(&origin.spent));
     }
 
-    pub(super) fn observe_page(&mut self, older: bool, writable: bool, messages: &[AssistantHistoryMessage]) {
+    pub(super) fn observe_page(
+        &mut self,
+        older: bool,
+        writable: bool,
+        messages: &[AssistantHistoryMessage],
+    ) {
         if self.retired {
             return;
         }
-        let keep = !older && self.latest.upgrade().is_some_and(|receipt| {
-            receipt.handle.export_owner_work_reference().is_ok_and(|source| {
-                latest_pair(messages, &source)
-            })
-        });
+        let keep = !older
+            && self.latest.upgrade().is_some_and(|receipt| {
+                receipt
+                    .handle
+                    .export_owner_work_reference()
+                    .is_ok_and(|source| latest_pair(messages, &source))
+            });
         if !keep {
             *self = Self::default();
         }
@@ -383,19 +424,31 @@ impl Slot {
 
 #[cfg(feature = "onion")]
 fn recent_pair(
-    current: bool, messages: &[AssistantHistoryMessage],
+    current: bool,
+    messages: &[AssistantHistoryMessage],
 ) -> Option<(ItemId, ItemId, ContentDigest)> {
-    let [.., user, answer] = messages else { return None; };
-    (current && !user.truncated && user.role == AssistantHistoryRole::User
-        && answer.role == AssistantHistoryRole::Assistant).then(|| (
-            user.id.clone(), answer.id.clone(), ContentDigest::of(user.text.as_bytes())
-        ))
+    let [.., user, answer] = messages else {
+        return None;
+    };
+    (current
+        && !user.truncated
+        && user.role == AssistantHistoryRole::User
+        && answer.role == AssistantHistoryRole::Assistant)
+        .then(|| {
+            (
+                user.id.clone(),
+                answer.id.clone(),
+                ContentDigest::of(user.text.as_bytes()),
+            )
+        })
 }
 
 #[cfg(feature = "onion")]
 fn latest_pair(messages: &[AssistantHistoryMessage], source: &AssistantOwnerWorkReference) -> bool {
     recent_pair(true, messages).is_some_and(|(user, answer, text)| {
-        user == source.user_message && answer == source.assistant_message && text == source.text_digest
+        user == source.user_message
+            && answer == source.assistant_message
+            && text == source.text_digest
     })
 }
 
@@ -409,8 +462,10 @@ struct Expiry {
 impl Expiry {
     fn new(sent: Timestamp, start: Instant, expires_at: Timestamp) -> Result<Self, MobileError> {
         // Count the server's 120 seconds conservatively from our own request.
-        let wall = sent.checked_add(SignedDuration::from_secs(120))
-            .map_err(|_| unavailable())?.min(expires_at);
+        let wall = sent
+            .checked_add(SignedDuration::from_secs(120))
+            .map_err(|_| unavailable())?
+            .min(expires_at);
         let millis = u64::try_from(wall.as_millisecond().saturating_sub(sent.as_millisecond()))
             .map_err(|_| unavailable())?;
         if millis == 0 {
@@ -442,9 +497,16 @@ struct ActivityDocument {
 impl ActivityDocument {
     const MAX_BYTES: usize = 8192;
 
-    fn encode(binding: ContentDigest, request: &AssistantJobStatusRequest) -> Result<Vec<u8>, MobileError> {
+    fn encode(
+        binding: ContentDigest,
+        request: &AssistantJobStatusRequest,
+    ) -> Result<Vec<u8>, MobileError> {
         Self::validate_request(request)?;
-        let document = Self { version: 1, binding, request: request.clone() };
+        let document = Self {
+            version: 1,
+            binding,
+            request: request.clone(),
+        };
         let bytes = serde_json::to_vec(&document).map_err(|_| unavailable())?;
         if bytes.len() > Self::MAX_BYTES {
             return Err(unavailable());
@@ -454,7 +516,11 @@ impl ActivityDocument {
 
     fn validate_request(request: &AssistantJobStatusRequest) -> Result<(), MobileError> {
         request.validate().map_err(|_| unavailable())?;
-        if serde_json::to_vec(request).map_err(|_| unavailable())?.len() > super::MAX_SELECTION_BYTES {
+        if serde_json::to_vec(request)
+            .map_err(|_| unavailable())?
+            .len()
+            > super::MAX_SELECTION_BYTES
+        {
             return Err(unavailable());
         }
         Ok(())
@@ -469,13 +535,17 @@ impl ActivityDocument {
         if bytes.is_empty() || bytes.len() > Self::MAX_BYTES {
             return Err(unavailable());
         }
-        let Self { version, binding: saved, mut request } =
-            serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+        let Self {
+            version,
+            binding: saved,
+            mut request,
+        } = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
         Self::validate_request(&request)?;
         if version != 1
             || saved != binding
             || request.config_revision != revision
-            || refresh_personal_instance(&request.instance, current.coordinator.epoch.get())? != *current
+            || refresh_personal_instance(&request.instance, current.coordinator.epoch.get())?
+                != *current
         {
             return Err(unavailable());
         }
@@ -493,7 +563,8 @@ impl MobilePersonalUiaVisit {
             recovery::device_digest(&self.reader.local),
             self.recovery_scope.binding_digest(),
             &self.definition,
-        )).map_err(|_| unavailable())?;
+        ))
+        .map_err(|_| unavailable())?;
         Ok(ContentDigest::of(&bytes))
     }
 
@@ -520,41 +591,52 @@ impl MobilePersonalUiaVisit {
         let state = Arc::clone(&self.cycle);
         // Keep the operation permit until the local UI has taken delivery.
         // Cancellation drops the unpublished connection and proof together.
-        let ((channel, preview, expiry), _slot) = self.reader.run_exclusive(
-            PersonalUiaLane::Conversation,
-            Duration::from_secs(45),
-            move |reader, deadline, cancellation| async move {
-                {
-                    let mut slot = state.lock().map_err(|_| unavailable())?;
-                    if !slot.matches(&source) {
+        let ((channel, preview, expiry), _slot) = self
+            .reader
+            .run_exclusive(
+                PersonalUiaLane::Conversation,
+                Duration::from_secs(45),
+                move |reader, deadline, cancellation| async move {
+                    {
+                        let mut slot = state.lock().map_err(|_| unavailable())?;
+                        if !slot.matches(&source) {
+                            return Err(unavailable());
+                        }
+                        slot.held = None;
+                    }
+                    let channel = reader
+                        .carrier(reader.shared.dialer.connect_assistant_cycle_start(
+                            &reader.route,
+                            &reader.profile,
+                            &reader.local,
+                            deadline,
+                            &cancellation,
+                        ))
+                        .await?;
+                    if !reader.current()
+                        || channel.coordinator_epoch() != reader.expected.coordinator.epoch.get()
+                    {
                         return Err(unavailable());
                     }
-                    slot.held = None;
-                }
-                let channel = reader
-                    .carrier(reader.shared.dialer.connect_assistant_cycle_start(
-                        &reader.route,
-                        &reader.profile,
-                        &reader.local,
-                        deadline,
-                        &cancellation,
-                    ))
-                    .await?;
-                if !reader.current() || channel.coordinator_epoch() != reader.expected.coordinator.epoch.get() {
-                    return Err(unavailable());
-                }
-                let start = Instant::now();
-                let sent = Timestamp::now();
-                let preview = channel
-                    .preview(&reader.expected, revision, &source.handle, &cancellation)
-                    .await
-                    .map_err(|_| unavailable())?;
-                let original = source.handle.export_owner_work_reference().map_err(|_| unavailable())?;
-                preview.offer.validate_for(&original).map_err(|_| unavailable())?;
-                let expiry = Expiry::new(sent, start, preview.offer.expires_at)?;
-                Ok((channel, preview, expiry))
-            },
-        ).await?;
+                    let start = Instant::now();
+                    let sent = Timestamp::now();
+                    let preview = channel
+                        .preview(&reader.expected, revision, &source.handle, &cancellation)
+                        .await
+                        .map_err(|_| unavailable())?;
+                    let original = source
+                        .handle
+                        .export_owner_work_reference()
+                        .map_err(|_| unavailable())?;
+                    preview
+                        .offer
+                        .validate_for(&original)
+                        .map_err(|_| unavailable())?;
+                    let expiry = Expiry::new(sent, start, preview.offer.expires_at)?;
+                    Ok((channel, preview, expiry))
+                },
+            )
+            .await?;
 
         let offer = &preview.offer;
         let id = SessionId::new().as_str().to_owned();
@@ -618,30 +700,47 @@ impl MobilePersonalUiaVisit {
         let confirmation = Confirmation::new(&self.cycle, id);
         let attempted = Arc::new(AtomicBool::new(false));
         let dispatched = Arc::clone(&attempted);
-        let result = self.reader.run(move |reader, _, cancellation| async move {
-            let (receipt, pending) = confirmation.consume()?;
-            let Pending { channel, preview, expiry, _timer } = pending;
-            let source = receipt.handle.export_owner_work_reference().map_err(|_| unavailable())?;
-            preview.offer.validate_for(&source).map_err(|_| unavailable())?;
-            if !reader.current()
-                || reader.link.backend.host_epoch() != reader.expected.coordinator.epoch.get()
-                || channel.coordinator_epoch() != reader.expected.coordinator.epoch.get()
-                || cancellation.is_cancelled()
-                || !expiry.live(Timestamp::now(), Instant::now())
-            {
-                return Err(unavailable());
-            }
-            // Retain the device permit through the consuming RPC. Never
-            // acquire a replacement transport, even on a lost response.
-            let PersonalUiaCarrier { connection, _slot } = channel;
-            dispatched.store(true, Ordering::Release);
-            let reply = connection.confirm(&preview, &cancellation).await.map_err(|_| unavailable())?;
-            reply.validate_for(&preview).map_err(|_| unavailable())?;
-            Ok(match reply.state {
-                AssistantCycleStartState::Admitted => ResultState::Admitted,
-                AssistantCycleStartState::AlreadyAdmitted => ResultState::AlreadyAdmitted,
+        let result = self
+            .reader
+            .run(move |reader, _, cancellation| async move {
+                let (receipt, pending) = confirmation.consume()?;
+                let Pending {
+                    channel,
+                    preview,
+                    expiry,
+                    _timer,
+                } = pending;
+                let source = receipt
+                    .handle
+                    .export_owner_work_reference()
+                    .map_err(|_| unavailable())?;
+                preview
+                    .offer
+                    .validate_for(&source)
+                    .map_err(|_| unavailable())?;
+                if !reader.current()
+                    || reader.link.backend.host_epoch() != reader.expected.coordinator.epoch.get()
+                    || channel.coordinator_epoch() != reader.expected.coordinator.epoch.get()
+                    || cancellation.is_cancelled()
+                    || !expiry.live(Timestamp::now(), Instant::now())
+                {
+                    return Err(unavailable());
+                }
+                // Retain the device permit through the consuming RPC. Never
+                // acquire a replacement transport, even on a lost response.
+                let PersonalUiaCarrier { connection, _slot } = channel;
+                dispatched.store(true, Ordering::Release);
+                let reply = connection
+                    .confirm(&preview, &cancellation)
+                    .await
+                    .map_err(|_| unavailable())?;
+                reply.validate_for(&preview).map_err(|_| unavailable())?;
+                Ok(match reply.state {
+                    AssistantCycleStartState::Admitted => ResultState::Admitted,
+                    AssistantCycleStartState::AlreadyAdmitted => ResultState::AlreadyAdmitted,
+                })
             })
-        }).await;
+            .await;
         confirmation_result(attempted.load(Ordering::Acquire), result)
     }
 }

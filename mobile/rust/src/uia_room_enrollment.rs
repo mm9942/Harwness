@@ -124,10 +124,14 @@ impl VerifiedDeviceSecrets {
 
     #[cfg(feature = "vault-uia-chat")]
     pub(crate) fn library_authority(
-        &self, profile: [u8; 32],
-    ) -> Result<crate::private_library_owner::LibraryAuthority, crate::private_library::LibraryError> {
+        &self,
+        profile: [u8; 32],
+    ) -> Result<crate::private_library_owner::LibraryAuthority, crate::private_library::LibraryError>
+    {
         crate::private_library_owner::LibraryAuthority::new(
-            profile, self.scope.vault, self.scope.generation,
+            profile,
+            self.scope.vault,
+            self.scope.generation,
             self.derive("harw android library assets recipient material v1"),
             self.derive("harw android library purposes recipient material v1"),
             self.derive("harw android library purposes authentication material v1"),
@@ -411,14 +415,22 @@ impl EnrollmentStore {
             (Some(finalized), None) => self.open_authenticated_anchor(finalized, &authority),
             (None, Some(staged)) => {
                 let opened = self.open_authenticated_anchor(staged, &authority)?;
-                let existing = opened.lease().load(opened.room_id())
+                let existing = opened
+                    .lease()
+                    .load(opened.room_id())
                     .map_err(EnrollmentError::Handoff)?
                     .ok_or(EnrollmentError::Interrupted)?;
-                if existing.revision() != 0 { return Err(EnrollmentError::Interrupted); }
+                if existing.revision() != 0 {
+                    return Err(EnrollmentError::Interrupted);
+                }
                 self.confirm_path()?;
-                self.dir.sync_all().map_err(|_| EnrollmentError::UncertainCommit)?;
+                self.dir
+                    .sync_all()
+                    .map_err(|_| EnrollmentError::UncertainCommit)?;
                 rename_at(self.dir.as_fd(), Path::new(STAGING), Path::new(FINAL))?;
-                self.dir.sync_all().map_err(|_| EnrollmentError::UncertainCommit)?;
+                self.dir
+                    .sync_all()
+                    .map_err(|_| EnrollmentError::UncertainCommit)?;
                 Ok(opened)
             }
             (None, None) => Err(EnrollmentError::Missing),
@@ -427,7 +439,9 @@ impl EnrollmentStore {
     }
 
     fn open_authenticated_anchor(
-        &self, manifest: File, authority: &VerifiedDeviceSecrets,
+        &self,
+        manifest: File,
+        authority: &VerifiedDeviceSecrets,
     ) -> Result<OpenedEnrollment, EnrollmentError> {
         let anchor = Self::unwrap_manifest(manifest, authority)?;
         let lease_lock = self.try_lock(LEASE_LOCK, false)?;
@@ -483,7 +497,10 @@ impl OpenedEnrollment {
     /// fencing authenticated opens in other app processes too.
     pub(crate) fn revoke_and_take_owner_lock(&self) -> Option<File> {
         self.owner.revoke();
-        self.lock.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 impl Drop for OpenedEnrollment {

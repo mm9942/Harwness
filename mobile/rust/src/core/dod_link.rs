@@ -3,16 +3,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use harw_protocol::session_wire::HelloAck;
 use harw_protocol::channel::ClientChannel;
+use harw_protocol::session_wire::HelloAck;
 use harw_session_remote::{ConnectFailureKind, RemotePort};
 
 use super::route::DodChannelLease;
 use tokio::sync::Mutex;
 
 use super::{
-    Backend, ClientCaps, ConnectOptions, Link, LinkIssue, MobileCore, MobileError, PortError, PortFuture,
-    SessionPort, ValidatedProfile, features,
+    Backend, ClientCaps, ConnectOptions, Link, LinkIssue, MobileCore, MobileError, PortError,
+    PortFuture, SessionPort, ValidatedProfile, features,
 };
 use crate::ConnectionRoute;
 
@@ -54,7 +54,9 @@ impl DodLink {
         }
         Some(Self {
             generation: NEXT_GENERATION
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_add(1)
+                })
                 .ok()?,
             profile: profile.clone(),
             dedicated_only,
@@ -149,8 +151,15 @@ impl MobileCore {
         let local = self.local.clone();
         let mut options = ConnectOptions::new(&self.enrollment.label);
         options.requested_caps = Some(ClientCaps::OBSERVE);
-        let action = matches!(feature, features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1);
-        let offered = if action { ClientChannel::DodAction.domain_features() } else { DOD_FEATURES };
+        let action = matches!(
+            feature,
+            features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1
+        );
+        let offered = if action {
+            ClientChannel::DodAction.domain_features()
+        } else {
+            DOD_FEATURES
+        };
         options.features = offered.iter().map(|name| (*name).to_owned()).collect();
         self.run(async move {
             let dod = link.dod.as_ref().ok_or(MobileError::Disconnected)?;

@@ -81,11 +81,11 @@ pub(crate) mod binding {
     use super::{ApiImageEditAsset, ApiImageEditChoice, ApiImageEditDraft, session, unavailable};
     use crate::{
         MobileError,
+        home::AppHome,
         image_edit::{
             ConfiguredEditRoute, ImageEditError, ImageEditRoute, PreparedImageEdit,
             edit_confirmed_synchronous,
         },
-        home::AppHome,
         local::SwitchingModel,
         secrets::{KeystoreSecretResolver, route_secret_slot},
     };
@@ -200,7 +200,10 @@ pub(crate) mod binding {
         Ok(choices)
     }
 
-    fn resolve_key(secrets: &KeystoreSecretResolver, slot: &str) -> Result<SecretString, MobileError> {
+    fn resolve_key(
+        secrets: &KeystoreSecretResolver,
+        slot: &str,
+    ) -> Result<SecretString, MobileError> {
         secrets
             .resolve_slot(slot)
             .map_err(|_| session("Der API-Schlüssel der gewählten Route ist nicht verfügbar."))

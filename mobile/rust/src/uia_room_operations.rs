@@ -78,7 +78,9 @@ impl RoomOperations {
     /// room, profile, registry, or any decryption key.
     pub(crate) fn publication(&self, id: i64) -> Option<Arc<dyn RoomPublish>> {
         let s = self.0.lock().ok()?;
-        if s.revoked || s.parked { return None; }
+        if s.revoked || s.parked {
+            return None;
+        }
         let job = s.attempt.as_ref().filter(|x| x.id == id && x.running)?;
         Some(job.publication.clone())
     }
@@ -97,9 +99,15 @@ impl RoomOperations {
     }
 
     pub(crate) fn cancel(&self, id: i64) -> bool {
-        let Ok(s) = self.0.lock() else { return false; };
-        if s.revoked || s.parked { return false; }
-        s.attempt.as_ref().filter(|job| job.id == id)
+        let Ok(s) = self.0.lock() else {
+            return false;
+        };
+        if s.revoked || s.parked {
+            return false;
+        }
+        s.attempt
+            .as_ref()
+            .filter(|job| job.id == id)
             .is_some_and(|job| job.publication.cancel(CancelReason::User))
     }
 
@@ -107,8 +115,13 @@ impl RoomOperations {
     /// ticket is only a timed cancellation route, not a sealer or reader.
     pub(crate) fn park(&self, id: i64) -> Option<ParkedExpiry> {
         let mut s = self.0.lock().ok()?;
-        if s.revoked || s.parked { return None; }
-        let job = s.attempt.as_ref().filter(|job| job.id == id && job.running)?;
+        if s.revoked || s.parked {
+            return None;
+        }
+        let job = s
+            .attempt
+            .as_ref()
+            .filter(|job| job.id == id && job.running)?;
         let deadline = job.publication.park()?;
         let gate = job.publication.clone();
         s.parked = true;
@@ -116,9 +129,15 @@ impl RoomOperations {
     }
 
     pub(crate) fn cancel_parked(&self, id: i64) -> bool {
-        let Ok(s) = self.0.lock() else { return false; };
-        if !s.parked { return false; }
-        s.attempt.as_ref().filter(|job| job.id == id)
+        let Ok(s) = self.0.lock() else {
+            return false;
+        };
+        if !s.parked {
+            return false;
+        }
+        s.attempt
+            .as_ref()
+            .filter(|job| job.id == id)
             .is_some_and(|job| job.publication.cancel(CancelReason::User))
     }
 
@@ -163,7 +182,10 @@ struct PublicationState {
 enum Phase {
     #[default]
     WaitingForEngine,
-    Generating { attempt: blake3::Hash, kind: RoomActorKind },
+    Generating {
+        attempt: blake3::Hash,
+        kind: RoomActorKind,
+    },
     ResponseReady(RoomResponseStamp),
     Armed(RoomResponseStamp, Instant),
     Published,
@@ -172,14 +194,21 @@ enum Phase {
 
 impl AttemptPublication {
     fn new() -> Self {
-        Self { state: Mutex::new(PublicationState::default()), cancel: CancelToken::new() }
+        Self {
+            state: Mutex::new(PublicationState::default()),
+            cancel: CancelToken::new(),
+        }
     }
 
     fn park(&self) -> Option<Instant> {
         let mut state = self.state.lock().ok()?;
-        if !state.generation_observed || state.parked_deadline.is_some() ||
-            !matches!(state.phase, Phase::Generating { .. } | Phase::ResponseReady(_) | Phase::Armed(..)) ||
-            !self.within_budget(&mut state)
+        if !state.generation_observed
+            || state.parked_deadline.is_some()
+            || !matches!(
+                state.phase,
+                Phase::Generating { .. } | Phase::ResponseReady(_) | Phase::Armed(..)
+            )
+            || !self.within_budget(&mut state)
         {
             return None;
         }
@@ -189,7 +218,10 @@ impl AttemptPublication {
     }
 
     fn within_budget(&self, state: &mut PublicationState) -> bool {
-        if state.parked_deadline.is_some_and(|until| Instant::now() >= until) {
+        if state
+            .parked_deadline
+            .is_some_and(|until| Instant::now() >= until)
+        {
             state.phase = Phase::Closed;
             self.cancel.cancel(CancelReason::Budget);
             return false;
@@ -198,8 +230,12 @@ impl AttemptPublication {
     }
 
     fn is_live_locked(&self, state: &mut PublicationState, stamp: RoomResponseStamp) -> bool {
-        let Phase::Armed(expected, deadline) = state.phase else { return false; };
-        if expected != stamp { return false; }
+        let Phase::Armed(expected, deadline) = state.phase else {
+            return false;
+        };
+        if expected != stamp {
+            return false;
+        }
         if !self.within_budget(state) || Instant::now() >= deadline {
             state.phase = Phase::Closed;
             self.cancel.cancel(CancelReason::Budget);
@@ -216,7 +252,9 @@ impl AttemptPublication {
     }
 
     fn cancel(&self, reason: CancelReason) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         if matches!(state.phase, Phase::Closed | Phase::Published) {
             return false;
         }
@@ -234,7 +272,9 @@ impl AttemptPublication {
 
 impl RoomPublish for AttemptPublication {
     fn begin_response(&self, attempt: blake3::Hash, kind: RoomActorKind) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         if !matches!(state.phase, Phase::WaitingForEngine) || self.cancel.is_cancelled() {
             return false;
         }
@@ -243,9 +283,12 @@ impl RoomPublish for AttemptPublication {
     }
 
     fn generation_observed(&self, attempt: blake3::Hash, kind: RoomActorKind) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         if !matches!(state.phase, Phase::Generating { attempt: expected, kind: exact }
-                    if attempt == expected && kind == exact) || !self.within_budget(&mut state)
+                    if attempt == expected && kind == exact)
+            || !self.within_budget(&mut state)
         {
             return false;
         }
@@ -254,11 +297,13 @@ impl RoomPublish for AttemptPublication {
     }
 
     fn accept_response(&self, stamp: RoomResponseStamp) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         // A legitimate complete foreground response can have no emitted
         // delta. Never turn that outcome into proof of park eligibility.
-        if !matches!(state.phase, Phase::Generating { attempt, .. } if attempt == stamp.attempt) ||
-            !self.within_budget(&mut state)
+        if !matches!(state.phase, Phase::Generating { attempt, .. } if attempt == stamp.attempt)
+            || !self.within_budget(&mut state)
         {
             return false;
         }
@@ -267,11 +312,16 @@ impl RoomPublish for AttemptPublication {
     }
 
     fn abandon_response(&self, attempt: blake3::Hash) {
-        let Ok(mut state) = self.state.lock() else { return; };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         let cancel_inference = match state.phase {
-            Phase::Generating { attempt: expected, .. } if expected == attempt => true,
-            Phase::ResponseReady(stamp) | Phase::Armed(stamp, _)
-                if stamp.attempt == attempt => false,
+            Phase::Generating {
+                attempt: expected, ..
+            } if expected == attempt => true,
+            Phase::ResponseReady(stamp) | Phase::Armed(stamp, _) if stamp.attempt == attempt => {
+                false
+            }
             _ => return,
         };
         state.phase = Phase::Closed;
@@ -281,9 +331,11 @@ impl RoomPublish for AttemptPublication {
     }
 
     fn arm(&self, stamp: RoomResponseStamp) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
-        if !matches!(state.phase, Phase::ResponseReady(expected) if expected == stamp) ||
-            !self.within_budget(&mut state)
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if !matches!(state.phase, Phase::ResponseReady(expected) if expected == stamp)
+            || !self.within_budget(&mut state)
         {
             return false;
         }
@@ -296,13 +348,23 @@ impl RoomPublish for AttemptPublication {
     }
 
     fn is_live(&self, stamp: RoomResponseStamp) -> bool {
-        let Ok(mut state) = self.state.lock() else { return false; };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         self.is_live_locked(&mut state, stamp)
     }
 
-    fn publish(&self, stamp: RoomResponseStamp, rename: &mut dyn FnMut() -> io::Result<()>) -> io::Result<bool> {
-        let Ok(mut state) = self.state.lock() else { return Ok(false); };
-        if !self.is_live_locked(&mut state, stamp) { return Ok(false); }
+    fn publish(
+        &self,
+        stamp: RoomResponseStamp,
+        rename: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let Ok(mut state) = self.state.lock() else {
+            return Ok(false);
+        };
+        if !self.is_live_locked(&mut state, stamp) {
+            return Ok(false);
+        }
         // Consume before the single syscall, even if rename fails. Neither
         // temp writes nor directory fsync run under the cancellation lock.
         state.phase = Phase::Closed;

@@ -9,8 +9,8 @@ use super::{
     AssistantJobStatusRequest, ConnectCancellation, Instant, MAX_SELECTION_BYTES, MobileError,
     MobilePersonalUiaActivityKind as Kind, MobilePersonalUiaActivityState as State,
     MobilePersonalUiaActivityStatus as Status, MobilePersonalUiaWorkDriverObservation, Mutex,
-    NonZeroU64, PersonalUiaReader,
-    activity_status_progresses, parse_activity_reference, refresh_personal_instance, unavailable,
+    NonZeroU64, PersonalUiaReader, activity_status_progresses, parse_activity_reference,
+    refresh_personal_instance, unavailable,
 };
 
 pub(super) enum ScopedActivity {

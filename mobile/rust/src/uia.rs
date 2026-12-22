@@ -141,15 +141,24 @@ impl UiaStore {
     /// Die UIA, mit der dieser Chat läuft; `None` = die aktive UIA des Profils.
     pub fn uia_for_session(&self, session_id: String) -> Result<Option<UiaProfile>, MobileError> {
         check_key(&session_id)?;
-        let assigned = read_assign_checked(&self.home)?.sessions.get(&session_id).cloned();
+        let assigned = read_assign_checked(&self.home)?
+            .sessions
+            .get(&session_id)
+            .cloned();
         assigned
             .map(|id| self.profile_by_id(&id).ok_or_else(missing_chat_uia))
             .transpose()
     }
 
     /// Legt die UIA eines Chats fest (`None` = aktive UIA). Gilt ab der nächsten Antwort in diesem Chat.
-    pub fn set_session_uia(&self, session_id: String, uia_id: Option<String>) -> Result<(), MobileError> {
-        let _guard = ASSIGNMENT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    pub fn set_session_uia(
+        &self,
+        session_id: String,
+        uia_id: Option<String>,
+    ) -> Result<(), MobileError> {
+        let _guard = ASSIGNMENT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         check_key(&session_id)?;
         let mut assign = read_assign_checked(&self.home)?;
         match uia_id {
@@ -172,15 +181,27 @@ impl UiaStore {
     }
 
     /// Standard-UIA eines Projekts; neue Chats in diesem Projekt starten damit. `None` = keine eigene.
-    pub fn project_default_uia(&self, project_key: String) -> Result<Option<UiaProfile>, MobileError> {
+    pub fn project_default_uia(
+        &self,
+        project_key: String,
+    ) -> Result<Option<UiaProfile>, MobileError> {
         check_key(&project_key)?;
-        let assigned = read_assign_checked(&self.home)?.projects.get(&project_key).cloned();
+        let assigned = read_assign_checked(&self.home)?
+            .projects
+            .get(&project_key)
+            .cloned();
         Ok(assigned.and_then(|id| self.profile_by_id(&id)))
     }
 
     /// Legt die Standard-UIA eines Projekts fest (`None` = entfernen).
-    pub fn set_project_default_uia(&self, project_key: String, uia_id: Option<String>) -> Result<(), MobileError> {
-        let _guard = ASSIGNMENT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    pub fn set_project_default_uia(
+        &self,
+        project_key: String,
+        uia_id: Option<String>,
+    ) -> Result<(), MobileError> {
+        let _guard = ASSIGNMENT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         check_key(&project_key)?;
         let mut assign = read_assign_checked(&self.home)?;
         match uia_id {
@@ -250,7 +271,11 @@ impl UiaStore {
         self.scan()
             .into_iter()
             .find(|(_, existing, _)| existing == id)
-            .map(|(_, id, name)| UiaProfile { active: active.as_deref() == Some(id.as_str()), id, name })
+            .map(|(_, id, name)| UiaProfile {
+                active: active.as_deref() == Some(id.as_str()),
+                id,
+                name,
+            })
     }
 
     fn agents_dir(&self) -> PathBuf {
@@ -347,11 +372,14 @@ fn read_assign_checked(home: &AppHome) -> Result<Assignments, MobileError> {
     use std::io::Read as _;
     let file = match std::fs::File::open(assign_path(home)) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Assignments::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Assignments::default());
+        }
         Err(_) => return Err(rejected("Chat-Zuordnungen konnten nicht gelesen werden.")),
     };
     let mut bytes = Vec::new();
-    file.take(MAX_ASSIGNMENT_BYTES + 1).read_to_end(&mut bytes)
+    file.take(MAX_ASSIGNMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| rejected("Chat-Zuordnungen konnten nicht gelesen werden."))?;
     if bytes.len() as u64 > MAX_ASSIGNMENT_BYTES {
         return Err(rejected("Chat-Zuordnungen sind zu groß."));
@@ -379,7 +407,9 @@ pub(crate) fn set_chat_model(
     selection: Option<String>,
 ) -> Result<(), MobileError> {
     check_key(session_id)?;
-    let _guard = ASSIGNMENT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = ASSIGNMENT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut assign = read_assign_checked(home)?;
     match selection {
         Some(selection) => {
@@ -388,24 +418,36 @@ pub(crate) fn set_chat_model(
             }
             assign.models.insert(session_id.to_owned(), selection);
         }
-        None => { assign.models.remove(session_id); }
+        None => {
+            assign.models.remove(session_id);
+        }
     }
     write_assign(home, &assign)
 }
 
 pub(crate) fn chat_direct_vision(home: &AppHome, session_id: &str) -> Result<bool, MobileError> {
     check_key(session_id)?;
-    Ok(!read_assign_checked(home)?.caption_chats.contains(session_id))
+    Ok(!read_assign_checked(home)?
+        .caption_chats
+        .contains(session_id))
 }
 
-pub(crate) fn set_chat_direct_vision(home: &AppHome, session_id: &str, direct: bool) -> Result<(), MobileError> {
+pub(crate) fn set_chat_direct_vision(
+    home: &AppHome,
+    session_id: &str,
+    direct: bool,
+) -> Result<(), MobileError> {
     check_key(session_id)?;
-    let _guard = ASSIGNMENT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = ASSIGNMENT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut assign = read_assign_checked(home)?;
     if direct {
         assign.caption_chats.remove(session_id);
     } else {
-        if !assign.caption_chats.contains(session_id) && assign.caption_chats.len() >= MAX_ASSIGNMENTS {
+        if !assign.caption_chats.contains(session_id)
+            && assign.caption_chats.len() >= MAX_ASSIGNMENTS
+        {
             return Err(rejected("Zu viele Chat-Bildzuordnungen."));
         }
         assign.caption_chats.insert(session_id.to_owned());
@@ -415,7 +457,8 @@ pub(crate) fn set_chat_direct_vision(home: &AppHome, session_id: &str, direct: b
 
 #[cfg(test)]
 #[test]
-fn direct_vision_default_and_caption_override_are_independent() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn direct_vision_default_and_caption_override_are_independent()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dir = tempfile::tempdir()?;
     let home = AppHome::open(dir.path())?;
     assert!(chat_direct_vision(&home, "one")?);
@@ -426,12 +469,16 @@ fn direct_vision_default_and_caption_override_are_independent() -> Result<(), Bo
     assert!(chat_direct_vision(&reopened, "two")?);
     set_chat_direct_vision(&reopened, "one", true)?;
     assert!(chat_direct_vision(&reopened, "one")?);
-    assert_eq!(chat_model(&reopened, "two")?.as_deref(), Some("local-gguf/qwen"));
+    assert_eq!(
+        chat_model(&reopened, "two")?.as_deref(),
+        Some("local-gguf/qwen")
+    );
     Ok(())
 }
 
 fn write_assign(home: &AppHome, assign: &Assignments) -> Result<(), MobileError> {
-    let bytes = serde_json::to_vec(assign).map_err(|_| rejected("Zuordnung konnte nicht gespeichert werden."))?;
+    let bytes = serde_json::to_vec(assign)
+        .map_err(|_| rejected("Zuordnung konnte nicht gespeichert werden."))?;
     if bytes.len() as u64 > MAX_ASSIGNMENT_BYTES {
         return Err(rejected("Chat-Zuordnungen sind zu groß."));
     }
@@ -440,28 +487,51 @@ fn write_assign(home: &AppHome, assign: &Assignments) -> Result<(), MobileError>
 
 #[cfg(test)]
 #[test]
-fn chat_model_assignments_survive_reopen_and_uia_changes() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn chat_model_assignments_survive_reopen_and_uia_changes()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dir = tempfile::tempdir()?;
     let home = AppHome::open(dir.path())?;
-    std::fs::write(assign_path(&home), br#"{"sessions":{"one":"uia-legacy"},"projects":{}}"#)?;
+    std::fs::write(
+        assign_path(&home),
+        br#"{"sessions":{"one":"uia-legacy"},"projects":{}}"#,
+    )?;
     set_chat_model(&home, "one", Some("api/a/model".into()))?;
     set_chat_model(&home, "two", Some("local-gguf/own-qwen".into()))?;
     let reopened = AppHome::open(dir.path())?;
-    assert_eq!(chat_model(&reopened, "one")?.as_deref(), Some("api/a/model"));
-    assert_eq!(chat_model(&reopened, "two")?.as_deref(), Some("local-gguf/own-qwen"));
-    assert_eq!(read_assign_checked(&reopened)?.sessions.get("one").map(String::as_str), Some("uia-legacy"));
+    assert_eq!(
+        chat_model(&reopened, "one")?.as_deref(),
+        Some("api/a/model")
+    );
+    assert_eq!(
+        chat_model(&reopened, "two")?.as_deref(),
+        Some("local-gguf/own-qwen")
+    );
+    assert_eq!(
+        read_assign_checked(&reopened)?
+            .sessions
+            .get("one")
+            .map(String::as_str),
+        Some("uia-legacy")
+    );
     let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
     store.set_session_uia("one".into(), None)?;
-    assert_eq!(chat_model(&reopened, "one")?.as_deref(), Some("api/a/model"));
+    assert_eq!(
+        chat_model(&reopened, "one")?.as_deref(),
+        Some("api/a/model")
+    );
     set_chat_model(&reopened, "one", None)?;
     assert_eq!(chat_model(&reopened, "one")?, None);
-    assert_eq!(chat_model(&reopened, "two")?.as_deref(), Some("local-gguf/own-qwen"));
+    assert_eq!(
+        chat_model(&reopened, "two")?.as_deref(),
+        Some("local-gguf/own-qwen")
+    );
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn corrupt_assignment_file_is_not_overwritten() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn corrupt_assignment_file_is_not_overwritten()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dir = tempfile::tempdir()?;
     let home = AppHome::open(dir.path())?;
     std::fs::write(assign_path(&home), b"invalid")?;
@@ -706,7 +776,11 @@ fn setup_previews_and_persists_neutral_or_explicit_identity()
     let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
     let explicit = "Ich bin Robin, eine Assistentin. Meine Pronomen sind sie/ihr.";
     for (name, identity, expected) in [
-        ("Quinn", "", "Ich bin Quinn und unterstütze dich in der lokalen Harw-Oberfläche."),
+        (
+            "Quinn",
+            "",
+            "Ich bin Quinn und unterstütze dich in der lokalen Harw-Oberfläche.",
+        ),
         ("Robin", explicit, explicit),
     ] {
         let setup = UiaSetup {
@@ -717,10 +791,15 @@ fn setup_previews_and_persists_neutral_or_explicit_identity()
             user_context: String::new(),
         };
         let preview = store.preview_uia(setup.clone())?;
-        assert!(preview.contains(&format!("\n## Identität\n\n{expected}\n\n## Persönlichkeit\n")));
+        assert!(preview.contains(&format!(
+            "\n## Identität\n\n{expected}\n\n## Persönlichkeit\n"
+        )));
         assert!(preview.contains("## Anrede\n\nSprich den Nutzer mit „Mia“ an."));
         let profile = store.create_uia(setup)?;
-        let (path, _, _) = store.scan().into_iter().find(|(_, id, _)| id == &profile.id)
+        let (path, _, _) = store
+            .scan()
+            .into_iter()
+            .find(|(_, id, _)| id == &profile.id)
             .ok_or_else(|| std::io::Error::other("created UIA definition missing"))?;
         assert_eq!(std::fs::read_to_string(path.join("system.md"))?, preview);
     }
@@ -742,28 +821,47 @@ fn preview_create_and_local_lists_share_the_ui_name_policy()
     };
     let name = "Ari 👩\u{200d}💻";
     let input = setup(&format!(" {name} "));
-    assert!(store.preview_uia(input.clone())?.contains(&format!("Du bist {name}.")));
+    assert!(
+        store
+            .preview_uia(input.clone())?
+            .contains(&format!("Du bist {name}."))
+    );
     let profile = store.create_uia(input)?;
     assert_eq!(profile.name, name);
     assert_eq!(store.list_uias()?.first(), Some(&profile));
-    for invalid in ["\nAri", "Ari\r", "Ari\u{202e}", "Ari\u{2067}", "Ari\u{2028}", "\u{200d}"] {
+    for invalid in [
+        "\nAri",
+        "Ari\r",
+        "Ari\u{202e}",
+        "Ari\u{2067}",
+        "Ari\u{2028}",
+        "\u{200d}",
+    ] {
         assert!(store.preview_uia(setup(invalid)).is_err());
         assert!(store.create_uia(setup(invalid)).is_err());
     }
 
-    let (path, _, _) = store.scan().into_iter().find(|(_, id, _)| id == &profile.id)
+    let (path, _, _) = store
+        .scan()
+        .into_iter()
+        .find(|(_, id, _)| id == &profile.id)
         .ok_or_else(|| std::io::Error::other("created UIA definition missing"))?;
     let legacy = render_definition(&profile.id, "Ari\u{202e}")?;
     let definition = path.join("definition.toml");
     std::fs::write(&definition, &legacy)?;
     let rows = store.list_uias()?;
-    let active = rows.first().ok_or_else(|| std::io::Error::other("active UIA missing"))?;
+    let active = rows
+        .first()
+        .ok_or_else(|| std::io::Error::other("active UIA missing"))?;
     assert_eq!(active.id, profile.id);
     assert!(active.active && active.name.is_empty());
     store.set_session_uia("chat".into(), Some(profile.id.clone()))?;
     store.set_project_default_uia("project".into(), Some(profile.id))?;
     assert_eq!(store.uia_for_session("chat".into())?.as_ref(), Some(active));
-    assert_eq!(store.project_default_uia("project".into())?.as_ref(), Some(active));
+    assert_eq!(
+        store.project_default_uia("project".into())?.as_ref(),
+        Some(active)
+    );
     assert_eq!(std::fs::read_to_string(definition)?, legacy);
     Ok(())
 }
@@ -1044,7 +1142,11 @@ fn with_persona_anchor(text: &str) -> Option<String> {
     if name == "Harw Phone" {
         return None;
     }
-    Some(format!("{first}\n\n{}\n{}", persona_block(&name), rest.trim_start_matches('\n')))
+    Some(format!(
+        "{first}\n\n{}\n{}",
+        persona_block(&name),
+        rest.trim_start_matches('\n')
+    ))
 }
 
 /// Nur die unveränderte Telefonvorlage von Beta 74 ersetzen. Der Fingerabdruck
@@ -1119,7 +1221,10 @@ fn render_system(clean: &CleanSetup) -> String {
         |rest| format!("# {}{rest}", clean.name),
     );
     let identity = if clean.identity.is_empty() {
-        format!("Ich bin {} und unterstütze dich in der lokalen Harw-Oberfläche.", clean.name)
+        format!(
+            "Ich bin {} und unterstütze dich in der lokalen Harw-Oberfläche.",
+            clean.name
+        )
     } else {
         quote_block(&clean.identity)
     };
@@ -1128,7 +1233,8 @@ fn render_system(clean: &CleanSetup) -> String {
     } else {
         quote_block(&clean.personality)
     };
-    let mut out = with_persona_anchor(base.trim_end()).unwrap_or_else(|| base.trim_end().to_owned());
+    let mut out =
+        with_persona_anchor(base.trim_end()).unwrap_or_else(|| base.trim_end().to_owned());
     out.push_str("\n\n## Identität\n\n");
     out.push_str(&identity);
     out.push_str("\n\n## Persönlichkeit\n\n");

@@ -212,9 +212,13 @@ async fn describe_with_selection(
                 }
             };
             if allow_installed && choice.loaded_revision == 0 {
-                model.describe_installed_library_vision(&choice, images, &cancel, &report).await
+                model
+                    .describe_installed_library_vision(&choice, images, &cancel, &report)
+                    .await
             } else {
-                model.describe_pinned_local_vision(&choice, images, &cancel, &report).await
+                model
+                    .describe_pinned_local_vision(&choice, images, &cancel, &report)
+                    .await
             }
         };
         tokio::pin!(operation);

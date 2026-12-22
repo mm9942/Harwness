@@ -218,9 +218,10 @@ impl MobileCore {
             .ok_or_else(|| MobileError::Denied {
                 detail: "Onion recovery requires this profile's enrolled rollover role.".into(),
             })?;
-        let bundle = RecoveryBundle::from_json(&signed_bundle).map_err(|_| MobileError::Denied {
-            detail: "Invalid Onion recovery bundle.".into(),
-        })?;
+        let bundle =
+            RecoveryBundle::from_json(&signed_bundle).map_err(|_| MobileError::Denied {
+                detail: "Invalid Onion recovery bundle.".into(),
+            })?;
         let shared = self.shared.clone();
         let route_epoch = {
             let state = shared.state();
@@ -229,7 +230,10 @@ impl MobileCore {
             }
             state.route_policy_epoch
         };
-        let runtime = self.runtime.as_ref().ok_or_else(|| internal("Runtime stopped"))?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| internal("Runtime stopped"))?;
         let work = runtime.spawn(async move {
             let deadline = Instant::now() + RECOVERY_BUDGET;
             let lifetime = dialer
@@ -237,7 +241,10 @@ impl MobileCore {
                 .map_err(|_| recovery_failed())?;
             {
                 let state = shared.state();
-                if lifetime.is_retired() || state.route_policy_epoch != route_epoch || state.run.is_some() {
+                if lifetime.is_retired()
+                    || state.route_policy_epoch != route_epoch
+                    || state.run.is_some()
+                {
                     return Err(recovery_failed());
                 }
             }
@@ -251,7 +258,10 @@ impl MobileCore {
                 ) => result,
             };
             let state = shared.state();
-            if lifetime.is_retired() || state.route_policy_epoch != route_epoch || state.run.is_some() {
+            if lifetime.is_retired()
+                || state.route_policy_epoch != route_epoch
+                || state.run.is_some()
+            {
                 return Err(recovery_failed());
             }
             let status = result.map_err(recovery_operation_failure)?;
@@ -342,7 +352,8 @@ fn review(
         "version": 1, "label": "Android Onion", "server_node_id": profile.expected_node.as_str(),
         "server_public_key_hex": &profile.profile.server_public_key_hex, "onion": &public.genesis_locator,
     }).to_string()).map_err(|_| invalid_role())?;
-    let generation = LocatorGeneration::new(public.genesis_generation).map_err(|_| invalid_role())?;
+    let generation =
+        LocatorGeneration::new(public.genesis_generation).map_err(|_| invalid_role())?;
     let high_water = LocatorGeneration::new(public.genesis_high_water.unwrap_or(generation.get()))
         .map_err(|_| invalid_role())?;
     if high_water.get() < generation.get() {
@@ -493,7 +504,11 @@ impl Dialer {
         let route = crate::android_vpn_jni::hub_route(anchor).map_err(|_| {
             ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable)
         })?;
-        if epoch.owner.as_ref().is_some_and(ConnectCancellation::is_cancelled) {
+        if epoch
+            .owner
+            .as_ref()
+            .is_some_and(ConnectCancellation::is_cancelled)
+        {
             self.advance_managed_network(&mut epoch);
         }
         let protected = route.client;
@@ -505,11 +520,14 @@ impl Dialer {
         };
         epoch.owner = Some(route.lifetime);
         let lifetime = ChannelLiveness::new(epoch.network.clone(), epoch.owner.clone());
-        managed.carrier.bind(
-            self.inner.managed_channels.network_generation(),
-            network,
-            lifetime.clone(),
-        ).map_err(rollover_failure)?;
+        managed
+            .carrier
+            .bind(
+                self.inner.managed_channels.network_generation(),
+                network,
+                lifetime.clone(),
+            )
+            .map_err(rollover_failure)?;
         Ok(lifetime)
     }
 
@@ -523,7 +541,9 @@ impl Dialer {
         let pinned = serde_json::to_string(&anchor.profile)
             .ok()
             .and_then(|json| ConnectionProfile::from_json(&json).ok())
-            .filter(|profile| profile.owner_status_hub().is_some() && managed.owner.matches_profile(profile))
+            .filter(|profile| {
+                profile.owner_status_hub().is_some() && managed.owner.matches_profile(profile)
+            })
             .ok_or_else(|| {
                 ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::PinMismatch)
             })?;
@@ -539,7 +559,11 @@ impl Dialer {
 
     fn advance_managed_network(&self, epoch: &mut ManagedNetwork) {
         epoch.network.cancel();
-        if let Some(next) = self.inner.managed_channels.network_generation().checked_add(1)
+        if let Some(next) = self
+            .inner
+            .managed_channels
+            .network_generation()
+            .checked_add(1)
             && self.inner.managed_channels.advance_network(next).is_ok()
         {
             epoch.network = ConnectCancellation::new();
@@ -558,16 +582,28 @@ impl Dialer {
     ) -> Result<super::super::Backend, harw_session_remote::RemoteError> {
         let cancellation = ConnectCancellation::new();
         let _stop = cancellation.clone().drop_guard();
-        let connection = self.acquire_managed(
-            anchor, managed, ClientChannel::Session, b"android-session", options,
-            RECOVERY_BUDGET, &cancellation, None,
-        ).await.map_err(session_failure)?;
+        let connection = self
+            .acquire_managed(
+                anchor,
+                managed,
+                ClientChannel::Session,
+                b"android-session",
+                options,
+                RECOVERY_BUDGET,
+                &cancellation,
+                None,
+            )
+            .await
+            .map_err(session_failure)?;
         let dialer = self.clone();
         let profile = anchor.clone();
         let managed = Arc::clone(managed);
         let (network, lifetime) = {
             let epoch = lock(&dialer.inner.managed_network);
-            let owner = epoch.owner.clone().ok_or_else(|| session_failure(route_retired()))?;
+            let owner = epoch
+                .owner
+                .clone()
+                .ok_or_else(|| session_failure(route_retired()))?;
             (
                 dialer.inner.managed_channels.network_generation(),
                 ChannelLiveness::new(epoch.network.clone(), Some(owner)),
@@ -576,34 +612,43 @@ impl Dialer {
         if lifetime.is_retired() {
             return Err(session_failure(route_retired()));
         }
-        let port = harw_session_remote::RemotePort::from_rollover_session(connection, managed.owner.clone())
-            .with_managed_domains(move |channel, scope, options, deadline, cancel| {
-                let dialer = dialer.clone();
-                let profile = profile.clone();
-                let managed = managed.clone();
-                let lifetime = lifetime.clone();
-                async move {
-                    if lifetime.is_retired() || network != dialer.inner.managed_channels.network_generation() {
-                        return Err(route_retired());
-                    }
-                    let optional = dialer.auxiliary_onion_route(&profile)?.lifetime;
-                    // Chat already synchronized the publication and monitors
-                    // handover. Recheck its durable pin and retained floor on
-                    // use without an additional Tor control dial per chunk.
-                    let purpose = scope.to_be_bytes();
-                    let visit = managed.owner.acquire_channel(channel, &purpose, options, deadline, &cancel);
-                    let visit = tokio::select! {
-                        biased;
-                        () = optional.retired() => return Err(route_retired()),
-                        visit = on_bound_route(&lifetime, &cancel, deadline, visit) => visit?,
-                    };
-                    if optional.is_retired() || lifetime.is_retired()
-                        || network != dialer.inner.managed_channels.network_generation() {
-                        return Err(route_retired());
-                    }
-                    Ok(visit)
+        let port = harw_session_remote::RemotePort::from_rollover_session(
+            connection,
+            managed.owner.clone(),
+        )
+        .with_managed_domains(move |channel, scope, options, deadline, cancel| {
+            let dialer = dialer.clone();
+            let profile = profile.clone();
+            let managed = managed.clone();
+            let lifetime = lifetime.clone();
+            async move {
+                if lifetime.is_retired()
+                    || network != dialer.inner.managed_channels.network_generation()
+                {
+                    return Err(route_retired());
                 }
-            });
+                let optional = dialer.auxiliary_onion_route(&profile)?.lifetime;
+                // Chat already synchronized the publication and monitors
+                // handover. Recheck its durable pin and retained floor on
+                // use without an additional Tor control dial per chunk.
+                let purpose = scope.to_be_bytes();
+                let visit = managed
+                    .owner
+                    .acquire_channel(channel, &purpose, options, deadline, &cancel);
+                let visit = tokio::select! {
+                    biased;
+                    () = optional.retired() => return Err(route_retired()),
+                    visit = on_bound_route(&lifetime, &cancel, deadline, visit) => visit?,
+                };
+                if optional.is_retired()
+                    || lifetime.is_retired()
+                    || network != dialer.inner.managed_channels.network_generation()
+                {
+                    return Err(route_retired());
+                }
+                Ok(visit)
+            }
+        });
         Ok(super::super::Backend::remote_managed(port))
     }
 
@@ -616,9 +661,14 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantPresentationConnection, ConnectFailure> {
         let lifetime = self.bind_managed(anchor, managed)?;
         on_bound_route(
-            &lifetime, cancellation, deadline,
-            managed.owner.connect_assistant_presentation(deadline, cancellation),
-        ).await
+            &lifetime,
+            cancellation,
+            deadline,
+            managed
+                .owner
+                .connect_assistant_presentation(deadline, cancellation),
+        )
+        .await
     }
 
     pub(super) async fn connect_managed_assistant_history(
@@ -630,9 +680,14 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantHistoryConnection, ConnectFailure> {
         let lifetime = self.bind_managed(anchor, managed)?;
         on_bound_route(
-            &lifetime, cancellation, deadline,
-            managed.owner.connect_assistant_history(deadline, cancellation),
-        ).await
+            &lifetime,
+            cancellation,
+            deadline,
+            managed
+                .owner
+                .connect_assistant_history(deadline, cancellation),
+        )
+        .await
     }
 
     pub(super) async fn connect_managed_assistant_conversation(
@@ -644,9 +699,14 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantConversationConnection, ConnectFailure> {
         let lifetime = self.bind_managed(anchor, managed)?;
         on_bound_route(
-            &lifetime, cancellation, deadline,
-            managed.owner.connect_assistant_conversation(deadline, cancellation),
-        ).await
+            &lifetime,
+            cancellation,
+            deadline,
+            managed
+                .owner
+                .connect_assistant_conversation(deadline, cancellation),
+        )
+        .await
     }
 
     pub(super) async fn connect_managed_assistant_submit_status(
@@ -658,9 +718,14 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantSubmitStatusConnection, ConnectFailure> {
         let lifetime = self.bind_managed(anchor, managed)?;
         on_bound_route(
-            &lifetime, cancellation, deadline,
-            managed.owner.connect_assistant_submit_status(deadline, cancellation),
-        ).await
+            &lifetime,
+            cancellation,
+            deadline,
+            managed
+                .owner
+                .connect_assistant_submit_status(deadline, cancellation),
+        )
+        .await
     }
 
     pub(super) async fn connect_managed_assistant_cycle_start(
@@ -739,17 +804,26 @@ impl Dialer {
         let lifetime = self.bind_managed(anchor, managed)?;
         let deadline = Instant::now() + budget;
         let operation = async {
-            managed.owner.synchronize_channel_before(deadline, cancellation).await?;
+            managed
+                .owner
+                .synchronize_channel_before(deadline, cancellation)
+                .await?;
             if lifetime.is_retired() {
                 return Err(RolloverError::Stale);
             }
             match lease {
-                Some(lease) => managed.owner.acquire_visit(
-                    channel, purpose, options, deadline, cancellation, lease,
-                ).await,
-                None => managed.owner.acquire_channel(
-                    channel, purpose, options, deadline, cancellation,
-                ).await,
+                Some(lease) => {
+                    managed
+                        .owner
+                        .acquire_visit(channel, purpose, options, deadline, cancellation, lease)
+                        .await
+                }
+                None => {
+                    managed
+                        .owner
+                        .acquire_channel(channel, purpose, options, deadline, cancellation)
+                        .await
+                }
             }
         };
         let acquisition = on_bound_route(&lifetime, cancellation, deadline, operation);
@@ -767,7 +841,6 @@ impl Dialer {
             }
         }
     }
-
 }
 
 #[derive(Default)]
@@ -812,9 +885,10 @@ fn rollover_failure(error: RolloverError) -> ConnectFailure {
         RolloverError::Scope | RolloverError::Signature | RolloverError::Checkpoint => {
             ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::PinMismatch)
         }
-        RolloverError::Unsupported => {
-            ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::UnsupportedRoute)
-        }
+        RolloverError::Unsupported => ConnectFailure::new(
+            ConnectStage::RolloverProbe,
+            ConnectFailureKind::UnsupportedRoute,
+        ),
         _ => ConnectFailure::new(
             ConnectStage::RolloverProbe,
             ConnectFailureKind::AuthorityDenied,
@@ -854,7 +928,11 @@ mod tests {
             MobileError::Transport { detail }
                 if detail.contains("plan is saved") && detail.contains("Retry")
         ));
-        for error in [RolloverError::Checkpoint, RolloverError::Scope, RolloverError::Signature] {
+        for error in [
+            RolloverError::Checkpoint,
+            RolloverError::Scope,
+            RolloverError::Signature,
+        ] {
             assert!(matches!(
                 recovery_operation_failure(error),
                 MobileError::Connect { detail } if detail.contains("could not verify")
@@ -904,7 +982,11 @@ mod tests {
         let pending = rollover_failure(RolloverError::RecoveryPending);
         assert_eq!(pending.stage(), ConnectStage::RolloverProbe);
         assert!(pending.is_retryable());
-        for error in [RolloverError::Checkpoint, RolloverError::Scope, RolloverError::Signature] {
+        for error in [
+            RolloverError::Checkpoint,
+            RolloverError::Scope,
+            RolloverError::Signature,
+        ] {
             assert!(!rollover_failure(error).is_retryable());
         }
     }
@@ -1035,7 +1117,11 @@ mod tests {
         let phone = MobileCore::new(vec![11; 32], "phone".into())?;
         let runtime = phone.runtime.as_ref().ok_or("phone runtime")?;
         let recover = |role_key: String, bundle: Vec<u8>| {
-            runtime.block_on(phone.recover_onion_rollover(profile.profile.clone(), role_key, bundle))
+            runtime.block_on(phone.recover_onion_rollover(
+                profile.profile.clone(),
+                role_key,
+                bundle,
+            ))
         };
         assert!(matches!(
             recover(found.role_key.clone(), Vec::new()),

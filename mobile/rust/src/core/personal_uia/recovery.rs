@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::{MobilePersonalUiaReceipt, MobilePersonalUiaSelection, MobilePersonalUiaVisit, unavailable};
+use super::{
+    MobilePersonalUiaReceipt, MobilePersonalUiaSelection, MobilePersonalUiaVisit, unavailable,
+};
 use crate::{MobileCore, MobileError, ServerProfile};
 
 #[cfg(feature = "onion")]
@@ -229,7 +231,8 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            let pending = restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
+            let pending =
+                restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
             Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
@@ -269,7 +272,8 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            let pending = restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
+            let pending =
+                restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
             Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
@@ -299,18 +303,22 @@ impl MobileCore {
                 || visit.reader.profile.profile != expected_profile
                 || pending.expected.key != current.key
                 || pending.expected.coordinator.node != current.coordinator.node
-                || pending.expected.coordinator.key_fingerprint != current.coordinator.key_fingerprint
+                || pending.expected.coordinator.key_fingerprint
+                    != current.coordinator.key_fingerprint
                 || pending.expected.coordinator.epoch >= current.coordinator.epoch
                 || pending.config_revision != visit.config_revision
                 || pending.definition != visit.definition
             {
                 return Err(unavailable());
             }
-            let bytes = pending.handle.encode_recovery_checkpoint(
-                &pending.expected,
-                pending.config_revision,
-                visit.recovery_scope.binding_digest(),
-            ).map_err(|_| unavailable())?;
+            let bytes = pending
+                .handle
+                .encode_recovery_checkpoint(
+                    &pending.expected,
+                    pending.config_revision,
+                    visit.recovery_scope.binding_digest(),
+                )
+                .map_err(|_| unavailable())?;
             let checkpoint = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
             restore_pending(&expected_profile, &visit, Some(checkpoint))
         }
@@ -332,9 +340,10 @@ fn restore_pending(
     let expected = &visit.reader.expected;
     let revision = visit.config_revision;
     let scope = &visit.recovery_scope;
-    let handle = scope.restore(expected, revision, bytes.as_bytes()).or_else(|_| {
-        scope.restore_after_reselection(expected, revision, bytes.as_bytes())
-    }).map_err(|_| unavailable())?;
+    let handle = scope
+        .restore(expected, revision, bytes.as_bytes())
+        .or_else(|_| scope.restore_after_reselection(expected, revision, bytes.as_bytes()))
+        .map_err(|_| unavailable())?;
     Ok(Some(Arc::new(MobilePersonalUiaReceipt {
         profile: profile.clone(),
         expected: expected.clone(),

@@ -48,12 +48,15 @@ fn expired() -> MobileError {
 }
 
 fn invalid() -> MobileError {
-    MobileError::Denied { detail: "Die Serverantwort passt nicht zur Auswahl. Bitte den Katalog erneut laden.".into() }
+    MobileError::Denied {
+        detail: "Die Serverantwort passt nicht zur Auswahl. Bitte den Katalog erneut laden.".into(),
+    }
 }
 
 fn valid_target(provider: &str, model: &str) -> bool {
     let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
-    (1..=256).contains(&provider.len()) && provider.bytes().all(name)
+    (1..=256).contains(&provider.len())
+        && provider.bytes().all(name)
         && !matches!(provider, "." | "..")
         && (1..=256).contains(&model.len())
         && model.bytes().all(|b| name(b) || matches!(b, b':' | b'/'))
@@ -71,9 +74,13 @@ fn matches_review(challenge: &StepUpChallenge, provider: &str, model: &str) -> b
     {
         return false;
     }
-    let Some(old) = challenge.text.strip_prefix("models.set uia: ").and_then(|line| {
-        line.strip_suffix(&format!(" -> {provider}/{model}\n{SCOPE}"))
-    }) else { return false };
+    let Some(old) = challenge
+        .text
+        .strip_prefix("models.set uia: ")
+        .and_then(|line| line.strip_suffix(&format!(" -> {provider}/{model}\n{SCOPE}")))
+    else {
+        return false;
+    };
     old == "-" || old.split_once('/').is_some_and(|(p, m)| valid_target(p, m))
 }
 
@@ -133,8 +140,11 @@ fn read_review(
 
 impl MobileUiaModelAccess {
     fn take(&self, challenge: &ManageStepUp) -> Result<Review, MobileError> {
-        self.pending.lock().map_err(|_| invalid())?
-            .take_if(|pending| pending.challenge == *challenge).ok_or_else(invalid)
+        self.pending
+            .lock()
+            .map_err(|_| invalid())?
+            .take_if(|pending| pending.challenge == *challenge)
+            .ok_or_else(invalid)
     }
 }
 
@@ -142,7 +152,8 @@ impl MobileCore {
     fn uia_model_link(&self, access: &MobileUiaModelAccess) -> Result<Arc<Link>, MobileError> {
         let link = access.link.upgrade().ok_or(MobileError::Disconnected)?;
         let state = self.shared.state();
-        if !state.same_link(&link) || access.profile_epoch != state.profile_epoch
+        if !state.same_link(&link)
+            || access.profile_epoch != state.profile_epoch
             || !link.backend.ack().supports_uia_models_stepup()
         {
             return Err(MobileError::Disconnected);
@@ -157,7 +168,9 @@ impl MobileCore {
     pub fn uia_model_access(&self, profile: ServerProfile) -> Option<Arc<MobileUiaModelAccess>> {
         let state = self.shared.state();
         let link = state.active().ok()?;
-        if !profile_matches(&state, &link, Some(&profile)) || !link.backend.ack().supports_uia_models_stepup() {
+        if !profile_matches(&state, &link, Some(&profile))
+            || !link.backend.ack().supports_uia_models_stepup()
+        {
             return None;
         }
         Some(Arc::new(MobileUiaModelAccess {
@@ -181,9 +194,14 @@ impl MobileCore {
         let line = format!("/models set uia {provider}/{model}");
         check_line(&line)?;
         check_client_msg_id(&client_msg_id)?;
-        let params = CommandRunParams { session_id: None, line, client_msg_id };
+        let params = CommandRunParams {
+            session_id: None,
+            line,
+            client_msg_id,
+        };
         let link = self.uia_model_link(&access)?;
-        let wire = self.run(async move { link.request(link.backend.port().command_run(params)).await })?;
+        let wire =
+            self.run(async move { link.request(link.backend.port().command_run(params)).await })?;
         let received = Instant::now();
         let (result, review) =
             read_review(wire, provider, model, jiff::Timestamp::now(), received)?;
@@ -209,7 +227,10 @@ impl MobileCore {
     ) -> Result<ManageRunResult, MobileError> {
         let review = access.take(&challenge)?;
         let link = self.uia_model_link(&access)?;
-        let params = StepUpConfirmParams { stepup_id: challenge.stepup_id, hash: challenge.hash };
+        let params = StepUpConfirmParams {
+            stepup_id: challenge.stepup_id,
+            hash: challenge.hash,
+        };
         let expiry = review.expiry;
         let result = self.run(async move {
             // Authentication and scheduling consume the original server deadline.
@@ -231,8 +252,13 @@ impl MobileCore {
     ) -> Result<(), MobileError> {
         access.take(&challenge)?;
         let link = self.uia_model_link(&access)?;
-        let params = StepUpCancelParams { stepup_id: challenge.stepup_id };
-        self.run(async move { link.request(link.backend.port().stepup_cancel(params)).await })
+        let params = StepUpCancelParams {
+            stepup_id: challenge.stepup_id,
+        };
+        self.run(async move {
+            link.request(link.backend.port().stepup_cancel(params))
+                .await
+        })
     }
 }
 
@@ -243,11 +269,14 @@ fn valid_receipt(result: &CommandRunResult, review: &Review) -> bool {
     if !result.ok {
         return result.effect == CommandEffect::Refused;
     }
-    result.effect == CommandEffect::NextSession && result.data.as_ref().is_some_and(|data| {
-        data["persisted"] == true && data["action"] == "set" && data["role"] == "uia"
-            && data["provider"].as_str() == Some(review.provider.as_str())
-            && data["model"].as_str() == Some(review.model.as_str())
-    })
+    result.effect == CommandEffect::NextSession
+        && result.data.as_ref().is_some_and(|data| {
+            data["persisted"] == true
+                && data["action"] == "set"
+                && data["role"] == "uia"
+                && data["provider"].as_str() == Some(review.provider.as_str())
+                && data["model"].as_str() == Some(review.model.as_str())
+        })
 }
 
 #[cfg(test)]
@@ -380,7 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn a_model_receipt_must_confirm_persistence_for_the_same_selection() -> Result<(), MobileError> {
+    fn a_model_receipt_must_confirm_persistence_for_the_same_selection() -> Result<(), MobileError>
+    {
         let review = review()?;
         let mut receipt = CommandRunResult {
             ok: true,

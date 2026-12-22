@@ -216,7 +216,10 @@ impl MobileFileSource {
     fn current_role(&self) -> bool {
         #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
         if let Some(active) = self.dialer.managed_for(&self.target, &self.local) {
-            return self.managed.as_ref().is_some_and(|expected| Arc::ptr_eq(expected, &active));
+            return self
+                .managed
+                .as_ref()
+                .is_some_and(|expected| Arc::ptr_eq(expected, &active));
         } else {
             return self.managed.is_none();
         }

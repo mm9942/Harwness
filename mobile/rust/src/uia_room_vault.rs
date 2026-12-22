@@ -17,7 +17,10 @@ use std::{
 };
 
 use crypt_guard::{
-    pq_hpke::{Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPublicKey, Suite, derive_recipient_key_pair},
+    pq_hpke::{
+        Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPublicKey, Suite,
+        derive_recipient_key_pair,
+    },
     sign::{
         SignAlgorithm,
         ml_dsa::{MlDsa65Impl, MlDsaSignature, MlDsaSigningKey, MlDsaVerifyingKey},
@@ -269,7 +272,11 @@ impl SealedRoomVault {
         self.load_with_lock(id, false)
     }
 
-    fn load_with_lock(&self, id: &RoomId, allow_initial_lock: bool) -> Result<Option<RoomLog>, VaultError> {
+    fn load_with_lock(
+        &self,
+        id: &RoomId,
+        allow_initial_lock: bool,
+    ) -> Result<Option<RoomLog>, VaultError> {
         if id != &self.id {
             return Err(VaultError::InvalidKeyScope);
         }
@@ -340,17 +347,34 @@ impl SealedRoomVault {
     }
 
     fn encode_record(&self, keys: &SealingKeys, room: &RoomLog) -> Result<Vec<u8>, VaultError> {
-        Self::seal_room_record(keys.recipient.public_key(), &keys.signing_key, &self.aad(room.id()), room)
+        Self::seal_room_record(
+            keys.recipient.public_key(),
+            &keys.signing_key,
+            &self.aad(room.id()),
+            room,
+        )
     }
 
     // Identical authenticated frame for foreground and restricted completion.
     // In particular no alternate signer or verifier is accepted on disk.
     fn seal_room_record(
-        recipient: &RecipientPublicKey, signer: &MlDsaSigningKey, aad: &[u8], room: &RoomLog,
+        recipient: &RecipientPublicKey,
+        signer: &MlDsaSigningKey,
+        aad: &[u8],
+        room: &RoomLog,
     ) -> Result<Vec<u8>, VaultError> {
-        let attachment_count = room.completed_turns().iter().filter(|turn| turn.library_image().is_some()).count();
-        let attachment_bytes = if attachment_count == 0 { 0 } else { 2 + 50 * attachment_count };
-        let payload_size = 10 + attachment_bytes
+        let attachment_count = room
+            .completed_turns()
+            .iter()
+            .filter(|turn| turn.library_image().is_some())
+            .count();
+        let attachment_bytes = if attachment_count == 0 {
+            0
+        } else {
+            2 + 50 * attachment_count
+        };
+        let payload_size = 10
+            + attachment_bytes
             + room
                 .completed_turns()
                 .iter()
@@ -372,7 +396,9 @@ impl SealedRoomVault {
             }
         }
         if attachment_count != 0 {
-            payload.extend_from_slice(&((attachment_count as u16) | PHOTO_FINGERPRINTED).to_be_bytes());
+            payload.extend_from_slice(
+                &((attachment_count as u16) | PHOTO_FINGERPRINTED).to_be_bytes(),
+            );
             for (index, turn) in room.completed_turns().iter().enumerate() {
                 if let Some(photo) = turn.library_image() {
                     payload.extend_from_slice(&(index as u16).to_be_bytes());
@@ -446,32 +472,48 @@ fn decode_room(id: &RoomId, mut payload: &[u8]) -> Result<RoomLog, VaultError> {
     }
     let mut text = Vec::with_capacity(count);
     for _ in 0..count {
-        text.push((field(&mut payload, 8 * 1024)?, field(&mut payload, 16 * 1024)?));
+        text.push((
+            field(&mut payload, 8 * 1024)?,
+            field(&mut payload, 16 * 1024)?,
+        ));
     }
     let mut attachments = [None; MAX_TURNS];
     if !payload.is_empty() {
         let tagged = u16::from_be_bytes(bytes(&mut payload)?);
         let fingerprinted = tagged & PHOTO_FINGERPRINTED != 0;
         let attached = usize::from(tagged & !PHOTO_FINGERPRINTED);
-        if !(1..=count).contains(&attached) { return Err(VaultError::Corrupt); }
+        if !(1..=count).contains(&attached) {
+            return Err(VaultError::Corrupt);
+        }
         let mut next_index = 0;
         for _ in 0..attached {
             let index = usize::from(u16::from_be_bytes(bytes(&mut payload)?));
-            if index < next_index || index >= count { return Err(VaultError::Corrupt); }
+            if index < next_index || index >= count {
+                return Err(VaultError::Corrupt);
+            }
             let item = bytes::<16>(&mut payload)?;
             let digest = if fingerprinted {
                 let value = bytes::<32>(&mut payload)?;
                 (value != [0; 32]).then_some(value)
-            } else { None };
-            attachments[index] = Some(crate::uia_room_store::RoomPhotoIdentity::new(item, digest)
-                .map_err(|_| VaultError::Corrupt)?);
+            } else {
+                None
+            };
+            attachments[index] = Some(
+                crate::uia_room_store::RoomPhotoIdentity::new(item, digest)
+                    .map_err(|_| VaultError::Corrupt)?,
+            );
             next_index = index + 1;
         }
     }
-    if !payload.is_empty() { return Err(VaultError::Corrupt); }
-    let turns = text.into_iter().zip(attachments)
+    if !payload.is_empty() {
+        return Err(VaultError::Corrupt);
+    }
+    let turns = text
+        .into_iter()
+        .zip(attachments)
         .map(|((user, answer), image)| CompletedTurn::with_library_image(user, answer, image))
-        .collect::<Result<_, _>>().map_err(|_| VaultError::Corrupt)?;
+        .collect::<Result<_, _>>()
+        .map_err(|_| VaultError::Corrupt)?;
     RoomLog::restore(id.clone(), revision, turns).map_err(|_| VaultError::Corrupt)
 }
 
@@ -501,7 +543,11 @@ impl RoomVault for SealedRoomVault {
         }
         let keys = self.active_keys()?;
         self.confirm_private_root()?;
-        let _exclusive = if expected_revision.is_none() { self.lock()? } else { self.lock_mode(false)? };
+        let _exclusive = if expected_revision.is_none() {
+            self.lock()?
+        } else {
+            self.lock_mode(false)?
+        };
         self.require_active()?;
         let current = self.load_record(&keys, id)?;
         self.require_active()?;
@@ -581,24 +627,85 @@ mod tests {
         let dir = fixture_dir()?;
         let (signing, verifier) = MlDsa65Impl::keypair(&mut OsRng)?;
         let id = room(true);
-        let open = || SealedRoomVault::open_bound_room(
-            dir.path().to_owned(), id.clone(),
-            material([7; 32], [9; 16], 1, signing.as_bytes(), verifier.as_bytes()),
-        ).expect("authorized store");
+        let open = || {
+            SealedRoomVault::open_bound_room(
+                dir.path().to_owned(),
+                id.clone(),
+                material([7; 32], [9; 16], 1, signing.as_bytes(), verifier.as_bytes()),
+            )
+            .expect("authorized store")
+        };
         let store = open();
         let empty = open_room(&store, &id).expect("initial room");
-        assert!(store.manual_memory(0, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: true })).expect("bounded admission").is_none());
-        commit_turn(&store, &empty, "secret source question", "secret source answer").expect("durable pair");
-        let saved = store.manual_memory(1, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: true })).expect("save").expect("confirmed");
+        assert!(
+            store
+                .manual_memory(
+                    0,
+                    Some(MemoryChange {
+                        expected_memory_revision: 0,
+                        ordinal: 1,
+                        save: true
+                    })
+                )
+                .expect("bounded admission")
+                .is_none()
+        );
+        commit_turn(
+            &store,
+            &empty,
+            "secret source question",
+            "secret source answer",
+        )
+        .expect("durable pair");
+        let saved = store
+            .manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 0,
+                    ordinal: 1,
+                    save: true,
+                }),
+            )
+            .expect("save")
+            .expect("confirmed");
         assert_eq!(saved[8], 1);
         store.revoke();
-        assert!(matches!(store.manual_memory(1, None), Err(VaultError::Locked)));
+        assert!(matches!(
+            store.manual_memory(1, None),
+            Err(VaultError::Locked)
+        ));
         let next = open();
         assert_eq!(next.manual_memory(1, None).expect("restart"), Some(saved));
-        assert!(next.manual_memory(1, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: false })).expect("stale").is_none());
-        let removed = next.manual_memory(1, Some(MemoryChange { expected_memory_revision: 1, ordinal: 1, save: false })).expect("delete").expect("confirmed");
+        assert!(
+            next.manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 0,
+                    ordinal: 1,
+                    save: false
+                })
+            )
+            .expect("stale")
+            .is_none()
+        );
+        let removed = next
+            .manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 1,
+                    ordinal: 1,
+                    save: false,
+                }),
+            )
+            .expect("delete")
+            .expect("confirmed");
         assert_eq!(removed[8], 0);
-        assert_eq!(open().manual_memory(1, None).expect("deleted reference stays deleted"), Some(removed));
+        assert_eq!(
+            open()
+                .manual_memory(1, None)
+                .expect("deleted reference stays deleted"),
+            Some(removed)
+        );
         let source = next.load(&id).expect("authorized").expect("still exists");
         assert_eq!(source.completed_turns()[0].answer(), "secret source answer");
         Ok(())

@@ -166,20 +166,35 @@ fn read_snapshot(chat: &ChatLease) -> Result<Zeroizing<Vec<u8>>, i64> {
             encoded.extend_from_slice(text.as_bytes());
         }
     }
-    if snapshot.completed_turns().iter().any(|turn| turn.library_image().is_some()) {
+    if snapshot
+        .completed_turns()
+        .iter()
+        .any(|turn| turn.library_image().is_some())
+    {
         // Project only an occurrence/capability flag, never a Library ID or digest.
-        encoded.extend(snapshot.completed_turns().iter().map(|turn| match turn.library_image() {
-            None => 0,
-            Some(photo) if photo.digest().is_some() => 2,
-            Some(_) => 1, // legacy ID-only occurrence: display marker, never open image
-        }));
+        encoded.extend(
+            snapshot
+                .completed_turns()
+                .iter()
+                .map(|turn| match turn.library_image() {
+                    None => 0,
+                    Some(photo) if photo.digest().is_some() => 2,
+                    Some(_) => 1, // legacy ID-only occurrence: display marker, never open image
+                }),
+        );
     }
     // This trailing byte is disjoint from the existing 0/1/2 photo flags.
     // No attempt ID, draft, or model output is disclosed.
-    match chat.owner.lease().prior_attempt_interrupted(snapshot.revision()) {
+    match chat
+        .owner
+        .lease()
+        .prior_attempt_interrupted(snapshot.revision())
+    {
         Ok(false) => {}
         Ok(true) => encoded.push(ATTEMPT_INTERRUPTED),
-        Err(RoomHandoffError::Locked | RoomHandoffError::Vault(VaultError::Locked)) => return Err(LOCKED),
+        Err(RoomHandoffError::Locked | RoomHandoffError::Vault(VaultError::Locked)) => {
+            return Err(LOCKED);
+        }
         Err(_) => encoded.push(ATTEMPT_STATUS_UNKNOWN),
     }
     if encoded.len() > OUTPUT || !chat.ops.active() {
@@ -231,81 +246,148 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_readRoomNati
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_cloudWorkNative<'l>(
-    caller: EnvUnowned<'l>, _self: JObject<'l>, app: JObject<'l>, token: i64, most: i64, least: i64, generation: i64,
-    local_profile: JString<'l>, ticket: JString<'l>, action: i32, output: JByteBuffer<'l>,
+    caller: EnvUnowned<'l>,
+    _self: JObject<'l>,
+    app: JObject<'l>,
+    token: i64,
+    most: i64,
+    least: i64,
+    generation: i64,
+    local_profile: JString<'l>,
+    ticket: JString<'l>,
+    action: i32,
+    output: JByteBuffer<'l>,
 ) -> i64 {
     use crate::core::manual_cloud_work::ManualCloudWorkAccess;
     use harw_protocol::session_wire::ManualCloudWorkReplyV1;
     const SIZE: usize = 128;
     status_jni(caller, |env| {
-        let Some(chat) = chat(token, most, least, generation) else { return Ok(LOCKED); };
-        if !matches!(action, 0..=2) { return Ok(INVALID); }
-        let Some(files) = files(env, &app)? else { return Ok(LOCKED); };
-        let claimed_profile = local_profile.try_to_string(env)?;
-        let active = || chat.ops.active()
-            && crate::local::uia_profile_key(&files).as_deref() == Some(claimed_profile.as_str());
-        if !active() { return Ok(LOCKED); }
-        let ticket = ticket.try_to_string(env)?;
-        let Some(peer) = ManualCloudWorkAccess::lookup(&ticket).filter(|peer| peer.is_current()) else {
+        let Some(chat) = chat(token, most, least, generation) else {
             return Ok(LOCKED);
         };
-        if frame::<SIZE, _>(env, &output, |buf| buf.zeroize())?.is_none() { return Ok(INVALID); }
-        let intent = match chat.owner.lease().cloud_work_intent(peer.authority(), action == 1) {
+        if !matches!(action, 0..=2) {
+            return Ok(INVALID);
+        }
+        let Some(files) = files(env, &app)? else {
+            return Ok(LOCKED);
+        };
+        let claimed_profile = local_profile.try_to_string(env)?;
+        let active = || {
+            chat.ops.active()
+                && crate::local::uia_profile_key(&files).as_deref()
+                    == Some(claimed_profile.as_str())
+        };
+        if !active() {
+            return Ok(LOCKED);
+        }
+        let ticket = ticket.try_to_string(env)?;
+        let Some(peer) = ManualCloudWorkAccess::lookup(&ticket).filter(|peer| peer.is_current())
+        else {
+            return Ok(LOCKED);
+        };
+        if frame::<SIZE, _>(env, &output, |buf| buf.zeroize())?.is_none() {
+            return Ok(INVALID);
+        }
+        let intent = match chat
+            .owner
+            .lease()
+            .cloud_work_intent(peer.authority(), action == 1)
+        {
             Ok(intent) => intent,
             Err(e) => return Ok(vault_status(e)),
         };
-        if action == 0 { return Ok(if intent.is_some() { 1 } else { 0 }); }
-        let Some((id, publish)) = intent else { return Ok(0); };
-        if !active() || !peer.is_current() { return Ok(LOCKED); }
-        let Some(rt) = RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2).max_blocking_threads(4).enable_all().build().ok()).as_ref()
-        else { return Ok(VAULT); };
+        if action == 0 {
+            return Ok(if intent.is_some() { 1 } else { 0 });
+        }
+        let Some((id, publish)) = intent else {
+            return Ok(0);
+        };
+        if !active() || !peer.is_current() {
+            return Ok(LOCKED);
+        }
+        let Some(rt) = RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .max_blocking_threads(4)
+                    .enable_all()
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+        else {
+            return Ok(VAULT);
+        };
         let result = rt.block_on(peer.dispatch(id, publish, active));
-        let Ok(ManualCloudWorkReplyV1::Created { session }) = result else { return Ok(RECONCILE); };
+        let Ok(ManualCloudWorkReplyV1::Created { session }) = result else {
+            return Ok(RECONCILE);
+        };
         let id = session.session_id.as_str().as_bytes();
-        if !(1..=SIZE).contains(&id.len()) { return Ok(VAULT); }
+        if !(1..=SIZE).contains(&id.len()) {
+            return Ok(VAULT);
+        }
         Ok(frame::<SIZE, _>(env, &output, |buf| {
-            if !active() || !peer.is_current() { return LOCKED; }
+            if !active() || !peer.is_current() {
+                return LOCKED;
+            }
             buf[..id.len()].copy_from_slice(id);
             id.len() as i64
-        })?.unwrap_or(INVALID))
+        })?
+        .unwrap_or(INVALID))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_memoryNative<'l>(
-    caller: EnvUnowned<'l>, _self: JObject<'l>,
-    token: i64, most: i64, least: i64, epoch: i64,
-    revision: i64, memory_revision: i64, ordinal: i32, operation: i32, out: JByteBuffer<'l>,
+    caller: EnvUnowned<'l>,
+    _self: JObject<'l>,
+    token: i64,
+    most: i64,
+    least: i64,
+    epoch: i64,
+    revision: i64,
+    memory_revision: i64,
+    ordinal: i32,
+    operation: i32,
+    out: JByteBuffer<'l>,
 ) -> i64 {
     use crate::uia_room_vault::{MEMORY_WIRE, MemoryChange};
     status_jni(caller, |env| {
-        let Some(chat) = chat(token, most, least, epoch) else { return Ok(LOCKED); };
-        let Ok(room_revision) = u64::try_from(revision) else { return Ok(INVALID); };
+        let Some(chat) = chat(token, most, least, epoch) else {
+            return Ok(LOCKED);
+        };
+        let Ok(room_revision) = u64::try_from(revision) else {
+            return Ok(INVALID);
+        };
         let change = match operation {
             0 if memory_revision == 0 && ordinal == 0 => None,
-            1 | 2 if memory_revision >= 0 && (1..=128).contains(&ordinal) =>
-                Some(MemoryChange {
-                    expected_memory_revision: memory_revision as u64, ordinal: ordinal as u16,
-                    save: operation == 1,
-                }),
+            1 | 2 if memory_revision >= 0 && (1..=128).contains(&ordinal) => Some(MemoryChange {
+                expected_memory_revision: memory_revision as u64,
+                ordinal: ordinal as u16,
+                save: operation == 1,
+            }),
             _ => return Ok(INVALID),
         };
         // Validate (and borrow) the exact output buffer before an irreversible write.
         if frame::<MEMORY_WIRE, _>(env, &out, |buf| buf.zeroize())?.is_none() {
             return Ok(INVALID);
         }
-        if !chat.ops.active() { return Ok(LOCKED); }
+        if !chat.ops.active() {
+            return Ok(LOCKED);
+        }
         let value = match chat.owner.lease().manual_memory(room_revision, change) {
             Ok(Some(value)) => value,
             Ok(None) => return Ok(RECONCILE),
             Err(error) => return Ok(vault_status(error)),
         };
         let status = frame::<MEMORY_WIRE, _>(env, &out, |buf| {
-            if !chat.ops.active() { return LOCKED; }
+            if !chat.ops.active() {
+                return LOCKED;
+            }
             *buf = value;
             MEMORY_WIRE as i64
-        })?.unwrap_or(INVALID);
+        })?
+        .unwrap_or(INVALID);
         Ok(status)
     })
 }
@@ -345,18 +427,32 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_cancelRoomNa
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_parkRoomVersionNative(
-    _caller: EnvUnowned<'_>, _self: JObject<'_>,
-) -> i32 { 2 }
+    _caller: EnvUnowned<'_>,
+    _self: JObject<'_>,
+) -> i32 {
+    2
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_parkRoomNative<'l>(
-    caller: EnvUnowned<'l>, _self: JObject<'l>,
-    token: i64, most: i64, least: i64, epoch: i64, attempt: i64,
+    caller: EnvUnowned<'l>,
+    _self: JObject<'l>,
+    token: i64,
+    most: i64,
+    least: i64,
+    epoch: i64,
+    attempt: i64,
 ) -> i64 {
     status_jni(caller, |_| {
-        let Some(scope) = SelectedScope::new(most, least, epoch) else { return Ok(0); };
-        let Some(rt) = RUNTIME.get().and_then(Option::as_ref) else { return Ok(0); };
-        let Some(expiry) = UIA_ROOM_REGISTRY.park(token, scope, attempt) else { return Ok(0); };
+        let Some(scope) = SelectedScope::new(most, least, epoch) else {
+            return Ok(0);
+        };
+        let Some(rt) = RUNTIME.get().and_then(Option::as_ref) else {
+            return Ok(0);
+        };
+        let Some(expiry) = UIA_ROOM_REGISTRY.park(token, scope, attempt) else {
+            return Ok(0);
+        };
         drop(rt.spawn(expiry.run()));
         Ok(1)
     })
@@ -367,8 +463,11 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_parkRoomNati
 /// ordinary native unlock still independently enforces all owner locks.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_hasPendingParkedResponseNative(
-    _caller: EnvUnowned<'_>, _self: JObject<'_>,
-    most: i64, least: i64, generation: i64,
+    _caller: EnvUnowned<'_>,
+    _self: JObject<'_>,
+    most: i64,
+    least: i64,
+    generation: i64,
 ) -> i32 {
     SelectedScope::new(most, least, generation)
         .and_then(|scope| UIA_ROOM_REGISTRY.has_pending_parked(scope))
@@ -377,12 +476,21 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_hasPendingPa
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_cancelParkedRoomNative<'l>(
-    caller: EnvUnowned<'l>, _self: JObject<'l>,
-    token: i64, most: i64, least: i64, epoch: i64, attempt: i64,
+    caller: EnvUnowned<'l>,
+    _self: JObject<'l>,
+    token: i64,
+    most: i64,
+    least: i64,
+    epoch: i64,
+    attempt: i64,
 ) -> i64 {
     status_jni(caller, |_| {
-        let Some(scope) = SelectedScope::new(most, least, epoch) else { return Ok(0); };
-        Ok(i64::from(UIA_ROOM_REGISTRY.cancel_parked(token, scope, attempt)))
+        let Some(scope) = SelectedScope::new(most, least, epoch) else {
+            return Ok(0);
+        };
+        Ok(i64::from(
+            UIA_ROOM_REGISTRY.cancel_parked(token, scope, attempt),
+        ))
     })
 }
 
@@ -400,17 +508,29 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
     input: JByteBuffer<'l>,
 ) -> i64 {
     status_jni(caller, |env| {
-        let Some(scope) = SelectedScope::new(most, least, epoch) else { return Ok(LOCKED); };
-        let Some(chat) = UIA_ROOM_REGISTRY.chat(token, scope) else { return Ok(LOCKED); };
+        let Some(scope) = SelectedScope::new(most, least, epoch) else {
+            return Ok(LOCKED);
+        };
+        let Some(chat) = UIA_ROOM_REGISTRY.chat(token, scope) else {
+            return Ok(LOCKED);
+        };
         let cancel = match chat.ops.take(attempt) {
             Ok(v) => v,
             Err(e) => return Ok(status(e)),
         };
-        let _finish = Finish { token, scope, attempt };
-        let Some(publish) = chat.ops.publication(attempt) else { return Ok(LOCKED); };
+        let _finish = Finish {
+            token,
+            scope,
+            attempt,
+        };
+        let Some(publish) = chat.ops.publication(attempt) else {
+            return Ok(LOCKED);
+        };
         let text_field = |buf: &[u8]| {
             let n = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            (1..=8192).contains(&n).then(|| Zeroizing::new(buf[4..4 + n].to_vec()))
+            (1..=8192)
+                .contains(&n)
+                .then(|| Zeroizing::new(buf[4..4 + n].to_vec()))
         };
         let mut selection = None;
         let mut selected_model = None;
@@ -424,9 +544,16 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
                 }
                 if explicit {
                     let offset = if photo { PHOTO_INPUT } else { INPUT };
-                    let len = usize::from(u16::from_be_bytes(buf[offset..offset + 2].try_into().ok()?));
-                    if len == 0 || len > MODEL_FIELD - 2 { return None; }
-                    selected_model = Some(std::str::from_utf8(&buf[offset + 2..offset + 2 + len]).ok()?.to_owned());
+                    let len =
+                        usize::from(u16::from_be_bytes(buf[offset..offset + 2].try_into().ok()?));
+                    if len == 0 || len > MODEL_FIELD - 2 {
+                        return None;
+                    }
+                    selected_model = Some(
+                        std::str::from_utf8(&buf[offset + 2..offset + 2 + len])
+                            .ok()?
+                            .to_owned(),
+                    );
                 }
                 text_field(buf)
             })();
@@ -434,11 +561,18 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
             decoded
         };
         let payload = match capacity {
-            Some(PHOTO_INPUT) => frame::<PHOTO_INPUT, _>(env, &input, |buf| decode(buf, true, false))?,
-            Some(SELECTED_INPUT) => frame::<SELECTED_INPUT, _>(env, &input, |buf| decode(buf, false, true))?,
-            Some(SELECTED_PHOTO_INPUT) => frame::<SELECTED_PHOTO_INPUT, _>(env, &input, |buf| decode(buf, true, true))?,
+            Some(PHOTO_INPUT) => {
+                frame::<PHOTO_INPUT, _>(env, &input, |buf| decode(buf, true, false))?
+            }
+            Some(SELECTED_INPUT) => {
+                frame::<SELECTED_INPUT, _>(env, &input, |buf| decode(buf, false, true))?
+            }
+            Some(SELECTED_PHOTO_INPUT) => {
+                frame::<SELECTED_PHOTO_INPUT, _>(env, &input, |buf| decode(buf, true, true))?
+            }
             _ => frame::<INPUT, _>(env, &input, |buf| decode(buf, false, false))?,
-        }.flatten();
+        }
+        .flatten();
         let (Some(payload), Ok(rev)) = (payload, u64::try_from(revision)) else {
             return Ok(INVALID);
         };
@@ -459,7 +593,9 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
         };
         let pinned_profile = admitted_profile.clone();
         let same_profile: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-            std::sync::Arc::new(move || crate::local::uia_profile_key(&files).as_deref() == Some(pinned_profile.as_str()));
+            std::sync::Arc::new(move || {
+                crate::local::uia_profile_key(&files).as_deref() == Some(pinned_profile.as_str())
+            });
         let Some(rt) = RUNTIME
             .get_or_init(|| {
                 tokio::runtime::Builder::new_multi_thread()
@@ -476,10 +612,18 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
         if let Some((catalogue_revision, id)) = selection {
             use crate::private_library::{LibraryError, LibraryItemId};
 
-            let Some(scope) = SelectedScope::new(most, least, epoch) else { return Ok(LOCKED); };
-            let Some(profile) = crate::private_library_jni::profile(env, &app)? else { return Ok(LOCKED); };
-            if hex::encode(profile) != admitted_profile { return Ok(LOCKED); }
-            let Some(owner) = UIA_ROOM_REGISTRY.library(token, scope, profile) else { return Ok(LOCKED); };
+            let Some(scope) = SelectedScope::new(most, least, epoch) else {
+                return Ok(LOCKED);
+            };
+            let Some(profile) = crate::private_library_jni::profile(env, &app)? else {
+                return Ok(LOCKED);
+            };
+            if hex::encode(profile) != admitted_profile {
+                return Ok(LOCKED);
+            }
+            let Some(owner) = UIA_ROOM_REGISTRY.library(token, scope, profile) else {
+                return Ok(LOCKED);
+            };
             let id = match LibraryItemId::parse(id) {
                 Ok(id) => id,
                 Err(_) => return Ok(PHOTO_INVALID),
@@ -502,8 +646,13 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
                 Ok(jpeg) => jpeg,
                 Err(error) => return Ok(image_status(error)),
             };
-            let Ok(info) = harw_media::inspect(&jpeg) else { return Ok(PHOTO_INVALID); };
-            if info.format != harw_protocol::ImageFormat::Jpeg || info.width > 1280 || info.height > 1280 {
+            let Ok(info) = harw_media::inspect(&jpeg) else {
+                return Ok(PHOTO_INVALID);
+            };
+            if info.format != harw_protocol::ImageFormat::Jpeg
+                || info.width > 1280
+                || info.height > 1280
+            {
                 return Ok(PHOTO_INVALID);
             }
             let mut sanitized = Zeroizing::new(Vec::new());
@@ -511,9 +660,15 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
                 return Ok(PHOTO_INVALID);
             }
             let Ok(identity) = crate::uia_room_store::RoomPhotoIdentity::new(
-                id.bytes(), Some(*blake3::hash(&jpeg).as_bytes()),
-            ) else { return Ok(PHOTO_INVALID); };
-            let photo = uia_room::PrivateRoomPhoto { identity, jpeg: sanitized };
+                id.bytes(),
+                Some(*blake3::hash(&jpeg).as_bytes()),
+            ) else {
+                return Ok(PHOTO_INVALID);
+            };
+            let photo = uia_room::PrivateRoomPhoto {
+                identity,
+                jpeg: sanitized,
+            };
             if cancel.is_cancelled() || !chat.ops.active() || !owner.active() {
                 return Ok(LOCKED);
             }
@@ -532,23 +687,43 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_runRoomNativ
             let foreground = chat.owner.lease();
             drop(chat.owner);
             let result = rt.block_on(uia_room::reply_with_photo_and_commit(
-                &model, foreground, &room_id, rev, text, selected_model.as_deref(), photo, cancel, publish,
-                foreground_admission, same_profile,
+                &model,
+                foreground,
+                &room_id,
+                rev,
+                text,
+                selected_model.as_deref(),
+                photo,
+                cancel,
+                publish,
+                foreground_admission,
+                same_profile,
             ));
             if !ops.active() || crate::private_library_jni::profile(env, &app)? != Some(profile) {
                 return Ok(LOCKED);
             }
-            return Ok(result.map_or_else(|error| match error {
-                UiaRoomError::Unavailable => PHOTO_MODEL,
-                other => model_status(other),
-            }, |_| 1));
+            return Ok(result.map_or_else(
+                |error| match error {
+                    UiaRoomError::Unavailable => PHOTO_MODEL,
+                    other => model_status(other),
+                },
+                |_| 1,
+            ));
         }
         let room_id = chat.owner.room_id().clone();
         let foreground = chat.owner.lease();
         let ops = chat.ops;
         drop(chat.owner);
         let result = rt.block_on(uia_room::reply_and_commit(
-            &model, foreground, &room_id, rev, text, selected_model.as_deref(), cancel, publish, same_profile.clone(),
+            &model,
+            foreground,
+            &room_id,
+            rev,
+            text,
+            selected_model.as_deref(),
+            cancel,
+            publish,
+            same_profile.clone(),
         ));
         if !ops.active() || !same_profile() {
             return Ok(LOCKED);

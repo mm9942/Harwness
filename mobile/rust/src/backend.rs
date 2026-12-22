@@ -86,7 +86,10 @@ impl Backend {
 
     /// Only authenticated Onion visits opt into separate application ports.
     pub(crate) fn isolated_anchor(&self) -> Option<&harw_session_remote::RemoteConnection> {
-        self.remote.as_ref().filter(|port| port.uses_isolated_domains()).map(|port| port.connection())
+        self.remote
+            .as_ref()
+            .filter(|port| port.uses_isolated_domains())
+            .map(|port| port.connection())
     }
 
     pub(crate) fn peer_revoked(&self) -> bool {

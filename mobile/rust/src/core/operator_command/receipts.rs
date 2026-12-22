@@ -3,12 +3,17 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::{fd::AsFd, unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}},
+    os::{
+        fd::AsFd,
+        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use harw_fsutil::{OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow, read_dir_names, same_file_at};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow, read_dir_names, same_file_at,
+};
 use harw_protocol::operator_command::{valid_profile_cwd, valid_selector};
 use harwness_sdk::{OperatorCommandClient, OperatorCommandReceipt, OperatorCommandStatus};
 use serde::{Deserialize, Serialize};
@@ -123,7 +128,8 @@ impl ReceiptStore {
         file.write_all(&contents).map_err(|_| Error::Storage)?;
         file.as_file().sync_all().map_err(|_| Error::Storage)?;
         let name = format!("{}.json", receipt.id());
-        let saved = file.persist_noclobber(self.path(&receipt.id()))
+        let saved = file
+            .persist_noclobber(self.path(&receipt.id()))
             .map_err(|_| Error::Storage)?;
         if !same_file_at(directory.as_fd(), Path::new(&name), &saved).map_err(|_| Error::Storage)? {
             return Err(Error::Storage);
@@ -148,7 +154,11 @@ impl ReceiptStore {
         Self::read(&directory, client, id).map(|(entry, _)| entry)
     }
 
-    fn read(directory: &File, client: &OperatorCommandClient, id: &str) -> Result<(StoredReceipt, Option<SystemTime>)> {
+    fn read(
+        directory: &File,
+        client: &OperatorCommandClient,
+        id: &str,
+    ) -> Result<(StoredReceipt, Option<SystemTime>)> {
         let name = format!("{id}.json");
         let file = open_beneath(directory.as_fd(), Path::new(&name), OpenMode::read_only())
             .map_err(|_| Error::Storage)?;
@@ -162,11 +172,14 @@ impl ReceiptStore {
             return Err(Error::Storage);
         }
         let mut bytes = Vec::new();
-        (&file).take(MAX_RECORD_BYTES + 1)
+        (&file)
+            .take(MAX_RECORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Storage)?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES || bytes.len() as u64 != metadata.len()
-            || !same_file_at(directory.as_fd(), Path::new(&name), &file).map_err(|_| Error::Storage)?
+        if bytes.len() as u64 > MAX_RECORD_BYTES
+            || bytes.len() as u64 != metadata.len()
+            || !same_file_at(directory.as_fd(), Path::new(&name), &file)
+                .map_err(|_| Error::Storage)?
         {
             return Err(Error::Storage);
         }

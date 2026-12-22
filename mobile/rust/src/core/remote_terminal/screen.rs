@@ -271,7 +271,10 @@ fn project_row(
                 underline: cell.underline(),
                 inverse: cell.inverse() ^ at_cursor,
             };
-            if let Some(previous) = styles.last_mut().filter(|previous| previous.matching(&span)) {
+            if let Some(previous) = styles
+                .last_mut()
+                .filter(|previous| previous.matching(&span))
+            {
                 previous.end = span.end;
             } else {
                 styles.push(span);

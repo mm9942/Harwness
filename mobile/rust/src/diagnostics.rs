@@ -252,7 +252,9 @@ impl StreamSignal {
 
     const fn domain(self) -> Domain {
         match self {
-            Self::TurnStarted | Self::TurnCompleted | Self::TurnAborted | Self::TurnFailed => Domain::Chat,
+            Self::TurnStarted | Self::TurnCompleted | Self::TurnAborted | Self::TurnFailed => {
+                Domain::Chat
+            }
             _ => Domain::Stream,
         }
     }
@@ -341,15 +343,30 @@ impl DiagnosticEvent {
                 )
             }
             Self::Stream(StreamEvent::Signal { attachment, signal }) => {
-                let domain = if signal.domain() == Domain::Chat { "chat" } else { "stream" };
-                format!("domain={domain} event={} attachment={}", signal.label(), attachment.0)
+                let domain = if signal.domain() == Domain::Chat {
+                    "chat"
+                } else {
+                    "stream"
+                };
+                format!(
+                    "domain={domain} event={} attachment={}",
+                    signal.label(),
+                    attachment.0
+                )
             }
             Self::Stream(StreamEvent::ObservedTurnEnd {
-                attachment, local_turn, outcome, answer_chunks, answer_utf8_bytes, reasoning_chunks,
+                attachment,
+                local_turn,
+                outcome,
+                answer_chunks,
+                answer_utf8_bytes,
+                reasoning_chunks,
             }) => {
                 format!(
                     "domain=stream event=observed_turn_end attachment={} turn={} outcome={} answer_chunks={answer_chunks} answer_utf8_bytes={answer_utf8_bytes} reasoning_chunks={reasoning_chunks}",
-                    attachment.0, local_turn.0, outcome.label(),
+                    attachment.0,
+                    local_turn.0,
+                    outcome.label(),
                 )
             }
             Self::Stream(StreamEvent::Finished {
@@ -382,13 +399,22 @@ impl DiagnosticEvent {
                     connection.0
                 )
             }
-            Self::Onion(OnionEvent::Failed { connection, elapsed_ms, stage, retryable }) => {
+            Self::Onion(OnionEvent::Failed {
+                connection,
+                elapsed_ms,
+                stage,
+                retryable,
+            }) => {
                 format!(
                     "domain=onion event=failed connection={} elapsed_ms={elapsed_ms} stage={} retryable={retryable}",
-                    connection.0, stage.label()
+                    connection.0,
+                    stage.label()
                 )
             }
-            Self::Onion(OnionEvent::Cancelled { connection, elapsed_ms }) => {
+            Self::Onion(OnionEvent::Cancelled {
+                connection,
+                elapsed_ms,
+            }) => {
                 format!(
                     "domain=onion event=cancelled connection={} elapsed_ms={elapsed_ms}",
                     connection.0
@@ -495,7 +521,11 @@ impl DiagnosticRing {
     pub fn level(&mut self, domain: Domain, elapsed: Duration) -> Level {
         let now = self.advance_clock(elapsed);
         #[cfg(feature = "onion")]
-        if self.remote.as_ref().is_some_and(|window| window.tracing(domain, now)) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|window| window.tracing(domain, now))
+        {
             return Level::Trace;
         }
         let setting = &mut self.settings[domain.index()];
@@ -729,8 +759,12 @@ pub(crate) struct OnionDiagnostic<'a> {
 
 impl OnionDiagnostic<'_> {
     fn elapsed_ms(&self) -> u64 {
-        self.log.origin.elapsed().saturating_sub(self.started)
-            .as_millis().min(u128::from(u64::MAX)) as u64
+        self.log
+            .origin
+            .elapsed()
+            .saturating_sub(self.started)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 
     pub(crate) fn failed(&mut self, stage: OnionFailureStage, retryable: bool) {
@@ -744,7 +778,10 @@ impl OnionDiagnostic<'_> {
             stage,
             retryable,
         });
-        self.log.state().ring.record(self.log.origin.elapsed(), Severity::Warn, event);
+        self.log
+            .state()
+            .ring
+            .record(self.log.origin.elapsed(), Severity::Warn, event);
     }
 
     pub(crate) fn cancelled(&mut self) {
@@ -802,7 +839,11 @@ impl AttachmentDiagnostic<'_> {
     pub(crate) fn observe_turn(&mut self, event: &TurnEvent) {
         let (wire_id, outcome) = match event {
             TurnEvent::TurnStarted { turn_id, .. } => {
-                if self.observed_turn.as_ref().is_some_and(|turn| &turn.wire_id == turn_id) {
+                if self
+                    .observed_turn
+                    .as_ref()
+                    .is_some_and(|turn| &turn.wire_id == turn_id)
+                {
                     return;
                 }
                 self.observed_turn = self.log.begin_turn_alias().map(|alias| ObservedTurn {
@@ -815,30 +856,50 @@ impl AttachmentDiagnostic<'_> {
                 return;
             }
             TurnEvent::AssistantDelta { turn_id, text } => {
-                if let Some(turn) = self.observed_turn.as_mut().filter(|turn| &turn.wire_id == turn_id) {
+                if let Some(turn) = self
+                    .observed_turn
+                    .as_mut()
+                    .filter(|turn| &turn.wire_id == turn_id)
+                {
                     turn.answer_chunks = turn.answer_chunks.saturating_add(1);
-                    turn.answer_utf8_bytes = turn.answer_utf8_bytes
+                    turn.answer_utf8_bytes = turn
+                        .answer_utf8_bytes
                         .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
                 }
                 return;
             }
             TurnEvent::ReasoningDelta { turn_id, .. } => {
-                if let Some(turn) = self.observed_turn.as_mut().filter(|turn| &turn.wire_id == turn_id) {
+                if let Some(turn) = self
+                    .observed_turn
+                    .as_mut()
+                    .filter(|turn| &turn.wire_id == turn_id)
+                {
                     turn.reasoning_chunks = turn.reasoning_chunks.saturating_add(1);
                 }
                 return;
             }
             TurnEvent::TurnCompleted { turn_id, .. } => (turn_id, WireTurnOutcome::Completed),
             TurnEvent::TurnAborted { turn_id } => (turn_id, WireTurnOutcome::Aborted),
-            TurnEvent::TurnFailed { turn_id, retryable, .. } => {
-                (turn_id, WireTurnOutcome::Failed { retryable: *retryable })
-            }
+            TurnEvent::TurnFailed {
+                turn_id, retryable, ..
+            } => (
+                turn_id,
+                WireTurnOutcome::Failed {
+                    retryable: *retryable,
+                },
+            ),
             _ => return,
         };
-        if !self.observed_turn.as_ref().is_some_and(|turn| &turn.wire_id == wire_id) {
+        if !self
+            .observed_turn
+            .as_ref()
+            .is_some_and(|turn| &turn.wire_id == wire_id)
+        {
             return;
         }
-        let Some(turn) = self.observed_turn.take() else { return };
+        let Some(turn) = self.observed_turn.take() else {
+            return;
+        };
         let severity = if matches!(outcome, WireTurnOutcome::Failed { .. }) {
             Severity::Error
         } else {

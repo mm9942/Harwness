@@ -90,7 +90,10 @@ pub fn active_local_model(files_dir: String) -> Result<Option<String>, MobileErr
 
 /// Record the app's configured GGUF directory independently of chat routing.
 #[uniffi::export]
-pub fn configure_local_models_dir(files_dir: String, models_dir: String) -> Result<(), MobileError> {
+pub fn configure_local_models_dir(
+    files_dir: String,
+    models_dir: String,
+) -> Result<(), MobileError> {
     crate::models::local_models(models_dir.clone())?;
     AppHome::open(std::path::Path::new(&files_dir))?.set_local_models_dir(&models_dir)
 }
@@ -148,14 +151,17 @@ impl ProviderStore {
         {
             static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
                 std::sync::OnceLock::new();
-            let runtime = RUNTIME.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("harw-api-vision")
-                    .enable_all()
-                    .build()
-                    .ok()
-            }).as_ref().ok_or_else(|| internal("Vision runtime is unavailable"))?;
+            let runtime = RUNTIME
+                .get_or_init(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_name("harw-api-vision")
+                        .enable_all()
+                        .build()
+                        .ok()
+                })
+                .as_ref()
+                .ok_or_else(|| internal("Vision runtime is unavailable"))?;
             let home = self.home.clone();
             let secrets = self.secrets.clone();
             let job = runtime.spawn(async move {
@@ -173,7 +179,9 @@ impl ProviderStore {
     }
 
     /// Reads configured title routes without contacting providers or changing chat defaults.
-    pub fn session_title_api_choices(&self) -> Result<Vec<crate::SessionTitleApiChoice>, MobileError> {
+    pub fn session_title_api_choices(
+        &self,
+    ) -> Result<Vec<crate::SessionTitleApiChoice>, MobileError> {
         #[cfg(feature = "local-host")]
         {
             crate::session_title::api_choices(&self.home, &self.secrets)
@@ -194,16 +202,24 @@ impl ProviderStore {
         {
             static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
                 std::sync::OnceLock::new();
-            let runtime = RUNTIME.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1).thread_name("harw-session-title").enable_all().build().ok()
-            }).as_ref().ok_or_else(|| internal("Title runtime unavailable"))?;
+            let runtime = RUNTIME
+                .get_or_init(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .thread_name("harw-session-title")
+                        .enable_all()
+                        .build()
+                        .ok()
+                })
+                .as_ref()
+                .ok_or_else(|| internal("Title runtime unavailable"))?;
             let home = self.home.clone();
             let secrets = self.secrets.clone();
             let job = runtime.spawn(async move {
                 crate::session_title::generate_api(&home, &secrets, choice, turns).await
             });
-            tokio_util::task::AbortOnDropHandle::new(job).await
+            tokio_util::task::AbortOnDropHandle::new(job)
+                .await
                 .map_err(|_| internal("Title task stopped"))?
         }
         #[cfg(not(feature = "local-host"))]
@@ -340,9 +356,7 @@ impl ProviderStore {
     ) -> Result<ProviderValidation, MobileError> {
         let secret = Zeroizing::new(secret);
         ensure_outside_runtime()?;
-        let _guard = ROUTE_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let existing = self.read_all()?;
         let prepared = match self.prepare(&route, &secret, &existing) {
             Ok(prepared) => prepared,
@@ -371,16 +385,16 @@ impl ProviderStore {
         let session = |detail: &str| MobileError::Session {
             detail: detail.to_owned(),
         };
-        let clean = clean_route(&route).map_err(|message| MobileError::Session { detail: message })?;
+        let clean =
+            clean_route(&route).map_err(|message| MobileError::Session { detail: message })?;
         if models.len() > MAX_IMPORT_MODELS {
             return Err(session("too many models to import"));
         }
         for model in &models {
-            check_model(model, false).map_err(|message| MobileError::Session { detail: message })?;
+            check_model(model, false)
+                .map_err(|message| MobileError::Session { detail: message })?;
         }
-        let _guard = ROUTE_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let existing = self.read_all()?;
         if existing.iter().any(|(stem, _)| *stem == clean.id) {
             return Err(session("a provider route with this id already exists"));
@@ -388,9 +402,10 @@ impl ProviderStore {
         if existing.len() >= MAX_ROUTES {
             return Err(session("too many provider routes"));
         }
-        let (text, _) = render_route(&clean, false).map_err(|message| MobileError::Session { detail: message })?;
-        let mut table: toml::Table =
-            toml::from_str(&text).map_err(|_| internal("the rendered provider route is invalid"))?;
+        let (text, _) = render_route(&clean, false)
+            .map_err(|message| MobileError::Session { detail: message })?;
+        let mut table: toml::Table = toml::from_str(&text)
+            .map_err(|_| internal("the rendered provider route is invalid"))?;
         let mut list: Vec<String> = Vec::new();
         if !clean.model.is_empty() {
             list.push(clean.model.clone());
@@ -461,7 +476,8 @@ impl ProviderStore {
             if model.is_empty() || list.contains(&model) {
                 continue;
             }
-            check_model(&model, false).map_err(|message| MobileError::Session { detail: message })?;
+            check_model(&model, false)
+                .map_err(|message| MobileError::Session { detail: message })?;
             list.push(model);
         }
         if list.is_empty() {
@@ -470,9 +486,7 @@ impl ProviderStore {
         if list.len() > MAX_IMPORT_MODELS {
             return Err(session("too many models"));
         }
-        let _guard = ROUTE_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         self.load_route(&route_id)?.ok_or_else(unknown_route)?;
         let path = self.route_path(&route_id);
         let text = std::fs::read_to_string(&path)
@@ -532,16 +546,26 @@ impl ProviderStore {
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
         Ok(provider.models.first().and_then(|model| {
             let text = std::fs::read_to_string(self.model_file(&route_id, model)).ok()?;
-            toml::from_str::<toml::Table>(&text).ok()?.get("context_window")?.as_integer().map(|n| n as u64)
+            toml::from_str::<toml::Table>(&text)
+                .ok()?
+                .get("context_window")?
+                .as_integer()
+                .map(|n| n as u64)
         }))
     }
 
     /// Setzt das Kontextfenster für alle Modelle dieses Providers. Es bestimmt, wann der Chat verdichtet wird; ein
     /// unbekanntes Modell gilt sonst nur als 32k groß und wird viel zu früh gekürzt.
-    pub fn set_route_context_window(&self, route_id: String, tokens: u64) -> Result<(), MobileError> {
+    pub fn set_route_context_window(
+        &self,
+        route_id: String,
+        tokens: u64,
+    ) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
         if !(4_096..=2_000_000).contains(&tokens) {
-            return Err(MobileError::Session { detail: "Kontextfenster muss zwischen 4096 und 2000000 Token liegen".into() });
+            return Err(MobileError::Session {
+                detail: "Kontextfenster muss zwischen 4096 und 2000000 Token liegen".into(),
+            });
         }
         let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
@@ -551,9 +575,7 @@ impl ProviderStore {
     /// Removes the route file and its secret, and deselects it when active.
     pub fn delete_route(&self, route_id: String) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
-        let _guard = ROUTE_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?;
         let legacy = route_slot(&route_id);
         if let Some(slot) = provider
@@ -587,7 +609,11 @@ impl ProviderStore {
         validated_chat_route(&self.home, &selection).map(|_| ())
     }
 
-    pub fn set_chat_model(&self, session_id: String, selection: Option<String>) -> Result<(), MobileError> {
+    pub fn set_chat_model(
+        &self,
+        session_id: String,
+        selection: Option<String>,
+    ) -> Result<(), MobileError> {
         if let Some(selection) = selection.as_deref() {
             validated_chat_route(&self.home, selection)?;
         }
@@ -600,7 +626,11 @@ impl ProviderStore {
         crate::uia::chat_direct_vision(&self.home, &session_id)
     }
 
-    pub fn set_chat_direct_vision(&self, session_id: String, direct: bool) -> Result<(), MobileError> {
+    pub fn set_chat_direct_vision(
+        &self,
+        session_id: String,
+        direct: bool,
+    ) -> Result<(), MobileError> {
         crate::uia::set_chat_direct_vision(&self.home, &session_id, direct)
     }
 
@@ -608,16 +638,16 @@ impl ProviderStore {
     pub fn activate_route(&self, route_id: String, model: String) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
         check_model(&model, false).map_err(|message| MobileError::Session { detail: message })?;
-        let _guard = ROUTE_WRITES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
         let path = self.route_path(&route_id);
         if provider.models.first() == Some(&model) {
             return self.home.set_active_route(&route_id, &model);
         }
         if !provider.models.contains(&model) && provider.models.len() >= MAX_IMPORT_MODELS {
-            return Err(MobileError::Session { detail: "too many models".to_owned() });
+            return Err(MobileError::Session {
+                detail: "too many models".to_owned(),
+            });
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|_| internal("could not read the provider route file"))?;
@@ -625,7 +655,8 @@ impl ProviderStore {
             .map_err(|_| internal("the provider route file is not valid TOML"))?;
         let models = std::iter::once(model.clone())
             .chain(provider.models.into_iter().filter(|id| id != &model))
-            .map(toml::Value::String).collect();
+            .map(toml::Value::String)
+            .collect();
         table.insert("models".to_owned(), toml::Value::Array(models));
         let rendered = toml::to_string(&table)
             .map_err(|_| internal("could not render the provider route file"))?;
@@ -1051,13 +1082,19 @@ fn render_route(clean: &CleanRoute, with_auth: bool) -> Result<(String, Provider
         && harw_provider_http::is_azure_foundry_chat(&clean.id, &clean.base_url)
     {
         for model in harw_provider_http::azure_foundry_vision_deployments() {
-            if !models.iter().any(|existing| existing.eq_ignore_ascii_case(model)) {
+            if !models
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(model))
+            {
                 models.push(model.to_owned());
             }
         }
     }
-    table.insert("models".to_owned(), toml::Value::try_from(models)
-        .map_err(|_| "could not render the provider model list".to_owned())?);
+    table.insert(
+        "models".to_owned(),
+        toml::Value::try_from(models)
+            .map_err(|_| "could not render the provider model list".to_owned())?,
+    );
     let text =
         toml::to_string(&table).map_err(|_| "could not render the provider route".to_owned())?;
     let provider = toml::from_str::<ProviderToml>(&text)
@@ -1067,19 +1104,30 @@ fn render_route(clean: &CleanRoute, with_auth: bool) -> Result<(String, Provider
 
 /// Resolve an explicit selection only from the app's saved catalog or complete
 /// GGUF store. Split once: provider model IDs may themselves contain slashes.
-pub(crate) fn validated_chat_route(home: &AppHome, selection: &str) -> Result<(String, String), MobileError> {
-    let invalid = |detail: &str| MobileError::Session { detail: detail.to_owned() };
-    let (route, model) = selection.split_once('/').ok_or_else(|| invalid("Ungültige Modellzuordnung."))?;
+pub(crate) fn validated_chat_route(
+    home: &AppHome,
+    selection: &str,
+) -> Result<(String, String), MobileError> {
+    let invalid = |detail: &str| MobileError::Session {
+        detail: detail.to_owned(),
+    };
+    let (route, model) = selection
+        .split_once('/')
+        .ok_or_else(|| invalid("Ungültige Modellzuordnung."))?;
     check_id(route).map_err(|_| invalid("Ungültiger Provider."))?;
     check_model(model, false).map_err(|message| MobileError::Session { detail: message })?;
     if route == LOCAL_ROUTE_ID {
-        let dir = home.local_models_dir().ok_or_else(|| invalid("Der lokale Modellordner fehlt."))?;
+        let dir = home
+            .local_models_dir()
+            .ok_or_else(|| invalid("Der lokale Modellordner fehlt."))?;
         crate::models::model_path(dir, model.to_owned())?;
     } else {
         let path = home.providers_dir().join(format!("{route}.toml"));
         let provider = read_route_file(&path, route).ok_or_else(unknown_route)?;
         if !provider.models.iter().any(|id| id == model) {
-            return Err(invalid("Dieses Modell ist nicht mehr beim Provider gespeichert."));
+            return Err(invalid(
+                "Dieses Modell ist nicht mehr beim Provider gespeichert.",
+            ));
         }
     }
     Ok((route.to_owned(), model.to_owned()))
@@ -1258,7 +1306,9 @@ pub(crate) fn build_model_provider_for_route(
     selection: &(String, String),
 ) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
     if selection.1.is_empty() {
-        return Err(MobileError::Session { detail: "no active model".into() });
+        return Err(MobileError::Session {
+            detail: "no active model".into(),
+        });
     }
     let layers = harw_home::config_layers_report_at(home.home(), home.workspace())
         .map_err(|e| MobileError::Internal {
@@ -1335,14 +1385,23 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
             "http://api.x.ai/v1",
         ] {
             assert!(!is_direct_xai(api, url));
-            assert!(!provider_is_direct_xai(ProviderKind::OpenAiCompatible, url.to_owned()));
+            assert!(!provider_is_direct_xai(
+                ProviderKind::OpenAiCompatible,
+                url.to_owned()
+            ));
         }
         assert!(!is_direct_xai(api, "https://api.x.ai.invalid/v1"));
         assert!(!is_direct_xai(api, "https://example.invalid/v1"));
     }
     assert!(!is_direct_xai("anthropic-messages", "https://api.x.ai/v1"));
-    assert!(!provider_is_direct_xai(ProviderKind::Anthropic, "https://api.x.ai/v1".into()));
-    assert!(provider_is_direct_xai(ProviderKind::OpenAi, "https://API.X.AI:443/V1/".into()));
+    assert!(!provider_is_direct_xai(
+        ProviderKind::Anthropic,
+        "https://api.x.ai/v1".into()
+    ));
+    assert!(provider_is_direct_xai(
+        ProviderKind::OpenAi,
+        "https://API.X.AI:443/V1/".into()
+    ));
 }
 
 /// Replace only the value of the top-level setting. Aliases, transport
@@ -1392,7 +1451,13 @@ impl ProviderStore {
     fn model_file(&self, route_id: &str, model: &str) -> std::path::PathBuf {
         let safe: String = format!("{route_id}--{model}")
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.home.home().join("models").join(format!("{safe}.toml"))
     }
@@ -1452,10 +1517,13 @@ impl ProviderStore {
                 && harw_provider_http::azure_foundry_vision_deployments()
                     .any(|id| model.eq_ignore_ascii_case(id))
             {
-                table.insert("input_types".into(), toml::Value::Array(vec![
-                    toml::Value::String("text".into()),
-                    toml::Value::String("image".into()),
-                ]));
+                table.insert(
+                    "input_types".into(),
+                    toml::Value::Array(vec![
+                        toml::Value::String("text".into()),
+                        toml::Value::String("image".into()),
+                    ]),
+                );
             }
             let rendered =
                 toml::to_string(&table).map_err(|_| internal("could not render the model file"))?;
@@ -2061,11 +2129,20 @@ requests_per_minute = 3
             route("main", ProviderKind::OpenAi, "", "gpt-x"),
             b"sk-test".to_vec(),
         )?;
-        store.set_route_models("main".to_owned(), vec!["gpt-x".to_owned(), "vision-x".to_owned()])?;
+        store.set_route_models(
+            "main".to_owned(),
+            vec!["gpt-x".to_owned(), "vision-x".to_owned()],
+        )?;
         store.activate_route("main".to_owned(), "gpt-y".to_owned())?;
-        assert_eq!(store.route_models("main".to_owned())?, ["gpt-y", "gpt-x", "vision-x"]);
+        assert_eq!(
+            store.route_models("main".to_owned())?,
+            ["gpt-y", "gpt-x", "vision-x"]
+        );
         store.save_route(route("main", ProviderKind::OpenAi, "", "gpt-x"), Vec::new())?;
-        assert_eq!(store.route_models("main".to_owned())?, ["gpt-x", "gpt-y", "vision-x"]);
+        assert_eq!(
+            store.route_models("main".to_owned())?,
+            ["gpt-x", "gpt-y", "vision-x"]
+        );
         assert!(
             store
                 .routes()?

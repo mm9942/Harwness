@@ -2,7 +2,8 @@ use harw_protocol::session_wire::{
     CatalogLive, CatalogModel as WireCatalogModel, CatalogProvider, CatalogResult, CatalogRole,
     CommandEffect, CommandEntry, CommandHint, CommandOrigin, CommandsListResult, ConfigEntry,
     HolderInfo, HolderKind, HostedState, LastOrigin, ProjectSummary, ProviderAuthKind,
-    ReadOnlyReason, RowOrigin, SecretPutResult, SessionRow, SessionRowPurpose, ShareInfo, ShareMode,
+    ReadOnlyReason, RowOrigin, SecretPutResult, SessionRow, SessionRowPurpose, ShareInfo,
+    ShareMode,
 };
 use harw_protocol::{Cursor, PortError};
 use harw_types::PermissionTier;
@@ -312,9 +313,16 @@ impl From<&harw_types::RequestDiagnostics> for MobileRequestDiagnostics {
             reasoning_tokens: observed.and_then(|usage| usage.reasoning_tokens),
             cache_separate: observed.is_some_and(|usage| usage.cache_separate),
             residual_tokens: diagnostics.residual_tokens().map(|value| {
-                if value > 0 { format!("+{value}") } else { value.to_string() }
+                if value > 0 {
+                    format!("+{value}")
+                } else {
+                    value.to_string()
+                }
             }),
-            inspector: diagnostics.inspector.as_deref().and_then(MobileRequestInspector::project),
+            inspector: diagnostics
+                .inspector
+                .as_deref()
+                .and_then(MobileRequestInspector::project),
         }
     }
 }
@@ -800,7 +808,9 @@ impl From<SessionRow> for MobileSessionRow {
                 SessionRowPurpose::Dream => MobileSessionPurpose::Dream,
                 SessionRowPurpose::Diary => MobileSessionPurpose::Diary,
                 SessionRowPurpose::Ledger => MobileSessionPurpose::Ledger,
-                SessionRowPurpose::MemoryReconciliation => MobileSessionPurpose::MemoryReconciliation,
+                SessionRowPurpose::MemoryReconciliation => {
+                    MobileSessionPurpose::MemoryReconciliation
+                }
                 SessionRowPurpose::AutomaticWorkbench => MobileSessionPurpose::AutomaticWorkbench,
                 SessionRowPurpose::Unknown => MobileSessionPurpose::Unknown,
             },

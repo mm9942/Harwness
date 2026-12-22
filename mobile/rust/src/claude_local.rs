@@ -212,10 +212,7 @@ impl ClaudeLocal {
             Self::render_route(&slot)?
         };
         self.secrets
-            .store(
-                &slot,
-                Zeroizing::new(token.as_bytes().to_vec()),
-            )
+            .store(&slot, Zeroizing::new(token.as_bytes().to_vec()))
             .map_err(|e| internal(e.diagnostic()))?;
         if let Err(error) = write_private_atomic(&self.route_file(), text.as_bytes()) {
             let _ = self.secrets.remove(&slot);

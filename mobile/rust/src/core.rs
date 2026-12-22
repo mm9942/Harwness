@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::backend::{Backend, BackendKind};
-use crate::diagnostics::{BaseLevel, DiagnosticLog, DiagnosticSnapshot, Domain, Level, OnionFailureStage, StreamSignal};
+use crate::diagnostics::{
+    BaseLevel, DiagnosticLog, DiagnosticSnapshot, Domain, Level, OnionFailureStage, StreamSignal,
+};
 use crate::identity::{ValidatedProfile, restore_identity};
 use crate::listener::{CoreListener, Notifier};
 use crate::local::{LOCAL_HOST_UNAVAILABLE, open_local};
@@ -38,29 +40,29 @@ use crate::{
 };
 
 pub(crate) mod archive;
-pub(crate) mod media_preview;
-pub(crate) mod cloud_library;
-pub(crate) mod cloud_files;
-#[cfg(feature = "onion")]
-pub(crate) mod operator_command;
-#[cfg(feature = "onion")]
-pub(crate) mod remote_terminal;
-pub(crate) mod chat_files;
-pub(crate) mod manual_cloud_work;
-pub(crate) mod route;
-mod owner_status;
-pub(crate) mod personal_uia;
-#[cfg(feature = "onion")]
-pub(crate) mod endpoint;
-#[cfg(feature = "onion")]
-pub(crate) mod workspace;
-pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
-pub(crate) mod uia_model;
-pub(crate) mod local_assistant_sessions;
+pub(crate) mod chat_files;
+pub(crate) mod cloud_assistant;
+pub(crate) mod cloud_files;
+pub(crate) mod cloud_library;
 pub(crate) mod dod_link;
 #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
 pub(crate) mod dod_overview;
+#[cfg(feature = "onion")]
+pub(crate) mod endpoint;
+pub(crate) mod local_assistant_sessions;
+pub(crate) mod manual_cloud_work;
+pub(crate) mod media_preview;
+#[cfg(feature = "onion")]
+pub(crate) mod operator_command;
+mod owner_status;
+pub(crate) mod personal_uia;
+#[cfg(feature = "onion")]
+pub(crate) mod remote_terminal;
+pub(crate) mod route;
+pub(crate) mod uia_model;
+#[cfg(feature = "onion")]
+pub(crate) mod workspace;
 
 use route::{Dialer, available_routes, route_label, route_plan};
 
@@ -267,13 +269,18 @@ impl CoreState {
             return RoutePreference::Onion;
         }
 
-        self.route_consent.as_ref()
+        self.route_consent
+            .as_ref()
             .filter(|(approved, _)| approved.same_route_authority(profile))
             .map_or(RoutePreference::Onion, |(_, preference)| *preference)
     }
 
     fn active_preference(&self) -> RoutePreference {
-        self.profile.as_ref().map_or(RoutePreference::Onion, |profile| self.preference_for(profile))
+        self.profile
+            .as_ref()
+            .map_or(RoutePreference::Onion, |profile| {
+                self.preference_for(profile)
+            })
     }
 
     fn active(&self) -> Result<Arc<Link>, MobileError> {
@@ -383,7 +390,15 @@ impl Link {
         &self,
         request: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, MobileError> {
-        match self.request_with_policy(REQUEST_TIMEOUT, request, false, Some(unconfirmed_approval())).await {
+        match self
+            .request_with_policy(
+                REQUEST_TIMEOUT,
+                request,
+                false,
+                Some(unconfirmed_approval()),
+            )
+            .await
+        {
             Err(MobileError::Revoked) if !self.stop.is_cancelled() => Err(MobileError::Denied {
                 detail: "The host revoked access to this approval.".into(),
             }),
@@ -405,7 +420,8 @@ impl Link {
         &self,
         request: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, MobileError> {
-        self.domain_request_with_timeout(REQUEST_TIMEOUT, request).await
+        self.domain_request_with_timeout(REQUEST_TIMEOUT, request)
+            .await
     }
 
     /// SessionQuery, Attachments, Library and Job domains have independently
@@ -441,7 +457,8 @@ impl Link {
         timeout: Duration,
         request: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, MobileError> {
-        self.request_with_revocation_policy(timeout, request, true).await
+        self.request_with_revocation_policy(timeout, request, true)
+            .await
     }
 
     async fn request_with_revocation_policy<T>(
@@ -450,7 +467,8 @@ impl Link {
         request: impl Future<Output = Result<T, PortError>>,
         revoke_link: bool,
     ) -> Result<T, MobileError> {
-        self.request_with_policy(timeout, request, revoke_link, None).await
+        self.request_with_policy(timeout, request, revoke_link, None)
+            .await
     }
 
     async fn request_with_policy<T>(
@@ -698,7 +716,9 @@ impl MobileCore {
     /// Set policy for one exact profile (server key, node and locators). Direct
     /// modes require explicit caller consent; profiles cannot confer it.
     pub fn set_profile_route_preference(
-        &self, profile: ServerProfile, preference: RoutePreference,
+        &self,
+        profile: ServerProfile,
+        preference: RoutePreference,
     ) -> Result<(), MobileError> {
         let profile = ValidatedProfile::new(profile)?;
         if preference != RoutePreference::Onion {
@@ -738,7 +758,9 @@ impl MobileCore {
         ConnectionStatus {
             phase,
             node_id: profile.map(|profile| profile.server_node_id.clone()),
-            endpoint: profile.and_then(|profile| (!profile.endpoint.is_empty()).then(|| profile.endpoint.clone())),
+            endpoint: profile.and_then(|profile| {
+                (!profile.endpoint.is_empty()).then(|| profile.endpoint.clone())
+            }),
             label: profile.map(|profile| profile.label.clone()),
             detail: state.detail.clone(),
             can_create: active_caps.is_some_and(|caps| caps.steer),
@@ -755,7 +777,9 @@ impl MobileCore {
             attempt: state.attempt,
             next_retry_at_ms: state.next_retry_at_ms,
             overview_link: active.as_ref().map(|link| link.overview_id.clone()),
-            dod_link_generation: active.as_ref().and_then(|link| link.dod.as_ref().map(|dod| dod.generation())),
+            dod_link_generation: active
+                .as_ref()
+                .and_then(|link| link.dod.as_ref().map(|dod| dod.generation())),
         }
     }
 
@@ -842,18 +866,35 @@ impl MobileCore {
         include_system: bool,
     ) -> Result<MobileSessionPage, MobileError> {
         if include_system && (project_key.is_some() || include_dreams) {
-            return Err(MobileError::Denied { detail: "Invalid System session page scope".into() });
+            return Err(MobileError::Denied {
+                detail: "Invalid System session page scope".into(),
+            });
         }
         let link = self.shared.state().active()?;
         let shared = Arc::clone(&self.shared);
         self.run(async move {
-            if include_system && (!link_supports_projects(&link)
-                || !link.backend.features().iter().any(|name| name == features::SESSION_SYSTEM_ROWS_V1))
+            if include_system
+                && (!link_supports_projects(&link)
+                    || !link
+                        .backend
+                        .features()
+                        .iter()
+                        .any(|name| name == features::SESSION_SYSTEM_ROWS_V1))
             {
-                return Err(MobileError::Denied { detail: "System session metadata is not supported".into() });
+                return Err(MobileError::Denied {
+                    detail: "System session metadata is not supported".into(),
+                });
             }
-            if include_dreams && !link.backend.features().iter().any(|name| name == features::SESSION_DREAM_ROWS_V1) {
-                return Err(MobileError::Denied { detail: "Dream session metadata is not supported".into() });
+            if include_dreams
+                && !link
+                    .backend
+                    .features()
+                    .iter()
+                    .any(|name| name == features::SESSION_DREAM_ROWS_V1)
+            {
+                return Err(MobileError::Denied {
+                    detail: "Dream session metadata is not supported".into(),
+                });
             }
             if !link_supports_projects(&link) {
                 let steer = link.backend.granted().steer;
@@ -1150,27 +1191,41 @@ impl MobileCore {
         };
         if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&displayed.len()) {
             return Err(MobileError::Denied {
-                detail: "The entire displayed prefix exceeds the fork limit; nothing was copied".into(),
+                detail: "The entire displayed prefix exceeds the fork limit; nothing was copied"
+                    .into(),
             });
         }
         let link = {
             let state = self.shared.state();
             let link = state.active()?;
             if !link.backend.granted().steer {
-                return Err(MobileError::Denied { detail: "This device cannot create sessions".into() });
+                return Err(MobileError::Denied {
+                    detail: "This device cannot create sessions".into(),
+                });
             }
             let attachment = state.session(&source)?;
             attachment.require_live()?;
             let actual = attachment.snapshot(&source, true);
             if actual.running_turn_id.is_some()
-                || actual.head.is_none_or(|at| (at.generation, at.durable) != (head.generation, head.durable))
-            { return Err(stale()); }
+                || actual
+                    .head
+                    .is_none_or(|at| (at.generation, at.durable) != (head.generation, head.durable))
+            {
+                return Err(stale());
+            }
             let mut current = actual.transcript.iter();
             for row in &displayed {
-                let exact = current.find(|candidate| candidate.id == row.id).ok_or_else(stale)?;
-                if exact.kind != row.kind || exact.text != row.text || exact.images != row.images || exact.files != row.files
+                let exact = current
+                    .find(|candidate| candidate.id == row.id)
+                    .ok_or_else(stale)?;
+                if exact.kind != row.kind
+                    || exact.text != row.text
+                    || exact.images != row.images
+                    || exact.files != row.files
                     || row.id.starts_with("mobile-")
-                { return Err(stale()); }
+                {
+                    return Err(stale());
+                }
             }
             link
         };
@@ -1178,14 +1233,24 @@ impl MobileCore {
         let end = rows.last().ok_or_else(stale)?.item_id.clone();
         let shared = Arc::clone(&self.shared);
         self.run(async move {
-            if !shared.state().same_link(&link) { return Err(MobileError::Disconnected); }
-            let created = link.request(link.backend.port().create(CreateParams {
-                workspace: None, title: None,
-                fork_from: Some(ForkFrom {
-                    session_id: source.clone(), before_item: end,
-                    displayed: Some(DisplayedForkV1 { head, rows, durable_receipt: true }),
-                }),
-            })).await?;
+            if !shared.state().same_link(&link) {
+                return Err(MobileError::Disconnected);
+            }
+            let created = link
+                .request(link.backend.port().create(CreateParams {
+                    workspace: None,
+                    title: None,
+                    fork_from: Some(ForkFrom {
+                        session_id: source.clone(),
+                        before_item: end,
+                        displayed: Some(DisplayedForkV1 {
+                            head,
+                            rows,
+                            durable_receipt: true,
+                        }),
+                    }),
+                }))
+                .await?;
             if created.session_id == source || !shared.state().same_link(&link) {
                 return Err(MobileError::Disconnected);
             }
@@ -1219,7 +1284,11 @@ impl MobileCore {
                     "This connection already has 32 open sessions",
                 ));
             }
-            let exact_stop = link.backend.features().iter().any(|f| f == features::EXACT_TURN_INTERRUPT_V1);
+            let exact_stop = link
+                .backend
+                .features()
+                .iter()
+                .any(|f| f == features::EXACT_TURN_INTERRUPT_V1);
             let session = state.sessions.entry(id.clone()).or_default();
             if session.worker.is_none() {
                 start_attachment(&shared, session, id.clone(), link);
@@ -1237,7 +1306,10 @@ impl MobileCore {
         let link = state.active().ok();
         let mut snapshot = state.session(&id)?.snapshot(&id, link.is_some());
         snapshot.can_interrupt &= link.is_some_and(|link| {
-            link.backend.features().iter().any(|f| f == features::EXACT_TURN_INTERRUPT_V1)
+            link.backend
+                .features()
+                .iter()
+                .any(|f| f == features::EXACT_TURN_INTERRUPT_V1)
         });
         Ok(snapshot)
     }
@@ -1291,7 +1363,9 @@ impl MobileCore {
     }
 
     /// Returns only a loaded local GGUF candidate with an exact revision.
-    pub fn session_title_local_choices(&self) -> Result<Vec<crate::SessionTitleLocalChoice>, MobileError> {
+    pub fn session_title_local_choices(
+        &self,
+    ) -> Result<Vec<crate::SessionTitleLocalChoice>, MobileError> {
         #[cfg(feature = "local-host")]
         {
             let link = self.shared.state().active()?;
@@ -1311,15 +1385,19 @@ impl MobileCore {
         #[cfg(feature = "local-host")]
         {
             let link = self.shared.state().active()?;
-            let model = link.backend.hybrid_model.clone().ok_or_else(|| {
-                session_error("Kein lokales Titelmodell geladen.")
-            })?;
+            let model = link
+                .backend
+                .hybrid_model
+                .clone()
+                .ok_or_else(|| session_error("Kein lokales Titelmodell geladen."))?;
             crate::session_title::generate_local(model, link.stop.clone(), choice, turns).await
         }
         #[cfg(not(feature = "local-host"))]
         {
             let _ = (choice, turns);
-            Err(session_error("Lokale Titelerstellung ist in diesem Build nicht verfügbar."))
+            Err(session_error(
+                "Lokale Titelerstellung ist in diesem Build nicht verfügbar.",
+            ))
         }
     }
 
@@ -1418,7 +1496,10 @@ impl MobileCore {
                 .clone()
                 .ok_or_else(crate::image_edit_mobile::unavailable)?;
             let stop = link.stop.clone();
-            let runtime = self.runtime.as_ref().ok_or_else(|| internal("Runtime stopped"))?;
+            let runtime = self
+                .runtime
+                .as_ref()
+                .ok_or_else(|| internal("Runtime stopped"))?;
             let work = runtime.spawn(async move {
                 tokio::select! {
                     biased;
@@ -1615,9 +1696,18 @@ impl MobileCore {
         }
         let id = parse_session_id(session_id)?;
         if rewind_before.is_some() && !images.is_empty() {
-            return Err(session_error("Exact edit reuses the original stored images"));
+            return Err(session_error(
+                "Exact edit reuses the original stored images",
+            ));
         }
-        validate_submission(if rewind_before.is_some() && text.is_empty() { "retry" } else { &text }, &client_message_id)?;
+        validate_submission(
+            if rewind_before.is_some() && text.is_empty() {
+                "retry"
+            } else {
+                &text
+            },
+            &client_message_id,
+        )?;
         let images = validate_images(images)?;
         if !images.is_empty() && !self.supports_images() {
             return Err(MobileError::Denied {
@@ -1652,14 +1742,20 @@ impl MobileCore {
     /// Whether the current authority negotiated exact durable prompt rewrite.
     pub fn supports_exact_rewind(&self) -> bool {
         self.shared.state().active().is_ok_and(|link| {
-            link.backend.features().iter().any(|f| f == features::EXACT_REWIND_V1)
+            link.backend
+                .features()
+                .iter()
+                .any(|f| f == features::EXACT_REWIND_V1)
         })
     }
 
     /// Whether this exact link can return a matching historical rewrite receipt.
     pub fn supports_exact_rewrite_receipts(&self) -> bool {
         self.shared.state().active().is_ok_and(|link| {
-            link.backend.features().iter().any(|f| f == features::EXACT_REWIND_RECEIPT_V1)
+            link.backend
+                .features()
+                .iter()
+                .any(|f| f == features::EXACT_REWIND_RECEIPT_V1)
         })
     }
 
@@ -1729,7 +1825,12 @@ impl MobileCore {
         let link = {
             let state = self.shared.state();
             let link = state.active()?;
-            if !link.backend.features().iter().any(|f| f == features::EXACT_TURN_INTERRUPT_V1) {
+            if !link
+                .backend
+                .features()
+                .iter()
+                .any(|f| f == features::EXACT_TURN_INTERRUPT_V1)
+            {
                 return Err(MobileError::Denied {
                     detail: "This host does not support stopping an exact turn".into(),
                 });
@@ -1795,7 +1896,9 @@ impl MobileCore {
         approval_visit: String,
     ) -> Result<Arc<MobileApprovalAuthorization>, MobileError> {
         if reply.as_ref().is_some_and(|text| text.len() > 32 * 1024) {
-            return Err(MobileError::Denied { detail: "The response is too long.".into() });
+            return Err(MobileError::Denied {
+                detail: "The response is too long.".into(),
+            });
         }
         let session_id = parse_session_id(session_id)?;
         let approval_id = parse_approval_id(approval_id)?;
@@ -1830,11 +1933,18 @@ impl MobileCore {
         &self,
         authorization: Arc<MobileApprovalAuthorization>,
     ) -> Result<ApprovalReceipt, MobileError> {
-        let pending = authorization.pending.lock()
+        let pending = authorization
+            .pending
+            .lock()
             .map_err(|_| internal("Approval authorization unavailable"))?
-            .take().ok_or_else(|| session_error("Select the approval again before responding"))?;
+            .take()
+            .ok_or_else(|| session_error("Select the approval again before responding"))?;
         self.respond_to_approval(
-            pending.session_id, pending.approval_id, pending.decision, pending.reply, Some(pending.source),
+            pending.session_id,
+            pending.approval_id,
+            pending.decision,
+            pending.reply,
+            Some(pending.source),
         )
     }
 
@@ -2006,7 +2116,9 @@ impl MobileCore {
                 let link = state.active()?;
                 let session = state.session(&id)?;
                 let visit = session.approval_visit().clone();
-                let request = session.approval_request(&approval).ok_or_else(approval_unavailable)?;
+                let request = session
+                    .approval_request(&approval)
+                    .ok_or_else(approval_unavailable)?;
                 let request_identity = ApprovalRequestIdentity::from_request(request)
                     .ok_or_else(approval_unavailable)?;
                 if pinned.as_ref().is_some_and(|source| {
@@ -2014,12 +2126,18 @@ impl MobileCore {
                         || !Weak::ptr_eq(&source.link, &Arc::downgrade(&link))
                         || !Arc::ptr_eq(&source.visit, &visit)
                         || request_identity != source.request
-                }) || (pinned.is_none() && request.kind.question_arguments().is_some()) {
+                }) || (pinned.is_none() && request.kind.question_arguments().is_some())
+                {
                     return Err(MobileError::Denied {
-                        detail: "Select the approval on its current attachment before responding.".into(),
+                        detail: "Select the approval on its current attachment before responding."
+                            .into(),
                     });
                 }
-                let attempt = state.session_mut(&id)?.begin_decision(&approval, decision, reason.is_some())?;
+                let attempt = state.session_mut(&id)?.begin_decision(
+                    &approval,
+                    decision,
+                    reason.is_some(),
+                )?;
                 shared.notifier.session(id.as_str());
                 (link, visit, request_identity, attempt, state.profile_epoch)
             };
@@ -2036,15 +2154,21 @@ impl MobileCore {
                 let mut state = shared.state();
                 let same_visit = state.same_link(&link);
                 if state.profile_epoch == profile_epoch
-                    && state.active().is_ok_and(|active| active.backend.host_epoch() == link.backend.host_epoch())
+                    && state.active().is_ok_and(|active| {
+                        active.backend.host_epoch() == link.backend.host_epoch()
+                    })
                     && let Ok(session) = state.session_mut(&id)
                 {
                     let same_visit = same_visit && Arc::ptr_eq(&visit, session.approval_visit());
                     if same_visit {
                         session.release_decision(&approval, &attempt);
                     }
-                    let terminal = matches!(&result, Ok(RespondResult::Resolved
-                        | RespondResult::AlreadyResolved { .. } | RespondResult::Expired));
+                    let terminal = matches!(
+                        &result,
+                        Ok(RespondResult::Resolved
+                            | RespondResult::AlreadyResolved { .. }
+                            | RespondResult::Expired)
+                    );
                     let ambiguous = matches!(&result, Err(MobileError::Ambiguous { .. }));
                     if terminal {
                         session.reconcile_confirmed_approval(&id, request_identity);
@@ -2058,7 +2182,9 @@ impl MobileCore {
             }
             let (outcome, detail) = match result? {
                 RespondResult::Resolved => (ApprovalOutcome::Resolved, None),
-                RespondResult::AlreadyResolved { by } => (ApprovalOutcome::AlreadyResolved, Some(by)),
+                RespondResult::AlreadyResolved { by } => {
+                    (ApprovalOutcome::AlreadyResolved, Some(by))
+                }
                 RespondResult::Expired => (ApprovalOutcome::Expired, None),
                 RespondResult::Denied { reason } => (ApprovalOutcome::Denied, Some(reason)),
             };
@@ -2070,7 +2196,10 @@ impl MobileCore {
         let mut state = self.shared.state();
         let prior = state.active_preference();
         let replacing_profile = consent.as_ref().is_some_and(|(selection, _)| {
-            state.profile.as_ref().is_some_and(|active| !active.same_route_authority(selection))
+            state
+                .profile
+                .as_ref()
+                .is_some_and(|active| !active.same_route_authority(selection))
         });
         state.route_consent = consent;
         state.route_policy_epoch = state.route_policy_epoch.wrapping_add(1);
@@ -2078,7 +2207,8 @@ impl MobileCore {
         if state.run.is_none() || replacing_profile || state.active_preference() != prior {
             self.shared.dialer.retire_managed_network();
         }
-        if state.profile.is_some() && (state.run.is_some() || state.retryable_failure)
+        if state.profile.is_some()
+            && (state.run.is_some() || state.retryable_failure)
             && (replacing_profile || state.active_preference() != prior)
         {
             // Invalidate cached fallback plans and independent control requests
@@ -2121,7 +2251,9 @@ impl MobileCore {
                 })?;
             let route = state.route.ok_or(MobileError::Disconnected)?;
             if !route_plan(state.preference_for(&selected), &selected)?.contains(&route) {
-                return Err(MobileError::Denied { detail: "Gateway route is no longer authorized".into() });
+                return Err(MobileError::Denied {
+                    detail: "Gateway route is no longer authorized".into(),
+                });
             }
             (link.stop.clone(), route, selected)
         };
@@ -2137,7 +2269,9 @@ impl MobileCore {
     }
 
     fn start_connection(
-        &self, profile: Option<ValidatedProfile>, automatic_route_epoch: Option<u64>,
+        &self,
+        profile: Option<ValidatedProfile>,
+        automatic_route_epoch: Option<u64>,
     ) -> Result<(), MobileError> {
         let shared = Arc::clone(&self.shared);
         let local = self.local.clone();
@@ -2151,7 +2285,8 @@ impl MobileCore {
                     shared.notifier.sessions();
                 }
                 if automatic_route_epoch.is_some_and(|epoch| {
-                    epoch != state.route_policy_epoch || state.phase != ConnectionPhase::Failed
+                    epoch != state.route_policy_epoch
+                        || state.phase != ConnectionPhase::Failed
                         || !state.retryable_failure
                 }) {
                     return Ok(());
@@ -2175,11 +2310,17 @@ impl MobileCore {
                     .profile
                     .as_ref()
                     .is_some_and(|old| old.same_route_authority(&profile));
-                if same_profile && !explicit_reconnect && state.active().is_ok()
+                if same_profile
+                    && !explicit_reconnect
+                    && state.active().is_ok()
                     && state.route.is_some_and(|route| routes.contains(&route))
                 {
                     #[cfg(feature = "onion")]
-                    if state.profile.as_ref().is_none_or(|old| old.profile != profile.profile) {
+                    if state
+                        .profile
+                        .as_ref()
+                        .is_none_or(|old| old.profile != profile.profile)
+                    {
                         state.owner_status_scope.cancel();
                         state.owner_status_scope = CancellationToken::new();
                     }
@@ -2272,7 +2413,11 @@ impl MobileCore {
         }
         self.run(async move {
             let request = call(link.backend.port());
-            if isolated { link.domain_request(request).await } else { link.request(request).await }
+            if isolated {
+                link.domain_request(request).await
+            } else {
+                link.request(request).await
+            }
         })
     }
 
@@ -2376,10 +2521,18 @@ async fn drive_connection(
         options.requested_caps = Some(ClientCaps::ALL);
         options.features = requested_features();
         options = options.with_uia_models_stepup();
-        options.features.push(features::CLOUD_ASSISTANT_V1.to_owned());
-        options.features.push(features::CLOUD_ASSISTANT_RECALL_V1.to_owned());
-        options.features.push(features::CLOUD_ASSISTANT_MODELS_V1.to_owned());
-        options.features.push(features::CLOUD_ASSISTANT_SHARED_V1.to_owned());
+        options
+            .features
+            .push(features::CLOUD_ASSISTANT_V1.to_owned());
+        options
+            .features
+            .push(features::CLOUD_ASSISTANT_RECALL_V1.to_owned());
+        options
+            .features
+            .push(features::CLOUD_ASSISTANT_MODELS_V1.to_owned());
+        options
+            .features
+            .push(features::CLOUD_ASSISTANT_SHARED_V1.to_owned());
         let plan = {
             let preference = shared.state().preference_for(&profile);
             shared.dialer.session_routes(preference, &profile, &local)
@@ -2440,7 +2593,10 @@ async fn drive_connection(
                 Some(Err(error)) => {
                     let disposition = dial_failure(&error);
                     if let Some(diagnostic) = &mut onion {
-                        diagnostic.failed(onion_failure_stage(&error), disposition == DialFailure::Retry);
+                        diagnostic.failed(
+                            onion_failure_stage(&error),
+                            disposition == DialFailure::Retry,
+                        );
                     }
                     let stop = disposition == DialFailure::Final;
                     failures.push((route, error));
@@ -2830,10 +2986,15 @@ fn requested_features() -> Vec<String> {
 }
 
 fn validate_existing_project_key(key: &str) -> Result<(), MobileError> {
-    if key.is_empty() || key.len() > 128
-        || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(MobileError::Denied { detail: "Invalid existing project identifier".into() });
+        return Err(MobileError::Denied {
+            detail: "Invalid existing project identifier".into(),
+        });
     }
     Ok(())
 }
@@ -2959,7 +3120,11 @@ fn start_attachment(
         refresh.clone(),
         from,
     ));
-    session.worker = Some(SessionWorker { stop, task, refresh });
+    session.worker = Some(SessionWorker {
+        stop,
+        task,
+        refresh,
+    });
 }
 
 #[derive(Default)]
@@ -3013,7 +3178,10 @@ async fn drive_attachment(
         drop(permit);
         if ack.session.session_id != id || ack.host_epoch != link.backend.host_epoch() {
             end_attachment(
-                &shared, &id, &link, worker,
+                &shared,
+                &id,
+                &link,
+                worker,
                 "The attachment belongs to a different session source",
             );
             return;
@@ -3049,22 +3217,30 @@ async fn drive_attachment(
             let envelope = match frame {
                 Ok(Some(envelope)) => envelope,
                 Err(PortError::Transport(_)) if link.backend.peer_revoked() => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Revoked); }
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::Revoked);
+                    }
                     link.fail(LinkIssue::revoked());
                     return;
                 }
                 Err(PortError::Transport(detail)) => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::ConnectionError); }
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::ConnectionError);
+                    }
                     link.fail(LinkIssue::transport(detail));
                     return;
                 }
                 Err(PortError::Revoked) => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Revoked); }
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::Revoked);
+                    }
                     link.fail(LinkIssue::revoked());
                     return;
                 }
                 Err(PortError::Protocol(detail)) => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::ProtocolError); }
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::ProtocolError);
+                    }
                     link.fail(LinkIssue::protocol(detail));
                     return;
                 }
@@ -3073,7 +3249,9 @@ async fn drive_attachment(
                     return;
                 }
                 Ok(None) => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::EndOfStream); }
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::EndOfStream);
+                    }
                     drop(attachment_lifetime.take());
                     // A frame source can end while the base connection is healthy.
                     // Kotlin still considers the window open, so its snapshot polls
@@ -3084,13 +3262,21 @@ async fn drive_attachment(
                         .filter(|_| ack.session.state != HostedState::Closed)
                     else {
                         end_attachment(
-                            &shared, &id, &link, worker, "The server ended this attachment",
+                            &shared,
+                            &id,
+                            &link,
+                            worker,
+                            "The server ended this attachment",
                         );
                         return;
                     };
-                    let Some(resume) =
-                        with_attachment_worker(&shared, &id, &link, worker, SessionState::recover_stream)
-                    else {
+                    let Some(resume) = with_attachment_worker(
+                        &shared,
+                        &id,
+                        &link,
+                        worker,
+                        SessionState::recover_stream,
+                    ) else {
                         return;
                     };
                     drop(source);
@@ -3118,7 +3304,11 @@ async fn drive_attachment(
             };
             if envelope.session_id != id {
                 end_attachment(
-                    &shared, &id, &link, worker, "The stream sent a frame for a different session",
+                    &shared,
+                    &id,
+                    &link,
+                    worker,
+                    "The stream sent a frame for a different session",
                 );
                 return;
             }
@@ -3135,20 +3325,32 @@ async fn drive_attachment(
                     remember_holder(&mut state, session_id.clone(), holder.clone());
                 }
             }
-            let Some(action) =
-                with_attachment_worker(&shared, &id, &link, worker, |session| session.observe(&envelope))
-            else {
+            let Some(action) = with_attachment_worker(&shared, &id, &link, worker, |session| {
+                session.observe(&envelope)
+            }) else {
                 return;
             };
             if envelope.cursor > diagnostic_cursor {
                 diagnostic_cursor = envelope.cursor;
                 let signal = match &envelope.frame {
-                    SessionFrame::Turn(TurnEvent::TurnStarted { .. }) => Some(StreamSignal::TurnStarted),
-                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => Some(StreamSignal::TurnCompleted),
-                    SessionFrame::Turn(TurnEvent::TurnAborted { .. }) => Some(StreamSignal::TurnAborted),
-                    SessionFrame::Turn(TurnEvent::TurnFailed { .. }) => Some(StreamSignal::TurnFailed),
-                    SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => Some(StreamSignal::AnswerDelta),
-                    SessionFrame::Turn(TurnEvent::ReasoningDelta { .. }) => Some(StreamSignal::ReasoningDelta),
+                    SessionFrame::Turn(TurnEvent::TurnStarted { .. }) => {
+                        Some(StreamSignal::TurnStarted)
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                        Some(StreamSignal::TurnCompleted)
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnAborted { .. }) => {
+                        Some(StreamSignal::TurnAborted)
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnFailed { .. }) => {
+                        Some(StreamSignal::TurnFailed)
+                    }
+                    SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => {
+                        Some(StreamSignal::AnswerDelta)
+                    }
+                    SessionFrame::Turn(TurnEvent::ReasoningDelta { .. }) => {
+                        Some(StreamSignal::ReasoningDelta)
+                    }
                     _ => None,
                 };
                 if let (Some(log), Some(signal)) = (&attachment_lifetime, signal) {
@@ -3164,12 +3366,16 @@ async fn drive_attachment(
             match action {
                 FrameAction::Continue => {}
                 FrameAction::Reattach(cursor) => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Reattach); }
-                    break (cursor, false)
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::Reattach);
+                    }
+                    break (cursor, false);
                 }
                 FrameAction::RefreshTranscript => {
-                    if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Refresh); }
-                    break (None, true)
+                    if let Some(log) = &attachment_lifetime {
+                        log.signal(StreamSignal::Refresh);
+                    }
+                    break (None, true);
                 }
                 FrameAction::Revoked => {
                     link.fail(LinkIssue::revoked());
@@ -3241,12 +3447,18 @@ fn end_attachment(
     worker: tokio::task::Id,
     detail: &str,
 ) {
-    with_attachment_worker(shared, id, link, worker, |session| session.worker_ended(detail));
+    with_attachment_worker(shared, id, link, worker, |session| {
+        session.worker_ended(detail)
+    });
 }
 
 enum SubmitRoute {
-    Normal { rewind_before: Option<String> },
-    CloudLibrary { link: Arc<Link> },
+    Normal {
+        rewind_before: Option<String>,
+    },
+    CloudLibrary {
+        link: Arc<Link>,
+    },
     Files {
         scope: Arc<chat_files::MobileChatFileScope>,
         files: Vec<harw_protocol::session_wire::SessionFileRef>,
@@ -3266,7 +3478,11 @@ async fn submit(
     let (rewind_before, pinned_cloud_library_link, file_scope, files) = match route {
         SubmitRoute::Normal { rewind_before } => (rewind_before, None, None, Vec::new()),
         SubmitRoute::CloudLibrary { link } => (None, Some(link), None, Vec::new()),
-        SubmitRoute::Files { scope, files, library } => (None, None, Some((scope, library)), files),
+        SubmitRoute::Files {
+            scope,
+            files,
+            library,
+        } => (None, None, Some((scope, library)), files),
     };
     let submission_id = (id.clone(), client_message_id.clone());
     let fingerprint = {
@@ -3275,7 +3491,11 @@ async fn submit(
             hasher.update(&(bytes.len() as u64).to_be_bytes());
             hasher.update(bytes);
         }
-        if pinned_cloud_library_link.is_some() || file_scope.as_ref().is_some_and(|(_, library)| library.is_some()) {
+        if pinned_cloud_library_link.is_some()
+            || file_scope
+                .as_ref()
+                .is_some_and(|(_, library)| library.is_some())
+        {
             field(&mut hasher, b"cloud-library");
         } else {
             field(&mut hasher, b"conversation");
@@ -3306,15 +3526,31 @@ async fn submit(
         let link = state.active()?;
         if let Some((scope, library)) = &file_scope {
             scope.check(&state, &link, true)?;
-            if library.as_ref().is_some_and(|expected| cloud_library::scope_for(&state, &link).as_ref() != Some(expected)) {
+            if library.as_ref().is_some_and(|expected| {
+                cloud_library::scope_for(&state, &link).as_ref() != Some(expected)
+            }) {
                 return Err(session_error("Cloud Library conversation changed"));
             }
         }
-        if pinned_cloud_library_link.as_ref().is_some_and(|expected| !Arc::ptr_eq(expected, &link)) {
-            return Err(MobileError::Denied { detail: "Cloud Library conversation changed".into() });
+        if pinned_cloud_library_link
+            .as_ref()
+            .is_some_and(|expected| !Arc::ptr_eq(expected, &link))
+        {
+            return Err(MobileError::Denied {
+                detail: "Cloud Library conversation changed".into(),
+            });
         }
-        if rewind_before.is_some() && !link.backend.ack().features.iter().any(|f| f == features::EXACT_REWIND_V1) {
-            return Err(MobileError::Denied { detail: "This host cannot safely edit or retry earlier prompts".into() });
+        if rewind_before.is_some()
+            && !link
+                .backend
+                .ack()
+                .features
+                .iter()
+                .any(|f| f == features::EXACT_REWIND_V1)
+        {
+            return Err(MobileError::Denied {
+                detail: "This host cannot safely edit or retry earlier prompts".into(),
+            });
         }
         if let Some(previous) = state.submissions.get(&submission_id) {
             if fingerprint != previous.fingerprint {
@@ -3323,7 +3559,9 @@ async fn submit(
                 ));
             }
             match &previous.state {
-                SubmissionState::InFlight => return Ok(SubmitReceipt::new(SubmitOutcome::InFlight)),
+                SubmissionState::InFlight => {
+                    return Ok(SubmitReceipt::new(SubmitOutcome::InFlight));
+                }
                 SubmissionState::Accepted(receipt) => return Ok(receipt.clone()),
                 SubmissionState::Uncertain if rewind_before.is_none() => return Err(ambiguous()),
                 // Exact rewrite only: an explicit retry can use the original ID and
@@ -3336,8 +3574,17 @@ async fn submit(
             Ok(head) => (head, true),
             // Only a receipt-aware host can safely resolve a retransmission
             // against a stale view. Preserve the original fence on the wire.
-            Err(_) if rewind_before.is_some() && link.backend.ack().features.iter()
-                .any(|feature| feature == features::EXACT_REWIND_RECEIPT_V1) => (displayed, false),
+            Err(_)
+                if rewind_before.is_some()
+                    && link
+                        .backend
+                        .ack()
+                        .features
+                        .iter()
+                        .any(|feature| feature == features::EXACT_REWIND_RECEIPT_V1) =>
+            {
+                (displayed, false)
+            }
             Err(head) => return Ok(stale(head)),
         };
         if !state.submissions.contains_key(&submission_id)
@@ -3356,12 +3603,24 @@ async fn submit(
         );
         (link, head, state.profile_epoch, may_resume)
     };
-    let replacement_item_id = rewind_before.as_deref()
-        .filter(|_| link.backend.ack().features.iter()
-            .any(|feature| feature == features::EXACT_REWIND_RECEIPT_V1))
-        .map(|target| harw_protocol::session_wire::exact_rewrite_item_id(
-            &id, target, head, &client_message_id,
-        ).to_string());
+    let replacement_item_id = rewind_before
+        .as_deref()
+        .filter(|_| {
+            link.backend
+                .ack()
+                .features
+                .iter()
+                .any(|feature| feature == features::EXACT_REWIND_RECEIPT_V1)
+        })
+        .map(|target| {
+            harw_protocol::session_wire::exact_rewrite_item_id(
+                &id,
+                target,
+                head,
+                &client_message_id,
+            )
+            .to_string()
+        });
     let params = SubmitParams {
         session_id: id.clone(),
         text: text.clone(),
@@ -3376,7 +3635,9 @@ async fn submit(
         .request(link.backend.port().submit(params.clone()))
         .await;
     // A host restart left the session interrupted: resume it and send once more.
-    if may_resume && pinned_cloud_library_link.is_none() && file_scope.is_none()
+    if may_resume
+        && pinned_cloud_library_link.is_none()
+        && file_scope.is_none()
         && matches!(&result, Ok(SubmitResult::Denied { reason }) if reason.contains("session.resume"))
         && link
             .request(link.backend.port().resume(id.clone()))
@@ -3509,13 +3770,20 @@ fn parse_approval_id(id: String) -> Result<ApprovalId, MobileError> {
     ApprovalId::try_from_str(id).map_err(|_| session_error("Invalid approval ID"))
 }
 
-fn approval_identity(session: &SessionState, id: &ApprovalId) -> Result<ApprovalRequestIdentity, MobileError> {
-    session.approval_request(id).and_then(ApprovalRequestIdentity::from_request)
+fn approval_identity(
+    session: &SessionState,
+    id: &ApprovalId,
+) -> Result<ApprovalRequestIdentity, MobileError> {
+    session
+        .approval_request(id)
+        .and_then(ApprovalRequestIdentity::from_request)
         .ok_or_else(approval_unavailable)
 }
 
 fn approval_unavailable() -> MobileError {
-    MobileError::Denied { detail: "Approval is no longer pending or the decision is unavailable".into() }
+    MobileError::Denied {
+        detail: "Approval is no longer pending or the decision is unavailable".into(),
+    }
 }
 
 fn unconfirmed_approval() -> MobileError {
@@ -3752,7 +4020,10 @@ mod route_failure_tests {
 
     #[test]
     fn initial_onion_retry_is_bounded_even_if_network_wakes_reset_backoff() {
-        let failures = [(ConnectionRoute::Onion, connect("tor: tor bootstrap did not finish within 120s"))];
+        let failures = [(
+            ConnectionRoute::Onion,
+            connect("tor: tor bootstrap did not finish within 120s"),
+        )];
         let kind = attempt_failure(&failures);
         assert!(should_retry_dial(true, 0, 0, &failures, &kind));
         assert!(should_retry_dial(true, 1, 0, &failures, &kind));
@@ -3764,22 +4035,58 @@ mod route_failure_tests {
     #[test]
     fn initial_retry_never_overrides_refusal_or_direct_only_policy() {
         let direct = [(ConnectionRoute::Direct, connect("tcp connect: refused"))];
-        assert!(!should_retry_dial(true, 0, 0, &direct, &attempt_failure(&direct)));
+        assert!(!should_retry_dial(
+            true,
+            0,
+            0,
+            &direct,
+            &attempt_failure(&direct)
+        ));
         let refused = [
-            (ConnectionRoute::Onion, connect("tor: tor bootstrap failed: x")),
-            (ConnectionRoute::Direct, connect("upgrade: peer did not switch protocols (status 403)")),
+            (
+                ConnectionRoute::Onion,
+                connect("tor: tor bootstrap failed: x"),
+            ),
+            (
+                ConnectionRoute::Direct,
+                connect("upgrade: peer did not switch protocols (status 403)"),
+            ),
         ];
-        assert!(!should_retry_dial(true, 0, 0, &refused, &attempt_failure(&refused)));
+        assert!(!should_retry_dial(
+            true,
+            0,
+            0,
+            &refused,
+            &attempt_failure(&refused)
+        ));
     }
 
     #[test]
     fn diagnostic_stage_uses_fixed_labels_and_unknown_for_unclassified_errors() {
-        assert_eq!(onion_failure_stage(&connect("tor: tor bootstrap failed: private")), OnionFailureStage::TorBootstrap);
-        assert_eq!(onion_failure_stage(&connect("tor: onion connect did not finish within 120s")), OnionFailureStage::OnionStream);
-        assert_eq!(onion_failure_stage(&connect("node transport: node handshake: private")), OnionFailureStage::NodeTransport);
-        assert_eq!(onion_failure_stage(&connect("upgrade: private")), OnionFailureStage::Upgrade);
-        assert_eq!(onion_failure_stage(&connect("session.hello failed: private")), OnionFailureStage::SessionHello);
-        assert_eq!(onion_failure_stage(&connect("unclassified")), OnionFailureStage::Unknown);
+        assert_eq!(
+            onion_failure_stage(&connect("tor: tor bootstrap failed: private")),
+            OnionFailureStage::TorBootstrap
+        );
+        assert_eq!(
+            onion_failure_stage(&connect("tor: onion connect did not finish within 120s")),
+            OnionFailureStage::OnionStream
+        );
+        assert_eq!(
+            onion_failure_stage(&connect("node transport: node handshake: private")),
+            OnionFailureStage::NodeTransport
+        );
+        assert_eq!(
+            onion_failure_stage(&connect("upgrade: private")),
+            OnionFailureStage::Upgrade
+        );
+        assert_eq!(
+            onion_failure_stage(&connect("session.hello failed: private")),
+            OnionFailureStage::SessionHello
+        );
+        assert_eq!(
+            onion_failure_stage(&connect("unclassified")),
+            OnionFailureStage::Unknown
+        );
     }
 
     #[test]
@@ -3908,7 +4215,8 @@ fn displayed_fork_rows(
 ) -> Result<Vec<harw_protocol::session_wire::DisplayedForkRowV1>, MobileError> {
     use crate::TranscriptKind;
     use harw_protocol::session_wire::{
-        DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1, displayed_fork_body_with_files_v1,
+        DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1,
+        displayed_fork_body_with_files_v1,
     };
     let stale = || MobileError::Denied {
         detail: "The displayed rows cannot be verified; nothing was copied".into(),
@@ -3919,14 +4227,22 @@ fn displayed_fork_rows(
     let mut ids = std::collections::HashSet::with_capacity(displayed.len());
     let total = displayed.iter().try_fold(0usize, |bytes, entry| {
         let bytes = bytes.checked_add(entry.text.len())?;
-        let bytes = entry.images.iter().try_fold(bytes, |bytes, image| bytes.checked_add(image.len()))?;
+        let bytes = entry
+            .images
+            .iter()
+            .try_fold(bytes, |bytes, image| bytes.checked_add(image.len()))?;
         entry.files.iter().try_fold(bytes, |n, file| {
-            n.checked_add(file.name.len())?.checked_add(file.mime.len())?
-                .checked_add(file.sha256.len())?.checked_add(file.file_id.len())?.checked_add(8)
+            n.checked_add(file.name.len())?
+                .checked_add(file.mime.len())?
+                .checked_add(file.sha256.len())?
+                .checked_add(file.file_id.len())?
+                .checked_add(8)
         })
     });
     if total.is_none_or(|bytes| bytes > 2 * 1024 * 1024) {
-        return Err(MobileError::Denied { detail: "The displayed chat exceeds the fork limit; nothing was copied".into() });
+        return Err(MobileError::Denied {
+            detail: "The displayed chat exceeds the fork limit; nothing was copied".into(),
+        });
     }
     let mut rows = Vec::with_capacity(displayed.len());
     for entry in displayed {
@@ -3938,13 +4254,22 @@ fn displayed_fork_rows(
             TranscriptKind::Assistant => DisplayedForkRoleV1::Assistant,
             _ => return Err(stale()),
         };
-        let media = entry.images.iter().map(|reference| serde_json::from_str::<harw_protocol::MediaRef>(reference))
-            .collect::<Result<Vec<_>, _>>().map_err(|_| MobileError::Denied {
+        let media = entry
+            .images
+            .iter()
+            .map(|reference| serde_json::from_str::<harw_protocol::MediaRef>(reference))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MobileError::Denied {
                 detail: "A displayed attachment could not be verified; nothing was copied".into(),
             })?;
         let files = entry.files.into_iter().map(Into::into).collect::<Vec<_>>();
-        let wire = displayed_fork_body_with_files_v1(&entry.text, &media, &files).map_err(|_| stale())?;
-        rows.push(DisplayedForkRowV1 { item_id: entry.id, role, body_digest: *blake3::hash(&wire).as_bytes() });
+        let wire =
+            displayed_fork_body_with_files_v1(&entry.text, &media, &files).map_err(|_| stale())?;
+        rows.push(DisplayedForkRowV1 {
+            item_id: entry.id,
+            role,
+            body_digest: *blake3::hash(&wire).as_bytes(),
+        });
     }
     Ok(rows)
 }

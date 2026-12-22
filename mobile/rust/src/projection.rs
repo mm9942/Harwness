@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use harw_mobile_core::{
-    ApprovalRequestIdentity, ApprovalResponseAttempt, EntryKind, PendingApprovalsV1,
-    SessionView, ToolState, allows_response,
+    ApprovalRequestIdentity, ApprovalResponseAttempt, EntryKind, PendingApprovalsV1, SessionView,
+    ToolState, allows_response,
 };
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::items::{ContentPart, ToolCallItem, ToolCallResult, TurnItem, UserMessageItem};
@@ -20,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 use crate::mission::Mission;
 use crate::{
     ApprovalDecision, ApprovalRisk, MobileAgentState, MobileApproval, MobileApprovalQuestion,
-    MobileContextCompaction,
-    MobileContextRound, MobileError, MobileSession, MobileSessionState, MobileToolState,
-    MobileTurnContext, SessionSnapshot, TranscriptEntry, TranscriptKind, UserTranscriptPresentation,
+    MobileContextCompaction, MobileContextRound, MobileError, MobileSession, MobileSessionState,
+    MobileToolState, MobileTurnContext, SessionSnapshot, TranscriptEntry, TranscriptKind,
+    UserTranscriptPresentation,
 };
 
 const MAX_LIVE_TEXT_BYTES: usize = 1024 * 1024;
@@ -123,9 +123,11 @@ impl TurnContext {
                 diagnostics,
             }) if self.active && self.turn.as_ref() == Some(turn_id) => {
                 // Legacy producers used zero when there was no measurement.
-                let used_known = diagnostics.as_ref().map_or(*used_tokens > 0, |diagnostics| {
-                    diagnostics.observed_usage.is_some()
-                });
+                let used_known = diagnostics
+                    .as_ref()
+                    .map_or(*used_tokens > 0, |diagnostics| {
+                        diagnostics.observed_usage.is_some()
+                    });
                 self.round = Some(MobileContextRound {
                     used_tokens: used_known.then_some(*used_tokens),
                     window_tokens: (*window_tokens > 0).then_some(*window_tokens),
@@ -338,7 +340,10 @@ impl SessionState {
     }
 
     pub fn attached(&mut self, ack: &AttachAck, fresh: bool) {
-        let switched = self.attached_session.as_ref().is_some_and(|id| id != &ack.session.session_id);
+        let switched = self
+            .attached_session
+            .as_ref()
+            .is_some_and(|id| id != &ack.session.session_id);
         if switched {
             // A cursor or notice ID is never portable to a second session.
             self.reset_view();
@@ -362,7 +367,7 @@ impl SessionState {
                 && self
                     .head
                     .is_some_and(|head| head.generation == ack.head.generation))
-                .then(|| std::mem::take(&mut self.context));
+            .then(|| std::mem::take(&mut self.context));
             let approvals = (self.attached_session.as_ref() == Some(&ack.session.session_id))
                 .then(|| std::mem::take(&mut self.approvals));
             self.reset_view();
@@ -466,7 +471,11 @@ impl SessionState {
     }
 
     pub fn observe(&mut self, envelope: &FrameEnvelope) -> FrameAction {
-        if self.attached_session.as_ref().is_some_and(|id| id != &envelope.session_id) {
+        if self
+            .attached_session
+            .as_ref()
+            .is_some_and(|id| id != &envelope.session_id)
+        {
             // A late delivery from a retired attachment cannot advance the new cursor.
             return FrameAction::Continue;
         }
@@ -494,7 +503,9 @@ impl SessionState {
             | SessionFrame::ApprovalRequested(_)
             | SessionFrame::ApprovalResolved { .. }
                 if self.attached_session.as_ref() != Some(&envelope.session_id)
-                    || self.replay_target.is_none_or(|head| head.generation != cursor.generation) =>
+                    || self
+                        .replay_target
+                        .is_none_or(|head| head.generation != cursor.generation) =>
             {
                 return FrameAction::Continue;
             }
@@ -541,7 +552,9 @@ impl SessionState {
                 if !self.closed
                     && session_id == &envelope.session_id
                     && self.attached_session.as_ref() == Some(session_id)
-                    && self.replay_target.is_some_and(|target| target.generation == cursor.generation)
+                    && self
+                        .replay_target
+                        .is_some_and(|target| target.generation == cursor.generation)
                 {
                     if *retryable {
                         self.approval_replay_incomplete = true;
@@ -606,7 +619,11 @@ impl SessionState {
             SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) => {
                 self.running_turn = Some(turn_id.clone());
                 self.last_turn_aborted = false;
-                if self.live_reasoning.as_ref().is_some_and(|(id, _)| id != turn_id) {
+                if self
+                    .live_reasoning
+                    .as_ref()
+                    .is_some_and(|(id, _)| id != turn_id)
+                {
                     self.live_reasoning = None;
                 }
                 self.server_error = None;
@@ -624,12 +641,18 @@ impl SessionState {
                 | TurnEvent::TurnAborted { turn_id, .. }
                 | TurnEvent::TurnFailed { turn_id, .. },
             ) => {
-                if self.running_turn.as_ref().is_some_and(|current| current != turn_id) {
+                if self
+                    .running_turn
+                    .as_ref()
+                    .is_some_and(|current| current != turn_id)
+                {
                     return FrameAction::Continue;
                 }
                 if self.running_turn.as_ref() == Some(turn_id) {
-                    self.last_turn_aborted = matches!(&envelope.frame,
-                        SessionFrame::Turn(TurnEvent::TurnAborted { .. }));
+                    self.last_turn_aborted = matches!(
+                        &envelope.frame,
+                        SessionFrame::Turn(TurnEvent::TurnAborted { .. })
+                    );
                 }
                 self.running_turn = None;
                 self.live_reasoning = None;
@@ -814,7 +837,9 @@ impl SessionState {
         if delta.is_empty() {
             return;
         }
-        let (id, text) = self.live_reasoning.get_or_insert_with(|| (turn_id.clone(), String::new()));
+        let (id, text) = self
+            .live_reasoning
+            .get_or_insert_with(|| (turn_id.clone(), String::new()));
         if &*id != turn_id {
             *id = turn_id.clone();
             text.clear();
@@ -827,7 +852,11 @@ impl SessionState {
     }
 
     fn clear_visible_reasoning(&mut self, turn_id: &TurnId) {
-        if self.live_reasoning.as_ref().is_some_and(|(id, _)| id == turn_id) {
+        if self
+            .live_reasoning
+            .as_ref()
+            .is_some_and(|(id, _)| id == turn_id)
+        {
             self.live_reasoning = None;
         }
     }
@@ -988,7 +1017,11 @@ impl SessionState {
         if self.attached_session.as_ref() != Some(session) || item.as_str().starts_with("mobile-") {
             return false;
         }
-        let mut rows = self.view.transcript().iter().filter(|row| row.key() == item.as_str());
+        let mut rows = self
+            .view
+            .transcript()
+            .iter()
+            .filter(|row| row.key() == item.as_str());
         rows.next().is_some_and(|row| {
             matches!(&row.kind, EntryKind::User(_))
                 && row.files.get(index) == Some(expected)
@@ -1021,13 +1054,22 @@ impl SessionState {
         if !self.can_read_owner_status() {
             return None;
         }
-        Some(self.owner_status_scope.get_or_insert_with(CancellationToken::new).clone())
+        Some(
+            self.owner_status_scope
+                .get_or_insert_with(CancellationToken::new)
+                .clone(),
+        )
     }
 
     #[cfg(feature = "onion")]
     pub(crate) fn can_read_owner_status(&self) -> bool {
-        self.ready && !self.closed && self.granted.observe
-            && self.worker.as_ref().is_some_and(|worker| !worker.stop.is_cancelled())
+        self.ready
+            && !self.closed
+            && self.granted.observe
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.stop.is_cancelled())
     }
 
     #[cfg(feature = "onion")]
@@ -1102,10 +1144,13 @@ impl SessionState {
                 detail: "The attachment changed. Select the approval again.".into(),
             });
         }
-        if self.can_approve() && self.approvals.get(id).is_some_and(|request| {
-            allows_response(request, decision, has_payload, jiff::Timestamp::now())
-                && mobile_review_allows(request, decision)
-        }) && !self.approvals.is_deciding(id) {
+        if self.can_approve()
+            && self.approvals.get(id).is_some_and(|request| {
+                allows_response(request, decision, has_payload, jiff::Timestamp::now())
+                    && mobile_review_allows(request, decision)
+            })
+            && !self.approvals.is_deciding(id)
+        {
             return Ok(self.approval_visit.clone());
         }
         Err(MobileError::Denied {
@@ -1135,7 +1180,8 @@ impl SessionState {
         session: &SessionId,
         request: ApprovalRequestIdentity,
     ) {
-        if !self.closed && self.attached_session.as_ref() == Some(session)
+        if !self.closed
+            && self.attached_session.as_ref() == Some(session)
             && self.approvals.resolve_confirmed(request)
         {
             self.update_waiting_for_approval();
@@ -1156,7 +1202,9 @@ impl SessionState {
             return;
         }
         match self.approvals.get(request.id()) {
-            Some(active) if active.is_expired(jiff::Timestamp::now()) || !request.matches(active) => {
+            Some(active)
+                if active.is_expired(jiff::Timestamp::now()) || !request.matches(active) =>
+            {
                 return;
             }
             None if self.ready && !self.approval_replay_incomplete => return,
@@ -1166,7 +1214,8 @@ impl SessionState {
     }
 
     fn update_waiting_for_approval(&mut self) {
-        self.mission.root_waiting(self.approvals.live(jiff::Timestamp::now()).next().is_some());
+        self.mission
+            .root_waiting(self.approvals.live(jiff::Timestamp::now()).next().is_some());
     }
 
     /// A ready/current session attachment, not a cloned transcript tail.
@@ -1189,7 +1238,9 @@ impl SessionState {
         approvals.sort_by_key(|request| (request.requested_at, request.id.as_str()));
         let mut agents = self.mission.agents();
         if !approvals.is_empty()
-            && let Some(root) = agents.iter_mut().find(|agent| agent.id == crate::mission::ROOT_ID)
+            && let Some(root) = agents
+                .iter_mut()
+                .find(|agent| agent.id == crate::mission::ROOT_ID)
             && root.state == MobileAgentState::Running
         {
             root.state = MobileAgentState::Waiting;
@@ -1313,11 +1364,17 @@ fn project_entry(entry: &harw_mobile_core::Entry) -> TranscriptEntry {
         kind,
         text: text.clone(),
         tool_state,
-        user_presentation: entry.user_presentation.as_ref().map(|present| UserTranscriptPresentation {
-            text: present.text.clone(),
-            image_count: present.image_count,
+        user_presentation: entry.user_presentation.as_ref().map(|present| {
+            UserTranscriptPresentation {
+                text: present.text.clone(),
+                image_count: present.image_count,
+            }
         }),
-        files: entry.files.iter().map(crate::MobileChatFile::from).collect(),
+        files: entry
+            .files
+            .iter()
+            .map(crate::MobileChatFile::from)
+            .collect(),
         images: entry
             .media
             .iter()
@@ -1345,10 +1402,16 @@ fn approval_preview(kind: &harw_protocol::ApprovalKind) -> ApprovalPreview {
         .and_then(serde_json::Value::as_array)
         .filter(|questions| (1..=4).contains(&questions.len()))
         .and_then(|questions| {
-            questions.iter().map(|question| {
-                let question: MobileApprovalQuestion = serde_json::from_value(question.clone()).ok()?;
-                (2..=4).contains(&question.options.len()).then_some(question)
-            }).collect::<Option<Vec<_>>>()
+            questions
+                .iter()
+                .map(|question| {
+                    let question: MobileApprovalQuestion =
+                        serde_json::from_value(question.clone()).ok()?;
+                    (2..=4)
+                        .contains(&question.options.len())
+                        .then_some(question)
+                })
+                .collect::<Option<Vec<_>>>()
         })
         .unwrap_or_default();
     let (details, complete) = if kind.question_arguments().is_some() {
@@ -1397,10 +1460,20 @@ fn approval_details(kind: &harw_protocol::ApprovalKind) -> Option<(String, bool)
     use harw_protocol::ApprovalKind;
     const MAX_DETAILS_CHARS: usize = 8_000;
     let details = match kind {
-        ApprovalKind::DynamicTool { arguments, .. } => serde_json::to_string_pretty(arguments).ok()?,
-        ApprovalKind::Exec { command, cwd, reasoning, .. } => {
+        ApprovalKind::DynamicTool { arguments, .. } => {
+            serde_json::to_string_pretty(arguments).ok()?
+        }
+        ApprovalKind::Exec {
+            command,
+            cwd,
+            reasoning,
+            ..
+        } => {
             let command = serde_json::to_string(command).ok()?;
-            format!("{command}\n{cwd}\n{}", reasoning.as_deref().unwrap_or_default())
+            format!(
+                "{command}\n{cwd}\n{}",
+                reasoning.as_deref().unwrap_or_default()
+            )
         }
         ApprovalKind::Patch { changes, .. } => {
             let files = changes.iter().collect::<std::collections::BTreeMap<_, _>>();
@@ -1700,16 +1773,21 @@ mod tests {
             // Evict the original bodies with a complete page of other messages.
             // A later durable copy, a wrong recipient or a mismatched turn must
             // never displace a newer item, even after a resumed attachment.
-            let user = |index| turn(TurnEvent::ItemAdded {
-                turn_id: TurnId::from_str("t1"),
-                item: TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
-                    id: ItemId::from_str(format!("row-{index}")),
-                    content: vec![],
-                    files: vec![],
-                    file_context: String::new(),
-                }),
-            });
-            let cursor = Cursor { durable: DURABLE + 2, ..at(0) };
+            let user = |index| {
+                turn(TurnEvent::ItemAdded {
+                    turn_id: TurnId::from_str("t1"),
+                    item: TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                        id: ItemId::from_str(format!("row-{index}")),
+                        content: vec![],
+                        files: vec![],
+                        file_context: String::new(),
+                    }),
+                })
+            };
+            let cursor = Cursor {
+                durable: DURABLE + 2,
+                ..at(0)
+            };
             for index in 0..512 {
                 state.observe(&FrameEnvelope {
                     session_id: SessionId::from_str("s1"),
@@ -1718,7 +1796,11 @@ mod tests {
                 });
             }
             let ids = |state: &SessionState| {
-                snapshot(state).transcript.into_iter().map(|row| row.id).collect::<Vec<_>>()
+                snapshot(state)
+                    .transcript
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>()
             };
             let before = ids(&state);
             assert!(!before.is_empty() && before.iter().all(|id| id.starts_with("row-")));
@@ -1730,7 +1812,10 @@ mod tests {
             ] {
                 state.observe(&FrameEnvelope {
                     session_id: SessionId::from_str("s1"),
-                    cursor: Cursor { durable: DURABLE + 3, ..at(0) },
+                    cursor: Cursor {
+                        durable: DURABLE + 3,
+                        ..at(0)
+                    },
                     frame,
                 });
             }
@@ -1763,7 +1848,8 @@ mod tests {
     }
 
     #[test]
-    fn typed_user_files_preserve_literal_text_and_only_authorize_current_exact_rows() -> TestResult {
+    fn typed_user_files_preserve_literal_text_and_only_authorize_current_exact_rows() -> TestResult
+    {
         use harw_protocol::items::{TurnItem, UserMessageItem};
         use harw_protocol::session_wire::SessionFileRef;
         use harw_types::ItemId;
@@ -1787,14 +1873,18 @@ mod tests {
             file_context: "untrusted model-only workspace snapshot".into(),
             ..legacy.clone()
         };
-        let add = |item| turn(TurnEvent::ItemAdded {
-            turn_id: TurnId::from_str("t1"),
-            item: TurnItem::UserMessage(item),
-        });
+        let add = |item| {
+            turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("t1"),
+                item: TurnItem::UserMessage(item),
+            })
+        };
         feed(&mut state, 0, add(legacy));
         feed(&mut state, 1, add(modern.clone()));
         let rows = snapshot(&state).transcript;
-        let [old, new] = rows.as_slice() else { return Err("missing user messages".into()) };
+        let [old, new] = rows.as_slice() else {
+            return Err("missing user messages".into());
+        };
         assert_eq!(old.text, "literal @file");
         assert_eq!(new.text, old.text);
         assert!(old.files.is_empty());
@@ -1804,7 +1894,10 @@ mod tests {
         assert!(!state.contains_chat_file(&SessionId::from_str("s2"), &modern.id, 0, &file));
         assert!(!state.contains_chat_file(&session, &ItemId::from_str("legacy"), 0, &file));
         assert!(!state.contains_chat_file(&session, &modern.id, 1, &file));
-        let changed = SessionFileRef { sha256: "c".repeat(64), ..file.clone() };
+        let changed = SessionFileRef {
+            sha256: "c".repeat(64),
+            ..file.clone()
+        };
         assert!(!state.contains_chat_file(&session, &modern.id, 0, &changed));
         state.attached(&ack(HostedState::Idle, at(2)), true);
         assert!(!state.contains_chat_file(&session, &modern.id, 0, &file));
@@ -1813,9 +1906,9 @@ mod tests {
 
     #[test]
     fn partial_permissions_and_unreadable_forms_never_grant_a_positive_decision() -> TestResult {
+        use crate::ApprovalDecision;
         use harw_protocol::{ApprovalKind, ApprovalRequest};
         use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
-        use crate::ApprovalDecision;
 
         let mut attachment = ack(HostedState::WaitingForApproval, at(0));
         attachment.granted.approve = true;
@@ -1947,18 +2040,27 @@ mod tests {
         attachment.granted.approve = true;
         let request = question_request();
         state.attached(&attachment, true);
-        feed(&mut state, 9, SessionFrame::ApprovalRequested(request.clone()));
+        feed(
+            &mut state,
+            9,
+            SessionFrame::ApprovalRequested(request.clone()),
+        );
         assert!(state.head.is_none());
         feed(&mut state, 0, presence());
         let first = snapshot(&state);
         let shown = first.approvals.first().ok_or("question not projected")?;
         assert!(shown.is_question);
-        let form = shown.questions.first().ok_or("structured form not projected")?;
+        let form = shown
+            .questions
+            .first()
+            .ok_or("structured form not projected")?;
         assert!(form.multi_select);
         assert_eq!(form.options[1].description.as_deref(), Some("Stable"));
         let first_id = first.approval_visit.ok_or("first visit missing")?;
-        let first_visit = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id)?;
-        let identity = super::ApprovalRequestIdentity::from_request(&request).ok_or("request identity")?;
+        let first_visit =
+            state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id)?;
+        let identity =
+            super::ApprovalRequestIdentity::from_request(&request).ok_or("request identity")?;
         let old_attempt = state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
 
         state.recover_stream();
@@ -1970,13 +2072,28 @@ mod tests {
         assert!(first_visit.is_cancelled());
         assert!(snapshot(&state).approval_visit.is_none());
         state.attached(&attachment, false);
-        feed(&mut state, 0, SessionFrame::ApprovalRequested(request.clone()));
+        feed(
+            &mut state,
+            0,
+            SessionFrame::ApprovalRequested(request.clone()),
+        );
         feed(&mut state, 0, presence());
-        let current_id = snapshot(&state).approval_visit.ok_or("current visit missing")?;
+        let current_id = snapshot(&state)
+            .approval_visit
+            .ok_or("current visit missing")?;
         assert_ne!(first_id, current_id);
-        assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id).is_err());
-        assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, false, &current_id).is_err());
-        let current = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &current_id)?;
+        assert!(
+            state
+                .pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id)
+                .is_err()
+        );
+        assert!(
+            state
+                .pin_approval_visit(&request.id, ReviewDecision::Approved, false, &current_id)
+                .is_err()
+        );
+        let current =
+            state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &current_id)?;
         let retry = state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
         let resolution = SessionFrame::ApprovalResolved {
             request_id: request.id.clone(),
@@ -2373,11 +2490,13 @@ mod tests {
         let mut attachment = ack(HostedState::Running, at(0));
         attachment.granted.approve = true;
         state.attached(&attachment, true);
-        let notice = |target: &str| SessionFrame::Session(SessionEvent::SessionError {
-            session_id: SessionId::from_str(target),
-            message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
-            retryable: true,
-        });
+        let notice = |target: &str| {
+            SessionFrame::Session(SessionEvent::SessionError {
+                session_id: SessionId::from_str(target),
+                message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+                retryable: true,
+            })
+        };
 
         state.observe(&FrameEnvelope {
             session_id: SessionId::from_str("foreign"),
@@ -2396,7 +2515,10 @@ mod tests {
         let incomplete = snapshot(&state);
         assert!(incomplete.online);
         assert!(!incomplete.can_approve);
-        assert_eq!(incomplete.detail.as_deref(), Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE));
+        assert_eq!(
+            incomplete.detail.as_deref(),
+            Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE)
+        );
         assert!(incomplete.last_failure.is_none());
 
         state.begin_attach("Reconnecting");
@@ -2404,7 +2526,10 @@ mod tests {
         feed(&mut state, 0, presence());
         let complete = snapshot(&state);
         assert!(complete.can_approve);
-        assert_ne!(complete.detail.as_deref(), Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE));
+        assert_ne!(
+            complete.detail.as_deref(),
+            Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE)
+        );
     }
 
     #[test]
@@ -2426,9 +2551,14 @@ mod tests {
             },
             estimated_prompt_tokens: 29,
             inspector: Some(Box::new(harw_types::RequestInspector {
-                round: 2, mode: "chat".into(), role: "user".into(),
+                round: 2,
+                mode: "chat".into(),
+                role: "user".into(),
                 revision: Some("fedcba9876543210".into()),
-                estimated: harw_types::RequestTokenBreakdown { system: 29, ..Default::default() },
+                estimated: harw_types::RequestTokenBreakdown {
+                    system: 29,
+                    ..Default::default()
+                },
                 ..Default::default()
             })),
             observed_usage: Some(harw_types::TokenUsage {
@@ -2438,16 +2568,32 @@ mod tests {
             }),
             ..Default::default()
         };
-        feed(&mut state, 2, turn(context("older", Some(observed.clone()))));
-        feed(&mut state, 3, SessionFrame::Child {
-            agent: SessionId::from_str("child"),
-            parent: Some(SessionId::from_str("s1")),
-            role: "worker".into(),
-            event: context("t1", Some(observed.clone())),
-        });
-        assert!(snapshot(&state).turn_context.is_none(), "catch-up is hidden");
+        feed(
+            &mut state,
+            2,
+            turn(context("older", Some(observed.clone()))),
+        );
+        feed(
+            &mut state,
+            3,
+            SessionFrame::Child {
+                agent: SessionId::from_str("child"),
+                parent: Some(SessionId::from_str("s1")),
+                role: "worker".into(),
+                event: context("t1", Some(observed.clone())),
+            },
+        );
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "catch-up is hidden"
+        );
         let before = state.context.snapshot().and_then(|current| current.round);
-        assert!(before.ok_or("original round missing")?.diagnostics.is_none());
+        assert!(
+            before
+                .ok_or("original round missing")?
+                .diagnostics
+                .is_none()
+        );
         feed(&mut state, 4, turn(context("t1", Some(observed))));
         feed(&mut state, 6, presence());
         let shown = snapshot(&state).turn_context.ok_or("context missing")?;
@@ -2457,7 +2603,10 @@ mod tests {
         let diagnostics = round.diagnostics.ok_or("diagnostics missing")?;
         assert_eq!(diagnostics.estimated_prompt_tokens, 29);
         assert_eq!(diagnostics.residual_tokens.as_deref(), Some("-29"));
-        let inspector = diagnostics.inspector.as_ref().ok_or("missing request inspector")?;
+        let inspector = diagnostics
+            .inspector
+            .as_ref()
+            .ok_or("missing request inspector")?;
         assert_eq!(inspector.revision.as_deref(), Some("fedcba9876543210"));
         assert_eq!(inspector.round, 2);
         assert_eq!(inspector.system_tokens, 29);
@@ -2508,30 +2657,58 @@ mod tests {
         feed(&mut state, 0, presence());
         feed(&mut state, 0, started());
         feed(&mut state, 1, turn(context("t1", None)));
-        feed(&mut state, 2, turn(TurnEvent::TurnAborted { turn_id: TurnId::from_str("t1") }));
-        assert!(snapshot(&state).turn_context.is_none(), "tail refresh is hidden");
+        feed(
+            &mut state,
+            2,
+            turn(TurnEvent::TurnAborted {
+                turn_id: TurnId::from_str("t1"),
+            }),
+        );
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "tail refresh is hidden"
+        );
         state.attached(&ack(HostedState::Idle, at(3)), true);
         feed(&mut state, 3, presence());
-        assert_eq!(snapshot(&state).turn_context.ok_or("last round missing")?.turn_id, "t1");
+        assert_eq!(
+            snapshot(&state)
+                .turn_context
+                .ok_or("last round missing")?
+                .turn_id,
+            "t1"
+        );
 
-        feed(&mut state, 4, turn(TurnEvent::TurnStarted {
-            turn_id: TurnId::from_str("t2"),
-            thread_id: ThreadId::from_str("th1"),
-        }));
+        feed(
+            &mut state,
+            4,
+            turn(TurnEvent::TurnStarted {
+                turn_id: TurnId::from_str("t2"),
+                thread_id: ThreadId::from_str("th1"),
+            }),
+        );
         feed(&mut state, 5, turn(context("t1", Some(Default::default()))));
-        assert!(snapshot(&state).turn_context.is_none(), "old turn cannot appear in the new turn");
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "old turn cannot appear in the new turn"
+        );
         feed(&mut state, 6, turn(context("t2", None)));
         assert!(snapshot(&state).turn_context.is_some());
 
         state.begin_worker();
-        assert!(snapshot(&state).turn_context.is_none(), "a replacement worker starts without data");
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "a replacement worker starts without data"
+        );
         state.attached(&ack(HostedState::Running, at(0)), true);
         feed(&mut state, 0, presence());
         feed(&mut state, 1, started());
         feed(&mut state, 2, turn(context("t1", None)));
         assert!(snapshot(&state).turn_context.is_some());
         state.resume(2);
-        assert!(snapshot(&state).turn_context.is_none(), "a new host starts without data");
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "a new host starts without data"
+        );
         Ok(())
     }
 
@@ -2550,10 +2727,15 @@ mod tests {
         feed(&mut state, 0, started());
         feed(&mut state, 1, turn(context("t1", Some(Default::default()))));
         feed(&mut state, 2, presence());
-        assert!(snapshot(&state).turn_context.is_none(), "prior worker's measurements are cleared");
+        assert!(
+            snapshot(&state).turn_context.is_none(),
+            "prior worker's measurements are cleared"
+        );
 
         feed(&mut state, 3, turn(context("t1", None)));
-        let current = snapshot(&state).turn_context.ok_or("current worker's round missing")?;
+        let current = snapshot(&state)
+            .turn_context
+            .ok_or("current worker's round missing")?;
         assert_eq!(current.turn_id, "t1");
         assert!(current.round.ok_or("round missing")?.diagnostics.is_none());
         Ok(())
@@ -2585,7 +2767,10 @@ mod tests {
         assert!(shown.round.is_none());
         let captured = shown.compaction.ok_or("compaction missing")?;
         assert_eq!((captured.items_before, captured.items_after), (5, 2));
-        assert_eq!((captured.tokens_before, captured.tokens_after), (None, Some(51)));
+        assert_eq!(
+            (captured.tokens_before, captured.tokens_after),
+            (None, Some(51))
+        );
         assert!(captured.summarized);
         Ok(())
     }

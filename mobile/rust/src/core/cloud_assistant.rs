@@ -6,12 +6,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    ArchiveParams, CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit, CloudAssistantSharedCommandV1,
-    valid_cloud_assistant_model_route,
-    CloudAssistantSharedSnapshotV1, CloudAssistantSharedStatusV1, CloudAssistantSnapshot,
-    CloudAssistantStatus, CloudAssistantSubmit, CloudAssistantTurn, RenameParams,
-    SetProjectParams,
-    features,
+    ArchiveParams, CloudAssistantModelSubmitV1, CloudAssistantRecallSubmit,
+    CloudAssistantSharedCommandV1, CloudAssistantSharedSnapshotV1, CloudAssistantSharedStatusV1,
+    CloudAssistantSnapshot, CloudAssistantStatus, CloudAssistantSubmit, CloudAssistantTurn,
+    RenameParams, SetProjectParams, features, valid_cloud_assistant_model_route,
 };
 
 use super::{
@@ -87,10 +85,17 @@ pub enum MobileCloudAssistantSharedCommand {
     Status,
     Provision,
     RequestJoin,
-    Approve { request_id: String },
-    WithdrawOrRemove { request_id: String },
+    Approve {
+        request_id: String,
+    },
+    WithdrawOrRemove {
+        request_id: String,
+    },
     RevokeRoom,
-    Submit { client_message_id: String, text: String },
+    Submit {
+        client_message_id: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -123,7 +128,10 @@ pub struct MobileCloudAssistantSharedSnapshot {
 #[uniffi::export]
 impl MobileCore {
     /// Reads the native hello grant without an outgoing request.
-    pub fn cloud_assistant_access(&self, profile: ServerProfile) -> Option<Arc<CloudAssistantAccess>> {
+    pub fn cloud_assistant_access(
+        &self,
+        profile: ServerProfile,
+    ) -> Option<Arc<CloudAssistantAccess>> {
         let profile = ValidatedProfile::new(profile).ok()?.profile;
         let state = self.shared.state();
         let link = state.active().ok()?;
@@ -147,64 +155,104 @@ impl MobileCore {
     pub fn cloud_assistant_recall_supported(&self, access: Arc<CloudAssistantAccess>) -> bool {
         access.link.upgrade().is_some_and(|link| {
             enabled(&self.shared.state(), &link, &access.profile)
-                && link.backend.features().iter().any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1)
+                && link
+                    .backend
+                    .features()
+                    .iter()
+                    .any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1)
         })
     }
 
     pub fn cloud_assistant_models_supported(&self, access: Arc<CloudAssistantAccess>) -> bool {
         access.link.upgrade().is_some_and(|link| {
             enabled(&self.shared.state(), &link, &access.profile)
-                && link.backend.features().iter().any(|feature| feature == features::CLOUD_ASSISTANT_MODELS_V1)
+                && link
+                    .backend
+                    .features()
+                    .iter()
+                    .any(|feature| feature == features::CLOUD_ASSISTANT_MODELS_V1)
         })
     }
 
-    pub fn cloud_assistant_models(&self, access: Arc<CloudAssistantAccess>) -> Result<Vec<String>, MobileError> {
+    pub fn cloud_assistant_models(
+        &self,
+        access: Arc<CloudAssistantAccess>,
+    ) -> Result<Vec<String>, MobileError> {
         if !self.cloud_assistant_models_supported(Arc::clone(&access)) {
-            return Err(MobileError::Denied { detail: "Cloud Assistant model selection not negotiated".into() });
+            return Err(MobileError::Denied {
+                detail: "Cloud Assistant model selection not negotiated".into(),
+            });
         }
-        let models = self.assistant_request(access, REQUEST_TIMEOUT, false, |port| port.cloud_assistant_models())?;
-        if models.len() > 128 || models.iter().any(|model| !valid_cloud_assistant_model_route(model)) {
-            return Err(MobileError::Denied { detail: "Invalid Cloud Assistant model catalog".into() });
+        let models = self.assistant_request(access, REQUEST_TIMEOUT, false, |port| {
+            port.cloud_assistant_models()
+        })?;
+        if models.len() > 128
+            || models
+                .iter()
+                .any(|model| !valid_cloud_assistant_model_route(model))
+        {
+            return Err(MobileError::Denied {
+                detail: "Invalid Cloud Assistant model catalog".into(),
+            });
         }
         Ok(models)
     }
 
     pub fn cloud_assistant_submit_model(
-        &self, access: Arc<CloudAssistantAccess>, client_message_id: String, text: String,
-        model: String, recall_message_ids: Vec<String>,
+        &self,
+        access: Arc<CloudAssistantAccess>,
+        client_message_id: String,
+        text: String,
+        model: String,
+        recall_message_ids: Vec<String>,
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
         validate_message(&client_message_id, &text)?;
-        if !valid_cloud_assistant_model_route(&model) || recall_message_ids.len() > MAX_RECALL_TURNS
-            || recall_message_ids.iter().enumerate().any(|(idx, id)| {
-                !valid_id(id) || recall_message_ids[..idx].contains(id)
-            })
+        if !valid_cloud_assistant_model_route(&model)
+            || recall_message_ids.len() > MAX_RECALL_TURNS
+            || recall_message_ids
+                .iter()
+                .enumerate()
+                .any(|(idx, id)| !valid_id(id) || recall_message_ids[..idx].contains(id))
             || !self.cloud_assistant_models_supported(Arc::clone(&access))
-            || (!recall_message_ids.is_empty() && !self.cloud_assistant_recall_supported(Arc::clone(&access)))
+            || (!recall_message_ids.is_empty()
+                && !self.cloud_assistant_recall_supported(Arc::clone(&access)))
         {
-            return Err(MobileError::Denied { detail: "Invalid or unsupported Cloud Assistant model selection".into() });
+            return Err(MobileError::Denied {
+                detail: "Invalid or unsupported Cloud Assistant model selection".into(),
+            });
         }
         self.assistant_call(access, SUBMIT_TIMEOUT, move |port| {
-            port.cloud_assistant_submit_model(CloudAssistantModelSubmitV1 { client_message_id, text, model, recall_message_ids })
+            port.cloud_assistant_submit_model(CloudAssistantModelSubmitV1 {
+                client_message_id,
+                text,
+                model,
+                recall_message_ids,
+            })
         })
     }
 
     /// Local probe only; no new connection, server lookup, or fallback.
     pub fn cloud_assistant_shared_supported(&self, access: Arc<CloudAssistantAccess>) -> bool {
-        access.link.upgrade().is_some_and(|link| {
-            shared_enabled(&self.shared.state(), &link, &access.profile)
-        })
+        access
+            .link
+            .upgrade()
+            .is_some_and(|link| shared_enabled(&self.shared.state(), &link, &access.profile))
     }
 
     /// Full BLAKE3 fingerprint of this runtime's immutable public enrollment
     /// key. It uses the same bytes as gateway node pinning, not returned join
     /// metadata. This is for independent comparison by the device owner.
     pub fn cloud_assistant_shared_device_fingerprint(
-        &self, access: Arc<CloudAssistantAccess>,
+        &self,
+        access: Arc<CloudAssistantAccess>,
     ) -> Option<String> {
-        if !self.cloud_assistant_shared_supported(Arc::clone(&access)) { return None; }
+        if !self.cloud_assistant_shared_supported(Arc::clone(&access)) {
+            return None;
+        }
         let public_key = hex::decode(self.enrollment().public_key_hex).ok()?;
         let fingerprint = blake3::hash(&public_key).to_hex().to_string();
-        self.cloud_assistant_shared_supported(access).then_some(fingerprint)
+        self.cloud_assistant_shared_supported(access)
+            .then_some(fingerprint)
     }
 
     /// Typed, separate shared room request on the one originally admitted link.
@@ -221,29 +269,44 @@ impl MobileCore {
                 return Err(MobileError::Disconnected);
             }
             if !shared_enabled(&state, &link, &access.profile) {
-                return Err(MobileError::Denied { detail: "Shared Cloud Assistant not negotiated".into() });
+                return Err(MobileError::Denied {
+                    detail: "Shared Cloud Assistant not negotiated".into(),
+                });
             }
         }
         let request = shared_command(command)?;
         let mutation = !matches!(request, CloudAssistantSharedCommandV1::Status);
         let timeout = if matches!(request, CloudAssistantSharedCommandV1::Submit { .. }) {
             SUBMIT_TIMEOUT
-        } else { REQUEST_TIMEOUT };
+        } else {
+            REQUEST_TIMEOUT
+        };
         let shared = Arc::clone(&self.shared);
         self.run(async move {
             if !shared_enabled(&shared.state(), &link, &access.profile) {
                 return Err(MobileError::Disconnected);
             }
-            let result = link.request_with_revocation_policy(
-                timeout, link.backend.port().cloud_assistant_shared(request), false,
-            ).await;
+            let result = link
+                .request_with_revocation_policy(
+                    timeout,
+                    link.backend.port().cloud_assistant_shared(request),
+                    false,
+                )
+                .await;
             let reply = match result {
-                Err(MobileError::Disconnected | MobileError::Transport { .. } | MobileError::Internal { .. })
-                    if mutation => return Err(shared_ambiguous()),
+                Err(
+                    MobileError::Disconnected
+                    | MobileError::Transport { .. }
+                    | MobileError::Internal { .. },
+                ) if mutation => return Err(shared_ambiguous()),
                 any => any?,
             };
             if !shared_enabled(&shared.state(), &link, &access.profile) {
-                return Err(if mutation { shared_ambiguous() } else { MobileError::Disconnected });
+                return Err(if mutation {
+                    shared_ambiguous()
+                } else {
+                    MobileError::Disconnected
+                });
             }
             match shared_snapshot(reply) {
                 Err(_) if mutation => Err(shared_ambiguous()),
@@ -256,21 +319,27 @@ impl MobileCore {
         &self,
         access: Arc<CloudAssistantAccess>,
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
-        self.assistant_call(access, REQUEST_TIMEOUT, |port| port.cloud_assistant_status())
+        self.assistant_call(access, REQUEST_TIMEOUT, |port| {
+            port.cloud_assistant_status()
+        })
     }
 
     pub fn cloud_assistant_provision(
         &self,
         access: Arc<CloudAssistantAccess>,
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
-        self.assistant_call(access, REQUEST_TIMEOUT, |port| port.cloud_assistant_provision())
+        self.assistant_call(access, REQUEST_TIMEOUT, |port| {
+            port.cloud_assistant_provision()
+        })
     }
 
     pub fn cloud_assistant_revoke(
         &self,
         access: Arc<CloudAssistantAccess>,
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
-        self.assistant_call(access, REQUEST_TIMEOUT, |port| port.cloud_assistant_revoke())
+        self.assistant_call(access, REQUEST_TIMEOUT, |port| {
+            port.cloud_assistant_revoke()
+        })
     }
 
     /// Human-initiated, typed session management. No model action invokes this.
@@ -301,7 +370,10 @@ impl MobileCore {
     ) -> Result<(), MobileError> {
         let session_id = parse_session_id(session_id)?;
         self.assistant_session_change(access, move |port| {
-            port.archive(ArchiveParams { session_id, archived: true })
+            port.archive(ArchiveParams {
+                session_id,
+                archived: true,
+            })
         })
     }
 
@@ -314,7 +386,10 @@ impl MobileCore {
         let session_id = parse_session_id(session_id)?;
         super::validate_existing_project_key(&project_key)?;
         self.assistant_request(access, REQUEST_TIMEOUT, true, move |port| {
-            port.set_existing_project(SetProjectParams { session_id, project_key })
+            port.set_existing_project(SetProjectParams {
+                session_id,
+                project_key,
+            })
         })
     }
 
@@ -326,7 +401,10 @@ impl MobileCore {
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
         validate_message(&client_message_id, &text)?;
         self.assistant_call(access, SUBMIT_TIMEOUT, move |port| {
-            port.cloud_assistant_submit(CloudAssistantSubmit { client_message_id, text })
+            port.cloud_assistant_submit(CloudAssistantSubmit {
+                client_message_id,
+                text,
+            })
         })
     }
 
@@ -341,21 +419,28 @@ impl MobileCore {
     ) -> Result<MobileCloudAssistantSnapshot, MobileError> {
         validate_message(&client_message_id, &text)?;
         if !(1..=MAX_RECALL_TURNS).contains(&recall_message_ids.len())
-            || recall_message_ids.iter().enumerate().any(|(idx, id)| {
-                !valid_id(id) || recall_message_ids[..idx].contains(id)
-            })
+            || recall_message_ids
+                .iter()
+                .enumerate()
+                .any(|(idx, id)| !valid_id(id) || recall_message_ids[..idx].contains(id))
         {
-            return Err(MobileError::Denied { detail: "Invalid Cloud Assistant recall selection".into() });
+            return Err(MobileError::Denied {
+                detail: "Invalid Cloud Assistant recall selection".into(),
+            });
         }
         if !self.cloud_assistant_access_current(Arc::clone(&access)) {
             return Err(MobileError::Disconnected);
         }
         if !self.cloud_assistant_recall_supported(Arc::clone(&access)) {
-            return Err(MobileError::Denied { detail: "Cloud Assistant recall was not negotiated".into() });
+            return Err(MobileError::Denied {
+                detail: "Cloud Assistant recall was not negotiated".into(),
+            });
         }
         self.assistant_call(access, SUBMIT_TIMEOUT, move |port| {
             port.cloud_assistant_submit_with_recall(CloudAssistantRecallSubmit {
-                client_message_id, text, recall_message_ids,
+                client_message_id,
+                text,
+                recall_message_ids,
             })
         })
     }
@@ -363,14 +448,20 @@ impl MobileCore {
 
 fn shared_enabled(state: &CoreState, link: &Arc<Link>, profile: &ServerProfile) -> bool {
     enabled(state, link, profile)
-        && link.backend.features().iter().any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1)
+        && link
+            .backend
+            .features()
+            .iter()
+            .any(|f| f == features::CLOUD_ASSISTANT_SHARED_V1)
 }
 
 fn shared_ambiguous() -> MobileError {
     MobileError::Ambiguous { detail: "Shared Cloud Assistant: the operation might have reached this room; reload before retrying".into() }
 }
 
-fn shared_command(input: MobileCloudAssistantSharedCommand) -> Result<CloudAssistantSharedCommandV1, MobileError> {
+fn shared_command(
+    input: MobileCloudAssistantSharedCommand,
+) -> Result<CloudAssistantSharedCommandV1, MobileError> {
     use CloudAssistantSharedCommandV1 as Wire;
     use MobileCloudAssistantSharedCommand as Mobile;
     Ok(match input {
@@ -380,30 +471,43 @@ fn shared_command(input: MobileCloudAssistantSharedCommand) -> Result<CloudAssis
         Mobile::Approve { request_id } | Mobile::WithdrawOrRemove { request_id }
             if !valid_request_id(&request_id) =>
         {
-            return Err(MobileError::Denied { detail: "Invalid shared-room request ID".into() });
+            return Err(MobileError::Denied {
+                detail: "Invalid shared-room request ID".into(),
+            });
         }
         Mobile::Approve { request_id } => Wire::Approve { request_id },
         Mobile::WithdrawOrRemove { request_id } => Wire::WithdrawOrRemove { request_id },
         Mobile::RevokeRoom => Wire::RevokeRoom,
-        Mobile::Submit { client_message_id, text } => {
+        Mobile::Submit {
+            client_message_id,
+            text,
+        } => {
             validate_message(&client_message_id, &text)?;
-            Wire::Submit { client_message_id, text }
+            Wire::Submit {
+                client_message_id,
+                text,
+            }
         }
     })
 }
 
 fn stable_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 fn nonzero_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len
-        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && s.bytes().any(|b| b != b'0')
 }
 
-fn valid_request_id(id: &str) -> bool { nonzero_lower_hex(id, 32) }
+fn valid_request_id(id: &str) -> bool {
+    nonzero_lower_hex(id, 32)
+}
 
 fn valid_turn(turn: &CloudAssistantTurn) -> bool {
     validate_message(&turn.client_message_id, &turn.text).is_ok()
@@ -411,18 +515,26 @@ fn valid_turn(turn: &CloudAssistantTurn) -> bool {
         && turn.answer.len() <= MAX_SHARED_ANSWER_BYTES
 }
 
-fn shared_snapshot(wire: CloudAssistantSharedSnapshotV1) -> Result<MobileCloudAssistantSharedSnapshot, MobileError> {
+fn shared_snapshot(
+    wire: CloudAssistantSharedSnapshotV1,
+) -> Result<MobileCloudAssistantSharedSnapshot, MobileError> {
     use CloudAssistantSharedStatusV1 as Wire;
     use MobileCloudAssistantSharedStatus as Mobile;
-    let invalid = || MobileError::Session { detail: "Invalid shared Cloud Assistant snapshot".into() };
+    let invalid = || MobileError::Session {
+        detail: "Invalid shared Cloud Assistant snapshot".into(),
+    };
     let owner = wire.status == Wire::Owner;
     let participant = wire.status == Wire::Participant;
     let pending = wire.status == Wire::Pending;
     if (pending || participant) != wire.own_request_id.is_some()
-        || wire.own_request_id.as_deref().is_some_and(|id| !valid_request_id(id))
+        || wire
+            .own_request_id
+            .as_deref()
+            .is_some_and(|id| !valid_request_id(id))
         || (!owner && !wire.devices.is_empty())
         || (!(owner || participant) && !wire.turns.is_empty())
-        || wire.devices.len() > MAX_SHARED_DEVICES || wire.turns.len() > MAX_SHARED_TURNS
+        || wire.devices.len() > MAX_SHARED_DEVICES
+        || wire.turns.len() > MAX_SHARED_TURNS
     {
         return Err(invalid());
     }
@@ -431,11 +543,22 @@ fn shared_snapshot(wire: CloudAssistantSharedSnapshotV1) -> Result<MobileCloudAs
         let mut devices = HashSet::new();
         let mut turns = HashSet::new();
         if wire.devices.iter().any(|row| {
-            !valid_request_id(&row.request_id) || !stable_id(&row.device_id) || !stable_id(&row.node_id)
+            !valid_request_id(&row.request_id)
+                || !stable_id(&row.device_id)
+                || !stable_id(&row.node_id)
                 || !nonzero_lower_hex(&row.key_fingerprint_hex, 64)
-                || !requests.insert(row.request_id.as_str()) || !devices.insert(row.device_id.as_str())
-        }) || wire.turns.iter().any(|turn| !valid_turn(turn) || !turns.insert(turn.client_message_id.as_str()))
-            || wire.turns.iter().map(|turn| turn.text.len() + turn.answer.len()).sum::<usize>() > MAX_SHARED_HISTORY_BYTES
+                || !requests.insert(row.request_id.as_str())
+                || !devices.insert(row.device_id.as_str())
+        }) || wire
+            .turns
+            .iter()
+            .any(|turn| !valid_turn(turn) || !turns.insert(turn.client_message_id.as_str()))
+            || wire
+                .turns
+                .iter()
+                .map(|turn| turn.text.len() + turn.answer.len())
+                .sum::<usize>()
+                > MAX_SHARED_HISTORY_BYTES
         {
             return Err(invalid());
         }
@@ -449,25 +572,43 @@ fn shared_snapshot(wire: CloudAssistantSharedSnapshotV1) -> Result<MobileCloudAs
             Wire::Participant => Mobile::Participant,
             Wire::Revoked => Mobile::Revoked,
         },
-        turns: wire.turns.into_iter().map(|turn| MobileCloudAssistantTurn {
-            client_message_id: turn.client_message_id, text: turn.text, answer: turn.answer,
-        }).collect(),
+        turns: wire
+            .turns
+            .into_iter()
+            .map(|turn| MobileCloudAssistantTurn {
+                client_message_id: turn.client_message_id,
+                text: turn.text,
+                answer: turn.answer,
+            })
+            .collect(),
         own_request_id: wire.own_request_id,
-        devices: wire.devices.into_iter().map(|row| MobileCloudAssistantSharedDevice {
-            request_id: row.request_id, device_id: row.device_id, node_id: row.node_id,
-            key_fingerprint_hex: row.key_fingerprint_hex, pending: row.pending,
-        }).collect(),
+        devices: wire
+            .devices
+            .into_iter()
+            .map(|row| MobileCloudAssistantSharedDevice {
+                request_id: row.request_id,
+                device_id: row.device_id,
+                node_id: row.node_id,
+                key_fingerprint_hex: row.key_fingerprint_hex,
+                pending: row.pending,
+            })
+            .collect(),
     })
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn validate_message(id: &str, text: &str) -> Result<(), MobileError> {
     if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || !valid_id(id) {
-        return Err(MobileError::Denied { detail: "Invalid cloud assistant message".into() });
+        return Err(MobileError::Denied {
+            detail: "Invalid cloud assistant message".into(),
+        });
     }
     Ok(())
 }
@@ -484,18 +625,26 @@ impl MobileCore {
             + Send
             + 'static,
     {
-        self.assistant_request(access, timeout, false, request).map(Into::into)
+        self.assistant_request(access, timeout, false, request)
+            .map(Into::into)
     }
 
-    fn assistant_session_change<F>(&self, access: Arc<CloudAssistantAccess>, request: F) -> Result<(), MobileError>
+    fn assistant_session_change<F>(
+        &self,
+        access: Arc<CloudAssistantAccess>,
+        request: F,
+    ) -> Result<(), MobileError>
     where
-        F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, harw_protocol::session_wire::SessionRow>
+        F: for<'a> FnOnce(
+                &'a dyn SessionPort,
+            ) -> PortFuture<'a, harw_protocol::session_wire::SessionRow>
             + Send
             + 'static,
     {
         // The ordinary host checks the actual session, tenant and share mode
         // before making a change. Keep ordinary row contents on the Rust side.
-        self.assistant_request(access, REQUEST_TIMEOUT, true, request).map(|_| ())
+        self.assistant_request(access, REQUEST_TIMEOUT, true, request)
+            .map(|_| ())
     }
 
     fn assistant_request<T, F>(
@@ -540,6 +689,13 @@ fn enabled(state: &CoreState, link: &Arc<Link>, profile: &ServerProfile) -> bool
         && link.backend.kind() == BackendKind::Remote
         && caps.observe
         && caps.steer
-        && state.profile.as_ref().is_some_and(|selected| &selected.profile == profile)
-        && link.backend.features().iter().any(|feature| feature == features::CLOUD_ASSISTANT_V1)
+        && state
+            .profile
+            .as_ref()
+            .is_some_and(|selected| &selected.profile == profile)
+        && link
+            .backend
+            .features()
+            .iter()
+            .any(|feature| feature == features::CLOUD_ASSISTANT_V1)
 }

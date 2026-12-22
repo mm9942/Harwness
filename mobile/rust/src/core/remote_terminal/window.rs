@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use harwness_sdk::{TerminalConnection, TerminalEvent, TerminalRefusal, TerminalSize};
@@ -107,8 +107,12 @@ impl MobileTerminalStreamIssue {
     fn message(self) -> &'static str {
         match self {
             Self::Denied => "Terminal stream denied. The final state is unknown.",
-            Self::InputUnconfirmed => "The connection ended before all input was confirmed. Nothing will be resent. Check the original terminal before typing again.",
-            Self::Ended => "Terminal stream ended. Refresh the original source to check the receipt.",
+            Self::InputUnconfirmed => {
+                "The connection ended before all input was confirmed. Nothing will be resent. Check the original terminal before typing again."
+            }
+            Self::Ended => {
+                "Terminal stream ended. Refresh the original source to check the receipt."
+            }
             Self::InputRefused => "The host accepted no input. Nothing will be resent.",
             Self::PasteLimit => "Paste exceeds the terminal input limit.",
             Self::PasteTerminator => "Paste contains a terminal paste terminator.",
@@ -185,7 +189,9 @@ impl MobileTerminalFrame {
         previous: Option<Arc<MobileTerminalFrame>>,
     ) -> Option<MobileTerminalScreenUpdate> {
         let screen = self.screen.as_ref()?;
-        let base = previous.as_deref().and_then(|frame| self.comparable_screen(frame))
+        let base = previous
+            .as_deref()
+            .and_then(|frame| self.comparable_screen(frame))
             .filter(|base| base.rows.len() == screen.rows.len());
         Some(MobileTerminalScreenUpdate {
             replace: base.is_none(),
@@ -242,12 +248,18 @@ fn screen_row_changes(
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            if previous.and_then(|base| base.rows.get(index)).is_some_and(|prior| Arc::ptr_eq(prior, row)) {
+            if previous
+                .and_then(|base| base.rows.get(index))
+                .is_some_and(|prior| Arc::ptr_eq(prior, row))
+            {
                 return None;
             }
             Some(MobileTerminalRowChange {
                 index: index as u16,
-                row: MobileTerminalRow { text: row.text.clone(), styles: row.styles.clone() },
+                row: MobileTerminalRow {
+                    text: row.text.clone(),
+                    styles: row.styles.clone(),
+                },
             })
         })
         .collect()
@@ -282,7 +294,9 @@ impl Control {
 
     fn advance_display_epoch(&self) -> Result<()> {
         self.display_epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| epoch.checked_add(1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
             .map(|_| ())
             .map_err(|_| Error::Unknown)
     }
@@ -582,8 +596,15 @@ enum Pending {
     Detach,
 }
 
-fn disconnect_notice(pending: &VecDeque<Pending>, sending_input: bool) -> MobileTerminalStreamIssue {
-    if sending_input || pending.iter().any(|entry| matches!(entry, Pending::Input(_))) {
+fn disconnect_notice(
+    pending: &VecDeque<Pending>,
+    sending_input: bool,
+) -> MobileTerminalStreamIssue {
+    if sending_input
+        || pending
+            .iter()
+            .any(|entry| matches!(entry, Pending::Input(_)))
+    {
         MobileTerminalStreamIssue::InputUnconfirmed
     } else {
         MobileTerminalStreamIssue::Ended
@@ -737,7 +758,9 @@ impl MobileTerminalWindow {
         if CURSOR_KEY_BYTES > self.input_limit || self.control.allowed(lease, epoch).is_none() {
             return false;
         }
-        self.commands.try_send(Command::CursorKey { lease, epoch, key }).is_ok()
+        self.commands
+            .try_send(Command::CursorKey { lease, epoch, key })
+            .is_ok()
     }
 
     pub fn paste_terminal_input(&self, lease: u64, epoch: u64, bytes: Vec<u8>) -> bool {
@@ -747,18 +770,32 @@ impl MobileTerminalWindow {
         {
             return false;
         }
-        self.commands.try_send(Command::Paste { lease, epoch, bytes }).is_ok()
+        self.commands
+            .try_send(Command::Paste {
+                lease,
+                epoch,
+                bytes,
+            })
+            .is_ok()
     }
 
     pub fn resize_terminal(&self, lease: u64, epoch: u64, rows: u16, cols: u16) -> Option<u64> {
         let size = dimensions(rows, cols).ok()?;
         self.control.allowed(lease, epoch)?;
         let permit = self.commands.try_reserve().ok()?;
-        let prior = self.resize_requests
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| prior.checked_add(1))
+        let prior = self
+            .resize_requests
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
+                prior.checked_add(1)
+            })
             .ok()?;
         let request = prior + 1;
-        permit.send(Command::Resize { lease, epoch, request, size });
+        permit.send(Command::Resize {
+            lease,
+            epoch,
+            request,
+            size,
+        });
         Some(request)
     }
 
@@ -830,7 +867,8 @@ impl MobileTerminalWindow {
     /// Frozen text belongs to the source view and the intact renderer epoch
     /// from which it was selected. A gap, resize or screen switch retires it immediately.
     pub fn can_read_selection(&self, display_epoch: u64) -> bool {
-        self.can_read_screen() && self.control.display_epoch.load(Ordering::Acquire) == display_epoch
+        self.can_read_screen()
+            && self.control.display_epoch.load(Ordering::Acquire) == display_epoch
     }
 
     pub async fn next_frame(self: Arc<Self>, after: u64) -> Option<Arc<MobileTerminalFrame>> {
@@ -933,14 +971,22 @@ impl Worker {
             // Only dispatch these bytes on this turn. Output may change the
             // mouse mode while the original gesture waits behind a receipt.
             let encoded_scroll = match candidate {
-                Some(Command::Scroll { lease, epoch, delta, row, col, .. }) => {
-                    self.parser.scroll_input(*delta, *row, *col).map(|bytes| Command::Input {
+                Some(Command::Scroll {
+                    lease,
+                    epoch,
+                    delta,
+                    row,
+                    col,
+                    ..
+                }) => self
+                    .parser
+                    .scroll_input(*delta, *row, *col)
+                    .map(|bytes| Command::Input {
                         lease: *lease,
                         epoch: *epoch,
                         bytes,
                         keyboard: false,
-                    })
-                }
+                    }),
                 _ => None,
             };
             let candidate = encoded_scroll.as_ref().or(candidate);
@@ -988,8 +1034,12 @@ impl Worker {
                 continue;
             }
             if ready && let Some(command) = deferred.take() {
-                self.dispatch(encoded_scroll.unwrap_or(command), immediate, deferred_focus.take())
-                    .await?;
+                self.dispatch(
+                    encoded_scroll.unwrap_or(command),
+                    immediate,
+                    deferred_focus.take(),
+                )
+                .await?;
                 // Poll a ready receipt or echo before draining further queued input.
                 prefer_event = true;
             }
@@ -1109,7 +1159,10 @@ impl Worker {
                     self.resize_completed(*request, *size, Some(true));
                     return Ok(());
                 }
-                Pending::Resize { request: *request, size: *size }
+                Pending::Resize {
+                    request: *request,
+                    size: *size,
+                }
             }
             Command::Scroll { delta, .. } => {
                 self.parser.scroll(*delta);
@@ -1191,10 +1244,16 @@ impl Worker {
             }
             TerminalEvent::Resized(size) => {
                 dimensions(size.rows, size.cols)?;
-                let Some(Pending::Resize { request, size: expected }) = self.pending.pop_front() else {
+                let Some(Pending::Resize {
+                    request,
+                    size: expected,
+                }) = self.pending.pop_front()
+                else {
                     return Err(Error::Unknown);
                 };
-                if size != expected { return Err(Error::Unknown) }
+                if size != expected {
+                    return Err(Error::Unknown);
+                }
                 self.parser.resize(size.rows, size.cols);
                 self.control.advance_display_epoch()?;
                 self.status.rows = size.rows;
@@ -1203,10 +1262,16 @@ impl Worker {
                 self.resize_completed(request, size, Some(true));
             }
             TerminalEvent::ResizeRefused(size) => {
-                let Some(Pending::Resize { request, size: expected }) = self.pending.pop_front() else {
+                let Some(Pending::Resize {
+                    request,
+                    size: expected,
+                }) = self.pending.pop_front()
+                else {
                     return Err(Error::Unknown);
                 };
-                if size != expected { return Err(Error::Unknown) }
+                if size != expected {
+                    return Err(Error::Unknown);
+                }
                 self.resize_completed(request, size, Some(false));
             }
             TerminalEvent::InputConsumed { offset, bytes } => {
@@ -1251,7 +1316,10 @@ impl Worker {
         // Keep this result in subsequent frames. Watch can coalesce a resize
         // acknowledgment with newer output before Android reads it.
         self.resize_receipt = Some(MobileTerminalResizeReceipt {
-            request, rows: size.rows, cols: size.cols, accepted,
+            request,
+            rows: size.rows,
+            cols: size.cols,
+            accepted,
         });
         self.dirty = true;
     }
@@ -1297,17 +1365,32 @@ mod tests {
     #[test]
     fn disconnect_warns_for_attempted_input_without_a_receipt() {
         let controls = VecDeque::from([
-            Pending::Resize { request: 1, size: TerminalSize { rows: 24, cols: 80 } },
+            Pending::Resize {
+                request: 1,
+                size: TerminalSize { rows: 24, cols: 80 },
+            },
             Pending::Detach,
         ]);
-        assert_eq!(disconnect_notice(&controls, false), MobileTerminalStreamIssue::Ended);
-        assert_eq!(disconnect_notice(&controls, true), MobileTerminalStreamIssue::InputUnconfirmed);
+        assert_eq!(
+            disconnect_notice(&controls, false),
+            MobileTerminalStreamIssue::Ended
+        );
+        assert_eq!(
+            disconnect_notice(&controls, true),
+            MobileTerminalStreamIssue::InputUnconfirmed
+        );
 
         let mut pending = controls;
         pending.push_front(Pending::Input(3));
-        assert_eq!(disconnect_notice(&pending, false), MobileTerminalStreamIssue::InputUnconfirmed);
+        assert_eq!(
+            disconnect_notice(&pending, false),
+            MobileTerminalStreamIssue::InputUnconfirmed
+        );
         assert!(matches!(pending.pop_front(), Some(Pending::Input(3))));
-        assert_eq!(disconnect_notice(&pending, false), MobileTerminalStreamIssue::Ended);
+        assert_eq!(
+            disconnect_notice(&pending, false),
+            MobileTerminalStreamIssue::Ended
+        );
     }
 
     #[test]
@@ -1400,12 +1483,18 @@ mod tests {
         ];
         let _ = parser.project();
         for (key, suffix) in keys {
-            assert_eq!(key.encode(parser.application_cursor()), [0x1b, b'[', suffix]);
+            assert_eq!(
+                key.encode(parser.application_cursor()),
+                [0x1b, b'[', suffix]
+            );
         }
 
         assert!(parser.push(0, b"\x1b[?1h"));
         for (key, suffix) in keys {
-            assert_eq!(key.encode(parser.application_cursor()), [0x1b, b'O', suffix]);
+            assert_eq!(
+                key.encode(parser.application_cursor()),
+                [0x1b, b'O', suffix]
+            );
         }
         assert!(parser.push(parser.offset, b"\x1b[?1l"));
         assert_eq!(
@@ -1462,7 +1551,12 @@ mod tests {
         assert!(update.replace);
         assert_eq!(update.display_epoch, 1);
         assert_eq!(update.changed.len(), 4);
-        assert!(update.changed.iter().all(|change| !change.row.text.contains("before")));
+        assert!(
+            update
+                .changed
+                .iter()
+                .all(|change| !change.row.text.contains("before"))
+        );
     }
 
     #[test]
@@ -1477,9 +1571,21 @@ mod tests {
 
         assert_eq!(screen_row_changes(&latest, None).len(), 4);
         let successive = screen_row_changes(&latest, Some(&middle));
-        assert_eq!(successive.iter().map(|change| change.index).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            successive
+                .iter()
+                .map(|change| change.index)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         let coalesced = screen_row_changes(&latest, Some(&initial));
-        assert_eq!(coalesced.iter().map(|change| change.index).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(
+            coalesced
+                .iter()
+                .map(|change| change.index)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
         assert!(coalesced[0].row.text.starts_with("one"));
         assert!(coalesced[1].row.text.starts_with("three"));
         assert!(screen_row_changes(&latest, Some(&latest)).is_empty());
@@ -1519,8 +1625,15 @@ mod tests {
         }
 
         assert!(matches!(inbox.try_recv(), Ok(Command::Detach)));
-        assert!(tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap());
-        assert!(matches!(inbox.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wait)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         assert!(sender.try_send(Command::Detach).is_ok());
     }
 
@@ -1537,9 +1650,16 @@ mod tests {
         }
 
         focus.cancel();
-        assert!(!tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap());
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(1), wait)
+                .await
+                .unwrap()
+        );
         assert!(matches!(inbox.try_recv(), Ok(Command::Detach)));
-        assert!(matches!(inbox.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -1548,14 +1668,23 @@ mod tests {
 
         let (sender, mut inbox) = mpsc::channel(2);
         for key in [b'a', b'b'] {
-            assert!(sender.try_send(Command::Input {
-                lease: 1,
-                epoch: 1,
-                bytes: vec![key],
-                keyboard: true,
-            }).is_ok());
+            assert!(
+                sender
+                    .try_send(Command::Input {
+                        lease: 1,
+                        epoch: 1,
+                        bytes: vec![key],
+                        keyboard: true,
+                    })
+                    .is_ok()
+            );
         }
-        let receipt = || std::future::ready(Ok(TerminalEvent::InputConsumed { offset: 1, bytes: 1 }));
+        let receipt = || {
+            std::future::ready(Ok(TerminalEvent::InputConsumed {
+                offset: 1,
+                bytes: 1,
+            }))
+        };
 
         assert!(matches!(
             next_terminal_io(Some(&mut inbox), receipt(), pending(), false).await,
@@ -1563,7 +1692,10 @@ mod tests {
         ));
         assert!(matches!(
             next_terminal_io(Some(&mut inbox), receipt(), pending(), true).await,
-            TerminalIo::Event(Ok(TerminalEvent::InputConsumed { offset: 1, bytes: 1 }))
+            TerminalIo::Event(Ok(TerminalEvent::InputConsumed {
+                offset: 1,
+                bytes: 1
+            }))
         ));
         assert!(matches!(
             next_terminal_io(Some(&mut inbox), pending(), pending(), true).await,
@@ -1687,8 +1819,8 @@ mod tests {
 
     #[tokio::test]
     async fn echo_that_became_ready_after_a_receipt_or_resize_precedes_the_next_write() {
-        use std::future::{pending, ready};
         use FrameAfterEvent::{CheckEcho, PublishNow};
+        use std::future::{pending, ready};
 
         let now = Instant::now();
         for resize in [false, true] {
@@ -1893,7 +2025,10 @@ mod tests {
 
     #[test]
     fn bracketed_paste_rejects_an_embedded_terminator_without_a_partial_frame() {
-        for raw in [b"first\x1b[201~\nsecond".as_slice(), b"first\x9b201~\nsecond".as_slice()] {
+        for raw in [
+            b"first\x1b[201~\nsecond".as_slice(),
+            b"first\x9b201~\nsecond".as_slice(),
+        ] {
             let mut content = raw.to_vec();
             assert!(frame_paste(&mut content, true, 64).is_err());
             assert_eq!(content, raw);
@@ -1903,12 +2038,16 @@ mod tests {
     #[test]
     fn a_due_frame_admits_only_one_ready_command_and_does_not_skip_the_fifo_head() {
         let (sender, mut inbox) = mpsc::channel(2);
-        assert!(sender.try_send(Command::Input {
-            lease: 1,
-            epoch: 1,
-            bytes: vec![b'k'],
-            keyboard: true,
-        }).is_ok());
+        assert!(
+            sender
+                .try_send(Command::Input {
+                    lease: 1,
+                    epoch: 1,
+                    bytes: vec![b'k'],
+                    keyboard: true,
+                })
+                .is_ok()
+        );
         assert!(sender.try_send(Command::Detach).is_ok());
 
         let mut deferred = Some(Command::Resize {

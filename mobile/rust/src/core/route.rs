@@ -11,14 +11,16 @@ use harw_session_remote::{
 };
 
 #[cfg(feature = "onion")]
-use harw_session_remote::channel_manager::{ChannelKey, ChannelManager, ClientChannelScope, UniqueChannelLease};
-#[cfg(feature = "onion")]
-use harw_session_remote::{ChannelLiveness, IsolatedOnionChannel, PinnedOnionPublication};
-#[cfg(feature = "onion")]
 use harw_onion::rotation::LocatorGeneration;
 #[cfg(feature = "onion")]
 use harw_protocol::channel::ClientChannel;
 use harw_session_remote::ConnectCancellation;
+#[cfg(feature = "onion")]
+use harw_session_remote::channel_manager::{
+    ChannelKey, ChannelManager, ClientChannelScope, UniqueChannelLease,
+};
+#[cfg(feature = "onion")]
+use harw_session_remote::{ChannelLiveness, IsolatedOnionChannel, PinnedOnionPublication};
 
 use crate::backend::Backend;
 use crate::identity::ValidatedProfile;
@@ -46,12 +48,18 @@ pub(crate) fn route_plan(
     profile: &ValidatedProfile,
 ) -> Result<Vec<ConnectionRoute>, MobileError> {
     let routes = match preference {
-        RoutePreference::Onion => profile.onion.as_ref()
+        RoutePreference::Onion => profile
+            .onion
+            .as_ref()
             .map(|_| vec![ConnectionRoute::Onion])
             .ok_or_else(|| MobileError::InvalidProfile {
-                detail: "Tor-only: this profile has no .onion locator; direct connection is disabled".into(),
+                detail:
+                    "Tor-only: this profile has no .onion locator; direct connection is disabled"
+                        .into(),
             })?,
-        RoutePreference::Direct => profile.direct_endpoint.as_ref()
+        RoutePreference::Direct => profile
+            .direct_endpoint
+            .as_ref()
             .map(|_| vec![ConnectionRoute::Direct])
             .ok_or_else(|| MobileError::InvalidProfile {
                 detail: "This profile has no configured direct endpoint".into(),
@@ -252,14 +260,18 @@ impl Dialer {
         let local = node_key_fingerprint(&local.identity.public_key).ok_or_else(pin_mismatch)?;
         let peer = profile_key(profile)?;
         ChannelKey::client(
-            local, profile.expected_node.clone(), peer,
-            profile.onion.clone().ok_or_else(missing_onion)?, channel,
+            local,
+            profile.expected_node.clone(),
+            peer,
+            profile.onion.clone().ok_or_else(missing_onion)?,
+            channel,
             ClientChannelScope {
                 profile_revision: std::num::NonZeroU64::MIN,
                 locator_generation: LocatorGeneration::FIRST,
                 network_generation: self.inner.channels.network_generation(),
                 purpose: &scope.to_be_bytes(),
-            }, options,
+            },
+            options,
         )
     }
 
@@ -287,9 +299,13 @@ impl Dialer {
     ) -> Result<OptionalOnionRoute, ConnectFailure> {
         #[cfg(all(feature = "android-vpn", unix))]
         let protected = {
-            let route = crate::android_vpn_jni::hub_route(anchor)
-                .map_err(|_| onion_unavailable())?;
-            if epoch.owner.as_ref().is_some_and(ConnectCancellation::is_cancelled) {
+            let route =
+                crate::android_vpn_jni::hub_route(anchor).map_err(|_| onion_unavailable())?;
+            if epoch
+                .owner
+                .as_ref()
+                .is_some_and(ConnectCancellation::is_cancelled)
+            {
                 self.advance_network(epoch);
             }
             epoch.owner = Some(route.lifetime);
@@ -329,14 +345,24 @@ impl Dialer {
         let locator = target.onion.as_ref().ok_or_else(missing_onion)?;
         #[cfg(all(feature = "android-vpn", unix))]
         if let Some(client) = route.protected.as_ref() {
-            return client.dial_hub_operator_command(locator, ONION_DIAL_TIMEOUT)
-                .await.map_err(ConnectFailure::from_onion);
+            return client
+                .dial_hub_operator_command(locator, ONION_DIAL_TIMEOUT)
+                .await
+                .map_err(ConnectFailure::from_onion);
         }
         // The current authenticated Onion link already owns this Arti client.
         // C1 never starts Tor or requests a change to the primary route.
-        let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-        client.dial_operator_command_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-            .await.map_err(ConnectFailure::from_onion)
+        let client = lock(&self.inner.tor)
+            .clone()
+            .ok_or_else(onion_unavailable)?;
+        client
+            .dial_operator_command_retaining_client(
+                locator,
+                ONION_BOOTSTRAP_TIMEOUT,
+                ONION_DIAL_TIMEOUT,
+            )
+            .await
+            .map_err(ConnectFailure::from_onion)
     }
 
     #[cfg(feature = "onion")]
@@ -350,15 +376,25 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantPresentationConnection, ConnectFailure> {
         #[cfg(all(unix, feature = "android-vpn"))]
         if let Some(managed) = self.managed_for(profile, local) {
-            return self.connect_managed_assistant(profile, &managed, deadline, cancellation).await;
+            return self
+                .connect_managed_assistant(profile, &managed, deadline, cancellation)
+                .await;
         }
         let _ = deadline;
         let target = assistant_target(profile)?;
-        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
         harw_session_remote::connect_assistant_presentation_over(
-            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
             route.lifetime.clone(),
-        ).await
+        )
+        .await
     }
 
     #[cfg(feature = "onion")]
@@ -429,9 +465,7 @@ impl Dialer {
                 &route.lifetime,
                 cancellation,
                 deadline,
-                managed
-                    .owner
-                    .connect_endpoint(deadline, cancellation),
+                managed.owner.connect_endpoint(deadline, cancellation),
             )
             .await;
         }
@@ -442,8 +476,10 @@ impl Dialer {
         let target = assistant_target(profile)?;
         let stream = self
             .dial_isolated(
-                route, target.locator,
-                harw_session_remote::domain_isolation(ClientChannel::Endpoint)?, cancellation,
+                route,
+                target.locator,
+                harw_session_remote::domain_isolation(ClientChannel::Endpoint)?,
+                cancellation,
             )
             .await?;
         harw_session_remote::connect_endpoint_over(
@@ -469,15 +505,25 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantHistoryConnection, ConnectFailure> {
         #[cfg(all(unix, feature = "android-vpn"))]
         if let Some(managed) = self.managed_for(profile, local) {
-            return self.connect_managed_assistant_history(profile, &managed, deadline, cancellation).await;
+            return self
+                .connect_managed_assistant_history(profile, &managed, deadline, cancellation)
+                .await;
         }
         let _ = deadline;
         let target = assistant_target(profile)?;
-        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
         harw_session_remote::connect_assistant_history_over(
-            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
             route.lifetime.clone(),
-        ).await
+        )
+        .await
     }
 
     #[cfg(feature = "onion")]
@@ -491,15 +537,25 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantConversationConnection, ConnectFailure> {
         #[cfg(all(unix, feature = "android-vpn"))]
         if let Some(managed) = self.managed_for(profile, local) {
-            return self.connect_managed_assistant_conversation(profile, &managed, deadline, cancellation).await;
+            return self
+                .connect_managed_assistant_conversation(profile, &managed, deadline, cancellation)
+                .await;
         }
         let _ = deadline;
         let target = assistant_target(profile)?;
-        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
         harw_session_remote::connect_assistant_conversation_over(
-            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
             route.lifetime.clone(),
-        ).await
+        )
+        .await
     }
 
     #[cfg(feature = "onion")]
@@ -513,15 +569,25 @@ impl Dialer {
     ) -> Result<harw_session_remote::AssistantSubmitStatusConnection, ConnectFailure> {
         #[cfg(all(unix, feature = "android-vpn"))]
         if let Some(managed) = self.managed_for(profile, local) {
-            return self.connect_managed_assistant_submit_status(profile, &managed, deadline, cancellation).await;
+            return self
+                .connect_managed_assistant_submit_status(profile, &managed, deadline, cancellation)
+                .await;
         }
         let _ = deadline;
         let target = assistant_target(profile)?;
-        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
         harw_session_remote::connect_assistant_submit_status_over(
-            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
             route.lifetime.clone(),
-        ).await
+        )
+        .await
     }
 
     #[cfg(feature = "onion")]
@@ -588,7 +654,6 @@ impl Dialer {
         .await
     }
 
-
     #[cfg(feature = "onion")]
     pub(super) async fn connect_assistant_work_driver(
         &self,
@@ -632,12 +697,23 @@ impl Dialer {
         let dial = async {
             #[cfg(all(unix, feature = "android-vpn"))]
             if let Some(client) = route.protected.as_ref() {
-                return client.dial_hub_sealed(locator, scope, ONION_DIAL_TIMEOUT)
-                    .await.map_err(ConnectFailure::from_onion);
+                return client
+                    .dial_hub_sealed(locator, scope, ONION_DIAL_TIMEOUT)
+                    .await
+                    .map_err(ConnectFailure::from_onion);
             }
-            let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-            client.dial_sealed_retaining_client(locator, scope, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-                .await.map_err(ConnectFailure::from_onion)
+            let client = lock(&self.inner.tor)
+                .clone()
+                .ok_or_else(onion_unavailable)?;
+            client
+                .dial_sealed_retaining_client(
+                    locator,
+                    scope,
+                    ONION_BOOTSTRAP_TIMEOUT,
+                    ONION_DIAL_TIMEOUT,
+                )
+                .await
+                .map_err(ConnectFailure::from_onion)
         };
         tokio::select! {
             biased;
@@ -657,12 +733,22 @@ impl Dialer {
         let dial = async {
             #[cfg(all(unix, feature = "android-vpn"))]
             if let Some(client) = route.protected.as_ref() {
-                return client.dial_hub_assistant(locator, ONION_DIAL_TIMEOUT)
-                    .await.map_err(ConnectFailure::from_onion);
+                return client
+                    .dial_hub_assistant(locator, ONION_DIAL_TIMEOUT)
+                    .await
+                    .map_err(ConnectFailure::from_onion);
             }
-            let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-            client.dial_assistant_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-                .await.map_err(ConnectFailure::from_onion)
+            let client = lock(&self.inner.tor)
+                .clone()
+                .ok_or_else(onion_unavailable)?;
+            client
+                .dial_assistant_retaining_client(
+                    locator,
+                    ONION_BOOTSTRAP_TIMEOUT,
+                    ONION_DIAL_TIMEOUT,
+                )
+                .await
+                .map_err(ConnectFailure::from_onion)
         };
         tokio::select! {
             biased;
@@ -684,12 +770,18 @@ impl Dialer {
         let locator = target.onion.as_ref().ok_or_else(missing_onion)?;
         #[cfg(all(feature = "android-vpn", unix))]
         if let Some(client) = route.protected.as_ref() {
-            return client.dial_hub_terminal(locator, ONION_DIAL_TIMEOUT)
-                .await.map_err(ConnectFailure::from_onion);
+            return client
+                .dial_hub_terminal(locator, ONION_DIAL_TIMEOUT)
+                .await
+                .map_err(ConnectFailure::from_onion);
         }
-        let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-        client.dial_terminal_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-            .await.map_err(ConnectFailure::from_onion)
+        let client = lock(&self.inner.tor)
+            .clone()
+            .ok_or_else(onion_unavailable)?;
+        client
+            .dial_terminal_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+            .await
+            .map_err(ConnectFailure::from_onion)
     }
 
     #[cfg(all(feature = "android-vpn", feature = "onion", unix))]
@@ -757,18 +849,26 @@ impl Dialer {
         #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
         if let Some(managed) = self.managed_for(profile, local) {
             if route != ConnectionRoute::Onion {
-                return Err(RemoteError::State("Managed Onion enrollment requires its Onion route".into()));
+                return Err(RemoteError::State(
+                    "Managed Onion enrollment requires its Onion route".into(),
+                ));
             }
             options.limits.hello_timeout = options.limits.hello_timeout.max(ONION_HELLO_TIMEOUT);
-            return self.connect_managed_session(profile, &managed, options).await;
+            return self
+                .connect_managed_session(profile, &managed, options)
+                .await;
         }
         #[cfg(all(feature = "android-vpn", unix))]
         if route == ConnectionRoute::Direct && crate::android_vpn_jni::hub_is_held() {
-            return Err(RemoteError::Connect("VPN requires the hub Onion route".into()));
+            return Err(RemoteError::Connect(
+                "VPN requires the hub Onion route".into(),
+            ));
         }
         match route {
             ConnectionRoute::Direct => {
-                let direct = profile.direct_endpoint.clone()
+                let direct = profile
+                    .direct_endpoint
+                    .clone()
                     .ok_or_else(|| RemoteError::Connect("no configured direct endpoint".into()))?;
                 connect_node(direct, local, &profile.verifier, options)
                     .await
@@ -779,7 +879,8 @@ impl Dialer {
                 // default network. A replaced owner requires a fresh Session.
                 #[cfg(all(feature = "onion", unix, feature = "android-vpn"))]
                 let anchor_owner = crate::android_vpn_jni::hub_route(profile)
-                    .map_err(|error| RemoteError::Connect(error.into()))?.lifetime;
+                    .map_err(|error| RemoteError::Connect(error.into()))?
+                    .lifetime;
                 let stream = self
                     .dial_onion(profile)
                     .await
@@ -800,31 +901,51 @@ impl Dialer {
                     let dialer = self.clone();
                     let profile = profile.clone();
                     let local = local.clone();
-                    connection.with_pinned_domains(move |channel, scope, options, deadline, cancel| {
-                        let dialer = dialer.clone();
-                        let profile = profile.clone();
-                        let local = local.clone();
-                        let network = dialer.inner.channels.network_generation();
-                        #[cfg(all(unix, feature = "android-vpn"))]
-                        let owner = anchor_owner.clone();
-                        async move {
-                            let (key, route) = dialer.optional_route(channel, &profile, &profile, &local, scope.purpose(), &options)?;
+                    connection.with_pinned_domains(
+                        move |channel, scope, options, deadline, cancel| {
+                            let dialer = dialer.clone();
+                            let profile = profile.clone();
+                            let local = local.clone();
+                            let network = dialer.inner.channels.network_generation();
                             #[cfg(all(unix, feature = "android-vpn"))]
-                            if owner.is_cancelled() {
-                                return Err(route_retired());
+                            let owner = anchor_owner.clone();
+                            async move {
+                                let (key, route) = dialer.optional_route(
+                                    channel,
+                                    &profile,
+                                    &profile,
+                                    &local,
+                                    scope.purpose(),
+                                    &options,
+                                )?;
+                                #[cfg(all(unix, feature = "android-vpn"))]
+                                if owner.is_cancelled() {
+                                    return Err(route_retired());
+                                }
+                                if network != dialer.inner.channels.network_generation() {
+                                    return Err(route_retired());
+                                }
+                                scope.retain_after_platform_change(
+                                    channel,
+                                    &dialer.inner.channels,
+                                    &key,
+                                )?;
+                                let budget =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                dialer
+                                    .acquire_optional(
+                                        key, route, channel, &profile, &local, options, budget,
+                                        &cancel,
+                                    )
+                                    .await
                             }
-                            if network != dialer.inner.channels.network_generation() {
-                                return Err(route_retired());
-                            }
-                            scope.retain_after_platform_change(channel, &dialer.inner.channels, &key)?;
-                            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-                            dialer.acquire_optional(key, route, channel, &profile, &local, options, budget, &cancel).await
-                        }
-                    })
+                        },
+                    )
                 };
                 Ok(RemotePort::new(connection))
             }
-        }.map(Backend::remote)
+        }
+        .map(Backend::remote)
     }
 
     /// Optional DoD uses the running network context and a separate channel.
@@ -841,7 +962,11 @@ impl Dialer {
     ) -> Result<Arc<RemoteConnection>, ConnectFailure> {
         #[cfg(feature = "onion")]
         {
-            let channel = if action { ClientChannel::DodAction } else { ClientChannel::Dod };
+            let channel = if action {
+                ClientChannel::DodAction
+            } else {
+                ClientChannel::Dod
+            };
             #[cfg(all(unix, feature = "android-vpn"))]
             if let Some(managed) = self.managed_for(profile, local) {
                 return self
@@ -857,24 +982,43 @@ impl Dialer {
                     )
                     .await;
             }
-            let (key, route) = self.optional_route(channel, profile, profile, local, scope, &options)?;
+            let (key, route) =
+                self.optional_route(channel, profile, profile, local, scope, &options)?;
             if lease.as_ref().is_none_or(|lease| lease.key() != &key) {
                 *lease = Some(self.inner.channels.lease_unique(key.clone()));
             }
-            self.acquire_optional(key, route, channel, profile, local, options, Duration::from_secs(20), cancellation).await
+            self.acquire_optional(
+                key,
+                route,
+                channel,
+                profile,
+                local,
+                options,
+                Duration::from_secs(20),
+                cancellation,
+            )
+            .await
         }
         #[cfg(not(feature = "onion"))]
         {
             let _ = (profile, local, options, scope, cancellation, lease, action);
-            Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute))
+            Err(ConnectFailure::new(
+                ConnectStage::Configuration,
+                ConnectFailureKind::UnsupportedRoute,
+            ))
         }
     }
 
     /// Acquire a Files channel for this visit. Downloads keep the resulting
     /// exact connection, so a reconnect cannot reuse connection-bound tickets.
     pub(super) async fn connect_file_source(
-        &self, anchor: &ValidatedProfile, target: &ValidatedProfile, local: &LocalNode,
-        options: ConnectOptions, scope: u64, cancellation: &ConnectCancellation,
+        &self,
+        anchor: &ValidatedProfile,
+        target: &ValidatedProfile,
+        local: &LocalNode,
+        options: ConnectOptions,
+        scope: u64,
+        cancellation: &ConnectCancellation,
     ) -> Result<Arc<RemoteConnection>, super::cloud_files::CloudBrowseError> {
         use super::cloud_files::CloudBrowseError as Error;
         #[cfg(feature = "onion")]
@@ -895,9 +1039,27 @@ impl Dialer {
                         )
                         .await;
                 }
-                let (key, route) = self.optional_route(ClientChannel::Files, anchor, target, local, scope, &options)?;
-                self.acquire_optional(key, route, ClientChannel::Files, target, local, options, Duration::from_secs(330), cancellation).await
-            }.await;
+                let (key, route) = self.optional_route(
+                    ClientChannel::Files,
+                    anchor,
+                    target,
+                    local,
+                    scope,
+                    &options,
+                )?;
+                self.acquire_optional(
+                    key,
+                    route,
+                    ClientChannel::Files,
+                    target,
+                    local,
+                    options,
+                    Duration::from_secs(330),
+                    cancellation,
+                )
+                .await
+            }
+            .await;
             result.map_err(|error| match error.kind() {
                 ConnectFailureKind::PinMismatch => Error::IdentityChanged,
                 ConnectFailureKind::Cancelled => Error::Cancelled,
@@ -908,10 +1070,19 @@ impl Dialer {
             })
         }
         #[cfg(not(feature = "onion"))]
-        { let _ = (anchor, target, local, options, scope, cancellation); Err(Error::OnionRequired) }
+        {
+            let _ = (anchor, target, local, options, scope, cancellation);
+            Err(Error::OnionRequired)
+        }
     }
 
-    pub(super) fn retire_file_source(&self, target: &ValidatedProfile, local: &LocalNode, scope: u64, options: &ConnectOptions) {
+    pub(super) fn retire_file_source(
+        &self,
+        target: &ValidatedProfile,
+        local: &LocalNode,
+        scope: u64,
+        options: &ConnectOptions,
+    ) {
         #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
         if let Some(managed) = self.managed_for(target, local) {
             managed
@@ -944,14 +1115,23 @@ impl Dialer {
         let dialer = self.clone();
         let profile = profile.clone();
         let local = local.clone();
-        let acquisition = self.inner.channels.acquire(key, tokio::time::Instant::now() + budget, cancellation, move |attempt| {
-            let dialer = dialer.clone();
-            let route = route.clone();
-            let profile = profile.clone();
-            let local = local.clone();
-            let options = options.clone();
-            async move { dialer.dial_optional(route, channel, &profile, &local, options, &attempt).await }
-        });
+        let acquisition = self.inner.channels.acquire(
+            key,
+            tokio::time::Instant::now() + budget,
+            cancellation,
+            move |attempt| {
+                let dialer = dialer.clone();
+                let route = route.clone();
+                let profile = profile.clone();
+                let local = local.clone();
+                let options = options.clone();
+                async move {
+                    dialer
+                        .dial_optional(route, channel, &profile, &local, options, &attempt)
+                        .await
+                }
+            },
+        );
         let connection = tokio::select! {
             biased;
             () = lifetime.retired() => return Err(route_retired()),
@@ -979,30 +1159,67 @@ impl Dialer {
             #[cfg(all(feature = "android-vpn", unix))]
             if let Some(client) = route.protected.as_ref() {
                 return match channel {
-                    ClientChannel::Files => client.dial_hub_files(locator, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
-                    ClientChannel::Dod => client.dial_hub_dod(locator, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod),
-                    domain if domain.domain_route().is_some() => client.dial_hub_sealed(
-                        locator, harw_session_remote::domain_isolation(channel)?, ONION_DIAL_TIMEOUT,
-                    ).await.map(|stream| IsolatedOnionChannel::Domain(channel, stream)),
+                    ClientChannel::Files => client
+                        .dial_hub_files(locator, ONION_DIAL_TIMEOUT)
+                        .await
+                        .map(IsolatedOnionChannel::Files),
+                    ClientChannel::Dod => client
+                        .dial_hub_dod(locator, ONION_DIAL_TIMEOUT)
+                        .await
+                        .map(IsolatedOnionChannel::Dod),
+                    domain if domain.domain_route().is_some() => client
+                        .dial_hub_sealed(
+                            locator,
+                            harw_session_remote::domain_isolation(channel)?,
+                            ONION_DIAL_TIMEOUT,
+                        )
+                        .await
+                        .map(|stream| IsolatedOnionChannel::Domain(channel, stream)),
                     _ => unreachable!("optional channel selected by the caller"),
-                }.map_err(ConnectFailure::from_onion);
+                }
+                .map_err(ConnectFailure::from_onion);
             }
             match channel {
-                ClientChannel::Files => self.tor_client().map_err(|_| onion_unavailable())?
-                    .dial_files_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
+                ClientChannel::Files => self
+                    .tor_client()
+                    .map_err(|_| onion_unavailable())?
+                    .dial_files_retaining_client(
+                        locator,
+                        ONION_BOOTSTRAP_TIMEOUT,
+                        ONION_DIAL_TIMEOUT,
+                    )
+                    .await
+                    .map(IsolatedOnionChannel::Files),
                 ClientChannel::Dod => {
-                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-                    client.dial_dod_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod)
-                },
+                    let client = lock(&self.inner.tor)
+                        .clone()
+                        .ok_or_else(onion_unavailable)?;
+                    client
+                        .dial_dod_retaining_client(
+                            locator,
+                            ONION_BOOTSTRAP_TIMEOUT,
+                            ONION_DIAL_TIMEOUT,
+                        )
+                        .await
+                        .map(IsolatedOnionChannel::Dod)
+                }
                 domain if domain.domain_route().is_some() => {
-                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-                    client.dial_sealed_retaining_client(
-                        locator, harw_session_remote::domain_isolation(channel)?,
-                        ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT,
-                    ).await.map(|stream| IsolatedOnionChannel::Domain(channel, stream))
+                    let client = lock(&self.inner.tor)
+                        .clone()
+                        .ok_or_else(onion_unavailable)?;
+                    client
+                        .dial_sealed_retaining_client(
+                            locator,
+                            harw_session_remote::domain_isolation(channel)?,
+                            ONION_BOOTSTRAP_TIMEOUT,
+                            ONION_DIAL_TIMEOUT,
+                        )
+                        .await
+                        .map(|stream| IsolatedOnionChannel::Domain(channel, stream))
                 }
                 _ => unreachable!("optional channel selected by the caller"),
-            }.map_err(ConnectFailure::from_onion)
+            }
+            .map_err(ConnectFailure::from_onion)
         };
         let stream = tokio::select! {
             biased;
@@ -1018,8 +1235,16 @@ impl Dialer {
             key_fingerprint: profile_key(profile)?,
         };
         harw_session_remote::connect_onion_channel_over(
-            stream, target, local, &profile.verifier, options, &onion_transport_options(), cancellation, route.lifetime,
-        ).await
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            options,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime,
+        )
+        .await
     }
 
     /// Opens an authenticated HTTP transport to the node over `route`.
@@ -1037,16 +1262,26 @@ impl Dialer {
         }
         #[cfg(all(feature = "android-vpn", unix))]
         if route == ConnectionRoute::Direct && crate::android_vpn_jni::hub_is_held() {
-            return Err(MobileError::Connect { detail: "VPN requires the hub Onion route".into() });
+            return Err(MobileError::Connect {
+                detail: "VPN requires the hub Onion route".into(),
+            });
         }
         let connected = match route {
             ConnectionRoute::Direct => {
-                let direct = profile.direct_endpoint.as_ref().ok_or_else(|| MobileError::InvalidProfile {
-                    detail: "This profile has no configured direct endpoint".into(),
+                let direct = profile.direct_endpoint.as_ref().ok_or_else(|| {
+                    MobileError::InvalidProfile {
+                        detail: "This profile has no configured direct endpoint".into(),
+                    }
                 })?;
-                NodeTransportClient::connect(direct.addr, local, &profile.expected_node, &profile.verifier)
-                    .await.map_err(drop)
-            },
+                NodeTransportClient::connect(
+                    direct.addr,
+                    local,
+                    &profile.expected_node,
+                    &profile.verifier,
+                )
+                .await
+                .map_err(drop)
+            }
             ConnectionRoute::Onion => match self.dial_onion(profile).await {
                 Ok(stream) => NodeTransportClient::connect_over(
                     stream,
@@ -1080,10 +1315,17 @@ impl Dialer {
             let dial = async {
                 if let Some(client) = route.client.as_ref() {
                     lock(&self.inner.tor).take();
-                    client.dial_hub(locator, ONION_DIAL_TIMEOUT).await.map_err(|error| error.to_string())
+                    client
+                        .dial_hub(locator, ONION_DIAL_TIMEOUT)
+                        .await
+                        .map_err(|error| error.to_string())
                 } else {
                     self.tor_client()?
-                        .dial_with_bootstrap_budget(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+                        .dial_with_bootstrap_budget(
+                            locator,
+                            ONION_BOOTSTRAP_TIMEOUT,
+                            ONION_DIAL_TIMEOUT,
+                        )
                         .await
                         .map_err(|error| error.to_string())
                 }
@@ -1153,9 +1395,8 @@ impl Dialer {
             .as_ref()
             .ok_or_else(|| "Tor storage is not configured".to_owned())?;
         let config = harw_onion::OnionClientConfig::new(state.clone(), cache.clone());
-        let client = Arc::new(
-            harw_onion::OnionClient::launch(&config).map_err(|error| error.to_string())?,
-        );
+        let client =
+            Arc::new(harw_onion::OnionClient::launch(&config).map_err(|error| error.to_string())?);
         *lock(&self.inner.tor) = Some(Arc::clone(&client));
         Ok(client)
     }
@@ -1169,7 +1410,9 @@ pub(super) fn onion_transport_options() -> ClientOptions {
 }
 
 #[cfg(feature = "onion")]
-fn assistant_target(profile: &ValidatedProfile) -> Result<PinnedOnionPublication<'_>, ConnectFailure> {
+fn assistant_target(
+    profile: &ValidatedProfile,
+) -> Result<PinnedOnionPublication<'_>, ConnectFailure> {
     Ok(PinnedOnionPublication {
         locator: profile.onion.as_ref().ok_or_else(missing_onion)?,
         locator_generation: LocatorGeneration::FIRST,
@@ -1191,7 +1434,10 @@ fn pin_mismatch() -> ConnectFailure {
 
 #[cfg(feature = "onion")]
 fn missing_onion() -> ConnectFailure {
-    ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::MissingRoute)
+    ConnectFailure::new(
+        ConnectStage::Configuration,
+        ConnectFailureKind::MissingRoute,
+    )
 }
 
 #[cfg(feature = "onion")]
@@ -1311,7 +1557,16 @@ mod tests {
                 },
             )
         };
-        let (chat, assistant, persona, missing_mount, settings, missing_settings_mount, files, status) = tokio::select! {
+        let (
+            chat,
+            assistant,
+            persona,
+            missing_mount,
+            settings,
+            missing_settings_mount,
+            files,
+            status,
+        ) = tokio::select! {
             result = tokio::time::timeout(budget, visits) => result?,
             connection = direct.accept() => {
                 let (_, peer) = connection?;

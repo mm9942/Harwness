@@ -26,8 +26,9 @@ mod writer;
 use receipts::{Receipts, Scope};
 pub use screen::MobileTerminalStyle;
 pub use window::{
-    MobileTerminalFrame, MobileTerminalStreamIssue, MobileTerminalPartialInput, MobileTerminalResizeReceipt,
-    MobileTerminalRow, MobileTerminalRowChange, MobileTerminalScreenUpdate, MobileTerminalWindow,
+    MobileTerminalFrame, MobileTerminalPartialInput, MobileTerminalResizeReceipt,
+    MobileTerminalRow, MobileTerminalRowChange, MobileTerminalScreenUpdate,
+    MobileTerminalStreamIssue, MobileTerminalWindow,
 };
 
 // Keep these aligned with the Android terminal viewport limits.
@@ -81,7 +82,9 @@ impl From<SdkError> for MobileTerminalError {
     fn from(error: SdkError) -> Self {
         #[cfg(all(unix, feature = "android-vpn"))]
         let error = match error {
-            SdkError::Rollover(harwness_sdk::RolloverFailure::Connect(error)) => SdkError::RemoteConnect(error),
+            SdkError::Rollover(harwness_sdk::RolloverFailure::Connect(error)) => {
+                SdkError::RemoteConnect(error)
+            }
             SdkError::Rollover(
                 harwness_sdk::RolloverFailure::Scope | harwness_sdk::RolloverFailure::Signature,
             ) => return Self::IdentityChanged,
@@ -286,8 +289,15 @@ impl MobileCore {
         let (client, managed, scope) = match self.shared.dialer.managed_for(&target, &self.local) {
             Some(mounted) => {
                 self.shared.dialer.bind_managed(&anchor, &mounted)?;
-                let scope = Scope { enrollment: Some(mounted.owner.enrollment_digest()), ..scope };
-                (client.with_managed_rollover(mounted.owner.clone())?, true, scope)
+                let scope = Scope {
+                    enrollment: Some(mounted.owner.enrollment_digest()),
+                    ..scope
+                };
+                (
+                    client.with_managed_rollover(mounted.owner.clone())?,
+                    true,
+                    scope,
+                )
             }
             None => (client, false, scope),
         };

@@ -1169,7 +1169,9 @@ static LOCAL_VISION: std::sync::Mutex<Option<LocalVisionStatus>> = std::sync::Mu
 
 #[cfg_attr(not(feature = "local-host"), allow(dead_code))]
 pub(crate) fn set_local_vision_status(status: LocalVisionStatus) {
-    *LOCAL_VISION.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
+    *LOCAL_VISION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
 }
 
 /// Vision state of the on-device model as last loaded; `None` before any load.

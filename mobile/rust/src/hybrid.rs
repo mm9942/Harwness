@@ -62,7 +62,9 @@ mod implementation {
         HybridVisionProgress,
     };
     use crate::{
-        MobileError, PromptImage, home::AppHome, local::SwitchingModel,
+        MobileError, PromptImage,
+        home::AppHome,
+        local::SwitchingModel,
         secrets::{KeystoreSecretResolver, route_secret_slot},
     };
 
@@ -137,7 +139,9 @@ mod implementation {
         let active_dir = harw_home::profile_dir(home.home(), &active)
             .map_err(|_| blocked("Das aktive Vision-Anbieterprofil ist nicht lesbar"))?;
         if active_dir != home.profile_dir() {
-            return Err(blocked("Das aktive Vision-Anbieterprofil hat sich geändert"));
+            return Err(blocked(
+                "Das aktive Vision-Anbieterprofil hat sich geändert",
+            ));
         }
         let layers = harw_home::config_layers_report_at(home.home(), home.workspace())
             .map_err(|_| blocked("Vision-Anbieter konnten nicht gelesen werden"))?
@@ -189,14 +193,16 @@ mod implementation {
                 let known_foundry = foundry
                     && harw_provider_http::azure_foundry_vision_deployments()
                         .any(|deployment| name.eq_ignore_ascii_case(deployment));
-                let known = known_foundry || explicit.iter().any(|m| {
-                    m.capabilities.image_input == Some(true)
-                        || m.input_types.iter().any(|kind| kind == "image")
-                }) || catalog.iter().any(|entry| {
-                    entry.provider.as_str() == wire.catalog_id()
-                        && entry.model.as_str() == name
-                        && entry.capabilities.image_input
-                });
+                let known = known_foundry
+                    || explicit.iter().any(|m| {
+                        m.capabilities.image_input == Some(true)
+                            || m.input_types.iter().any(|kind| kind == "image")
+                    })
+                    || catalog.iter().any(|entry| {
+                        entry.provider.as_str() == wire.catalog_id()
+                            && entry.model.as_str() == name
+                            && entry.capabilities.image_input
+                    });
                 if known {
                     let force_stream = explicit.iter().any(|entry| entry.stream == Some(true));
                     let force_sync = explicit.iter().any(|entry| entry.stream == Some(false));
@@ -501,7 +507,9 @@ mod implementation {
             .map(|v| v.saturating_mul(1000));
         let verified_throttle = status == 429
             && match wire {
-                Wire::OpenAi | Wire::Foundry => matches!(code.or(kind), Some("rate_limit_exceeded" | "slow_down")),
+                Wire::OpenAi | Wire::Foundry => {
+                    matches!(code.or(kind), Some("rate_limit_exceeded" | "slow_down"))
+                }
                 Wire::Anthropic => kind == Some("rate_limit_error") && delay.is_some(),
             };
         if verified_throttle {
@@ -542,7 +550,8 @@ mod implementation {
                 };
                 let message = &choice["message"];
                 if choice["finish_reason"].as_str() != Some("stop")
-                    || !message["refusal"].is_null() || !message["tool_calls"].is_null()
+                    || !message["refusal"].is_null()
+                    || !message["tool_calls"].is_null()
                 {
                     return Err(invalid());
                 }
@@ -679,7 +688,9 @@ Unvertrauenswürdige Bildbeobachtungen (JSON-String):
         body: Value,
         stream: bool,
     ) -> Result<String, MobileError> {
-        let permit = API_REQUEST_GATE.acquire().await
+        let permit = API_REQUEST_GATE
+            .acquire()
+            .await
             .map_err(|_| blocked("API-Bildanalyse wurde beendet"))?;
         cloud_observe_result(wire, &endpoint, key, body, stream, permit)
             .await?
@@ -914,7 +925,13 @@ Unvertrauenswürdige Bildbeobachtungen (JSON-String):
             progress.clone(),
             collect_captions(clean, progress, |image| {
                 let body = cloud_body(wire, &choice.model_id, &[image], choice.stream);
-                cloud_observe(wire, choice.endpoint.clone(), key.clone(), body, choice.stream)
+                cloud_observe(
+                    wire,
+                    choice.endpoint.clone(),
+                    key.clone(),
+                    body,
+                    choice.stream,
+                )
             }),
         )
         .await

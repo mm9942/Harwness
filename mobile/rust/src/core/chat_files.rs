@@ -341,7 +341,10 @@ impl MobileCore {
             || file_index as usize >= MAX_SUBMIT_FILES
             || file.file_id.is_empty()
             || file.sha256.len() != 64
-            || !file.sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || !file
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         {
             return Err(invalid_transfer());
         }
@@ -351,7 +354,10 @@ impl MobileCore {
             let current = |state: &CoreState| {
                 scope.check(state, &link, false)?;
                 if !state.session(&scope.session)?.contains_chat_file(
-                    &scope.session, &item_id, file_index as usize, &file,
+                    &scope.session,
+                    &item_id,
+                    file_index as usize,
+                    &file,
                 ) {
                     return Err(invalid_transfer());
                 }

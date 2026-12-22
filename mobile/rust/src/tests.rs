@@ -84,7 +84,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use harw_node_listener::{DeviceRecord, DeviceRegistry, HostRevoker, NodeListener, RegistryIdentityMapper};
+use harw_node_listener::{
+    DeviceRecord, DeviceRegistry, HostRevoker, NodeListener, RegistryIdentityMapper,
+};
 use harw_node_transport::{
     NodeTransportServer, PinnedPeers, ServerOptions, TranscriptWrappedVerifier,
 };
@@ -151,9 +153,12 @@ impl TurnDriver for Driver {
     ) -> DriverFuture<'_, TurnOutcome> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut content = vec![ContentPart::Text { text: input.text.clone() }];
+            let mut content = vec![ContentPart::Text {
+                text: input.text.clone(),
+            }];
             content.extend(input.images.iter().map(|image| ContentPart::ImageUrl {
-                url: format!("data:{};base64,{}", image.mime, image.data_b64), detail: None,
+                url: format!("data:{};base64,{}", image.mime, image.data_b64),
+                detail: None,
             }));
             self.persist(
                 &input.session_id,
@@ -393,7 +398,9 @@ async fn wrong_pin_never_establishes_a_session_connection() -> TestResult {
     wrong.server_public_key_hex = generate_identity("Other server".into())?
         .enrollment
         .public_key_hex;
-    fixture.core.set_profile_route_preference(wrong.clone(), RoutePreference::Direct)?;
+    fixture
+        .core
+        .set_profile_route_preference(wrong.clone(), RoutePreference::Direct)?;
     assert!(matches!(
         fixture.core.connect(wrong),
         Err(MobileError::Connect { .. })
@@ -403,7 +410,9 @@ async fn wrong_pin_never_establishes_a_session_connection() -> TestResult {
         fixture.core.list_sessions(),
         Err(MobileError::Disconnected)
     ));
-    fixture.core.set_profile_route_preference(fixture.profile.clone(), RoutePreference::Direct)?;
+    fixture
+        .core
+        .set_profile_route_preference(fixture.profile.clone(), RoutePreference::Direct)?;
     fixture.core.connect(fixture.profile.clone())?;
     assert!(fixture.core.list_sessions()?.is_empty());
     Ok(())
@@ -445,7 +454,10 @@ async fn overview_and_project_actions_cannot_cross_a_reconnect_to_the_same_serve
     ));
     assert!(core.list_sessions()?.is_empty());
     let created = core.create_session_on_link(None, Some(active))?;
-    assert_eq!(core.list_sessions()?.first().map(|row| &row.session_id), Some(&created.session_id));
+    assert_eq!(
+        core.list_sessions()?.first().map(|row| &row.session_id),
+        Some(&created.session_id)
+    );
     Ok(())
 }
 
@@ -828,7 +840,8 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
             .head
             .ok_or("session head")?;
         assert_eq!(
-            core.submit(id.clone(), prompt.into(), head, "request-draft".into())?.outcome,
+            core.submit(id.clone(), prompt.into(), head, "request-draft".into())?
+                .outcome,
             SubmitOutcome::Accepted
         );
         let waiting =
@@ -838,7 +851,11 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
         assert_eq!(request.is_question, reply.is_some());
         let first_visit = first.approval_visit.ok_or("initial request visit")?;
         let stale = core.pin_approval_authorization_for_visit(
-            id.clone(), request.id.clone(), decision, reply.clone(), first_visit.clone(),
+            id.clone(),
+            request.id.clone(),
+            decision,
+            reply.clone(),
+            first_visit.clone(),
         )?;
 
         core.detach_session(id.clone())?;
@@ -850,7 +867,10 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
         assert_eq!(replayed_request.decisions, request.decisions);
         assert_eq!(replayed_request.is_question, request.is_question);
         if request.is_question {
-            let question = replayed_request.questions.first().ok_or("replayed question form")?;
+            let question = replayed_request
+                .questions
+                .first()
+                .ok_or("replayed question form")?;
             assert_eq!(question.question, "Which report?");
             assert_eq!(question.options[0].label, "Daily");
         }
@@ -858,7 +878,11 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
         assert_ne!(first_visit, new_visit);
         assert!(core.respond_pinned_approval(stale).is_err());
         assert_eq!(
-            fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
+            fixture
+                .driver
+                .approvals
+                .pending(&SessionId::try_from_str(id.as_str())?)?
+                .len(),
             1
         );
 
@@ -892,19 +916,36 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
         .await?;
         other_visit = other_view.approval_visit.ok_or("refreshed sibling visit")?;
         assert_eq!(
-            fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
+            fixture
+                .driver
+                .approvals
+                .pending(&SessionId::try_from_str(id.as_str())?)?
+                .len(),
             1
         );
 
         let current = core.pin_approval_authorization_for_visit(
-            id.clone(), request.id.clone(), decision, reply, new_visit,
+            id.clone(),
+            request.id.clone(),
+            decision,
+            reply,
+            new_visit,
         )?;
-        assert_eq!(core.respond_pinned_approval(current)?.outcome, ApprovalOutcome::Resolved);
-        wait_for_within(core, &id, limit, |view| view.online && view.approvals.is_empty()).await?;
+        assert_eq!(
+            core.respond_pinned_approval(current)?.outcome,
+            ApprovalOutcome::Resolved
+        );
+        wait_for_within(core, &id, limit, |view| {
+            view.online && view.approvals.is_empty()
+        })
+        .await?;
         assert_eq!(core.status().phase, ConnectionPhase::Connected);
         let unaffected = core.snapshot(other.clone())?;
         assert!(unaffected.online);
-        assert_eq!(unaffected.approval_visit.as_deref(), Some(other_visit.as_str()));
+        assert_eq!(
+            unaffected.approval_visit.as_deref(),
+            Some(other_visit.as_str())
+        );
     }
     Ok(())
 }
@@ -1141,7 +1182,8 @@ fn onion_profile_round_trips_lowercased_and_none_is_omitted() -> TestResult {
 }
 
 #[test]
-fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_pins() -> TestResult {
+fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_pins() -> TestResult
+{
     let hub = generate_identity("Status Hub".into())?.enrollment;
     let mut profile = host_profile(Some(ONION_VECTOR))?;
     profile.owner_status_hub = Some(OwnerStatusHubPin {
@@ -1151,7 +1193,13 @@ fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_p
     });
     let parsed = parse_server_profile(profile_json(&profile))?;
     assert_eq!(parsed.onion.as_deref(), Some(ONION_VECTOR));
-    assert_eq!(parsed.owner_status_hub.as_ref().map(|pin| pin.onion.as_str()), Some(HUB_ONION_VECTOR));
+    assert_eq!(
+        parsed
+            .owner_status_hub
+            .as_ref()
+            .map(|pin| pin.onion.as_str()),
+        Some(HUB_ONION_VECTOR)
+    );
     assert_eq!(parsed, profile);
 
     let mut invalid = profile_json(&profile).parse::<serde_json::Value>()?;
@@ -1161,11 +1209,20 @@ fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_p
         ("onion", ONION_VECTOR),
     ] {
         let previous = std::mem::replace(&mut invalid["owner_status_hub"][field], duplicate.into());
-        assert!(matches!(parse_server_profile(invalid.to_string()), Err(MobileError::InvalidProfile { .. })), "duplicate {field}");
+        assert!(
+            matches!(
+                parse_server_profile(invalid.to_string()),
+                Err(MobileError::InvalidProfile { .. })
+            ),
+            "duplicate {field}"
+        );
         invalid["owner_status_hub"][field] = previous;
     }
     invalid["onion"] = serde_json::Value::Null;
-    assert!(matches!(parse_server_profile(invalid.to_string()), Err(MobileError::InvalidProfile { .. })));
+    assert!(matches!(
+        parse_server_profile(invalid.to_string()),
+        Err(MobileError::InvalidProfile { .. })
+    ));
     Ok(())
 }
 
@@ -1353,7 +1410,9 @@ async fn onion_only_preference_fails_on_tor_setup_and_never_dials_direct() -> Te
 async fn auto_preference_falls_back_to_direct_and_says_so() -> TestResult {
     let fixture = HostFixture::start().await?;
     let profile = with_onion(&fixture.profile);
-    fixture.core.set_profile_route_preference(profile.clone(), RoutePreference::Auto)?;
+    fixture
+        .core
+        .set_profile_route_preference(profile.clone(), RoutePreference::Auto)?;
     fixture.core.connect(profile)?;
     let status = fixture.core.status();
     assert_eq!(status.phase, ConnectionPhase::Connected);
@@ -1375,7 +1434,9 @@ async fn auto_preference_falls_back_to_direct_and_says_so() -> TestResult {
 async fn direct_preference_never_touches_tor() -> TestResult {
     let fixture = HostFixture::start().await?;
     let profile = with_onion(&fixture.profile);
-    fixture.core.set_profile_route_preference(profile.clone(), RoutePreference::Direct)?;
+    fixture
+        .core
+        .set_profile_route_preference(profile.clone(), RoutePreference::Direct)?;
     fixture.core.connect(profile)?;
     let status = fixture.core.status();
     assert_eq!(status.phase, ConnectionPhase::Connected);
@@ -1522,10 +1583,17 @@ async fn active_host_names_the_remote_server() -> TestResult {
 pub(super) const CHAT_FILE_MARKER: &str = "UTF-8-Grüße aus dem Original • HARW-93c6ab";
 
 async fn await_chat_file_view(
-    core: &MobileCore, id: &str, stage: &str, ready: impl Fn(&SessionSnapshot) -> bool,
+    core: &MobileCore,
+    id: &str,
+    stage: &str,
+    ready: impl Fn(&SessionSnapshot) -> bool,
 ) -> TestResult<SessionSnapshot> {
     wait_for(core, id, ready).await.map_err(|err| {
-        format!("{stage}: {err}; snapshot = {:?}", core.snapshot(id.to_owned())).into()
+        format!(
+            "{stage}: {err}; snapshot = {:?}",
+            core.snapshot(id.to_owned())
+        )
+        .into()
     })
 }
 
@@ -1545,9 +1613,14 @@ pub(super) async fn check_chat_files_roundtrip(
     };
     let id = core.create_session(None).map_err(at("create"))?.session_id;
     core.open_session(id.clone())?;
-    let head = await_chat_file_view(core, &id, "attached", |view| view.can_submit).await?.head.ok_or("session head")?;
+    let head = await_chat_file_view(core, &id, "attached", |view| view.can_submit)
+        .await?
+        .head
+        .ok_or("session head")?;
     let scope = core.chat_file_scope(profile.clone(), id.clone())?;
-    let bytes: Vec<u8> = (0..SESSION_FILE_CHUNK_BYTES + 701).map(|n| (n % 251) as u8).collect();
+    let bytes: Vec<u8> = (0..SESSION_FILE_CHUNK_BYTES + 701)
+        .map(|n| (n % 251) as u8)
+        .collect();
     let source = dir.join("source");
     let empty = dir.join("empty");
     let txt = dir.join("note");
@@ -1556,40 +1629,87 @@ pub(super) async fn check_chat_files_roundtrip(
     std::fs::write(&empty, [])?;
     let stage = |path: &std::path::Path, name: &str| {
         core.stage_chat_file(
-            scope.clone(), path.to_string_lossy().into_owned(),
-            name.into(), "application/octet-stream".into(),
+            scope.clone(),
+            path.to_string_lossy().into_owned(),
+            name.into(),
+            "application/octet-stream".into(),
         )
     };
     let attachment = stage(&source, "Original.bin").map_err(at("upload"))?;
     let empty_attachment = stage(&empty, "Leer.bin").map_err(at("empty upload"))?;
-    let note = core.stage_chat_file(
-        scope.clone(), txt.to_string_lossy().into_owned(), "Notiz.txt".into(), "text/plain".into(),
-    ).map_err(at("text upload"))?;
-    let other = core.create_session(None).map_err(at("second create"))?.session_id;
+    let note = core
+        .stage_chat_file(
+            scope.clone(),
+            txt.to_string_lossy().into_owned(),
+            "Notiz.txt".into(),
+            "text/plain".into(),
+        )
+        .map_err(at("text upload"))?;
+    let other = core
+        .create_session(None)
+        .map_err(at("second create"))?
+        .session_id;
     core.open_session(other.clone())?;
-    let other_head = await_chat_file_view(core, &other, "second attached", |v| v.can_submit).await?.head.ok_or("second head")?;
+    let other_head = await_chat_file_view(core, &other, "second attached", |v| v.can_submit)
+        .await?
+        .head
+        .ok_or("second head")?;
     let other_scope = core.chat_file_scope(profile.clone(), other)?;
-    assert!(core.submit_chat_files(other_scope.clone(), String::new(), other_head, "cross-session".into(),
-        vec![], vec![attachment.clone()], None).is_err());
-    let receipt = core.submit_chat_files(
-        scope.clone(), String::new(), head, "file-only".into(),
-        vec![], vec![attachment, empty_attachment, note], None,
-    ).map_err(at("file-only submit"))?;
+    assert!(
+        core.submit_chat_files(
+            other_scope.clone(),
+            String::new(),
+            other_head,
+            "cross-session".into(),
+            vec![],
+            vec![attachment.clone()],
+            None
+        )
+        .is_err()
+    );
+    let receipt = core
+        .submit_chat_files(
+            scope.clone(),
+            String::new(),
+            head,
+            "file-only".into(),
+            vec![],
+            vec![attachment, empty_attachment, note],
+            None,
+        )
+        .map_err(at("file-only submit"))?;
     assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
-    let has_files = |view: &SessionSnapshot| view.online && view.can_submit && view.running_turn_id.is_none()
-        && view.transcript.iter().any(|entry| entry.kind == TranscriptKind::Assistant)
-        && view.transcript.iter().any(|entry| entry.files.len() == 3 && !entry.id.starts_with("mobile-"));
+    let has_files = |view: &SessionSnapshot| {
+        view.online
+            && view.can_submit
+            && view.running_turn_id.is_none()
+            && view
+                .transcript
+                .iter()
+                .any(|entry| entry.kind == TranscriptKind::Assistant)
+            && view
+                .transcript
+                .iter()
+                .any(|entry| entry.files.len() == 3 && !entry.id.starts_with("mobile-"))
+    };
     await_chat_file_view(core, &id, "file-only roundtrip", has_files).await?;
     core.detach_session(id.clone()).map_err(at("detach"))?;
     core.open_session(id.clone())?;
     let history = await_chat_file_view(core, &id, "file-only reopen", has_files).await?;
-    let row = history.transcript.iter().find(|entry| entry.files.len() == 3).ok_or("missing file row")?;
+    let row = history
+        .transcript
+        .iter()
+        .find(|entry| entry.files.len() == 3)
+        .ok_or("missing file row")?;
     let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let first = &row.files[0];
     assert_eq!(first.name, "Original.bin");
     assert_eq!(first.size_bytes, bytes.len() as u64);
     assert_eq!(first.sha256, hex::encode(digest(&SHA256, &bytes)));
-    assert!(core.save_chat_file(scope, row.id.clone(), 0, first.clone(), path("stale")).is_err());
+    assert!(
+        core.save_chat_file(scope, row.id.clone(), 0, first.clone(), path("stale"))
+            .is_err()
+    );
     let reopened = core.chat_file_scope(profile, id.clone())?;
     let mut oversized = first.clone();
     oversized.size_bytes = harw_protocol::session_wire::MAX_SESSION_FILE_BYTES + 1;
@@ -1601,12 +1721,18 @@ pub(super) async fn check_chat_files_roundtrip(
         ("other-upload", reopened.clone(), 0, replaced),
         ("oversized", reopened.clone(), 0, oversized),
     ] {
-        assert!(core.save_chat_file(attempt, row.id.clone(), index, file, path(name)).is_err());
+        assert!(
+            core.save_chat_file(attempt, row.id.clone(), index, file, path(name))
+                .is_err()
+        );
         assert!(!dir.join(name).exists());
     }
     let mut wrong = first.clone();
     wrong.sha256 = "0".repeat(64);
-    assert!(core.save_chat_file(reopened.clone(), row.id.clone(), 0, wrong, path("wrong")).is_err());
+    assert!(
+        core.save_chat_file(reopened.clone(), row.id.clone(), 0, wrong, path("wrong"))
+            .is_err()
+    );
     assert!(!dir.join("wrong").exists());
     core.save_chat_file(
         reopened.clone(),
@@ -1618,7 +1744,16 @@ pub(super) async fn check_chat_files_roundtrip(
     .map_err(at("download"))?;
     assert_eq!(std::fs::read(dir.join("retrieved"))?, bytes);
     std::fs::write(dir.join("existing"), b"previous data")?;
-    assert!(core.save_chat_file(reopened.clone(), row.id.clone(), 0, first.clone(), path("existing")).is_err());
+    assert!(
+        core.save_chat_file(
+            reopened.clone(),
+            row.id.clone(),
+            0,
+            first.clone(),
+            path("existing")
+        )
+        .is_err()
+    );
     assert_eq!(std::fs::read(dir.join("existing"))?, b"previous data");
     core.save_chat_file(
         reopened.clone(),
@@ -1629,9 +1764,22 @@ pub(super) async fn check_chat_files_roundtrip(
     )
     .map_err(at("empty download"))?;
     assert_eq!(std::fs::metadata(dir.join("retrieved-empty"))?.len(), 0);
-    core.save_chat_file(reopened.clone(), row.id.clone(), 2, row.files[2].clone(), path("retrieved-note")).map_err(at("text download"))?;
-    assert_eq!(std::fs::read_to_string(dir.join("retrieved-note"))?, CHAT_FILE_MARKER);
-    assert_eq!(row.files[2].sha256, hex::encode(digest(&SHA256, CHAT_FILE_MARKER.as_bytes())));
+    core.save_chat_file(
+        reopened.clone(),
+        row.id.clone(),
+        2,
+        row.files[2].clone(),
+        path("retrieved-note"),
+    )
+    .map_err(at("text download"))?;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("retrieved-note"))?,
+        CHAT_FILE_MARKER
+    );
+    assert_eq!(
+        row.files[2].sha256,
+        hex::encode(digest(&SHA256, CHAT_FILE_MARKER.as_bytes()))
+    );
 
     let resumed = core
         .stage_chat_file(
@@ -1645,11 +1793,28 @@ pub(super) async fn check_chat_files_roundtrip(
         mime: "image/png".into(),
         data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
     };
-    let mixed = core.submit_chat_files(reopened, "mixed".into(), history.head.ok_or("reopened head")?,
-        "mixed-file".into(), vec![image], vec![resumed], None).map_err(at("mixed submit"))?;
+    let mixed = core
+        .submit_chat_files(
+            reopened,
+            "mixed".into(),
+            history.head.ok_or("reopened head")?,
+            "mixed-file".into(),
+            vec![image],
+            vec![resumed],
+            None,
+        )
+        .map_err(at("mixed submit"))?;
     assert_eq!(mixed.outcome, SubmitOutcome::Accepted);
-    await_chat_file_view(core, &id, "mixed", |view| view.transcript.iter().any(|row| row.files.len() == 1
-        && row.user_presentation.as_ref().is_some_and(|it| it.text == "mixed" && it.image_count == 1))).await?;
+    await_chat_file_view(core, &id, "mixed", |view| {
+        view.transcript.iter().any(|row| {
+            row.files.len() == 1
+                && row
+                    .user_presentation
+                    .as_ref()
+                    .is_some_and(|it| it.text == "mixed" && it.image_count == 1)
+        })
+    })
+    .await?;
     Ok(())
 }
 
@@ -1657,5 +1822,10 @@ pub(super) async fn check_chat_files_roundtrip(
 async fn remote_chat_files_roundtrip() -> TestResult {
     let fixture = HostFixture::start().await?;
     fixture.core.connect(fixture.profile.clone())?;
-    check_chat_files_roundtrip(&fixture.core, Some(fixture.profile.clone()), fixture.dir.path()).await
+    check_chat_files_roundtrip(
+        &fixture.core,
+        Some(fixture.profile.clone()),
+        fixture.dir.path(),
+    )
+    .await
 }

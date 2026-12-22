@@ -97,7 +97,9 @@ impl From<SdkError> for MobileCommandError {
     fn from(error: SdkError) -> Self {
         #[cfg(all(unix, feature = "android-vpn"))]
         let error = match error {
-            SdkError::Rollover(harwness_sdk::RolloverFailure::Connect(error)) => SdkError::RemoteConnect(error),
+            SdkError::Rollover(harwness_sdk::RolloverFailure::Connect(error)) => {
+                SdkError::RemoteConnect(error)
+            }
             SdkError::Rollover(
                 harwness_sdk::RolloverFailure::Scope | harwness_sdk::RolloverFailure::Signature,
             ) => return Self::ForeignSource,

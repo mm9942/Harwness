@@ -6,13 +6,17 @@ use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use harw_onion::{OnionClientConfig, OnionLocator, ProtectedOnionClient, RelaySocketProtector};
+#[cfg(feature = "fleet-hub-publisher")]
+use crate::fleet_hub_publisher::network as publisher_relays;
+use crate::identity::ValidatedProfile;
 use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
+use harw_onion::{OnionClientConfig, OnionLocator, ProtectedOnionClient, RelaySocketProtector};
+use harw_session_remote::ConnectCancellation;
 use harw_types::NodeId;
 use harw_vpn::vpn::{
     DnsLeases, DnsUpstream, FlowKey, PacketIo, Policy, RouteMode, Scope, TunnelEngine,
@@ -22,11 +26,6 @@ use jni::objects::{Global, JByteArray, JObject, JString};
 use jni::{EnvUnowned, JValue, JavaVM, Outcome, errors, jni_sig, jni_str};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
-use harw_session_remote::ConnectCancellation;
-use crate::identity::ValidatedProfile;
-#[cfg(feature = "fleet-hub-publisher")]
-use crate::fleet_hub_publisher::network as publisher_relays;
-
 
 const STARTING: i32 = 1;
 const READY: i32 = 2;
@@ -67,28 +66,48 @@ impl HubState {
     }
 
     fn release(&mut self, token: i64) {
-        if self.owner.as_ref().is_some_and(|owner| owner.token == token) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.token == token)
+        {
             self.retire_route();
             self.owner = None;
         }
     }
 
-    fn client(&self, target: &ChatTarget) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
-        let Some(owner) = self.owner.as_ref() else { return Ok(None) };
+    fn client(
+        &self,
+        target: &ChatTarget,
+    ) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
+        let Some(owner) = self.owner.as_ref() else {
+            return Ok(None);
+        };
         if owner.target.as_ref() != Some(target) || self.lifetime.is_cancelled() {
             return Err("VPN does not own this hub route");
         }
-        owner.client.upgrade().map(Some).ok_or("VPN Tor is not ready")
+        owner
+            .client
+            .upgrade()
+            .map(Some)
+            .ok_or("VPN Tor is not ready")
     }
 
     fn chat_epoch(&self, token: i64, worker: i64) -> Option<i64> {
-        self.owner.as_ref()
+        self.owner
+            .as_ref()
             .filter(|owner| owner.token == token && owner.worker == Some(worker))
             .filter(|_| self.epoch > 0 && self.epoch < i64::MAX && !self.lifetime.is_cancelled())
             .map(|_| self.epoch)
     }
 
-    fn retarget(&mut self, token: i64, worker: i64, epoch: i64, target: Option<ChatTarget>) -> bool {
+    fn retarget(
+        &mut self,
+        token: i64,
+        worker: i64,
+        epoch: i64,
+        target: Option<ChatTarget>,
+    ) -> bool {
         if self.chat_epoch(token, worker) != Some(epoch) {
             return false;
         }
@@ -141,14 +160,25 @@ pub(crate) struct HubRoute {
 pub(crate) fn hub_route(profile: &ValidatedProfile) -> Result<HubRoute, &'static str> {
     let hub = HUB.lock().map_err(|_| "VPN route is unavailable")?;
     if hub.owner.is_none() {
-        return Ok(HubRoute { lifetime: hub.lifetime.clone(), client: None });
+        return Ok(HubRoute {
+            lifetime: hub.lifetime.clone(),
+            client: None,
+        });
     }
     let target = ChatTarget::parse(
-        profile.profile.onion.as_deref().ok_or("VPN needs an Onion locator")?,
+        profile
+            .profile
+            .onion
+            .as_deref()
+            .ok_or("VPN needs an Onion locator")?,
         profile.expected_node.as_str(),
         &profile.profile.server_public_key_hex,
-    ).ok_or("VPN cannot validate the session profile pin")?;
-    Ok(HubRoute { lifetime: hub.lifetime.clone(), client: hub.client(&target)? })
+    )
+    .ok_or("VPN cannot validate the session profile pin")?;
+    Ok(HubRoute {
+        lifetime: hub.lifetime.clone(),
+        client: hub.client(&target)?,
+    })
 }
 
 struct HubOwner {
@@ -202,7 +232,12 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
     true
 }
 
-fn attach_hub(token: i64, id: i64, target: Option<ChatTarget>, client: &Arc<ProtectedOnionClient>) -> bool {
+fn attach_hub(
+    token: i64,
+    id: i64,
+    target: Option<ChatTarget>,
+    client: &Arc<ProtectedOnionClient>,
+) -> bool {
     let Ok(active) = ACTIVE.lock() else {
         return false;
     };
@@ -230,7 +265,10 @@ fn attach_hub(token: i64, id: i64, target: Option<ChatTarget>, client: &Arc<Prot
 
 fn detach_hub(token: i64, id: i64) {
     if let Ok(mut hub) = HUB.lock()
-        && hub.owner.as_ref().is_some_and(|owner| owner.token == token && owner.worker == Some(id))
+        && hub
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.token == token && owner.worker == Some(id))
     {
         hub.retire_route();
         if let Some(owner) = hub.owner.as_mut() {
@@ -243,9 +281,15 @@ fn detach_hub(token: i64, id: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeChatRouteEpoch(
-    _caller: EnvUnowned<'_>, _service: JObject<'_>, token: i64, worker: i64,
+    _caller: EnvUnowned<'_>,
+    _service: JObject<'_>,
+    token: i64,
+    worker: i64,
 ) -> i64 {
-    HUB.lock().ok().and_then(|hub| hub.chat_epoch(token, worker)).unwrap_or(0)
+    HUB.lock()
+        .ok()
+        .and_then(|hub| hub.chat_epoch(token, worker))
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -265,14 +309,20 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeRetargetChat<'l
             &node.try_to_string(env)?,
             &public_key.try_to_string(env)?,
         );
-        let Some(target) = target else { return Ok(false) };
-        let Ok(active) = ACTIVE.lock() else { return Ok(false) };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let Ok(active) = ACTIVE.lock() else {
+            return Ok(false);
+        };
         if !active.as_ref().is_some_and(|active| {
             active.id == worker && active.hub_token == token && active.stop.is_some()
         }) {
             return Ok(false);
         }
-        Ok(HUB.lock().is_ok_and(|mut hub| hub.retarget(token, worker, epoch, target)))
+        Ok(HUB
+            .lock()
+            .is_ok_and(|mut hub| hub.retarget(token, worker, epoch, target)))
     });
     matches!(result.into_outcome(), Outcome::Ok(true))
 }
@@ -357,7 +407,8 @@ impl RelaySocketProtector for PublisherRelayProtector {
                 jni_str!("protectRoleRelaySocket"),
                 jni_sig!("(IJ)Z"),
                 &[JValue::Int(socket.as_raw_fd()), JValue::Long(callbacks.id)],
-            )?.z()
+            )?
+            .z()
         });
         if matches!(result, Ok(true)) {
             Ok(())
@@ -465,7 +516,9 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeStartWithDns<'l
         };
         let directory = PathBuf::from(directory.try_to_string(env)?);
         let Some(target) = parse_optional_chat_target(
-            &locator.try_to_string(env)?, &node.try_to_string(env)?, &public_key.try_to_string(env)?,
+            &locator.try_to_string(env)?,
+            &node.try_to_string(env)?,
+            &public_key.try_to_string(env)?,
         ) else {
             return Ok(0);
         };
@@ -595,7 +648,8 @@ async fn run(
         }
     };
     let dns = HUB.lock().ok().and_then(|hub| {
-        hub.owner.as_ref()
+        hub.owner
+            .as_ref()
             .filter(|owner| owner.token == hub_token)
             .map(|owner| owner.dns.clone())
     });
@@ -626,7 +680,6 @@ async fn run(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,22 +687,34 @@ mod tests {
 
     fn target(node: &str, key: u8) -> Result<ChatTarget, &'static str> {
         let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443"
-            .parse().map_err(|_| "fixture locator")?;
-        Ok(ChatTarget { onion, node: NodeId::try_from_str(node).map_err(|_| "fixture node")?, fingerprint: [key; 32] })
+            .parse()
+            .map_err(|_| "fixture locator")?;
+        Ok(ChatTarget {
+            onion,
+            node: NodeId::try_from_str(node).map_err(|_| "fixture node")?,
+            fingerprint: [key; 32],
+        })
     }
 
     #[test]
-    fn exact_gate_changes_retire_old_optional_routes_without_main_link() -> Result<(), &'static str> {
+    fn exact_gate_changes_retire_old_optional_routes_without_main_link() -> Result<(), &'static str>
+    {
         let mut hub = HubState::default();
         let target = target("worker", 1)?;
         assert!(hub.client(&target)?.is_none());
         let ordinary = ChannelLiveness::new(ConnectCancellation::new(), Some(hub.lifetime.clone()));
-        hub.claim(1, DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?);
+        hub.claim(
+            1,
+            DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?,
+        );
         assert!(ordinary.is_retired());
         assert!(hub.client(&target).is_err());
         let first = hub.lifetime.clone();
 
-        hub.claim(2, DnsLeases::in_namespace(2).ok_or("fixture DNS ownership")?);
+        hub.claim(
+            2,
+            DnsLeases::in_namespace(2).ok_or("fixture DNS ownership")?,
+        );
         assert!(first.is_cancelled());
         let replacement = hub.lifetime.clone();
         hub.release(1);
@@ -667,7 +732,10 @@ mod tests {
         let mut hub = HubState::default();
         let first = target("worker", 1)?;
         let next = target("worker", 2)?;
-        hub.claim(1, DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?);
+        hub.claim(
+            1,
+            DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?,
+        );
         let owner = hub.owner.as_mut().ok_or("fixture owner")?;
         owner.worker = Some(8);
         owner.target = Some(first.clone());
@@ -680,16 +748,26 @@ mod tests {
         assert!(hub.retarget(1, 8, epoch, Some(next.clone())));
         assert!(old_scope.is_cancelled());
         assert!(!hub.retarget(1, 8, epoch, Some(first.clone())));
-        assert!(matches!(hub.client(&first), Err("VPN does not own this hub route")));
+        assert!(matches!(
+            hub.client(&first),
+            Err("VPN does not own this hub route")
+        ));
         assert!(matches!(hub.client(&next), Err("VPN Tor is not ready")));
         let version = hub.chat_epoch(1, 8).ok_or("new route")?;
         let owner = hub.owner.as_ref().ok_or("retained owner")?;
         assert_eq!(owner.target.as_ref(), Some(&next));
         assert!(Arc::ptr_eq(&owner.dns, &dns));
 
-        hub.claim(2, DnsLeases::in_namespace(2).ok_or("fixture restarted policy")?);
+        hub.claim(
+            2,
+            DnsLeases::in_namespace(2).ok_or("fixture restarted policy")?,
+        );
         assert!(!hub.retarget(1, 8, version, Some(next)));
-        assert!(hub.owner.as_ref().is_some_and(|owner| owner.target.is_none()));
+        assert!(
+            hub.owner
+                .as_ref()
+                .is_some_and(|owner| owner.target.is_none())
+        );
         Ok(())
     }
 }

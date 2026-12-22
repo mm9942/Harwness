@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::{MobileCore, MobileError, ServerProfile};
 
 #[cfg(feature = "onion")]
-use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
+use super::{Link, Shared, ValidatedProfile, route::OptionalOnionRoute};
 #[cfg(feature = "onion")]
 use harw_node_transport::LocalNode;
 #[cfg(feature = "onion")]
@@ -15,14 +15,13 @@ use harw_protocol::uia::{
 };
 #[cfg(feature = "onion")]
 use harw_session_remote::{
-    AssistantConversationConnection, AssistantReceiptRecoveryScope,
-    AssistantSubmitIntent, AssistantSubmitReceiptHandle,
-    AssistantSubmitStatus, ConnectCancellation,
+    AssistantConversationConnection, AssistantReceiptRecoveryScope, AssistantSubmitIntent,
+    AssistantSubmitReceiptHandle, AssistantSubmitStatus, ConnectCancellation,
 };
 #[cfg(feature = "onion")]
-use tokio::{runtime::Handle, time::Instant};
+use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
 #[cfg(feature = "onion")]
-use super::{Link, Shared, ValidatedProfile, route::OptionalOnionRoute};
+use tokio::{runtime::Handle, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobilePersonalUiaAvailability {
@@ -56,11 +55,11 @@ mod discovery;
 mod document;
 #[cfg(feature = "onion")]
 mod history;
+mod management;
 #[cfg(feature = "onion")]
 mod persona_revision;
 mod reviews;
 mod settings;
-mod management;
 mod setup;
 pub use reviews::{
     MobileLearningProposal, MobileLearningScope, MobileLearningValue, MobileMemoryAccess,
@@ -70,12 +69,12 @@ pub use reviews::{
     MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange,
 };
 mod workbench;
+pub use setup::{MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth};
 pub use workbench::{
     MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
     MobilePersonalUiaScheduleStatus, MobilePersonalUiaWorkbench, MobilePersonalUiaWorkbenchCommand,
     MobilePersonalUiaWorkbenchResult, MobilePersonalUiaWorkbenchReview,
 };
-pub use setup::{MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth};
 mod inbox;
 pub use inbox::{MobilePersonalUiaAlert, MobilePersonalUiaInbox, MobilePersonalUiaInboxReview};
 pub use management::{
@@ -91,9 +90,13 @@ pub use settings::{
 /// time from before the call, including dial, delivery and local suspension.
 #[cfg(feature = "onion")]
 fn valid_interval(checked: jiff::Timestamp, expires: jiff::Timestamp) -> u64 {
-    u64::try_from(expires.as_millisecond().saturating_sub(checked.as_millisecond()))
-        .unwrap_or_default()
-        .saturating_sub(1)
+    u64::try_from(
+        expires
+            .as_millisecond()
+            .saturating_sub(checked.as_millisecond()),
+    )
+    .unwrap_or_default()
+    .saturating_sub(1)
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -175,9 +178,13 @@ pub struct MobilePersonalUiaReceipt {
 impl MobilePersonalUiaReceipt {
     pub fn is_recoverable(&self) -> bool {
         #[cfg(feature = "onion")]
-        { self.handle.is_recoverable() }
+        {
+            self.handle.is_recoverable()
+        }
         #[cfg(not(feature = "onion"))]
-        { false }
+        {
+            false
+        }
     }
 
     pub fn has_owner_work_reference(&self) -> bool {
@@ -220,23 +227,42 @@ impl MobilePersonalUiaPendingSend {
     /// Discard transient message text if no submit has taken it yet.
     pub fn discard_before_dispatch(&self) -> bool {
         #[cfg(feature = "onion")]
-        { self.send.lock().is_ok_and(|mut pending| pending.take().is_some()) }
+        {
+            self.send
+                .lock()
+                .is_ok_and(|mut pending| pending.take().is_some())
+        }
         #[cfg(not(feature = "onion"))]
-        { false }
+        {
+            false
+        }
     }
 
     pub async fn submit(&self) -> Result<MobilePersonalUiaSubmitResult, MobileError> {
         #[cfg(feature = "onion")]
         {
-            let (mut lane, intent) = self.send.lock().map_err(|_| unavailable())?
-                .take().ok_or_else(unavailable)?;
+            let (mut lane, intent) = self
+                .send
+                .lock()
+                .map_err(|_| unavailable())?
+                .take()
+                .ok_or_else(unavailable)?;
             // Allow the existing single foreground attempt to resolve its receipt.
-            self.reader.run_with_budget(Duration::from_secs(4 * 60 + 5), move |_, _, cancellation| async move {
-                Ok(match lane.connection.submit_prepared(intent, &cancellation).await {
-                    Ok(AssistantSubmitOutcome::Completed { .. }) => MobilePersonalUiaSubmitResult::Confirmed,
-                    _ => MobilePersonalUiaSubmitResult::RefreshRequired,
-                })
-            }).await
+            self.reader
+                .run_with_budget(
+                    Duration::from_secs(4 * 60 + 5),
+                    move |_, _, cancellation| async move {
+                        Ok(
+                            match lane.connection.submit_prepared(intent, &cancellation).await {
+                                Ok(AssistantSubmitOutcome::Completed { .. }) => {
+                                    MobilePersonalUiaSubmitResult::Confirmed
+                                }
+                                _ => MobilePersonalUiaSubmitResult::RefreshRequired,
+                            },
+                        )
+                    },
+                )
+                .await
         }
         #[cfg(not(feature = "onion"))]
         Err(unavailable())
@@ -435,13 +461,21 @@ impl<T> PersonalUiaCarrier<T> {
         // Match the listener's two Assistant channels per device. The
         // operation lanes bound waiters, and run_on owns the original deadline
         // and cancellation. Do not start a dial before capacity is available.
-        let slots = shared.personal_uia_carriers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
-        let slot = Arc::clone(slots).acquire_owned().await.map_err(|_| unavailable())?;
+        let slots = shared
+            .personal_uia_carriers
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+        let slot = Arc::clone(slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable())?;
         if !current() {
             return Err(MobileError::Disconnected.into());
         }
         let connection = dial.await.map_err(classify)?;
-        Ok(Self { connection, _slot: slot })
+        Ok(Self {
+            connection,
+            _slot: slot,
+        })
     }
 }
 
@@ -543,8 +577,10 @@ impl MobileCore {
         expected_profile: ServerProfile,
         selection: Vec<u8>,
     ) -> Result<MobilePersonalUiaPresentation, MobileError> {
-        self.open_personal_uia_visit(expected_profile, selection).await?
-            .presentation().ok_or(MobileError::Disconnected)
+        self.open_personal_uia_visit(expected_profile, selection)
+            .await?
+            .presentation()
+            .ok_or(MobileError::Disconnected)
     }
 
     /// Manually verify the status of an earlier attempt with the original authenticated source.
@@ -558,28 +594,50 @@ impl MobileCore {
             if receipt.profile != expected_profile || !receipt.is_recoverable() {
                 return Err(unavailable());
             }
-            let reader = self.personal_uia_reader(expected_profile, receipt.expected.clone())
+            let reader = self
+                .personal_uia_reader(expected_profile, receipt.expected.clone())
                 .inspect_err(|error| {
-                    if matches!(error, MobileError::InvalidProfile { .. } | MobileError::Revoked) {
+                    if matches!(
+                        error,
+                        MobileError::InvalidProfile { .. } | MobileError::Revoked
+                    ) {
                         receipt.purge();
                     }
                 })?;
-            reader.run(move |reader, deadline, cancellation| async move {
-                let connection = reader.carrier(reader.shared.dialer.connect_assistant_submit_status(
-                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                )).await?;
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let status = connection.lookup_receipt(
-                    &reader.expected, receipt.config_revision, &receipt.handle, &cancellation,
-                ).await.map_err(|_| unavailable())?;
-                Ok(match status {
-                    AssistantSubmitStatus::Unknown => MobilePersonalUiaReceiptStatus::Unknown,
-                    AssistantSubmitStatus::UserCommitted { .. } => MobilePersonalUiaReceiptStatus::UserCommitted,
-                    AssistantSubmitStatus::Completed { .. } => MobilePersonalUiaReceiptStatus::Completed,
+            reader
+                .run(move |reader, deadline, cancellation| async move {
+                    let connection = reader
+                        .carrier(reader.shared.dialer.connect_assistant_submit_status(
+                            &reader.route,
+                            &reader.profile,
+                            &reader.local,
+                            deadline,
+                            &cancellation,
+                        ))
+                        .await?;
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let status = connection
+                        .lookup_receipt(
+                            &reader.expected,
+                            receipt.config_revision,
+                            &receipt.handle,
+                            &cancellation,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    Ok(match status {
+                        AssistantSubmitStatus::Unknown => MobilePersonalUiaReceiptStatus::Unknown,
+                        AssistantSubmitStatus::UserCommitted { .. } => {
+                            MobilePersonalUiaReceiptStatus::UserCommitted
+                        }
+                        AssistantSubmitStatus::Completed { .. } => {
+                            MobilePersonalUiaReceiptStatus::Completed
+                        }
+                    })
                 })
-            }).await
+                .await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -600,22 +658,41 @@ impl MobileCore {
                 return Err(unavailable());
             }
             let reader = self.personal_uia_reader(expected_profile, receipt.expected.clone())?;
-            reader.run(move |reader, deadline, cancellation| async move {
-                let connection = reader.carrier(reader.shared.dialer.connect_assistant_submit_status(
-                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                )).await?;
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let status = connection.lookup_receipt(
-                    &reader.expected, receipt.config_revision, &receipt.handle, &cancellation,
-                ).await.map_err(|_| unavailable())?;
-                if !matches!(status, AssistantSubmitStatus::Completed { .. }) || !reader.current() {
-                    return Err(unavailable());
-                }
-                let reference = receipt.handle.export_owner_work_reference().map_err(|_| unavailable())?;
-                reference.encode_document().map_err(|_| unavailable())
-            }).await
+            reader
+                .run(move |reader, deadline, cancellation| async move {
+                    let connection = reader
+                        .carrier(reader.shared.dialer.connect_assistant_submit_status(
+                            &reader.route,
+                            &reader.profile,
+                            &reader.local,
+                            deadline,
+                            &cancellation,
+                        ))
+                        .await?;
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let status = connection
+                        .lookup_receipt(
+                            &reader.expected,
+                            receipt.config_revision,
+                            &receipt.handle,
+                            &cancellation,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if !matches!(status, AssistantSubmitStatus::Completed { .. })
+                        || !reader.current()
+                    {
+                        return Err(unavailable());
+                    }
+                    let reference = receipt
+                        .handle
+                        .export_owner_work_reference()
+                        .map_err(|_| unavailable())?;
+                    reference.encode_document().map_err(|_| unavailable())
+                })
+                .await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -666,7 +743,11 @@ impl MobileCore {
             // The common verified path checks the current saved profile, live pin and
             // freshly authenticated exact instance, prior to the separate activity read.
             let visit = self
-                .open_personal_uia_ref_on(expected_profile, expected.clone(), PersonalUiaLane::Activity)
+                .open_personal_uia_ref_on(
+                    expected_profile,
+                    expected.clone(),
+                    PersonalUiaLane::Activity,
+                )
                 .await?;
             if visit.config_revision != reference.activity.config_revision() {
                 return Err(unavailable());
@@ -714,7 +795,12 @@ impl MobileCore {
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
         #[cfg(feature = "onion")]
         {
-            self.reopen_personal_uia_ref_on(expected_profile, selection, PersonalUiaLane::Conversation).await
+            self.reopen_personal_uia_ref_on(
+                expected_profile,
+                selection,
+                PersonalUiaLane::Conversation,
+            )
+            .await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -731,7 +817,8 @@ impl MobileCore {
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
         #[cfg(feature = "onion")]
         {
-            self.reopen_personal_uia_ref_on(expected_profile, selection, PersonalUiaLane::Activity).await
+            self.reopen_personal_uia_ref_on(expected_profile, selection, PersonalUiaLane::Activity)
+                .await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -776,7 +863,8 @@ impl MobileCore {
         expected_profile: ServerProfile,
         expected: AssistantInstanceRef,
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
-        self.open_personal_uia_ref_on(expected_profile, expected, PersonalUiaLane::Conversation).await
+        self.open_personal_uia_ref_on(expected_profile, expected, PersonalUiaLane::Conversation)
+            .await
     }
 
     async fn open_personal_uia_ref_on(
@@ -794,25 +882,35 @@ impl MobileCore {
         lane: PersonalUiaLane,
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
         let (snapshot, recovery_scope) = reader
-            .run_on(lane, Duration::from_secs(45), |reader, deadline, cancellation| async move {
-                let connection = reader.carrier(reader.shared.dialer.connect_assistant_presentation(
-                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                )).await?;
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let snapshot = connection
-                    .presentation(&reader.expected, &cancellation)
-                    .await
-                    .map_err(|_| unavailable())?;
-                if snapshot.instance != reader.expected {
-                    return Err(unavailable());
-                }
-                let recovery_scope = connection
-                    .receipt_recovery_scope()
-                    .map_err(|_| unavailable())?;
-                Ok((snapshot, recovery_scope))
-            })
+            .run_on(
+                lane,
+                Duration::from_secs(45),
+                |reader, deadline, cancellation| async move {
+                    let connection = reader
+                        .carrier(reader.shared.dialer.connect_assistant_presentation(
+                            &reader.route,
+                            &reader.profile,
+                            &reader.local,
+                            deadline,
+                            &cancellation,
+                        ))
+                        .await?;
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let snapshot = connection
+                        .presentation(&reader.expected, &cancellation)
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if snapshot.instance != reader.expected {
+                        return Err(unavailable());
+                    }
+                    let recovery_scope = connection
+                        .receipt_recovery_scope()
+                        .map_err(|_| unavailable())?;
+                    Ok((snapshot, recovery_scope))
+                },
+            )
             .await?;
         Ok(Arc::new(MobilePersonalUiaVisit {
             reader,
@@ -850,7 +948,10 @@ impl MobileCore {
         let (link, profile) = {
             let state = self.shared.state();
             let link = state.active()?;
-            let profile = state.profile.as_ref().filter(|profile| profile.profile == expected_profile)
+            let profile = state
+                .profile
+                .as_ref()
+                .filter(|profile| profile.profile == expected_profile)
                 .ok_or(MobileError::Disconnected)?;
             if state.route != Some(crate::ConnectionRoute::Onion) || profile.onion.is_none() {
                 return Err(unavailable());
@@ -858,13 +959,32 @@ impl MobileCore {
             (link, profile.clone())
         };
         let fingerprint = super::route::profile_key(&profile).map_err(|_| unavailable())?;
-        let expected = bind(&profile.expected_node, fingerprint, link.backend.host_epoch())?;
-        let route = self.shared.dialer.auxiliary_onion_route(&profile).map_err(|_| unavailable())?;
+        let expected = bind(
+            &profile.expected_node,
+            fingerprint,
+            link.backend.host_epoch(),
+        )?;
+        let route = self
+            .shared
+            .dialer
+            .auxiliary_onion_route(&profile)
+            .map_err(|_| unavailable())?;
         let stop = link.stop.child_token();
-        let runtime = self.runtime.as_ref().ok_or_else(unavailable)?.handle().clone();
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .handle()
+            .clone();
         Ok(Arc::new(PersonalUiaReader {
-            shared: Arc::clone(&self.shared), link, profile, route,
-            local: self.local.clone(), expected, runtime, stop,
+            shared: Arc::clone(&self.shared),
+            link,
+            profile,
+            route,
+            local: self.local.clone(),
+            expected,
+            runtime,
+            stop,
         }))
     }
 }
@@ -978,9 +1098,16 @@ impl MobilePersonalUiaVisit {
                 .activity
                 .check_binding(|| self.activity_binding())?;
             self.reader
-                .run_on(PersonalUiaLane::Activity, Duration::from_secs(45), move |reader, deadline, cancellation| async move {
-                    reference.activity.read(&reader, deadline, &cancellation).await
-                })
+                .run_on(
+                    PersonalUiaLane::Activity,
+                    Duration::from_secs(45),
+                    move |reader, deadline, cancellation| async move {
+                        reference
+                            .activity
+                            .read(&reader, deadline, &cancellation)
+                            .await
+                    },
+                )
                 .await
         }
         #[cfg(not(feature = "onion"))]
@@ -1006,7 +1133,10 @@ impl MobilePersonalUiaVisit {
 
     /// Opt in to history plus submission on a separate negotiated carrier.
     /// Moving to an older page leaves no usable composer proof locally.
-    pub async fn conversation(&self, older: bool) -> Result<MobilePersonalUiaConversationPage, MobileError> {
+    pub async fn conversation(
+        &self,
+        older: bool,
+    ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
         #[cfg(feature = "onion")]
         {
             self.read_page(older, true).await
@@ -1040,16 +1170,21 @@ impl MobilePersonalUiaVisit {
     pub fn can_submit(&self) -> bool {
         #[cfg(feature = "onion")]
         {
-            self.reader.current() && self.history.lock().is_ok_and(|state| {
-                state.as_ref().is_some_and(history::HistoryLane::can_submit)
-            })
+            self.reader.current()
+                && self
+                    .history
+                    .lock()
+                    .is_ok_and(|state| state.as_ref().is_some_and(history::HistoryLane::can_submit))
         }
         #[cfg(not(feature = "onion"))]
         false
     }
 
     /// Prepare one message and its opaque receipt before starting network I/O.
-    pub fn prepare_submit(&self, text: String) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
+    pub fn prepare_submit(
+        &self,
+        text: String,
+    ) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
         #[cfg(feature = "onion")]
         {
             if !self.reader.current() {
@@ -1119,7 +1254,11 @@ impl Drop for MobilePersonalUiaVisit {
 
 #[cfg(feature = "onion")]
 #[derive(Clone, Copy)]
-enum PersonalUiaLane { Conversation, Activity, Alert }
+enum PersonalUiaLane {
+    Conversation,
+    Activity,
+    Alert,
+}
 
 #[cfg(feature = "onion")]
 impl PersonalUiaLane {
@@ -1133,10 +1272,13 @@ impl PersonalUiaLane {
             .try_acquire_owned()
             .map_err(|_| MobileError::Busy {
                 detail: match self {
-                    Self::Conversation => "A personal UIA conversation operation is already running",
+                    Self::Conversation => {
+                        "A personal UIA conversation operation is already running"
+                    }
                     Self::Activity => "A personal UIA activity read is already running",
                     Self::Alert => "A personal UIA alert check is already running",
-                }.into(),
+                }
+                .into(),
             })
     }
 }
@@ -1157,7 +1299,10 @@ impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
             && state.phase == crate::ConnectionPhase::Connected
             && state.same_link(&self.link)
             && state.route == Some(crate::ConnectionRoute::Onion)
-            && state.profile.as_ref().is_some_and(|active| active.profile == self.profile.profile)
+            && state
+                .profile
+                .as_ref()
+                .is_some_and(|active| active.profile == self.profile.profile)
     }
 
     async fn run<T, F, Work>(self: &Arc<Self>, operation: F) -> Result<T, MobileError>
@@ -1166,19 +1311,30 @@ impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
         F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
         Work: Future<Output = Result<T, MobileError>> + Send + 'static,
     {
-        self.run_with_budget(Duration::from_secs(45), operation).await
+        self.run_with_budget(Duration::from_secs(45), operation)
+            .await
     }
 
-    async fn run_with_budget<T, F, Work>(self: &Arc<Self>, budget: Duration, operation: F) -> Result<T, MobileError>
+    async fn run_with_budget<T, F, Work>(
+        self: &Arc<Self>,
+        budget: Duration,
+        operation: F,
+    ) -> Result<T, MobileError>
     where
         T: Send + 'static,
         F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
         Work: Future<Output = Result<T, MobileError>> + Send + 'static,
     {
-        self.run_on(PersonalUiaLane::Conversation, budget, operation).await
+        self.run_on(PersonalUiaLane::Conversation, budget, operation)
+            .await
     }
 
-    async fn run_on<T, F, Work>(self: &Arc<Self>, lane: PersonalUiaLane, budget: Duration, operation: F) -> Result<T, MobileError>
+    async fn run_on<T, F, Work>(
+        self: &Arc<Self>,
+        lane: PersonalUiaLane,
+        budget: Duration,
+        operation: F,
+    ) -> Result<T, MobileError>
     where
         T: Send + 'static,
         F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
@@ -1223,7 +1379,9 @@ impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
             }
             Ok((result, slot))
         });
-        tokio_util::task::AbortOnDropHandle::new(task).await.map_err(|_| unavailable())?
+        tokio_util::task::AbortOnDropHandle::new(task)
+            .await
+            .map_err(|_| unavailable())?
     }
 }
 
@@ -1274,7 +1432,9 @@ fn parse_activity_reference(bytes: &[u8]) -> Result<AssistantJobStatusRequest, M
 }
 
 fn unavailable() -> MobileError {
-    MobileError::Denied { detail: "Personal UIA read unavailable".into() }
+    MobileError::Denied {
+        detail: "Personal UIA read unavailable".into(),
+    }
 }
 
 #[cfg(test)]
@@ -1305,7 +1465,9 @@ mod tests {
         assert!(parse_selection(&vec![b' '; MAX_SELECTION_BYTES + 1]).is_err());
         wire["display_name"] = serde_json::Value::String("unverified".into());
         assert!(parse_selection(&serde_json::to_vec(&wire)?).is_err());
-        wire.as_object_mut().ok_or("test selection must be a JSON object")?.remove("display_name");
+        wire.as_object_mut()
+            .ok_or("test selection must be a JSON object")?
+            .remove("display_name");
         wire["coordinator"]["key_fingerprint"] = serde_json::to_value(vec![0; 32])?;
         assert!(parse_selection(&serde_json::to_vec(&wire)?).is_err());
         Ok(())
@@ -1518,8 +1680,12 @@ mod tests {
 
     #[cfg(feature = "onion")]
     #[tokio::test]
-    async fn retained_conversation_and_activity_delay_receipt_before_dial() -> Result<(), MobileError> {
-        use std::{cell::Cell, task::{Context, Poll, Waker}};
+    async fn retained_conversation_and_activity_delay_receipt_before_dial()
+    -> Result<(), MobileError> {
+        use std::{
+            cell::Cell,
+            task::{Context, Poll, Waker},
+        };
 
         let shared = Shared::default();
         let dials = Cell::new(0);
@@ -1553,20 +1719,27 @@ mod tests {
 
     #[cfg(feature = "onion")]
     #[tokio::test]
-    async fn abandoned_or_stale_assistant_reads_never_dial_or_leak_slots() -> Result<(), MobileError> {
-        use std::{cell::Cell, task::{Context, Poll, Waker}};
+    async fn abandoned_or_stale_assistant_reads_never_dial_or_leak_slots() -> Result<(), MobileError>
+    {
+        use std::{
+            cell::Cell,
+            task::{Context, Poll, Waker},
+        };
 
         let shared = Shared::default();
-        let open = || PersonalUiaCarrier::open(&shared, || true, std::future::ready(Ok::<_, ()>(())));
+        let open =
+            || PersonalUiaCarrier::open(&shared, || true, std::future::ready(Ok::<_, ()>(())));
         let one = open().await?;
         let two = open().await?;
         let mut cx = Context::from_waker(Waker::noop());
         let current = Cell::new(true);
         let dialed = Cell::new(false);
-        let next = || PersonalUiaCarrier::open(&shared, || current.get(), async {
-            dialed.set(true);
-            Ok::<_, ()>(())
-        });
+        let next = || {
+            PersonalUiaCarrier::open(&shared, || current.get(), async {
+                dialed.set(true);
+                Ok::<_, ()>(())
+            })
+        };
         let mut abandoned = Box::pin(next());
         assert!(abandoned.as_mut().poll(&mut cx).is_pending());
         drop(abandoned);
@@ -1574,11 +1747,18 @@ mod tests {
         assert!(stale.as_mut().poll(&mut cx).is_pending());
         current.set(false);
         drop(one);
-        assert!(matches!(stale.as_mut().poll(&mut cx), Poll::Ready(Err(MobileError::Disconnected))));
+        assert!(matches!(
+            stale.as_mut().poll(&mut cx),
+            Poll::Ready(Err(MobileError::Disconnected))
+        ));
         assert!(!dialed.get());
         drop(two);
 
-        let mut failed = Box::pin(PersonalUiaCarrier::open(&shared, || true, std::future::pending::<Result<(), ()>>()));
+        let mut failed = Box::pin(PersonalUiaCarrier::open(
+            &shared,
+            || true,
+            std::future::pending::<Result<(), ()>>(),
+        ));
         assert!(failed.as_mut().poll(&mut cx).is_pending());
         let slots = shared.personal_uia_carriers.get().ok_or_else(unavailable)?;
         assert_eq!(slots.available_permits(), 1);
@@ -1593,10 +1773,19 @@ mod tests {
         let shared = Shared::default();
         let activity = PersonalUiaLane::Activity.acquire(&shared)?;
         let _alert = PersonalUiaLane::Alert.acquire(&shared)?;
-        assert!(matches!(PersonalUiaLane::Alert.acquire(&shared), Err(MobileError::Busy { .. })));
-        assert!(matches!(PersonalUiaLane::Activity.acquire(&shared), Err(MobileError::Busy { .. })));
+        assert!(matches!(
+            PersonalUiaLane::Alert.acquire(&shared),
+            Err(MobileError::Busy { .. })
+        ));
+        assert!(matches!(
+            PersonalUiaLane::Activity.acquire(&shared),
+            Err(MobileError::Busy { .. })
+        ));
         let chat = PersonalUiaLane::Conversation.acquire(&shared)?;
-        assert!(matches!(PersonalUiaLane::Conversation.acquire(&shared), Err(MobileError::Busy { .. })));
+        assert!(matches!(
+            PersonalUiaLane::Conversation.acquire(&shared),
+            Err(MobileError::Busy { .. })
+        ));
         drop(activity);
         let _next_activity = PersonalUiaLane::Activity.acquire(&shared)?;
         assert!(PersonalUiaLane::Conversation.acquire(&shared).is_err());
@@ -1604,5 +1793,4 @@ mod tests {
         let _next_chat = PersonalUiaLane::Conversation.acquire(&shared)?;
         Ok(())
     }
-
 }

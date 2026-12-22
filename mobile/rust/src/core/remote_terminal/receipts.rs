@@ -274,7 +274,10 @@ mod tests {
         let binding = open(original.clone()).recovery_scope;
         assert_eq!(binding, open(original.clone()).recovery_scope);
         for enrollment in [None, Some(harw_types::ContentDigest::of(b"replacement"))] {
-            let other = open(Scope { enrollment, ..original.clone() });
+            let other = open(Scope {
+                enrollment,
+                ..original.clone()
+            });
             assert_ne!(other.recovery_scope, binding);
             assert!(other.list().unwrap().is_empty());
         }

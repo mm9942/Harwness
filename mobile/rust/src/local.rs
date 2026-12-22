@@ -15,9 +15,8 @@ pub(crate) const LOCAL_HOST_UNAVAILABLE: &str = "the on-device host is not avail
 static LOCAL_INFERENCE: std::sync::LazyLock<harw_llama::LocalInferenceControl> =
     std::sync::LazyLock::new(|| {
         let control = harw_llama::LocalInferenceControl::default();
-        let _ = control.set_image_concurrency(
-            crate::local_vision::DEFAULT_LOCAL_VISION_CONCURRENCY as u8,
-        );
+        let _ = control
+            .set_image_concurrency(crate::local_vision::DEFAULT_LOCAL_VISION_CONCURRENCY as u8);
         control
     });
 
@@ -107,11 +106,18 @@ async fn open_local_home(
     let revision = provider_revision(&home, selection.as_ref());
     let resolver_for_build = resolver.clone();
     let selected = selection.clone();
-    let built = load_model(move || build_selected_model(&model_home, &resolver_for_build, selected.as_ref()))
-        .await
-        .map_err(|_| host_task_failed())?;
+    let built = load_model(move || {
+        build_selected_model(&model_home, &resolver_for_build, selected.as_ref())
+    })
+    .await
+    .map_err(|_| host_task_failed())?;
     let current = match built {
-        Ok(provider) => (ModelCacheKey::Route(selection), fingerprint, revision, provider),
+        Ok(provider) => (
+            ModelCacheKey::Route(selection),
+            fingerprint,
+            revision,
+            provider,
+        ),
         // A removed model or unavailable credential must not hide local
         // transcripts or block selection of a working per-chat model.
         // The next turn loads exactly its selected route and reports its own
@@ -158,7 +164,9 @@ static UIA_RUNTIME: std::sync::Mutex<Option<std::sync::Weak<SwitchingModel>>> =
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 fn remember_uia_runtime(model: &Arc<SwitchingModel>) {
-    if let Ok(mut slot) = UIA_RUNTIME.lock() { *slot = Some(Arc::downgrade(model)); }
+    if let Ok(mut slot) = UIA_RUNTIME.lock() {
+        *slot = Some(Arc::downgrade(model));
+    }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
@@ -173,7 +181,10 @@ fn matches_uia_home(home: &crate::home::AppHome, files: &std::path::Path) -> boo
         return false;
     }
     let selection = harw_home::active_profile_name(home.home());
-    harw_home::profile_dir(home.home(), &selection).ok().as_deref() == Some(home.profile_dir())
+    harw_home::profile_dir(home.home(), &selection)
+        .ok()
+        .as_deref()
+        == Some(home.profile_dir())
 }
 
 /// Model provider of the on-device host that follows the active selection.
@@ -255,8 +266,11 @@ pub(crate) struct PinnedPrivateAssistantVision {
 impl PinnedPrivateAssistantVision {
     pub(crate) fn is_current(&self) -> bool {
         private_assistant_vision_selection(
-            &self.home, self.explicit_model.then_some(self.selected.0.as_str()),
-        ).as_ref() == Some(&self.selected)
+            &self.home,
+            self.explicit_model.then_some(self.selected.0.as_str()),
+        )
+        .as_ref()
+            == Some(&self.selected)
     }
 
     pub(crate) async fn describe_library_image(
@@ -268,7 +282,10 @@ impl PinnedPrivateAssistantVision {
         if !self.is_current() || cancel.is_cancelled() {
             return Err(harw_core::ModelError::Cancelled);
         }
-        let result = self.model.describe_selected_images(vec![(1, image)], cancel, on_result).await;
+        let result = self
+            .model
+            .describe_selected_images(vec![(1, image)], cancel, on_result)
+            .await;
         LOCAL_INFERENCE.wait_idle().await;
         if !self.is_current() || cancel.is_cancelled() {
             return Err(harw_core::ModelError::Cancelled);
@@ -279,16 +296,29 @@ impl PinnedPrivateAssistantVision {
     /// Consume the pin. Dispatch cannot load/reselect an engine or fall back
     /// to HTTP or captions. Await native completion before dropping the fence.
     pub(crate) async fn respond(
-        self, request: harw_core::ModelRequest, jpeg: impl AsRef<[u8]> + Send + 'static,
+        self,
+        request: harw_core::ModelRequest,
+        jpeg: impl AsRef<[u8]> + Send + 'static,
         first_output: impl FnOnce() + Send + 'static,
     ) -> Result<harw_core::ModelResponse, crate::uia_room::PrivateVisionError> {
         use crate::uia_room::PrivateVisionError::{Cancelled, Incomplete, Inference, Model};
         let cancel = request.cancel.clone().ok_or(Cancelled)?;
-        if cancel.is_cancelled() { return Err(Cancelled); }
-        if !self.is_current() { return Err(Model); }
-        let result = self.model.respond_with_private_image_observed(request, jpeg, first_output).await;
-        if cancel.is_cancelled() { return Err(Cancelled); }
-        if !self.is_current() { return Err(Model); }
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        if !self.is_current() {
+            return Err(Model);
+        }
+        let result = self
+            .model
+            .respond_with_private_image_observed(request, jpeg, first_output)
+            .await;
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        if !self.is_current() {
+            return Err(Model);
+        }
         result.map_err(|error| match error {
             harw_core::ModelError::Cancelled => Cancelled,
             harw_core::ModelError::ContextLength { .. } => Incomplete,
@@ -300,7 +330,8 @@ impl PinnedPrivateAssistantVision {
 /// Exact files of the active local profile and explicitly selected GGUF.
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 fn private_assistant_vision_selection(
-    home: &crate::home::AppHome, model: Option<&str>,
+    home: &crate::home::AppHome,
+    model: Option<&str>,
 ) -> Option<(String, VisionFiles)> {
     let active = harw_home::active_profile_name(home.home());
     if harw_home::profile_dir(home.home(), &active).ok().as_deref() != Some(home.profile_dir()) {
@@ -515,7 +546,8 @@ impl SwitchingModel {
     /// Pin the locally selected GGUF without constructing or falling back to
     /// an HTTP provider, even if the profile changes while loading.
     pub(crate) async fn pin_local_assistant_model(
-        &self, selected: Option<&str>,
+        &self,
+        selected: Option<&str>,
     ) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
         let missing = || MobileError::Session {
             detail: "Wähle zuerst ein lokales GGUF-Modell".into(),
@@ -542,7 +574,8 @@ impl SwitchingModel {
             // No remapping while another chat or Library still owns the old
             // model. Cancellation of a waiting caller does not cancel workers.
             LOCAL_INFERENCE.wait_idle().await;
-            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1)
+            {
                 return Err(local_vision_busy());
             }
             *current = unloaded_chat_provider();
@@ -566,7 +599,9 @@ impl SwitchingModel {
     /// before a durable inference attempt can be created.
     #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) async fn pin_private_assistant_vision(
-        &self, cancel: &harw_core::cancel::CancelToken, model_id: Option<&str>,
+        &self,
+        cancel: &harw_core::cancel::CancelToken,
+        model_id: Option<&str>,
     ) -> Result<PinnedPrivateAssistantVision, crate::uia_room::PrivateVisionError> {
         use crate::uia_room::PrivateVisionError::{Busy, Cancelled, Model};
         use harw_core::ModelProvider as _;
@@ -574,22 +609,35 @@ impl SwitchingModel {
         let selected = private_assistant_vision_selection(&self.home, model_id).ok_or(Model)?;
         let wanted = ModelCacheKey::PrivateAssistantVision(selected.0.clone(), selected.1.clone());
         let mut current = self.current.try_lock().map_err(|_| Busy)?;
-        let mut mapping = Arc::clone(&LOCAL_MODEL_LIFECYCLE).try_lock_owned().map_err(|_| Busy)?;
-        if cancel.is_cancelled() { return Err(Cancelled); }
-        let cached_exact = current.0 == wanted && matches!(
-            &current.3,
-            CachedProvider::Local { model, vision_files: Some(files), .. }
-                if files == &selected.1 && model.supports_vision()
-        );
+        let mut mapping = Arc::clone(&LOCAL_MODEL_LIFECYCLE)
+            .try_lock_owned()
+            .map_err(|_| Busy)?;
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        let cached_exact = current.0 == wanted
+            && matches!(
+                &current.3,
+                CachedProvider::Local { model, vision_files: Some(files), .. }
+                    if files == &selected.1 && model.supports_vision()
+            );
         if !cached_exact {
             // Fence out another load or vision worker until this exact native
             // operation finishes. Don't retain two GGUF mappings in the cache.
             LOCAL_INFERENCE.wait_idle().await;
-            if cancel.is_cancelled() { return Err(Cancelled); }
-            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
+            if cancel.is_cancelled() {
+                return Err(Cancelled);
+            }
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1)
+            {
                 return Err(Busy);
             }
-            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
+            *current = (
+                ModelCacheKey::Route(None),
+                None,
+                None,
+                CachedProvider::Unavailable,
+            );
             let home = self.home.clone();
             let id = selected.0.clone();
             // Keep remapping exclusion with the blocking loader even if
@@ -597,23 +645,34 @@ impl SwitchingModel {
             let (built, held_mapping) = tokio::task::spawn_blocking(move || {
                 let result = build_local_gguf_profile(&home, &id, false, true);
                 (result, mapping)
-            }).await.map_err(|_| Model)?;
+            })
+            .await
+            .map_err(|_| Model)?;
             mapping = held_mapping;
             let built = built.map_err(|_| Model)?;
             // Do not cache failed/changed projector loads as a valid pin.
-            if !matches!(&built, CachedProvider::Local { vision_files: Some(files), .. } if files == &selected.1) {
+            if !matches!(&built, CachedProvider::Local { vision_files: Some(files), .. } if files == &selected.1)
+            {
                 return Err(Model);
             }
             *current = (wanted, None, None, built);
         }
-        if cancel.is_cancelled() { return Err(Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
         if private_assistant_vision_selection(&self.home, model_id).as_ref() != Some(&selected) {
             return Err(Model);
         }
-        let CachedProvider::Local { model, vision_files: Some(files), .. } = &current.3 else {
+        let CachedProvider::Local {
+            model,
+            vision_files: Some(files),
+            ..
+        } = &current.3
+        else {
             return Err(Model);
         };
-        if files != &selected.1 || model.pinned_model_id().as_deref() != Some(selected.0.as_str())
+        if files != &selected.1
+            || model.pinned_model_id().as_deref() != Some(selected.0.as_str())
             || model.pinned_provider_id().as_deref() != Some(harw_llama::LOCAL_PROVIDER_ID)
             || !model.supports_vision()
         {
@@ -622,7 +681,11 @@ impl SwitchingModel {
         let model = Arc::clone(model);
         drop(current);
         Ok(PinnedPrivateAssistantVision {
-            selected, explicit_model: model_id.is_some(), home: self.home.clone(), model, _mapping: mapping,
+            selected,
+            explicit_model: model_id.is_some(),
+            home: self.home.clone(),
+            model,
+            _mapping: mapping,
         })
     }
 
@@ -631,45 +694,76 @@ impl SwitchingModel {
         let Some(dir) = self.home.local_models_dir() else {
             return Ok(Vec::new());
         };
-        Ok(crate::models::local_models(dir.clone())?.into_iter()
+        Ok(crate::models::local_models(dir.clone())?
+            .into_iter()
             .filter_map(|model| {
                 private_assistant_vision_selection(&self.home, Some(&model.id)).map(|(id, _)| id)
             })
             .collect())
     }
 
-    pub(crate) fn session_title_local_choices(&self) -> Result<Vec<crate::SessionTitleLocalChoice>, MobileError> {
+    pub(crate) fn session_title_local_choices(
+        &self,
+    ) -> Result<Vec<crate::SessionTitleLocalChoice>, MobileError> {
         let current = self.current.try_lock().map_err(|_| local_vision_busy())?;
-        Ok(self.loaded_title_model(&current.0, &current.3)?
-            .map(|(_, choice)| choice).into_iter().collect())
+        Ok(self
+            .loaded_title_model(&current.0, &current.3)?
+            .map(|(_, choice)| choice)
+            .into_iter()
+            .collect())
     }
 
     fn loaded_title_model<'a>(
         &self,
         key: &ModelCacheKey,
         cached: &'a CachedProvider,
-    ) -> Result<Option<(&'a harw_llama::LocalGgufProvider, crate::SessionTitleLocalChoice)>, MobileError> {
+    ) -> Result<
+        Option<(
+            &'a harw_llama::LocalGgufProvider,
+            crate::SessionTitleLocalChoice,
+        )>,
+        MobileError,
+    > {
         use harw_core::ModelProvider as _;
         let active = harw_home::active_profile_name(self.home.home());
-        if harw_home::profile_dir(self.home.home(), &active).ok().as_deref() != Some(self.home.profile_dir()) {
-            return Ok(None);
-        }
-        let Some(id) = self.home.active_local_model()? else { return Ok(None); };
-        let matches_key = match key {
-            ModelCacheKey::Route(Some((provider, model))) => provider == crate::home::LOCAL_ROUTE_ID && model == &id,
-            ModelCacheKey::LocalAssistant(model, _) => model == &id,
-            _ => false,
-        };
-        let CachedProvider::Local { model, loaded_revision, .. } = cached else { return Ok(None); };
-        if !matches_key || model.pinned_provider_id().as_deref() != Some(harw_llama::LOCAL_PROVIDER_ID) ||
-            model.pinned_model_id().as_deref() != Some(id.as_str())
+        if harw_home::profile_dir(self.home.home(), &active)
+            .ok()
+            .as_deref()
+            != Some(self.home.profile_dir())
         {
             return Ok(None);
         }
-        Ok(Some((model.as_ref(), crate::SessionTitleLocalChoice {
-            model_id: id,
-            loaded_revision: *loaded_revision,
-        })))
+        let Some(id) = self.home.active_local_model()? else {
+            return Ok(None);
+        };
+        let matches_key = match key {
+            ModelCacheKey::Route(Some((provider, model))) => {
+                provider == crate::home::LOCAL_ROUTE_ID && model == &id
+            }
+            ModelCacheKey::LocalAssistant(model, _) => model == &id,
+            _ => false,
+        };
+        let CachedProvider::Local {
+            model,
+            loaded_revision,
+            ..
+        } = cached
+        else {
+            return Ok(None);
+        };
+        if !matches_key
+            || model.pinned_provider_id().as_deref() != Some(harw_llama::LOCAL_PROVIDER_ID)
+            || model.pinned_model_id().as_deref() != Some(id.as_str())
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            model.as_ref(),
+            crate::SessionTitleLocalChoice {
+                model_id: id,
+                loaded_revision: *loaded_revision,
+            },
+        )))
     }
 
     pub(crate) async fn generate_pinned_local_title(
@@ -680,38 +774,63 @@ impl SwitchingModel {
     ) -> Result<String, MobileError> {
         use harw_core::ModelProvider as _;
         let current = self.current.try_lock().map_err(|_| local_vision_busy())?;
-        let _lifecycle = Arc::clone(&LOCAL_MODEL_LIFECYCLE).try_lock_owned()
+        let _lifecycle = Arc::clone(&LOCAL_MODEL_LIFECYCLE)
+            .try_lock_owned()
             .map_err(|_| local_vision_busy())?;
-        let (model, _) = self.loaded_title_model(&current.0, &current.3)?
+        let (model, _) = self
+            .loaded_title_model(&current.0, &current.3)?
             .filter(|(_, loaded)| loaded == choice)
-            .ok_or_else(|| MobileError::Session { detail: "Das gewählte lokale Titelmodell ist nicht mehr geladen.".into() })?;
-        if cancel.is_cancelled() { return Err(MobileError::Disconnected); }
+            .ok_or_else(|| MobileError::Session {
+                detail: "Das gewählte lokale Titelmodell ist nicht mehr geladen.".into(),
+            })?;
+        if cancel.is_cancelled() {
+            return Err(MobileError::Disconnected);
+        }
         let request = crate::session_title::local_request(prompt, cancel.clone());
         let result = model.respond(request).await;
         LOCAL_INFERENCE.wait_idle().await;
-        let output = result.map_err(|_| MobileError::Session { detail: "Das lokale Modell hat keinen Titel geliefert.".into() })?;
-        if cancel.is_cancelled() { return Err(MobileError::Disconnected); }
+        let output = result.map_err(|_| MobileError::Session {
+            detail: "Das lokale Modell hat keinen Titel geliefert.".into(),
+        })?;
+        if cancel.is_cancelled() {
+            return Err(MobileError::Disconnected);
+        }
         crate::session_title::complete_response(output)
     }
 
     /// Explicit Library choices from the current profile. A revision of zero
     /// represents an installed pair, not an assertion that it is loaded.
-    pub(crate) fn library_vision_choices(&self) -> Result<Vec<crate::LocalVisionChoice>, MobileError> {
+    pub(crate) fn library_vision_choices(
+        &self,
+    ) -> Result<Vec<crate::LocalVisionChoice>, MobileError> {
         if !harw_llama::engine_available() {
             return Ok(Vec::new());
         }
-        let Some(dir) = self.home.local_models_dir() else { return Ok(Vec::new()); };
+        let Some(dir) = self.home.local_models_dir() else {
+            return Ok(Vec::new());
+        };
         let active = harw_home::active_profile_name(self.home.home());
-        if harw_home::profile_dir(self.home.home(), &active).ok().as_deref() != Some(self.home.profile_dir()) {
+        if harw_home::profile_dir(self.home.home(), &active)
+            .ok()
+            .as_deref()
+            != Some(self.home.profile_dir())
+        {
             return Err(MobileError::Disconnected);
         }
         let loaded = self.local_vision_choices().unwrap_or_default();
         let mut choices = Vec::new();
         for model in crate::models::local_models(dir)?.into_iter().take(256) {
-            if self.library_vision_files(&model.id).is_none() { continue; }
-            let choice = loaded.iter().find(|choice| choice.model_id == model.id).cloned()
+            if self.library_vision_files(&model.id).is_none() {
+                continue;
+            }
+            let choice = loaded
+                .iter()
+                .find(|choice| choice.model_id == model.id)
+                .cloned()
                 .unwrap_or(crate::LocalVisionChoice {
-                    model_id: model.id, effective_parallelism: 1, loaded_revision: 0,
+                    model_id: model.id,
+                    effective_parallelism: 1,
+                    loaded_revision: 0,
                 });
             choices.push(choice);
         }
@@ -720,7 +839,11 @@ impl SwitchingModel {
 
     fn library_vision_files(&self, id: &str) -> Option<VisionFiles> {
         let active = harw_home::active_profile_name(self.home.home());
-        if harw_home::profile_dir(self.home.home(), &active).ok().as_deref() != Some(self.home.profile_dir()) {
+        if harw_home::profile_dir(self.home.home(), &active)
+            .ok()
+            .as_deref()
+            != Some(self.home.profile_dir())
+        {
             return None;
         }
         let dir = self.home.local_models_dir()?;
@@ -739,27 +862,48 @@ impl SwitchingModel {
         on_result: &(dyn Fn(harw_llama::LocalImageDescription) + Send + Sync),
     ) -> Result<(), MobileError> {
         let unavailable = || MobileError::Session {
-            detail: "Das gewählte Vision-Modell ist nicht verfügbar. Bitte Auswahl aktualisieren.".into(),
+            detail: "Das gewählte Vision-Modell ist nicht verfügbar. Bitte Auswahl aktualisieren."
+                .into(),
         };
         if choice.loaded_revision != 0 || images.len() != 1 || cancel.is_cancelled() {
             return Err(unavailable());
         }
-        let expected = self.library_vision_files(&choice.model_id).ok_or_else(unavailable)?;
-        let selected = Some((crate::home::LOCAL_ROUTE_ID.to_owned(), choice.model_id.clone()));
-        let current = self.cached_provider_for(selected).await.map_err(|_| unavailable())?;
-        let _mapping = Arc::clone(&LOCAL_MODEL_LIFECYCLE).try_lock_owned()
+        let expected = self
+            .library_vision_files(&choice.model_id)
+            .ok_or_else(unavailable)?;
+        let selected = Some((
+            crate::home::LOCAL_ROUTE_ID.to_owned(),
+            choice.model_id.clone(),
+        ));
+        let current = self
+            .cached_provider_for(selected)
+            .await
+            .map_err(|_| unavailable())?;
+        let _mapping = Arc::clone(&LOCAL_MODEL_LIFECYCLE)
+            .try_lock_owned()
             .map_err(|_| local_vision_busy())?;
-        let CachedProvider::Local { model, vision_files: Some(files), .. } = &current.3 else {
+        let CachedProvider::Local {
+            model,
+            vision_files: Some(files),
+            ..
+        } = &current.3
+        else {
             return Err(unavailable());
         };
-        if files != &expected || self.library_vision_files(&choice.model_id).as_ref() != Some(&expected)
-            || !model.supports_vision() || cancel.is_cancelled()
+        if files != &expected
+            || self.library_vision_files(&choice.model_id).as_ref() != Some(&expected)
+            || !model.supports_vision()
+            || cancel.is_cancelled()
         {
             return Err(unavailable());
         }
-        let result = model.describe_selected_images(images, cancel, on_result).await;
+        let result = model
+            .describe_selected_images(images, cancel, on_result)
+            .await;
         LOCAL_INFERENCE.wait_idle().await;
-        if self.library_vision_files(&choice.model_id).as_ref() != Some(&expected) || cancel.is_cancelled() {
+        if self.library_vision_files(&choice.model_id).as_ref() != Some(&expected)
+            || cancel.is_cancelled()
+        {
             return Err(unavailable());
         }
         result.map_err(|_| unavailable())
@@ -804,7 +948,9 @@ impl SwitchingModel {
                 provider == crate::home::LOCAL_ROUTE_ID && id == selected
             }
             #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
-            ModelCacheKey::PrivateAssistantVision(id, files) => id == selected && files == loaded_files,
+            ModelCacheKey::PrivateAssistantVision(id, files) => {
+                id == selected && files == loaded_files
+            }
             _ => false,
         };
         if !matches_selection
@@ -857,7 +1003,9 @@ impl SwitchingModel {
     }
 
     async fn provider(&self) -> Result<Arc<dyn harw_core::ModelProvider>, harw_core::ModelError> {
-        let selection = self.home.active_route()
+        let selection = self
+            .home
+            .active_route()
             .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
         Ok(self.cached_provider_for(selection).await?.3.for_chat())
     }
@@ -874,16 +1022,25 @@ impl SwitchingModel {
         if current.0 != wanted || current.1 != fingerprint || current.2 != revision {
             // No second large GGUF while an existing pin or worker is alive.
             LOCAL_INFERENCE.wait_idle().await;
-            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
-                return Err(failed("Das lokale Modell wird noch verwendet. Bitte erneut versuchen.".into()));
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1)
+            {
+                return Err(failed(
+                    "Das lokale Modell wird noch verwendet. Bitte erneut versuchen.".into(),
+                ));
             }
-            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
+            *current = (
+                ModelCacheKey::Route(None),
+                None,
+                None,
+                CachedProvider::Unavailable,
+            );
             let home = self.home.clone();
             let resolver = self.resolver.clone();
-            let built = load_model(move || build_selected_model(&home, &resolver, selection.as_ref()))
-                .await
-                .map_err(|_| failed("on-device model switch failed".to_owned()))?
-                .map_err(|e| failed(e.to_string()))?;
+            let built =
+                load_model(move || build_selected_model(&home, &resolver, selection.as_ref()))
+                    .await
+                    .map_err(|_| failed("on-device model switch failed".to_owned()))?
+                    .map_err(|e| failed(e.to_string()))?;
             *current = (wanted, fingerprint, revision, built);
         }
         Ok(current)
@@ -909,7 +1066,9 @@ impl harw_core::ModelProvider for SwitchingModel {
             };
             if let Some(chosen) = persona.as_deref() {
                 request.system_prompt = with_session_persona(
-                    &request.system_prompt, chosen, self.baseline_persona.as_deref(),
+                    &request.system_prompt,
+                    chosen,
+                    self.baseline_persona.as_deref(),
                 );
             }
             let selection = resolve_chat_route(&self.home, session.as_ref().map(|id| id.as_str()))
@@ -919,17 +1078,25 @@ impl harw_core::ModelProvider for SwitchingModel {
             request.provider_id = None;
             match &current.3 {
                 CachedProvider::Local { model, .. } => {
-                    let compact = persona.as_deref().and_then(crate::uia::compact_chat_persona);
+                    let compact = persona
+                        .as_deref()
+                        .and_then(crate::uia::compact_chat_persona);
                     // Keep the cache locked until the local inference worker
                     // finishes; another chat may not remap the active GGUF.
-                    let direct_vision = session.as_ref().map(|id| {
-                        crate::uia::chat_direct_vision(&self.home, id.as_str())
-                    }).transpose().map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
-                    let response = model.respond_with_chat_options(request, compact, direct_vision).await;
+                    let direct_vision = session
+                        .as_ref()
+                        .map(|id| crate::uia::chat_direct_vision(&self.home, id.as_str()))
+                        .transpose()
+                        .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
+                    let response = model
+                        .respond_with_chat_options(request, compact, direct_vision)
+                        .await;
                     LOCAL_INFERENCE.wait_idle().await;
                     response
                 }
-                CachedProvider::Unavailable => harw_core::ModelProvider::respond(&NoModel, request).await,
+                CachedProvider::Unavailable => {
+                    harw_core::ModelProvider::respond(&NoModel, request).await
+                }
                 CachedProvider::Api(model) => {
                     let model = Arc::clone(model);
                     drop(current);
@@ -1036,8 +1203,13 @@ fn build_selected_model(
     selection: Option<&(String, String)>,
 ) -> Result<CachedProvider, MobileError> {
     match selection {
-        Some((provider, model_id)) if provider == crate::home::LOCAL_ROUTE_ID => build_local_gguf(home, model_id),
-        Some(selection) => crate::providers::build_model_provider_for_route(home, resolver, selection).map(CachedProvider::Api),
+        Some((provider, model_id)) if provider == crate::home::LOCAL_ROUTE_ID => {
+            build_local_gguf(home, model_id)
+        }
+        Some(selection) => {
+            crate::providers::build_model_provider_for_route(home, resolver, selection)
+                .map(CachedProvider::Api)
+        }
         None => Ok(CachedProvider::Unavailable),
     }
 }
@@ -1111,7 +1283,9 @@ fn build_local_gguf_profile(
         .then(|| crate::models::vision_path_in(std::path::Path::new(&models_dir), model_id))
         .flatten();
     if needs_projector && !coding_profile && vision.is_none() {
-        return Err(session("the private assistant needs a local vision projector".into()));
+        return Err(session(
+            "the private assistant needs a local vision projector".into(),
+        ));
     }
     let path = crate::models::model_path(models_dir, model_id.to_owned())?;
     let before = vision_files(&path, vision.as_deref());
@@ -1152,7 +1326,14 @@ pub(crate) async fn open_local_with_model(
     model: Arc<dyn harw_core::ModelProvider>,
     features: Vec<String>,
 ) -> Result<Backend, MobileError> {
-    open_local_with_tools(home, model, features, Vec::new(), Some(harw_local_host::ToolSurface::default())).await
+    open_local_with_tools(
+        home,
+        model,
+        features,
+        Vec::new(),
+        Some(harw_local_host::ToolSurface::default()),
+    )
+    .await
 }
 
 /// Starts the host over `model` with extra tool contributors, connects as its
@@ -1617,7 +1798,10 @@ mod tests {
     }
 
     fn long_fixture_reply() -> String {
-        format!("{}Schluss der Antwort.", "Ein ausführlicher Absatz mit Beispielen.\n".repeat(512))
+        format!(
+            "{}Schluss der Antwort.",
+            "Ein ausführlicher Absatz mit Beispielen.\n".repeat(512)
+        )
     }
 
     fn assert_loopback_reply_keeps_its_budget(request: &serde_json::Value) {
@@ -1797,8 +1981,7 @@ mod tests {
         let models = home.home().join("models");
         std::fs::create_dir_all(&models)?;
         let model_path = models.join("xai--grok-4.6.toml");
-        let imported =
-            "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nmax_tokens = 128\nstream = true\n";
+        let imported = "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nmax_tokens = 128\nstream = true\n";
         std::fs::write(&model_path, imported)?;
         store.set_route_synchronous("xai".into(), true)?;
         home.set_active_route("xai", "grok-4.6")?;
@@ -1910,12 +2093,14 @@ mod tests {
         session_id: harw_types::SessionId,
         prompt: &str,
     ) -> Result<Box<dyn FrameSource>, PortError> {
-        let (ack, frames) = port.attach(AttachParams {
-            session_id: session_id.clone(),
-            from: None,
-            profile: StreamProfile::Full,
-            tail_items: 0,
-        }).await?;
+        let (ack, frames) = port
+            .attach(AttachParams {
+                session_id: session_id.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 0,
+            })
+            .await?;
         assert_eq!(ack.session.session_id, session_id);
         assert!(ack.granted.steer);
         assert!(matches!(
@@ -2020,7 +2205,9 @@ mod tests {
             let text = long_fixture_reply();
             for part in text.split_inclusive('\n') {
                 let frame = serde_json::json!({"choices":[{"index":0,"delta":{"content":part}}]});
-                socket.write_all(format!("data: {frame}\n\n").as_bytes()).await?;
+                socket
+                    .write_all(format!("data: {frame}\n\n").as_bytes())
+                    .await?;
             }
             socket.write_all(
                 b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -2139,7 +2326,8 @@ pub(crate) fn uia_profile_key(files: &std::path::Path) -> Option<String> {
 /// not of a replacement runtime that could have raced with lookup.
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 pub(crate) fn uia_runtime_profile_key(
-    runtime: &SwitchingModel, files: &std::path::Path,
+    runtime: &SwitchingModel,
+    files: &std::path::Path,
 ) -> Option<String> {
     matches_uia_home(&runtime.home, files).then(|| uia_home_key(&runtime.home))
 }
@@ -2151,7 +2339,8 @@ pub(crate) fn uia_runtime_profile_key(
 fn uia_home_key(home: &crate::home::AppHome) -> String {
     // No raw local profile, path or cloud identity exported to Kotlin.
     // Keep the original derivation domain so opted-in installations reopen.
-    let mut key = blake3::Hasher::new_derive_key("harw local uia development profile registration v1");
+    let mut key =
+        blake3::Hasher::new_derive_key("harw local uia development profile registration v1");
     key.update(home.profile_dir().as_os_str().as_encoded_bytes());
     key.finalize().to_hex().to_string()
 }

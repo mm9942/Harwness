@@ -138,7 +138,8 @@ impl MobileCore {
 
     /// Only when this exact scope negotiated retained predecessor discovery.
     pub fn archive_previous_available(&self, scope: MobileArchiveScope) -> bool {
-        self.archive_link(&scope).is_ok_and(|link| previous_supported(&link))
+        self.archive_link(&scope)
+            .is_ok_and(|link| previous_supported(&link))
     }
 
     /// Fetch one verified predecessor from the authenticated source journal.
@@ -163,7 +164,9 @@ impl MobileCore {
             session_id: session.clone(),
             before_sequence,
         };
-        let result = self.archive_read_on(link, true, move |port| port.archive_checkpoint_previous(params))?;
+        let result = self.archive_read_on(link, true, move |port| {
+            port.archive_checkpoint_previous(params)
+        })?;
         if let Some(previous) = &result
             && (previous.checkpoint.session_id != session
                 || previous.checkpoint.checkpoint_id.is_empty()
@@ -171,7 +174,9 @@ impl MobileCore {
                 || previous.checkpoint.revision.durable_next != previous.before_sequence
                 || before_sequence.is_some_and(|older_than| previous.before_sequence >= older_than))
         {
-            return Err(session_error("Retained archive did not match the requested source"));
+            return Err(session_error(
+                "Retained archive did not match the requested source",
+            ));
         }
         Ok(result.map(MobileArchiveRetainedRevision::from))
     }
@@ -191,8 +196,9 @@ impl MobileCore {
                 durable_next,
             },
         };
-        let result =
-            self.archive_read_on(self.archive_link(&scope)?, false, move |port| port.archive_checkpoint_issue(params))?;
+        let result = self.archive_read_on(self.archive_link(&scope)?, false, move |port| {
+            port.archive_checkpoint_issue(params)
+        })?;
         if result.session_id != session
             || result.revision
                 != (ArchivePositionV1 {
@@ -264,7 +270,14 @@ impl MobileCore {
         row: MobileArchiveRowLocator,
         client_operation_id: String,
     ) -> Result<MobileSession, MobileError> {
-        self.send_archive_fork(scope, session_id, checkpoint_id, row, client_operation_id, None)
+        self.send_archive_fork(
+            scope,
+            session_id,
+            checkpoint_id,
+            row,
+            client_operation_id,
+            None,
+        )
     }
 
     /// Exact retained-arrow fork; no client-provided text or media is imported.
@@ -290,7 +303,14 @@ impl MobileCore {
                 .map_err(|_| session_error("The displayed archive prefix exceeds its bound"))?,
             digest: *blake3::hash(&encoded).as_bytes(),
         };
-        self.send_archive_fork(scope, session_id, checkpoint_id, row, client_operation_id, Some(proof))
+        self.send_archive_fork(
+            scope,
+            session_id,
+            checkpoint_id,
+            row,
+            client_operation_id,
+            Some(proof),
+        )
     }
 }
 
@@ -337,7 +357,10 @@ impl MobileCore {
         })
     }
 
-    pub(super) fn archive_link(&self, expected: &MobileArchiveScope) -> Result<Arc<Link>, MobileError> {
+    pub(super) fn archive_link(
+        &self,
+        expected: &MobileArchiveScope,
+    ) -> Result<Arc<Link>, MobileError> {
         let state = self.shared.state();
         let link = state.active()?;
         let actual = current_scope(&state, &link).ok_or_else(|| MobileError::Denied {
@@ -360,7 +383,12 @@ impl MobileCore {
         self.archive_read_on(link, true, call)
     }
 
-    fn archive_read_on<T, F>(&self, link: Arc<Link>, isolated: bool, call: F) -> Result<T, MobileError>
+    fn archive_read_on<T, F>(
+        &self,
+        link: Arc<Link>,
+        isolated: bool,
+        call: F,
+    ) -> Result<T, MobileError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
@@ -368,7 +396,11 @@ impl MobileCore {
         let shared = Arc::clone(&self.shared);
         self.run(async move {
             let request = call(link.backend.port());
-            let response = if isolated { link.domain_request(request).await? } else { link.request(request).await? };
+            let response = if isolated {
+                link.domain_request(request).await?
+            } else {
+                link.request(request).await?
+            };
             if !shared.state().same_link(&link) {
                 return Err(MobileError::Denied {
                     detail: "Archive source connection changed".into(),
@@ -380,7 +412,11 @@ impl MobileCore {
 }
 
 fn previous_supported(link: &Link) -> bool {
-    link.backend.ack().features.iter().any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1)
+    link.backend
+        .ack()
+        .features
+        .iter()
+        .any(|name| name == features::ARCHIVE_RETAINED_REWRITE_V1)
 }
 
 fn current_scope(state: &CoreState, link: &Arc<Link>) -> Option<MobileArchiveScope> {

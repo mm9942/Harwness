@@ -28,7 +28,10 @@ fn alternate_screen_switch_changes_scroll_routing_without_a_resize() {
 
     assert!(buffer.push(0, b"\x1b[?1049h"));
     assert!(buffer.alternate_screen());
-    assert_eq!(buffer.scroll_input(1, 0, 0).as_deref(), Some(b"\x1b[A".as_slice()));
+    assert_eq!(
+        buffer.scroll_input(1, 0, 0).as_deref(),
+        Some(b"\x1b[A".as_slice())
+    );
 
     assert!(buffer.push(buffer.offset, b"\x1b[?1049l"));
     assert!(!buffer.alternate_screen());

@@ -246,51 +246,73 @@ pub(crate) struct AuthenticatedRoomLease {
 #[cfg(feature = "vault-uia-chat")]
 impl AuthenticatedRoomLease {
     pub(crate) fn manual_memory(
-        &self, expected_room_revision: u64,
+        &self,
+        expected_room_revision: u64,
         change: Option<crate::uia_room_vault::MemoryChange>,
     ) -> Result<Option<[u8; crate::uia_room_vault::MEMORY_WIRE]>, RoomHandoffError> {
-        self.store.manual_memory(expected_room_revision, change).map_err(RoomHandoffError::Vault)
+        self.store
+            .manual_memory(expected_room_revision, change)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 impl AuthenticatedRoomLease {
-    pub(crate) fn cloud_work_intent(&self, peer: [u8; 32], create: bool)
-        -> Result<Option<(String, bool)>, RoomHandoffError>
-    {
-        self.store.cloud_work_intent(peer, create).map_err(RoomHandoffError::Vault)
+    pub(crate) fn cloud_work_intent(
+        &self,
+        peer: [u8; 32],
+        create: bool,
+    ) -> Result<Option<(String, bool)>, RoomHandoffError> {
+        self.store
+            .cloud_work_intent(peer, create)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 impl AuthenticatedRoomLease {
     pub(crate) fn start_text_completion(
-        &self, attempt: crate::uia_room_store::RecordedRoomRun, user: &str,
+        &self,
+        attempt: crate::uia_room_store::RecordedRoomRun,
+        user: &str,
         same_profile: Arc<dyn Fn() -> bool + Send + Sync>,
         cancel: harw_types::cancel::CancelToken,
     ) -> Result<crate::uia_room_vault::RoomCompletionMailbox, RoomHandoffError> {
-        self.store.start_text_completion(attempt, user, same_profile, cancel)
+        self.store
+            .start_text_completion(attempt, user, same_profile, cancel)
             .map_err(RoomHandoffError::Vault)
     }
 
     pub(crate) fn start_photo_completion(
-        &self, attempt: crate::uia_room_store::RecordedRoomRun, user: &str,
+        &self,
+        attempt: crate::uia_room_store::RecordedRoomRun,
+        user: &str,
         identity: crate::uia_room_store::RoomPhotoIdentity,
         same_profile: Arc<dyn Fn() -> bool + Send + Sync>,
         cancel: harw_types::cancel::CancelToken,
     ) -> Result<crate::uia_room_vault::RoomCompletionMailbox, RoomHandoffError> {
-        self.store.start_photo_completion(attempt, user, identity, same_profile, cancel)
+        self.store
+            .start_photo_completion(attempt, user, identity, same_profile, cancel)
             .map_err(RoomHandoffError::Vault)
     }
 
-    pub(crate) fn prior_attempt_interrupted(&self, expected_room_revision: u64) -> Result<bool, RoomHandoffError> {
-        self.store.prior_attempt_interrupted(expected_room_revision).map_err(RoomHandoffError::Vault)
+    pub(crate) fn prior_attempt_interrupted(
+        &self,
+        expected_room_revision: u64,
+    ) -> Result<bool, RoomHandoffError> {
+        self.store
+            .prior_attempt_interrupted(expected_room_revision)
+            .map_err(RoomHandoffError::Vault)
     }
 
     pub(crate) fn record_run(
-        &self, base: RoomLog, input: blake3::Hash,
+        &self,
+        base: RoomLog,
+        input: blake3::Hash,
     ) -> Result<Option<crate::uia_room_store::RecordedRoomRun>, RoomHandoffError> {
-        self.store.record_turn_attempt(base, input).map_err(RoomHandoffError::Vault)
+        self.store
+            .record_turn_attempt(base, input)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 

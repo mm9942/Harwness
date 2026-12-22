@@ -11,14 +11,16 @@ use harw_extension_api::LoadedInstructions;
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 use crate::local::SwitchingModel;
-use crate::uia_room_store::{RoomFailure, RoomLog, context_tail, validate_answer};
 #[cfg(any(test, all(feature = "vault-uia-chat", target_os = "android")))]
 use crate::uia_room_store::RoomId;
+use crate::uia_room_store::{RoomFailure, RoomLog, context_tail, validate_answer};
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 use crate::{
     uia_room_handoff::{AuthenticatedRoomLease, RoomHandoffError},
-    uia_room_store::{RecordedRoomRun, RoomActorKind, RoomPublish, RoomResponseOwner, open_room,
-        room_input_fingerprint, validate_user_message},
+    uia_room_store::{
+        RecordedRoomRun, RoomActorKind, RoomPublish, RoomResponseOwner, open_room,
+        room_input_fingerprint, validate_user_message,
+    },
     uia_room_vault::RoomCompletionMailbox,
 };
 
@@ -90,16 +92,22 @@ pub(crate) async fn reply_and_commit(
         .pin_local_assistant_model(selected_model)
         .await
         .map_err(|_| UiaRoomError::Unavailable)?;
-    if cancel.is_cancelled() || !same_profile() { return Err(UiaRoomError::Cancelled); }
+    if cancel.is_cancelled() || !same_profile() {
+        return Err(UiaRoomError::Cancelled);
+    }
     let attempt = record_attempt(
         foreground.upgrade().ok_or(UiaRoomError::Cancelled)?,
-        current, room_input_fingerprint(user, None), cancel.clone(),
-    ).await?;
+        current,
+        room_input_fingerprint(user, None),
+        cancel.clone(),
+    )
+    .await?;
     let request = build_request(&attempt.base, user).with_cancel_token(cancel.clone());
     let vault = foreground.upgrade().ok_or(UiaRoomError::Cancelled)?;
     let owner = RoomResponseOwner::begin(publish, &attempt, RoomActorKind::Text)
         .ok_or(UiaRoomError::Cancelled)?;
-    let mailbox = vault.start_text_completion(attempt, user, same_profile.clone(), cancel.clone())
+    let mailbox = vault
+        .start_text_completion(attempt, user, same_profile.clone(), cancel.clone())
         .map_err(|error| UiaRoomError::Room(RoomFailure::Vault(error)))?;
     drop(vault);
     // The real local provider can wait for its inference slot even after
@@ -131,11 +139,20 @@ pub(crate) async fn reply_and_commit(
             return Err(error);
         }
     };
-    finish_reply(mailbox, answer, approval, &|| !cancel.is_cancelled() && same_profile()).await
+    finish_reply(mailbox, answer, approval, &|| {
+        !cancel.is_cancelled() && same_profile()
+    })
+    .await
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
-pub(crate) enum PrivateVisionError { Model, Busy, Inference, Incomplete, Cancelled }
+pub(crate) enum PrivateVisionError {
+    Model,
+    Busy,
+    Inference,
+    Incomplete,
+    Cancelled,
+}
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 pub(crate) struct PrivateRoomPhoto {
@@ -148,7 +165,9 @@ struct PhotoBytes(zeroize::Zeroizing<Vec<u8>>);
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 impl AsRef<[u8]> for PhotoBytes {
-    fn as_ref(&self) -> &[u8] { self.0.as_slice() }
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 /// Explicitly attach exactly this authorized photo to the current user turn.
@@ -169,33 +188,63 @@ pub(crate) async fn reply_with_photo_and_commit(
 ) -> Result<(), UiaRoomError<RoomHandoffError>> {
     let user = validate_user_message(user)
         .map_err(|error| UiaRoomError::Room(RoomFailure::Invalid(error)))?;
-    if cancel.is_cancelled() || !foreground_admission() { return Err(UiaRoomError::Cancelled); }
-    let _slot = LOCAL_ROOM_INFERENCE.try_acquire().map_err(|_| UiaRoomError::Busy)?;
+    if cancel.is_cancelled() || !foreground_admission() {
+        return Err(UiaRoomError::Cancelled);
+    }
+    let _slot = LOCAL_ROOM_INFERENCE
+        .try_acquire()
+        .map_err(|_| UiaRoomError::Busy)?;
     let current = tokio::task::spawn_blocking({
         let vault = Arc::clone(&vault);
         let room_id = room_id.clone();
         move || open_room(vault.as_ref(), &room_id)
-    }).await.map_err(|_| UiaRoomError::Persistence)?.map_err(UiaRoomError::Room)?;
-    if cancel.is_cancelled() || !foreground_admission() { return Err(UiaRoomError::Cancelled); }
+    })
+    .await
+    .map_err(|_| UiaRoomError::Persistence)?
+    .map_err(UiaRoomError::Room)?;
+    if cancel.is_cancelled() || !foreground_admission() {
+        return Err(UiaRoomError::Cancelled);
+    }
     if current.revision() != expected_revision {
         return Err(UiaRoomError::Room(RoomFailure::Conflict));
     }
-    current.admit_user(user).map_err(|error| UiaRoomError::Room(RoomFailure::Invalid(error)))?;
+    current
+        .admit_user(user)
+        .map_err(|error| UiaRoomError::Room(RoomFailure::Invalid(error)))?;
     let foreground = Arc::downgrade(&vault);
     drop(vault);
-    let pinned = model.pin_private_assistant_vision(&cancel, selected_model).await.map_err(private_vision_error)?;
-    if cancel.is_cancelled() || !foreground_admission() { return Err(UiaRoomError::Cancelled); }
-    if !pinned.is_current() { return Err(UiaRoomError::Unavailable); }
+    let pinned = model
+        .pin_private_assistant_vision(&cancel, selected_model)
+        .await
+        .map_err(private_vision_error)?;
+    if cancel.is_cancelled() || !foreground_admission() {
+        return Err(UiaRoomError::Cancelled);
+    }
+    if !pinned.is_current() {
+        return Err(UiaRoomError::Unavailable);
+    }
     let attempt = record_attempt(
         foreground.upgrade().ok_or(UiaRoomError::Cancelled)?,
-        current, room_input_fingerprint(user, Some(photo.identity)), cancel.clone(),
-    ).await?;
-    if !foreground_admission() { return Err(UiaRoomError::Cancelled); }
+        current,
+        room_input_fingerprint(user, Some(photo.identity)),
+        cancel.clone(),
+    )
+    .await?;
+    if !foreground_admission() {
+        return Err(UiaRoomError::Cancelled);
+    }
     let owner = RoomResponseOwner::begin(publish, &attempt, RoomActorKind::Photo)
         .ok_or(UiaRoomError::Cancelled)?;
     let request = build_request(&attempt.base, user).with_cancel_token(cancel.clone());
     let vault = foreground.upgrade().ok_or(UiaRoomError::Cancelled)?;
-    let mailbox = vault.start_photo_completion(attempt, user, photo.identity, same_profile.clone(), cancel.clone())
+    let mailbox = vault
+        .start_photo_completion(
+            attempt,
+            user,
+            photo.identity,
+            same_profile.clone(),
+            cancel.clone(),
+        )
         .map_err(|error| UiaRoomError::Room(RoomFailure::Vault(error)))?;
     drop(vault);
     drop(foreground_admission);
@@ -203,8 +252,13 @@ pub(crate) async fn reply_with_photo_and_commit(
     // The inference side owns only the already-read, scrubbed bytes and
     // their saved identity. The sealer receives no bytes or Library reader.
     let response = pinned
-        .respond(request, PhotoBytes(photo.jpeg), owner.photo_generation_observer())
-        .await.map_err(private_vision_error);
+        .respond(
+            request,
+            PhotoBytes(photo.jpeg),
+            owner.photo_generation_observer(),
+        )
+        .await
+        .map_err(private_vision_error);
     let evaluated = response.and_then(|response| {
         validate_response(&response)
             .map(|answer| zeroize::Zeroizing::new(answer.to_owned()))
@@ -215,7 +269,9 @@ pub(crate) async fn reply_with_photo_and_commit(
     // this already accepted turn; there is no Library reopen or read.
     let context_current = || !cancel.is_cancelled() && same_profile();
     let (answer, approval) = match evaluated.and_then(|answer| {
-        if !context_current() { return Err(UiaRoomError::Cancelled); }
+        if !context_current() {
+            return Err(UiaRoomError::Cancelled);
+        }
         let approval = owner.complete(&answer).ok_or(UiaRoomError::Cancelled)?;
         Ok((answer, approval))
     }) {
@@ -241,35 +297,53 @@ fn private_vision_error<E>(error: PrivateVisionError) -> UiaRoomError<E> {
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 async fn finish_reply(
-    mailbox: RoomCompletionMailbox, answer: zeroize::Zeroizing<String>,
-    approval: crate::uia_room_store::RoomResponseApproval, current: &(dyn Fn() -> bool + Sync),
+    mailbox: RoomCompletionMailbox,
+    answer: zeroize::Zeroizing<String>,
+    approval: crate::uia_room_store::RoomResponseApproval,
+    current: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), UiaRoomError<RoomHandoffError>> {
     match mailbox.finish(answer, approval).await {
         Ok(true) => Ok(()),
         Ok(false) if !current() => Err(UiaRoomError::Cancelled),
         Ok(false) => Err(UiaRoomError::Room(RoomFailure::Conflict)),
-        Err(error) => Err(UiaRoomError::Room(RoomFailure::Vault(RoomHandoffError::Vault(error)))),
+        Err(error) => Err(UiaRoomError::Room(RoomFailure::Vault(
+            RoomHandoffError::Vault(error),
+        ))),
     }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 async fn record_attempt(
-    vault: Arc<AuthenticatedRoomLease>, current: RoomLog, input: blake3::Hash, cancel: CancelToken,
+    vault: Arc<AuthenticatedRoomLease>,
+    current: RoomLog,
+    input: blake3::Hash,
+    cancel: CancelToken,
 ) -> Result<RecordedRoomRun, UiaRoomError<RoomHandoffError>> {
     tokio::task::spawn_blocking(move || {
-        if cancel.is_cancelled() { return Err(UiaRoomError::Cancelled); }
-        let attempt = vault.record_run(current, input).map_err(|error| UiaRoomError::Room(RoomFailure::Vault(error)))?
+        if cancel.is_cancelled() {
+            return Err(UiaRoomError::Cancelled);
+        }
+        let attempt = vault
+            .record_run(current, input)
+            .map_err(|error| UiaRoomError::Room(RoomFailure::Vault(error)))?
             .ok_or(UiaRoomError::Room(RoomFailure::Conflict))?;
-        if cancel.is_cancelled() { return Err(UiaRoomError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(UiaRoomError::Cancelled);
+        }
         Ok(attempt)
-    }).await.map_err(|_| UiaRoomError::Persistence)?
+    })
+    .await
+    .map_err(|_| UiaRoomError::Persistence)?
 }
 
 fn build_request(room: &RoomLog, user: &str) -> ModelRequest {
     let mut history = ConversationHistory::new();
     for turn in context_tail(room.completed_turns(), HISTORY_BYTES) {
         if turn.library_image().is_some() {
-            history.push_user_text(format!("{}\n[Früheres Bild nicht erneut bereitgestellt]", turn.user()));
+            history.push_user_text(format!(
+                "{}\n[Früheres Bild nicht erneut bereitgestellt]",
+                turn.user()
+            ));
         } else {
             history.push_user_text(turn.user());
         }

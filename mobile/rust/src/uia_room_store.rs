@@ -39,12 +39,18 @@ pub(crate) struct RoomPhotoIdentity {
 
 impl RoomPhotoIdentity {
     pub(crate) fn new(item: [u8; 16], digest: Option<[u8; 32]>) -> Result<Self, InvalidRoom> {
-        if item == [0; 16] || digest == Some([0; 32]) { return Err(InvalidRoom::Attachment); }
+        if item == [0; 16] || digest == Some([0; 32]) {
+            return Err(InvalidRoom::Attachment);
+        }
         Ok(Self { item, digest })
     }
 
-    pub(crate) fn item(self) -> [u8; 16] { self.item }
-    pub(crate) fn digest(self) -> Option<[u8; 32]> { self.digest }
+    pub(crate) fn item(self) -> [u8; 16] {
+        self.item
+    }
+    pub(crate) fn digest(self) -> Option<[u8; 32]> {
+        self.digest
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -60,7 +66,9 @@ impl CompletedTurn {
     }
 
     pub(crate) fn with_library_image(
-        user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+        user: &str,
+        answer: &str,
+        library_image: Option<RoomPhotoIdentity>,
     ) -> Result<Self, InvalidRoom> {
         let user = validate_user_message(user)?;
         let answer = validate_answer(answer)?;
@@ -198,13 +206,18 @@ impl RoomRunId {
     pub(crate) fn from_bytes(wire: [u8; 16]) -> Option<Self> {
         (wire != [0; 16]).then_some(Self(wire))
     }
-    pub(crate) fn bytes(self) -> [u8; 16] { self.0 }
+    pub(crate) fn bytes(self) -> [u8; 16] {
+        self.0
+    }
 }
 
 /// Model path bound to the one admitted room attempt. A signal from one
 /// path cannot make the other path parkable.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoomActorKind { Text, Photo }
+pub(crate) enum RoomActorKind {
+    Text,
+    Photo,
+}
 
 /// Native attempt gate. It binds the model worker and one complete response
 /// to an exact sealed attempt. Only the final atomic rename runs under it.
@@ -216,7 +229,9 @@ pub(crate) trait RoomPublish: Send + Sync {
     fn arm(&self, stamp: RoomResponseStamp) -> bool;
     fn is_live(&self, stamp: RoomResponseStamp) -> bool;
     fn publish(
-        &self, stamp: RoomResponseStamp, rename: &mut dyn FnMut() -> std::io::Result<()>,
+        &self,
+        stamp: RoomResponseStamp,
+        rename: &mut dyn FnMut() -> std::io::Result<()>,
     ) -> std::io::Result<bool>;
 }
 
@@ -229,9 +244,13 @@ pub(crate) struct RoomResponseStamp {
 
 impl RoomResponseStamp {
     fn new(attempt: blake3::Hash, answer: &str) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("harw private Assistant completed response v1");
+        let mut hash =
+            blake3::Hasher::new_derive_key("harw private Assistant completed response v1");
         hash.update(answer.as_bytes());
-        Self { attempt, answer: hash.finalize() }
+        Self {
+            attempt,
+            answer: hash.finalize(),
+        }
     }
 }
 
@@ -247,10 +266,17 @@ pub(crate) struct RoomResponseOwner {
 
 impl RoomResponseOwner {
     pub(crate) fn begin(
-        gate: std::sync::Arc<dyn RoomPublish>, attempt: &RecordedRoomRun, kind: RoomActorKind,
+        gate: std::sync::Arc<dyn RoomPublish>,
+        attempt: &RecordedRoomRun,
+        kind: RoomActorKind,
     ) -> Option<Self> {
         gate.begin_response(attempt.attempt_frame, kind)
-            .then(|| Self { gate, attempt: attempt.attempt_frame, kind, passed: false })
+            .then(|| Self {
+                gate,
+                attempt: attempt.attempt_frame,
+                kind,
+                passed: false,
+            })
     }
 
     /// Payload-free, single-use observer for the dedicated private vision
@@ -260,7 +286,11 @@ impl RoomResponseOwner {
         let gate = self.gate.clone();
         let attempt = self.attempt;
         let is_photo = self.kind == RoomActorKind::Photo;
-        move || { if is_photo { gate.generation_observed(attempt, RoomActorKind::Photo); } }
+        move || {
+            if is_photo {
+                gate.generation_observed(attempt, RoomActorKind::Photo);
+            }
+        }
     }
 
     /// The pinned provider reports actual work via its first local text or
@@ -278,7 +308,9 @@ impl RoomResponseOwner {
         let seen = AtomicBool::new(false);
         let is_text = self.kind == RoomActorKind::Text;
         harw_core::StreamSink::new(move |event| {
-            if let ModelStreamEvent::TextDelta(mut text) | ModelStreamEvent::ReasoningDelta(mut text) = event {
+            if let ModelStreamEvent::TextDelta(mut text)
+            | ModelStreamEvent::ReasoningDelta(mut text) = event
+            {
                 if is_text && !text.is_empty() && !seen.swap(true, Ordering::AcqRel) {
                     gate.generation_observed(attempt, RoomActorKind::Text);
                 }
@@ -290,15 +322,22 @@ impl RoomResponseOwner {
     pub(crate) fn complete(mut self, answer: &str) -> Option<RoomResponseApproval> {
         let answer = validate_answer(answer).ok()?;
         let stamp = RoomResponseStamp::new(self.attempt, answer);
-        if !self.gate.accept_response(stamp) { return None; }
+        if !self.gate.accept_response(stamp) {
+            return None;
+        }
         self.passed = true;
-        Some(RoomResponseApproval { gate: self.gate.clone(), stamp })
+        Some(RoomResponseApproval {
+            gate: self.gate.clone(),
+            stamp,
+        })
     }
 }
 
 impl Drop for RoomResponseOwner {
     fn drop(&mut self) {
-        if !self.passed { self.gate.abandon_response(self.attempt); }
+        if !self.passed {
+            self.gate.abandon_response(self.attempt);
+        }
     }
 }
 
@@ -315,16 +354,25 @@ impl RoomResponseApproval {
         self.stamp == RoomResponseStamp::new(attempt.attempt_frame, answer)
     }
 
-    pub(crate) fn arm(&self) -> bool { self.gate.arm(self.stamp) }
-    pub(crate) fn is_live(&self) -> bool { self.gate.is_live(self.stamp) }
+    pub(crate) fn arm(&self) -> bool {
+        self.gate.arm(self.stamp)
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        self.gate.is_live(self.stamp)
+    }
 
-    pub(crate) fn publish(&self, rename: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<bool> {
+    pub(crate) fn publish(
+        &self,
+        rename: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
         self.gate.publish(self.stamp, rename)
     }
 }
 
 impl Drop for RoomResponseApproval {
-    fn drop(&mut self) { self.gate.abandon_response(self.stamp.attempt); }
+    fn drop(&mut self) {
+        self.gate.abandon_response(self.stamp.attempt);
+    }
 }
 
 /// Native-only witness for one admitted inference. No handle, PIN, signer,
@@ -339,15 +387,21 @@ pub(crate) struct RecordedRoomRun {
 }
 
 pub(crate) fn room_input_fingerprint(user: &str, photo: Option<RoomPhotoIdentity>) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new_derive_key("harw private Assistant admitted turn input v1");
+    let mut hasher =
+        blake3::Hasher::new_derive_key("harw private Assistant admitted turn input v1");
     hasher.update(&(user.len() as u64).to_be_bytes());
     hasher.update(user.as_bytes());
     if let Some(photo) = photo {
         hasher.update(&[1]);
         hasher.update(&photo.item());
         match photo.digest() {
-            Some(digest) => { hasher.update(&[1]); hasher.update(&digest); }
-            None => { hasher.update(&[0]); }
+            Some(digest) => {
+                hasher.update(&[1]);
+                hasher.update(&digest);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
         }
     } else {
         hasher.update(&[0]);
@@ -407,10 +461,17 @@ pub(crate) fn commit_turn<V: RoomVault>(
 }
 
 pub(crate) fn commit_turn_with_library_image<V: RoomVault>(
-    vault: &V, current: &RoomLog, user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+    vault: &V,
+    current: &RoomLog,
+    user: &str,
+    answer: &str,
+    library_image: Option<RoomPhotoIdentity>,
 ) -> Result<RoomLog, RoomFailure<V::Error>> {
     let next = next_turn(current, user, answer, library_image).map_err(RoomFailure::Invalid)?;
-    if vault.compare_and_swap(current.id(), Some(current.revision()), &next).map_err(RoomFailure::Vault)? {
+    if vault
+        .compare_and_swap(current.id(), Some(current.revision()), &next)
+        .map_err(RoomFailure::Vault)?
+    {
         Ok(next)
     } else {
         Err(RoomFailure::Conflict)
@@ -418,7 +479,10 @@ pub(crate) fn commit_turn_with_library_image<V: RoomVault>(
 }
 
 pub(crate) fn next_turn(
-    current: &RoomLog, user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+    current: &RoomLog,
+    user: &str,
+    answer: &str,
+    library_image: Option<RoomPhotoIdentity>,
 ) -> Result<RoomLog, InvalidRoom> {
     let turn = CompletedTurn::with_library_image(user, answer, library_image)?;
     let existing_bytes: usize = current
