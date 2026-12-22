@@ -1,10 +1,13 @@
 import { createContext, useContext, useState } from "react";
 
 import {
-  deviceRights, discloses, grantableRights, maxRecallFacts, memoryKey, rights, safeText, sameRecallFact,
-  type Change, type DeviceRight, type Fact, type Facts, type HeldRight, type ManagementCommand, type Memory, type MemoryRights,
+  deviceRights, discloses, endsEarlier, grantableRights, learningModes, maxRecallFacts, maxSpaceDays, memoryKey, rights, safeText,
+  sameRecallFact, spaceDays,
+  type Change, type DeviceRight, type Fact, type Facts, type HeldRight, type LearningMode, type ManagementCommand, type Memory,
+  type MemoryRights, type MemorySettings,
   type OpenFact, type RecallFact, type Right, type RightRow, type SharedDetail,
   type SharedGrant, type SharedMemory, type SharedPurpose, type SharedRecord, type SharedRight, type SharedState, type Source,
+  type SpaceSettingsRow,
 } from "@/lib/assistantManagement";
 
 /** Entries for the next message. Without a provider the panel offers none. */
@@ -397,7 +400,7 @@ export function RightsSummary({ view, change }: { view: MemoryRights; change: Ch
     </> : null;
   }
   const effect = change.kind === "grant_right" && view.review?.effect;
-  if (!effect || "records" in effect) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
+  if (!effect || "records" in effect || "removes" in effect) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
   return <>
     <h3>{deviceRights[effect.right]} für <bdi>{rightName(effect)}</bdi> freigeben</h3>
     <p>{effect.device === null ? "Für dieses Gerät" : <>Für Gerät <bdi>{effect.device}</bdi></>} · <RightEnd end={effect.expires_at} /></p>
@@ -411,8 +414,93 @@ export function RightsSummary({ view, change }: { view: MemoryRights; change: Ch
   </>;
 }
 
+function dayCount(days: number) {
+  return days === 1 ? "1 Tag" : days + " Tage";
+}
+/** Empty is the explicit choice without a limit. Other text is no choice. */
+function chosenDays(text: string) {
+  if (!text) return null;
+  return /^[1-9]\d{0,3}$/.test(text) ? Number(text) : undefined;
+}
+
+function SpaceTerms({ row }: { row: Pick<SpaceSettingsRow, "learning" | "retain_days" | "review_days"> }) {
+  return <ul>
+    <li>Lernen: {learningModes[row.learning]}</li>
+    <li>{row.retain_days === null ? "Einträge bleiben, bis du sie löschst"
+      : "Einträge werden " + dayCount(row.retain_days) + " nach der letzten Änderung entfernt"}</li>
+    <li>{row.review_days === null ? "Keine Erinnerung zur Prüfung"
+      : "Erinnerung zur Prüfung " + dayCount(row.review_days) + " nach der letzten Änderung"}</li>
+  </ul>;
+}
+
+function SpaceForm({ row, view, busy, invoke }: Controls & { row: SpaceSettingsRow; view: MemorySettings }) {
+  const [learning, setLearning] = useState(row.learning);
+  const [retain, setRetain] = useState(row.retain_days?.toString() ?? "");
+  const [review, setReview] = useState(row.review_days?.toString() ?? "");
+  const retain_days = chosenDays(retain);
+  const review_days = chosenDays(review);
+  const valid = retain_days !== undefined && review_days !== undefined && spaceDays(retain_days) && spaceDays(review_days);
+  const changed = learning !== row.learning || retain_days !== row.retain_days || review_days !== row.review_days;
+  const denied = retain_days !== undefined && endsEarlier(row, retain_days) && !view.can_shorten;
+  return <fieldset className="assistant-sources" disabled={busy}>
+    <legend>Einstellungen ändern</legend>
+    <label>Lernen
+      <select value={learning} onChange={event => setLearning(event.currentTarget.value as LearningMode)}>
+        {(Object.keys(learningModes) as LearningMode[]).map(mode => <option key={mode} value={mode}>{learningModes[mode]}</option>)}
+      </select>
+    </label>
+    <label>Tage bis zum Entfernen
+      <input inputMode="numeric" autoComplete="off" maxLength={4} value={retain}
+        onChange={event => setRetain(event.currentTarget.value)} />
+      <small>Leer lassen, damit Einträge bleiben, bis du sie löschst.</small>
+    </label>
+    <label>Tage bis zur Erinnerung
+      <input inputMode="numeric" autoComplete="off" maxLength={4} value={review}
+        onChange={event => setReview(event.currentTarget.value)} />
+      <small>Leer lassen für keine Erinnerung.</small>
+    </label>
+    {!valid && <p>Gib ganze Tage von 1 bis {maxSpaceDays} an oder lass das Feld leer.</p>}
+    {denied && <p>Früher entfernen darf nur ein Gerät mit dem Recht zum Löschen.</p>}
+    <button disabled={busy || !valid || !changed || denied} onClick={() => {
+      if (retain_days !== undefined && review_days !== undefined) invoke({ op: "preview", change: {
+        kind: "configure_space", handle: row.handle, learning, retain_days, review_days,
+      } });
+    }}>Prüfen</button>
+  </fieldset>;
+}
+
+// Like the rights, settings do not depend on `writable`.
+function SpaceSettingsView({ view, busy, invoke }: Controls & { view: MemorySettings }) {
+  return <>
+    <h3>Einstellungen der Gedächtnisse</h3>
+    {!view.rows.length && <p>Keine Gedächtnisse freigegeben.</p>}
+    {view.rows.map(row => <article key={row.handle}>
+      <h3><bdi>{row.space}</bdi></h3>
+      {row.shared && <p>Diese Quelle ist geteilt.</p>}
+      <SpaceTerms row={row} />
+      {row.review_due > 0 && <p>Zur Prüfung fällig: {row.review_due}
+        {!!row.review.length && <> · <bdi>{row.review.join(", ")}</bdi></>}</p>}
+      {view.can_change && <SpaceForm row={row} view={view} busy={busy} invoke={invoke} />}
+    </article>)}
+    <button disabled={busy} onClick={() => invoke({ op: "memory" })}>Zurück zum Gedächtnis</button>
+  </>;
+}
+
+/** Confirmation of new settings. It shows only what the host returned. */
+export function SettingsSummary({ view, change }: { view: MemorySettings; change: Change }) {
+  const effect = change.kind === "configure_space" && view.review?.effect;
+  if (!effect || !("removes" in effect)) return <p role="alert">Die Vorschau ist unvollständig. Bestätige sie nicht.</p>;
+  return <>
+    <h3>Einstellungen für <bdi>{effect.space}</bdi> übernehmen</h3>
+    <SpaceTerms row={effect} />
+    <p>{effect.removes === 0 ? "Dabei wird kein Eintrag entfernt."
+      : effect.removes === 1 ? "Dabei wird 1 Eintrag entfernt."
+        : "Dabei werden " + effect.removes + " Einträge entfernt. Dazu zählen auch daraus abgeleitete Einträge."}</p>
+  </>;
+}
+
 export function MemoryPanel({ view, busy, invoke }: Controls & {
-  view: Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights;
+  view: Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | MemorySettings;
 }) {
   const [query, setQuery] = useState("");
   const writer = view.status === "memory" && view.sources.find(item => !item.project && item.write && item.online && item.writable);
@@ -423,6 +511,7 @@ export function MemoryPanel({ view, busy, invoke }: Controls & {
       : <SharedSpaceView view={view} busy={busy} invoke={invoke} />}
   </>;
   if (view.status === "rights") return <RightsView view={view} busy={busy} invoke={invoke} />;
+  if (view.status === "space_settings") return <SpaceSettingsView view={view} busy={busy} invoke={invoke} />;
   return <>
     <h3>Gedächtnis</h3>
     {view.status !== "fact" && view.partial && <p role="status">
@@ -443,6 +532,8 @@ export function MemoryPanel({ view, busy, invoke }: Controls & {
       && <button disabled={busy} onClick={() => invoke({ op: "shared" })}>Geteiltes Gedächtnis verwalten</button>}
     {view.status === "memory" && view.access.share === true
       && <button disabled={busy} onClick={() => invoke({ op: "rights" })}>Rechte verwalten</button>}
+    {view.status === "memory" && view.access.share === true && view.access.select
+      && <button disabled={busy} onClick={() => invoke({ op: "space_settings" })}>Einstellungen der Gedächtnisse</button>}
     {view.status === "memory" && <Profile key={view.sources[0]?.handle} view={view} busy={busy} invoke={invoke} />}
     {view.status === "memory" && view.writable && view.access.save && writer
       && <WriteFact key={writer.handle} source={writer} busy={busy} invoke={invoke} />}

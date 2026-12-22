@@ -102,6 +102,7 @@ impl Visit {
         self.offer = None;
         self.rights_at = None;
         self.right_offer = None;
+        self.settings_offer = None;
         self.preview = None;
         self.next = None;
         match (read, answer) {
@@ -128,6 +129,7 @@ impl Visit {
                     Facts::Rights { result } => {
                         return self.rights_projection(read, *result, reply.checked_at);
                     }
+                    Facts::Settings { result } => return self.settings_projection(read, *result),
                     result => result,
                 };
                 let mut value = self.memory_projection(read, result)?;

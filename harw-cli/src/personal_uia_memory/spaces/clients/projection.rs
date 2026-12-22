@@ -16,12 +16,16 @@ use crate::{
     session_serve_remote::remote_state_dir,
 };
 
+pub(super) fn catalog_at(remote: &Path) -> Result<PersonalUiaCatalog, HostError> {
+    let root = open_private(&remote.join(STORE))?;
+    let directory = super::super::super::storage::open_private_child(&root, "catalog")?;
+    PersonalUiaCatalog::from_directory(directory)
+}
+
 /// The owner's policy for this record. The caller of a visit already holds
 /// the catalog lock, so this takes none. Every failure is unknown.
 fn owner_policy(context: &Context<'_>) -> Option<EffectivePolicy> {
-    let root = open_private(&remote_state_dir(context.home).ok()?.join(STORE)).ok()?;
-    let directory = super::super::super::storage::open_private_child(&root, "catalog").ok()?;
-    let catalog = PersonalUiaCatalog::from_directory(directory).ok()?;
+    let catalog = catalog_at(&remote_state_dir(context.home).ok()?).ok()?;
     // Another active profile has a catalog of its own, where an absent policy
     // says nothing about this assistant.
     let record = catalog.read(&context.catalog.instance).ok()??;
@@ -372,6 +376,7 @@ impl Enrollment {
             Request::Profile {
                 action: ProfileRequest::Inspect,
             } => self.profile_view(state, context, deadline),
+            Request::Settings { action } => self.view_settings(state, context, action, deadline),
             Request::Search { query, offset } => {
                 self.search(state, context, query, *offset, deadline)
             }

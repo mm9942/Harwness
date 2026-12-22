@@ -21,6 +21,7 @@ mod remote;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use remote::MemorySource;
 mod retention;
+mod settings;
 mod shared;
 #[cfg(test)]
 pub(crate) use shared::{LessonCopy, LessonDestination};
@@ -105,6 +106,11 @@ enum Action {
     /// Benanntes Speicherprofil eines Gesprächs anzeigen oder festlegen. Gibt kein Recht dazu.
     #[command(subcommand)]
     Profile(profile::Command),
+    /// Lernen, Aufbewahrung und Prüferinnerung je Speicher. Ändert keine Berechtigung.
+    #[command(subcommand)]
+    Settings(settings::Command),
+    /// Abgelaufene Einträge und Gesprächsschritte dieses Speichers jetzt entfernen.
+    Maintain,
     /// Aktives Profil, Speicherorte und Verfügbarkeit ohne Faktinhalte.
     Status,
     /// Lokale Prüfung einer einzelnen Revision und ihrer Herkunft.
@@ -276,6 +282,9 @@ impl Action {
         if let Self::Profile(command) = self {
             return command.readonly();
         }
+        if let Self::Settings(command) = self {
+            return command.readonly();
+        }
         matches!(
             self,
             Self::Status
@@ -316,9 +325,13 @@ impl Action {
         if let Self::Profile(command) = self {
             return command.readonly();
         }
+        if let Self::Settings(command) = self {
+            return command.readonly();
+        }
         matches!(
             self,
             Self::Status
+                | Self::Maintain
                 | Self::Clients(
                     clients::Command::Status
                         | clients::Command::Revoke
@@ -465,6 +478,7 @@ pub(super) fn run(
                 | Action::History { .. }
                 | Action::ShowTurn { .. }
                 | Action::ForgetTurn { .. }
+                | Action::Settings(settings::Command::Transcript { .. })
         )
     {
         return Err("Diese Gesprächsoperation erfordert den lokalen oder privaten Modus.".into());
@@ -701,6 +715,7 @@ fn execute(
             Action::Sources => mounts::sources(context, namespace.mode)?,
             Action::Shared(command) => state.view_shared(context, command)?,
             Action::Profile(command) => state.view_profile(context, command)?,
+            Action::Settings(_) => state.view_settings(context)?,
             Action::Custody(_) => backup::custody_status(context, namespace, &state)?,
             _ => state.read_command(context, &args.action)?,
         };
@@ -842,6 +857,7 @@ fn execute(
                     Action::Revoke(_)
                         | Action::Forget { .. }
                         | Action::ForgetTurn { .. }
+                        | Action::Maintain
                         | Action::Clients(
                             clients::Command::Revoke | clients::Command::Unproject(_)
                         )

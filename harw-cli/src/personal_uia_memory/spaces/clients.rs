@@ -3,6 +3,7 @@
 //! projections. Sensitive destinations still require independent grants.
 //! Spaces shared between assistants need their own switch in the enrollment.
 //! So does granting rights from the device, which happens only in `grants`.
+//! Learning, retention and review of its spaces are in `settings`.
 
 mod assistants;
 mod grants;
@@ -10,6 +11,7 @@ mod mutation;
 mod project;
 mod projection;
 mod provider;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +19,7 @@ use harw_protocol::uia::{
     ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction as Request,
     AssistantMemoryProfileAction as ProfileRequest, AssistantMemoryReply, AssistantMemoryRequest,
     AssistantMemoryResult as ResultView, AssistantMemoryRight, AssistantMemoryRow,
-    AssistantMemorySource,
+    AssistantMemorySettingsAction as SettingsRequest, AssistantMemorySource,
 };
 
 use super::*;
@@ -55,7 +57,8 @@ pub(super) enum Command {
         /// Freigegebene Fakten und ihre abhängigen Ableitungen vergessen.
         #[arg(long)]
         forget: bool,
-        /// Lesequellen und höchstens ein Schreibziel innerhalb der Freigabe auswählen.
+        /// Lesequellen und höchstens ein Schreibziel innerhalb der Freigabe auswählen, dazu die
+        /// Einstellungen dieser Speicher. Eine kürzere Aufbewahrung braucht auch --forget.
         #[arg(long)]
         select: bool,
         /// Eigene Lese-, Inferenz- und Kontaktfreigaben einzeln zurückziehen.

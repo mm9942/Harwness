@@ -565,6 +565,17 @@ memory_spaces remote unshare --ticket-id "$TICKET_ID" --mutation-id withdraw-one
 local_memory remote detach --alias palette --mutation-id detach-one
 ```
 
+## Choose what a space learns and how long it keeps records
+
+By default a space keeps every record until you delete it, and proposals wait for you. Change this with `harw uia memory ... spaces` and the operations `settings show`, `settings space`, `settings transcript` and `maintain`. A change first shows a preview, which names the records it would remove now. Repeat it with the confirmation.
+
+- **Learning** is off, waits for your decision or keeps proposals without asking.
+- **Removal** counts the days since the last change of a record. When the time is over, the record, everything derived from it and its grants end, also in other spaces. A longer time never brings a record back.
+- **Review reminders** only mark a record. They remove nothing.
+- **Transcripts** are kept, kept for a number of days or switched off. Without stored turns, a message cannot be linked to earlier ones.
+
+The settings travel with a backup. Learning without asking falls back to waiting for your decision after a restore. A record that was removed by its age stays removed.
+
 ## Renew the key
 
 These commands work on one store at a time. Without an option that is the hosted store of this assistant. Use `local_memory` for the local store, `--memory-mode private` for the private one, and `--shared-store` for the memory that your assistants share.

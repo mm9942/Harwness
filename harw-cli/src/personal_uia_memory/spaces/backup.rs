@@ -883,10 +883,17 @@ pub(crate) fn whole_memory(
     let Some(state) = hosted_state(instance, &namespace)? else {
         return Ok(None);
     };
+    let due = state.due(Timestamp::now());
     let mut forgotten = BTreeMap::new();
     for (space, row) in &state.spaces {
         for (fact, record) in &row.records {
-            if record.value.is_none() {
+            let selector = RecordSelector {
+                space: space.clone(),
+                fact: fact.clone(),
+            };
+            // One past its end is gone too, even before its removal. It keeps
+            // its revision, so a later text of the same fact stays.
+            if record.value.is_none() || due.contains(&selector) {
                 forgotten.insert(commitment(&namespace, space, fact)?, record.revision);
             }
         }

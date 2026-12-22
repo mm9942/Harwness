@@ -173,6 +173,23 @@ impl Enrollment {
                     current,
                 })
             }
+            Request::Settings {
+                action:
+                    SettingsRequest::Configure {
+                        space,
+                        expected,
+                        settings,
+                        ..
+                    },
+            } => {
+                let (operation, current) = self.configure(state, space, *expected, settings)?;
+                Ok(Change {
+                    operation,
+                    body: None,
+                    expected: *expected,
+                    current,
+                })
+            }
             _ => Err(unavailable()),
         }
     }
@@ -214,7 +231,9 @@ impl Enrollment {
         }
 
         let change = self.prepare(context, state, &request.action, deadline)?;
-        if change.current.unwrap_or_default() != change.expected {
+        if change.current.unwrap_or_default() != change.expected
+            || !self.settings_stand(state, context, &request.action)?
+        {
             return Ok((
                 ResultView::Conflict {
                     current_revision: change.current,

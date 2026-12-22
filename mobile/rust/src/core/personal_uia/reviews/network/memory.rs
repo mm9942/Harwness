@@ -1,13 +1,14 @@
 use super::super::{
     MobileMemoryAccess as Access, MobileMemoryDisclosure, MobileMemoryGrantProposal,
     MobileMemoryGrantRight as DeviceRight, MobileMemoryGrantRow, MobileMemoryGrantState,
-    MobileMemoryHeldRight, MobileMemoryPickStatus as PickStatus, MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
+    MobileMemoryHeldRight, MobileMemoryLearning, MobileMemoryPickStatus as PickStatus,
+    MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile,
     MobileMemoryProfileChoice as Choice, MobileMemoryProfileScope as Scope,
     MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight as Right,
-    MobileMemoryRow as Row, MobileMemorySource as Source, MobileMemorySourceKind,
-    MobileMemorySourceResidence, MobileMemoryTranscriptResidence, MobileSharedMemoryGrant,
-    MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
-    MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
+    MobileMemoryRow as Row, MobileMemorySettingsRow, MobileMemorySource as Source,
+    MobileMemorySourceKind, MobileMemorySourceResidence, MobileMemoryTranscriptResidence,
+    MobileSharedMemoryGrant, MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient,
+    MobileSharedMemoryRecord, MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
     MobileSharedMemoryState as SharedState, Pick,
 };
 use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
@@ -16,15 +17,18 @@ use harw_protocol::uia::{
     AssistantMemoryGrantAction as Rights, AssistantMemoryGrantOffer as Offer,
     AssistantMemoryGrantProposal, AssistantMemoryGrantResult as RightsOutcome,
     AssistantMemoryGrantRight as WireDeviceRight, AssistantMemoryGrantRow,
-    AssistantMemoryGrantState, AssistantMemoryHeldRight, AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
+    AssistantMemoryGrantState, AssistantMemoryHeldRight, AssistantMemoryLearning,
+    AssistantMemoryNarrowing as Narrowing, AssistantMemoryPreset, AssistantMemoryProcessor,
     AssistantMemoryProfileAction as Profile, AssistantMemoryProfileView, AssistantMemoryReply,
     AssistantMemoryResult as Outcome, AssistantMemoryRetention, AssistantMemoryRight as Grant,
-    AssistantMemoryRow, AssistantMemorySourceKind, AssistantMemorySourceResidence,
-    AssistantSharedMemoryAction as Shared, AssistantSharedMemoryAssistant,
-    AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose as Purpose,
-    AssistantSharedMemoryRecord, AssistantSharedMemoryResult as SharedOutcome,
-    AssistantSharedMemoryRight as WireRight, AssistantSharedMemorySpace,
-    AssistantSharedMemoryState as State, AssistantTranscriptResidence,
+    AssistantMemoryRow, AssistantMemorySettingsAction as Settings,
+    AssistantMemorySettingsResult as SettingsOutcome, AssistantMemorySettingsRow,
+    AssistantMemorySourceKind, AssistantMemorySourceResidence,
+    AssistantMemorySpaceSettings as Rules, AssistantSharedMemoryAction as Shared,
+    AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant,
+    AssistantSharedMemoryPurpose as Purpose, AssistantSharedMemoryRecord,
+    AssistantSharedMemoryResult as SharedOutcome, AssistantSharedMemoryRight as WireRight,
+    AssistantSharedMemorySpace, AssistantSharedMemoryState as State, AssistantTranscriptResidence,
 };
 use harw_types::DeviceId;
 use jiff::{SignedDuration, Timestamp};
@@ -81,6 +85,14 @@ pub(super) enum Bound {
     },
     /// The approval with the exact offer and proof of the host's proposal.
     GrantReview(Box<Rights>),
+    /// Android names a position of a space. Its name, the current settings
+    /// and their revision come from the host's reply.
+    Settings {
+        access: Access,
+        rows: Vec<AssistantMemorySettingsRow>,
+    },
+    /// The change with the exact terms and proof of the host's preview.
+    SettingsReview(Box<Settings>),
 }
 
 /// Limits for a pin that never gives the conversation more than it uses now.
@@ -298,6 +310,47 @@ fn rights_action(bound: Bound, command: Command) -> Result<Rights, Status> {
     }
 }
 
+fn settings_action(bound: Bound, command: Command) -> Result<Settings, Status> {
+    match (bound, command) {
+        (Bound::Settings { .. } | Bound::SettingsReview(_), Command::MemorySettings) => {
+            Ok(Settings::List)
+        }
+        (
+            Bound::Settings { access, rows },
+            Command::PreviewMemorySettings {
+                space,
+                learning,
+                retain_days,
+                review_days,
+            },
+        ) if access.settings => {
+            let row = rows
+                .into_iter()
+                .nth(space as usize)
+                .ok_or(Status::RefreshRequired)?;
+            let settings = Rules {
+                learning: learning.into(),
+                retain_days,
+                review_days,
+            };
+            // The host refuses each of these as well.
+            if !settings.valid()
+                || settings == row.settings
+                || settings.shortens(&row.settings) && !access.forget
+            {
+                return Err(Status::Denied);
+            }
+            Ok(Settings::Preview {
+                space: row.space,
+                expected: row.revision,
+                settings,
+            })
+        }
+        (Bound::SettingsReview(change), Command::ConfirmMemorySettings) => Ok(*change),
+        _ => Err(Status::Denied),
+    }
+}
+
 fn shared_action(bound: Bound, command: Command) -> Result<Shared, Status> {
     match (bound, command) {
         (
@@ -465,6 +518,14 @@ impl Bound {
             (bound @ (Self::Grants { .. } | Self::GrantReview(_)), command) => {
                 rights_action(bound, command).map(|action| Action::Rights { action })
             }
+            (Self::Sources { access, .. }, Command::MemorySettings) if access.settings => {
+                Ok(Action::Settings {
+                    action: Settings::List,
+                })
+            }
+            (bound @ (Self::Settings { .. } | Self::SettingsReview(_)), command) => {
+                settings_action(bound, command).map(|action| Action::Settings { action })
+            }
             (Self::Profile { .. }, Command::MemoryProfile) => Ok(Action::Profile {
                 action: Profile::Inspect,
             }),
@@ -556,6 +617,41 @@ impl From<WireDeviceRight> for DeviceRight {
             WireDeviceRight::Inference => Self::Inference,
             WireDeviceRight::Outreach => Self::Outreach,
             WireDeviceRight::Write => Self::Write,
+        }
+    }
+}
+
+impl From<MobileMemoryLearning> for AssistantMemoryLearning {
+    fn from(learning: MobileMemoryLearning) -> Self {
+        match learning {
+            MobileMemoryLearning::Off => Self::Off,
+            MobileMemoryLearning::Manual => Self::Manual,
+            MobileMemoryLearning::ApprovedAutomatic => Self::ApprovedAutomatic,
+        }
+    }
+}
+
+impl From<AssistantMemoryLearning> for MobileMemoryLearning {
+    fn from(learning: AssistantMemoryLearning) -> Self {
+        match learning {
+            AssistantMemoryLearning::Off => Self::Off,
+            AssistantMemoryLearning::Manual => Self::Manual,
+            AssistantMemoryLearning::ApprovedAutomatic => Self::ApprovedAutomatic,
+        }
+    }
+}
+
+impl From<&AssistantMemorySettingsRow> for MobileMemorySettingsRow {
+    fn from(row: &AssistantMemorySettingsRow) -> Self {
+        Self {
+            space: row.space.clone(),
+            shared: row.shared,
+            learning: row.settings.learning.into(),
+            retain_days: row.settings.retain_days,
+            review_days: row.settings.review_days,
+            revision: row.revision,
+            review_due: row.review_due,
+            review: row.review.clone(),
         }
     }
 }
@@ -910,6 +1006,41 @@ fn project_rights(result: RightsOutcome, access: Access, checked: Timestamp) -> 
     }
 }
 
+fn project_settings(result: SettingsOutcome, access: Access) -> (View, Bound) {
+    match result {
+        SettingsOutcome::List { rows } => {
+            let view = View::MemorySettings {
+                access,
+                rows: rows.iter().map(Into::into).collect(),
+            };
+            (view, Bound::Settings { access, rows })
+        }
+        SettingsOutcome::Preview {
+            space,
+            settings,
+            revision,
+            removes,
+            proof,
+        } => {
+            let view = View::MemorySettingsPreview {
+                space: space.clone(),
+                learning: settings.learning.into(),
+                retain_days: settings.retain_days,
+                review_days: settings.review_days,
+                revision,
+                removes,
+            };
+            let next = Bound::SettingsReview(Box::new(Settings::Configure {
+                space,
+                expected: revision,
+                settings,
+                proof,
+            }));
+            (view, next)
+        }
+    }
+}
+
 fn project_shared(result: SharedOutcome, checked: Timestamp) -> Result<(View, Bound), Status> {
     match result {
         SharedOutcome::Spaces {
@@ -1015,6 +1146,8 @@ pub(super) fn project(
         select: reply.access.select,
         revoke: reply.access.revoke,
         share,
+        // Before `select` is narrowed to what this overview can replace.
+        settings: share && reply.access.select,
     };
     let (result, next) = match reply.result {
         Outcome::Overview {
@@ -1103,7 +1236,14 @@ pub(super) fn project(
             let (view, next) = project_rights(*result, access, reply.checked_at);
             (view, Some(Binding::Memory(next)))
         }
-        Outcome::Shared { .. } | Outcome::Profile { .. } | Outcome::Rights { .. } => {
+        Outcome::Settings { result } if share => {
+            let (view, next) = project_settings(*result, access);
+            (view, Some(Binding::Memory(next)))
+        }
+        Outcome::Shared { .. }
+        | Outcome::Profile { .. }
+        | Outcome::Rights { .. }
+        | Outcome::Settings { .. } => {
             return Err(Status::Unavailable);
         }
     };
@@ -1130,6 +1270,7 @@ mod tests {
                 select: false,
                 revoke: true,
                 share: false,
+                settings: false,
             },
             rows: vec![AssistantMemoryRow {
                 space: "shared".into(),
@@ -1277,6 +1418,7 @@ mod tests {
                 select: true,
                 revoke: true,
                 share,
+                settings: share,
             },
             revision: 1,
             sources: vec![],
@@ -1524,6 +1666,7 @@ mod tests {
             select: true,
             revoke: true,
             share,
+            settings: share,
         }
     }
 
@@ -1771,9 +1914,7 @@ mod tests {
         ] {
             assert!(ask(refused)? == Err(Status::Denied));
         }
-        assert!(
-            ask(proposed(DeviceRight::Read, Some(1), None))? == Err(Status::RefreshRequired)
-        );
+        assert!(ask(proposed(DeviceRight::Read, Some(1), None))? == Err(Status::RefreshRequired));
         let withdraw = |right| Command::WithdrawMemoryGrant { index: 0, right };
         assert!(matches!(
             ask(withdraw(DeviceRight::Read))?,
@@ -1835,5 +1976,165 @@ mod tests {
             };
             assert!(page(right).1.action(confirm(agreed)) == Ok(expected));
         }
+    }
+
+    /// One space that keeps its entries for 90 days.
+    fn tuned(access: Access) -> (View, Bound) {
+        let list = SettingsOutcome::List {
+            rows: vec![AssistantMemorySettingsRow {
+                space: "house".into(),
+                shared: false,
+                settings: Rules {
+                    retain_days: Some(90),
+                    review_days: Some(30),
+                    ..Rules::default()
+                },
+                revision: 3,
+                review_due: 2,
+                review: vec!["heating".into()],
+            }],
+        };
+        project_settings(list, access)
+    }
+
+    fn keep(space: u32, retain_days: Option<u16>) -> Command {
+        Command::PreviewMemorySettings {
+            space,
+            learning: MobileMemoryLearning::Off,
+            retain_days,
+            review_days: Some(30),
+        }
+    }
+
+    #[test]
+    fn settings_open_only_after_the_negotiated_overview() {
+        assert!(sources(false).action(Command::MemorySettings).is_err());
+        assert!(metadata().action(Command::MemorySettings).is_err());
+        assert!(matches!(
+            sources(true).action(Command::MemorySettings),
+            Ok(Action::Settings {
+                action: Settings::List
+            })
+        ));
+        for bound in [sources(true), metadata(), tuned(full_access(true)).1] {
+            assert!(bound.action(Command::ConfirmMemorySettings).is_err());
+        }
+    }
+
+    #[test]
+    fn an_overview_that_cannot_replace_the_selection_still_shows_the_settings() -> TestResult {
+        let reply = || -> Result<AssistantMemoryReply, serde_json::Error> {
+            let now = Timestamp::UNIX_EPOCH;
+            serde_json::from_value(serde_json::json!({
+                "instance": {
+                    "key": {
+                        "scope": {
+                            "issuer": "host", "issuer_key_fingerprint": vec![1; 32],
+                            "tenant": "home", "user_id": "owner",
+                        },
+                        "instance_id": "research",
+                    },
+                    "coordinator": {
+                        "node": "host", "key_fingerprint": vec![2; 32], "epoch": 1,
+                    },
+                },
+                "definition": {
+                    "id": "research", "revision": 1,
+                    "digest": harw_types::ContentDigest::of(b"definition"),
+                },
+                "config_revision": 1,
+                "grant_revision": 1,
+                "sharing_revision": 1,
+                "checked_at": now,
+                "expires_at": now + SignedDuration::from_secs(60),
+                "access": {
+                    "view": true, "save": true, "forget": true, "select": true, "revoke": true,
+                },
+                "writable": true,
+                "partial": false,
+                "result": {
+                    "kind": "overview", "sources": [], "can_select": false, "revision": 1,
+                    "read": [], "write": null,
+                },
+            }))
+        };
+        for share in [true, false] {
+            assert!(project(reply()?, None, share).is_ok_and(|page| matches!(
+                page.result,
+                View::Sources { access, .. } if !access.select && access.settings == share
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_settings_are_only_previewed_and_an_earlier_end_needs_the_right_to_delete() {
+        let ask = |access, command| tuned(access).1.action(command);
+        let owner = full_access(true);
+        assert!(matches!(
+            ask(owner, keep(0, Some(7))),
+            Ok(action @ Action::Settings {
+                action: Settings::Preview { expected: 3, .. }
+            }) if !action.writes()
+        ));
+        for refused in [Some(90), Some(0), Some(3651)] {
+            assert!(ask(owner, keep(0, refused)) == Err(Status::Denied));
+        }
+        assert!(ask(owner, keep(1, None)) == Err(Status::RefreshRequired));
+        let keeper = Access {
+            forget: false,
+            ..owner
+        };
+        assert!(ask(keeper, keep(0, Some(7))) == Err(Status::Denied));
+        assert!(ask(keeper, keep(0, None)).is_ok());
+        let viewer = Access {
+            settings: false,
+            ..owner
+        };
+        assert!(ask(viewer, keep(0, None)) == Err(Status::Denied));
+        assert!(matches!(tuned(owner).0, View::MemorySettings { rows, .. }
+            if rows[0].review_due == 2 && rows[0].review.len() == 1));
+    }
+
+    #[test]
+    fn settings_are_confirmed_exactly_as_the_host_previewed_them() {
+        let proof = harw_types::ContentDigest::of(b"proof");
+        let settings = Rules {
+            learning: AssistantMemoryLearning::Manual,
+            retain_days: Some(7),
+            review_days: None,
+        };
+        let page = || {
+            let preview = SettingsOutcome::Preview {
+                space: "house".into(),
+                settings,
+                revision: 3,
+                removes: 4,
+                proof,
+            };
+            project_settings(preview, full_access(true))
+        };
+        assert!(matches!(
+            page().0,
+            View::MemorySettingsPreview {
+                learning: MobileMemoryLearning::Manual,
+                retain_days: Some(7),
+                review_days: None,
+                revision: 3,
+                removes: 4,
+                ..
+            }
+        ));
+        let expected = Action::Settings {
+            action: Settings::Configure {
+                space: "house".into(),
+                expected: 3,
+                settings,
+                proof,
+            },
+        };
+        assert!(page().1.action(Command::ConfirmMemorySettings) == Ok(expected));
+        assert!(page().1.action(keep(0, None)) == Err(Status::Denied));
+        assert!(page().1.action(Command::MemorySettings).is_ok());
     }
 }

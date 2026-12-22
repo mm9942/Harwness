@@ -208,6 +208,15 @@ pub(super) struct State {
     /// Profile of one conversation of one device, by conversation digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, profile::Pin>,
+    /// Learning, retention and review by space. No row is the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, settings::SpaceSettings>,
+    /// How long local and private turns stay.
+    #[serde(
+        default,
+        skip_serializing_if = "settings::TranscriptPolicy::is_default"
+    )]
+    pub transcript: settings::TranscriptPolicy,
 }
 
 /// What ended together with the rights of a state.
@@ -450,6 +459,8 @@ impl State {
             turns: BTreeMap::new(),
             presets: BTreeMap::new(),
             pins: BTreeMap::new(),
+            settings: BTreeMap::new(),
+            transcript: settings::TranscriptPolicy::default(),
         }
     }
 
@@ -513,8 +524,9 @@ impl State {
     /// End every right, enrollment, release, open request and receipt. Facts
     /// that were derived under such a right and turns that quote a record go
     /// with it, exactly as after a withdrawal. A later field that gives a
-    /// right must be ended here as well. Profiles and pins only narrow and
-    /// therefore stay.
+    /// right must be ended here as well. Automatic learning is such an
+    /// approval and asks again. Profiles, pins, retention, reminders and the
+    /// transcript rule only narrow and therefore stay.
     pub(super) fn withdraw_all(&mut self, now: Timestamp) -> Result<Withdrawn, HostError> {
         let turns = self.turns.len();
         let mut derived = Vec::new();
@@ -546,6 +558,7 @@ impl State {
         self.instance_grants.clear();
         self.receipts.clear();
         self.remote = remote::Federation::default();
+        self.end_automatic_learning()?;
         self.retired = self.revision;
         self.previous = None;
         self.follows = None;
@@ -580,6 +593,7 @@ impl State {
                 .iter()
                 .all(|(key, turn)| turn.valid(key, self.revision))
             && self.valid_profiles()
+            && self.valid_settings()
             && self.grants.len() <= MAX_GRANTS
             && self.spaces.len() <= MAX_SPACES
             && self
@@ -637,6 +651,8 @@ impl State {
             .ok_or_else(unavailable)
     }
 
+    /// A record past the end that its space sets is gone for every reader,
+    /// also before the next commit removes it.
     pub(super) fn live_record(
         &self,
         selector: &RecordSelector,
@@ -646,6 +662,12 @@ impl State {
             .records
             .get(&selector.fact)
             .ok_or_else(unavailable)?;
+        if self
+            .record_end(selector)
+            .is_some_and(|end| end <= Timestamp::now())
+        {
+            return Err(unavailable());
+        }
         Ok((record, record.value.as_ref().ok_or_else(unavailable)?))
     }
 
@@ -680,7 +702,22 @@ impl State {
 
     /// Check every prerequisite without opening any record body. A grant on
     /// a derived record cannot widen access to its source devices or stores.
+    /// The deadline is the end of the grants or of a record, if that is first.
     pub(super) fn read_right(
+        &self,
+        context: &Context<'_>,
+        selector: &RecordSelector,
+    ) -> Result<(&Record, &ValueRecord, &Grant, Timestamp), HostError> {
+        let (record, value, read, granted) = self.granted_read(context, selector)?;
+        let deadline = self
+            .ends_with_origins(selector, value)
+            .map_or(granted, |end| granted.min(end));
+        Ok((record, value, read, deadline))
+    }
+
+    /// The same checks with the end of the grants alone. Only a new grant
+    /// needs it: one without an end stays possible on a record with a limit.
+    pub(super) fn granted_read(
         &self,
         context: &Context<'_>,
         selector: &RecordSelector,
@@ -769,21 +806,28 @@ impl State {
                     .iter()
                     .filter(|(_, space)| space.visible(context))
                     .map(|(name, space)| {
+                        let own = space.external.is_none();
                         json!({
                             "space": name, "shared": space.shared, "online": space.online,
                             "source":space.external.as_ref().map(mounts::Root::label),
-                            "read_only":space.external.is_some()
+                            "read_only":space.external.is_some(),
+                            "settings": own.then(|| self.rules(name)),
+                            "settings_revision": own.then(|| self.settings_revision(name)),
                         })
                     })
                     .collect();
-                Ok(json!({
+                let mut status = json!({
                     "mode": self.namespace.mode, "spaces": spaces, "profile": profile,
                     "profile_revision": profile.map_or(0, |p| p.revision.get()),
                     "revision": self.revision, "offline_cache": false, "automatic_sync": false,
                     "gateway_recall": self.namespace.mode == Mode::Hosted,
                     "remote": self.remote.status(context),
                     "custody": "local_hpke_v3", "device": context.member.device.as_str(),
-                }))
+                });
+                if self.namespace.mode != Mode::Hosted {
+                    status["transcript"] = json!(self.transcript);
+                }
+                Ok(status)
             }
             Action::Inspect(selector) => {
                 let selected = selector.checked()?;
@@ -823,11 +867,23 @@ impl State {
                         })
                         .collect::<Vec<_>>()
                 });
+                let own = space.external.is_none();
+                let due = self.due(context.now);
+                let expired = own.then(|| due.contains(&selected));
+                let review = own.then(|| {
+                    self.reviews(&selected.space, &due, context.now)
+                        .contains(&selected)
+                });
+                let removes_at = record
+                    .value
+                    .as_ref()
+                    .and_then(|value| self.ends_with_origins(&selected, value));
                 Ok(json!({
                     "mode": self.namespace.mode, "selector": selected, "online": space.online,
                     "revision": record.revision, "updated": record.updated, "forgotten": record.value.is_none(),
                     "origins": origins, "grants": grants,
                     "source":space.external.as_ref().map(mounts::Root::label),
+                    "removes_at": removes_at, "expired": expired, "review_due": review,
                 }))
             }
             Action::History { thread } => self.history(thread),

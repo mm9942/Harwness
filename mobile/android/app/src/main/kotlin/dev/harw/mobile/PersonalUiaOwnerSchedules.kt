@@ -458,6 +458,7 @@ private fun Kind.automationLabel() = when (this) {
     Kind.BRIEFING -> R.string.uia_automation_kind_briefing
     Kind.REFLECT -> R.string.uia_automation_kind_reflect
     Kind.GOAL_REVISIT -> R.string.uia_automation_kind_goal
+    Kind.SURVEY -> R.string.uia_automation_kind_survey
 }
 
 private fun RowStatus.automationLabel() = when (this) {
@@ -793,6 +794,16 @@ private fun AutomationSchedules(page: AutomationPage.Schedules, actions: OwnerAc
                 actions.load(Command.Automation(Step.Resume(position.toUInt(), null)))
             }
         }) { Text(stringResource(R.string.uia_automation_resume)) }
+        for (host in row.pendingWebsites) {
+            Text(stringResource(R.string.uia_automation_domains_waiting, host))
+            for (allow in listOf(true, false)) OutlinedButton(enabled = actions.canChange && !row.busy, onClick = {
+                actions.load(Command.Automation(Step.DecideWebsite(position.toUInt(), host, allow)))
+            }) {
+                Text(stringResource(
+                    if (allow) R.string.uia_automation_domain_allow else R.string.uia_automation_domain_refuse, host,
+                ))
+            }
+        }
     }
     if (page.more) TextButton(onClick = { actions.load(Command.Next) }) {
         Text(stringResource(R.string.uia_notes_next_page))
@@ -909,6 +920,7 @@ private fun AutomationChange.zone(): String = when (this) {
     is AutomationChange.CreateResearch -> timing.zone()
     is AutomationChange.Edit -> (timing ?: row.timing).zone()
     is AutomationChange.Resume -> row.timing.zone()
+    is AutomationChange.DecideWebsite -> row.timing.zone()
 }
 
 /** The search term that applies after this change. */
@@ -917,6 +929,7 @@ private fun AutomationChange.searchTerm(): String? = when (this) {
     is AutomationChange.CreateResearch -> term
     is AutomationChange.Edit -> term ?: row.term
     is AutomationChange.Resume -> row.term
+    is AutomationChange.DecideWebsite -> null
 }
 
 @Composable
@@ -953,6 +966,10 @@ private fun changeText(change: AutomationChange): String {
             )
             lines += timingText(change.row.timing, change.expiresAt)
         }
+        is AutomationChange.DecideWebsite -> lines += stringResource(
+            if (change.allow) R.string.uia_automation_website_allow_confirm else R.string.uia_automation_website_refuse_confirm,
+            change.host, change.row.id,
+        )
     }
     return lines.joinToString("\n")
 }
@@ -964,7 +981,7 @@ private fun AutomationReview(page: AutomationPage.Review, actions: OwnerActions)
     val message = page.message
     val research = page.research
     val parts = mutableListOf(changeText(change))
-    parts += stringResource(R.string.uia_automation_next_runs) + "\n" +
+    if (page.next.isNotEmpty()) parts += stringResource(R.string.uia_automation_next_runs) + "\n" +
         page.next.joinToString("\n") { exactScheduleTime(it, zone) }
     if (message != null) parts += stringResource(R.string.schedule_message) + "\n" + message
     if (research != null) {

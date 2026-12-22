@@ -53,7 +53,7 @@ impl Visit {
         approval: Option<(String, Timestamp)>,
     ) -> Result<(Call, Option<String>)> {
         // `writable` covers only the private facts of this device. The host
-        // decides about shared memory and rights from its own enrollment.
+        // decides about shared memory, rights and settings from its own enrollment.
         let sharing = matches!(
             change,
             Change::ShareCreate { .. } | Change::ShareGrant { .. } | Change::ShareWithdraw { .. }
@@ -62,7 +62,8 @@ impl Visit {
             change,
             Change::GrantRight { .. } | Change::WithdrawRight { .. }
         );
-        let permitted = if sharing || rights {
+        let settings = matches!(change, Change::ConfigureSpace { .. });
+        let permitted = if sharing || rights || settings {
             self.shared
         } else {
             self.writable
@@ -95,11 +96,14 @@ impl Visit {
             | Change::ShareGrant { .. }
             | Change::ShareWithdraw { .. }
             | Change::GrantRight { .. }
-            | Change::WithdrawRight { .. } => {
+            | Change::WithdrawRight { .. }
+            | Change::ConfigureSpace { .. } => {
                 let (action, summary) = if sharing {
                     self.share_change(change)?
                 } else if rights {
                     self.right_change(change)?
+                } else if settings {
+                    self.settings_change(change)?
                 } else {
                     self.memory_change(change)?
                 };
@@ -121,7 +125,8 @@ impl Visit {
             Change::CreateReminder { .. }
             | Change::CreateResearch { .. }
             | Change::EditAutomation { .. }
-            | Change::ResumeAutomation { .. } => self.automation_action(change, grant, approval)?,
+            | Change::ResumeAutomation { .. }
+            | Change::DecideWebsite { .. } => self.automation_action(change, grant, approval)?,
             Change::WatchInbox { .. }
             | Change::QuietHours { .. }
             | Change::WithdrawContact { .. }

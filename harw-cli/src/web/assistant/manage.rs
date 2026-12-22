@@ -4,6 +4,7 @@
 mod changes;
 mod projection;
 mod recurring;
+mod settings;
 mod watch;
 pub(super) use watch::InboxWatch;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use harw_protocol::uia::{
     AssistantMemoryGrantRight as DeviceRight, AssistantMemoryGrantRow as RightRow,
     AssistantMemoryHeldRight as HeldRight, AssistantMemoryReply as Remembered,
     AssistantMemoryResult as Facts, AssistantMemoryRight as Right, AssistantMemoryRow as Fact,
+    AssistantMemorySettingsAction as Settings, AssistantMemorySettingsRow as SettingsRow,
     AssistantMemorySource as Source, AssistantOutreachAction as Reach,
     AssistantOutreachChange as Restrict, AssistantOutreachContact as Contact,
     AssistantOutreachReply as Reached, AssistantOutreachResult as Options,
@@ -75,6 +77,8 @@ struct Visit {
     rights_at: Option<Timestamp>,
     /// Approval of the exact right and proof the host proposed, kept alike.
     right_offer: Option<Memory>,
+    /// The exact settings and proof the host previewed, kept alike.
+    settings_offer: Option<Memory>,
     write_space: Option<String>,
     next: Option<(String, Read)>,
     preview: Option<Proposal>,
@@ -101,12 +105,18 @@ enum Target {
     Record(Fact),
     Goal(EditTarget),
     Task(EditTarget),
-    Schedule { row: Row, busy: bool },
+    Schedule {
+        row: Row,
+        busy: bool,
+    },
     Automation(AssistantAutomationRow),
     Contact(Contact),
     Space(String),
     Recipient(Recipient),
-    Share { space: String, row: Share },
+    Share {
+        space: String,
+        row: Share,
+    },
     /// One space or record of the rights page without its held rights.
     Right(RightRow),
     Held {
@@ -116,6 +126,8 @@ enum Target {
     },
     /// Another device of the owner.
     Device(DeviceId),
+    /// One space of the settings page.
+    Settings(SettingsRow),
 }
 
 struct EditTarget {
@@ -143,6 +155,7 @@ enum Read {
     Shared,
     SharedSpace(String),
     Rights(u16),
+    Settings,
 }
 
 enum Call {
@@ -259,6 +272,8 @@ impl Session {
                                 action: Shared::Preview { .. }
                             } | Memory::Rights {
                                 action: Rights::Propose { .. }
+                            } | Memory::Settings {
+                                action: Settings::Preview { .. }
                             }
                         )
                 ) {
@@ -305,6 +320,7 @@ impl Session {
                         | Read::Shared
                         | Read::SharedSpace(_)
                         | Read::Rights(_)
+                        | Read::Settings
                 );
                 let call = match &selection {
                     Read::Learn => Call::Learn(Learn::List),
@@ -335,6 +351,9 @@ impl Session {
                     }),
                     Read::Rights(offset) => Call::Memory(Memory::Rights {
                         action: Rights::List { offset: *offset },
+                    }),
+                    Read::Settings => Call::Memory(Memory::Settings {
+                        action: Settings::List,
                     }),
                 };
                 requested = Some(selection);
@@ -494,6 +513,7 @@ impl Session {
                 Answer::Memory(reply, _) => {
                     let (effect, summary) = match reply.result {
                         result @ Facts::Rights { .. } => visit.right_effect(result)?,
+                        result @ Facts::Settings { .. } => visit.settings_effect(result)?,
                         result => visit.share_effect(result)?,
                     };
                     // Fingerprint and device confirmation cover the exact
@@ -771,7 +791,7 @@ impl Visit {
             self.share,
             note,
             change,
-            (&self.offer, &self.right_offer),
+            (&self.offer, &self.right_offer, &self.settings_offer),
         ))
     }
 
@@ -794,6 +814,7 @@ impl Visit {
             offer: None,
             rights_at: None,
             right_offer: None,
+            settings_offer: None,
             write_space: None,
             next: None,
             preview: None,
@@ -815,14 +836,17 @@ impl Visit {
                 }
                 _ => Err(Failure::Page),
             },
-            // All three continue a visit whose connection knows them.
+            // All four continue a visit whose connection knows them.
             Op::Shared {} if self.shared => Ok(Read::Shared),
             Op::Rights {} if self.shared => Ok(Read::Rights(0)),
+            Op::SpaceSettings {} if self.shared => Ok(Read::Settings),
             Op::SharedSpace { handle } if self.shared => match self.target(&handle)? {
                 Target::Space(space) => Ok(Read::SharedSpace(space.clone())),
                 _ => Err(Failure::Page),
             },
-            Op::Shared {} | Op::SharedSpace { .. } | Op::Rights {} => Err(Failure::Page),
+            Op::Shared {} | Op::SharedSpace { .. } | Op::Rights {} | Op::SpaceSettings {} => {
+                Err(Failure::Page)
+            }
             Op::More { cursor } => self
                 .next
                 .take()

@@ -137,7 +137,7 @@ pub(super) async fn execute(
     if domain == Domain::Memory
         && matches!(
             params.pointer("/action/kind").and_then(Value::as_str),
-            Some("shared" | "profile" | "rights")
+            Some("shared" | "profile" | "rights" | "settings")
         )
         && !carrier
             .features

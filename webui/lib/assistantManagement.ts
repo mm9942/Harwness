@@ -12,6 +12,11 @@ export type Right = keyof typeof rights;
 /** Rights of a device. Only writing covers a whole space. */
 export const deviceRights = { ...rights, write: "Schreiben" };
 export type DeviceRight = keyof typeof deviceRights;
+/** How new entries reach a private memory. */
+export const learningModes = {
+  off: "Lernt nichts", manual: "Vorschläge warten auf dich", approved_automatic: "Übernimmt Vorschläge ohne Nachfrage",
+};
+export type LearningMode = keyof typeof learningModes;
 export type Change =
   | Control
   | { kind: "learn"; proposal: string; accept: boolean }
@@ -25,10 +30,11 @@ export type Change =
   | { kind: "share_grant"; space: string; recipient: string; right: SharedRight; purpose: SharedPurpose; days: number | null }
   | { kind: "share_withdraw"; handle: string }
   | { kind: "grant_right"; handle: string; right: DeviceRight; device: string | null; days: number | null }
-  | { kind: "withdraw_right"; handle: string };
+  | { kind: "withdraw_right"; handle: string }
+  | { kind: "configure_space"; handle: string; learning: LearningMode; retain_days: number | null; review_days: number | null };
 
 export type ManagementCommand =
-  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "rights" | "automation" }
+  | { op: "learning" | "memory" | "planning" | "outreach" | "shared" | "rights" | "space_settings" | "automation" }
   | { op: "scheduling"; note: string | null }
   | { op: "search"; query: string }
   | { op: "fact"; handle: string }
@@ -56,7 +62,7 @@ export const taskStates = {
 };
 
 type Review = { handle: string; change: Change; device: boolean; fingerprint: string; message?: string;
-  details?: AutomationDetails; effect?: SharedEffect | RightEffect };
+  details?: AutomationDetails; effect?: Effect };
 type Lease = { valid_ms: number; writable: boolean; review?: Review };
 type Access = { view: boolean; save: boolean; forget: boolean; select: boolean; revoke: boolean; share?: boolean };
 export type SharedRight = "read" | "write";
@@ -80,6 +86,12 @@ export type RightRow = RightTarget & {
 /** Exact right as the host proposed it. A device other than this one gets
  * nothing before the confirmation on the host. */
 export type RightEffect = RightTarget & RightTerms & { device: string | null; shared: boolean; replaces: string | null };
+type SpaceRules = { space: string; learning: LearningMode; retain_days: number | null; review_days: number | null; revision: string };
+/** `review_due` counts every due entry, `review` names only some readable ones. */
+export type SpaceSettingsRow = SpaceRules & { handle: string; shared: boolean; review_due: number; review: string[] };
+/** Exact settings and the number of entries they remove at once, from the host. */
+export type SettingsEffect = SpaceRules & { removes: number };
+type Effect = SharedEffect | RightEffect | SettingsEffect;
 type SharedCounts = { space: string; records: number; readers: number; writers: number };
 export type Proposal = {
   handle: string; field: keyof typeof fields; scope: keyof typeof scopes; value: keyof typeof values;
@@ -115,7 +127,10 @@ export type MemoryRights = Lease & {
   status: "rights"; can_grant: boolean; can_revoke: boolean; rows: RightRow[]; devices: { handle: string; device: string }[];
   proposals: (RightTarget & { right: DeviceRight; device: string; expires_at: string | null; valid_until: string })[]; more: string | null;
 };
-export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
+export type MemorySettings = Lease & {
+  status: "space_settings"; can_change: boolean; can_shorten: boolean; rows: SpaceSettingsRow[];
+};
+export type Current = Memory | Facts | OpenFact | SharedMemory | SharedDetail | MemoryRights | MemorySettings | Planning | Learning | (Lease & (Scheduling | Outreach | Automation));
 export type Management = Current | {
   status: "applied" | "unchanged" | "rejected" | "protected" | "conflict" | "expired" | "unavailable" | "uncertain";
   revision?: string | null; replay?: boolean; scheduled?: Schedule; automation?: AutomationEntry;
@@ -269,19 +284,44 @@ function rightRow(row: RightRow, grants: boolean) {
         && !row.held.some(held => held.right === right && held.state === "active")))
     && (grants || lists.every(list => !list.length));
 }
+export const maxSpaceDays = 3650;
+/** Null is an explicit choice: keep every entry, or never remind. */
+export function spaceDays(value: unknown) {
+  return value === null || typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= maxSpaceDays;
+}
+function total(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 4_294_967_295;
+}
+function spaceRules(row: SpaceRules) {
+  return memoryKey(row.space) && label(learningModes, row.learning) && spaceDays(row.retain_days) && spaceDays(row.review_days)
+    && revision(row.revision, true);
+}
+function settingsRow(row: SpaceSettingsRow) {
+  return spaceRules(row) && flags(row.shared) && total(row.review_due)
+    && (row.review_due === 0 || row.review_days !== null)
+    && (row.revision !== "0" || row.learning === "off" && row.retain_days === null && row.review_days === null)
+    && Array.isArray(row.review) && row.review.length <= 16 && row.review.length <= row.review_due
+    && row.review.every(memoryKey) && new Set(row.review).size === row.review.length;
+}
+/** Whether entries could end earlier than now, which needs the right to delete. */
+export function endsEarlier(row: Pick<SpaceSettingsRow, "retain_days">, days: number | null) {
+  return days !== null && (row.retain_days === null || days < row.retain_days);
+}
 // Only a page whose connection acknowledged shared memory leads to it.
 function sharing(page?: Management) {
   if (!page || !("valid_ms" in page) || page.review) return false;
-  return page.status === "shared" || page.status === "shared_space" || page.status === "rights" || "access" in page && page.access.share === true;
+  return page.status === "shared" || page.status === "shared_space" || page.status === "rights"
+    || page.status === "space_settings" || "access" in page && page.access.share === true;
 }
 function sharedChange(change: Change) {
   return change.kind === "share_create" || change.kind === "share_grant" || change.kind === "share_withdraw"
-    || change.kind === "grant_right" || change.kind === "withdraw_right";
+    || change.kind === "grant_right" || change.kind === "withdraw_right" || change.kind === "configure_space";
 }
 // The confirmation shows what the host returned. It must be complete and
 // must name the chosen rows. No other change carries an effect.
-function matchesEffect(effect: SharedEffect | RightEffect | undefined, page: Current, change: Change) {
+function matchesEffect(effect: Effect | undefined, page: Current, change: Change) {
   if (change.kind === "grant_right") return matchesRight(effect, page, change);
+  if (change.kind === "configure_space") return matchesSettings(effect, page, change);
   if (change.kind !== "share_grant") return effect === undefined;
   return !!effect && "records" in effect && page.status === "shared" && memoryKey(effect.space)
     && page.spaces.find(row => row.handle === change.space)?.space === effect.space
@@ -292,15 +332,25 @@ function matchesEffect(effect: SharedEffect | RightEffect | undefined, page: Cur
 }
 
 function matchesRight(
-  effect: SharedEffect | RightEffect | undefined, page: Current, change: Extract<Change, { kind: "grant_right" }>,
+  effect: Effect | undefined, page: Current, change: Extract<Change, { kind: "grant_right" }>,
 ) {
-  if (!effect || "records" in effect || page.status !== "rights") return false;
+  if (!effect || "records" in effect || "removes" in effect || page.status !== "rights") return false;
   const row = page.rows.find(item => item.handle === change.handle);
   const device = change.device === null ? null : page.devices.find(item => item.handle === change.device)?.device;
   return !!row && row.space === effect.space && row.fact === effect.fact && effect.right === change.right
     && effect.device === device && flags(effect.shared) && processor(effect, discloses(effect.right))
     && (effect.expires_at === null ? change.days === null : date(effect.expires_at))
     && (effect.replaces === null || revision(effect.replaces));
+}
+
+function matchesSettings(
+  effect: Effect | undefined, page: Current, change: Extract<Change, { kind: "configure_space" }>,
+) {
+  if (!effect || !("removes" in effect) || page.status !== "space_settings") return false;
+  const row = page.rows.find(item => item.handle === change.handle);
+  return !!row && row.space === effect.space && row.revision === effect.revision && spaceRules(effect)
+    && effect.learning === change.learning && effect.retain_days === change.retain_days
+    && effect.review_days === change.review_days && total(effect.removes);
 }
 
 export function deviceRequired(action: Change) {
@@ -371,13 +421,20 @@ function allowed(page: Current, change: Change) {
     }
     case "withdraw_right":
       return page.status === "rights" && page.can_revoke && page.rows.some(row => row.held.some(held => held.handle === change.handle));
+    case "configure_space": {
+      if (page.status !== "space_settings" || !page.can_change) return false;
+      const row = page.rows.find(item => item.handle === change.handle);
+      return !!row && label(learningModes, change.learning) && spaceDays(change.retain_days) && spaceDays(change.review_days)
+        && (row.learning !== change.learning || row.retain_days !== change.retain_days || row.review_days !== change.review_days)
+        && (page.can_shorten || !endsEarlier(row, change.retain_days));
+    }
     default: return false;
   }
 }
 
 export function readManagement(data: unknown, command: ManagementCommand, previous?: Management, note?: ReminderSource): Management {
   const view = data as Management | { status: "review"; valid_ms: number; review: string; device: boolean; fingerprint: string; message?: string;
-    details?: AutomationDetails; effect?: SharedEffect | RightEffect };
+    details?: AutomationDetails; effect?: Effect };
   if (command.op === "apply" && (!previous || !("valid_ms" in previous)
     || !previous.review || previous.review.handle !== command.review
     || JSON.stringify(previous.review.change) !== JSON.stringify(command.change))) throw Error();
@@ -498,6 +555,11 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         || view.proposals.some(row => !rightTarget(row, row.right) || !safeText(row.device, 256) || !date(row.valid_until)
           || row.expires_at !== null && !date(row.expires_at))
         || !view.can_grant && (view.devices.length > 0 || view.proposals.length > 0)) throw Error();
+      break;
+    case "space_settings":
+      if (command.op !== "space_settings" || !sharing(previous) || !flags(view.can_change, view.can_shorten)
+        || !bounded(view.rows, 32) || view.rows.some(row => !settingsRow(row))
+        || new Set(view.rows.map(row => row.space)).size !== view.rows.length) throw Error();
       break;
     case "planning": {
       const { goal, plan, tasks, offset } = view;

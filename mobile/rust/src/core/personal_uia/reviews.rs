@@ -153,6 +153,19 @@ pub enum MobilePersonalUiaOwnerCommand {
         index: u32,
         right: MobileMemoryGrantRight,
     },
+    /// Learning, retention and review of the private spaces. Reads only.
+    MemorySettings,
+    /// What new settings would remove. The position is that of the shown list.
+    PreviewMemorySettings {
+        space: u32,
+        learning: MobileMemoryLearning,
+        /// None keeps every entry until the owner deletes it.
+        retain_days: Option<u16>,
+        /// None never reminds.
+        review_days: Option<u16>,
+    },
+    /// Stores exactly the shown preview.
+    ConfirmMemorySettings,
 }
 
 /// Never more than the device's selection allows. Positions are those of
@@ -296,6 +309,7 @@ pub enum MobileAutomationKind {
     Briefing,
     Reflect,
     GoalRevisit,
+    Survey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -336,6 +350,9 @@ pub struct MobileAutomationRow {
     pub busy: bool,
     pub can_edit: bool,
     pub can_resume: bool,
+    /// Websites that a topic research may only read after an answer.
+    #[uniffi(default = [])]
+    pub pending_websites: Vec<String>,
 }
 
 /// Exact network use that the owner approves with a research change.
@@ -386,6 +403,12 @@ pub enum MobileAutomationStep {
         index: u32,
         expires_at: Option<String>,
     },
+    /// Allow or refuse one website of `pending_websites`.
+    DecideWebsite {
+        index: u32,
+        host: String,
+        allow: bool,
+    },
     Confirm,
 }
 
@@ -415,6 +438,11 @@ pub enum MobileAutomationChange {
     Resume {
         row: Box<MobileAutomationRow>,
         expires_at: Option<String>,
+    },
+    DecideWebsite {
+        row: Box<MobileAutomationRow>,
+        host: String,
+        allow: bool,
     },
 }
 
@@ -516,6 +544,34 @@ pub struct MobileMemoryAccess {
     /// This exact connection acknowledged memory shared between assistants.
     #[uniffi(default = false)]
     pub share: bool,
+    /// This device can see and change the settings of the private spaces.
+    #[uniffi(default = false)]
+    pub settings: bool,
+}
+
+/// How new entries reach a private space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryLearning {
+    Off,
+    /// Proposals wait for the owner.
+    Manual,
+    /// Proposals are kept without asking again.
+    ApprovedAutomatic,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileMemorySettingsRow {
+    pub space: String,
+    pub shared: bool,
+    pub learning: MobileMemoryLearning,
+    pub retain_days: Option<u16>,
+    pub review_days: Option<u16>,
+    /// 0 as long as the owner never set anything here.
+    pub revision: u64,
+    /// All entries due for review, also those this device may not read.
+    pub review_due: u32,
+    /// Some of them by name.
+    pub review: Vec<String>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -897,6 +953,20 @@ pub enum MobilePersonalUiaOwnerResult {
         /// Revision of the right that this one would replace.
         replaces: Option<u64>,
     },
+    MemorySettings {
+        access: MobileMemoryAccess,
+        rows: Vec<MobileMemorySettingsRow>,
+    },
+    MemorySettingsPreview {
+        space: String,
+        learning: MobileMemoryLearning,
+        retain_days: Option<u16>,
+        review_days: Option<u16>,
+        /// Current revision that the change replaces.
+        revision: u64,
+        /// Entries removed at once, with everything derived from them.
+        removes: u32,
+    },
     Applied {
         revision: u64,
         replay: bool,
@@ -925,8 +995,8 @@ pub struct MobilePersonalUiaOwnerPage {
     pub review: Option<Arc<MobilePersonalUiaOwnerReview>>,
 }
 
-/// The host can still refuse the answer after it stored a memory profile or
-/// a right, so such a refusal leaves the outcome open. A choice that this
+/// The host can still refuse the answer after it stored a memory profile, a
+/// right or settings, so such a refusal leaves the outcome open. A choice that this
 /// device refused itself reads the same: the owner loads the page again
 /// either way.
 #[cfg(feature = "onion")]
@@ -951,6 +1021,7 @@ impl MobilePersonalUiaVisit {
                 MobilePersonalUiaOwnerCommand::SelectMemoryProfile { .. }
                     | MobilePersonalUiaOwnerCommand::ConfirmMemoryGrant { .. }
                     | MobilePersonalUiaOwnerCommand::WithdrawMemoryGrant { .. }
+                    | MobilePersonalUiaOwnerCommand::ConfirmMemorySettings
             );
             match self.review_owner_request(command, reviewed).await {
                 Ok(page) => return page,

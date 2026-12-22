@@ -30,6 +30,9 @@ pub enum ManagementCommand {
     },
     /// Rights on private memory. It continues a memory visit like `Shared`.
     Rights {},
+    /// Learning, retention and review of private spaces. It continues a
+    /// memory visit like `Shared`.
+    SpaceSettings {},
     More {
         cursor: String,
     },
@@ -66,6 +69,15 @@ pub enum GrantRight {
     Inference,
     Outreach,
     Write,
+}
+
+/// How new records reach a private space.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLearning {
+    Off,
+    Manual,
+    ApprovedAutomatic,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -141,6 +153,12 @@ pub enum ManagedChange {
         handle: String,
         expires_at: Option<String>,
     },
+    /// One website that the shown topic research waits for.
+    DecideWebsite {
+        handle: String,
+        host: String,
+        allow: bool,
+    },
     WatchInbox {
         enabled: bool,
     },
@@ -199,6 +217,17 @@ pub enum ManagedChange {
     WithdrawRight {
         /// One held right of that page.
         handle: String,
+    },
+    ConfigureSpace {
+        /// Row of the settings page.
+        handle: String,
+        learning: MemoryLearning,
+        /// Null keeps every record. A missing field must never mean that.
+        #[serde(deserialize_with = "Option::deserialize")]
+        retain_days: Option<u16>,
+        /// Null never reminds.
+        #[serde(deserialize_with = "Option::deserialize")]
+        review_days: Option<u16>,
     },
 }
 
@@ -378,6 +407,34 @@ mod tests {
         }
         assert!(
             serde_json::from_value::<ManagementCommand>(json!({"op":"rights"}))
+                .is_ok_and(|op| !op.needs_device())
+        );
+    }
+
+    #[test]
+    fn settings_need_the_device_and_name_every_value() {
+        let parse = |change: serde_json::Value| {
+            serde_json::from_value::<ManagementCommand>(
+                json!({"op":"apply", "review":"once", "change":change}),
+            )
+        };
+        let change = json!({"kind":"configure_space","handle":"known",
+            "learning":"approved_automatic","retain_days":null,"review_days":30});
+        assert!(parse(change.clone()).is_ok_and(|op| op.needs_device()));
+        for missing in ["handle", "learning", "retain_days", "review_days"] {
+            let mut open = change.clone();
+            if let Some(fields) = open.as_object_mut() {
+                fields.remove(missing);
+            }
+            assert!(parse(open).is_err());
+        }
+        for extra in ["space", "expected", "revision", "removes", "proof"] {
+            let mut foreign = change.clone();
+            foreign[extra] = json!("foreign");
+            assert!(parse(foreign).is_err());
+        }
+        assert!(
+            serde_json::from_value::<ManagementCommand>(json!({"op":"space_settings"}))
                 .is_ok_and(|op| !op.needs_device())
         );
     }

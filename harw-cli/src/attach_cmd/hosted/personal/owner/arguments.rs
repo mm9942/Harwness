@@ -3,8 +3,9 @@
 use clap::{Args, Subcommand, ValueEnum};
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantMemoryGrantAction as Rights, AssistantMemoryGrantOffer,
-    AssistantMemoryGrantRight, AssistantMemoryNarrowing, AssistantMemoryPreset,
-    AssistantMemoryProfileAction, AssistantSharedMemoryAction as Shared,
+    AssistantMemoryGrantRight, AssistantMemoryLearning, AssistantMemoryNarrowing,
+    AssistantMemoryPreset, AssistantMemoryProfileAction, AssistantMemorySettingsAction as Settings,
+    AssistantMemorySpaceSettings, AssistantSharedMemoryAction as Shared,
     AssistantSharedMemoryPurpose, AssistantSharedMemoryRight,
 };
 use harw_types::{ContentDigest, DeviceId};
@@ -99,6 +100,8 @@ enum MemoryAction {
     Profile(MemoryProfile),
     /// Rechte dieses Geräts auf Speicher prüfen, erteilen und entziehen.
     Rights(MemoryRights),
+    /// Lernen, Aufbewahrung und Prüferinnerung je Speicher prüfen und ändern.
+    Settings(MemorySettings),
 }
 
 #[derive(Debug, Args)]
@@ -268,6 +271,112 @@ impl From<RightsAction> for Rights {
                 fact,
                 right: right.into(),
                 expected: revision,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct MemorySettings {
+    /// Freigabewert aus der aktuellen Übersicht. Nur „list“ kommt ohne ihn aus.
+    #[arg(long, global = true)]
+    review: Option<String>,
+    /// Bestätigt genau die zuvor geprüfte Änderung.
+    #[arg(long, global = true)]
+    confirm: Option<String>,
+    #[command(subcommand)]
+    action: SettingsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsAction {
+    /// Einstellungen je Speicher und Einträge, die du prüfen wolltest.
+    List,
+    /// Zählen, was eine Änderung entfernt, ohne sie auszuführen.
+    Preview(SettingTerms),
+    /// Genau die geprüften Einstellungen übernehmen.
+    Apply {
+        #[command(flatten)]
+        terms: SettingTerms,
+        /// Prüfwert aus „preview“ mit denselben Angaben.
+        #[arg(long)]
+        proof: ContentDigest,
+    },
+}
+
+// Flattened into two commands, so it has no help text of its own.
+#[derive(Debug, Args)]
+struct SettingTerms {
+    #[arg(long)]
+    space: String,
+    /// Aktuelle Revision der Einstellungen, 0 solange nichts eingestellt ist.
+    #[arg(long)]
+    revision: u64,
+    #[arg(long, value_enum)]
+    learning: SpaceLearning,
+    /// Tage nach der letzten Änderung, dann wird der Eintrag entfernt.
+    #[arg(long, value_name = "N|none", value_parser = day_limit)]
+    retain_days: Days,
+    /// Tage nach der letzten Änderung, dann erscheint der Eintrag zur Prüfung.
+    #[arg(long, value_name = "N|none", value_parser = day_limit)]
+    review_days: Days,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Days(Option<u16>);
+
+/// The host and the protocol check the range.
+fn day_limit(value: &str) -> Result<Days, String> {
+    if value == "none" {
+        return Ok(Days(None));
+    }
+    value
+        .parse()
+        .map(|days| Days(Some(days)))
+        .map_err(|_| "Gib eine ganze Zahl oder none an.".into())
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SpaceLearning {
+    Off,
+    Manual,
+    ApprovedAutomatic,
+}
+
+impl From<SpaceLearning> for AssistantMemoryLearning {
+    fn from(learning: SpaceLearning) -> Self {
+        match learning {
+            SpaceLearning::Off => Self::Off,
+            SpaceLearning::Manual => Self::Manual,
+            SpaceLearning::ApprovedAutomatic => Self::ApprovedAutomatic,
+        }
+    }
+}
+
+impl SettingTerms {
+    fn settings(&self) -> AssistantMemorySpaceSettings {
+        AssistantMemorySpaceSettings {
+            learning: self.learning.into(),
+            retain_days: self.retain_days.0,
+            review_days: self.review_days.0,
+        }
+    }
+}
+
+impl From<SettingsAction> for Settings {
+    fn from(action: SettingsAction) -> Self {
+        match action {
+            SettingsAction::List => Self::List,
+            SettingsAction::Preview(terms) => Self::Preview {
+                settings: terms.settings(),
+                expected: terms.revision,
+                space: terms.space,
+            },
+            SettingsAction::Apply { terms, proof } => Self::Configure {
+                settings: terms.settings(),
+                expected: terms.revision,
+                space: terms.space,
+                proof,
             },
         }
     }
@@ -507,6 +616,19 @@ impl Memory {
             }) => {
                 return Ok((
                     Fact::Rights {
+                        action: action.into(),
+                    },
+                    review,
+                    confirm,
+                ));
+            }
+            MemoryAction::Settings(MemorySettings {
+                review,
+                confirm,
+                action,
+            }) => {
+                return Ok((
+                    Fact::Settings {
                         action: action.into(),
                     },
                     review,
@@ -792,6 +914,60 @@ mod tests {
                 }
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_name_every_value_and_a_change_needs_its_proof() -> Result<(), String> {
+        let (action, review, confirm) = parse("settings list")?;
+        assert!(
+            action
+                == Fact::Settings {
+                    action: Settings::List
+                }
+        );
+        assert!(review.is_none() && confirm.is_none());
+        let terms = "--space house --revision 2 --learning approved-automatic \
+                     --retain-days 30 --review-days none";
+        let settings = AssistantMemorySpaceSettings {
+            learning: AssistantMemoryLearning::ApprovedAutomatic,
+            retain_days: Some(30),
+            review_days: None,
+        };
+        let (action, review, _) = parse(&format!("settings preview {terms} --review token"))?;
+        assert!(
+            action
+                == Fact::Settings {
+                    action: Settings::Preview {
+                        space: "house".into(),
+                        expected: 2,
+                        settings,
+                    }
+                }
+        );
+        assert_eq!(review.as_deref(), Some("token"));
+        assert!(parse(&format!("settings apply {terms}")).is_err());
+        let proof = ContentDigest::of(b"preview");
+        let (action, _, confirm) = parse(&format!(
+            "settings apply {terms} --proof {proof} --review token --confirm sum"
+        ))?;
+        assert!(
+            action
+                == Fact::Settings {
+                    action: Settings::Configure {
+                        space: "house".into(),
+                        expected: 2,
+                        settings,
+                        proof,
+                    }
+                }
+        );
+        assert_eq!(confirm.as_deref(), Some("sum"));
+        // A value that is left out must never mean none.
+        assert!(
+            parse("settings preview --space house --revision 2 --learning off --retain-days 30")
+                .is_err()
+        );
         Ok(())
     }
 }

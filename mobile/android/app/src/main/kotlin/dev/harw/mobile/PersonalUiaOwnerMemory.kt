@@ -25,17 +25,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileMemoryAccess
 import uniffi.harw_mobile_ffi.MobileMemoryGrantRight as GrantRight
 import uniffi.harw_mobile_ffi.MobileMemoryGrantRow
 import uniffi.harw_mobile_ffi.MobileMemoryGrantState as GrantState
 import uniffi.harw_mobile_ffi.MobileMemoryHeldRight
+import uniffi.harw_mobile_ffi.MobileMemoryLearning as Learning
 import uniffi.harw_mobile_ffi.MobileMemoryPick
 import uniffi.harw_mobile_ffi.MobileMemoryPickStatus
 import uniffi.harw_mobile_ffi.MobileMemoryPicks
 import uniffi.harw_mobile_ffi.MobileMemoryRight as Right
 import uniffi.harw_mobile_ffi.MobileMemoryRow
+import uniffi.harw_mobile_ffi.MobileMemorySettingsRow
 import uniffi.harw_mobile_ffi.MobileMemorySource
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
@@ -66,7 +69,8 @@ private const val MaxMemoryPicks = 8
 internal fun Command.changesMemory(): Boolean = when (this) {
     is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
-    is Command.SelectMemoryProfile, is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant -> true
+    is Command.SelectMemoryProfile, is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant,
+    Command.ConfirmMemorySettings -> true
     else -> false
 }
 
@@ -252,6 +256,9 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.MemoryGrants)
     }) { Text(stringResource(R.string.uia_memory_grant_title)) }
+    if (result.access.settings) OutlinedButton(enabled = !changed, onClick = {
+        actions.load(Command.MemorySettings)
+    }) { Text(stringResource(R.string.uia_memory_settings_title)) }
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.MemoryProfile)
     }) { Text(stringResource(R.string.uia_memory_profile_title)) }
@@ -887,4 +894,129 @@ internal fun MemoryGrantPreview(result: Outcome.MemoryGrantPreview, actions: Own
         actions.review(Command.ConfirmMemoryGrant(agreed), summary)
     }) { Text(stringResource(R.string.owner_review)) }
     TextButton(onClick = { actions.load(Command.MemoryGrants) }) { Text(stringResource(R.string.common_back)) }
+}
+
+/** Highest number of days. Rust and the host check it again. */
+private const val MaxMemoryDays = 3650
+
+/** An empty field is the choice without an end. Everything but whole days is no choice. */
+internal fun validMemoryDays(text: String): Boolean =
+    text.isEmpty() || (text.length <= 4 && text.all { it in '0'..'9' } && text.toInt() in 1..MaxMemoryDays)
+
+internal fun memoryDays(text: String): UShort? = if (text.isEmpty()) null else text.toUShortOrNull()
+
+/** Entries could end earlier than now, which needs the right to delete. */
+internal fun endsEarlier(current: UShort?, next: UShort?): Boolean =
+    next != null && (current == null || next < current)
+
+private fun spaceLearningLabel(learning: Learning) = when (learning) {
+    Learning.OFF -> R.string.uia_memory_settings_learning_off
+    Learning.MANUAL -> R.string.uia_memory_settings_learning_manual
+    Learning.APPROVED_AUTOMATIC -> R.string.uia_memory_settings_learning_automatic
+}
+
+@Composable
+private fun spaceTerms(learning: Learning, retainDays: UShort?, reviewDays: UShort?): List<String> = listOf(
+    stringResource(spaceLearningLabel(learning)),
+    if (retainDays == null) stringResource(R.string.uia_memory_settings_kept)
+    else stringResource(R.string.uia_memory_settings_retain, retainDays.toString()),
+    if (reviewDays == null) stringResource(R.string.uia_memory_settings_no_reminder)
+    else stringResource(R.string.uia_memory_settings_reminder, reviewDays.toString()),
+)
+
+@Composable
+private fun DaysField(value: String, label: String, hint: String, enabled: Boolean, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value, onValueChange = onChange, modifier = Modifier.fillMaxWidth(), singleLine = true,
+        enabled = enabled, label = { Text(label) }, isError = !validMemoryDays(value),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Number),
+    )
+    Text(hint, style = MaterialTheme.typography.bodySmall)
+}
+
+/** Starts with the current settings. Nothing changes before the host's preview is confirmed. */
+@Composable
+private fun SettingsEditor(
+    row: MobileMemorySettingsRow, index: UInt, mayForget: Boolean, actions: OwnerActions, back: () -> Unit,
+) {
+    var learning by remember { mutableStateOf(row.learning) }
+    var retain by remember { mutableStateOf(row.retainDays?.toString().orEmpty()) }
+    var review by remember { mutableStateOf(row.reviewDays?.toString().orEmpty()) }
+    Text(row.space, style = MaterialTheme.typography.titleSmall)
+    Learning.entries.forEach { item ->
+        SharedChoice(stringResource(spaceLearningLabel(item)), learning == item, actions.canChange) {
+            learning = item
+            actions.changed(true)
+        }
+    }
+    HorizontalDivider()
+    DaysField(
+        retain, stringResource(R.string.uia_memory_settings_retain_label),
+        stringResource(R.string.uia_memory_settings_retain_hint), actions.canChange,
+    ) {
+        retain = it
+        actions.changed(true)
+    }
+    DaysField(
+        review, stringResource(R.string.uia_memory_settings_review_label),
+        stringResource(R.string.uia_memory_settings_review_hint), actions.canChange,
+    ) {
+        review = it
+        actions.changed(true)
+    }
+    val valid = validMemoryDays(retain) && validMemoryDays(review)
+    if (!valid) Text(stringResource(R.string.uia_memory_settings_days_rule, MaxMemoryDays.toString()))
+    val denied = valid && !mayForget && endsEarlier(row.retainDays, memoryDays(retain))
+    if (denied) Text(stringResource(R.string.uia_memory_settings_needs_forget))
+    val changed = valid && (learning != row.learning || memoryDays(retain) != row.retainDays ||
+        memoryDays(review) != row.reviewDays)
+    OutlinedButton(enabled = actions.canChange && changed && !denied, onClick = {
+        actions.load(Command.PreviewMemorySettings(index, learning, memoryDays(retain), memoryDays(review)))
+    }) { Text(stringResource(R.string.owner_preview)) }
+    TextButton(onClick = back) { Text(stringResource(R.string.uia_notes_discard)) }
+}
+
+@Composable
+internal fun MemorySettingsView(result: Outcome.MemorySettings, actions: OwnerActions) {
+    var editing by remember { mutableStateOf<Int?>(null) }
+    val target = editing
+    if (target != null) {
+        SettingsEditor(result.rows[target], target.toUInt(), result.access.forget, actions) {
+            actions.changed(false)
+            editing = null
+        }
+        return
+    }
+    Text(stringResource(R.string.uia_memory_settings_title), style = MaterialTheme.typography.titleMedium)
+    if (result.rows.isEmpty()) Text(stringResource(R.string.memory_empty))
+    result.rows.forEachIndexed { position, row ->
+        HorizontalDivider()
+        Text(row.space, style = MaterialTheme.typography.titleSmall)
+        if (row.shared) Text(stringResource(R.string.memory_shared))
+        Text(spaceTerms(row.learning, row.retainDays, row.reviewDays).joinToString("\n"))
+        if (row.reviewDue > 0u) {
+            val due = stringResource(R.string.uia_memory_settings_due, row.reviewDue.toString())
+            // Entries that this device may not read are only counted.
+            Text((listOf(due) + row.review).joinToString("\n"))
+        }
+        if (result.access.settings) OutlinedButton(enabled = actions.canChange, onClick = { editing = position }) {
+            Text(stringResource(R.string.uia_memory_settings_change))
+        }
+    }
+}
+
+/** Shows only what the host returned. The dialog repeats the same text. */
+@Composable
+internal fun MemorySettingsPreview(result: Outcome.MemorySettingsPreview, actions: OwnerActions) {
+    val lines = mutableListOf(result.space)
+    lines.addAll(spaceTerms(result.learning, result.retainDays, result.reviewDays))
+    lines.add(stringResource(R.string.uia_memory_settings_removes, result.removes.toString()))
+    if (result.removes > 0u) lines.add(stringResource(R.string.uia_memory_settings_removes_derived))
+    val summary = lines.joinToString("\n")
+    Text(stringResource(R.string.uia_memory_settings_title), style = MaterialTheme.typography.titleMedium)
+    Text(summary)
+    OutlinedButton(enabled = actions.canChange, onClick = {
+        actions.review(Command.ConfirmMemorySettings, summary)
+    }) { Text(stringResource(R.string.owner_review)) }
+    TextButton(onClick = { actions.load(Command.MemorySettings) }) { Text(stringResource(R.string.common_back)) }
 }

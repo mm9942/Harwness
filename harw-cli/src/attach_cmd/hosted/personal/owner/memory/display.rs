@@ -181,8 +181,10 @@ impl Chat {
                 .into(),
             ),
             Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
-            // The shared view and the rights have their own reports.
-            Outcome::Shared { .. } | Outcome::Rights { .. } => return Err(CHANGED.into()),
+            // The shared view, the rights and the settings have own reports.
+            Outcome::Shared { .. } | Outcome::Rights { .. } | Outcome::Settings { .. } => {
+                return Err(CHANGED.into());
+            }
         }
         report.json["data"]["targets"] = json!(menu.targets);
         if profile_change(action).is_some() {
@@ -382,9 +384,11 @@ impl Menu<'_> {
                         "Follow the device selection",
                     )
                     .to_owned(),
-                Choice::Without(space) => {
-                    named("uia_memory_profile.choose_without", "Without {space}", space)
-                }
+                Choice::Without(space) => named(
+                    "uia_memory_profile.choose_without",
+                    "Without {space}",
+                    space,
+                ),
                 Choice::NoTarget(space) => named(
                     "uia_memory_profile.choose_no_target",
                     "No new entries in {space}",

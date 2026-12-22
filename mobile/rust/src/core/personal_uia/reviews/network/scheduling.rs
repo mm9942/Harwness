@@ -563,6 +563,22 @@ impl Bound {
                 },
                 Step::Resume { index, expires_at },
             ) => resume(pick(rows, index)?, expires_at.as_deref(), checked, expires)?,
+            (Self::Automation { rows, .. }, Step::DecideWebsite { index, host, allow }) => {
+                let row = pick(rows, index)?;
+                if row.busy {
+                    return Err(Status::Busy);
+                }
+                if !row.pending_domains.contains(&host) {
+                    return Err(Status::RefreshRequired);
+                }
+                let change = AssistantAutomationChange::DecideDomain {
+                    id: row.id.clone(),
+                    expected: row.revision,
+                    host,
+                    allow,
+                };
+                draft(change, Some(row))
+            }
             (
                 Self::AutomationReviewed {
                     change,
@@ -953,6 +969,7 @@ impl From<AssistantAutomationRow> for MobileAutomationRow {
                 Kind::Briefing => MobileKind::Briefing,
                 Kind::Reflect => MobileKind::Reflect,
                 Kind::GoalRevisit => MobileKind::GoalRevisit,
+                Kind::Survey => MobileKind::Survey,
             },
             status: match row.status {
                 State::Scheduled => MobileState::Scheduled,
@@ -976,6 +993,7 @@ impl From<AssistantAutomationRow> for MobileAutomationRow {
             notify_changes: row.notify_changes,
             busy: row.busy,
             can_resume: row.can_resume,
+            pending_websites: row.pending_domains,
         }
     }
 }
@@ -1012,6 +1030,7 @@ fn disclosed(
             None,
         ),
         C::Resume { expires_at, .. } => (None, None, false, *expires_at),
+        C::DecideDomain { .. } => return message.is_none() && research.is_none(),
     };
     let Some(before) = &draft.before else {
         return false;
@@ -1073,6 +1092,11 @@ fn describe(draft: &Draft) -> Result<MobileAutomationChange, Status> {
         C::Resume { expires_at, .. } => MobileAutomationChange::Resume {
             row: row()?,
             expires_at: expires_at.map(|time| time.to_string()),
+        },
+        C::DecideDomain { host, allow, .. } => MobileAutomationChange::DecideWebsite {
+            row: row()?,
+            host,
+            allow,
         },
     })
 }
@@ -1350,6 +1374,7 @@ mod tests {
             busy: false,
             can_edit: true,
             can_resume: false,
+            pending_domains: Vec::new(),
         }
     }
 
@@ -1596,10 +1621,7 @@ mod tests {
             busy: true,
             ..halted(State::Paused)
         };
-        assert!(matches!(
-            take(editor(busy), again(None)),
-            Err(Status::Busy)
-        ));
+        assert!(matches!(take(editor(busy), again(None)), Err(Status::Busy)));
     }
 
     #[test]

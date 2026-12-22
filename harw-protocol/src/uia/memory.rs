@@ -13,6 +13,10 @@
 //! `Rights` needs the same extension and a switch that only the operator sets
 //! on the host. It lists the rights of this device on its private spaces and
 //! records, and grants or withdraws one of them after an exact proposal.
+//!
+//! `Settings` needs the same extension and the selection right. It changes how
+//! a private space learns, how long it keeps records and when it asks for a
+//! review, but only after the host previewed what would be removed.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -42,6 +46,8 @@ const MAX_RETENTION_DAYS: u16 = 3650;
 const MAX_GRANT_OFFSET: usize = 512;
 const MAX_GRANT_DEVICES: usize = 32;
 const MAX_GRANT_PROPOSALS: usize = 8;
+/// Records named for review in one space. The count covers the others.
+pub const ASSISTANT_MEMORY_REVIEW_NAMES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +95,9 @@ impl AssistantMemoryAccess {
                 | AssistantMemoryGrantAction::Propose { .. }
                 | AssistantMemoryGrantAction::Approve { .. } => true,
             },
+            // Removing records earlier also needs `forget`. Only the host
+            // knows the current limit and checks that.
+            Settings { .. } => self.select,
         }
     }
 }
@@ -139,6 +148,11 @@ pub enum AssistantMemoryAction {
     Rights {
         action: AssistantMemoryGrantAction,
     },
+    /// Learning, retention and review of private spaces. Needs the same
+    /// negotiated feature.
+    Settings {
+        action: AssistantMemorySettingsAction,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -151,6 +165,7 @@ impl AssistantMemoryAction {
             Self::Shared { action } => action.writes(),
             Self::Profile { action } => action.writes(),
             Self::Rights { action } => action.writes(),
+            Self::Settings { action } => action.writes(),
             Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
         }
     }
@@ -160,7 +175,10 @@ impl AssistantMemoryAction {
     pub fn requires_spaces_v2(&self) -> bool {
         matches!(
             self,
-            Self::Shared { .. } | Self::Profile { .. } | Self::Rights { .. }
+            Self::Shared { .. }
+                | Self::Profile { .. }
+                | Self::Rights { .. }
+                | Self::Settings { .. }
         )
     }
 
@@ -405,6 +423,104 @@ impl AssistantMemoryGrantAction {
                     && grant_target(space, fact.as_deref(), *right)
                     && (1..u64::MAX).contains(expected)
             }
+        }
+    }
+}
+
+/// How new records reach a space. It never approves one by itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryLearning {
+    #[default]
+    Off,
+    /// Proposals wait for the owner.
+    Manual,
+    /// The owner approved that proposals are kept without asking again.
+    ApprovedAutomatic,
+}
+
+/// Rules of one private space. The default keeps every record until the owner
+/// deletes it, learns nothing and reminds of nothing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemorySpaceSettings {
+    pub learning: AssistantMemoryLearning,
+    /// Days after its last change until a record is removed. None keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_days: Option<u16>,
+    /// Days after its last change until a record is named for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_days: Option<u16>,
+}
+
+impl AssistantMemorySpaceSettings {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        [self.retain_days, self.review_days]
+            .into_iter()
+            .flatten()
+            .all(|days| (1..=MAX_RETENTION_DAYS).contains(&days))
+    }
+
+    /// Whether records could end earlier than under `current`.
+    #[must_use]
+    pub fn shortens(&self, current: &Self) -> bool {
+        match (self.retain_days, current.retain_days) {
+            (Some(next), Some(days)) => next < days,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemorySettingsAction {
+    List,
+    /// Counts what the change would remove, without any effect.
+    Preview {
+        space: String,
+        /// Revision of the settings, 0 as long as they were never set.
+        expected: u64,
+        settings: AssistantMemorySpaceSettings,
+    },
+    /// Answers with `Changed` or `Conflict`, whose revision is the one of the
+    /// settings.
+    Configure {
+        space: String,
+        expected: u64,
+        settings: AssistantMemorySpaceSettings,
+        /// From the preview of exactly these terms.
+        proof: ContentDigest,
+    },
+}
+
+impl AssistantMemorySettingsAction {
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Configure { .. } => true,
+            Self::List | Self::Preview { .. } => false,
+        }
+    }
+
+    fn valid(&self, sharing: Option<NonZeroU64>) -> bool {
+        let terms = |space: &str, expected: u64, settings: &AssistantMemorySpaceSettings| {
+            sharing.is_some() && name(space) && expected != u64::MAX && settings.valid()
+        };
+        match self {
+            Self::List => true,
+            Self::Preview {
+                space,
+                expected,
+                settings,
+            } => terms(space, *expected, settings),
+            Self::Configure {
+                space,
+                expected,
+                settings,
+                proof,
+            } => terms(space, *expected, settings) && digest_set(proof),
         }
     }
 }
@@ -656,6 +772,7 @@ impl AssistantMemoryAction {
             Shared { action } => action.valid(sharing),
             Profile { action } => action.valid(sharing),
             Rights { action } => action.valid(sharing),
+            Settings { action } => action.valid(sharing),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -745,6 +862,95 @@ pub enum AssistantMemoryResult {
     Rights {
         result: Box<AssistantMemoryGrantResult>,
     },
+    /// Answer to a list or preview of settings. A change answers as above.
+    Settings {
+        result: Box<AssistantMemorySettingsResult>,
+    },
+}
+
+/// Settings of one space that this device may use.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemorySettingsRow {
+    pub space: String,
+    /// The space is marked for release of single records to devices.
+    pub shared: bool,
+    pub settings: AssistantMemorySpaceSettings,
+    /// 0 as long as the owner never set anything here.
+    pub revision: u64,
+    /// Records due for review, also those that this device may not read.
+    pub review_due: u32,
+    /// Some of them by name, only records that this device may read.
+    pub review: Vec<String>,
+}
+
+impl AssistantMemorySettingsRow {
+    fn valid(&self) -> bool {
+        let mut names = BTreeSet::new();
+        name(&self.space)
+            && self.settings.valid()
+            && (self.revision != 0 || self.settings == AssistantMemorySpaceSettings::default())
+            && (self.review_due == 0 || self.settings.review_days.is_some())
+            && self.review.len() <= ASSISTANT_MEMORY_REVIEW_NAMES
+            && u32::try_from(self.review.len()).is_ok_and(|named| named <= self.review_due)
+            && self
+                .review
+                .iter()
+                .all(|fact| name(fact) && names.insert(fact))
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemorySettingsResult {
+    List {
+        rows: Vec<AssistantMemorySettingsRow>,
+    },
+    Preview {
+        space: String,
+        settings: AssistantMemorySpaceSettings,
+        /// Current revision that the change replaces.
+        revision: u64,
+        /// Records that the change removes at once, with everything derived
+        /// from them, also in other spaces.
+        removes: u32,
+        proof: ContentDigest,
+    },
+}
+
+impl AssistantMemorySettingsResult {
+    fn valid(&self, action: &AssistantMemorySettingsAction) -> bool {
+        use AssistantMemorySettingsAction as A;
+        match (action, self) {
+            (A::List, Self::List { rows }) => {
+                let mut spaces = BTreeSet::new();
+                rows.len() <= MAX_SOURCES
+                    && rows
+                        .iter()
+                        .all(|row| row.valid() && spaces.insert(&row.space))
+            }
+            (
+                A::Preview {
+                    space: requested,
+                    expected,
+                    settings: wanted,
+                },
+                Self::Preview {
+                    space,
+                    settings,
+                    revision,
+                    proof,
+                    ..
+                },
+            ) => {
+                space == requested
+                    && settings == wanted
+                    && revision == expected
+                    && digest_set(proof)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A stored right of the asking device, also one without any effect.
@@ -1534,6 +1740,13 @@ impl AssistantMemoryResult {
             (A::Rights { action }, R::Changed { revision, .. }) => {
                 action.writes() && *revision != 0
             }
+            (A::Settings { action }, R::Settings { result }) => result.valid(action),
+            (
+                A::Settings {
+                    action: AssistantMemorySettingsAction::Configure { expected, .. },
+                },
+                R::Changed { revision, .. },
+            ) => expected.checked_add(1) == Some(*revision),
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
             }
@@ -2388,8 +2601,7 @@ mod tests {
         };
         assert!(listed(false, &|_| {}));
         assert!(listed(true, &|row| row.available = vec![GrantRight::Inference]));
-        assert!(!listed(false, &|row| row.available =
-            vec![GrantRight::Inference]));
+        assert!(!listed(false, &|row| row.available = vec![GrantRight::Inference]));
         for right in [GrantRight::Read, GrantRight::Write] {
             assert!(!listed(true, &|row| row.available = vec![right]));
             assert!(!listed(true, &|row| row.renew = vec![right]));
@@ -2400,9 +2612,7 @@ mod tests {
             row.held[0].expires_at = Some(now);
             row.held[0].state = AssistantMemoryGrantState::Expired;
         }));
-        assert!(!listed(false, &|row| row
-            .held
-            .extend_from_within(..)));
+        assert!(!listed(false, &|row| row.held.extend_from_within(..)));
         let mut foreign = granted(false);
         if let RightsView::List { devices, .. } = &mut foreign {
             devices.push(DeviceId::try_from_str("phone")?);
@@ -2473,5 +2683,170 @@ mod tests {
             expected: 4,
         })?);
         Ok(())
+    }
+
+    type Tuning = AssistantMemorySettingsAction;
+    type Tuned = AssistantMemorySettingsResult;
+
+    fn tuning(action: Tuning) -> AssistantMemoryAction {
+        AssistantMemoryAction::Settings { action }
+    }
+
+    fn rules(retain: Option<u16>, review: Option<u16>) -> AssistantMemorySpaceSettings {
+        AssistantMemorySpaceSettings {
+            learning: AssistantMemoryLearning::Manual,
+            retain_days: retain,
+            review_days: review,
+        }
+    }
+
+    fn tuned(result: Tuned, action: Tuning) -> bool {
+        AssistantMemoryResult::Settings {
+            result: Box::new(result),
+        }
+        .validate(&tuning(action), Timestamp::now())
+        .is_ok()
+    }
+
+    #[test]
+    fn settings_round_trip_and_need_the_extension_and_the_selection_right() -> TestResult {
+        assert_eq!(
+            serde_json::to_string(&tuning(Tuning::Preview {
+                space: "ideas".into(),
+                expected: 0,
+                settings: rules(Some(30), None),
+            }))?,
+            r#"{"kind":"settings","action":{"kind":"preview","space":"ideas","expected":0,"settings":{"learning":"manual","retain_days":30}}}"#
+        );
+        let select = AssistantMemoryAccess {
+            select: true,
+            ..Default::default()
+        };
+        for (action, writes) in [
+            (Tuning::List, false),
+            (
+                Tuning::Preview {
+                    space: "ideas".into(),
+                    expected: 0,
+                    settings: rules(Some(30), Some(7)),
+                },
+                false,
+            ),
+            (
+                Tuning::Configure {
+                    space: "ideas".into(),
+                    expected: 2,
+                    settings: AssistantMemorySpaceSettings::default(),
+                    proof: ContentDigest::of(b"preview"),
+                },
+                true,
+            ),
+        ] {
+            let first = action == Tuning::List;
+            let action = tuning(action);
+            let encoded = serde_json::to_string(&action)?;
+            assert!(serde_json::from_str::<AssistantMemoryAction>(&encoded)? == action);
+            assert!(action.requires_spaces_v2() && !action.manages_shared());
+            assert_eq!(action.writes(), writes);
+            assert!(select.admits(&action));
+            assert!(!AssistantMemoryAccess::default().admits(&action));
+            assert!(action.validate(NonZeroU64::new(1)).is_ok());
+            assert_eq!(action.validate(None).is_ok(), first);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settings_refuse_zero_days_unknown_fields_and_a_missing_proof() {
+        let valid = |action| tuning(action).validate(NonZeroU64::new(1)).is_ok();
+        for settings in [
+            rules(Some(0), None),
+            rules(None, Some(0)),
+            rules(Some(MAX_RETENTION_DAYS + 1), None),
+        ] {
+            assert!(!valid(Tuning::Preview {
+                space: "ideas".into(),
+                expected: 0,
+                settings,
+            }));
+        }
+        assert!(!valid(Tuning::Configure {
+            space: "ideas".into(),
+            expected: 0,
+            settings: rules(None, None),
+            proof: ContentDigest::from_bytes([0; 32]),
+        }));
+        assert!(
+            serde_json::from_str::<AssistantMemorySpaceSettings>(
+                r#"{"learning":"off","keep_forever":true}"#
+            )
+            .is_err()
+        );
+        assert!(rules(Some(7), None).shortens(&rules(None, None)));
+        assert!(rules(Some(7), None).shortens(&rules(Some(8), None)));
+        assert!(!rules(Some(7), None).shortens(&rules(Some(7), None)));
+        assert!(!rules(None, Some(1)).shortens(&rules(Some(7), None)));
+    }
+
+    #[test]
+    fn a_settings_reply_belongs_to_the_exact_terms_and_its_revision() {
+        let terms = || Tuning::Preview {
+            space: "ideas".into(),
+            expected: 3,
+            settings: rules(Some(30), None),
+        };
+        let shown = |space: &str, revision, retain| Tuned::Preview {
+            space: space.into(),
+            settings: rules(retain, None),
+            revision,
+            removes: 4,
+            proof: ContentDigest::of(b"preview"),
+        };
+        assert!(tuned(shown("ideas", 3, Some(30)), terms()));
+        assert!(!tuned(shown("other", 3, Some(30)), terms()));
+        assert!(!tuned(shown("ideas", 4, Some(30)), terms()));
+        assert!(!tuned(shown("ideas", 3, Some(29)), terms()));
+        assert!(!tuned(Tuned::List { rows: Vec::new() }, terms()));
+
+        let row = AssistantMemorySettingsRow {
+            space: "ideas".into(),
+            shared: false,
+            settings: rules(None, Some(7)),
+            revision: 1,
+            review_due: 1,
+            review: vec!["painting".into()],
+        };
+        let listed = |rows| tuned(Tuned::List { rows }, Tuning::List);
+        assert!(listed(vec![row.clone()]));
+        assert!(!listed(vec![row.clone(), row.clone()]));
+        assert!(!listed(vec![AssistantMemorySettingsRow {
+            review_due: 0,
+            ..row.clone()
+        }]));
+        assert!(!listed(vec![AssistantMemorySettingsRow {
+            revision: 0,
+            ..row
+        }]));
+
+        let configure = tuning(Tuning::Configure {
+            space: "ideas".into(),
+            expected: 3,
+            settings: rules(Some(30), None),
+            proof: ContentDigest::of(b"preview"),
+        });
+        let answer =
+            |result: AssistantMemoryResult| result.validate(&configure, Timestamp::now()).is_ok();
+        let changed = |revision| AssistantMemoryResult::Changed {
+            revision,
+            replay: false,
+        };
+        assert!(answer(changed(4)));
+        assert!(!answer(changed(5)));
+        assert!(answer(AssistantMemoryResult::Conflict {
+            current_revision: None,
+        }));
+        assert!(!answer(AssistantMemoryResult::Conflict {
+            current_revision: Some(0),
+        }));
     }
 }

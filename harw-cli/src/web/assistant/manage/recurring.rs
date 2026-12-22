@@ -494,6 +494,30 @@ impl Visit {
                     ),
                 ))
             }
+            Change::DecideWebsite {
+                handle,
+                host,
+                allow,
+            } => {
+                let row = self.shown_automation(handle)?;
+                if row.busy || !self.manages(row) || !row.pending_domains.contains(host) {
+                    return Err(Failure::Review);
+                }
+                Ok((
+                    Altered::DecideDomain {
+                        id: row.id.clone(),
+                        expected: row.revision,
+                        host: host.clone(),
+                        allow: *allow,
+                    },
+                    format!(
+                        "Website {host} für die Recherche {} Revision {} {}",
+                        row.id,
+                        row.revision,
+                        if *allow { "erlauben" } else { "verweigern" }
+                    ),
+                ))
+            }
             _ => Err(Failure::Review),
         }
     }
@@ -501,7 +525,7 @@ impl Visit {
     /// Neither right covers the other kind.
     fn manages(&self, row: &AssistantAutomationRow) -> bool {
         self.automation.as_ref().is_some_and(|page| {
-            if row.kind == Sort::Research {
+            if matches!(row.kind, Sort::Research | Sort::Survey) {
                 page.access.research
             } else {
                 page.access.reminders
@@ -859,6 +883,7 @@ mod automation_tests {
             busy: false,
             can_edit: true,
             can_resume: false,
+            pending_domains: Vec::new(),
         })
     }
 

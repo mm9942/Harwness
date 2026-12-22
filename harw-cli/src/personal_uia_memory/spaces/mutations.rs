@@ -312,6 +312,8 @@ impl State {
                 Ok(Outcome::new(json!({"retired_turns": count})))
             }
             Action::Profile(command) => self.change_profile(context, command),
+            Action::Settings(command) => self.change_settings(context, command),
+            Action::Maintain => self.maintain(context),
             Action::Read(_)
             | Action::Clients(_)
             | Action::Shared(_)
@@ -393,7 +395,8 @@ impl State {
             }
             return Ok(grant);
         }
-        let (_, _, read, deadline) = self.read_right(context, &selector)?;
+        // The end of the record is no end of its grants.
+        let (_, _, read, deadline) = self.granted_read(context, &selector)?;
         if expires_at > deadline {
             return Err(read_ends_first(device_grant));
         }
@@ -598,7 +601,8 @@ struct WritePlan {
 }
 
 /// Revisions of facts for links that point to them, without their text. Only
-/// a tombstone proves that a fact was removed.
+/// a tombstone proves that a fact was removed. One past its end is unknown
+/// until then.
 fn standings(
     context: &Context<'_>,
     namespace: &Namespace,
@@ -607,12 +611,19 @@ fn standings(
     let mut store = store::Store::existing(context.instance, namespace, false)?;
     let state = store.read()?;
     store.current()?;
+    let due = state.due(context.now);
     let standing = |space: &str, fact: &str| {
-        let space = state.spaces.get(space).filter(|space| {
-            space.online && space.external.is_none() && space.visible(context)
-        })?;
+        let selector = RecordSelector {
+            space: space.to_owned(),
+            fact: fact.to_owned(),
+        };
+        let space = state
+            .spaces
+            .get(space)
+            .filter(|space| space.online && space.external.is_none() && space.visible(context))?;
         let record = space.records.get(fact)?;
         Some(match record.value {
+            Some(_) if due.contains(&selector) => Standing::Unknown,
             Some(_) => Standing::Live(record.revision.get()),
             None => Standing::Gone,
         })
@@ -743,9 +754,17 @@ mod link_tests {
         f.select(&["a"], "a", 0)?;
         f.allow("write-a", Right::Write, "a")?;
         f.change("first", write("a", 0, None), Some("Tomatoes want water"))?;
-        let facts = [("a", "label"), ("a", "other"), ("b", "label"), ("c", "label")];
+        let facts = [
+            ("a", "label"),
+            ("a", "other"),
+            ("b", "label"),
+            ("c", "label"),
+        ];
         let unknown = Standing::Unknown;
-        assert_eq!(look(&f, &facts)?, [Standing::Live(1), unknown, unknown, unknown]);
+        assert_eq!(
+            look(&f, &facts)?,
+            [Standing::Live(1), unknown, unknown, unknown]
+        );
         f.change("second", write("a", 1, None), Some("Tomatoes want shade"))?;
         assert_eq!(look(&f, &facts[..1])?, [Standing::Live(2)]);
         let paused = |online| Action::Availability {

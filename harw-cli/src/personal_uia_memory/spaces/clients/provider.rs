@@ -39,6 +39,15 @@ pub(crate) fn install_memory(
             return Err(HostError::Revoked);
         }
     }
+    // Best effort. An entry past its end is refused in any case, and a store
+    // in use or not yet readable must not keep the administration away.
+    let removed: usize = sources
+        .values()
+        .filter_map(|source| settings::maintain(source).ok())
+        .sum();
+    if removed != 0 {
+        tracing::info!(removed, "Personal UIA memory entries reached their end");
+    }
     host.install_persistent_uia_memory(Arc::new(Fleet(sources)))
 }
 
@@ -221,6 +230,10 @@ pub(super) fn review(
             false,
         )
     };
+    // The snapshot below describes exactly what is committed.
+    if commit {
+        state.expire(context.now)?;
+    }
     let reply = enrollment.reply(context, request, deadline, partial, result);
     reply.validate_for(request).map_err(|_| unavailable())?;
     // A project on another search page is not a dependency of this frame.

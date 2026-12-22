@@ -50,12 +50,13 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     Command.Learning, Command.Memory, Command.Planning, Command.Next,
     Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant, Command.MemoryProfile,
     Command.MemoryGrants, is Command.PreviewMemoryGrant,
+    Command.MemorySettings, is Command.PreviewMemorySettings,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask -> false
     is Command.Automation -> step.changesSchedule()
     Command.SaveSuggestion, Command.ConfirmSchedule, Command.ConfirmOutreach, Command.ConfirmPlan, is Command.Decide, is Command.Create, is Command.Update,
     is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
-    is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant,
+    is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant, Command.ConfirmMemorySettings,
     is Command.SelectMemoryProfile -> true
 }
 
@@ -380,6 +381,8 @@ private fun OwnerResults(
         is Outcome.SharedPreview -> SharedMemoryPreview(result, actions)
         is Outcome.MemoryGrants -> MemoryGrantsView(result, actions)
         is Outcome.MemoryGrantPreview -> MemoryGrantPreview(result, actions)
+        is Outcome.MemorySettings -> MemorySettingsView(result, actions)
+        is Outcome.MemorySettingsPreview -> MemorySettingsPreview(result, actions)
         is Outcome.MemoryProfile -> MemoryProfileView(result, actions)
         is Outcome.Applied -> {
             Text(stringResource(R.string.owner_applied, result.revision.toString()))

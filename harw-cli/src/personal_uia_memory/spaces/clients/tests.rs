@@ -5,6 +5,7 @@ mod assistants;
 mod conversation;
 mod grants;
 mod projects;
+mod settings;
 
 use std::{cell::Cell, error::Error};
 

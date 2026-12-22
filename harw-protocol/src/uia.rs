@@ -40,20 +40,23 @@ pub use learning::{
 };
 mod memory;
 pub use memory::{
-    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, ASSISTANT_SHARED_MEMORY_GRANTS,
-    ASSISTANT_SHARED_MEMORY_RECORDS, ASSISTANT_SHARED_MEMORY_SPACES, AssistantConversationClass,
-    AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryDisclosure,
-    AssistantMemoryGrantAction, AssistantMemoryGrantOffer, AssistantMemoryGrantProposal,
-    AssistantMemoryGrantResult, AssistantMemoryGrantRight, AssistantMemoryGrantRow,
-    AssistantMemoryGrantState, AssistantMemoryHeldRight, AssistantMemoryNarrowing,
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, ASSISTANT_MEMORY_REVIEW_NAMES,
+    ASSISTANT_SHARED_MEMORY_GRANTS, ASSISTANT_SHARED_MEMORY_RECORDS,
+    ASSISTANT_SHARED_MEMORY_SPACES, AssistantConversationClass, AssistantMemoryAccess,
+    AssistantMemoryAction, AssistantMemoryDisclosure, AssistantMemoryGrantAction,
+    AssistantMemoryGrantOffer, AssistantMemoryGrantProposal, AssistantMemoryGrantResult,
+    AssistantMemoryGrantRight, AssistantMemoryGrantRow, AssistantMemoryGrantState,
+    AssistantMemoryHeldRight, AssistantMemoryLearning, AssistantMemoryNarrowing,
     AssistantMemoryPreset, AssistantMemoryProcessor, AssistantMemoryProfileAction,
     AssistantMemoryProfileSource, AssistantMemoryProfileView, AssistantMemoryReply,
     AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRetention, AssistantMemoryRight,
-    AssistantMemoryRow, AssistantMemorySource, AssistantMemorySourceKind,
-    AssistantMemorySourceResidence, AssistantMemoryTranscript, AssistantSharedMemoryAction,
-    AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant, AssistantSharedMemoryPurpose,
-    AssistantSharedMemoryRecord, AssistantSharedMemoryResult, AssistantSharedMemoryRight,
-    AssistantSharedMemorySpace, AssistantSharedMemoryState, AssistantTranscriptResidence,
+    AssistantMemoryRow, AssistantMemorySettingsAction, AssistantMemorySettingsResult,
+    AssistantMemorySettingsRow, AssistantMemorySource, AssistantMemorySourceKind,
+    AssistantMemorySourceResidence, AssistantMemorySpaceSettings, AssistantMemoryTranscript,
+    AssistantSharedMemoryAction, AssistantSharedMemoryAssistant, AssistantSharedMemoryGrant,
+    AssistantSharedMemoryPurpose, AssistantSharedMemoryRecord, AssistantSharedMemoryResult,
+    AssistantSharedMemoryRight, AssistantSharedMemorySpace, AssistantSharedMemoryState,
+    AssistantTranscriptResidence,
 };
 mod outreach;
 pub use outreach::{

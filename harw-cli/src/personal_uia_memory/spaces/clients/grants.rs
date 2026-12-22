@@ -477,6 +477,12 @@ impl Enrollment {
         Ok(())
     }
 
+    /// The record reached the end that its space sets. There is nothing left
+    /// to approve again.
+    pub(in super::super) fn forget_ended(&mut self, selector: &RecordSelector) {
+        self.retired.retain(|row| &row.selector != selector);
+    }
+
     /// The owner approved or withdrew this right, so no reminder is left.
     fn decided(&mut self, scope: &GrantScope) {
         for row in &mut self.retired {
@@ -550,6 +556,10 @@ impl Enrollment {
                 &mut deadline,
             )?,
         };
+        // The snapshot below describes exactly what is committed.
+        if commit {
+            state.expire(context.now)?;
+        }
         let reply = self.reply(context, request, deadline, false, result);
         reply.validate_for(request).map_err(|_| unavailable())?;
         let snapshot = Snapshot {
@@ -622,7 +632,8 @@ impl Enrollment {
     }
 
     /// Direct spaces and records of this approval. Rows that wait for a new
-    /// approval come first. Without the switch only held rights are named.
+    /// approval come first. Without the switch only held rights are named. A
+    /// record past its end is gone here too, also before its removal.
     fn candidates<'a>(
         &'a self,
         context: &Context<'_>,
@@ -637,6 +648,7 @@ impl Enrollment {
                     .push((grant, standing(context, state, grant, pin)));
             }
         }
+        let due = state.due(Timestamp::now());
         let mut rows = Vec::new();
         for name in &self.spaces {
             let Some(space) = state.spaces.get(name).filter(|row| row.external.is_none()) else {
@@ -653,6 +665,9 @@ impl Enrollment {
                     .value
                     .as_ref()
                     .is_none_or(|value| !value.origins.is_empty())
+                    || due
+                        .iter()
+                        .any(|row| &row.space == name && &row.fact == fact)
                 {
                     continue;
                 }
@@ -707,14 +722,22 @@ impl Enrollment {
                 model: pin.map(|pin| pin.model.clone()),
             });
         }
+        if let Some((fact, _)) = row.record {
+            let selector = RecordSelector {
+                space: row.space.to_owned(),
+                fact: fact.to_owned(),
+            };
+            *deadline = (*deadline).min(state.record_end(&selector).unwrap_or(*deadline));
+        }
         held.sort_by_key(|row| row.right);
-        let selected = state
-            .profiles
-            .get(&context.identity.slot()?)
-            .is_some_and(|profile| match row.record {
-                Some(_) => profile.read.iter().any(|space| space == row.space),
-                None => profile.write.as_deref() == Some(row.space),
-            });
+        let selected =
+            state
+                .profiles
+                .get(&context.identity.slot()?)
+                .is_some_and(|profile| match row.record {
+                    Some(_) => profile.read.iter().any(|space| space == row.space),
+                    None => profile.write.as_deref() == Some(row.space),
+                });
         Ok(Row {
             space: row.space.to_owned(),
             fact: row.record.map(|(fact, _)| fact.to_owned()),
@@ -750,7 +773,7 @@ impl Enrollment {
         let end = context.device_grant.map(|(_, end)| end);
         let readable = confirmed
             && state
-                .read_right(context, &selector)
+                .granted_read(context, &selector)
                 .is_ok_and(|(_, _, _, until)| Some(until) >= end);
         RECORD_RIGHTS
             .into_iter()
@@ -888,8 +911,7 @@ impl Enrollment {
                         .map_err(|_| unavailable())?;
                     let own = state.clients.get_mut(&slot).ok_or(HostError::Revoked)?;
                     own.proposals.retain(|row| {
-                        row.live(context.now)
-                            && (&row.target != target || row.scope != terms.scope)
+                        row.live(context.now) && (&row.target != target || row.scope != terms.scope)
                     });
                     if own.proposals.len() >= MAX_PROPOSALS {
                         return Err(unavailable());

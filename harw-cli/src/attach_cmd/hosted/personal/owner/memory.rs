@@ -3,6 +3,7 @@
 
 mod display;
 mod grants;
+mod settings;
 
 use super::*;
 use harw_protocol::uia::{
@@ -33,13 +34,14 @@ const INSPECT: Fact = Fact::Profile {
 
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
-        // Every change of the last three also names an exact revision or
+        // Every change of the last four also names an exact revision or
         // preview proof.
         Fact::Overview
         | Fact::Search { .. }
         | Fact::Shared { .. }
         | Fact::Profile { .. }
-        | Fact::Rights { .. } => Scope::Memory,
+        | Fact::Rights { .. }
+        | Fact::Settings { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..
@@ -188,7 +190,9 @@ impl Chat {
             self.verify().await.ok()?;
             Some(reply)
         };
-        let reply = tokio::time::timeout_at(deadline.into(), call).await.ok()??;
+        let reply = tokio::time::timeout_at(deadline.into(), call)
+            .await
+            .ok()??;
         reply.validate_for(&request).ok()?;
         self.require_grant(reply.grant_revision).ok()?;
         let until = projection_deadline(start, reply.checked_at, reply.expires_at).ok()?;
@@ -259,6 +263,9 @@ impl Chat {
                     if let Fact::Rights { action } = &request.action {
                         report.view.rows.extend(self.rights_change(action));
                     }
+                    if let Fact::Settings { action } = &request.action {
+                        report.view.rows.extend(self.settings_change(action));
+                    }
                     if let Some(narrowed) = profile_change(&request.action) {
                         let effect = memory_profile::effect(self.language, narrowed);
                         report.view.rows.extend(effect);
@@ -321,6 +328,11 @@ impl Chat {
         {
             return self.rights_report(&reply, &access.context, review);
         }
+        if matches!(&request.action, Fact::Settings { .. })
+            || matches!(&reply.result, Outcome::Settings { .. })
+        {
+            return self.settings_report(&reply, &access.context, review);
+        }
         if let Outcome::Profile { profile } = &reply.result {
             let text = memory_profile::header(self.language, profile, reply.partial);
             self.memory_profile.show(text, until);
@@ -354,6 +366,9 @@ impl Chat {
                 None,
             );
             self.offer_rights(&mut report, self.rights_title(), &token);
+            if reply.access.select {
+                self.offer_settings(&mut report, &token);
+            }
         }
         // An edit ends every right on the earlier text.
         if shared_spaces
@@ -421,7 +436,8 @@ impl Chat {
         let Ok(composed) = composed.map(Zeroizing::new) else {
             return self.show_refused(None, Vec::new()).await;
         };
-        self.submit_shown(&composed, review, choice, commands, views).await
+        self.submit_shown(&composed, review, choice, commands, views)
+            .await
     }
 
     fn recall_gone(&self) -> &'static str {
