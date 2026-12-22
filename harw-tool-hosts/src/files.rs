@@ -24,10 +24,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CopyFrom, CopyOrder, CopyTo, Fault, HOSTS_COPY_TOOL, HostEntry, HostFail, HostFiles,
-    HostQuery, HostQuestion, LocalPlace, Walk, arguments, data, detached, fresh_change_id,
-    known_host, origin, parse_revision, resolve_export, resolve_host, revision_token, shown,
-    writable_export,
+    CopyFrom, CopyOrder, CopyTo, Fault, HOSTS_COPY_TOOL, HostAction, HostEntry, HostFail,
+    HostFiles, HostQuery, HostQuestion, LocalPlace, PlaceKind, QuestionPlace, Walk, arguments,
+    data, detached, fresh_change_id, known_host, origin, parse_revision, resolve_export,
+    resolve_host, revision_token, shown, writable_export,
 };
 
 /// Text of one `hosts.read`.
@@ -621,7 +621,7 @@ pub(crate) async fn change(
         Ok(result) => Ok(changed(&planned, &result)),
         // `include_hidden` is no argument of `hosts.manage`.
         Err(HostFail::Host(HostError::Refused(HostRefusal::HiddenContent { count })))
-            if !is_permanent(&planned.change.op) =>
+            if action(&planned.change.op) != HostAction::Purge =>
         {
             Err(Fault::said(format!(
                 "The folder holds {count} entries that this device cannot see. Nothing was \
@@ -633,14 +633,22 @@ pub(crate) async fn change(
     }
 }
 
-fn is_permanent(op: &ChangeOp) -> bool {
-    matches!(
-        op,
+fn action(op: &ChangeOp) -> HostAction {
+    match op {
+        ChangeOp::CreateFile { .. } => HostAction::CreateFile,
+        ChangeOp::CreateFolder => HostAction::CreateFolder,
+        ChangeOp::EditText(_) => HostAction::EditFile,
+        ChangeOp::Rename { .. } => HostAction::Rename,
+        ChangeOp::Move { .. } => HostAction::Move,
         ChangeOp::Delete {
-            permanent: true,
-            ..
+            permanent: false, ..
+        } => HostAction::Delete,
+        ChangeOp::Delete {
+            permanent: true, ..
         }
-    )
+        | ChangeOp::Purge { .. } => HostAction::Purge,
+        ChangeOp::Restore { .. } => HostAction::Restore,
+    }
 }
 
 fn changed(planned: &Planned, result: &ChangeResult) -> ToolOutput {
@@ -696,8 +704,14 @@ pub(crate) async fn change_question(
         .await
         .map_err(Fault::read)?;
     let target = match &change.op {
-        ChangeOp::Rename { name } => Some(shown(name)),
-        ChangeOp::Move { to } => Some(place(&export, to)),
+        ChangeOp::Rename { name } => {
+            let to = match change.origin.path.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder}/{name}"),
+                None => name.clone(),
+            };
+            Some(host_place(&host, &export, &to))
+        }
+        ChangeOp::Move { to } => Some(host_place(&host, &export, to)),
         ChangeOp::CreateFile { .. }
         | ChangeOp::CreateFolder
         | ChangeOp::EditText(_)
@@ -705,23 +719,40 @@ pub(crate) async fn change_question(
         | ChangeOp::Restore { .. }
         | ChangeOp::Purge { .. } => None,
     };
+    let action = action(&change.op);
     Ok(HostQuestion {
-        host: shown(&host.name),
-        host_id: shown(&host.id),
-        path: Some(place(&export, &change.origin.path)),
+        action,
+        host: Some(shown(&host.name)),
+        host_id: Some(shown(&host.id)),
+        path: Some(host_place(&host, &export, &change.origin.path)),
         target,
+        replaces: false,
+        include_hidden: matches!(
+            change.op,
+            ChangeOp::Delete {
+                include_hidden: true,
+                ..
+            }
+        ),
         changes: preview.changes,
         account: None,
         profile: None,
         folder: None,
         command: None,
-        permanent: is_permanent(&change.op),
+        permanent: action == HostAction::Purge,
     })
 }
 
-/// Export and path for display. Two exports can hold the same path.
-fn place(export: &HostExport, path: &str) -> String {
-    format!("{}: {}", shown(&export.label), shown(path))
+/// Two hosts and two exports can hold the same path.
+fn host_place(host: &HostEntry, export: &HostExport, path: &str) -> QuestionPlace {
+    QuestionPlace {
+        kind: PlaceKind::Host {
+            name: shown(&host.name),
+            id: shown(&host.id),
+            export: shown(&export.label),
+        },
+        path: shown(path),
+    }
 }
 
 /// The same text that the host's own refusal gives.
@@ -1006,19 +1037,22 @@ pub(crate) async fn copy_question(
     call: &ToolCall,
 ) -> Result<HostQuestion, Fault> {
     let (from, to) = plan_copy(hosts, arguments(call)?).await?;
-    let on_host = |host: &HostEntry, export: &HostExport, path: &str| {
-        format!("{}, {}", shown(&host.name), place(export, path))
+    let in_workspace = |path: &Path| QuestionPlace {
+        kind: PlaceKind::Workspace,
+        path: shown(&path.to_string_lossy()),
     };
-    let in_workspace = |path: &Path| format!("workspace: {}", shown(&path.to_string_lossy()));
     let source = match &from {
         Source::Host {
             host,
             export,
             origin,
             ..
-        } => on_host(host, export, &origin.path),
+        } => host_place(host, export, &origin.path),
         Source::Workspace(path) => in_workspace(path),
-        Source::Attachment(name) => format!("attachment: {}", shown(name)),
+        Source::Attachment(name) => QuestionPlace {
+            kind: PlaceKind::Attachment,
+            path: shown(name),
+        },
     };
     let target = match &to {
         Target::Host {
@@ -1026,9 +1060,19 @@ pub(crate) async fn copy_question(
             export,
             target,
             ..
-        } => on_host(host, export, &target.path),
+        } => host_place(host, export, &target.path),
         Target::Workspace { path, .. } => in_workspace(path),
     };
+    let replaces = matches!(
+        to,
+        Target::Host {
+            rule: TargetRule::Replace { .. },
+            ..
+        } | Target::Workspace {
+            rule: LocalRule::Replace,
+            ..
+        }
+    );
     // The host that is changed, otherwise the one that is read. An attachment
     // that goes to the workspace touches none.
     let host = match (&from, &to) {
@@ -1036,10 +1080,13 @@ pub(crate) async fn copy_question(
         (Source::Workspace(_) | Source::Attachment(_), Target::Workspace { .. }) => None,
     };
     Ok(HostQuestion {
-        host: host.map_or_else(|| "workspace".to_owned(), |host| shown(&host.name)),
-        host_id: host.map(|host| shown(&host.id)).unwrap_or_default(),
+        action: HostAction::Copy,
+        host: host.map(|host| shown(&host.name)),
+        host_id: host.map(|host| shown(&host.id)),
         path: Some(source),
         target: Some(target),
+        replaces,
+        include_hidden: false,
         changes: None,
         account: None,
         profile: None,
@@ -1180,6 +1227,108 @@ mod tests {
         })
     }
 
+    fn on_home(path: &str) -> QuestionPlace {
+        QuestionPlace {
+            kind: PlaceKind::Host {
+                name: "server".to_owned(),
+                id: "h1".to_owned(),
+                export: "home".to_owned(),
+            },
+            path: path.to_owned(),
+        }
+    }
+
+    async fn asked(hosts: &FakeHosts, name: &str, arguments: Value) -> TestResult<HostQuestion> {
+        question(hosts, &tool_call(name, arguments))
+            .await
+            .ok_or_else(missing("question"))?
+            .map_err(ctx("question"))
+    }
+
+    #[tokio::test]
+    async fn the_question_tells_the_actions_apart() -> TestResult {
+        let hosts = FakeHosts::new("one\n");
+        let manage = |more: Value| {
+            let mut fields = json!({"host": "h1", "export": "home", "path": "dir/a"});
+            if let (Value::Object(fields), Value::Object(more)) = (&mut fields, more) {
+                fields.extend(more);
+            }
+            fields
+        };
+        for (arguments, action, target) in [
+            (
+                json!({"action": "create_folder"}),
+                HostAction::CreateFolder,
+                None,
+            ),
+            (
+                json!({"action": "restore", "trash_id": "t1"}),
+                HostAction::Restore,
+                None,
+            ),
+            (
+                json!({"action": "delete", "revision": "v1"}),
+                HostAction::Delete,
+                None,
+            ),
+            (
+                json!({"action": "rename", "revision": "v1", "new_name": "b"}),
+                HostAction::Rename,
+                Some(on_home("dir/b")),
+            ),
+            (
+                json!({"action": "move", "revision": "v1", "to_path": "c"}),
+                HostAction::Move,
+                Some(on_home("c")),
+            ),
+        ] {
+            let asked = asked(&hosts, HOSTS_MANAGE_TOOL, manage(arguments)).await?;
+            assert_eq!(asked.action, action);
+            assert!(asked.target == target, "{action:?}");
+            assert!(!asked.permanent && !asked.include_hidden, "{action:?}");
+        }
+        for include_hidden in [false, true] {
+            let purge = manage(json!({"revision": "v1", "include_hidden": include_hidden}));
+            let asked = asked(&hosts, HOSTS_PURGE_TOOL, purge).await?;
+            assert_eq!((asked.action, asked.permanent), (HostAction::Purge, true));
+            assert_eq!(asked.include_hidden, include_hidden);
+        }
+        assert_eq!(hosts.effects(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_question_of_a_copy_names_both_places_and_what_is_replaced() -> TestResult {
+        let hosts = FakeHosts::new("one\n");
+        let new = json!({"attachment": "photo.jpg", "to_path": "in/photo.jpg"});
+        let copy = asked(&hosts, HOSTS_COPY_TOOL, new).await?;
+        assert_eq!((copy.action, copy.replaces), (HostAction::Copy, false));
+        assert!(copy.host.is_none() && copy.host_id.is_none(), "no host is involved");
+        let (from, to) = (
+            copy.path.ok_or_else(missing("source"))?,
+            copy.target.ok_or_else(missing("target"))?,
+        );
+        assert!(from.kind == PlaceKind::Attachment && from.path == "photo.jpg");
+        assert!(to.kind == PlaceKind::Workspace && to.path == "in/photo.jpg");
+
+        let up = json!({
+            "from_path": "b", "to_host": "h1", "to_export": "home", "to_path": "a.txt",
+            "if_exists": "replace", "to_revision": hosts.revision(),
+        });
+        let copy = asked(&hosts, HOSTS_COPY_TOOL, up).await?;
+        assert!(copy.replaces && copy.target == Some(on_home("a.txt")));
+        assert_eq!(copy.host.as_deref(), Some("server"));
+
+        let down = json!({
+            "from_host": "h1", "from_export": "home", "from_path": "a.txt",
+            "from_revision": "v1", "to_path": "b", "if_exists": "replace",
+        });
+        let copy = asked(&hosts, HOSTS_COPY_TOOL, down).await?;
+        assert!(copy.replaces && copy.path == Some(on_home("a.txt")));
+        assert_eq!(hosts.effects(), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_question_shows_what_is_done_and_changes_nothing() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -1192,9 +1341,10 @@ mod tests {
             .map_err(ctx("question"))?;
         assert_eq!(hosts.effects(), 0);
         assert_eq!(
-            (asked.host.as_str(), asked.path.as_deref()),
-            ("server", Some("home: a.txt"))
+            (asked.action, asked.host.as_deref(), asked.host_id.as_deref()),
+            (HostAction::EditFile, Some("server"), Some("h1"))
         );
+        assert!(asked.path == Some(on_home("a.txt")));
         let shown = asked.changes.ok_or_else(missing("difference"))?;
         let before = hosts.state().text.clone();
         let done = json_of(call(&hosts, &context, HOSTS_EDIT_TOOL, arguments).await?)?;

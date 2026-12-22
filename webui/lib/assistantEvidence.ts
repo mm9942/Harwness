@@ -19,7 +19,7 @@ export const setupPlans = {
   active: "In Arbeit",
   complete: "Abgeschlossen",
   cancelled: "Abgebrochen",
-  stale: "Für ein anderes Profil oder einen anderen Datenordner erstellt",
+  stale: "Gehört zu einem früheren Stand dieser Installation, zum Beispiel vor einem Update",
   unknown: "Der Einrichtungsplan konnte nicht gelesen werden.",
 };
 
@@ -133,6 +133,8 @@ export type SetupStep = {
 export type SetupSteps = {
   observed_at: string; state: keyof typeof setupPlans; topology: keyof typeof setupTopologies | null;
   done: number | null; total: number | null; steps: SetupStep[];
+  // Leads to a usable plan where there is none. Also only text.
+  command: string | null;
 };
 
 type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
@@ -294,18 +296,22 @@ function validProposal(value: Proposal, start: number) {
     && (Object.keys(effects) as (keyof typeof effects)[]).every(key => typeof value[key] === "boolean");
 }
 
+function validCommand(value: unknown) {
+  return value === null || (typeof value === "string" && label(value) && value.length <= 256);
+}
+
 function validStep(value: SetupStep, observed: number) {
   return known(stepTitles, value.id) && typeof value.required === "boolean"
     && known(stepStates, value.state) && (value.reason === null || known(stepReasons, value.reason))
     && (value.observed_at === null || timestamp(value.observed_at) <= observed)
     && known(stepTargets, value.target) && known(stepActions, value.action)
-    && (value.command === null || (label(value.command) && value.command.length <= 256))
+    && validCommand(value.command)
     && typeof value.recheckable === "boolean";
 }
 
 function validSteps(value: SetupSteps) {
   const observed = timestamp(value.observed_at);
-  if (!known(setupPlans, value.state) || !Array.isArray(value.steps)) return false;
+  if (!known(setupPlans, value.state) || !Array.isArray(value.steps) || !validCommand(value.command)) return false;
   if (value.state === "unknown" || value.state === "not_started") {
     return value.steps.length === 0 && value.topology === null && value.done === null && value.total === null;
   }

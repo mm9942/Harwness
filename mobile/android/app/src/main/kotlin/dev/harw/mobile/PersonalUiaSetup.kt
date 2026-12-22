@@ -262,8 +262,11 @@ internal fun SetupStepCards(
         val state = stringResource(planStateText(steps.state))
         val topology = steps.topology?.let { stringResource(topologyText(it)) }
         Text(if (topology == null) state else "$topology · $state")
-        if (steps.state == MobilePersonalUiaSetupPlanState.NOT_STARTED) SelectionContainer {
-            Text(stringResource(R.string.uia_setup_steps_start), fontFamily = FontFamily.Monospace)
+        // Like the command of a step, only text for the operator.
+        steps.command?.let { command ->
+            SelectionContainer {
+                Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
         }
         val done = steps.requiredDone
         val total = steps.requiredTotal

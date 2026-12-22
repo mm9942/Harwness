@@ -531,12 +531,51 @@ memory_spaces remote unshare --ticket-id "$TICKET_ID" --mutation-id withdraw-one
 local_memory remote detach --alias palette --mutation-id detach-one
 ```
 
+## Renew the key
+
+These commands work on one store at a time. Without an option that is the hosted store of this assistant. Use `local_memory` for the local store, `--memory-mode private` for the private one, and `--shared-store` for the memory that your assistants share.
+
+```sh
+memory_spaces custody status
+memory_spaces custody rotate --mutation-id new-key
+```
+
+`rotate` seals everything under a new key and then removes the old one. Texts, revisions and grants stay the same. If a run is interrupted, the store stays readable. Repeat the same confirmed command to finish it. `previous_key_removed` tells you whether the old key is gone. A key has no expiry date.
+
+## Back up and restore a store
+
+Create a recovery key once. Keep it outside the Harwness directory and in another folder than the backups. Each folder must exist, belong to you and be writable only by you.
+
+```sh
+memory_spaces backup create-recovery-key --key-file /media/keys/memory.key --mutation-id recovery-key
+memory_spaces backup create --file /media/backup/memory-1 --key-file /media/keys/memory.key --mutation-id backup-1
+memory_spaces backup verify --file /media/backup/memory-1 --key-file /media/keys/memory.key
+memory_spaces backup restore --file /media/backup/memory-1 --key-file /media/keys/memory.key --mutation-id restore-1
+```
+
+Except for `verify`, check the preview and repeat the command with `--confirm`. Existing files are never overwritten. The key is never displayed.
+
+A backup holds one store. The shared memory is not part of an assistant's backup, so back it up separately with `--shared-store`. The private store also needs `--include-private`. Local conversation turns that use no entry are included only with `--include-turns`. Entries derived from other entries are left out, because their approval ends. Temporary chats, named facts of the first memory form, the Persona and transcripts are not included.
+
+A backup fits only the same store of the same assistant. For local and private stores it also fits only the same device enrollment. After a restore:
+
+- All grants, device enrollments and releases have ended. Approve again what you still need.
+- Automatic recall is off. Conversation profiles stay.
+- Entries you deleted after the backup stay deleted, and entries you added later stay.
+- If an entry differs, the text of the backup replaces the current one.
+
+A store that exists but cannot be read is not replaced. After a lost key, first move
+`memory-spaces-ID`, `.memory-floor-ID` and the matching `.uia-key-memory-*` folder to a safe place,
+then restore.
+
 ## Custody and scope
 
 The encrypted store uses the Harw V3 envelope. Keep `memory-spaces-*`,
 `.memory-floor-*` and `.uia-key-memory-*` owner-private. Exclude local and
 private state from synchronization and general backups. Protect custodian
-keys independently. A missing key or stale snapshot prevents reads. Disk
+keys independently, or use an encrypted backup as described above. The owner-only
+key file is no hardware boundary. If you lose both this key and the recovery
+key, the data is lost. A missing key or stale snapshot prevents reads. Disk
 encryption here does not defend against a compromised OS account or a
 complete rollback of keys and all state. The CLI activates local stores and
 exact read-only references on explicitly enrolled Internal services. Remote

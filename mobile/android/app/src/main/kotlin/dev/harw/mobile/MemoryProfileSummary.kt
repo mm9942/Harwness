@@ -366,6 +366,9 @@ private object MemoryProfileLabels {
     }
 }
 
+/** For a change of the profile or of the device's selection that another window sends. */
+internal fun forgetMemoryProfileLabel(slot: Any) = MemoryProfileLabels.forget(slot)
+
 private const val MaxMemoryProfileRetries = 3
 
 /** One automatic read per visit. It never retires the visit; a tap opens the pane. */
@@ -564,9 +567,9 @@ private fun MemoryProfilePane(props: PersonalUiaSlotProps) {
                     }
                     // These answers came before any effect.
                     Status.REFRESH_REQUIRED -> R.string.uia_notes_expired
-                    Status.DENIED, Status.UNSUPPORTED, Status.BUSY, Status.UNAVAILABLE ->
-                        managementNotice(status, null)
-                    Status.UNCONFIRMED, Status.REVOKED, Status.APPLIED, null ->
+                    Status.UNSUPPORTED, Status.BUSY, Status.UNAVAILABLE -> managementNotice(status, null)
+                    // The server can still refuse the answer after it stored the change.
+                    Status.DENIED, Status.UNCONFIRMED, Status.REVOKED, Status.APPLIED, null ->
                         R.string.uia_memory_profile_uncertain
                 }
             } catch (cancelled: CancellationException) {

@@ -13,8 +13,9 @@ use harw_protocol::uia::{
 use harw_tui::hosted::personal::{FactPick, TurnChoice, View, slots::memory_profile};
 use harwness_sdk::{
     AssistantMemoryNarrowing as Narrowing, AssistantMemoryProfileAction as ProfileAction,
-    AssistantMemoryProfileView as ProfileView, AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
-    AssistantMemoryRow, AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
+    AssistantMemoryProfileView as ProfileView, AssistantMemoryReply as Reply,
+    AssistantMemoryRequest, AssistantMemoryResult as Outcome, AssistantMemoryRow,
+    AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;

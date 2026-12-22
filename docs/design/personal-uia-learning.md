@@ -113,7 +113,7 @@ Preview each change and repeat it with `--confirm` and the shown value. A note f
 
 A note can be limited to one purpose or project. Some fields end a note after a fixed time. Private access data and instructions to the model are refused. An excluded conversation cannot be cited, and excluding it drops its proposed notes. Accepted notes stay until you remove them. Removing works while learning is paused, while the conversation is excluded or when the assistant is inactive. Removing an added field also removes its notes.
 
-Notes grant no permission and do not change the Persona or its history. `--share-with-model` marks a note for later use by a model. No note is sent to a provider yet.
+Notes grant no permission and do not change the Persona or its history. `--share-with-model` permits a note for the model. It is sent only if its classification is normal and a [standing approval](personal-uia-persona-disclosure.md#use-the-persona-in-every-message) names its field with `--include-notes`. For a field without a classification add `--sensitivity normal`. A note limited to a project is never sent. Lessons use `--include-lessons` instead.
 
 ## Share a lesson
 

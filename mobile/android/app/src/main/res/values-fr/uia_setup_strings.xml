@@ -31,7 +31,7 @@
     <string name="uia_setup_steps_plan_active">En cours</string>
     <string name="uia_setup_steps_plan_complete">Terminé</string>
     <string name="uia_setup_steps_plan_cancelled">Annulé</string>
-    <string name="uia_setup_steps_plan_stale">Créé pour un autre profil ou dossier de données</string>
+    <string name="uia_setup_steps_plan_stale">Correspond à un état antérieur de cette installation, par exemple avant une mise à jour</string>
     <string name="uia_setup_steps_plan_unknown">Le plan de configuration n’a pas pu être lu.</string>
     <string name="uia_setup_steps_topology_computer">Cet ordinateur</string>
     <string name="uia_setup_steps_topology_gateway">Cet ordinateur avec passerelle</string>

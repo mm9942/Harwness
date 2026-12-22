@@ -756,6 +756,10 @@ mod step_tests {
     fn every_shown_command_is_one_the_operator_can_enter() -> TestResult {
         use clap::{Parser as _, ValueEnum as _};
         let receipt = ContentDigest::of(b"receipt").to_string();
+        let plan = AssistantSetupSteps {
+            state: AssistantSetupPlanState::Active,
+            ..unknown_steps()
+        };
         for id in StepId::value_variants() {
             let step = AssistantSetupStep {
                 id: step_id(*id),
@@ -764,7 +768,7 @@ mod step_tests {
                 reason: None,
                 observed_at: None,
             };
-            let command = step.operator_command().ok_or("operator command")?;
+            let command = plan.command_for(&step).ok_or("operator command")?;
             let command = command.replace("BOOTSTRAP", &receipt);
             crate::cli::Cli::try_parse_from(command.split(' '))?;
         }

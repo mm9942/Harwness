@@ -10,7 +10,11 @@ use std::{
 };
 
 use harw_fsutil::{OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow};
-use harw_plan::{FileGoalStore, FilePlanStore, Goal, Plan, PlanMeta, PlanToolConfig};
+use harw_knowledge::workbench::assistant::link::{Standing, Target};
+use harw_plan::{
+    FileGoalStore, FilePlanStore, Goal, GoalStatus, Plan, PlanMeta, PlanNode, PlanNodeStatus,
+    PlanToolConfig,
+};
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, TenantId};
 use serde::{Deserialize, Serialize};
@@ -263,7 +267,133 @@ fn plan_pin(
     .transpose()
 }
 
+/// Digest of what a linked goal says. Work on the goal raises its revision
+/// without changing this.
+fn goal_text(goal: &Goal) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.link.goal/v1",
+        &goal.statement,
+        &goal.non_goals,
+        &goal.acceptance_criteria,
+        matches!(goal.status, GoalStatus::Abandoned | GoalStatus::Superseded),
+    ))
+}
+
+/// The same for a task. Every other task of the plan stays out of it.
+pub(super) fn task_text(task: &PlanNode) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.link.task/v1",
+        &task.objective,
+        &task.acceptance_criteria,
+        matches!(
+            task.status,
+            PlanNodeStatus::Superseded | PlanNodeStatus::Invalidated
+        ),
+    ))
+}
+
+/// Revision and text digest of a linked goal or task. Only a task missing
+/// from its own plan is gone. Another active goal or plan says nothing.
+fn seen(records: Records<'_>, target: &Target) -> Result<(u64, ContentDigest), Standing> {
+    match target {
+        Target::Goal { id, .. } => {
+            let goal = records
+                .goal
+                .filter(|goal| goal.id.as_str() == id)
+                .ok_or(Standing::Unknown)?;
+            let text = goal_text(goal).map_err(|_| Standing::Unknown)?;
+            Ok((goal.revision, text))
+        }
+        Target::Task { plan, id, .. } => {
+            let (plan, _) = records
+                .plan
+                .filter(|(row, _)| row.id.as_str() == plan)
+                .ok_or(Standing::Unknown)?;
+            let task = plan
+                .nodes
+                .iter()
+                .find(|task| task.id.as_str() == id)
+                .ok_or(Standing::Gone)?;
+            let text = task_text(task).map_err(|_| Standing::Unknown)?;
+            Ok((plan.revision.value(), text))
+        }
+        _ => Err(Standing::Unknown),
+    }
+}
+
 impl Selection {
+    /// Names the project of a link without its path.
+    pub(in crate::personal_uia_workbench) fn project(
+        &self,
+        scope: ContentDigest,
+    ) -> Result<ContentDigest, HostError> {
+        digest(&(
+            "harw.personal-uia.link.project/v1",
+            scope,
+            &self.workspace,
+        ))
+    }
+
+    /// For the preview on the owner device only.
+    pub(in crate::personal_uia_workbench) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Read the active goal and plan at their present revision. This serves
+    /// the state of links and the search for an existing task, never a change.
+    pub(super) fn observe<T>(
+        &self,
+        stores: &Stores,
+        tenant: &TenantId,
+        inspect: impl FnOnce(Records<'_>) -> T,
+    ) -> Result<T, HostError> {
+        stores.read(|records| {
+            goal_pin(records.goal, tenant)?;
+            plan_pin(records.plan, tenant)?;
+            Ok(inspect(records))
+        })?
+    }
+
+    /// Look up linked goals and tasks of this project, in the given order.
+    pub(in crate::personal_uia_workbench) fn look(
+        &self,
+        home: &Path,
+        profile: &str,
+        tenant: &TenantId,
+        targets: &[&Target],
+    ) -> Result<Vec<Result<(u64, ContentDigest), Standing>>, HostError> {
+        let stores = self.stores(home, profile)?;
+        self.observe(&stores, tenant, |records| {
+            targets.iter().map(|target| seen(records, target)).collect()
+        })
+    }
+
+    /// The active goal, or the named task of the active plan, as a link
+    /// target.
+    pub(in crate::personal_uia_workbench) fn target(
+        &self,
+        home: &Path,
+        profile: &str,
+        tenant: &TenantId,
+        scope: ContentDigest,
+        task: Option<&str>,
+    ) -> Result<Target, HostError> {
+        let project = self.project(scope)?;
+        let stores = self.stores(home, profile)?;
+        self.observe(&stores, tenant, |records| match task {
+            None => records.goal.map(|goal| Target::Goal {
+                project,
+                id: goal.id.as_str().to_owned(),
+            }),
+            Some(id) => records.plan.map(|(plan, _)| Target::Task {
+                project,
+                plan: plan.id.as_str().to_owned(),
+                id: id.to_owned(),
+            }),
+        })?
+        .ok_or_else(invalid)
+    }
+
     pub(super) fn capture(
         owner: &Owner<'_>,
         cwd: &Path,
@@ -288,6 +418,28 @@ impl Selection {
                 workspace,
                 context,
                 goal: goal_pin(records.goal, tenant)?,
+                plan: plan_pin(records.plan, tenant)?,
+                catalog: stores.catalog_generation()?,
+            })
+        })?
+    }
+
+    /// The present plan of a project, as an approved review captures it.
+    #[cfg(test)]
+    pub(super) fn fixture(
+        home: &Path,
+        profile: &str,
+        workspace: &Path,
+        tenant: &TenantId,
+    ) -> Result<Self, HostError> {
+        let roots = Roots::open(home, profile, workspace, false, true)?;
+        let context = roots.context;
+        let stores = roots.stores()?;
+        stores.read(|records| {
+            Ok(Self {
+                workspace: workspace.to_owned(),
+                context,
+                goal: None,
                 plan: plan_pin(records.plan, tenant)?,
                 catalog: stores.catalog_generation()?,
             })

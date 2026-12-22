@@ -14,7 +14,8 @@
 //! submitted once with them. Input that ends meanwhile waits for that.
 //!
 //! Live token deltas are not rendered; a finished item is printed when the
-//! host reports it (replay and live therefore look the same).
+//! host reports it (replay and live therefore look the same). A wait for a
+//! provider rate limit is one line, however often the host repeats it.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -22,7 +23,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachAck, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, HelloParams,
@@ -58,6 +59,9 @@ const MAX_REATTACH: u32 = 8;
 /// Bound on attaching to the successor of a renewed connection. The old
 /// connection waits meanwhile.
 const RENEWAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(12);
+/// A rate-limit wait gets a new line only when it ends later than the printed
+/// one by more than this. The host repeats a running wait every few seconds.
+const RETRY_NOTICE_SLACK: Duration = Duration::from_secs(5);
 /// Bound on asking the host which attachments it takes.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(12);
 /// Percent between two progress lines of one upload.
@@ -403,9 +407,43 @@ fn text_of(parts: &[ContentPart]) -> String {
         .join("\n")
 }
 
-// Keep one attach tail of printed notice IDs across lag recovery and managed
-// reconnect. A live item and its durable replay can have different cursors.
-type RecentNotices = VecDeque<(SessionId, ItemId)>;
+/// What was printed already and must not be printed again.
+#[derive(Default)]
+struct RecentNotices {
+    // Keep one attach tail of printed notice IDs across lag recovery and managed
+    // reconnect. A live item and its durable replay can have different cursors.
+    shown: VecDeque<(SessionId, ItemId)>,
+    /// When the rate-limit wait that was printed last ends.
+    retry_due: Option<Instant>,
+}
+
+impl RecentNotices {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The line for a rate-limit wait that ends in `wait`; `None` when the
+    /// printed one still holds.
+    fn retry_line(&mut self, wait: Duration) -> Option<String> {
+        let due = Instant::now().checked_add(wait)?;
+        if self
+            .retry_due
+            .is_some_and(|shown| due.saturating_duration_since(shown) <= RETRY_NOTICE_SLACK)
+        {
+            return None;
+        }
+        self.retry_due = Some(due);
+        let seconds = wait
+            .as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0));
+        let line = tr_args(
+            "chrome.provider_retry",
+            "{spinner} Rate limited · Retry in {seconds}s · ",
+            &[("spinner", "--"), ("seconds", &seconds.to_string())],
+        );
+        Some(line.trim_end_matches(" · ").to_owned())
+    }
+}
 
 fn render_turn(
     event: &TurnEvent,
@@ -457,15 +495,15 @@ fn render_turn(
             TurnItem::BackgroundResult(item) => {
                 if &item.turn == turn_id && item.result.valid_for(recipient) {
                     let key = (recipient.clone(), item.result.id().clone());
-                    if notices.contains(&key) {
+                    if notices.shown.contains(&key) {
                         return Ok(());
                     }
                     let text = crate::sanitize::sanitize_display(item.result.body());
                     writeln!(out, "{tag}{}", text)?;
-                    if notices.len() >= DEFAULT_TAIL_ITEMS as usize {
-                        notices.pop_front();
+                    if notices.shown.len() >= DEFAULT_TAIL_ITEMS as usize {
+                        notices.shown.pop_front();
                     }
-                    notices.push_back(key);
+                    notices.shown.push_back(key);
                 }
             }
             TurnItem::Error(e) => {
@@ -637,6 +675,15 @@ impl View<'_> {
         }
         match &env.frame {
             SessionFrame::Turn(event) => {
+                if matches!(
+                    event,
+                    TurnEvent::TurnStarted { .. }
+                        | TurnEvent::TurnCompleted { .. }
+                        | TurnEvent::TurnFailed { .. }
+                        | TurnEvent::TurnAborted { .. }
+                ) {
+                    self.notices.retry_due = None;
+                }
                 render_turn(event, &self.session, None, &mut self.notices, self.out)?;
             }
             SessionFrame::Child {
@@ -727,6 +774,16 @@ impl View<'_> {
                         .join(", ")
                 )?;
             }
+            SessionFrame::RateLimit {
+                retry_after_ms: Some(ms),
+            } => {
+                if let Some(line) = self.notices.retry_line(Duration::from_millis(*ms)) {
+                    writeln!(self.out, "{line}")?;
+                }
+            }
+            SessionFrame::RateLimit {
+                retry_after_ms: None,
+            } => self.notices.retry_due = None,
             _ => {}
         }
         if !approval_control {
@@ -2020,7 +2077,7 @@ mod tests {
         render_turn(&event, &SessionId::new(), None, &mut notices, &mut out)?;
         render_turn(&wrong, &recipient, None, &mut notices, &mut out)?;
         assert!(out.is_empty());
-        assert!(notices.is_empty());
+        assert!(notices.shown.is_empty());
         render_turn(&event, &recipient, Some("worker"), &mut notices, &mut out)?;
         assert_eq!(out, b"[worker] worker result\n");
         Ok(())
@@ -2039,8 +2096,8 @@ mod tests {
             render_turn(&event, &recipient, None, &mut notices, &mut out)?;
             render_turn(&event, &recipient, None, &mut notices, &mut out)?;
         }
-        assert_eq!(notices.len(), DEFAULT_TAIL_ITEMS as usize);
-        assert!(!notices.contains(&(recipient, oldest)));
+        assert_eq!(notices.shown.len(), DEFAULT_TAIL_ITEMS as usize);
+        assert!(!notices.shown.contains(&(recipient, oldest)));
         assert_eq!(
             out.len(),
             (DEFAULT_TAIL_ITEMS as usize + 1) * b"same text\n".len()
@@ -2903,6 +2960,60 @@ mod tests {
             command_cursor: LineCursor::default(),
             out,
         }
+    }
+
+    #[test]
+    fn a_rate_limit_wait_is_one_line_until_it_ends() -> Result<(), AttachError> {
+        let port = Arc::new(Fake::default());
+        let session = SessionId::from_str("same-session");
+        let wait = |retry_after_ms| control(&session, SessionFrame::RateLimit { retry_after_ms });
+        let child = control(
+            &session,
+            SessionFrame::Child {
+                agent: SessionId::new(),
+                parent: Some(session.clone()),
+                role: "explorer".into(),
+                event: TurnEvent::TurnCompleted {
+                    turn_id: harw_types::TurnId::new(),
+                    usage: None,
+                },
+            },
+        );
+
+        let mut out = Vec::new();
+        let mut view = approval_view(&port, &mut out);
+        // The host repeats the wait; a child of the turn does not end it.
+        for frame in [
+            wait(Some(20_000)),
+            wait(Some(10_000)),
+            child,
+            wait(Some(10_000)),
+            wait(None),
+            wait(Some(5_000)),
+        ] {
+            view.on_frame(&frame)?;
+        }
+        drop(view);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "-- Rate limited · Retry in 20s",
+                "-- Rate limited · Retry in 5s"
+            ]
+        );
+
+        // Due now is not the end of the wait.
+        let mut out = Vec::new();
+        let mut view = approval_view(&port, &mut out);
+        view.on_frame(&wait(Some(0)))?;
+        view.on_frame(&wait(Some(0)))?;
+        drop(view);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "-- Rate limited · Retry in 0s\n"
+        );
+        Ok(())
     }
 
     #[tokio::test]

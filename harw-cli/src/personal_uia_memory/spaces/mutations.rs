@@ -7,11 +7,13 @@ use std::{
     num::NonZeroU64,
 };
 
+use harw_knowledge::workbench::assistant::link::Standing;
 use harw_memory::{learning_gate::looks_like_instruction, routing::federation::MAX_SELECTION};
 use harw_secrets::SecretRecord;
 
 use super::super::{
     EXPIRY_REQUIRED, GrantDetails, MAX_TTL, check_expiry, check_owner_expiry, custody,
+    read_fact_body,
 };
 use super::model::{Grant, Origin, Profile, Record, Space, ValueRecord};
 use super::*;
@@ -320,7 +322,10 @@ impl State {
             | Action::ShowTurn { .. }
             | Action::History { .. }
             | Action::Ask(_)
-            | Action::Temporary(_) => Err(unavailable()),
+            | Action::Temporary(_)
+            // Both are settled before a change reaches this function.
+            | Action::Custody(_)
+            | Action::Backup(_) => Err(unavailable()),
         }
     }
 
@@ -590,4 +595,202 @@ impl State {
 struct WritePlan {
     deadline: Timestamp,
     origins: Vec<Origin>,
+}
+
+/// Revisions of facts for links that point to them, without their text. Only
+/// a tombstone proves that a fact was removed.
+fn standings(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    facts: &[(&str, &str)],
+) -> Result<Vec<Standing>, HostError> {
+    let mut store = store::Store::existing(context.instance, namespace, false)?;
+    let state = store.read()?;
+    store.current()?;
+    let standing = |space: &str, fact: &str| {
+        let space = state.spaces.get(space).filter(|space| {
+            space.online && space.external.is_none() && space.visible(context)
+        })?;
+        let record = space.records.get(fact)?;
+        Some(match record.value {
+            Some(_) => Standing::Live(record.revision.get()),
+            None => Standing::Gone,
+        })
+    };
+    Ok(facts
+        .iter()
+        .map(|(space, fact)| standing(space, fact).unwrap_or(Standing::Unknown))
+        .collect())
+}
+
+/// One new fact with the exact text of a note.
+fn promotion(space: &str, fact: &str, mutation: &str, confirm: Option<&str>) -> SpaceArgs {
+    SpaceArgs {
+        mode: Mode::Hosted,
+        mutation_id: Some(mutation.to_owned()),
+        confirm: confirm.map(str::to_owned),
+        action: Action::Write {
+            selector: Selector {
+                space: space.to_owned(),
+                fact: fact.to_owned(),
+            },
+            expected_revision: 0,
+            derived_from: None,
+        },
+    }
+}
+
+/// Both work inside the notebook lock. Its caller already holds the device
+/// grant, so neither takes it again.
+impl Target {
+    /// Look up linked facts of the hosted store, in the given order. This
+    /// needs no read grant, because it releases revisions only.
+    pub(crate) fn linked_facts(
+        home: &Path,
+        remote: &Path,
+        directory: &File,
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        facts: &[(&str, &str)],
+    ) -> Result<Vec<Standing>, HostError> {
+        if !crate::personal_uia_lifecycle::hosted_here(home, catalog) {
+            return Err(HostError::Revoked);
+        }
+        require_owner(remote, member)?;
+        let context = Context {
+            home,
+            instance: directory,
+            catalog,
+            member,
+            identity: Identity::from_member(member),
+            send: None,
+            device_grant: None,
+            processor: None,
+            source_epoch: None,
+            now: Timestamp::now(),
+        };
+        standings(
+            &context,
+            &Namespace::new(catalog, member, Mode::Hosted)?,
+            facts,
+        )
+    }
+
+    /// Preview or write one new fact from a note, like the ordinary write
+    /// command. The write destination and its grant stay required.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promote_note(
+        &self,
+        home: &Path,
+        directory: &File,
+        catalog: &PersonalUiaRecord,
+        grant: (NonZeroU64, Timestamp),
+        (space, fact): (&str, &str),
+        body: &str,
+        mutation: &str,
+        confirm: Option<&str>,
+    ) -> Result<Value, HostError> {
+        let args = promotion(space, fact, mutation, confirm);
+        let body = read_fact_body(body.as_bytes()).map_err(HostError::Denied)?;
+        let member = self.member();
+        let check = || {
+            require_host(home, catalog, &args.action)?;
+            require_owner(self.remote_dir(), member)
+        };
+        check()?;
+        let context = Context {
+            home,
+            instance: directory,
+            catalog,
+            member,
+            identity: Identity::from_member(member),
+            send: None,
+            device_grant: Some(grant),
+            processor: None,
+            source_epoch: None,
+            now: Timestamp::now(),
+        };
+        let scope = digest(&(self.profile_name(), self.directory_identity()?, catalog))?;
+        execute(
+            &context,
+            &Namespace::new(catalog, member, Mode::Hosted)?,
+            &args,
+            Some(body.as_str()),
+            scope,
+            check,
+        )
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::super::tests::{Fixture, selector, write};
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn look(f: &Fixture, facts: &[(&str, &str)]) -> Result<Vec<Standing>, HostError> {
+        standings(&f.context(false), &f.namespace()?, facts)
+    }
+
+    #[test]
+    fn a_linked_fact_is_only_gone_after_it_was_forgotten() -> TestResult {
+        let f = Fixture::new(Mode::Hosted)?;
+        // Without a store nothing is known, and none is created.
+        assert!(look(&f, &[("a", "label")]).is_err());
+        f.create("a")?;
+        f.create("b")?;
+        f.select(&["a"], "a", 0)?;
+        f.allow("write-a", Right::Write, "a")?;
+        f.change("first", write("a", 0, None), Some("Tomatoes want water"))?;
+        let facts = [("a", "label"), ("a", "other"), ("b", "label"), ("c", "label")];
+        let unknown = Standing::Unknown;
+        assert_eq!(look(&f, &facts)?, [Standing::Live(1), unknown, unknown, unknown]);
+        f.change("second", write("a", 1, None), Some("Tomatoes want shade"))?;
+        assert_eq!(look(&f, &facts[..1])?, [Standing::Live(2)]);
+        let paused = |online| Action::Availability {
+            space: "a".into(),
+            online,
+        };
+        f.change("pause", paused(false), None)?;
+        assert_eq!(look(&f, &facts[..1])?, [unknown]);
+        f.change("resume", paused(true), None)?;
+        let forget = Action::Forget {
+            selector: selector("a"),
+            expected_revision: 2,
+        };
+        f.change("forget", forget, None)?;
+        assert_eq!(look(&f, &facts[..1])?, [Standing::Gone]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_becomes_one_fact_only_after_its_confirmation() -> TestResult {
+        let f = Fixture::new(Mode::Hosted)?;
+        f.create("a")?;
+        let promote = |confirm: Option<&str>| {
+            let args = promotion("a", "label", "note-1", confirm);
+            f.call(&args, Some("Tomatoes want water\n"))
+        };
+        // A notebook right alone writes no memory.
+        assert!(promote(None).is_err());
+        f.select(&["a"], "a", 0)?;
+        assert!(promote(None).is_err());
+        f.allow("write-a", Right::Write, "a")?;
+        let preview = promote(None)?;
+        assert_eq!(preview["state"], "preview");
+        assert_eq!(preview["record_revision"], 1);
+        assert_eq!(look(&f, &[("a", "label")])?, [Standing::Unknown]);
+        assert!(promote(Some(&"0".repeat(64))).is_err());
+        let token = preview["confirmation"].as_str().ok_or("confirmation")?;
+        assert_eq!(promote(Some(token))?["state"], "applied");
+        assert_eq!(look(&f, &[("a", "label")])?, [Standing::Live(1)]);
+        let again = promote(None)?;
+        assert_eq!(again["state"], "replayed");
+        assert_eq!(again["record_revision"], 1);
+        // Another note never replaces the existing fact.
+        let other = promotion("a", "label", "note-2", None);
+        assert!(f.call(&other, Some("Something else\n")).is_err());
+        Ok(())
+    }
 }

@@ -10,6 +10,7 @@ mod intents;
 mod lessons;
 mod memory;
 mod metrics;
+mod notes;
 mod remember;
 mod setup;
 mod topic_recall;
@@ -54,12 +55,13 @@ type Prepare = fn(
 ) -> Option<Preparation>;
 type Listen = fn(&Submission, &PersonalForegroundMessage) -> Option<FollowUp>;
 
-const BEFORE: [Prepare; 9] = [
+const BEFORE: [Prepare; 10] = [
     checkpoint::prepare,
     topic_recall::prepare,
     working_context::prepare,
     memory::prepare,
     lessons::prepare,
+    notes::prepare,
     setup::prepare,
     defense::prepare,
     contact::prepare,

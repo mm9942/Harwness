@@ -2,6 +2,9 @@
 //! Dream launcher, transcript collection, tool dispatch or raw report storage.
 //! The private journal reserves the event before any provider I/O. Recovery
 //! consumes a terminal job receipt, never another inference.
+//!
+//! The daily look back uses the same kind of row, the same limits and the same
+//! route. Its job row names only the digest of its sources and a count.
 
 use std::time::Duration;
 
@@ -11,6 +14,7 @@ use harw_job_runtime::{
     Budget, Job, JobKind, JobOutcome, JobScope, JobState, Lease, LeaseToken, RetryPolicy, StoredJob,
 };
 use harw_ops::dream_run::{DreamFuture, DreamReasoner};
+use harw_session_host::uia_catalog::PersonalUiaModelRoute;
 use harw_session_store::{CompleteRequest, JobStore};
 use harw_types::{ApprovalActor, WorkId, WorkspaceId};
 
@@ -19,6 +23,9 @@ use super::*;
 const HOLDER: &str = "personal-uia-reflection";
 const MAX_OUTPUT: u32 = 128;
 const WALL_SECONDS: i64 = 45;
+/// Above the largest request of a look back in bytes, because no token is
+/// shorter than one byte.
+const LOOK_BACK_TOKENS: u64 = 64 * 1024;
 const RULES: &str = "Evaluate the bounded descriptive candidate using the verified counts. A checkpoint does not establish owner acceptance, new authority, or why a later attempt was needed. Return one JSON object with exactly field, scope and value from the candidate. Return null for value if uncertain. No prose or actions.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +73,227 @@ fn job_result(check: &Check, accepted: bool) -> Value {
     json!({"receipt":check.receipt, "accepted":accepted})
 }
 
+/// One running Dream row with a single fenced attempt and no tools. The caller
+/// admits it.
+fn running_job(
+    record: &PersonalUiaRecord,
+    now: Timestamp,
+    max_tokens: Option<u64>,
+    input: impl FnOnce(&LeaseToken) -> Result<Value, HostError>,
+) -> Result<(StoredJob, LeaseToken), HostError> {
+    let id = WorkId::new();
+    let lease = Lease::acquire_fenced(
+        id.clone(),
+        HOLDER,
+        now,
+        SignedDuration::from_secs(WALL_SECONDS + 15),
+        1,
+        WorkId::new().as_str(),
+    )
+    .map_err(|_| HostError::Revoked)?;
+    let token = lease.token();
+    let input = input(&token)?;
+    let mut job = Job::new(
+        id,
+        JobKind::Dream,
+        Budget {
+            max_tokens,
+            max_wall: Some(SignedDuration::from_secs(WALL_SECONDS)),
+            max_tool_calls: Some(0),
+        },
+        RetryPolicy {
+            max_attempts: 1,
+            base_delay: SignedDuration::from_secs(30),
+            factor: 2.0,
+            max_delay: SignedDuration::from_secs(30),
+            jitter: 0.0,
+        },
+        now,
+    );
+    job.state = JobState::Running;
+    let row = StoredJob {
+        job,
+        scope: scope(record),
+        input,
+        submitted_at: now,
+        not_before: now,
+        lease: Some(lease),
+        lease_epoch: 1,
+        completion: None,
+        cancellation: None,
+        revision: 0,
+        trace: None,
+    };
+    Ok((row, token))
+}
+
+/// Whether this exact attempt still runs.
+fn attempt_runs(
+    target: &Target,
+    record: &PersonalUiaRecord,
+    token: &LeaseToken,
+    input: &Value,
+) -> Result<(), HostError> {
+    let row = JobStore::new(&target.instance_dir())
+        .get(&token.work_id)
+        .map_err(|_| HostError::Revoked)?;
+    if row.job.kind != JobKind::Dream
+        || row.job.state != JobState::Running
+        || row.cancellation.is_some()
+        || row.completion.is_some()
+        || row.scope != scope(record)
+        || row.input != *input
+        || row
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.token() != *token || Timestamp::now() >= lease.expires_at)
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
+}
+
+fn look_back_input(binding: ContentDigest) -> Value {
+    json!({"kind":"personal-uia-look-back", "binding":binding})
+}
+
+/// The job row of one daily look back. It never holds a source or an answer,
+/// because job rows are plain files.
+#[derive(Clone)]
+pub(crate) struct LookBackJob {
+    binding: ContentDigest,
+    token: LeaseToken,
+}
+
+impl LookBackJob {
+    pub(crate) fn id(&self) -> &WorkId {
+        &self.token.work_id
+    }
+
+    pub(crate) fn running(&self, target: &Target) -> bool {
+        let input = look_back_input(self.binding);
+        attempt_runs(target, target.record(), &self.token, &input).is_ok()
+    }
+
+    /// Record the number of candidates or a fixed reason.
+    pub(crate) fn complete(
+        self,
+        target: &Target,
+        outcome: Result<u8, &'static str>,
+    ) -> Result<(), HostError> {
+        let outcome = match outcome {
+            Ok(candidates) => JobOutcome::Succeeded {
+                result: json!({"candidates":candidates}),
+            },
+            Err(reason) => JobOutcome::Failed {
+                reason: reason.into(),
+            },
+        };
+        JobStore::new(&target.instance_dir()).complete(
+            &self.token.work_id,
+            &CompleteRequest {
+                token: self.token.clone(),
+                completed_at: Timestamp::now(),
+                outcome,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+fn standing_destination(
+    config: &harw_config::ResolvedConfig,
+    route: &PersonalUiaModelRoute,
+) -> Result<ContentDigest, HostError> {
+    processor_route_for_config(config, &route.provider, &route.model, NonZeroU64::MIN)
+        .map(|processor| ContentDigest::of(processor.as_bytes()))
+        .map_err(|_| HostError::Revoked)
+}
+
+/// The reflection route as the owner approves it for the daily look back.
+pub(crate) struct LookBackRoute {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    /// Bound to provider, model, endpoint, headers and secret reference, but
+    /// not to the configuration revision. Otherwise every other change of the
+    /// settings would end a standing approval.
+    pub(crate) destination: ContentDigest,
+    /// The same processor as an approval of a memory names it.
+    pub(crate) processor: String,
+}
+
+impl Target {
+    /// The caller holds the catalog on this exact record. `binding` is the
+    /// digest of the sources.
+    pub(crate) fn admit_look_back(
+        &self,
+        record: &PersonalUiaRecord,
+        binding: ContentDigest,
+    ) -> Result<LookBackJob, HostError> {
+        self.require_new_work()?;
+        let (row, token) =
+            running_job(record, Timestamp::now(), Some(LOOK_BACK_TOKENS), |_| {
+                Ok(look_back_input(binding))
+            })?;
+        JobStore::new(&self.instance_dir())
+            .admit(&row)
+            .map_err(|_| HostError::Revoked)?;
+        Ok(LookBackJob { binding, token })
+    }
+
+    pub(crate) fn look_back_route(
+        &self,
+        home: &Path,
+        directory: &File,
+        record: &PersonalUiaRecord,
+    ) -> Result<LookBackRoute, HostError> {
+        let (_, config) = installed_persona_base(home, self, record)?;
+        let route =
+            crate::personal_uia_chat_settings::reflection_route(&config, directory, record)?;
+        Ok(LookBackRoute {
+            destination: standing_destination(&config, &route)?,
+            provider: route.provider.as_str().to_owned(),
+            model: route.model.as_str().to_owned(),
+            processor: processor(&config, directory, record)?,
+        })
+    }
+
+    /// The model of exactly the approved destination. Building it reads a
+    /// secret, so the caller holds no lock.
+    pub(crate) fn look_back_model(
+        &self,
+        home: &Path,
+        destination: ContentDigest,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Arc<dyn ModelProvider>, HostError> {
+        let (config, route) =
+            self.with_current_work_directory_at_live_epoch(|directory, _, record, _| {
+                let (_, config) = installed_persona_base(home, self, record)?;
+                let route = crate::personal_uia_chat_settings::reflection_route(
+                    &config, directory, record,
+                )?;
+                if standing_destination(&config, &route)? != destination {
+                    return Err(HostError::Revoked);
+                }
+                Ok((config, route))
+            })?;
+        let resolver =
+            crate::secret_store::open_personal_uia_secret_resolver(home, &config, &route.provider)
+                .map_err(|_| HostError::Revoked)?;
+        harw_runtime::model::build_personal_work_model(
+            home,
+            &config,
+            &route.provider,
+            &route.model,
+            resolver
+                .as_ref()
+                .map(|value| value as &dyn harw_runtime::SecretResolver),
+            current,
+        )
+        .map_err(|_| HostError::Revoked)
+    }
+}
+
 impl Pending {
     pub(super) fn reserve(
         ctx: &Context<'_>,
@@ -79,60 +307,22 @@ impl Pending {
         if !policy.allow_model || now >= policy.expires_at || check.verdict != Verdict::Applied {
             return Err(HostError::Revoked);
         }
-        let id = WorkId::new();
-        let lease = Lease::acquire_fenced(
-            id.clone(),
-            HOLDER,
-            now,
-            SignedDuration::from_secs(WALL_SECONDS + 15),
-            1,
-            WorkId::new().as_str(),
-        )
-        .map_err(|_| HostError::Revoked)?;
-        let token = lease.token();
-        check.verdict = Verdict::Reserved;
-        check.after = check.before;
-        check.reservation = Some(Reservation {
-            job: id.clone(),
-            generation: ctx
-                .state
-                .generation
-                .checked_add(1)
-                .ok_or(HostError::Revoked)?,
-            epoch: ctx.epoch,
-            lease_commitment: token.endpoint_commitment(),
-        });
-        let mut job = Job::new(
-            id.clone(),
-            JobKind::Dream,
-            Budget {
-                max_tokens: Some(2048),
-                max_wall: Some(SignedDuration::from_secs(WALL_SECONDS)),
-                max_tool_calls: Some(0),
-            },
-            RetryPolicy {
-                max_attempts: 1,
-                base_delay: SignedDuration::from_secs(30),
-                factor: 2.0,
-                max_delay: SignedDuration::from_secs(30),
-                jitter: 0.0,
-            },
-            now,
-        );
-        job.state = JobState::Running;
-        let row = StoredJob {
-            job,
-            scope: scope(ctx.record),
-            input: job_input(&check),
-            submitted_at: now,
-            not_before: now,
-            lease: Some(lease),
-            lease_epoch: 1,
-            completion: None,
-            cancellation: None,
-            revision: 0,
-            trace: None,
-        };
+        let (row, token) = running_job(ctx.record, now, Some(2048), |token| {
+            check.verdict = Verdict::Reserved;
+            check.after = check.before;
+            check.reservation = Some(Reservation {
+                job: token.work_id.clone(),
+                generation: ctx
+                    .state
+                    .generation
+                    .checked_add(1)
+                    .ok_or(HostError::Revoked)?,
+                epoch: ctx.epoch,
+                lease_commitment: token.endpoint_commitment(),
+            });
+            Ok(job_input(&check))
+        })?;
+        let id = token.work_id.clone();
         let mut state = ctx.state.clone();
         let fields = state.record(&ctx.snapshot, event, policy, check.clone(), false)?;
         let jobs = JobStore::new(&ctx.target.instance_dir());
@@ -206,22 +396,7 @@ impl Pending {
 
     fn admitted(&self, home: &Path, target: &Target) -> bool {
         self.with_current(home, target, |ctx, _, _| {
-            let row = JobStore::new(&target.instance_dir())
-                .get(&self.token.work_id)
-                .map_err(|_| HostError::Revoked)?;
-            if row.job.kind != JobKind::Dream
-                || row.job.state != JobState::Running
-                || row.cancellation.is_some()
-                || row.completion.is_some()
-                || row.scope != scope(ctx.record)
-                || row.input != job_input(&self.check)
-                || row.lease.as_ref().is_none_or(|lease| {
-                    lease.token() != self.token || Timestamp::now() >= lease.expires_at
-                })
-            {
-                return Err(HostError::Revoked);
-            }
-            Ok(())
+            attempt_runs(target, ctx.record, &self.token, &job_input(&self.check))
         })
         .is_ok()
     }
@@ -498,6 +673,24 @@ mod tests {
                 .contains(&event.witness.to_string())
         );
         assert!(!payload(event).to_string().contains(&event.id.to_string()));
+    }
+
+    #[test]
+    fn a_look_back_row_names_only_a_digest_and_one_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let binding = ContentDigest::of(b"sources");
+        let input = look_back_input(binding);
+        assert_eq!(input.as_object().map(serde_json::Map::len), Some(2));
+        let record = super::super::super::store::tests::fixture()?;
+        let now = Timestamp::now();
+        let (row, token) = running_job(&record, now, Some(1), |_| Ok(input.clone()))?;
+        assert_eq!(row.job.id, token.work_id);
+        assert_eq!(row.job.kind, JobKind::Dream);
+        assert!(row.job.state == JobState::Running && row.completion.is_none());
+        assert_eq!(row.job.retry.max_attempts, 1);
+        assert_eq!(row.job.budget.max_tool_calls, Some(0));
+        assert_eq!(row.input, input);
+        Ok(())
     }
 
     struct Invalid(AtomicUsize);

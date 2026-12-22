@@ -589,6 +589,13 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "hosts.purge",
 ];
 
+/// Ändernde Werkzeuge auf anderen Hosts (`harw-tool-hosts`): sie wirken immer
+/// außerhalb des Workspace. Unter `auto` fragen sie deshalb die Nutzerin und
+/// erreichen das Auto-Modus-Gate nie — ein Modell gibt sie nicht frei. Eine
+/// Allow-Regel greift, darum stehen sie nicht in [`ALWAYS_ASK_TOOLS`].
+const OUTSIDE_WORKSPACE_TOOLS: &[&str] =
+    &["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"];
+
 /// Werkzeuge, die nie Teil eines befristeten Rechts sein dürfen, auch nicht
 /// unter `FullAccess` und auch nicht, wenn die Wurzel sie selbst hat.
 ///
@@ -968,7 +975,8 @@ impl DefaultApprovalPolicy {
     /// [`ApprovalDecision::AskUser`] liefern würde (nicht in
     /// [`AUTO_APPROVED_TOOLS`], nicht in [`ALWAYS_ASK_TOOLS`], keine
     /// passende Regel). Es kann also nie mehr erlauben als „diese eine
-    /// Rückfrage entfällt"; `ALWAYS_ASK_TOOLS` erreichen es nie.
+    /// Rückfrage entfällt"; `ALWAYS_ASK_TOOLS` erreichen es nie, ebenso die
+    /// ändernden Host-Werkzeuge (`OUTSIDE_WORKSPACE_TOOLS`).
     ///
     /// # Arguments
     /// - `gate` (`Arc<dyn AutoApprovalGate>`): das Gate der Sitzung.
@@ -1035,6 +1043,7 @@ impl ApprovalHandler for DefaultApprovalPolicy {
     ///      niemand gefragt werden kann (Kind ohne Freigabe-Kanal); sonst
     ///      wandelt es selbst in `ask` um — der Grund steht dann im
     ///      Entscheidungsprotokoll unter der Id des Aufrufs.
+    ///      `OUTSIDE_WORKSPACE_TOOLS` fragen auch mit Gate die Nutzerin.
     ///    - [`ApprovalMode::FullAccess`]: siehe Schritt -1.
     ///
     /// Regeln und Modus werden bei **jedem** Aufruf frisch gelesen, damit eine
@@ -1088,9 +1097,15 @@ impl ApprovalHandler for DefaultApprovalPolicy {
         let requires_approval =
             requires_approval && !harw_tool_plan::USER_DIALOG_TOOLS.contains(&call.name.as_str());
         // Runde 5, Teil E: nur `auto`, nur ohne Regeltreffer, nur dort, wo
-        // sonst gefragt würde — Deny vor Allow vor Klassifizierer.
+        // sonst gefragt würde — Deny vor Allow vor Klassifizierer. Änderungen
+        // auf anderen Hosts entscheidet nie der Klassifizierer.
         let gate = match (mode, &rule_decision) {
-            (ApprovalMode::Delegated, None) if requires_approval => self.auto_gate.clone(),
+            (ApprovalMode::Delegated, None)
+                if requires_approval
+                    && !OUTSIDE_WORKSPACE_TOOLS.contains(&call.name.as_str()) =>
+            {
+                self.auto_gate.clone()
+            }
             _ => None,
         };
         Box::pin(async move {
@@ -2753,6 +2768,45 @@ mod tests {
                     ApprovalDecision::AskUser(_)
                 ),
                 "{tool} muss trotz Auto-Gate fragen"
+            );
+        }
+        assert_eq!(gate.calls(), 0);
+        Ok(())
+    }
+
+    /// Ändernde Host-Werkzeuge wirken außerhalb des Workspace: unter `auto`
+    /// fragt die Nutzerin, auch wenn das Gate `allow` sagen würde. Eine
+    /// Allow-Regel greift weiterhin.
+    #[test]
+    fn auto_gate_never_sees_changes_on_other_hosts() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleScope};
+        use harw_extension_api::auto_mode::AutoDecision;
+
+        let gate = FixedGate::new(AutoDecision::Allow);
+        for tool in ["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"] {
+            let policy = gated_policy(ApprovalMode::Delegated, AllowRuleSet::new(), &gate);
+            assert!(
+                matches!(
+                    block_on(policy.review(&call(tool)))?,
+                    ApprovalDecision::AskUser(_)
+                ),
+                "{tool} muss trotz Auto-Gate fragen"
+            );
+
+            let rules = AllowRuleSet::new();
+            rules.add(ApprovalRule {
+                tool: tool.to_owned(),
+                pattern: None,
+                decision: RuleDecision::Allow,
+                scope: RuleScope::Session,
+            });
+            let allowed = gated_policy(ApprovalMode::Delegated, rules, &gate);
+            assert!(
+                matches!(
+                    block_on(allowed.review(&call(tool)))?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} folgt einer Allow-Regel"
             );
         }
         assert_eq!(gate.calls(), 0);

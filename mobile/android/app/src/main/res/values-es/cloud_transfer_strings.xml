@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_transfer_channel">Transferencias de archivos</string>
+    <string name="cloud_transfer_files">%1$d de %2$d archivos</string>
+    <string name="cloud_transfer_speed">%1$s/s</string>
+    <string name="cloud_transfer_remaining">Quedan %1$s</string>
+    <string name="cloud_transfer_checking">Comprobando el archivo</string>
+    <string name="cloud_transfer_saving">Guardando</string>
+    <string name="cloud_transfer_pause">Pausar</string>
+    <string name="cloud_transfer_continue">Continuar</string>
+    <string name="cloud_transfer_cancel">Cancelar</string>
+    <string name="cloud_transfer_paused">En pausa</string>
+    <string name="cloud_transfer_wait_network">Esperando una red</string>
+    <string name="cloud_transfer_wait_wifi">Esperando una red Wi-Fi</string>
+    <string name="cloud_transfer_wait_unlock">Desbloquea para continuar</string>
+    <string name="cloud_transfer_wait_background">Abre la aplicación para continuar</string>
+    <string name="cloud_transfer_hosts">No se pueden leer los dispositivos guardados, así que no hay transferencias en curso. No se ha eliminado nada.</string>
+    <string name="cloud_transfer_storage">Ahora no se pueden leer ni guardar las transferencias.</string>
+    <string name="cloud_transfer_place_gone">El archivo o la carpeta que elegiste ya no está disponible. Elige otro lugar.</string>
+    <string name="cloud_transfer_failed">Sin terminar. Abre la aplicación para ver los detalles.</string>
+    <string name="cloud_transfer_wifi_only">Solo por Wi-Fi</string>
+    <string name="cloud_transfer_wifi_only_summary">Pausar las transferencias con datos móviles y otras redes de uso medido</string>
+    <plurals name="cloud_transfer_active">
+        <item quantity="one">Transfiriendo %1$d elemento</item>
+        <item quantity="other">Transfiriendo %1$d elementos</item>
+    </plurals>
+    <plurals name="cloud_transfer_public_title">
+        <item quantity="one">%1$d transferencia de archivos</item>
+        <item quantity="other">%1$d transferencias de archivos</item>
+    </plurals>
+    <plurals name="cloud_transfer_done">
+        <item quantity="one">%1$d transferencia terminada</item>
+        <item quantity="other">%1$d transferencias terminadas</item>
+    </plurals>
+    <plurals name="cloud_transfer_key_lost">
+        <item quantity="one">Se eliminó %1$d transferencia sin terminar porque su clave ya no existe</item>
+        <item quantity="other">Se eliminaron %1$d transferencias sin terminar porque su clave ya no existe</item>
+    </plurals>
+    <plurals name="cloud_transfer_may_exist">
+        <item quantity="one">Es posible que %1$d archivo ya esté en el destino. Compruébalo allí.</item>
+        <item quantity="other">Es posible que %1$d archivos ya estén en el destino. Compruébalo allí.</item>
+    </plurals>
+</resources>

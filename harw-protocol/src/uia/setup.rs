@@ -280,7 +280,7 @@ pub enum AssistantSetupStepReason {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AssistantSetupStepAction {
     Nothing,
-    /// Another step comes first.
+    /// Another step or a new plan comes first.
     Wait,
     /// Plan and confirm the step on that computer.
     Operator,
@@ -325,8 +325,8 @@ impl AssistantSetupStep {
             && self.reason != Some(AssistantSetupStepReason::Drift)
     }
 
-    #[must_use]
-    pub fn action(&self) -> AssistantSetupStepAction {
+    /// Holds while the plan is open. See `AssistantSetupSteps::action_for`.
+    fn action(&self) -> AssistantSetupStepAction {
         use AssistantSetupStepAction as Action;
         use AssistantSetupStepState as State;
         match self.state {
@@ -340,10 +340,8 @@ impl AssistantSetupStep {
         }
     }
 
-    /// A command for the operator of that computer. No client runs it.
-    #[must_use]
-    pub fn operator_command(&self) -> Option<&'static str> {
-        match self.action() {
+    fn operator_command(&self, action: AssistantSetupStepAction) -> Option<&'static str> {
+        match action {
             AssistantSetupStepAction::Nothing | AssistantSetupStepAction::Wait => None,
             AssistantSetupStepAction::Reconcile => Some("harw setup next"),
             AssistantSetupStepAction::Repair if self.state == AssistantSetupStepState::Blocked => {
@@ -385,6 +383,39 @@ impl AssistantSetupSteps {
                     required.count(),
                 ))
             }
+        }
+    }
+
+    /// What a person has to do for one row of this plan. The host refuses new
+    /// work in an ended or outdated plan, so there only an open result is left.
+    #[must_use]
+    pub fn action_for(&self, step: &AssistantSetupStep) -> AssistantSetupStepAction {
+        use AssistantSetupStepAction as Action;
+        let action = step.action();
+        match (self.state, action) {
+            (AssistantSetupPlanState::Active | AssistantSetupPlanState::Complete, _)
+            | (_, Action::Nothing | Action::Reconcile) => action,
+            (_, Action::Wait | Action::Operator | Action::Repair) => Action::Wait,
+        }
+    }
+
+    /// A command for the operator of that computer. No client runs it.
+    #[must_use]
+    pub fn command_for(&self, step: &AssistantSetupStep) -> Option<&'static str> {
+        step.operator_command(self.action_for(step))
+    }
+
+    /// The command which leads to a usable plan where there is none.
+    #[must_use]
+    pub fn plan_command(&self) -> Option<&'static str> {
+        match self.state {
+            AssistantSetupPlanState::NotStarted | AssistantSetupPlanState::Cancelled => {
+                Some("harw setup start --topology TOPOLOGY")
+            }
+            AssistantSetupPlanState::Stale => Some("harw setup cancel"),
+            AssistantSetupPlanState::Active
+            | AssistantSetupPlanState::Complete
+            | AssistantSetupPlanState::Unknown => None,
         }
     }
 
@@ -684,12 +715,12 @@ mod tests {
     #[test]
     fn commands_follow_the_state_and_hold_placeholders_only() -> TestResult {
         use AssistantSetupStepState as State;
+        let active = plan(Vec::new());
         let command = |state, reason| {
-            AssistantSetupStep {
+            active.command_for(&AssistantSetupStep {
                 reason,
                 ..step(AssistantSetupStepId::SelectUia, state)
-            }
-            .operator_command()
+            })
         };
         let plan = "harw setup plan --in-plan --step select-uia --definition DEFINITION";
         for state in [
@@ -716,8 +747,8 @@ mod tests {
         let drift = Some(AssistantSetupStepReason::Drift);
         assert_eq!(command(State::Verified, drift), Some(plan));
         for id in STEPS {
-            let command = step(id, State::Ready)
-                .operator_command()
+            let command = active
+                .command_for(&step(id, State::Ready))
                 .ok_or("operator command")?;
             let name = serde_json::to_value(id)?;
             let name = name.as_str().ok_or("step name")?.replace('_', "-");
@@ -732,5 +763,54 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_closed_plan_offers_only_its_open_results_and_a_way_to_a_new_plan() {
+        use AssistantSetupPlanState as Plan;
+        use AssistantSetupStepAction as Action;
+        use AssistantSetupStepState as State;
+        let mut steps = plan(Vec::new());
+        let row = |state, reason| AssistantSetupStep {
+            reason,
+            ..step(AssistantSetupStepId::SelectUia, state)
+        };
+        let drift = Some(AssistantSetupStepReason::Drift);
+        for state in [Plan::Cancelled, Plan::Stale] {
+            steps.state = state;
+            for open in [State::Running, State::Verifying, State::Uncertain] {
+                let row = row(open, None);
+                assert_eq!(steps.action_for(&row), Action::Reconcile);
+                assert_eq!(steps.command_for(&row), Some("harw setup next"));
+            }
+            for (row, action) in [
+                (row(State::Verified, None), Action::Nothing),
+                (row(State::Skipped, None), Action::Nothing),
+                (row(State::Unsupported, None), Action::Nothing),
+                (row(State::Draft, None), Action::Wait),
+                (row(State::Preflight, None), Action::Wait),
+                (row(State::AwaitingInput, None), Action::Wait),
+                (row(State::AwaitingApproval, None), Action::Wait),
+                (row(State::Ready, None), Action::Wait),
+                (row(State::Blocked, None), Action::Wait),
+                (row(State::Failed, None), Action::Wait),
+                (row(State::Verified, drift), Action::Wait),
+            ] {
+                assert_eq!(steps.action_for(&row), action);
+                assert_eq!(steps.command_for(&row), None);
+            }
+        }
+        let start = Some("harw setup start --topology TOPOLOGY");
+        for (state, command) in [
+            (Plan::NotStarted, start),
+            (Plan::Active, None),
+            (Plan::Complete, None),
+            (Plan::Cancelled, start),
+            (Plan::Stale, Some("harw setup cancel")),
+            (Plan::Unknown, None),
+        ] {
+            steps.state = state;
+            assert_eq!(steps.plan_command(), command);
+        }
     }
 }

@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -564,6 +565,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val store by lazy { DeviceStore(context) }
     private val onionRollover by lazy { AndroidOnionRollover(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
+    /** Only for the cloud connection. */
+    val cloudTransfers by lazy { CloudTransfers(context, scope, CloudTransferLink()) }
 
     val endpointAccess = EndpointAccess(scope, state) { anchor ->
         val native = core
@@ -716,6 +719,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             scope.launch {
                 state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
             }
+            scope.launch { cloudFilePins.changes.drop(1).collect { cloudTransfers.hostsChanged() } }
         }
     }
 
@@ -1187,6 +1191,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         // disconnected source. The Fleet role may still hold it during JNI
         // startup, so let its last reference close it after native cleanup.
         if (!localBackend) endpointAccess.standing.detach().join()
+        // The transfers use the runtime of this core.
+        if (!localBackend) cloudTransfers.release()
         val retired = coreLock.withLock { core.also { core = null } }
         withContext(Dispatchers.IO) { retired?.clearListener() }
     }
@@ -1951,7 +1957,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
 
         override fun onActivityStarted(activity: Activity) = change(activity, true)
-        override fun onActivityResumed(activity: Activity) = change(activity, true)
+        override fun onActivityResumed(activity: Activity) {
+            change(activity, true)
+            if (!localBackend && activity is MainActivity) cloudTransfers.restore()
+        }
         override fun onActivityStopped(activity: Activity) = change(activity, false)
         override fun onActivityDestroyed(activity: Activity) = change(activity, false)
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -4682,6 +4691,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                         dodNetworkEpoch++
                         core?.networkRouteChanged()
                     }
+                    if (!localBackend) cloudTransfers.networkAvailable()
                     networkAvailable()
                 }
             }
@@ -4894,6 +4904,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             dodWake.retire()
             CloudFileHandoff.withdrawAll(context)
             FleetRoleSession.stop()
+            cloudTransfers.stop()
         }
         clearSessionActions()
         clearArchiveAccess()
@@ -4941,6 +4952,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             refreshJob?.cancelAndJoin()
             accountJob?.cancelAndJoin()
             commands.coroutineContext[Job]?.children?.toList()?.joinAll()
+            // Before the core goes: open transfers delete their files with its runtime.
+            val transfersFailed = !localBackend && setupRemovalFailed { cloudTransfers.erase() }
             val native = coreLock.withLock { core.also { core = null } }
             val disposalFailed = setupRemovalFailed {
                 withContext(Dispatchers.IO) {
@@ -4950,7 +4963,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     }
                 }
             }
-            if (storageFailed || disposalFailed) {
+            if (storageFailed || transfersFailed || disposalFailed) {
                 change {
                     it.copy(
                         forgetting = false,
@@ -5056,8 +5069,54 @@ internal class HarwConnection(private val context: Context, private val localBac
                 change { it.copy(setupError = labelledError(label, error)) }
             } finally {
                 change { it.copy(setupPending = false) }
+                // Also after an error: a profile can be saved or removed already.
+                if (!localBackend) cloudTransfers.hostsChanged()
             }
             if (succeeded) onSuccess?.invoke()
+        }
+    }
+
+    private inner class CloudTransferLink : CloudTransferPort {
+        private fun usable() = !localBackend &&
+            state.value.let { !it.setupPending && !it.forgetting && !it.forgetRequired }
+
+        override suspend fun settled() {
+            state.first { !it.setupPending }
+        }
+
+        override suspend fun core(): MobileCore? {
+            if (!usable()) return null
+            val enrolled = withContext(Dispatchers.IO) {
+                storageLock.withLock { store.hasSavedIdentity() && !store.hasPendingReset() }
+            }
+            if (!enrolled || !usable()) return null
+            // Transfers of an erased device must never create a new identity.
+            return loadCore(requireSavedIdentity = true).takeIf { usable() }
+        }
+
+        override suspend fun hosts(core: MobileCore): CloudHostSet = withContext(Dispatchers.IO) {
+            val device = core.enrollment().nodeId
+            val hosts = storageLock.withLock {
+                // An erased or half erased setup must not look like a device without any hosts.
+                check(usable() && store.hasSavedIdentity() && !store.hasPendingReset())
+                val catalog = store.readSessionProfiles()
+                val saved = catalog.rows.associateWith(::parseRememberedProfile)
+                val active = catalog.active?.let { saved.getValue(it) }
+                cloudHostSet(
+                    active, saved.values.toList(), savedFilePins(store.readFilePins()),
+                    active?.let { device + "/" + it.chatgptGatewayScope() }, device,
+                )
+            }
+            val unverified = mutableSetOf<String>()
+            for (host in hosts) {
+                try {
+                    onionRollover.mount(core, host.target)
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    unverified += host.target.serverNodeId
+                }
+            }
+            CloudHostSet(hosts, unverified)
         }
     }
 

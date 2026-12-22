@@ -238,10 +238,8 @@ pub async fn ensure_title(
 /// (a)/(d) aus Addendum C: `Explicit` oder `OpenRouterDefault`); `None` für
 /// `MainModel` (Legacy-Pfad, kein Pin).
 pub fn title_model_selection(config: &ResolvedConfig) -> Option<(Option<ProviderId>, ModelId)> {
-    pin_of(&resolve_internal_model(
-        config,
-        InternalModelPoint::SessionTitle,
-    ))
+    let resolved = resolve_internal_model(config, InternalModelPoint::SessionTitle);
+    pin_of(&resolved)
 }
 
 /// Wie [`title_model_selection`], für eine gehostete Session.

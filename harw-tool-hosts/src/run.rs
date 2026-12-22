@@ -15,8 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Fault, HostEntry, HostFail, HostFiles, HostJob, HostQuestion, arguments, data, detached,
-    known_host, shown,
+    Fault, HostAction, HostEntry, HostFail, HostFiles, HostJob, HostQuestion, arguments, data,
+    detached, known_host, shown,
 };
 
 const NEVER_AGAIN: &str = "The outcome is unknown: the command may have run. Never start it \
@@ -250,10 +250,13 @@ pub(crate) async fn question(
         Planned::Shell(line) => line.clone(),
     };
     Ok(HostQuestion {
-        host: shown(&plan.host.name),
-        host_id: shown(&plan.host.id),
+        action: HostAction::Run,
+        host: Some(shown(&plan.host.name)),
+        host_id: Some(shown(&plan.host.id)),
         path: None,
         target: None,
+        replaces: false,
+        include_hidden: false,
         changes: None,
         account: Some(shown(&plan.profile.account)),
         profile: Some(shown(&plan.profile.id)),
@@ -560,6 +563,7 @@ mod tests {
             .map_err(ctx("question"))?;
         assert_eq!(asked.command.as_deref(), Some("[\"/usr/bin/df\",\"-h\"]"));
         assert_eq!(asked.account.as_deref(), Some("worker"));
+        assert_eq!(asked.action, HostAction::Run);
         assert_eq!(hosts.effects(), 0);
         json_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments).await?)?;
         assert_eq!(hosts.effects(), 1);

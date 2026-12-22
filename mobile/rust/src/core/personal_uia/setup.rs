@@ -193,6 +193,9 @@ pub struct MobilePersonalUiaSetupSteps {
     pub required_done: Option<u32>,
     pub required_total: Option<u32>,
     pub steps: Vec<MobilePersonalUiaSetupStep>,
+    /// Leads to a usable plan where there is none. Also only text.
+    #[uniffi(default = None)]
+    pub command: Option<String>,
 }
 
 #[cfg(feature = "onion")]
@@ -216,11 +219,12 @@ fn mobile_steps(value: &harw_protocol::uia::AssistantSetupSteps) -> MobilePerson
                 reason: step.reason.map(Into::into),
                 observed_at: step.observed_at.map(|at| at.to_string()),
                 target: step.id.target().into(),
-                action: step.action().into(),
-                command: step.operator_command().map(str::to_owned),
+                action: value.action_for(step).into(),
+                command: value.command_for(step).map(str::to_owned),
                 recheckable: step.id.rechecks_locally(),
             })
             .collect(),
+        command: value.plan_command().map(str::to_owned),
     }
 }
 
@@ -420,6 +424,14 @@ mod tests {
                 (MobilePersonalUiaSetupStepAction::Reconcile, false, true),
             ]
         );
+        assert!(view.command.is_none());
+        let stale = mobile_steps(&plan(
+            PlanState::Stale,
+            vec![row(Step::ProtectHome, State::Ready, None)],
+        ));
+        assert_eq!(stale.command.as_deref(), Some("harw setup cancel"));
+        assert_eq!(stale.steps[0].action, MobilePersonalUiaSetupStepAction::Wait);
+        assert!(stale.steps[0].command.is_none());
     }
 
     #[test]

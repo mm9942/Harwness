@@ -37,6 +37,7 @@ The preview lists the purposes, the field categories and the fields for each pur
 | Topic | Rule |
 |---|---|
 | Lessons | With `--include-lessons`, plan and draft messages can also carry accepted lessons from verified work, including ones accepted later. Without the option none is disclosed. |
+| Notes | With `--include-notes FIELD,FIELD`, every message for a listed purpose can also carry accepted notes of these fields, including ones accepted later. Only notes marked with `--share-with-model` and classified as normal are sent, without their reason. A conversation excluded from memory sends none. To withdraw only the notes, repeat the approval without the option. |
 | Purpose | It applies only to the listed purposes. A message for another purpose receives no Persona under this approval. |
 | Edits | It covers later revisions of the approved field categories, including changed values. |
 | New approval needed | A new field category, a changed definition, a changed membership or a changed model route. Until then, messages continue without the Persona. |

@@ -33,6 +33,13 @@
 //! user chose brings its own tools: the narrowed tool surface belongs to the
 //! default root. The rights stay the same.
 //!
+//! # Titles
+//! [`LocalHost::open_client`] lets a chat name itself after its first completed
+//! turn ([`hosted_title_job`]). The embedded phone host does not: outside a
+//! turn its model route is the globally selected one, which may be a cloud
+//! route instead of the model of the chat. The app names its chats itself, with
+//! the model the user approved for that.
+//!
 //! # Registry profile
 //! The registry profile is fixed to `RegistryProfile::Full`:
 //! `EntryKind::SessionHost` exposes the operation model tools and the
@@ -69,11 +76,14 @@ pub use projects::FolderProfileIndex;
 use harw_authority::FileWriteScope;
 use harw_core::{AgentSession, ModelProvider, StateStore, TranscriptStateStore};
 use harw_registry_defaults::{IdentityOverrides, RegistryProfile};
+use harw_runtime::session_title::{HostedTitleJob, hosted_title_model_selection};
 use harw_runtime::{
     AssemblyContributor, EntryKind, ModelSource, RuntimeAssembly, RuntimeNarrowing, RuntimeSpec,
     RuntimeStores, permissions_for_tier,
 };
-use harw_session_driver::{CoreDriverConfig, CoreTurnDriver, DriverBridgeError, HarwCoreRuntime};
+use harw_session_driver::{
+    CoreDriverConfig, CoreTurnDriver, DriverBridgeError, HarwCoreRuntime, TitleJob, TitlePrompt,
+};
 use harw_session_host::driver::ExecutionAdmission;
 use harw_session_host::record::RecordStore;
 use harw_session_host::{
@@ -315,6 +325,9 @@ pub struct LocalCoreFactory {
     durable_model_notices: bool,
     /// Ledger of the sessions' child agents; `None` = no background agents.
     agent_jobs: Option<Arc<JobStore>>,
+    /// Host state directory with the records a title job checks; `None` = the
+    /// chats never name themselves.
+    title_records: Option<PathBuf>,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
@@ -372,6 +385,60 @@ pub fn enable_child_relay(assembly: &RuntimeAssembly) {
     }
 }
 
+/// The title job of a hosted session, for [`CoreSession::title_job`]. `None`
+/// when the user switched `[session] title_generation` off.
+///
+/// `model` is the session's own provider, `sessions_root` the common store and
+/// `host_state_dir` the directory of the host's records. Call it after the
+/// assembly is built, because the build binds the session to its project. A
+/// binding that cannot be read counts as a project with its own memory: then
+/// only the chat's own model or an explicit choice sees the text.
+#[must_use]
+pub fn hosted_title_job(
+    assembly: &RuntimeAssembly,
+    model: &Arc<dyn ModelProvider>,
+    sessions_root: &Path,
+    host_state_dir: &Path,
+    session_id: &SessionId,
+) -> Option<TitleJob> {
+    let config = assembly.config();
+    if !config.harness.session.title_generation {
+        return None;
+    }
+    let own_memory = !matches!(
+        harw_session_store::session_part(sessions_root, session_id),
+        Ok(None)
+    );
+    let records = RecordStore::new(host_state_dir);
+    let id = session_id.clone();
+    let job = HostedTitleJob {
+        store_root: sessions_root.to_path_buf(),
+        session_id: session_id.clone(),
+        provider: Arc::new(harw_core::UsageReportingProvider::new(
+            Arc::clone(model),
+            assembly.agent_events().clone(),
+            session_id.clone(),
+            "title",
+        )),
+        pin: hosted_title_model_selection(config, own_memory),
+        still_open: Arc::new(move || is_untitled_and_open(&records, &id)),
+    };
+    Some(Box::new(move |prompt: TitlePrompt| {
+        job.spawn(prompt.first_message, prompt.model);
+    }))
+}
+
+/// Whether the host knows `id` as an open chat a person started and nobody
+/// named. A title given at creation is only in this record. A record that is
+/// missing or cannot be read counts as no.
+fn is_untitled_and_open(records: &RecordStore, id: &SessionId) -> bool {
+    matches!(records.load(id), Ok(Some(record))
+        if record.title.is_none()
+            && record.fresh_human_origin
+            && record.owner_agent.is_none()
+            && record.state != harw_protocol::HostedState::Closed)
+}
+
 fn hosted_thread(session_id: &SessionId) -> ThreadRef {
     ThreadRef::from_str(format!("session-host:{}", session_id.as_str()))
 }
@@ -404,7 +471,17 @@ impl LocalCoreFactory {
             session_cwd: None,
             durable_model_notices: false,
             agent_jobs: None,
+            title_records: None,
         }
+    }
+
+    /// Lets a chat name itself after its first completed turn. The records
+    /// below `host_state_dir` say whether it is still open and untitled. Not
+    /// for a model that picks its route by the running turn (see module docs).
+    #[must_use]
+    pub fn with_title_records(mut self, host_state_dir: PathBuf) -> Self {
+        self.title_records = Some(host_state_dir);
+        self
     }
 
     /// Runs the sessions' child agents as durable jobs in `jobs`.
@@ -543,12 +620,22 @@ impl LocalCoreFactory {
             }
             session.set_compact_tool_schemas(true);
         }
+        let title_job = self.title_records.as_deref().and_then(|records| {
+            hosted_title_job(
+                &assembly,
+                &self.model,
+                &self.sessions_root,
+                records,
+                session_id,
+            )
+        });
         Ok(CoreSession {
             session,
             model: Arc::clone(&self.model),
             store: Arc::clone(&self.store),
             spawner: assembly.spawner().cloned(),
             agent_jobs: assembly.agent_job_ledger().cloned(),
+            title_job,
         })
     }
 }
@@ -927,6 +1014,10 @@ impl LocalHost {
         }
         // Only `open_client` shares sessions without projects.
         let desktop = matches!(profile, ProfileFolders::SessionsOnly);
+        // Never for the embedded phone host (see "Titles" in the module docs).
+        if desktop {
+            factory = factory.with_title_records(host_state_dir.clone());
+        }
         let index = match profile {
             ProfileFolders::None => None,
             // Every session runs in the workspace, so the factory keeps its
@@ -2668,6 +2759,130 @@ mod tests {
                 .any(|summary| summary.session_id == created.session_id)
         );
         drop(port);
+        host.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn the_factory_adds_a_title_job_only_with_records_and_consent() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let has_job = |factory: LocalCoreFactory| -> TestResult<bool> {
+            Ok(factory
+                .build(&SessionId::new(), None, wiring())?
+                .title_job
+                .is_some())
+        };
+        let titled = || {
+            config
+                .core_factory(echo_model())
+                .with_title_records(config.host_state_dir())
+        };
+        assert!(!has_job(config.core_factory(echo_model()))?);
+        assert!(has_job(titled())?);
+
+        std::fs::write(
+            config.home.join("profiles/default/config.toml"),
+            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n\n[session]\ntitle_generation = false\n",
+        )?;
+        assert!(!has_job(titled())?);
+        Ok(())
+    }
+
+    /// Answers every call with the same text and counts the title requests. It
+    /// names a model, which a title job needs.
+    #[derive(Default)]
+    struct NamedModel(std::sync::atomic::AtomicUsize);
+
+    impl NamedModel {
+        fn title_requests(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ModelProvider for NamedModel {
+        fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+            if request.system_prompt.starts_with("Erzeuge einen Titel") {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Box::pin(async { Ok(harw_core::ModelResponse::text("Garden plan")) })
+        }
+
+        fn pinned_model_id(&self) -> Option<String> {
+            Some("named-model".to_owned())
+        }
+    }
+
+    async fn listed_title(port: &HostConnection, id: &SessionId) -> TestResult<Option<String>> {
+        Ok(port
+            .list()
+            .await?
+            .into_iter()
+            .find(|row| row.session_id == *id)
+            .and_then(|row| row.title))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_chat_names_itself_once_and_keeps_a_title_of_the_user() -> TestResult {
+        use harw_protocol::session_wire::RenameParams;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir()?;
+        let model = Arc::new(NamedModel::default());
+        let host = LocalHost::open_client(config_in(temp.path())?, model.clone())?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        let id = port.create(CreateParams::default()).await?.session_id;
+        let (_, first) = settled_turn(&port, &id, "first question").await?;
+        drop(first);
+        let title = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(title) = listed_title(&port, &id).await? {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(title);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(title, "Garden plan");
+        assert_eq!(model.title_requests(), 1);
+
+        port.rename(RenameParams {
+            session_id: id.clone(),
+            title: "Own title".into(),
+        })
+        .await?;
+        let (_, second) = settled_turn(&port, &id, "second question").await?;
+        drop(second);
+        assert_eq!(listed_title(&port, &id).await?.as_deref(), Some("Own title"));
+        assert_eq!(model.title_requests(), 1);
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_title_given_at_creation_needs_no_title_job() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let model = Arc::new(NamedModel::default());
+        let host = LocalHost::open_client(config_in(temp.path())?, model.clone())?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        let id = port
+            .create(CreateParams {
+                title: Some("Given title".into()),
+                ..CreateParams::default()
+            })
+            .await?
+            .session_id;
+        let (_, frames) = settled_turn(&port, &id, "first question").await?;
+        drop(frames);
+        // A job starts before the turn settles; give its request time to show.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            listed_title(&port, &id).await?.as_deref(),
+            Some("Given title")
+        );
+        assert_eq!(model.title_requests(), 0);
         host.shutdown();
         Ok(())
     }

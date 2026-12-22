@@ -193,9 +193,10 @@ impl Chat {
         report.json["data"]["setup_steps"] = json!({
             "required_done":counts.map(|(done, _)| done),
             "required_total":counts.map(|(_, total)| total),
+            "command":steps.plan_command(),
             "steps":steps.steps.iter().map(|step| json!({
                 "id":step.id, "target":step.id.target().as_str(),
-                "action":step.action().as_str(), "command":step.operator_command(),
+                "action":steps.action_for(step).as_str(), "command":steps.command_for(step),
                 "recheckable":step.id.rechecks_locally(),
             })).collect::<Vec<_>>(),
         });
@@ -212,8 +213,8 @@ impl Chat {
             )),
             None => rows.push(state.to_owned()),
         }
-        if steps.state == PlanState::NotStarted {
-            rows.push("harw setup start --topology TOPOLOGY".to_owned());
+        if let Some(command) = steps.plan_command() {
+            rows.push(command.to_owned());
         }
         if let Some((done, total)) = counts {
             rows.push(self.translated(
@@ -238,11 +239,17 @@ impl Chat {
             .to_owned(),
         );
         for step in &steps.steps {
-            self.setup_step(report, step, proposal);
+            self.setup_step(report, steps, step, proposal);
         }
     }
 
-    fn setup_step(&self, report: &mut Report, step: &AssistantSetupStep, proposal: bool) {
+    fn setup_step(
+        &self,
+        report: &mut Report,
+        steps: &AssistantSetupSteps,
+        step: &AssistantSetupStep,
+        proposal: bool,
+    ) {
         let rows = &mut report.view.rows;
         let title = self.setup_text(step_title(step.id));
         let need = if step.required {
@@ -257,8 +264,8 @@ impl Chat {
             line(self.setup_text(reason_text(reason)));
         }
         line(self.setup_text(step_detail(step.id)));
-        line(self.setup_text(action_text(step.action())));
-        if let Some(command) = step.operator_command() {
+        line(self.setup_text(action_text(steps.action_for(step))));
+        if let Some(command) = steps.command_for(step) {
             line(command);
         }
         if proposal && step.id == StepId::SelectUia {
@@ -304,7 +311,7 @@ fn plan_state_text(state: PlanState) -> Text {
         PlanState::Cancelled => ("uia_setup_steps.plan_cancelled", "Cancelled"),
         PlanState::Stale => (
             "uia_setup_steps.plan_stale",
-            "Made for another profile or data folder",
+            "Belongs to an earlier state of this installation, for example before an update",
         ),
         PlanState::Unknown => (
             "uia_setup_steps.plan_unknown",

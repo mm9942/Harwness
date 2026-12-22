@@ -7126,5 +7126,17 @@
     "ko": "검사는 고정된 규칙만 비교합니다. 문체는 평가하지 않으며 아무것도 변경되지 않았습니다.",
     "vi": "Các kiểm tra chỉ so sánh quy tắc cố định. Chúng không đánh giá phong cách và không có gì bị thay đổi.",
     "hi": "जाँचें केवल निश्चित नियमों की तुलना करती हैं। वे शैली नहीं परखतीं, और कुछ भी बदला नहीं गया।"
+  },
+  "personal.persona_standing_lessons": {
+    "en": "Lessons have their own option. Use --include-lessons instead of naming lessons_learned in --include-notes.",
+    "de": "Lektionen haben eine eigene Option. Verwende --include-lessons, statt lessons_learned in --include-notes zu nennen.",
+    "es": "Las lecciones tienen su propia opción. Usa --include-lessons en lugar de indicar lessons_learned en --include-notes.",
+    "fr": "Les leçons ont leur propre option. Utilisez --include-lessons au lieu d’indiquer lessons_learned dans --include-notes.",
+    "pt": "As lições têm uma opção própria. Use --include-lessons em vez de indicar lessons_learned em --include-notes.",
+    "ja": "教訓には専用のオプションがあります。--include-notes に lessons_learned を指定せず、--include-lessons を使用してください。",
+    "zh-CN": "经验教训有单独的选项。请使用 --include-lessons，而不要在 --include-notes 中指定 lessons_learned。",
+    "ko": "교훈에는 별도의 옵션이 있습니다. --include-notes에 lessons_learned를 지정하지 말고 --include-lessons를 사용하세요.",
+    "vi": "Bài học có tùy chọn riêng. Hãy dùng --include-lessons thay vì nêu lessons_learned trong --include-notes.",
+    "hi": "सीखों के लिए अलग विकल्प है। --include-notes में lessons_learned देने के बजाय --include-lessons का उपयोग करें।"
   }
 }

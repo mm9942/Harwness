@@ -1,7 +1,17 @@
 //! Reconcile one owner-selected committed event. Generated text, peer reports,
 //! uncommitted messages and private fact stores are never event sources.
+//!
+//! The daily look back can only propose a note here. The text is a guess of the
+//! model, so an Owner device must accept it before it counts.
 
+use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::{AssistantCapability, AssistantOwnerWorkReference};
+use harw_runtime::personal_persona::{
+    catalog::{BUILT_IN, ClaimSubject, ClaimUpdate, FieldSpec},
+    claim::{
+        Assertion, ClaimRefusal, ClaimSource, ClaimState, Confidence, Destination, MAX_SOURCES,
+    },
+};
 use harw_session_host::{PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt};
 use harw_session_store::TranscriptStore;
 use harw_types::WorkId;
@@ -22,6 +32,19 @@ pub(super) fn directive(
         policy.code,
         key(policy.slot.scope)?,
         key(policy.slot.field)?
+    ))
+}
+
+/// The same message always has the same event ID.
+pub(super) fn message_event(
+    record: &PersonalUiaRecord,
+    user_message: &ItemId,
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "harw.personal-uia.preference-message/v1",
+        &record.instance,
+        &record.canonical_session,
+        user_message,
     ))
 }
 
@@ -81,12 +104,7 @@ impl MessageSource<'_> {
                 text_digest: source.text_digest,
             },
         )?;
-        let message = digest(&(
-            "harw.personal-uia.preference-message/v1",
-            &self.record.instance,
-            &self.record.canonical_session,
-            &source.user_message,
-        ))?;
+        let message = message_event(self.record, &source.user_message)?;
         Ok(Observation {
             id: message,
             witness: receipt.witness_digest(),
@@ -378,6 +396,197 @@ impl Context<'_> {
     }
 }
 
+/// Lessons have their own fixed texts and are never written by a model.
+const FIXED_TEXTS: &str = "lessons_learned";
+const REFLECTED: &str = "Proposed by the daily look back. It is a guess of the model.";
+
+/// Whether the owner fixed the preference that this field describes.
+fn fixed_by_owner(snapshot: &Snapshot, state: &State, field: &str) -> bool {
+    let preference = match field {
+        "personality_profile" => PreferenceField::SelfDescription,
+        "cooperation_preferences" => PreferenceField::CommunicationStyle,
+        _ => return false,
+    };
+    state.pins.contains(&preference) || snapshot.fields.owner().owns(preference)
+}
+
+/// The built-in fields for which a device may propose a note now.
+fn open_fields(
+    base: &PersonalPersonaProjection,
+    snapshot: &Snapshot,
+    state: &State,
+) -> Vec<(&'static str, FieldSpec)> {
+    if state.paused {
+        return Vec::new();
+    }
+    BUILT_IN
+        .into_iter()
+        .filter(|(field, spec)| {
+            *field != FIXED_TEXTS
+                && spec.update == ClaimUpdate::Review
+                && spec.sensitivity != Sensitivity::Sensitive
+                && base.permits_notes(spec.subject)
+                && !fixed_by_owner(snapshot, state, field)
+        })
+        .collect()
+}
+
+/// Always a guess with low confidence that waits for an Owner device. The
+/// destination alone discloses nothing and is part of what the owner reviews.
+fn reflected(
+    (field, spec): (&str, FieldSpec),
+    text: &str,
+    sources: Vec<ClaimSource>,
+    at: Timestamp,
+) -> Claim {
+    Claim {
+        field: field.to_owned(),
+        text: text.to_owned(),
+        reason: REFLECTED.to_owned(),
+        sources,
+        assertion: Assertion::Guess,
+        scope: PreferenceScope::Instance,
+        project: None,
+        confidence: Some(Confidence::Low),
+        observed_at: at,
+        valid_until: spec.latest_end(at),
+        sensitivity: spec.sensitivity,
+        destination: match spec.subject {
+            ClaimSubject::Assistant => Destination::Model,
+            ClaimSubject::User | ClaimSubject::Interaction => Destination::Owner,
+        },
+        state: ClaimState::Proposed,
+    }
+}
+
+/// Why a proposed note is there or not. Only `proposed` waits for a review.
+const PROPOSED: &str = "proposed";
+const DUPLICATE: &str = "duplicate";
+const NO_ROOM: &str = "no_room";
+const FIELD_CLOSED: &str = "field_closed";
+const UNSUPPORTED: &str = "unsupported";
+const SCREENED: &str = "screened";
+
+/// Add one proposal. A note that is already there is never changed, so a
+/// repeated call stores nothing twice. The caller drops the state unless a
+/// note was added.
+fn add_reflected(
+    state: &mut State,
+    claim: Claim,
+    spec: &FieldSpec,
+    now: Timestamp,
+) -> Result<(&'static str, bool), HostError> {
+    let id = claim.id().map_err(|_| HostError::Revoked)?;
+    match state.claims().get(&id).filter(|known| !known.expired(now)) {
+        Some(known) if known.state == ClaimState::Proposed => return Ok((PROPOSED, false)),
+        Some(_) => return Ok((DUPLICATE, false)),
+        None => {}
+    }
+    match claim.admitted(spec) {
+        Ok(()) => {}
+        Err(ClaimRefusal::Terms) => return Ok((UNSUPPORTED, false)),
+        Err(ClaimRefusal::Text | ClaimRefusal::Screened) => return Ok((SCREENED, false)),
+    }
+    if state.put_claim(claim, now)? {
+        Ok((PROPOSED, true))
+    } else {
+        Ok((NO_ROOM, false))
+    }
+}
+
+impl Target {
+    /// The note fields that a look back may offer to its model, each with its
+    /// longest text. The caller holds the instance.
+    pub(crate) fn reflection_fields(
+        &self,
+        home: &Path,
+        directory: &File,
+        record: &PersonalUiaRecord,
+    ) -> Result<Vec<(&'static str, u16)>, HostError> {
+        let (snapshot, state) = store::load_learning(directory, record)?;
+        let (base, _) = installed_persona_base(home, self, record)?;
+        Ok(open_fields(&base, &snapshot, &state)
+            .into_iter()
+            .map(|(field, spec)| (field, spec.max_chars))
+            .collect())
+    }
+
+    /// Propose one note of a look back with its verified sources. The answer
+    /// is a fixed reason, and `proposed` means that the note waits for review.
+    pub(crate) fn propose_reflected(
+        &self,
+        home: &Path,
+        field: &str,
+        text: &str,
+        turns: &[(ItemId, ContentDigest)],
+        works: &[(WorkId, ContentDigest)],
+        at: Timestamp,
+    ) -> Result<&'static str, HostError> {
+        self.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
+            if !catalog.policy(record)?.settings.memory_capture {
+                return Ok(FIELD_CLOSED);
+            }
+            let (snapshot, state) = store::load_learning(directory, record)?;
+            // Only after the journal. An exclusion in between raises its
+            // generation, so the commit below then fails.
+            if !may_remember(directory, &record.canonical_session) || state.paused {
+                return Ok(FIELD_CLOSED);
+            }
+            let ctx = Context {
+                home,
+                target: self,
+                directory,
+                catalog,
+                record,
+                epoch,
+                snapshot,
+                state,
+            };
+            if !ctx.active() {
+                return Err(HostError::Revoked);
+            }
+            crate::personal_uia_cycle::require_local_writer(self)?;
+            let send = self.current_send_grant()?;
+            let (base, _) = installed_persona_base(home, self, record)?;
+            let Some((field, spec)) = open_fields(&base, &ctx.snapshot, &ctx.state)
+                .into_iter()
+                .find(|(name, _)| *name == field)
+            else {
+                return Ok(FIELD_CLOSED);
+            };
+            let observed = works.is_empty()
+                || send
+                    .capabilities
+                    .contains(&AssistantCapability::ObserveActivity);
+            let supported = spec.subject == ClaimSubject::Assistant || !turns.is_empty();
+            if !observed || !supported || turns.len() + works.len() > MAX_SOURCES {
+                return Ok(UNSUPPORTED);
+            }
+            let sources = turns
+                .iter()
+                .map(|(message, witness)| ClaimSource::OwnerMessage {
+                    message: message.clone(),
+                    witness: *witness,
+                })
+                .chain(works.iter().map(|(work, receipt)| ClaimSource::VerifiedWork {
+                    work: work.clone(),
+                    receipt: *receipt,
+                }))
+                .collect();
+            let claim = reflected((field, spec), text, sources, at);
+            self.with_current_recall_grant(&send, || {
+                let receipt = claim.id().map_err(|_| HostError::Revoked)?;
+                let mut next = ctx.state.clone();
+                let (outcome, added) = add_reflected(&mut next, claim, &spec, Timestamp::now())?;
+                if added {
+                    ctx.write(next, ctx.snapshot.fields.clone(), receipt)?;
+                }
+                Ok(outcome)
+            })
+        })
+    }
+}
+
 /// A change to an instance-wide default may affect multiple purposes.
 pub(in crate::personal_uia_persona) fn validate_all(
     base: &PersonalPersonaProjection,
@@ -391,4 +600,90 @@ pub(in crate::personal_uia_persona) fn validate_all(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn spec(field: &str) -> Result<FieldSpec, Box<dyn std::error::Error>> {
+        Ok(built_in(field).ok_or("unknown field")?)
+    }
+
+    fn message(id: &str) -> Result<ClaimSource, Box<dyn std::error::Error>> {
+        Ok(ClaimSource::OwnerMessage {
+            message: ItemId::try_from_str(id)?,
+            witness: ContentDigest::of(id.as_bytes()),
+        })
+    }
+
+    #[test]
+    fn a_reflected_note_waits_as_a_guess_and_never_changes_a_known_one() -> TestResult {
+        let now = Timestamp::now();
+        let field = "current_focus";
+        let spec = spec(field)?;
+        let claim = |text: &str| -> Result<Claim, Box<dyn std::error::Error>> {
+            Ok(reflected((field, spec), text, vec![message("one")?], now))
+        };
+        let mut state = State::default();
+        let added = add_reflected(&mut state, claim("Plans a garden.")?, &spec, now)?;
+        assert_eq!(added, (PROPOSED, true));
+        let id = claim("Plans a garden.")?.id()?;
+        let stored = &state.claims()[&id];
+        assert!(stored.guess() && stored.state == ClaimState::Proposed);
+        assert!(stored.destination == Destination::Owner && stored.valid_until.is_some());
+
+        // The same proposal again, and then as an accepted note.
+        let again = add_reflected(&mut state, claim("Plans a garden.")?, &spec, now)?;
+        assert_eq!(again, (PROPOSED, false));
+        state.accept_claim(id)?;
+        let before = state.clone();
+        let known = add_reflected(&mut state, claim("Plans a garden.")?, &spec, now)?;
+        assert_eq!(known, (DUPLICATE, false));
+        assert!(state == before);
+
+        for text in ["Learns to sail.", "Paints the fence."] {
+            assert!(add_reflected(&mut state, claim(text)?, &spec, now)?.1);
+        }
+        let full = add_reflected(&mut state, claim("Writes a book.")?, &spec, now)?;
+        assert_eq!(full, (NO_ROOM, false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reflected_note_needs_evidence_that_its_field_accepts() -> TestResult {
+        let now = Timestamp::now();
+        let work = || ClaimSource::VerifiedWork {
+            work: WorkId::new(),
+            receipt: ContentDigest::of(b"receipt"),
+        };
+        for (field, accepted) in [("strengths", true), ("user_understanding", false)] {
+            let spec = spec(field)?;
+            let claim = reflected((field, spec), "Checks twice.", vec![work()], now);
+            let (outcome, added) = add_reflected(&mut State::default(), claim, &spec, now)?;
+            assert_eq!(added, accepted, "{field}");
+            assert_eq!(outcome == UNSUPPORTED, !accepted, "{field}");
+        }
+        let spec = spec("strengths")?;
+        let secret = "key = sk-abcdefghijklmnopqrstuvwxyz";
+        let claim = reflected(("strengths", spec), secret, vec![work()], now);
+        let screened = add_reflected(&mut State::default(), claim, &spec, now)?;
+        assert_eq!(screened, (SCREENED, false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_closes_the_field_that_describes_it() {
+        let snapshot = Snapshot::default();
+        let mut state = State::default();
+        assert!(!fixed_by_owner(&snapshot, &state, "personality_profile"));
+        state.pins.insert(PreferenceField::SelfDescription);
+        assert!(fixed_by_owner(&snapshot, &state, "personality_profile"));
+        assert!(!fixed_by_owner(&snapshot, &state, "cooperation_preferences"));
+        state.pins.insert(PreferenceField::CommunicationStyle);
+        assert!(fixed_by_owner(&snapshot, &state, "cooperation_preferences"));
+        assert!(!fixed_by_owner(&snapshot, &state, "current_focus"));
+    }
 }

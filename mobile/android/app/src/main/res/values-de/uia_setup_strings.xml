@@ -31,7 +31,7 @@
     <string name="uia_setup_steps_plan_active">In Arbeit</string>
     <string name="uia_setup_steps_plan_complete">Abgeschlossen</string>
     <string name="uia_setup_steps_plan_cancelled">Abgebrochen</string>
-    <string name="uia_setup_steps_plan_stale">Für ein anderes Profil oder einen anderen Datenordner erstellt</string>
+    <string name="uia_setup_steps_plan_stale">Gehört zu einem früheren Stand dieser Installation, zum Beispiel vor einem Update</string>
     <string name="uia_setup_steps_plan_unknown">Der Einrichtungsplan konnte nicht gelesen werden.</string>
     <string name="uia_setup_steps_topology_computer">Dieser Rechner</string>
     <string name="uia_setup_steps_topology_gateway">Dieser Rechner mit Gateway</string>

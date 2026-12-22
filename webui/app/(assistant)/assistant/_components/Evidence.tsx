@@ -87,7 +87,10 @@ function Steps({ value, busy, run }: Props & { value: SetupSteps }) {
   return <section>
     <h4>Einrichtungsplan</h4>
     <p>{value.topology && `${setupTopologies[value.topology]} · `}{setupPlans[value.state]}</p>
-    {value.state === "not_started" && <p><code>harw setup start --topology TOPOLOGY</code></p>}
+    {value.command && <>
+      <p><code>{value.command}</code></p>
+      <div className="assistant-bar"><Copy label="Befehl kopieren" text={value.command} /></div>
+    </>}
     {value.done !== null && value.total !== null
       && <p>{value.done} von {value.total} erforderlichen Schritten bestätigt</p>}
     <p>Auf dem Rechner gelesen am <Time value={value.observed_at} /></p>

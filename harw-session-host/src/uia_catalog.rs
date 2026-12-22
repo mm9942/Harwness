@@ -26,6 +26,8 @@ mod inbox;
 pub(crate) use inbox::ReadPosition;
 mod avatar;
 pub use avatar::{MAX_AVATAR_INPUT_BYTES, PersonalAvatar};
+mod floor;
+pub use floor::PersonalUiaFloor;
 mod lifecycle;
 pub use lifecycle::{LifecycleChange, PersonalUiaLifecycle, PersonalUiaState};
 
@@ -277,9 +279,11 @@ impl PersonalUiaCatalog {
 
     /// Resolve a catalog record for the coordinator in a trusted live reference.
     /// Epoch validation remains the responsibility of the mounted authority.
+    /// A record below its floor and an unfinished restore stay hidden here.
     ///
     /// # Errors
-    /// Returns storage errors or rejects malformed references.
+    /// Returns storage errors or rejects malformed references. A damaged floor
+    /// is an error and never reported as a missing instance.
     pub fn read_for_coordinator(
         &self,
         instance: &AssistantInstanceRef,
@@ -287,13 +291,23 @@ impl PersonalUiaCatalog {
         instance
             .validate()
             .map_err(|_| HostError::Protocol("invalid personal UIA reference".into()))?;
-        Ok(self.read(&instance.key)?.filter(|record| {
-            record.coordinator_node == instance.coordinator.node
-                && record.coordinator_key == instance.coordinator.key_fingerprint
-                && record.lifecycle.visible_at(instance.coordinator.epoch)
-                && (record.lifecycle.host.is_none()
-                    || self.custody_guard.get().is_some_and(|guard| guard(record)))
-        }))
+        // Some callers hold no lock. A record replaced between both reads is
+        // below the new floor, and one more try finds its successor.
+        for _ in 0..2 {
+            let Some(record) = self.read(&instance.key)?.filter(|record| {
+                record.coordinator_node == instance.coordinator.node
+                    && record.coordinator_key == instance.coordinator.key_fingerprint
+                    && record.lifecycle.visible_at(instance.coordinator.epoch)
+                    && (record.lifecycle.host.is_none()
+                        || self.custody_guard.get().is_some_and(|guard| guard(record)))
+            }) else {
+                return Ok(None);
+            };
+            if self.above_floor(&record)? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     /// Admit one outbound poll under the exact immutable catalog revision.
@@ -497,21 +511,29 @@ impl PersonalUiaCatalog {
             ));
         }
 
-        // Reserve and sync the reverse mapping before publishing the instance.
-        // A crash between writes can leave a reservation. Only the same exact
-        // instance can reconcile it, so it cannot expose a second transcript.
+        self.reserve_session(record)?;
+        self.publish(&name, &bytes, current.as_ref(), record, None)
+    }
+
+    /// Reserve and sync the reverse mapping before publishing the instance.
+    /// A crash between writes can leave a reservation. Only the same exact
+    /// instance can reconcile it, so it cannot expose a second transcript.
+    fn reserve_session(&self, record: &PersonalUiaRecord) -> Result<(), HostError> {
         let owner = SessionOwner::for_record(record);
-        let owner_name = owner.name();
-        match self.read_private::<SessionOwner>(Path::new(&owner_name))? {
-            Some(existing) if existing == owner => {}
-            Some(_) => {
-                return Err(HostError::Denied(
-                    "personal UIA session has an owner".into(),
-                ));
-            }
-            None => self.write_entry(&owner_name, &Self::encode(&owner)?)?,
+        if self.session_reserved(&owner)? {
+            return Ok(());
         }
-        self.write_entry(&name, &bytes)
+        self.write_entry(&owner.name(), &Self::encode(&owner)?)
+    }
+
+    fn session_reserved(&self, owner: &SessionOwner) -> Result<bool, HostError> {
+        match self.read_private::<SessionOwner>(Path::new(&owner.name()))? {
+            Some(existing) if existing == *owner => Ok(true),
+            Some(_) => Err(HostError::Denied(
+                "personal UIA session has an owner".into(),
+            )),
+            None => Ok(false),
+        }
     }
 
     /// Move exactly `expected` to the next revision of its own definition. A
@@ -545,11 +567,12 @@ impl PersonalUiaCatalog {
             .as_ref()
             != Some(expected)
             || !self.mounted_custody_current(expected)
+            || !self.above_floor(expected)?
         {
             return Err(HostError::Revoked);
         }
         prepare(&next)?;
-        self.write_entry(&name, &bytes)?;
+        self.publish(&name, &bytes, Some(expected), &next, None)?;
         Ok(next)
     }
 
@@ -663,6 +686,15 @@ impl PersonalUiaCatalog {
         name: &Path,
         max: usize,
     ) -> Result<Option<T>, HostError> {
+        self.read_bytes_within(name, max)?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| HostError::Storage("invalid personal UIA catalog record".into()))
+            })
+            .transpose()
+    }
+
+    fn read_bytes_within(&self, name: &Path, max: usize) -> Result<Option<Vec<u8>>, HostError> {
         let open = || match open_beneath(self.directory.as_fd(), name, OpenMode::read_only()) {
             Ok(file) => file.metadata().map(|meta| Some((file, meta.nlink()))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -690,9 +722,7 @@ impl PersonalUiaCatalog {
                 "personal UIA catalog record exceeds limit".into(),
             ));
         }
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| HostError::Storage("invalid personal UIA catalog record".into()))
+        Ok(Some(bytes))
     }
 
     fn lock(&self, nonblocking: bool) -> Result<File, HostError> {

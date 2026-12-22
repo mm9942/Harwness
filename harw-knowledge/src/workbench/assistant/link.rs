@@ -18,7 +18,7 @@ pub const MAX_LINKS: usize = 16;
 const NAME_BYTES: usize = 256;
 
 /// The exact entry a link points to. It stays on the host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     Note {
@@ -221,13 +221,14 @@ pub(in crate::workbench) fn set(
         pin,
         basis,
     };
-    match known.and_then(|index| links.get_mut(index)) {
-        Some(stored) => *stored = link,
-        None if links.len() >= MAX_LINKS => {
-            return Err("Mehr als 16 Verknüpfungen sind nicht möglich.");
-        }
-        None => links.push(link),
+    if let Some(stored) = known.and_then(|index| links.get_mut(index)) {
+        *stored = link;
+        return Ok(());
     }
+    if links.len() >= MAX_LINKS {
+        return Err("Mehr als 16 Verknüpfungen sind nicht möglich.");
+    }
+    links.push(link);
     Ok(())
 }
 

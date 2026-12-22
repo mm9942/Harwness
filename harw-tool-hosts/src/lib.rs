@@ -307,15 +307,64 @@ pub enum HostFail {
     Notice(String),
 }
 
+/// What an approved call does. The window names it in the user's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    EditFile,
+    CreateFile,
+    CreateFolder,
+    Rename,
+    Move,
+    /// To the trash; it can be restored.
+    Delete,
+    Restore,
+    /// Deletes for good.
+    Purge,
+    Copy,
+    Run,
+}
+
+/// Where a [`QuestionPlace`] is. The window names the kind in the user's
+/// language.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PlaceKind {
+    /// Host names need not be unique, so the id is given too.
+    Host {
+        name: String,
+        id: String,
+        /// Label of the export.
+        export: String,
+    },
+    /// The assistant's own workspace.
+    Workspace,
+    /// A file attached to the chat; the path is its name.
+    Attachment,
+}
+
+/// A file or folder that an approval window names.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuestionPlace {
+    pub kind: PlaceKind,
+    /// Relative to the export or workspace.
+    pub path: String,
+}
+
 /// What an approval window shows about a call. All strings are display text of
 /// one line, with hidden characters made visible; `changes` is raw text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HostQuestion {
-    pub host: String,
-    pub host_id: String,
-    pub path: Option<String>,
+    pub action: HostAction,
+    /// The host that is changed or runs the command; for a copy to the
+    /// workspace the one that is read. `None` if no host is involved.
+    pub host: Option<String>,
+    pub host_id: Option<String>,
+    pub path: Option<QuestionPlace>,
     /// Where something is renamed, moved or copied to.
-    pub target: Option<String>,
+    pub target: Option<QuestionPlace>,
+    /// A copy overwrites what is at `target`.
+    pub replaces: bool,
+    /// A purge also deletes entries that this device cannot see.
+    pub include_hidden: bool,
     pub changes: Option<TextPreview>,
     pub account: Option<String>,
     pub profile: Option<String>,
@@ -335,6 +384,8 @@ hide_content!(
     CopyTo,
     LocalPlace,
     HostJob,
+    PlaceKind,
+    QuestionPlace,
     HostQuestion,
 );
 

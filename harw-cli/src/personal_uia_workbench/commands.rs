@@ -11,7 +11,11 @@ use harw_knowledge::{
     error::KnowledgeError,
     workbench::{
         MAX_NOTE_BYTES,
-        assistant::{Author, NoteChange, NoteContent, NoteReceipt, valid_id, valid_text},
+        assistant::{
+            Author, NoteChange, NoteContent, NoteReceipt, NoteRef,
+            link::{LinkEdit, Target as LinkTarget},
+            valid_id, valid_text,
+        },
         topic::TopicContent,
     },
 };
@@ -41,7 +45,9 @@ use crate::{
 };
 
 use super::{
-    Owner, Session, denied, digest, jobs, research, scheduler,
+    Owner, Session, denied, digest, jobs,
+    links::{self, Sight},
+    research, scheduler,
     store::{MAX_DEVICES, State},
     unavailable, wake, with_owner,
 };
@@ -109,6 +115,30 @@ impl Links {
     fn choice(self) -> Option<LinkChoice> {
         self.linked.map(LinkChoice::from)
     }
+}
+
+// Genau ein Ziel. Kein Doc-Kommentar, er würde die Hilfe des Befehls ersetzen.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+struct LinkTo {
+    /// Eine andere Notiz.
+    #[arg(long, value_name = "ID")]
+    note: Option<String>,
+    /// Gespeicherter Fakt.
+    #[arg(long, value_name = "SPACE/FACT")]
+    memory: Option<String>,
+    /// Job des aktiven Profils.
+    #[arg(long, value_name = "ID")]
+    job: Option<String>,
+    /// Aktives Ziel des mit planning freigegebenen Projekts.
+    #[arg(long)]
+    goal: bool,
+    /// Aufgabe des aktiven Plans im freigegebenen Projekt.
+    #[arg(long, value_name = "ID")]
+    task: Option<String>,
+    /// Gemessener Lauf eines eigenen Termins.
+    #[arg(long, value_name = "SCHEDULE/RUN")]
+    evidence: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -226,6 +256,76 @@ enum Command {
         exact: Exact,
         #[arg(long)]
         undo: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Verknüpft eine Notiz mit genau einem Ziel. Ein Recht auf das Ziel entsteht dadurch nicht.
+    ///
+    /// Dasselbe Ziel noch einmal anzugeben bestätigt seinen aktuellen Stand.
+    Link {
+        #[command(flatten)]
+        exact: Exact,
+        #[command(flatten)]
+        to: LinkTo,
+        /// Die Notiz beruht auf dieser Notiz, diesem Fakt oder Beleg. Wird die Quelle entfernt,
+        /// enden die Termine der Notiz.
+        #[arg(long, conflicts_with = "topic")]
+        source: bool,
+        /// --id und --revision bezeichnen ein Forschungsthema.
+        #[arg(long, conflicts_with = "linked")]
+        topic: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Löst eine Verknüpfung. Das Ziel bleibt unverändert.
+    Unlink {
+        #[command(flatten)]
+        exact: Exact,
+        /// Position aus related oder show, beginnend mit 1.
+        #[arg(long)]
+        item: usize,
+        /// --id und --revision bezeichnen ein Forschungsthema.
+        #[arg(long, conflicts_with = "linked")]
+        topic: bool,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Zeigt die Verknüpfungen eines Eintrags und welche Einträge auf ihn verweisen.
+    Related {
+        #[arg(long)]
+        id: String,
+        /// --id bezeichnet ein Forschungsthema.
+        #[arg(long)]
+        topic: bool,
+    },
+    /// Speichert den Text der Notiz nach Prüfung als neuen Fakt und verknüpft beide.
+    ///
+    /// Benötigt das übliche Schreibziel und Schreibrecht des Speichers. Die Notiz bleibt erhalten.
+    Remember {
+        #[command(flatten)]
+        exact: Exact,
+        #[arg(long)]
+        space: String,
+        /// Name des neuen Fakts.
+        #[arg(long)]
+        fact: String,
+        #[arg(long)]
+        confirm: Option<String>,
+        #[command(flatten)]
+        links: Links,
+    },
+    /// Legt aus der Notiz nach Prüfung eine Aufgabe im freigegebenen Plan an und verknüpft beide.
+    ///
+    /// Benötigt eine Planning-Freigabe mit --plan und --access edit. Die Aufgabe ist ein Entwurf
+    /// und startet nichts. Die Notiz bleibt erhalten.
+    Task {
+        #[command(flatten)]
+        exact: Exact,
+        /// Text der Aufgabe. Standard ist der Titel, sonst der Text der Notiz.
+        #[arg(long, value_name = "TEXT")]
+        objective: Option<String>,
+        #[arg(long)]
+        confirm: Option<String>,
         #[command(flatten)]
         links: Links,
     },
@@ -659,16 +759,19 @@ fn dispatch(
             Ok(json!({"notes": latest}))
         }
         Command::Show { id: name, history } => {
+            links::refresh(owner, session)?;
             let key = id(&name)?;
             let note = session.state.notes.get(&key).ok_or(HostError::NotFound)?;
             let linked = session.state.agenda.entries.iter().filter(|row| row.plan.source.id == key)
                 .map(|row| json!({"id": row.plan.id, "status": row.status, "kind": kind(&row.plan.action),
                     "next_due": row.next_due, "detached": row.detached.as_ref().map(|kept| kept.at),
-                    "source_revision": row.plan.source.revision, "this_device": row.binding == binding}))
+                    "source_revision": row.plan.source.revision, "this_device": row.binding == binding,
+                    "source_forgotten": row.source_forgotten(&session.state.notes)}))
                 .collect::<Vec<_>>();
             Ok(json!({
                 "id": note.id, "created_at": note.created_at, "current": note.current,
                 "history": history.then_some(&note.history), "schedules": linked,
+                "links": links::rows(&note.links), "linked_from": linked_from(&session.state, &key),
             }))
         }
         Command::Check {
@@ -705,6 +808,116 @@ fn dispatch(
             NoteChange::Archive { archived: !undo },
             links.choice(),
         ),
+        Command::Link {
+            exact,
+            to,
+            source,
+            topic,
+            links,
+        } => {
+            let sight = Sight::owner(owner, &binding);
+            let target = link_target(&sight, &session.state, to)?;
+            let seen = links::current(&sight, &session.state, &target);
+            // Without a visible target only a repeated command is answered.
+            let (revision, pin) = seen.as_ref().map_or((0, None), |found| *found);
+            let result = if topic {
+                let edit = LinkEdit::Set {
+                    target,
+                    revision,
+                    pin,
+                };
+                link_topic(owner, session, &exact, edit)
+            } else {
+                let change = NoteChange::Link {
+                    target,
+                    basis: source,
+                    revision,
+                    pin,
+                };
+                let choice = links.choice();
+                mutate(owner, session, &exact.id, exact.revision, change, choice)
+            };
+            match (result, seen) {
+                (Err(_), Err(hidden)) => Err(hidden),
+                (result, _) => result,
+            }
+        }
+        Command::Unlink {
+            exact,
+            item,
+            topic,
+            links,
+        } => {
+            let index = item
+                .checked_sub(1)
+                .ok_or_else(|| denied("Listennummern beginnen bei 1."))?;
+            if topic {
+                return link_topic(owner, session, &exact, LinkEdit::Remove { index });
+            }
+            mutate(
+                owner,
+                session,
+                &exact.id,
+                exact.revision,
+                NoteChange::Unlink { index },
+                links.choice(),
+            )
+        }
+        Command::Related { id: name, topic } => {
+            links::refresh(owner, session)?;
+            let key = id(&name)?;
+            let notes = &session.state.notes;
+            if topic {
+                let topic = notes.topics().get(&key).ok_or(HostError::NotFound)?;
+                // Nothing can link to a topic, so there is no empty list here.
+                return Ok(json!({"id": key, "kind": "topic", "revision": topic.revision,
+                    "links": links::rows(&topic.links)}));
+            }
+            let note = notes
+                .get(&key)
+                .filter(|note| note.current.content.is_some())
+                .ok_or(HostError::NotFound)?;
+            Ok(
+                json!({"id": key, "kind": "note", "revision": note.current.revision,
+                "links": links::rows(&note.links), "linked_from": linked_from(&session.state, &key)}),
+            )
+        }
+        Command::Remember {
+            exact,
+            space,
+            fact,
+            confirm,
+            links,
+        } => {
+            let pick = memory_pick(&format!("{space}/{fact}"))?;
+            let becomes = Becomes::Fact(pick);
+            convert(
+                owner,
+                session,
+                &binding,
+                &exact,
+                &becomes,
+                links.choice(),
+                confirm.as_deref(),
+            )
+        }
+        Command::Task {
+            exact,
+            objective,
+            confirm,
+            links,
+        } => {
+            let becomes = Becomes::Task(objective);
+            convert(
+                owner,
+                session,
+                &binding,
+                &exact,
+                &becomes,
+                links.choice(),
+                confirm.as_deref(),
+            )
+        }
         Command::Delete { exact, links } => mutate(
             owner,
             session,
@@ -1109,7 +1322,7 @@ fn sharing(
             "state":"preview", "current":current, "access":next, "confirmation":token,
             "device":binding.device, "expires_at":owner.grant.expires_at,
             "visible":if next == Access::Off { Vec::<&str>::new() } else {
-                vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries","research_topics_with_evidence_references"]
+                vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries","research_topics_with_evidence_references","links_of_notes_as_kind_and_state"]
             },
             "can_edit_unscheduled_plain_owner_notes":next == Access::Edit,
             "can_edit_structured_owner_notes":next == Access::Edit,
@@ -1370,23 +1583,33 @@ fn mutate(
         choice,
         Timestamp::now(),
         &mut |row| jobs::cancel(owner, row),
-    )
-    .map_err(|error| match error {
+    );
+    let applied = applied(&session.state, &key, staged)?;
+    if !applied.note.replay {
+        session.save(owner.grant.expires_at)?;
+    }
+    Ok(report(&applied))
+}
+
+/// The applied change, or why nothing was changed.
+fn applied(
+    state: &State,
+    key: &WorkId,
+    staged: Result<StagedNote, StageError>,
+) -> Result<AppliedNote, HostError> {
+    let staged = staged.map_err(|error| match error {
         StageError::Note(error) => denied(&error.to_string()),
         StageError::Host(error) => error,
     })?;
-    let applied = match staged {
-        StagedNote::Applied(applied) => applied,
-        StagedNote::Conflict => {
-            return Err(denied(
-                "Diese Änderung wurde bereits mit einer anderen Entscheidung für die verknüpften Termine gespeichert.",
-            ));
-        }
+    match staged {
+        StagedNote::Applied(applied) => Ok(applied),
+        StagedNote::Conflict => Err(denied(
+            "Diese Änderung wurde bereits mit einer anderen Entscheidung für die verknüpften Termine gespeichert.",
+        )),
         StagedNote::ChoiceRequired => {
-            let rows = session
-                .state
+            let rows = state
                 .agenda
-                .linked(&key)
+                .linked(key)
                 .map(|row| {
                     let due = row
                         .next_due
@@ -1399,14 +1622,14 @@ fn mutate(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(denied(&format!(
+            Err(denied(&format!(
                 "Nichts wurde geändert. Verknüpfte Termine: {rows}. Mit --linked cancel beenden oder mit --linked detach samt geprüftem Text bis zu ihrem Ende behalten, auch wenn die Notiz gelöscht wird."
-            )));
+            )))
         }
-    };
-    if !applied.note.replay {
-        session.save(owner.grant.expires_at)?;
     }
+}
+
+fn report(applied: &AppliedNote) -> Value {
     let ids = |wanted| {
         if applied.choice == Some(wanted) {
             applied.schedules.as_slice()
@@ -1414,11 +1637,317 @@ fn mutate(
             &[]
         }
     };
-    Ok(json!({
+    json!({
         "receipt": applied.note, "linked": applied.choice, "link_receipt": applied.receipt,
         "invalidated_schedules": ids(LinkChoice::Cancel),
         "detached_schedules": ids(LinkChoice::Detach),
-    }))
+    })
+}
+
+fn link_target(sight: &Sight<'_>, state: &State, to: LinkTo) -> Result<LinkTarget, HostError> {
+    let work = |name: &str| WorkId::try_from_str(name).map_err(|_| denied("Ungültige ID."));
+    if let Some(name) = &to.note {
+        return Ok(LinkTarget::Note { id: id(name)? });
+    }
+    if let Some(name) = &to.memory {
+        let MemoryPick { space, fact } = memory_pick(name)?;
+        return Ok(LinkTarget::Memory { space, fact });
+    }
+    if let Some(name) = &to.job {
+        return Ok(LinkTarget::Job { id: work(name)? });
+    }
+    if let Some(name) = &to.evidence {
+        let (schedule, run) = name
+            .split_once('/')
+            .ok_or_else(|| denied("Beleg als SCHEDULE/RUN angeben."))?;
+        return Ok(LinkTarget::Evidence {
+            schedule: id(schedule)?,
+            run: work(run)?,
+        });
+    }
+    if to.goal == to.task.is_some() {
+        return Err(denied("Genau ein Ziel der Verknüpfung angeben."));
+    }
+    links::planned(sight, state, to.task.as_deref())
+}
+
+fn link_topic(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    exact: &Exact,
+    edit: LinkEdit,
+) -> Result<Value, HostError> {
+    let key = id(&exact.id)?;
+    let receipt = session
+        .state
+        .notes
+        .link_topic(&key, exact.revision, edit, Timestamp::now())
+        .map_err(|refusal| denied(&refusal.to_string()))?;
+    if !receipt.replay {
+        session.save(owner.grant.expires_at)?;
+    }
+    Ok(json!({"receipt": receipt}))
+}
+
+/// Notes and topics that point to this note.
+fn linked_from(state: &State, note: &WorkId) -> Vec<Value> {
+    state
+        .notes
+        .pointing_to(note)
+        .into_iter()
+        .map(|(source, link)| json!({"from": source, "state": link}))
+        .collect()
+}
+
+/// What a note becomes. It never becomes a goal.
+enum Becomes {
+    Fact(MemoryPick),
+    /// The own wording of the task, if the owner gave one.
+    Task(Option<String>),
+}
+
+/// One exact note revision whose text may leave the notebook.
+struct Origin {
+    note: NoteRef,
+    title: Option<String>,
+    text: Zeroizing<String>,
+    /// Without this only an already finished conversion is answered.
+    latest: bool,
+}
+
+impl Origin {
+    fn new(state: &State, exact: &Exact) -> Result<Self, HostError> {
+        let changed = || denied("Aktive Notizrevision prüfen.");
+        let note = state
+            .notes
+            .get(&id(&exact.id)?)
+            .ok_or(HostError::NotFound)?;
+        let rows = || note.history.iter().chain([&note.current]);
+        let row = rows()
+            .find(|row| row.revision == exact.revision)
+            .filter(|row| !row.archived)
+            .ok_or_else(changed)?;
+        let content = row.content.as_ref().ok_or_else(changed)?;
+        if rows().any(|row| matches!(row.author, Author::Setup { .. })) {
+            return Err(denied(
+                "Ein Einrichtungsbeleg kann nicht umgewandelt werden.",
+            ));
+        }
+        if redact(&content.text) != content.text {
+            return Err(denied(
+                "Die Notiz enthält Zugangsdaten und kann nicht umgewandelt werden.",
+            ));
+        }
+        Ok(Self {
+            note: NoteRef {
+                id: note.id.clone(),
+                revision: row.revision,
+                receipt: row.receipt,
+            },
+            title: content.title.clone(),
+            text: Zeroizing::new(content.text.clone()),
+            latest: note.current.revision == row.revision,
+        })
+    }
+
+    fn objective<'a>(&'a self, own: Option<&'a str>) -> &'a str {
+        own.or(self.title.as_deref())
+            .unwrap_or_else(|| self.text.trim())
+    }
+}
+
+/// The new entry as previewed, created or found.
+struct Converted {
+    target: LinkTarget,
+    revision: u64,
+    pin: Option<ContentDigest>,
+    /// An earlier call already created it, and this one changed nothing.
+    existing: bool,
+    /// Names the exact effect for the confirmation.
+    review: String,
+}
+
+impl Becomes {
+    /// Preview the effect without `confirm`, otherwise run it once. Both take
+    /// the ordinary path of their store with all its rights.
+    fn run(
+        &self,
+        owner: &Owner<'_>,
+        state: &State,
+        binding: &Binding,
+        origin: &Origin,
+        confirm: Option<&str>,
+    ) -> Result<Converted, HostError> {
+        match self {
+            Self::Fact(MemoryPick { space, fact }) => {
+                let name = digest(&(
+                    "harw.personal-uia.note-fact/v1",
+                    owner.scope,
+                    &origin.note,
+                    space,
+                    fact,
+                ))?
+                .to_string();
+                let mutation = format!("note-{}", name.get(..32).ok_or_else(unavailable)?);
+                let reply = owner.target.promote_note(
+                    owner.home,
+                    owner.dir,
+                    owner.record,
+                    (owner.grant.revision, owner.grant.expires_at),
+                    (space.as_str(), fact.as_str()),
+                    &origin.text,
+                    &mutation,
+                    confirm,
+                )?;
+                Ok(Converted {
+                    target: LinkTarget::Memory {
+                        space: space.clone(),
+                        fact: fact.clone(),
+                    },
+                    revision: reply["record_revision"].as_u64().ok_or_else(unavailable)?,
+                    pin: None,
+                    existing: reply["state"] == "replayed",
+                    review: reply["confirmation"].as_str().unwrap_or_default().to_owned(),
+                })
+            }
+            Self::Task(own) => {
+                let grant = state
+                    .planning
+                    .iter()
+                    .find(|grant| &grant.binding == binding)
+                    .ok_or_else(|| {
+                        denied("Zuerst einen Plan mit planning --plan --access edit freigeben.")
+                    })?;
+                let objective = origin.objective(own.as_deref());
+                let added = grant.add_task(owner, &origin.note, objective, confirm.is_some())?;
+                Ok(Converted {
+                    target: added.target,
+                    revision: added.revision,
+                    pin: Some(added.pin),
+                    existing: added.existing,
+                    review: added.review.to_string(),
+                })
+            }
+        }
+    }
+
+    fn preview(&self, state: &State, binding: &Binding, origin: &Origin) -> Value {
+        match self {
+            Self::Fact(pick) => json!({
+                "space": pick.space, "fact": pick.fact, "text": origin.text.as_str(),
+            }),
+            Self::Task(own) => json!({
+                "text": origin.objective(own.as_deref()),
+                "project": state.planning.iter().find(|grant| &grant.binding == binding)
+                    .map(|grant| grant.selection.workspace()),
+                "status": "draft", "starts_work": false,
+            }),
+        }
+    }
+
+    fn unfinished(&self) -> HostError {
+        HostError::Storage(
+            match self {
+                Self::Fact(_) => {
+                    "Der Fakt ist gespeichert, seine Verknüpfung mit der Notiz noch nicht. Derselbe Befehl ergänzt nur die Verknüpfung."
+                }
+                Self::Task(_) => {
+                    "Die Aufgabe ist angelegt, ihre Verknüpfung mit der Notiz noch nicht. Derselbe Befehl ergänzt nur die Verknüpfung."
+                }
+            }
+            .into(),
+        )
+    }
+}
+
+/// A conversion runs its effect only after the link is certain to fit. It can
+/// therefore not take part in the fence of a running schedule.
+fn unfenced(row: &Entry) -> Result<(), HostError> {
+    if row.reservation.is_some()
+        || row
+            .runs
+            .iter()
+            .any(|run| run.inbox == Notification::Pending)
+    {
+        return Err(denied(
+            "Ein Termin dieser Notiz läuft gerade oder hat eine offene Meldung. Zuerst abwarten, beenden oder --linked detach wählen.",
+        ));
+    }
+    Ok(())
+}
+
+/// Turn one exact note revision into a fact or a draft task and link the note
+/// to it. The preview changes nothing. A repeated command finds the entry it
+/// created and at most adds the missing link.
+fn convert(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: &Binding,
+    exact: &Exact,
+    becomes: &Becomes,
+    choice: Option<LinkChoice>,
+    confirm: Option<&str>,
+) -> Result<Value, HostError> {
+    let origin = Origin::new(&session.state, exact)?;
+    let planned = becomes.run(owner, &session.state, binding, &origin, None)?;
+    if !origin.latest && !planned.existing {
+        return Err(denied("Aktive Notizrevision prüfen."));
+    }
+    // Every refusal of the link comes before the effect.
+    let key = origin.note.id.clone();
+    let change = NoteChange::Link {
+        target: planned.target.clone(),
+        basis: false,
+        revision: planned.revision,
+        pin: planned.pin,
+    };
+    let staged = stage_note(
+        &mut session.state,
+        &key,
+        exact.revision,
+        change,
+        choice,
+        Timestamp::now(),
+        &mut unfenced,
+    );
+    let applied = applied(&session.state, &key, staged)?;
+    if planned.existing {
+        if !applied.note.replay {
+            let sight = Sight::owner(owner, binding);
+            links::current(&sight, &session.state, &planned.target)?;
+            session.save(owner.grant.expires_at)?;
+        }
+        return Ok(json!({"state": "replayed", "target": planned.target,
+            "revision": planned.revision, "note": report(&applied)}));
+    }
+    let token = digest(&(
+        "harw.personal-uia.note-conversion/v1",
+        binding,
+        &planned.review,
+        &origin.note,
+        choice,
+    ))?;
+    if !confirmed(confirm, token)? {
+        return Ok(json!({
+            "state": "preview", "confirmation": token, "source": origin.note,
+            "creates": becomes.preview(&session.state, binding, &origin),
+            "affected_schedules": applied.schedules, "note_is_kept": true, "model_access": false,
+        }));
+    }
+    owner.require_live(owner.grant.expires_at)?;
+    let review = Some(planned.review.as_str());
+    let created = becomes.run(owner, &session.state, binding, &origin, review)?;
+    if created.target != planned.target
+        || created.revision != planned.revision
+        || created.pin != planned.pin
+    {
+        return Err(becomes.unfinished());
+    }
+    session
+        .save(owner.grant.expires_at)
+        .map_err(|_| becomes.unfinished())?;
+    Ok(json!({"state": "applied", "target": created.target,
+        "revision": created.revision, "note": report(&applied)}))
 }
 
 pub(super) fn confirmed(supplied: Option<&str>, token: ContentDigest) -> Result<bool, HostError> {
@@ -2021,12 +2550,92 @@ mod link_tests {
             &["archive"],
             &["delete"],
             &["check", "--item", "1"],
+            &["link", "--note", "other"],
+            &["unlink", "--item", "1"],
+            &["remember", "--space", "home", "--fact", "trip"],
+            &["task"],
         ] {
             assert!(accepted(tail), "{tail:?}");
         }
-        for tail in [&["pause"][..], &["resume"], &["cancel"]] {
+        for tail in [
+            &["pause"][..],
+            &["resume"],
+            &["cancel"],
+            &["link", "--note", "other", "--topic"],
+        ] {
             assert!(!accepted(tail), "{tail:?}");
         }
+    }
+
+    #[test]
+    fn a_link_names_exactly_one_target() {
+        let head = [
+            "notebook", "--device", "owner", "--instance", "named", "link", "--id", "trip",
+            "--revision", "1",
+        ];
+        let accepted = |tail: &[&str]| Parse::try_parse_from([&head[..], tail].concat()).is_ok();
+        for tail in [
+            &["--note", "other", "--source"][..],
+            &["--memory", "home/trip"],
+            &["--job", "job:1.2"],
+            &["--goal", "--topic"],
+            &["--task", "ticket"],
+            &["--evidence", "watch/work:1"],
+        ] {
+            assert!(accepted(tail), "{tail:?}");
+        }
+        for tail in [
+            &[][..],
+            &["--goal", "--task", "ticket"],
+            &["--note", "other", "--source", "--topic"],
+        ] {
+            assert!(!accepted(tail), "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn a_conversion_needs_a_free_schedule_and_the_exact_revision() -> TestResult {
+        let now = Timestamp::now();
+        let (mut state, key) = state(now)?;
+        let exact = |revision| Exact {
+            id: "trip".into(),
+            revision,
+        };
+        let origin = Origin::new(&state, &exact(1))?;
+        assert!(origin.latest);
+        assert_eq!(origin.objective(None), "Buy the ticket");
+        assert_eq!(origin.objective(Some("Go")), "Go");
+        assert!(Origin::new(&state, &exact(2)).is_err());
+        let link = || NoteChange::Link {
+            target: LinkTarget::Memory {
+                space: "home".into(),
+                fact: "trip".into(),
+            },
+            basis: false,
+            revision: 1,
+            pin: None,
+        };
+        let staged = stage_note(&mut state, &key, 1, link(), None, now, &mut unfenced);
+        assert!(applied(&state, &key, staged).is_err());
+        let (mut state, key) = self::state(now)?;
+        state.agenda.entries[0].reservation = Some(harw_ops::workbench::agenda::Reservation {
+            due_at: now,
+            reserved_at: now,
+            revision: 1,
+        });
+        let cancel = Some(LinkChoice::Cancel);
+        let staged = stage_note(&mut state, &key, 1, link(), cancel, now, &mut unfenced);
+        assert!(applied(&state, &key, staged).is_err());
+        assert!(state.agenda.entries[0].reservation.is_some());
+        let detach = Some(LinkChoice::Detach);
+        let (mut state, key) = self::state(now)?;
+        let staged = stage_note(&mut state, &key, 1, link(), detach, now, &mut unfenced);
+        assert!(!applied(&state, &key, staged)?.note.replay);
+        // The earlier revision still answers a repeated command.
+        assert!(!Origin::new(&state, &exact(1))?.latest);
+        let staged = stage_note(&mut state, &key, 1, link(), detach, now, &mut unfenced);
+        assert!(applied(&state, &key, staged)?.note.replay);
+        Ok(())
     }
 }
 

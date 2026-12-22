@@ -43,6 +43,8 @@ use serde_json::json;
 
 use self::receipts::{Job, Phase as Recorded, Receipts, Stored};
 use super::{Mount, MountedInstance};
+#[cfg(feature = "onion-internal-probe")]
+use crate::personal_uia_team::peer;
 use crate::{
     admin::{audit, membership::Registry},
     personal_uia_capabilities::activity::{
@@ -234,6 +236,13 @@ struct Recovery {
 impl Recovery {
     fn spawn(self) {
         thread("harw-work-control-recovery", move || {
+            #[cfg(feature = "onion-internal-probe")]
+            peer::resume(
+                &self.source.home,
+                &self.source.profile,
+                &self.source.remote,
+                &self.source.instance.key,
+            );
             if self.run().is_err() {
                 tracing::warn!("work_control.recovery_incomplete");
             }
@@ -653,6 +662,24 @@ impl Visit<'_> {
                 },
                 self.work(|work| work.cycle(job))?,
             ),
+            #[cfg(feature = "onion-internal-probe")]
+            WorkTarget::Peer { work } => {
+                let source = &self.mounted.source;
+                let started = peer::stoppable(&source.remote, &source.instance.key, work)?;
+                target.can_cancel = rights.cancel && started.is_some();
+                return Ok(Seen {
+                    target,
+                    job: Some(Job::Peer { work: work.clone() }),
+                    phase: started.map(|started| {
+                        if started {
+                            Phase::Running
+                        } else {
+                            Phase::Ready
+                        }
+                    }),
+                    origin: None,
+                });
+            }
             // Shown, but controlled elsewhere or not at all.
             _ => {
                 return Ok(Seen {
@@ -701,6 +728,11 @@ impl Visit<'_> {
         if !seen.allows(change) {
             return Ok(Answer::Known(Outcome::Conflict));
         }
+        #[cfg(feature = "onion-internal-probe")]
+        if matches!(seen.job, Some(Job::Peer { .. })) {
+            // The confirmed stop must not fail only because it was too early.
+            drop(self.target()?);
+        }
         Ok(Answer::Review(Proposed {
             phase: seen.phase,
             target: Some(seen.target),
@@ -732,8 +764,10 @@ impl Visit<'_> {
         };
         let (work, _, lease_epoch) = selected(order.change).ok_or(HostError::Revoked)?;
         let seen = self.look(work, rights(grant))?;
-        let (Some(job), true) = (&seen.job, seen.phase == Some(phase) && seen.allows(order.change))
-        else {
+        let (Some(job), true) = (
+            &seen.job,
+            seen.phase == Some(phase) && seen.allows(order.change),
+        ) else {
             return Ok(Outcome::Conflict);
         };
         let mut stored = Stored::new(
@@ -749,10 +783,28 @@ impl Visit<'_> {
             Operation::Cancel => WorkRight::Cancel,
             _ => WorkRight::Steer,
         };
+        // Only this can be busy, so it comes before the receipt.
+        #[cfg(feature = "onion-internal-probe")]
+        let target = match job {
+            Job::Peer { .. } => Some(self.target()?),
+            _ => None,
+        };
         let mut done = None;
         let allowed = self.with_right(right, order, &mut || {
             receipts.create(&stored)?;
-            done = Some(self.act(order.change, job, Attempt { phase, lease_epoch }, order.request));
+            #[cfg(feature = "onion-internal-probe")]
+            if let (Change::Cancel { .. }, Job::Peer { work }, Some(target)) =
+                (order.change, job, &target)
+            {
+                done = Some(self.stop_peer(target, work));
+                return Ok(());
+            }
+            done = Some(self.act(
+                order.change,
+                job,
+                Attempt { phase, lease_epoch },
+                order.request,
+            ));
             Ok(())
         });
         // Without an act the right, the review or the receipt was missing.
@@ -823,6 +875,18 @@ impl Visit<'_> {
         })
     }
 
+    /// The other gateway answers later, so this only records and sends the stop.
+    #[cfg(feature = "onion-internal-probe")]
+    fn stop_peer(&self, target: &Target, work: &WorkId) -> Act {
+        let epoch = self.mounted.source.instance.coordinator.epoch;
+        match peer::stop(target, epoch, work) {
+            Ok(()) => Act::Accepted,
+            // Nothing was written.
+            Err(HostError::Revoked) => Act::Refused,
+            Err(_) => Act::Unknown,
+        }
+    }
+
     /// The waiting worker continues by itself. If it is gone, only the device
     /// that asked for the work can start it again.
     fn restart(&self, origin: DeviceId, work: WorkId) {
@@ -837,8 +901,11 @@ impl Visit<'_> {
     }
 
     fn replayed(&self, order: &Order<'_>, stored: &Stored) -> Result<Outcome, HostError> {
-        if !stored.repeats(self.member, order.change.operation(), changed(order.change)?)
-            || stored.phase() == Recorded::Refused
+        if !stored.repeats(
+            self.member,
+            order.change.operation(),
+            changed(order.change)?,
+        ) || stored.phase() == Recorded::Refused
         {
             return Ok(Outcome::Conflict);
         }
@@ -846,22 +913,32 @@ impl Visit<'_> {
     }
 
     /// The receipt with what became of the change until now.
-    fn shown(
-        &self,
-        request_id: &str,
-        stored: &Stored,
-        replay: bool,
-    ) -> Result<Outcome, HostError> {
-        let (outcome, revision) = self.work(|work| {
-            work.outcome(&Past {
-                operation: stored.operation(),
-                work: stored.job().id(),
-                cycle: matches!(stored.job(), Job::Cycle { .. }),
-                lease_epoch: stored.lease_epoch(),
-                request: stored.request(),
-                accepted: stored.phase() == Recorded::Accepted,
-            })
-        })?;
+    fn shown(&self, request_id: &str, stored: &Stored, replay: bool) -> Result<Outcome, HostError> {
+        #[cfg(feature = "onion-internal-probe")]
+        let known = match stored.job() {
+            Job::Peer { work } => {
+                let source = &self.mounted.source;
+                let outcome = peer::stop_outcome(&source.remote, &source.instance.key, work)?;
+                // The revision on the other gateway is not known here.
+                Some((outcome, None))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "onion-internal-probe"))]
+        let known: Option<(Effect, Option<u64>)> = None;
+        let (outcome, revision) = match known {
+            Some(known) => known,
+            None => self.work(|work| {
+                work.outcome(&Past {
+                    operation: stored.operation(),
+                    work: stored.job().id(),
+                    cycle: matches!(stored.job(), Job::Cycle { .. }),
+                    lease_epoch: stored.lease_epoch(),
+                    request: stored.request(),
+                    accepted: stored.phase() == Recorded::Accepted,
+                })
+            })?,
+        };
         Ok(Outcome::Receipt {
             receipt: Box::new(AssistantWorkReceipt {
                 request_id: request_id.to_owned(),
@@ -1184,14 +1261,26 @@ mod receipts {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
     pub(super) enum Job {
-        Driver { job: WorkId },
-        Cycle { trigger: WorkId, job: WorkId },
+        Driver {
+            job: WorkId,
+        },
+        Cycle {
+            trigger: WorkId,
+            job: WorkId,
+        },
+        /// One request to an assistant on another gateway.
+        #[cfg(feature = "onion-internal-probe")]
+        Peer {
+            work: WorkId,
+        },
     }
 
     impl Job {
         pub(super) fn id(&self) -> &WorkId {
             match self {
                 Self::Driver { job } | Self::Cycle { job, .. } => job,
+                #[cfg(feature = "onion-internal-probe")]
+                Self::Peer { work } => work,
             }
         }
     }
@@ -1330,15 +1419,12 @@ mod receipts {
                 return Ok(None);
             };
             let name = file_name(request);
-            let file = match open_beneath(
-                directory.as_fd(),
-                Path::new(&name),
-                OpenMode::read_only(),
-            ) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
+            let file =
+                match open_beneath(directory.as_fd(), Path::new(&name), OpenMode::read_only()) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
             ensure_private_regular(&file)?;
             let mut bytes = Vec::new();
             file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;

@@ -1,28 +1,31 @@
 //! Only four mutations can be represented. Both inspection and Apply use
 //! the same row policy. A review names one exact change within one grant.
 //! The durable store revision consumes it even across a lost response.
+//! The local owner can also add one draft task from a note.
 
 use std::{cell::Cell, path::Path};
 
 use super::super::RejectedChange;
+use harw_knowledge::workbench::assistant::{NoteRef, link::Target};
 use harw_memory::facts::redact;
 use harw_plan::{
-    GoalAction, GoalPatch, GoalStatus, NodePatch, PlanAction, PlanError, PlanId, PlanNodeStatus,
-    PlanResult, RevisionId,
+    GoalAction, GoalPatch, GoalStatus, NodePatch, PlanAction, PlanApproval, PlanError, PlanId,
+    PlanNode, PlanNodeKind, PlanNodeStatus, PlanResult, RevisionId, TaskId,
 };
+use harw_plan_bridge::offset_from_timestamp;
 use harw_protocol::uia::{
     ASSISTANT_PLANNING_REVIEW_SECS, AssistantPlanningAction as Action,
     AssistantPlanningChange as Change, AssistantPlanningRequest as Request,
     AssistantPlanningResult as Reply,
 };
 use harw_session_host::HostError;
-use harw_types::TenantId;
+use harw_types::{ContentDigest, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use subtle::ConstantTimeEq;
 
 use super::{
-    Grant,
-    selection::{Records, Stores},
+    Grant, Owner, denied, digest,
+    selection::{Records, Stores, task_text},
     unavailable,
 };
 
@@ -31,7 +34,174 @@ enum Mutation {
     Task(PlanId, RevisionId, PlanAction),
 }
 
+/// The task of one exact note revision.
+pub(in crate::personal_uia_workbench) struct Added {
+    pub(in crate::personal_uia_workbench) target: Target,
+    /// Plan revision with this task. Before the commit it is the next one.
+    pub(in crate::personal_uia_workbench) revision: u64,
+    pub(in crate::personal_uia_workbench) pin: ContentDigest,
+    /// The task was there before this call, which then changed nothing.
+    pub(in crate::personal_uia_workbench) existing: bool,
+    /// Names the grant, the reviewed plan and the exact new task.
+    pub(in crate::personal_uia_workbench) review: ContentDigest,
+}
+
+/// The project side of one local owner call.
+struct Place<'a> {
+    home: &'a Path,
+    profile: &'a str,
+    tenant: &'a TenantId,
+    scope: ContentDigest,
+    live: &'a dyn Fn() -> bool,
+}
+
+fn renew() -> HostError {
+    denied(
+        "Die Planung hat sich seit der Freigabe geändert. Planning-Freigabe erneuern und den Befehl wiederholen.",
+    )
+}
+
+/// A plain draft. It names no scope, dependency, worker or criterion.
+fn draft(id: TaskId, objective: &str) -> PlanNode {
+    let now = offset_from_timestamp(Timestamp::now());
+    PlanNode {
+        id,
+        objective: objective.to_owned(),
+        dependencies: Vec::new(),
+        input_contracts: Vec::new(),
+        output_contracts: Vec::new(),
+        read_scope: Vec::new(),
+        write_scope: Vec::new(),
+        forbidden_scope: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        invalidation_conditions: Vec::new(),
+        status: PlanNodeStatus::Draft,
+        evidence: Vec::new(),
+        kind: PlanNodeKind::default(),
+        wave: None,
+        assignment: None,
+        parent: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
 impl Grant {
+    /// Preview or add one draft task to the released plan. The note revision
+    /// names the task, so a repeated call finds it and adds no second one.
+    pub(in crate::personal_uia_workbench) fn add_task(
+        &self,
+        owner: &Owner<'_>,
+        note: &NoteRef,
+        objective: &str,
+        confirm: bool,
+    ) -> Result<Added, HostError> {
+        if self.config_revision != owner.record.config_revision || self.epoch != owner.epoch {
+            return Err(renew());
+        }
+        let live = || owner.require_live(owner.grant.expires_at).is_ok();
+        let place = Place {
+            home: owner.home,
+            profile: owner.target.profile_name(),
+            tenant: &owner.record.instance.scope.tenant,
+            scope: owner.scope,
+            live: &live,
+        };
+        self.place_task(&place, note, objective, confirm)
+    }
+
+    fn place_task(
+        &self,
+        place: &Place<'_>,
+        note: &NoteRef,
+        objective: &str,
+        confirm: bool,
+    ) -> Result<Added, HostError> {
+        if !self.writable {
+            return Err(denied(
+                "Neue Aufgaben benötigen eine Planning-Freigabe mit --plan und --access edit.",
+            ));
+        }
+        if !Change::valid_text(objective) || redact(objective) != objective {
+            return Err(denied(
+                "Dieser Text ist als Aufgabe nicht geeignet. Eine kurze Aufgabe mit --objective angeben.",
+            ));
+        }
+        let project = self.selection.project(place.scope)?;
+        let name = digest(&("harw.personal-uia.note-task/v1", place.scope, note))?.to_string();
+        let id = TaskId::new(format!("note-{}", name.get(..16).ok_or_else(unavailable)?));
+        let target = |plan: &PlanId| Target::Task {
+            project,
+            plan: plan.as_str().to_owned(),
+            id: id.as_str().to_owned(),
+        };
+        let stores = self
+            .selection
+            .stores(place.home, place.profile)
+            .map_err(|_| renew())?;
+        let found = self
+            .selection
+            .observe(&stores, place.tenant, |records| {
+                let (plan, _) = records.plan?;
+                let task = plan.nodes.iter().find(|task| task.id == id)?;
+                Some(task_text(task).map(|pin| Added {
+                    target: target(&plan.id),
+                    revision: plan.revision.value(),
+                    pin,
+                    existing: true,
+                    review: pin,
+                }))
+            })
+            .map_err(|_| renew())?;
+        if let Some(found) = found {
+            return found;
+        }
+        let (plan, revision, approval) = self
+            .selection
+            .inspect(&stores, place.tenant, |records| {
+                let (plan, meta) = records.plan?;
+                Some((plan.id.clone(), plan.revision, meta.approval))
+            })
+            .map_err(|_| renew())?
+            .ok_or_else(|| denied("Die Planning-Freigabe umfasst keinen Plan."))?;
+        if approval != PlanApproval::Proposed {
+            return Err(denied(
+                "Nur ein vorgeschlagener, noch nicht bestätigter Plan nimmt neue Aufgaben auf.",
+            ));
+        }
+        let node = draft(id.clone(), objective);
+        let added = Added {
+            target: target(&plan),
+            revision: revision.value().checked_add(1).ok_or_else(unavailable)?,
+            pin: task_text(&node)?,
+            existing: false,
+            review: digest(&(
+                "harw.personal-uia.note-task.review/v1",
+                &self.binding,
+                self.revision,
+                &self.selection,
+                plan.as_str(),
+                revision.value(),
+                id.as_str(),
+                objective,
+            ))?,
+        };
+        if !confirm {
+            return Ok(added);
+        }
+        let attached = || {
+            self.selection.context_current(place.home, place.profile)
+                && self.selection.catalog_current(&stores)
+                && (place.live)()
+        };
+        let action = Mutation::Task(plan, revision, PlanAction::AddNode { node });
+        match self.publish(&stores, place.tenant, action, revision.value(), &attached)? {
+            Reply::Applied { revision } => Ok(Added { revision, ..added }),
+            Reply::Protected => Err(denied("Der Plan nimmt diese Aufgabe nicht an.")),
+            _ => Err(renew()),
+        }
+    }
+
     fn prepare(&self, records: Records<'_>, change: &Change) -> Result<Mutation, RejectedChange> {
         if !self.writable {
             return Err(RejectedChange::Protected);
@@ -291,5 +461,184 @@ impl Grant {
             // An indeterminate commit must never cause an automatic retry.
             Err(_) => Err(unavailable()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error, fs, num::NonZeroU64, path::PathBuf};
+
+    use harw_knowledge::workbench::assistant::link::Standing;
+    use harw_ops::workbench::agenda::Binding;
+    use harw_plan::{FilePlanStore, PlanStore};
+    use harw_types::{DeviceId, WorkId};
+
+    use super::{super::Selection, *};
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        tenant: TenantId,
+        profile: String,
+        note: NoteRef,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let root = tempfile::tempdir()?;
+            let tenant = TenantId::try_from_str("fixture")?;
+            let home = root.path().join("home");
+            fs::create_dir_all(&home)?;
+            let row = Self {
+                profile: harw_home::active_profile_name(&home),
+                root,
+                tenant,
+                note: NoteRef {
+                    id: WorkId::from_str("trip"),
+                    revision: 1,
+                    receipt: ContentDigest::of(b"note"),
+                },
+            };
+            let workspace = row.workspace();
+            fs::create_dir_all(workspace.join(".harw"))?;
+            fs::write(
+                workspace.join(".harw/config.toml"),
+                "[tools.plan]\nenabled = true\npersist = true\n",
+            )?;
+            let plans = row.plans()?;
+            let id = PlanId::new("plan");
+            plans.create_for_tenant(
+                id.clone(),
+                "Fixture purpose".into(),
+                Some(row.tenant.clone()),
+                "human:fixture",
+            )?;
+            let node = harw_plan::testing::base_node("first");
+            plans.apply(PlanAction::AddNode { node }, "human:fixture")?;
+            plans.set_approval(&id, PlanApproval::Proposed, "human:fixture")?;
+            harw_home::trust::trust_project(&home, &workspace)?;
+            Ok(row)
+        }
+
+        fn home(&self) -> PathBuf {
+            self.root.path().join("home")
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.root.path().join("workspace")
+        }
+
+        fn plans(&self) -> TestResult<FilePlanStore> {
+            Ok(FilePlanStore::new(
+                self.workspace().join(".harw/plans/default"),
+            )?)
+        }
+
+        fn grant(&self, writable: bool) -> TestResult<Grant> {
+            Ok(Grant {
+                binding: Binding {
+                    device: DeviceId::from_str("owner"),
+                    enrollment: 1,
+                    grant_revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"grant"),
+                },
+                revision: NonZeroU64::MIN,
+                writable,
+                config_revision: NonZeroU64::MIN,
+                epoch: NonZeroU64::MIN,
+                selection: Selection::fixture(
+                    &self.home(),
+                    &self.profile,
+                    &self.workspace(),
+                    &self.tenant,
+                )?,
+                key: [7; 32],
+            })
+        }
+
+        fn add(&self, grant: &Grant, objective: &str, confirm: bool) -> Result<Added, HostError> {
+            let home = self.home();
+            let place = Place {
+                home: &home,
+                profile: &self.profile,
+                tenant: &self.tenant,
+                scope: ContentDigest::of(b"scope"),
+                live: &|| true,
+            };
+            grant.place_task(&place, &self.note, objective, confirm)
+        }
+    }
+
+    #[test]
+    fn one_note_revision_adds_one_draft_task() -> TestResult {
+        let mut f = Fixture::new()?;
+        assert!(f.add(&f.grant(false)?, "Buy the ticket", true).is_err());
+        let grant = f.grant(true)?;
+        assert!(f.add(&grant, " ", false).is_err());
+        let before = f.plans()?.current()?.revision.value();
+        let preview = f.add(&grant, "Buy the ticket", false)?;
+        assert!(!preview.existing && preview.revision == before + 1);
+        assert_eq!(f.plans()?.current()?.nodes.len(), 1);
+        let added = f.add(&grant, "Buy the ticket", true)?;
+        assert_eq!(
+            (&added.target, added.revision, added.pin),
+            (&preview.target, preview.revision, preview.pin)
+        );
+        // The release covers the plan before the task. The task is found.
+        let again = f.add(&grant, "Buy the ticket", true)?;
+        assert!(again.existing && again.target == added.target && again.pin == added.pin);
+        let plan = f.plans()?.current()?;
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(plan.nodes[1].status, PlanNodeStatus::Draft);
+        assert!(plan.nodes[1].assignment.is_none());
+        f.note.revision = 2;
+        assert!(f.add(&grant, "Buy the ticket", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_text_of_the_linked_task_counts_as_its_change() -> TestResult {
+        let mut f = Fixture::new()?;
+        let first = f.add(&f.grant(true)?, "Buy the ticket", true)?;
+        f.note.revision = 2;
+        let second = f.add(&f.grant(true)?, "Pack the bag", true)?;
+        assert_ne!(first.target, second.target);
+        let grant = f.grant(true)?;
+        let look = |target: &Target| -> TestResult<_> {
+            Ok(grant
+                .selection
+                .look(&f.home(), &f.profile, &f.tenant, &[target])?
+                .remove(0))
+        };
+        assert_eq!(look(&first.target)?, Ok((second.revision, first.pin)));
+        let Target::Task { project, plan, id } = first.target.clone() else {
+            return Err("task".into());
+        };
+        let missing = Target::Task {
+            project,
+            plan: plan.clone(),
+            id: "missing".into(),
+        };
+        assert_eq!(look(&missing)?, Err(Standing::Gone));
+        let elsewhere = Target::Task {
+            project,
+            plan: "other".into(),
+            id: id.clone(),
+        };
+        assert_eq!(look(&elsewhere)?, Err(Standing::Unknown));
+        f.plans()?.apply(
+            PlanAction::UpdateNode {
+                id: TaskId::new(id),
+                patch: NodePatch {
+                    objective: Some("Buy two tickets".into()),
+                    ..NodePatch::default()
+                },
+            },
+            "human:fixture",
+        )?;
+        let (revision, pin) = look(&first.target)?.map_err(|_| "changed task")?;
+        assert!(revision > second.revision && pin != first.pin);
+        Ok(())
     }
 }

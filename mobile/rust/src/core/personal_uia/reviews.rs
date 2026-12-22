@@ -826,6 +826,17 @@ pub struct MobilePersonalUiaOwnerPage {
     pub review: Option<Arc<MobilePersonalUiaOwnerReview>>,
 }
 
+/// The host can still refuse the answer after it stored a memory profile, so
+/// such a refusal leaves the outcome open. A choice that this device refused
+/// itself reads the same: the owner loads the profile again either way.
+#[cfg(feature = "onion")]
+fn refused(status: Status, pins: bool) -> Status {
+    match status {
+        Status::Denied if pins => Status::Unconfirmed,
+        status => status,
+    }
+}
+
 #[uniffi::export]
 impl MobilePersonalUiaVisit {
     pub async fn owner_review(
@@ -834,9 +845,15 @@ impl MobilePersonalUiaVisit {
         reviewed: Option<Arc<MobilePersonalUiaOwnerReview>>,
     ) -> MobilePersonalUiaOwnerPage {
         #[cfg(feature = "onion")]
-        let status = match self.review_owner_request(command, reviewed).await {
-            Ok(page) => return page,
-            Err(status) => status,
+        let status = {
+            let pins = matches!(
+                command,
+                MobilePersonalUiaOwnerCommand::SelectMemoryProfile { .. }
+            );
+            match self.review_owner_request(command, reviewed).await {
+                Ok(page) => return page,
+                Err(status) => refused(status, pins),
+            }
         };
         #[cfg(not(feature = "onion"))]
         let status = {
@@ -1162,6 +1179,17 @@ mod tests {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_refused_profile_choice_leaves_the_outcome_open() {
+        assert_eq!(refused(Status::Denied, true), Status::Unconfirmed);
+        assert_eq!(refused(Status::Denied, false), Status::Denied);
+        assert_eq!(refused(Status::Busy, true), Status::Busy);
+        assert_eq!(
+            refused(Status::RefreshRequired, true),
+            Status::RefreshRequired
+        );
     }
 
     #[test]

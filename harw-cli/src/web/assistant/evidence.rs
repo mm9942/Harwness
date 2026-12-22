@@ -102,12 +102,12 @@ fn steps_view(steps: &AssistantSetupSteps) -> Value {
     json!({
         "observed_at":steps.observed_at.to_string(), "state":steps.state,
         "topology":steps.topology, "done":counts.map(|(done, _)| done),
-        "total":counts.map(|(_, total)| total),
+        "total":counts.map(|(_, total)| total), "command":steps.plan_command(),
         "steps":steps.steps.iter().map(|step| json!({
             "id":step.id, "required":step.required, "state":step.state, "reason":step.reason,
             "observed_at":step.observed_at.map(|at| at.to_string()),
-            "target":step.id.target().as_str(), "action":step.action().as_str(),
-            "command":step.operator_command(), "recheckable":step.id.rechecks_locally(),
+            "target":step.id.target().as_str(), "action":steps.action_for(step).as_str(),
+            "command":steps.command_for(step), "recheckable":step.id.rechecks_locally(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -391,6 +391,7 @@ mod tests {
         }))?;
         let view = steps_view(&steps);
         assert_eq!((&view["done"], &view["total"]), (&json!(1), &json!(1)));
+        assert!(view["command"].is_null());
         assert_eq!(
             view["steps"][1],
             json!({
@@ -405,6 +406,14 @@ mod tests {
         )?;
         let view = steps_view(&unknown);
         assert!(view["done"].is_null() && view["total"].is_null() && view["topology"].is_null());
+        let stale: AssistantSetupSteps = serde_json::from_value(json!({
+            "observed_at":"2026-03-01T12:00:00Z", "state":"stale", "topology":"this_computer",
+            "steps":[{"id":"bootstrap", "required":true, "state":"ready"}],
+        }))?;
+        let view = steps_view(&stale);
+        assert_eq!(view["command"], "harw setup cancel");
+        assert_eq!(view["steps"][0]["action"], "wait");
+        assert!(view["steps"][0]["command"].is_null());
         Ok(())
     }
 

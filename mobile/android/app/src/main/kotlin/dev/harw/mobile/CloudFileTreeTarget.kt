@@ -774,9 +774,9 @@ internal class CloudTransferFiles(
 
         /** Ends a replacement that was interrupted between its steps. */
         private fun repaired(parent: CloudDocument): Map<String, CloudDocument> {
-            val names = names(parent, fresh = rule == MobileLocalRule.REPLACE)
-            val old = names[kept] ?: return names
-            if (name in names) remove(parent, old) else move(parent, old, name)
+            val known = names(parent, fresh = rule == MobileLocalRule.REPLACE)
+            val old = known[kept] ?: return known
+            if (name in known) remove(parent, old) else move(parent, old, name)
             return names(parent)
         }
 

@@ -41,6 +41,7 @@ Both owners inspect the same [grant JSON](../../../harw-cli/src/personal_uia_tea
 | `recipient_grant_revision`, `expires_at` | Current recipient device approval revision and an expiry within both approvals |
 | `team_bytes`, `team_parallel` | Fixed team limits, at most 16 MiB and eight active contributions. Each artifact is at most 256 KiB. The same aggregate limits apply per local owner. One local instance can hold up to four active contributions across teams. |
 | `allow_origin_cancel` | Explicit boolean controlling remote cancellation by the origin. The recipient always retains local stop. |
+| `goal` | Optional, only for `assistant_work_v1`. The ID of the active goal that is handed over. Then `request.plan_id` and `request.step` are both `goal`, `request.plan_revision` is the revision of the goal, the brief begins with its statement and the criteria are its acceptance criteria in order. |
 
 Run one authorization on each machine in the relevant profile. The recipient can authorize before the origin requests admission. No local evidence path crosses the wire.
 
@@ -63,7 +64,8 @@ Use the same grant and occurrence on loss of contact. The following are separate
 | `receipt --side origin` or `receipt --side recipient` | Inspect the local projection, outstanding mutation and accounting. |
 | `accounting --side origin` or `accounting --side recipient` | The original enrolled owner can inspect only held and settled bytes and status flags locally after pause, expiry or revocation. |
 | `reconcile` | Query the original placement or outcome on the recipient. A missing reply or unseen job retains the reservation. |
-| `cancel` | Persist an origin stop request and ask the recipient to cancel the precise occurrence if permitted. |
+| `hand-over --to NODE` | For `assistant_work_v1` only. Hand the approved plan step or goal to the node named in the grant, once. Repeating it returns the same receipt. Delivery and lookup continue in the background. The recipient can decline or let it wait. |
+| `cancel` | Persist an origin stop request and ask the recipient to cancel the precise occurrence if permitted. The answer is the real remote state, which can also be completed or failed. For handed-over work an unanswered request is repeated in the background. |
 | `stop` | Fence one occurrence locally as recipient, including after grant expiry. No result disclosure follows from stop. |
 | `revoke --side origin` or `revoke --side recipient` | Permanently withdraw that local authorization. A revocation does not prove that the remote job stopped. |
 | `recover --side origin` or `recover --side recipient` | Following an epoch change, explicitly authorize observation and cancellation of the old attempt while the same grant and device binding remain valid. Fresh execution stays fenced. |

@@ -41,6 +41,8 @@
 //!   to the session store, for a shared profile the one of the profile. The
 //!   ledger feeds nothing else and is not published to the session. A root
 //!   agent the user chose replaces the default definition, not the rights.
+//! - A chat names itself after its first completed turn when the factory knows
+//!   the host's records ([`GatewayCoreFactory::with_title_records`]).
 //! - The driver runs synchronous factory assembly on a blocking worker and
 //!   rechecks execution admission after hydrating the durable transcript.
 //! - The node transport listener is composed in `session_serve_remote`.
@@ -74,6 +76,8 @@ use tokio::task::JoinHandle;
 pub(crate) const STATE_DIR_NAME: &str = "session-host";
 /// Transcripts and approvals of hosted sessions below the state directory.
 const SESSIONS_DIR_NAME: &str = "sessions";
+/// Host records below the state directory.
+const HOST_DIR_NAME: &str = "host";
 
 /// Where the session ingress keeps its state and socket.
 #[derive(Debug, Clone)]
@@ -208,6 +212,9 @@ pub struct GatewayCoreFactory {
     session_cwd: Option<SessionCwdResolver>,
     /// Ledger of the sessions' child agents.
     agent_jobs: Arc<JobStore>,
+    /// Host state directory with the records a title job checks; `None` = the
+    /// chats never name themselves.
+    title_records: Option<PathBuf>,
 }
 
 /// Resolves the working directory of a session; `None` = no folder resolved:
@@ -286,7 +293,17 @@ impl GatewayCoreFactory {
             actor: None,
             session_cwd: None,
             agent_jobs: agent_jobs_beside(sessions_root),
+            title_records: None,
         }
+    }
+
+    /// Lets a chat name itself after its first completed turn. The records
+    /// below `host_state_dir`, the state directory of the host, say whether it
+    /// is still open and untitled.
+    #[must_use]
+    pub fn with_title_records(mut self, host_state_dir: PathBuf) -> Self {
+        self.title_records = Some(host_state_dir);
+        self
     }
 
     /// Replaces the thread mapper (shared-profile mode: `cli_session_thread`)
@@ -503,12 +520,22 @@ impl GatewayCoreFactory {
             .or_else(|| admission.map(|admission| admission.approval_actor().clone()))
             .unwrap_or_else(|| self.owner_actor.clone());
         let session = with_operator_actor(root.session, actor)?;
+        let title_job = self.title_records.as_deref().and_then(|records| {
+            harw_local_host::hosted_title_job(
+                &assembly,
+                &self.model,
+                &self.sessions_root,
+                records,
+                session_id,
+            )
+        });
         Ok(CoreSession {
             session,
             model: Arc::clone(&self.model),
             store: Arc::clone(&self.store),
             spawner: assembly.spawner().cloned(),
             agent_jobs: assembly.agent_job_ledger().cloned(),
+            title_job,
         })
     }
 }
@@ -594,7 +621,8 @@ pub async fn start(
             config.cwd.clone(),
             own_uid(),
         )
-        .with_tier(config.tier),
+        .with_tier(config.tier)
+        .with_title_records(config.state_dir.join(HOST_DIR_NAME)),
     );
     let driver = CoreTurnDriver::with_factory(CoreDriverConfig::new(sessions_root), factory)
         .and_then(|driver| driver.with_media_root(&config.home.join("media")))
@@ -617,7 +645,7 @@ pub async fn start_with_driver(
         private_dir(parent)?;
     }
     let uid = own_uid();
-    let host_state_dir = config.state_dir.join("host");
+    let host_state_dir = config.state_dir.join(HOST_DIR_NAME);
     let stores = harw_local_host::open_durable_stores(&sessions_root, &host_state_dir)?;
     let services = DaemonServices::new(driver, stores.transcripts, stores.approvals);
     let daemon = Daemon::start(
@@ -950,6 +978,19 @@ mod tests {
         // One assembly per session: a second session builds independently.
         let other = factory.build(&second, None, wiring())?;
         assert_eq!(other.session.id(), &second);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_factory_with_host_records_names_its_chats() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        write_fixture_uia(temp.path())?;
+        let plain = factory_in(temp.path(), 4242).build(&SessionId::new(), None, wiring())?;
+        assert!(plain.title_job.is_none());
+        let titled = factory_in(temp.path(), 4242)
+            .with_title_records(temp.path().join(HOST_DIR_NAME))
+            .build(&SessionId::new(), None, wiring())?;
+        assert!(titled.title_job.is_some());
         Ok(())
     }
 

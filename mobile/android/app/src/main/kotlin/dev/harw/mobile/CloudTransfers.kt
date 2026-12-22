@@ -737,12 +737,18 @@ internal class CloudTransfers(context: Context, private val scope: CoroutineScop
                 work()
             } finally {
                 if (run === coroutineContext[Job] && working.value) {
-                    idle(status.value.wait)
-                    if (asked) kick()
+                    if (asked && holders.isNotEmpty() && status.value.active().isNotEmpty()) {
+                        // Without a pause the job and the service stay.
+                        startRun()
+                    } else {
+                        idle(status.value.wait)
+                        if (asked) kick()
+                    }
                 }
             }
         }
         run = next
+        asked = false
         mutableWorking.value = true
         mutableStatus.update { it.copy(running = true, wait = null) }
         CloudTransferNotices.finish(app, null)

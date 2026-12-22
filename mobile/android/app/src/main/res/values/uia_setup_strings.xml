@@ -23,7 +23,6 @@
     <string name="uia_setup_proposal_reference" translatable="false">--expect-proposal · %1$s</string>
     <string name="uia_setup_steps_title">Setup plan</string>
     <string name="uia_setup_steps_open_page">Shared by your assistant’s computer. To check again, open Setup in the assistant’s settings.</string>
-    <string name="uia_setup_steps_start" translatable="false">harw setup start --topology TOPOLOGY</string>
     <string name="uia_setup_steps_counts">%1$d of %2$d required steps verified</string>
     <string name="uia_setup_steps_observed">Read on that computer · %1$s</string>
     <string name="uia_setup_steps_boundary">Every plan is reviewed and confirmed on that computer. This view runs nothing.</string>
@@ -35,7 +34,7 @@
     <string name="uia_setup_steps_plan_active">In progress</string>
     <string name="uia_setup_steps_plan_complete">Complete</string>
     <string name="uia_setup_steps_plan_cancelled">Cancelled</string>
-    <string name="uia_setup_steps_plan_stale">Made for another profile or data folder</string>
+    <string name="uia_setup_steps_plan_stale">Belongs to an earlier state of this installation, for example before an update</string>
     <string name="uia_setup_steps_plan_unknown">The setup plan could not be read.</string>
     <string name="uia_setup_steps_topology_computer">This computer</string>
     <string name="uia_setup_steps_topology_gateway">This computer with gateway</string>

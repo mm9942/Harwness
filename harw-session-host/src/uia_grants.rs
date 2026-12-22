@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AssistantDeviceGrant, AssistantGrantAuthority, HostError, membership::VerifiedUserMembership,
+    uia_catalog::PersonalUiaCatalog,
 };
 
 /// The v1 row stores a grant without an end as this upper bound. The operator
@@ -259,6 +260,8 @@ pub struct PersonalUiaGrantStore {
     coordinator_key: [u8; 32],
     live_epoch: Option<NonZeroU64>,
     membership: Arc<dyn AssistantMembershipGate>,
+    /// Highest revision of each slot, outside of the grant directory.
+    floors: Option<PersonalUiaCatalog>,
 }
 
 impl PersonalUiaGrantStore {
@@ -334,7 +337,20 @@ impl PersonalUiaGrantStore {
             coordinator_key,
             live_epoch,
             membership,
+            floors: None,
         })
+    }
+
+    /// Keep the highest revision of each device in the private catalog
+    /// directory. A grant which someone copies back is then not current, and
+    /// after a restore every new grant starts above the old ones. Without
+    /// this, revisions count from the stored row alone.
+    ///
+    /// # Errors
+    /// Refuses a directory that is not private and owned by this process user.
+    pub fn with_floor(mut self, catalog: File) -> Result<Self, HostError> {
+        self.floors = Some(PersonalUiaCatalog::from_directory(catalog)?);
+        Ok(self)
     }
 
     /// Read one exact local maintenance slot without creating a lock or file.
@@ -347,17 +363,19 @@ impl PersonalUiaGrantStore {
             return Err(denied());
         }
         let name = self.record_name(device)?;
-        Ok(self
-            .read_row(device, Path::new(&name))?
-            .map(|row| PersonalUiaGrantState {
-                node: row.node,
-                key_fingerprint: row.key_fingerprint,
-                membership_revision: row.membership_revision,
-                revision: row.revision,
-                expires_at: row.expires_at,
-                capabilities: row.capabilities,
-                revoked: row.revoked,
-            }))
+        let Some(row) = self.read_row(device, Path::new(&name))? else {
+            return Ok(None);
+        };
+        let revoked = row.revoked || self.below_row_floor(&row)?;
+        Ok(Some(PersonalUiaGrantState {
+            node: row.node,
+            key_fingerprint: row.key_fingerprint,
+            membership_revision: row.membership_revision,
+            revision: row.revision,
+            expires_at: row.expires_at,
+            capabilities: row.capabilities,
+            revoked,
+        }))
     }
 
     /// Hold a previously reviewed local SendMessage grant while publishing one
@@ -845,8 +863,9 @@ impl PersonalUiaGrantStore {
             else {
                 return Ok(None);
             };
-            row.revision = next_revision(Some(expected))?;
+            row.revision = self.next_revision(device, Some(expected))?;
             row.revoked = true;
+            self.raise_row_floor(&row)?;
             self.write_row(&name, &row)?;
             Ok(Some(row.revision))
         })
@@ -916,32 +935,31 @@ impl PersonalUiaGrantStore {
             if previous.as_ref().map(|row| row.revision) != expected {
                 return Err(changed());
             }
-            let revision = next_revision(expected)?;
-            self.write_row(
-                &name,
-                &GrantRow {
-                    version: VERSION,
-                    instance: self.key.clone(),
-                    coordinator: self.coordinator_node.clone(),
-                    coordinator_key: self.coordinator_key,
-                    device: member.device.clone(),
-                    node: member.node.clone(),
-                    key_fingerprint: member.key_fingerprint,
-                    membership_revision: member.issued_revision,
-                    revision,
-                    expires_at,
-                    capabilities: capabilities.to_vec(),
-                    settings_scope: scopes.settings,
-                    lifecycle_scope: scopes.lifecycle,
-                    devices_scope: scopes.devices,
-                    control_scope: scopes.control,
-                    work_start: scopes.start,
-                    approval_scope: scopes.approvals,
-                    session_scope,
-                    session_access,
-                    revoked: false,
-                },
-            )?;
+            let revision = self.next_revision(&member.device, expected)?;
+            let row = GrantRow {
+                version: VERSION,
+                instance: self.key.clone(),
+                coordinator: self.coordinator_node.clone(),
+                coordinator_key: self.coordinator_key,
+                device: member.device.clone(),
+                node: member.node.clone(),
+                key_fingerprint: member.key_fingerprint,
+                membership_revision: member.issued_revision,
+                revision,
+                expires_at,
+                capabilities: capabilities.to_vec(),
+                settings_scope: scopes.settings,
+                lifecycle_scope: scopes.lifecycle,
+                devices_scope: scopes.devices,
+                control_scope: scopes.control,
+                work_start: scopes.start,
+                approval_scope: scopes.approvals,
+                session_scope,
+                session_access,
+                revoked: false,
+            };
+            self.raise_row_floor(&row)?;
+            self.write_row(&name, &row)?;
             Ok(revision)
         })
     }
@@ -961,8 +979,9 @@ impl PersonalUiaGrantStore {
         if row.revoked {
             return Ok(row.revision);
         }
-        row.revision = next_revision(Some(expected))?;
+        row.revision = self.next_revision(device, Some(expected))?;
         row.revoked = true;
+        self.raise_row_floor(&row)?;
         self.write_row(&name, &row)?;
         Ok(row.revision)
     }
@@ -1000,20 +1019,70 @@ impl PersonalUiaGrantStore {
 
     fn current_row(&self, member: &VerifiedUserMembership) -> Result<Option<GrantRow>, HostError> {
         let name = self.record_name(&member.device)?;
-        Ok(self
+        let row = self
             .read_row(&member.device, Path::new(&name))?
             .filter(|row| {
                 !row.revoked && row.matches_member(member) && Timestamp::now() < row.expires_at
-            }))
+            });
+        match row {
+            Some(row) if self.below_row_floor(&row)? => Ok(None),
+            row => Ok(row),
+        }
     }
 
     fn record_name(&self, device: &DeviceId) -> Result<String, HostError> {
+        Ok(format!("grant-{}.json", self.slot(device)?))
+    }
+
+    fn slot(&self, device: &DeviceId) -> Result<ContentDigest, HostError> {
         if !valid_identifier(device.as_str()) {
             return Err(denied());
         }
         let bytes = serde_json::to_vec(&("harw.uia.device-grant/v1", &self.key, device))
             .map_err(|_| HostError::Storage("could not encode personal UIA grant key".into()))?;
-        Ok(format!("grant-{}.json", ContentDigest::of(&bytes)))
+        Ok(ContentDigest::of(&bytes))
+    }
+
+    /// Only the floor of this slot decides. The base of a restore applies to
+    /// new grants and must not end one that was made after the restore.
+    fn below_row_floor(&self, row: &GrantRow) -> Result<bool, HostError> {
+        let Some(floors) = &self.floors else {
+            return Ok(false);
+        };
+        let floor = floors
+            .grant_floor(self.slot(&row.device)?)
+            .map_err(|_| corrupt())?;
+        Ok(row.revision.get() < floor)
+    }
+
+    /// The caller holds the lock that orders the writers of this slot.
+    fn next_revision(
+        &self,
+        device: &DeviceId,
+        previous: Option<NonZeroU64>,
+    ) -> Result<NonZeroU64, HostError> {
+        let mut highest = previous.map_or(0, NonZeroU64::get);
+        if let Some(floors) = &self.floors {
+            for floor in [
+                floors.grant_floor(self.slot(device)?),
+                floors.grant_base(&self.key),
+            ] {
+                highest = highest.max(floor.map_err(|_| corrupt())?);
+            }
+        }
+        highest
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(changed)
+    }
+
+    /// Runs directly before the row is written. A crash in between leaves a
+    /// row that is no longer current, and the same change can be repeated.
+    fn raise_row_floor(&self, row: &GrantRow) -> Result<(), HostError> {
+        match &self.floors {
+            Some(floors) => floors.raise_grant_slot(self.slot(&row.device)?, row.revision),
+            None => Ok(()),
+        }
     }
 
     fn read_row(&self, device: &DeviceId, name: &Path) -> Result<Option<GrantRow>, HostError> {
@@ -1259,13 +1328,6 @@ pub fn review_scopes(
         .then(|| record.lifecycle_scope())
         .transpose()?;
     Ok((settings, lifecycle))
-}
-
-fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
-    match previous {
-        Some(revision) => revision.checked_add(1).ok_or_else(changed),
-        None => Ok(NonZeroU64::MIN),
-    }
 }
 
 /// Check the exact delegation bundle shared by the host and local operator.
@@ -3308,6 +3370,131 @@ mod tests {
                     Some(record.settings_scope()?),
                     Some(record.lifecycle_scope()?)
                 )
+        );
+        Ok(())
+    }
+
+    fn catalog_directory() -> TestResult<tempfile::TempDir> {
+        Ok(tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+
+    fn pinned(directory: &tempfile::TempDir) -> TestResult<File> {
+        Ok(File::from(open_dir_nofollow(directory.path())?))
+    }
+
+    #[test]
+    fn an_old_grant_copied_back_after_a_revocation_is_not_current() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let catalog = catalog_directory()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
+            .with_floor(pinned(&catalog)?)?;
+        let list = PersonalUiaGrantStore::from_maintenance_directory(
+            pinned(&directory)?,
+            instance.key.clone(),
+            instance.coordinator.node.clone(),
+            instance.coordinator.key_fingerprint,
+            roster,
+        )?
+        .with_floor(pinned(&catalog)?)?;
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let chat = &MANAGER[..3];
+        let first = store.grant(&member, None, expiry, chat)?;
+        assert_eq!(first, NonZeroU64::MIN);
+        assert!(store.current_grant(&instance, &member)?.is_some());
+        let path = directory.path().join(store.record_name(&member.device)?);
+        let old = std::fs::read(&path)?;
+        store.revoke(&member.device, first)?;
+
+        std::fs::write(&path, &old)?;
+        assert!(store.current_grant(&instance, &member)?.is_none());
+        let shown = list
+            .administrative_state(&member.device)?
+            .ok_or("missing row")?;
+        assert!(shown.revoked && shown.revision == first);
+        // A repeat still compares with the stored row and goes above both.
+        let next = store.grant(&member, Some(first), expiry, chat)?;
+        assert_eq!(next.get(), 3);
+        assert!(store.current_grant(&instance, &member)?.is_some());
+        // The grant directory holds nothing but its rows and the lock.
+        for entry in std::fs::read_dir(directory.path())? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            assert!(name.starts_with("grant-") || name == LOCK);
+        }
+        // A damaged floor is not read as an absent one.
+        for entry in std::fs::read_dir(catalog.path())? {
+            std::fs::write(entry?.path(), b"{}")?;
+        }
+        assert!(store.current_grant(&instance, &member).is_err());
+        assert!(store.revoke(&member.device, next).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_grant_starts_above_the_base_of_a_restore() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let directory_of_catalog = catalog_directory()?;
+        // The lock file of a catalog exists since its first publication.
+        let catalog = PersonalUiaCatalog::open(directory_of_catalog.path())?;
+        catalog.compare_and_set(None, &active_record(&instance)?)?;
+        catalog.raise_grant_floor(&instance.key, NonZeroU64::new(40).ok_or("zero")?)?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?
+            .with_floor(pinned(&directory_of_catalog)?)?;
+        let chat = &MANAGER[..3];
+        let expiry = Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?;
+        let first = store.grant(&member, None, expiry, chat)?;
+        assert_eq!(first.get(), 41);
+        assert_eq!(store.revoke(&member.device, first)?.get(), 42);
+        // The base applies to new grants. It does not end this one.
+        catalog.raise_grant_floor(&instance.key, NonZeroU64::new(90).ok_or("zero")?)?;
+        let next = store.grant(&member, NonZeroU64::new(42), expiry, chat)?;
+        assert_eq!(next.get(), 91);
+        catalog.raise_grant_floor(&instance.key, NonZeroU64::new(95).ok_or("zero")?)?;
+        assert!(store.current_grant(&instance, &member)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn floors_change_neither_session_access_nor_a_store_without_them() -> TestResult {
+        let (directory, instance, member, roster) = fixture()?;
+        let catalog = catalog_directory()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
+            .with_floor(pinned(&catalog)?)?;
+        let record = active_record(&instance)?;
+        let access = sight()?;
+        let revision = store.try_publish_control_grant(
+            &member,
+            None,
+            UNTIL_REVOKED,
+            &WATCHER,
+            HostRights {
+                sessions: Some(&access),
+                ..HostRights::default()
+            },
+            &record,
+        )?;
+        assert_eq!(revision, NonZeroU64::MIN);
+        assert!(
+            store
+                .session_access(&member, revision, UNTIL_REVOKED, &record)?
+                .as_ref()
+                == Some(&access)
+        );
+
+        let plain = PersonalUiaGrantStore::open(directory.path(), instance, roster)?;
+        assert_eq!(plain.revoke(&member.device, revision)?.get(), 2);
+        assert_eq!(
+            plain
+                .grant(
+                    &member,
+                    NonZeroU64::new(2),
+                    Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1))?,
+                    &MANAGER[..3],
+                )?
+                .get(),
+            3
         );
         Ok(())
     }
