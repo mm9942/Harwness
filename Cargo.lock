@@ -4627,6 +4627,7 @@ dependencies = [
  "harw-core",
  "harw-extension-api",
  "harw-home",
+ "harw-memory",
  "harw-operations",
  "harw-ops",
  "harw-protocol",

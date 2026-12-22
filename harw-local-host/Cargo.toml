@@ -15,6 +15,7 @@ harw-config = { path = "../harw-config" }
 harw-core = { path = "../harw-core" }
 harw-extension-api = { path = "../harw-extension-api" }
 harw-home = { path = "../harw-home" }
+harw-memory = { path = "../harw-memory" }
 harw-registry-defaults = { path = "../harw-registry-defaults" }
 # Phone-portable: no `browser` default feature (concept AP 1.1).
 harw-runtime = { path = "../harw-runtime", default-features = false }

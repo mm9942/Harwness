@@ -50,6 +50,13 @@
 //! [`HostRights::operator`] is the gateway default: `Operator` rights are
 //! read + write in the workspace, no `ExecuteProcess`, no `NetworkAccess`.
 //!
+//! # Projects with their own memory
+//! The assembly binds a chat of an isolated project in the session store of
+//! the profile. [`FolderProfileIndex::with_project_memory`] therefore offers
+//! such projects only if that store is the one of this host, and
+//! [`LocalCoreFactory`] refuses their folders otherwise. A bound session never
+//! falls back to the default workspace or to ordinary memory.
+//!
 //! # UIA note
 //! `EntryKind::SessionHost` does not apply `harness.active_uia_definition`
 //! today: the assembly gates the UIA on `Tui | OneShot`
@@ -90,7 +97,7 @@ use harw_session_host::record::RecordStore;
 use harw_session_host::{
     ClientIdentity, ConnectionId, DurableApprovals, DurableTranscripts, HostConfig, caps_for_tier,
 };
-use harw_session_store::{JobStore, TranscriptStore, meta};
+use harw_session_store::{JobStore, TranscriptStore, meta, session_part};
 use harw_types::{
     ApprovalActor, AuthStrength, IngressSurface, PermissionTier, Principal, PrincipalKind,
     SessionId, ThreadRef, TrustZone,
@@ -111,6 +118,14 @@ const HOST_DIR_NAME: &str = "host";
 const FOLDER_MISSING: &str = "the folder of this session is missing or cannot be opened; restore it or assign the session to another project";
 const FOLDER_UNAVAILABLE: &str = "the folder of this session is not available on this host; assign the session to an available project";
 const FOLDER_UNKNOWN: &str = "the stored metadata of this session cannot be read, so its project is unknown; nothing was changed";
+const FOLDER_BOUND: &str =
+    "the folder of this session is unknown; it belongs to a project with its own memory";
+
+/// Refusal of a project whose chats would not follow their binding.
+const FOREIGN_SESSION_STORE: &str =
+    "a project with its own memory needs the session store of the profile";
+/// Stands for an error text that names a project part.
+const PART_WITHHELD: &str = "details withheld for a project with its own memory";
 
 /// The local owner the hosted sessions belong to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,7 +280,8 @@ pub fn runtime_spec(
 /// the metadata below `sessions_root` decides: a session that never named a
 /// project or folder runs in `default`, one that names a folder is refused
 /// instead of silently running elsewhere. The named folder itself is never
-/// returned, because the resolver did not admit it.
+/// returned, because the resolver did not admit it. A session bound to a
+/// project with its own memory never runs in `default`.
 ///
 /// # Errors
 /// [`DriverBridgeError::Runtime`] with a fixed text when the folder is missing,
@@ -284,14 +300,32 @@ pub fn session_workdir(
             refuse(FOLDER_MISSING)
         };
     }
-    match meta::assigned_folder(sessions_root, session_id) {
+    let use_default = || match session_part(sessions_root, session_id) {
         Ok(None) => Ok(default.to_path_buf()),
+        Ok(Some(_)) => refuse(FOLDER_BOUND),
+        Err(_) => refuse(FOLDER_UNKNOWN),
+    };
+    match meta::assigned_folder(sessions_root, session_id) {
+        Ok(None) => use_default(),
         // It names exactly the default workspace: nothing is substituted.
-        Ok(Some(folder)) if same_folder(&folder, default) => Ok(default.to_path_buf()),
+        Ok(Some(folder)) if same_folder(&folder, default) => use_default(),
         Ok(Some(folder)) if folder.is_dir() => refuse(FOLDER_UNAVAILABLE),
         Ok(Some(_)) => refuse(FOLDER_MISSING),
         Err(_) => refuse(FOLDER_UNKNOWN),
     }
+}
+
+/// An error of the assembly for the client. The text of an isolated project may
+/// contain a path that names its part.
+fn assembly_error(error: impl std::fmt::Display) -> DriverBridgeError {
+    let text = error.to_string();
+    let parts = harw_home::project_parts_dir(Path::new(""));
+    let names_part = parts.to_str().is_some_and(|name| text.contains(name));
+    DriverBridgeError::Runtime(if names_part {
+        PART_WITHHELD.to_owned()
+    } else {
+        text
+    })
 }
 
 /// Whether both paths exist and lead to the same place.
@@ -607,15 +641,14 @@ pub mod remote_folder {
         pub fn finish(mut self, outcome: Result<Arc<dyn RemoteFolder>, String>) -> bool {
             self.open = false;
             match outcome {
-                Ok(folder) if folder.reads() || folder.lists() => self
-                    .choice
-                    .settle(self.generation, State::Selected(folder)),
+                Ok(folder) if folder.reads() || folder.lists() => {
+                    self.choice.settle(self.generation, State::Selected(folder))
+                }
                 Ok(folder) => {
                     folder.retire();
-                    let _ = self.choice.settle(
-                        self.generation,
-                        State::Failed(NOTHING_GRANTED.to_owned()),
-                    );
+                    let _ = self
+                        .choice
+                        .settle(self.generation, State::Failed(NOTHING_GRANTED.to_owned()));
                     false
                 }
                 Err(reason) => {
@@ -709,11 +742,7 @@ pub mod remote_folder {
         /// Like [`Self::bind`], for a session whose tools were narrowed after
         /// the build. A tool whose local counterpart is visible there becomes
         /// visible too.
-        pub fn bind_session(
-            &self,
-            assembly: &RuntimeAssembly,
-            session: &mut AgentSession,
-        ) -> bool {
+        pub fn bind_session(&self, assembly: &RuntimeAssembly, session: &mut AgentSession) -> bool {
             let read = admitted(assembly, session.activation(), false);
             let list = admitted(assembly, session.activation(), true);
             for (admitted, alias) in [(read, READ_TOOL), (list, LIST_TOOL)] {
@@ -1523,7 +1552,11 @@ mod folder_ops {
             reason: None,
             reason_code: None,
             subcommands: vec![
-                hint("use", "<absolute target.toml>", "Connect and select the folder"),
+                hint(
+                    "use",
+                    "<absolute target.toml>",
+                    "Connect and select the folder",
+                ),
                 hint("stop", "", "End the selection"),
                 hint("status", "", "Show the selected folder"),
             ],
@@ -2196,6 +2229,16 @@ impl LocalCoreFactory {
         self
     }
 
+    /// Refuses an isolated project if this host keeps its sessions elsewhere
+    /// than the profile: the assembly binds a session in the profile's store,
+    /// and the transcript of this host would not follow it.
+    fn check_project_store(&self, cwd: &Path) -> Result<(), DriverBridgeError> {
+        if projects::lacks_profile_store(&self.base_spec.home, cwd, &self.sessions_root) {
+            return Err(DriverBridgeError::Runtime(FOREIGN_SESSION_STORE.to_owned()));
+        }
+        Ok(())
+    }
+
     fn build_authorized(
         &self,
         session_id: &SessionId,
@@ -2203,7 +2246,6 @@ impl LocalCoreFactory {
         wiring: SessionWiring,
         admission: Option<&ExecutionAdmission>,
     ) -> Result<CoreSession, DriverBridgeError> {
-        let runtime = |error: String| DriverBridgeError::Runtime(error);
         let principal = admission
             .map(|admission| admission.principal_with_ceiling(self.rights.tier))
             .unwrap_or_else(|| self.base_spec.principal.clone());
@@ -2219,6 +2261,7 @@ impl LocalCoreFactory {
                 .and_then(|resolve| resolve(session_id)),
             &self.base_spec.cwd,
         )?;
+        self.check_project_store(&spec.cwd)?;
         choose_agent(&mut spec, wiring.agent.as_deref())?;
         let chosen = wiring.agent.is_some();
         let mut builder = RuntimeAssembly::builder(spec)
@@ -2256,13 +2299,11 @@ impl LocalCoreFactory {
         if let Some(jobs) = &self.agent_jobs {
             builder = builder.agent_job_store(Arc::clone(jobs));
         }
-        let assembly = builder
-            .build()
-            .map_err(|error| runtime(error.to_string()))?;
+        let assembly = builder.build().map_err(assembly_error)?;
         enable_child_relay(&assembly);
         let root = assembly
             .new_root_session(session_id.clone(), wiring.event_tx, wiring.turn_tx, None)
-            .map_err(|error| runtime(error.to_string()))?;
+            .map_err(assembly_error)?;
         // A configured designated approver is host policy (remote ingress).
         // Otherwise bind approvals to the authenticated creator actor, and
         // without an admission to the local owner.
@@ -2757,7 +2798,12 @@ impl LocalHost {
             ProfileFolders::Projects(root) => {
                 // Best effort: a missing folder is created on first use.
                 let _ = std::fs::create_dir_all(&root);
-                let index = Arc::new(FolderProfileIndex::new(sessions_root.clone(), root));
+                let index = Arc::new(
+                    FolderProfileIndex::new(sessions_root.clone(), root)
+                        .with_project_memory(&config.home),
+                );
+                // Before the host opens: no session runs yet.
+                index.resume_project_memory();
                 let resolver = Arc::clone(&index);
                 factory = factory.with_session_cwd(Arc::new(move |id: &SessionId| {
                     harw_session_host::ProfileIndex::workdir(&*resolver, id)
@@ -2781,7 +2827,10 @@ impl LocalHost {
             FolderSource::Host(choice) => (Some(RemoteFolders::Host(choice)), None),
             FolderSource::Operator(opener) => {
                 let folders = RemoteFolders::PerSession(Arc::default());
-                (Some(folders.clone()), Some((new_read_ops(), folders, opener)))
+                (
+                    Some(folders.clone()),
+                    Some((new_read_ops(), folders, opener)),
+                )
             }
         };
         factory.remote_folders = remote_folders.clone();
@@ -2828,9 +2877,9 @@ impl LocalHost {
                 Arc::new(ops)
             };
             let ops: Arc<dyn harw_session_host::OpsPort> = match folder_ops {
-                Some((admission, folders, opener)) => Arc::new(folder_ops::FolderOps::new(
-                    ops, admission, folders, opener,
-                )),
+                Some((admission, folders, opener)) => {
+                    Arc::new(folder_ops::FolderOps::new(ops, admission, folders, opener))
+                }
                 None => ops,
             };
             host.install_ops(ops)
@@ -3602,6 +3651,110 @@ mod tests {
     }
 
     #[test]
+    fn session_workdir_refuses_a_bound_session_without_a_folder() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("sessions");
+        let default = temp.path().join("workspace");
+        std::fs::create_dir(&default)?;
+        let part = harw_session_store::PartId::parse(&"a".repeat(64))?;
+        let bound = SessionId::from_str("bound");
+        harw_session_store::bind_session(&root, &bound, &part)?;
+        assert_eq!(
+            refusal(session_workdir(&root, &bound, None, &default))?,
+            FOLDER_BOUND
+        );
+        // Naming the default workspace does not help either.
+        meta::set_project(&root, &bound, Some(&default), Some(&default), None)?;
+        assert_eq!(
+            refusal(session_workdir(&root, &bound, None, &default))?,
+            FOLDER_BOUND
+        );
+        let ordinary = SessionId::from_str("ordinary");
+        assert_eq!(session_workdir(&root, &ordinary, None, &default)?, default);
+
+        std::fs::write(root.join(".isolated/routes/bound.route.json"), b"{")?;
+        assert_eq!(
+            refusal(session_workdir(&root, &bound, None, &default))?,
+            FOLDER_UNKNOWN
+        );
+        Ok(())
+    }
+
+    /// [`config_in`] with a scaffolded home whose profile keeps its sessions in
+    /// the store of the host.
+    fn config_with_own_store(root: &Path) -> TestResult<LocalHostConfig> {
+        let config = config_in(root)?;
+        harw_home::ensure_home(&config.home)?;
+        std::fs::write(
+            config.home.join("profiles/default/config.toml"),
+            format!(
+                "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n\n[session]\nstore_dir = {:?}\n",
+                config.sessions_root()
+            ),
+        )?;
+        Ok(config)
+    }
+
+    /// `<tempdir>/user`, canonical: the search for a project ends in the tempdir.
+    fn user_dir(temp: &tempfile::TempDir) -> TestResult<PathBuf> {
+        Ok(std::fs::canonicalize(temp.path())?.join("user"))
+    }
+
+    fn garden() -> harw_protocol::project_memory::ProjectCreateParams {
+        harw_protocol::project_memory::ProjectCreateParams {
+            request_id: "create-garden".into(),
+            name: "Garden".into(),
+            memory: harw_protocol::project_memory::ProjectMemoryChoice::Isolated,
+            read_general: false,
+            read_projects: false,
+            released: false,
+            instance_id: None,
+            confirmation: None,
+        }
+    }
+
+    #[test]
+    fn factory_refuses_an_isolated_project_with_a_session_store_of_its_own() -> TestResult {
+        use harw_protocol::project_memory::ProjectCreateResult;
+        use harw_session_host::index::{ProfileIndex as _, ProjectMemoryOutcome};
+
+        let temp = tempfile::tempdir()?;
+        let root = user_dir(&temp)?;
+        let config = config_with_own_store(&root)?;
+        let sessions_root = config.sessions_root();
+        std::fs::create_dir_all(&sessions_root)?;
+        let projects = root.join("projects");
+        let index = FolderProfileIndex::new(sessions_root, projects.clone())
+            .with_project_memory(&config.home);
+        let created =
+            index
+                .project_memory()
+                .ok_or("no project memory")?
+                .create(&garden(), false, &|| Ok(()))?;
+        assert!(matches!(
+            created,
+            ProjectMemoryOutcome::Done(ProjectCreateResult::Created { .. })
+        ));
+        let folder = projects.join("garden");
+        let factory = config
+            .core_factory(echo_model())
+            .with_session_cwd(Arc::new(move |_: &SessionId| Some(folder.clone())));
+        factory.build(&SessionId::new(), None, wiring())?;
+
+        // The profile keeps its sessions in its own folder again.
+        write_fixture_uia(&config.home)?;
+        assert_eq!(
+            refusal(factory.build(&SessionId::new(), None, wiring()))?,
+            FOREIGN_SESSION_STORE
+        );
+        // An ordinary folder does not care where its sessions lie.
+        config
+            .core_factory(echo_model())
+            .build(&SessionId::new(), None, wiring())?;
+        Ok(())
+    }
+
+    #[test]
     fn factory_never_moves_a_project_session_to_the_default_workspace() -> TestResult {
         let temp = tempfile::tempdir()?;
         let config = config_in(temp.path())?;
@@ -4320,6 +4473,113 @@ mod tests {
             other => return Err(format!("expected a refusal, got {other:?}").into()),
         }
         show(&unnamed).await?;
+        host.shutdown();
+        Ok(())
+    }
+
+    /// Files below `root` that contain `text`.
+    fn files_with(root: &Path, text: &str) -> TestResult<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let mut open = vec![root.to_path_buf()];
+        while let Some(directory) = open.pop() {
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let (kind, path) = (entry.file_type()?, entry.path());
+                if kind.is_dir() {
+                    open.push(path);
+                } else if kind.is_file()
+                    && String::from_utf8_lossy(&std::fs::read(&path)?).contains(text)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chats_of_an_isolated_project_stay_in_its_part() -> TestResult {
+        use harw_protocol::project_memory::ProjectCreateResult;
+        use harw_protocol::session_wire::{CreateInParams, features};
+
+        let temp = tempfile::tempdir()?;
+        let root = user_dir(&temp)?;
+        let config = config_with_own_store(&root)?;
+        let (home, sessions_root) = (config.home.clone(), config.sessions_root());
+        let host = LocalHost::open_with_projects(
+            config,
+            echo_model(),
+            Vec::new(),
+            None,
+            Some(root.join("projects")),
+        )?;
+        let port = host.connect_owner()?;
+        let ack = port
+            .hello(HelloParams {
+                features: vec![features::PROJECT_MEMORY_V1.to_owned()],
+                ..hello()
+            })
+            .await?;
+        assert!(harw_protocol::project_memory::negotiated(&ack));
+
+        let ProjectCreateResult::Created { memory, .. } = port.project_create(garden()).await?
+        else {
+            return Err("the project was not created".into());
+        };
+        let id = port
+            .create_in(CreateInParams {
+                project_key: memory.project_key.clone(),
+                title: None,
+            })
+            .await?
+            .session_id;
+        let secret = "the secret seed of the garden";
+        let (_, frames) = settled_turn(&port, &id, secret).await?;
+        drop(frames);
+
+        let part = memory.part_id.as_ref().ok_or("part id missing")?;
+        let own = sessions_root.join(".isolated").join(part.as_str());
+        let kept = files_with(&sessions_root, secret)?;
+        assert!(!kept.is_empty());
+        assert!(kept.iter().all(|path| path.starts_with(&own)), "{kept:?}");
+        // Nothing of it reaches the ordinary memory of the profile.
+        let parts = harw_home::project_parts_dir(&home.join("profiles/default"));
+        let learned = files_with(&home, secret)?;
+        assert!(
+            learned.iter().all(|path| path.starts_with(&parts)),
+            "{learned:?}"
+        );
+
+        // A client that did not ask for the feature never learns of the chat.
+        let older = host.connect_owner()?;
+        older.hello(hello()).await?;
+        assert!(older.list().await?.iter().all(|row| row.session_id != id));
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_with_a_store_of_its_own_offers_no_project_memory() -> TestResult {
+        use harw_protocol::session_wire::features;
+
+        let temp = tempfile::tempdir()?;
+        let root = user_dir(&temp)?;
+        let host = LocalHost::open_with_projects(
+            config_in(&root)?,
+            echo_model(),
+            Vec::new(),
+            None,
+            Some(root.join("projects")),
+        )?;
+        let port = host.connect_owner()?;
+        let ack = port
+            .hello(HelloParams {
+                features: vec![features::PROJECT_MEMORY_V1.to_owned()],
+                ..hello()
+            })
+            .await?;
+        assert!(!harw_protocol::project_memory::negotiated(&ack));
+        assert!(port.project_create(garden()).await.is_err());
         host.shutdown();
         Ok(())
     }
