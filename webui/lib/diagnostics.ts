@@ -7,7 +7,8 @@ export type Operation =
   | { op: "snapshot"; reset: boolean }
   | { op: "subscribe" | "preview_capture"; seconds: number }
   | { op: "start_capture"; review: string }
-  | { op: "inspect"; session: string }
+  // A phone shares exactly one chat, so it takes no session.
+  | { op: "inspect"; session?: string }
   // The target is the row of the phone.
   | { op: "preview_compare"; server: string; seconds: number }
   | { op: "start_compare"; review: string }
@@ -54,6 +55,14 @@ export const sessionStates = {
   idle: "Bereit", running: "Läuft", waiting_for_approval: "Wartet auf Freigabe",
   waiting_for_child: "Wartet auf Teilaufgabe", queued: "In der Warteschlange", interrupted: "Unterbrochen",
   failed: "Fehlgeschlagen", closed: "Geschlossen",
+} as const;
+
+export const reasons = {
+  approval: "Eine Freigabe ist offen", question: "Eine Frage ist offen", child: "Ein Hilfsagent arbeitet noch",
+  queue: "Wartet in der Warteschlange", model_start: "Das Modell hat noch nicht geantwortet",
+  model_output: "Das Modell sendet nichts mehr", no_progress: "Seit einiger Zeit kein neuer Schritt",
+  connection: "Die Verbindung wurde unterbrochen", interrupted: "Der Lauf wurde unterbrochen",
+  failed: "Der Lauf ist fehlgeschlagen", closed: "Der Chat ist geschlossen",
 } as const;
 
 export const owners = { server: "Läuft auf dem Server", device: "Läuft auf dem Gerät" } as const;
@@ -132,6 +141,8 @@ export type SessionDetail = {
   jobs: Observed<Counts>;
   provider: Observed<keyof typeof providers>;
   request: Observed<typeof milestones[number]>;
+  // Missing on an older server, null without a known reason.
+  reason?: keyof typeof reasons | null;
 };
 
 export type Bundle = {
@@ -254,7 +265,8 @@ function detailed(detail: SessionDetail): boolean {
     && seen(detail.workers, counts)
     && seen(detail.jobs, counts)
     && seen(detail.provider, value => known(providers, value))
-    && seen(detail.request, milestone);
+    && seen(detail.request, milestone)
+    && (detail.reason == null || known(reasons, detail.reason));
 }
 
 const effects = {
@@ -292,6 +304,11 @@ function verified(target: Target): boolean {
   return granted.every(right => typeof right === "boolean")
     && target.capture === rights.capture
     && (presence === "reachable" ? rights.read : !granted.includes(true));
+}
+
+/** Whether the state of a session can be read. A phone must offer it. */
+export function inspectable(target: Target): boolean {
+  return target.kind === "server" || !!target.identity?.features.includes("inspect");
 }
 
 /** Whether a phone or a server can take part in a comparison. */
@@ -356,7 +373,7 @@ export function readDiagnostics(value: unknown): Diagnostics {
     || (receipt !== null && (!row.capture || !duration(receipt.seconds, 0)
       || !["active", "expired", "stopped", "exhausted"].includes(receipt.state)))
     || (inspection.bundle != null && !reviewed(inspection.bundle, row))
-    || (inspection.session && row.kind !== "server")
+    || (inspection.session && !inspectable(row))
     || (inspection.session?.detail && !detailed(inspection.session.detail))
     || (inspection.session && !helped(inspection.session))) throw Error();
   return data;

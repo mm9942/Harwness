@@ -2,8 +2,10 @@
 //! sees hosted direct user facts and individually approved read-only project
 //! projections. Sensitive destinations still require independent grants.
 //! Spaces shared between assistants need their own switch in the enrollment.
+//! So does granting rights from the device, which happens only in `grants`.
 
 mod assistants;
+mod grants;
 mod mutation;
 mod project;
 mod projection;
@@ -63,6 +65,10 @@ pub(super) enum Command {
         #[arg(long)]
         #[serde(skip_serializing_if = "model::is_false")]
         manage_shared: bool,
+        /// Rechte dieses Geräts auf die genannten Speicher vom Gerät aus vergeben.
+        #[arg(long)]
+        #[serde(skip_serializing_if = "model::is_false")]
+        grant: bool,
     },
     /// Einzelne Gerätefreigabe eines Projektfakts zurückziehen.
     Unproject(Selector),
@@ -86,6 +92,15 @@ pub(super) struct Enrollment {
     access: AssistantMemoryAccess,
     #[serde(default, skip_serializing_if = "model::is_false")]
     manage_shared: bool,
+    /// Set only by the operator. An enrollment without it never gains it.
+    #[serde(default, skip_serializing_if = "model::is_false")]
+    grant: bool,
+    /// Rights for other devices that wait for the operator on this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proposals: Vec<grants::Proposal>,
+    /// Rights that ended with an edit by this device. They grant nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<grants::Retired>,
 }
 
 impl Enrollment {
@@ -103,7 +118,7 @@ impl Enrollment {
     }
 
     pub(super) fn cleanup_slots(&self) -> usize {
-        1 + self.projects.len()
+        1 + self.projects.len() + self.proposals.len()
     }
 
     pub(super) fn valid(&self, state: &State, slot: &str) -> bool {
@@ -111,6 +126,9 @@ impl Enrollment {
             && self.revision.get() <= state.revision
             && self.expires_at <= self.grant_expiry
             && self.permitted_sources(state)
+            && self.proposals.len() <= grants::MAX_PROPOSALS
+            && self.retired.len() <= grants::MAX_RETIRED
+            && (self.grant || self.proposals.is_empty() && self.retired.is_empty())
     }
 
     /// Device, revision and end, for a listing without contents.
@@ -129,7 +147,7 @@ impl Enrollment {
                 "epoch":self.epoch, "spaces":self.spaces,
                 "access":self.access, "metadata":true, "external_sources":!self.projects.is_empty(),
                 "project_records":self.projects, "project_writes":false,
-                "disclosure_grants":false, "automatic_sync":false,
+                "disclosure_grants":self.grant, "automatic_sync":false,
             }),
             Some(self.expires_at),
         );
@@ -159,12 +177,31 @@ impl State {
             return Err(unavailable());
         }
         let current = self.clients.get(&context.identity.slot()?);
-        Ok(json!({
+        let mut status = json!({
             "device":context.member.device.as_str(),
             "policy":current.map(Enrollment::details),
             "expired":current.is_some_and(|policy| context.now >= policy.expires_at),
             "live_authorization_required":true
-        }))
+        });
+        let proposals = self
+            .clients
+            .values()
+            .filter(|policy| context.now < policy.expires_at)
+            .flat_map(|policy| policy.proposed_to(context))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !proposals.is_empty() {
+            status["proposals"] = json!(proposals);
+        }
+        Ok(status)
+    }
+
+    /// The operator granted this exact right, so nothing waits any longer.
+    pub(super) fn settle_proposal(&mut self, identity: &Identity, scope: &GrantScope) {
+        for policy in self.clients.values_mut() {
+            policy
+                .proposals
+                .retain(|row| &row.target != identity || &row.scope != scope);
+        }
     }
 
     pub(super) fn change_clients(
@@ -190,6 +227,7 @@ impl State {
                 select,
                 revoke,
                 manage_shared,
+                grant: grants_rights,
             } => {
                 let grant = context.send.ok_or(HostError::Revoked)?;
                 if project_records.len() != projects.len() {
@@ -216,6 +254,9 @@ impl State {
                         revoke: *revoke,
                     },
                     manage_shared: *manage_shared,
+                    grant: *grants_rights,
+                    proposals: Vec::new(),
+                    retired: Vec::new(),
                 };
                 if !enrollment.permitted_sources(self) {
                     return Err(unavailable());

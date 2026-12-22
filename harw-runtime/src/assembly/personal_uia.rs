@@ -150,6 +150,7 @@ type SaveCheckpoint = Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>;
 
 /// Revision of the stored summary form. Another one is never read.
 const CHECKPOINT_FORMAT: u8 = 1;
+
 /// What the files of one user message add to a request.
 #[derive(Clone, Default)]
 pub struct PersonalMessageFiles {
@@ -1288,24 +1289,32 @@ fn declared_image_input(
     provider: &str,
     model: &str,
 ) -> Option<bool> {
-    let configured = models.values().find(|entry| {
-        entry.provider == provider
-            && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
-    });
-    configured
-        .and_then(|entry| entry.capabilities.image_input)
-        .or_else(|| {
-            let listed = configured
-                .is_some_and(|entry| entry.input_types.iter().any(|kind| kind == "image"))
-                || harw_model_catalog::descriptor::bootstrap_descriptors()
-                    .iter()
-                    .any(|entry| {
-                        entry.provider.as_str() == provider
-                            && entry.model.as_str() == model
-                            && entry.capabilities.image_input
-                    });
-            listed.then_some(true)
+    let configured: Vec<_> = models
+        .values()
+        .filter(|entry| {
+            entry.provider == provider
+                && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
         })
+        .collect();
+    // Several files can name one model. The provider refuses images as soon as
+    // one of them does.
+    if configured
+        .iter()
+        .any(|entry| entry.capabilities.image_input == Some(false))
+    {
+        return Some(false);
+    }
+    let listed = configured.iter().any(|entry| {
+        entry.capabilities.image_input == Some(true)
+            || entry.input_types.iter().any(|kind| kind == "image")
+    }) || harw_model_catalog::descriptor::bootstrap_descriptors()
+        .iter()
+        .any(|entry| {
+            entry.provider.as_str() == provider
+                && entry.model.as_str() == model
+                && entry.capabilities.image_input
+        });
+    listed.then_some(true)
 }
 
 /// Returns whether this is the foreground root reply. Compaction requests have
@@ -2116,6 +2125,33 @@ mod tests {
         ] {
             let fixture = Fixture::with_model(OnSummary::Answer, extra)?;
             assert_eq!(fixture.composer.image_input(), expected, "{extra}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_refusal_of_images_decides_for_all_files_of_a_model() -> Result {
+        let entry = |id: &str, provider: &str, extra: &str| {
+            toml::from_str::<harw_config::ModelToml>(&format!(
+                "id = '{id}'\nprovider = '{provider}'\n{extra}\n"
+            ))
+        };
+        let refuses = "aliases = ['fixture-model']\n[capabilities]\nimage_input = false";
+        let silent = ("silent".to_owned(), entry(MODEL, PROVIDER, "")?);
+        let takes = (
+            "takes".to_owned(),
+            entry(MODEL, PROVIDER, "input_types = ['image']")?,
+        );
+        let named = ("named".to_owned(), entry("other", PROVIDER, refuses)?);
+        let foreign = ("foreign".to_owned(), entry("other", "elsewhere", refuses)?);
+        for (entries, expected) in [
+            (vec![silent.clone(), named.clone()], Some(false)),
+            (vec![takes.clone(), named], Some(false)),
+            (vec![silent.clone(), takes], Some(true)),
+            (vec![silent, foreign], None),
+        ] {
+            let models = entries.into_iter().collect();
+            assert_eq!(declared_image_input(&models, PROVIDER, MODEL), expected);
         }
         Ok(())
     }

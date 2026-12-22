@@ -364,8 +364,9 @@ you end it. You do not need a new invitation each time.
    grants.
 2. On the phone, connect to the server and open the device diagnosis. In its
    section for permanent access, choose the computer and the category, and
-   decide whether recordings are allowed. Confirm with the app PIN or the
-   device lock.
+   decide whether recordings are allowed. To let the computer also see why one
+   chat hangs, open a chat that runs on the phone and choose it there. Confirm
+   with the app PIN or the device lock.
 3. On the computer, list the grants. Note the device value and the number of
    the standing grant. The device value stays the same when the phone
    reconnects.
@@ -383,7 +384,12 @@ you end it. You do not need a new invitation each time.
    harw diagnose --host "$ALIAS" logs --device "$TARGET" --follow --seconds 60
    harw diagnose --host "$ALIAS" tui --device "$TARGET"
    harw diagnose --host "$ALIAS" trace --device "$TARGET" --purpose slow --seconds 60
+   harw diagnose --host "$ALIAS" session --device "$TARGET"
    ```
+
+   `session` shows the state, the last progress, the queue and one reason from a
+   fixed list, never the title or the text. The chat can be read only while the
+   app is open and unlocked. Another chat needs a new grant.
 
 5. After you install a new beta, open the app and repeat step 4 with the same
    device value.

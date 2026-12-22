@@ -199,7 +199,7 @@ pub use harw_protocol::endpoint::{
     CapturePurpose, CaptureState, DiagnosticDestination, DiagnosticDomain, DiagnosticEvent,
     DiagnosticOperation, DiagnosticResult, DiagnosticRights, DiagnosticSensitivity,
     DiagnosticStage, DiagnosticViewer, EndpointDescriptor, EndpointDescriptorV2, EndpointFeature,
-    EndpointKind, EndpointPresence, EndpointRef, GrantTerms,
+    EndpointKind, EndpointPresence, EndpointRef, GrantTerms, WaitReason,
 };
 #[cfg(feature = "onion")]
 pub use harw_protocol::uia::{
@@ -278,7 +278,10 @@ pub use harw_protocol::uia::{
     AssistantLearningSource, AssistantLearningValue, AssistantLifecycleAction,
     AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
     AssistantLinkedSchedule, AssistantMemoryAccess, AssistantMemoryAction,
-    AssistantMemoryDisclosure, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantMemoryDisclosure, AssistantMemoryGrantAction, AssistantMemoryGrantOffer,
+    AssistantMemoryGrantProposal, AssistantMemoryGrantResult, AssistantMemoryGrantRight,
+    AssistantMemoryGrantRow, AssistantMemoryGrantState, AssistantMemoryHeldRight,
+    AssistantMemoryNarrowing, AssistantMemoryPreset,
     AssistantMemoryProcessor, AssistantMemoryProfileAction, AssistantMemoryProfileSource,
     AssistantMemoryProfileView, AssistantMemoryReply, AssistantMemoryRequest,
     AssistantMemoryResult, AssistantMemoryRetention, AssistantMemoryRight, AssistantMemoryRow,

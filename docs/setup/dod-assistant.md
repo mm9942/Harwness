@@ -210,6 +210,9 @@ harw dod assistant "${scope[@]}" preferences show
 | `decision-pattern` | `observed` derives a historical choice exclusively from the verified receipt. `one-off` excludes this example from comparison |
 | `working-style` | `summary-first` or `evidence-first` |
 | `review-focus` | `explain-uncertainty` or `explain-impact` |
+| `limitation` | Known limits of the observation, only from `preferences review` |
+| `incident-lesson` | Lessons from one incident, such as a repeated false alarm, late coverage or a recovery that held, only from `preferences review` |
+| `policy-improvement` | Proposals as text only, Harw changes no policy, only from `preferences review` |
 
 Recording rereads the exact operator receipt and the selected incident. The installed source, dispatcher, original operator, owner device, assistant, rule, occurrence and current context must agree. Each field can retain up to twelve approved observations. The owner can replace one by using the current observation ID from `preferences show`.
 
@@ -223,4 +226,24 @@ harw dod assistant "${scope[@]}" preferences disable --field decision-pattern
 
 A pin prevents changes until unpinned. Clearing removes the field’s observations and prevents reusing those receipts for that field. Disabling also withdraws the field permission. Removing or ignoring an original decision invalidates derived observations. Forgetting it keeps only a replay-prevention digest in the optional learning store. Original operator audit records and any older external backups retain their own lifecycle.
 
-A separate `--recommend` grant can show matching history under `preference_context`. The current incident is excluded from that comparison. Two or more independent, consistent earlier choices can be labeled a tentative pattern. Conflicting choices, a changed context or missing evidence cannot suggest a choice. The operator’s proposal, original question, independent authorization path and mandatory warnings are unchanged. This operation itself shares no decision or preference with a model, Personal UIA chat, notebook or remote device. With `--learn` and `--chat-evidence` granted and the chat model chosen as `--processor`, a summary of reviewed preferences can reach the chat model.
+Harw can also suggest lessons from stored incidents. Enable the field first, for example with `preferences enable --field limitation`.
+
+```sh
+harw dod assistant "${scope[@]}" preferences review
+harw dod assistant "${scope[@]}" preferences accept --incident "$INCIDENT" --candidate "$CANDIDATE" --wording "Your own words"
+harw dod assistant "${scope[@]}" preferences reject --incident "$INCIDENT" --candidate "$CANDIDATE"
+harw dod assistant "${scope[@]}" preferences reword --lesson "$LESSON" --wording "New words"
+harw dod assistant "${scope[@]}" preferences remove --lesson "$LESSON"
+harw dod assistant "${scope[@]}" preferences annotate --receipt "$REQUEST" --rationale "Why I decided this"
+```
+
+- `review` lists open, rejected and accepted lessons with their sources and conflicts and changes nothing. `--incident ID` limits it to one incident.
+- `remove` also works for a pinned or expired field.
+- `annotate` notes your reason for a decision and reads its verified outcome. `--clear-rationale` removes the reason, also while the incident store cannot be read.
+- Every change needs its preview and `--confirm`.
+
+The suggestions come from fixed rules without a model. A lesson never changes a severity, a proposal, a warning or an approval. It lasts as long as the learning grant or until you remove it. Your own wording and reasons stay on this device. A field holds at most six lessons. An assignment that is limited to single sensors gets no lessons.
+
+An older Harw version cannot read an assignment file that contains lessons, declined suggestions, reasons or outcomes. Remove them before going back to an older version. The record of declined suggestions stays in the file until the file itself is replaced.
+
+A separate `--recommend` grant can show matching history under `preference_context`. The current incident is excluded from that comparison. Two or more independent, consistent earlier choices can be labeled a tentative pattern. Conflicting choices, a changed context or missing evidence cannot suggest a choice. The operator’s proposal, original question, independent authorization path and mandatory warnings are unchanged. This operation itself shares no decision or preference with a model, Personal UIA chat, notebook or remote device. With `--learn` and `--chat-evidence` granted and the chat model chosen as `--processor`, a summary of reviewed preferences can reach the chat model. For accepted lessons it contains only their kind, the number of sources and conflicts, the confidence and the end date.

@@ -184,7 +184,7 @@ pub(super) fn valid(state: &State) -> bool {
 /// Whether this standstill is new and within the limits of the owner. A clock
 /// that was set back blocks.
 fn admits(incidents: &[Incident], alerts: Alerts, key: ContentDigest, now: Timestamp) -> bool {
-    let within = |row: &&Incident, limit| now.duration_since(row.at) < limit;
+    let within = |row: &&Incident, limit: SignedDuration| now.duration_since(row.at) < limit;
     let cooldown = SignedDuration::from_mins(i64::from(alerts.cooldown_minutes));
     let today = incidents.iter().filter(|row| within(row, WINDOW)).count();
     incidents.iter().all(|row| row.key != key)
@@ -981,9 +981,7 @@ impl Pass<'_> {
                     finding = receipt.investigation;
                 }
                 Ok(_) | Err(HostError::Revoked) => {
-                    return self
-                        .settle(incident.key, IncidentState::Withdrawn)
-                        .await;
+                    return self.settle(incident.key, IncidentState::Withdrawn).await;
                 }
                 // The facts still hold. It is not tried again.
                 Err(_) => {}

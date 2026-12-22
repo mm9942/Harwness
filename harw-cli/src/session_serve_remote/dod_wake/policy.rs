@@ -887,7 +887,7 @@ mod own_change_tests {
 
         // A foreign loss of the role is definite and cannot be adopted.
         let phone = &f.policy.member.device;
-        DeviceRegistry::new(&f.remote).set_role(phone, PermissionTier::Operator, None)?;
+        DeviceRegistry::new(&f.remote).set_tier(phone, PermissionTier::Operator)?;
         assert!(f.policy.owner_lost() && !f.policy.adopt());
         assert!(!f.holds());
         Ok(())

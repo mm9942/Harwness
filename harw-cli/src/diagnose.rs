@@ -126,12 +126,13 @@ enum Action {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         capture: u64,
     },
-    /// Liest den Zustand einer eigenen freigegebenen Serversitzung.
+    /// Liest den Zustand einer eigenen freigegebenen Sitzung auf dem Server oder dem Handy.
     Session {
         #[command(flatten)]
         target: Target,
+        /// Bei einem Handy nicht nötig: Es gilt der dort freigegebene Chat.
         #[arg(long)]
-        session: String,
+        session: Option<String>,
     },
     /// Öffnet die interaktive Ereignisansicht mit getrennten Abo- und Aufnahmefunktionen.
     Tui {
@@ -143,6 +144,7 @@ enum Action {
         #[command(flatten)]
         options: CaptureOptions,
         /// Eigene freigegebene Serversitzung, deren Zustand mit „i“ gelesen werden kann.
+        /// Bei einem Handy gilt der dort freigegebene Chat.
         #[arg(long)]
         session: Option<String>,
     },

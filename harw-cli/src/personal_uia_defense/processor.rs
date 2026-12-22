@@ -83,7 +83,7 @@ const CHAT_FIELDS: [&str; 11] = [
     "occurrence_and_report_counts",
     "with_orient:triage_receipt_open_question_hypotheses",
     "with_recommend:stored_recommendations_with_evidence_digest_prefixes",
-    "with_learn:learned_preferences",
+    "with_learn:learned_preferences_and_kinds_of_accepted_lessons",
     "to_the_chat_model_if_it_is_this_route",
 ];
 

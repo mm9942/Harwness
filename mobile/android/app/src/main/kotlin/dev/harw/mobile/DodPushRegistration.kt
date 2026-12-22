@@ -296,10 +296,13 @@ internal class DodPushRegistration(
         else settled()
     }
 
-    /** The node refuses this device right now. Only a consent with an end is over then. */
+    /** The node refuses this device right now. Only a consent with an end is over then.
+     * A repeated refusal never replaces a check of the same pause that is already due. */
     fun refused() {
-        val grant = mutable.value.grant ?: return
-        if (grant.standing) pause() else retire()
+        val live = mutable.value
+        val grant = live.grant ?: return
+        if (!grant.standing) retire()
+        else if (retry?.isActive != true || live.error != R.string.dod_wake_permanent_refused) pause()
     }
 
     private fun pause() {

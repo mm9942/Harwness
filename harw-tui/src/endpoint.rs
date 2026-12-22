@@ -20,7 +20,7 @@ use harw_protocol::{
     HostedState,
     endpoint::{
         ApprovalClass, DiagnosticEvent, DiagnosticStage, EndpointDescriptor, EndpointPresence,
-        Observed, ProviderClass, SessionInspect, SessionOwner, WorkCounts,
+        Observed, ProviderClass, SessionInspect, SessionOwner, WaitReason, WorkCounts,
     },
 };
 use ratatui::{
@@ -247,6 +247,73 @@ fn counts_text(language: UiLanguage, counts: &WorkCounts) -> String {
     )
 }
 
+/// Why the session does not move. An unknown state is not "no reason".
+fn reason_text(
+    language: UiLanguage,
+    inspect: &SessionInspect,
+    last_event_age_ms: Option<u64>,
+) -> &'static str {
+    match inspect.wait_reason(last_event_age_ms) {
+        Some(WaitReason::Approval) => tr_for(
+            language,
+            "personal.inspect_reason_approval",
+            "an approval is open",
+        ),
+        Some(WaitReason::Question) => tr_for(
+            language,
+            "personal.inspect_reason_question",
+            "a question is open",
+        ),
+        Some(WaitReason::Child) => tr_for(
+            language,
+            "personal.inspect_reason_child",
+            "a helper agent is still working",
+        ),
+        Some(WaitReason::Queue) => tr_for(
+            language,
+            "personal.inspect_reason_queue",
+            "waiting in the queue",
+        ),
+        Some(WaitReason::ModelStart) => tr_for(
+            language,
+            "personal.inspect_reason_model_start",
+            "the model has not started to answer",
+        ),
+        Some(WaitReason::ModelOutput) => tr_for(
+            language,
+            "personal.inspect_reason_model_output",
+            "the model stopped sending",
+        ),
+        Some(WaitReason::NoProgress) => tr_for(
+            language,
+            "personal.inspect_reason_no_progress",
+            "no new step for some time",
+        ),
+        Some(WaitReason::Connection) => tr_for(
+            language,
+            "personal.inspect_reason_connection",
+            "the connection was interrupted",
+        ),
+        Some(WaitReason::Interrupted) => tr_for(
+            language,
+            "personal.inspect_reason_interrupted",
+            "the turn was interrupted",
+        ),
+        Some(WaitReason::Failed) => tr_for(
+            language,
+            "personal.inspect_reason_failed",
+            "the turn failed",
+        ),
+        Some(WaitReason::Closed) => tr_for(
+            language,
+            "personal.inspect_reason_closed",
+            "the chat is closed",
+        ),
+        None if inspect.state.value().is_none() => unknown(language),
+        None => tr_for(language, "personal.inspect_reason_none", "no known reason"),
+    }
+}
+
 /// Render a full inspection, one line per fact. The command line and the
 /// console show the same lines.
 #[must_use]
@@ -316,6 +383,10 @@ pub fn inspect_lines(
         .into()
     });
     let facts = [
+        (
+            tr_for(language, "personal.inspect_reason", "Reason"),
+            reason_text(language, inspect, last_event_age_ms).into(),
+        ),
         (tr_for(language, "personal.inspect_state", "State"), state),
         (
             tr_for(language, "personal.inspect_stage", "Stage"),
@@ -658,12 +729,12 @@ mod tests {
     #[test]
     fn an_unknown_fact_is_named_and_never_shown_as_zero_or_none() {
         let lines = inspect_lines(UiLanguage::English, &inspection(), None);
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 11);
         assert!(lines[0].ends_with("session"));
-        for line in &lines[1..9] {
+        for line in &lines[1..10] {
             assert!(line.ends_with(": Unknown"), "{line}");
         }
-        assert!(lines[9].ends_with(": Unknown"));
+        assert!(lines[10].ends_with(": Unknown"));
     }
 
     #[test]
@@ -688,16 +759,16 @@ mod tests {
             age_ms: 4200,
         };
         let lines = inspect_lines(UiLanguage::English, &inspect, Some(3000));
-        assert!(lines[3].contains("file change") && lines[3].ends_with("approval-7"));
-        assert!(lines[4].ends_with("response finished (outdated) · 4 s ago"));
-        assert!(lines[7].contains("2 running") && lines[7].ends_with("(incomplete)"));
-        assert!(lines[9].ends_with("3 s ago"));
+        assert!(lines[4].contains("file change") && lines[4].ends_with("approval-7"));
+        assert!(lines[5].ends_with("response finished (outdated) · 4 s ago"));
+        assert!(lines[8].contains("2 running") && lines[8].ends_with("(incomplete)"));
+        assert!(lines[10].ends_with("3 s ago"));
         inspect.approval = Observed::Known {
             value: None,
             age_ms: 0,
         };
         let lines = inspect_lines(UiLanguage::English, &inspect, None);
-        assert!(lines[3].ends_with(": none"));
+        assert!(lines[4].ends_with(": none"));
     }
 
     #[test]

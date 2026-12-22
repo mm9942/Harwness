@@ -619,7 +619,8 @@ impl AssistantAttachmentStore {
         let whole = usize::try_from(upload.bytes).map_err(|_| files_unavailable())?;
         commit(&mut || {
             // One allocation, so that no freed copy of the content remains.
-            received.reserve_exact(whole.saturating_sub(received.len()));
+            let missing = whole.saturating_sub(received.len());
+            received.reserve_exact(missing);
             received.extend_from_slice(data);
             Ok(())
         })?;

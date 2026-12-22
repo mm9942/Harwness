@@ -2160,6 +2160,8 @@ mod tests {
             expires_unix: 80,
             usage: DodDecisionUse::Normal,
             actor: Some(ContentDigest::of(b"operator")),
+            rationale: None,
+            outcome: None,
         })
     }
 

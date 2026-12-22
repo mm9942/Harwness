@@ -1,6 +1,7 @@
 //! Device mutations reuse the local CAS, grant retirement, provenance cleanup,
-//! tombstones and receipts. No form of client action can grant access to a
-//! private record. Rights between assistants are reviewed in `assistants`.
+//! tombstones and receipts. Nothing here can grant access to a private
+//! record. Only `grants` does that, after its own switch and exact proposal.
+//! Rights between assistants are reviewed in `assistants`.
 
 use super::*;
 
@@ -230,8 +231,14 @@ impl Enrollment {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(unavailable)?;
+        let ending = self.ending_rights(context, state, &change.operation, change.expected)?;
         let outcome = state.apply(context, &change.operation, change.body, next, true, None)?;
         *deadline = (*deadline).min(outcome.deadline);
+        if self.grant
+            && let Some(enrollment) = state.clients.get_mut(&context.identity.slot()?)
+        {
+            enrollment.note_ended(&change.operation, ending, outcome.record_revision)?;
+        }
         let revision = match change.operation {
             Action::Select { .. } => state.profile(&context.identity)?.revision,
             Action::Revoke(_) => next,

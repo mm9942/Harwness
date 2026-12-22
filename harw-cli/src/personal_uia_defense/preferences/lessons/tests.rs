@@ -214,8 +214,7 @@ fn an_answered_candidate_does_not_come_back() -> TestResult {
 
     // The same entries change nothing, and an own wording stays.
     let same = next.preferences.clone();
-    next.preferences
-        .accept(limit, None, next.revision, now())?;
+    next.preferences.accept(limit, None, next.revision, now())?;
     assert!(next.preferences == same);
     // New sources need a new answer.
     let more = self::record(&[(60, &[GAP]), (70, &[GAP]), (80, &[GAP])])?;
@@ -440,6 +439,47 @@ fn a_preview_and_its_confirmation_name_the_same_state() -> TestResult {
     assert_eq!(step(Some(token.clone()))?["state"], "committed");
     // Used up by the stored revision.
     assert!(step(Some(token)).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_reason_is_cleared_without_a_readable_incident_store() -> TestResult {
+    let (root, directory) = remote()?;
+    let before = learning(&directory, &[Field::Limitation])?;
+    let principal = fixture::principal("assistant-a", "exec")?;
+    let outcome = reflection::DecisionOutcome {
+        kind: reflection::OutcomeKind::TriageConcluded,
+        action: None,
+        incident: ContentDigest::of(b"incident"),
+        receipt: ContentDigest::of(b"receipt"),
+        at_unix: None,
+    };
+    let mut state = before.revised()?;
+    let noted = &mut state.edit(&principal)?.decisions[0];
+    noted.rationale = Some("Geplantes Update.".into());
+    noted.outcome = Some(outcome.clone());
+    let decision = noted.clone();
+    locked(&directory, before)?.store(&state)?;
+
+    let scope = &principal.assistant.key.scope;
+    let owner = digest(&("harw.dod.incident-owner.v1", scope))?;
+    let store = root.path().join(format!("dod-incidents-{owner}.json"));
+    std::fs::write(&store, b"unreadable")?;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600))?;
+
+    let locked = locked(&directory, state)?;
+    assert!(assessment::recorded(&locked).is_err());
+    let other = Some("Anderer Grund.");
+    assert!(annotate(&locked, &decision, other, false, &review(None)).is_err());
+
+    let preview = annotate(&locked, &decision, None, true, &review(None))?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["details"]["rationale"], Value::Null);
+    // The older outcome stays, the store takes nothing back.
+    assert_eq!(preview["details"]["outcome"], json!(outcome));
+    let token = preview["confirm"].as_str().ok_or("token")?.to_owned();
+    let done = annotate(&locked, &decision, None, true, &review(Some(token)))?;
+    assert_eq!(done["state"], "committed");
     Ok(())
 }
 

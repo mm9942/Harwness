@@ -34,8 +34,8 @@ use crate::{
     personal_uia_local_access::{
         ClientLease, DIRECTORY, GatewayLease, LocalAccess, LocalReceipt, LocalReply, LocalRequest,
         LocalRole, LocalRow, LocalStatus, Origin, SOCKET, Text, Verified, WIRE_VERSION, Wire,
-        own_home, read_private, remote_dir, text, try_claim_client, try_claim_host, try_lock,
-        write_private,
+        gateway_key, own_home, read_private, remote_dir, text, try_claim_client, try_claim_host,
+        try_lock, write_private,
     },
     personal_uia_provision::{open_private, private_child},
     session_listener::{STATUS_DIR, STATUS_SOCKET},
@@ -92,13 +92,7 @@ impl Permit {
         if !own_home(home) {
             return Err(say(text::USER));
         }
-        let failed = |error: HostError| {
-            say(match error {
-                HostError::Revoked => text::CHANGED,
-                HostError::Busy(_) => text::BUSY,
-                _ => text::UNREADABLE,
-            })
-        };
+        let failed = |error: HostError| say(unverified(&error));
         let access = LocalAccess::stored(&remote_dir(home, profile)?, profile).map_err(failed)?;
         let Some(access) = access else {
             return Ok(None);
@@ -121,6 +115,37 @@ impl Permit {
 
     fn say(&self, text: Text) -> String {
         text.show(self.language).to_owned()
+    }
+
+    /// Why this conversation could not be opened. Only a fact which really
+    /// changed ends the permission. Everything else is a passing failure, for
+    /// example a key service which does not answer.
+    async fn reason(&self) -> Text {
+        let access = self.access.clone();
+        match tokio::task::spawn_blocking(move || access.verified()).await {
+            Ok(Ok(Some(now))) if now == self.verified => {}
+            Ok(Ok(Some(_))) => return text::CHANGED,
+            Ok(Ok(None)) => return text::OFF,
+            Ok(Err(error)) => return unverified(&error),
+            Err(_) => return text::UNAVAILABLE,
+        }
+        // The check above takes the gateway key from the permission itself.
+        let scope = &self.instance().scope;
+        match gateway_key(&self.home, self.access.profile()).await {
+            Some((node, key)) if node != scope.issuer || key != scope.issuer_key_fingerprint => {
+                text::CHANGED
+            }
+            _ => text::UNAVAILABLE,
+        }
+    }
+}
+
+/// The result of reading the permission as a message.
+fn unverified(error: &HostError) -> Text {
+    match error {
+        HostError::Revoked => text::CHANGED,
+        HostError::Busy(_) => text::BUSY,
+        _ => text::UNREADABLE,
     }
 }
 
@@ -231,17 +256,16 @@ async fn host(permit: &Permit) -> Result<(LocalConversation, ClientLease), Text>
     let (owner, instance) = (&permit.verified.owner, permit.instance());
     // Compares the key of this node with the stored one. A starting gateway
     // waits longer for the lease than this may take.
-    let target = tokio::time::timeout(
-        OPEN_WAIT,
-        Target::open(
-            &permit.home,
-            &owner.device,
-            Some(instance.instance_id.as_str()),
-        ),
-    )
-    .await
-    .map_err(|_| text::UNAVAILABLE)?
-    .map_err(|_| text::CHANGED)?;
+    let opened = async {
+        let id = Some(instance.instance_id.as_str());
+        match Target::open(&permit.home, &owner.device, id).await {
+            Ok(target) => Ok(target),
+            Err(_) => Err(permit.reason().await),
+        }
+    };
+    let target = tokio::time::timeout(OPEN_WAIT, opened)
+        .await
+        .map_err(|_| text::UNAVAILABLE)??;
     if target.remote_dir() != remote_dir
         || target.member() != owner
         || target.record().instance != *instance
@@ -1033,6 +1057,15 @@ mod tests {
         assert!(require_no_gateway(remote).await.is_ok());
         std::fs::create_dir(remote.join("private-writer-v1"))?;
         assert_eq!(refused().await?, text::WRITER);
+        std::fs::remove_dir(remote.join("private-writer-v1"))?;
+
+        // This home has no gateway key to compare with. The permission itself
+        // still holds, so it is not reported as changed.
+        assert_eq!(refused().await?, text::UNAVAILABLE);
+        fixture.devices.mark_revoked(&fixture.owner.device)?;
+        assert_eq!(refused().await?, text::CHANGED);
+        fixture.withdraw()?;
+        assert_eq!(refused().await?, text::OFF);
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 import { useState, type JSX, type ReactNode } from "react";
 
 import {
-  approvals, comparable, features, findings, owners, presences, providers, reachable, recoveries, sessionStates, sourceStates,
+  approvals, comparable, inspectable, reasons, features, findings, owners, presences, providers, reachable, recoveries, sessionStates, sourceStates,
   stages, verifications,
   type Bundle, type Comparison, type Counts, type Diagnostics, type Inspection, type Observed, type Operation, type Recovery,
   type SessionDetail, type Target,
@@ -197,6 +197,8 @@ function SessionFacts({ id, age, detail }: { id: string; age: string | null; det
   return (
     <dl className="assistant-facts">
       <div><dt>{owners[detail.owner]}</dt><dd><bdi>{id}</bdi></dd></div>
+      {detail.reason !== undefined && <div><dt>Grund</dt>
+        <dd>{detail.reason ? reasons[detail.reason] : detail.state.value ? "Kein Grund bekannt" : "Unbekannt"}</dd></div>}
       <Fact name="Zustand" fact={detail.state} show={value =>
         sessionStates[value.state] + (value.depth === undefined ? "" : ` (${value.depth})`)} />
       <Fact name="Schritt" fact={detail.stage} show={value => stages[value]} />
@@ -341,7 +343,12 @@ function Observation({ host, row, view, run, busy }: Props & { row: Target; view
         {view.session && !view.session.detail && <p><bdi>{view.session.id}</bdi> · {view.session.state}
           {view.session.age !== null && <> · Letztes Ereignis vor {view.session.age} ms</>}</p>}
       </form>}
-      {row.kind === "server" && view.session?.detail && <>
+      {row.kind === "android" && inspectable(row) && <>
+        <h3>Zustand des freigegebenen Chats</h3>
+        <p>Lesbar, solange die App geöffnet und entsperrt ist. Titel und Text werden nie gezeigt.</p>
+        <button disabled={busy} onClick={() => send({ op: "inspect" })}>Zustand lesen</button>
+      </>}
+      {inspectable(row) && view.session?.detail && <>
         <SessionFacts id={view.session.id} age={view.session.age} detail={view.session.detail} />
         <RecoveryAdvice recovery={view.session.recovery ?? null} verification={view.session.verification ?? null} />
       </>}

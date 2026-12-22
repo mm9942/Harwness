@@ -866,7 +866,14 @@ fn execute(
             state = merged;
             outcome
         }
-        _ => state.apply(context, &args.action, body, next, commit, mounted.as_ref())?,
+        _ => {
+            let outcome =
+                state.apply(context, &args.action, body, next, commit, mounted.as_ref())?;
+            if commit && let Action::Grant { scope, .. } = &args.action {
+                state.settle_proposal(&context.identity, scope);
+            }
+            outcome
+        }
     };
     let mut report = json!({
         "state": if commit { "applied" } else { "preview" },

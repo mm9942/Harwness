@@ -2112,6 +2112,7 @@ mod attachment_tests {
         };
         let mut held = None;
         let mut seen = Vec::new();
+        let mut progress = |offset: u64| seen.push(offset);
 
         let (first, mut server) = connect(&FILE_FEATURES, SUBMIT_CAPS).await?;
         let (result, served) = tokio::join!(
@@ -2120,7 +2121,7 @@ mod attachment_tests {
                 REVISION,
                 file,
                 &mut held,
-                &mut |offset| seen.push(offset),
+                &mut progress,
                 &cancellation,
             ),
             async {
@@ -2149,7 +2150,7 @@ mod attachment_tests {
                 REVISION,
                 file,
                 &mut held,
-                &mut |offset| seen.push(offset),
+                &mut progress,
                 &cancellation,
             ),
             async {

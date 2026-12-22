@@ -1,6 +1,6 @@
 //! Device-scoped administration of explicitly shared hosted facts.
-//! No file, remote source, private-room selector or processor grant can be
-//! created for these facts. Only an exact Get returns one approved text.
+//! No file, remote source or private-room selector can be created for these
+//! facts. Only an exact Get returns one approved text.
 //!
 //! The separately negotiated `Shared` variants manage spaces that several of
 //! the owner's own assistants use. Only they can grant a named assistant
@@ -9,10 +9,14 @@
 //! `Profile` needs the same extension. It shows or narrows what the current
 //! conversation may use and never grants anything. The first version refuses
 //! unknown fields, so its types stay as they are.
+//!
+//! `Rights` needs the same extension and a switch that only the operator sets
+//! on the host. It lists the rights of this device on its private spaces and
+//! records, and grants or withdraws one of them after an exact proposal.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, DeviceId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +39,9 @@ pub const ASSISTANT_SHARED_MEMORY_GRANTS: usize = 64;
 const MAX_ROUTE_ID: usize = 128;
 const MAX_NODE_ID: usize = 256;
 const MAX_RETENTION_DAYS: u16 = 3650;
+const MAX_GRANT_OFFSET: usize = 512;
+const MAX_GRANT_DEVICES: usize = 32;
+const MAX_GRANT_PROPOSALS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +82,13 @@ impl AssistantMemoryAccess {
             Shared { .. } => true,
             // Metadata like the overview. A change is a selection.
             Profile { action } => !action.writes() || self.select,
+            // The host decides from its own enrollment who may grant.
+            Rights { action } => match action {
+                AssistantMemoryGrantAction::Withdraw { .. } => self.revoke,
+                AssistantMemoryGrantAction::List { .. }
+                | AssistantMemoryGrantAction::Propose { .. }
+                | AssistantMemoryGrantAction::Approve { .. } => true,
+            },
         }
     }
 }
@@ -121,6 +135,10 @@ pub enum AssistantMemoryAction {
     Profile {
         action: AssistantMemoryProfileAction,
     },
+    /// Rights of a device on private facts. Needs the same negotiated feature.
+    Rights {
+        action: AssistantMemoryGrantAction,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -132,6 +150,7 @@ impl AssistantMemoryAction {
             }
             Self::Shared { action } => action.writes(),
             Self::Profile { action } => action.writes(),
+            Self::Rights { action } => action.writes(),
             Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
         }
     }
@@ -139,7 +158,10 @@ impl AssistantMemoryAction {
     /// Only for a peer that acknowledged `assistant.memory.spaces.v2` too.
     #[must_use]
     pub fn requires_spaces_v2(&self) -> bool {
-        matches!(self, Self::Shared { .. } | Self::Profile { .. })
+        matches!(
+            self,
+            Self::Shared { .. } | Self::Profile { .. } | Self::Rights { .. }
+        )
     }
 
     /// Works on the store of several assistants, not on this device's facts.
@@ -253,6 +275,135 @@ impl AssistantMemoryProfileAction {
                     && narrowed
                         .as_ref()
                         .is_none_or(AssistantMemoryNarrowing::valid)
+            }
+        }
+    }
+}
+
+/// Right of a device on one of its private spaces or records. Every one is
+/// granted and withdrawn alone, and only `Write` covers a whole space.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryGrantRight {
+    Read,
+    /// The text goes to the approved model and stays in the conversation.
+    Inference,
+    /// The same also in the background, for a contact by the assistant.
+    Outreach,
+    Write,
+}
+
+impl AssistantMemoryGrantRight {
+    /// Whether text leaves the store for a model processor.
+    #[must_use]
+    pub fn discloses(self) -> bool {
+        matches!(self, Self::Inference | Self::Outreach)
+    }
+}
+
+/// What a stored right is worth now. Only `Active` admits anything, and not
+/// while its space is offline.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMemoryGrantState {
+    Active,
+    Expired,
+    /// The device grant, the record or the read right below it changed.
+    Ended,
+    /// The assistant no longer uses the approved model route.
+    ModelChanged,
+}
+
+/// One exact right. A device other than the asking one is only proposed to
+/// the operator and gets nothing before the confirmation on the host.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryGrantOffer {
+    pub space: String,
+    /// None exactly for `Write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<String>,
+    pub right: AssistantMemoryGrantRight,
+    /// None is the asking device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+    /// None lasts until the owner withdraws it. Only another device can have
+    /// a chosen end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+impl AssistantMemoryGrantOffer {
+    fn valid(&self) -> bool {
+        grant_target(&self.space, self.fact.as_deref(), self.right)
+            && self.device.as_ref().is_none_or(device_id)
+            && (self.expires_at.is_none() || self.device.is_some())
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryGrantAction {
+    List {
+        offset: u16,
+    },
+    /// Exact terms of one right, without any effect.
+    Propose {
+        offer: AssistantMemoryGrantOffer,
+    },
+    /// Answers with `Changed` or `Conflict`.
+    Approve {
+        offer: AssistantMemoryGrantOffer,
+        /// True exactly for a right that discloses text to a model.
+        acknowledged: bool,
+        /// From the proposal of exactly this offer.
+        proof: ContentDigest,
+    },
+    /// Answers with `Changed` or `Conflict`.
+    Withdraw {
+        space: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fact: Option<String>,
+        right: AssistantMemoryGrantRight,
+        /// Revision of this right.
+        expected: u64,
+    },
+}
+
+impl AssistantMemoryGrantAction {
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Approve { .. } | Self::Withdraw { .. } => true,
+            Self::List { .. } | Self::Propose { .. } => false,
+        }
+    }
+
+    fn valid(&self, sharing: Option<NonZeroU64>) -> bool {
+        match self {
+            Self::List { offset } => {
+                usize::from(*offset) < MAX_GRANT_OFFSET && (*offset == 0 || sharing.is_some())
+            }
+            Self::Propose { offer } => sharing.is_some() && offer.valid(),
+            Self::Approve {
+                offer,
+                acknowledged,
+                proof,
+            } => {
+                sharing.is_some()
+                    && offer.valid()
+                    && *acknowledged == offer.right.discloses()
+                    && digest_set(proof)
+            }
+            Self::Withdraw {
+                space,
+                fact,
+                right,
+                expected,
+            } => {
+                sharing.is_some()
+                    && grant_target(space, fact.as_deref(), *right)
+                    && (1..u64::MAX).contains(expected)
             }
         }
     }
@@ -440,6 +591,17 @@ fn selection(read: &[String], write: Option<&str>) -> bool {
         && write.is_none_or(name)
 }
 
+/// A write right names a space, every other right one record in it.
+fn grant_target(space: &str, fact: Option<&str>, right: AssistantMemoryGrantRight) -> bool {
+    name(space)
+        && fact.is_none_or(name)
+        && fact.is_none() == (right == AssistantMemoryGrantRight::Write)
+}
+
+fn device_id(device: &DeviceId) -> bool {
+    !device.as_str().trim().is_empty() && text_safe(device.as_str(), MAX_NODE_ID, false)
+}
+
 fn body(text: &str) -> bool {
     !text.trim().is_empty() && text_safe(text, ASSISTANT_MEMORY_BYTES, true)
 }
@@ -493,6 +655,7 @@ impl AssistantMemoryAction {
             } => sharing.is_some() && *expected != u64::MAX && selection(read, write.as_deref()),
             Shared { action } => action.valid(sharing),
             Profile { action } => action.valid(sharing),
+            Rights { action } => action.valid(sharing),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -578,6 +741,208 @@ pub enum AssistantMemoryResult {
     Profile {
         profile: Box<AssistantMemoryProfileView>,
     },
+    /// Answer to a list or proposal of rights. Writes answer as above.
+    Rights {
+        result: Box<AssistantMemoryGrantResult>,
+    },
+}
+
+/// A stored right of the asking device, also one without any effect.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryHeldRight {
+    pub right: AssistantMemoryGrantRight,
+    pub revision: u64,
+    /// None lasts until the owner withdraws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    pub state: AssistantMemoryGrantState,
+    /// Approved model of an active disclosure. Every other right names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl AssistantMemoryHeldRight {
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        use AssistantMemoryGrantState as State;
+        let active = self.state == State::Active;
+        self.revision != 0
+            && processor(
+                self.right.discloses() && active,
+                self.provider.as_deref(),
+                self.model.as_deref(),
+            )
+            && match self.state {
+                State::Active => self.expires_at.is_none_or(|end| end > checked_at),
+                State::Expired => self.expires_at.is_some_and(|end| end <= checked_at),
+                State::ModelChanged => self.right.discloses(),
+                State::Ended => true,
+            }
+    }
+}
+
+/// A space with its write right, or one record with the other rights.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryGrantRow {
+    pub space: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<String>,
+    /// Revision of the record. None for a space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Whether the device selected the space for reading, or for writing in
+    /// the row of a space. A right has no use before that.
+    pub selected: bool,
+    pub held: Vec<AssistantMemoryHeldRight>,
+    /// Rights that this device can propose for itself now.
+    pub available: Vec<AssistantMemoryGrantRight>,
+    /// Rights that ended with an edit by this device. Nothing renews them
+    /// without a new proposal and approval.
+    pub renew: Vec<AssistantMemoryGrantRight>,
+}
+
+impl AssistantMemoryGrantRow {
+    fn valid(&self, can_grant: bool, checked_at: Timestamp) -> bool {
+        let fits = |right| grant_target(&self.space, self.fact.as_deref(), right);
+        let held: BTreeSet<_> = self.held.iter().map(|row| row.right).collect();
+        let open = |rights: &[AssistantMemoryGrantRight]| {
+            (can_grant || rights.is_empty())
+                && rights.iter().collect::<BTreeSet<_>>().len() == rights.len()
+                && rights.iter().all(|right| {
+                    fits(*right)
+                        && !self.held.iter().any(|row| {
+                            row.right == *right && row.state == AssistantMemoryGrantState::Active
+                        })
+                })
+        };
+        name(&self.space)
+            && self.fact.as_deref().is_none_or(name)
+            && self.fact.is_some() == self.revision.is_some()
+            && self.revision != Some(0)
+            && held.len() == self.held.len()
+            && self
+                .held
+                .iter()
+                .all(|row| fits(row.right) && row.valid(checked_at))
+            && open(&self.available)
+            && open(&self.renew)
+    }
+}
+
+/// Waits for the operator on the host and grants nothing by itself.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMemoryGrantProposal {
+    pub offer: AssistantMemoryGrantOffer,
+    pub valid_until: Timestamp,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssistantMemoryGrantResult {
+    List {
+        /// Whether the operator allowed this device to grant rights at all.
+        can_grant: bool,
+        rows: Vec<AssistantMemoryGrantRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u16>,
+        /// Other Owner devices of the same user.
+        devices: Vec<DeviceId>,
+        /// Open proposals that this device made for others.
+        proposals: Vec<AssistantMemoryGrantProposal>,
+    },
+    Proposal {
+        offer: AssistantMemoryGrantOffer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_revision: Option<u64>,
+        /// The space is marked for release of single records to devices.
+        shared: bool,
+        /// Processor that would read the text. Other rights name none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Effective end. None lasts until the owner withdraws the right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+        /// Revision of the right that this one would replace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<u64>,
+        proof: ContentDigest,
+    },
+}
+
+impl AssistantMemoryGrantResult {
+    fn valid(&self, action: &AssistantMemoryGrantAction, now: Timestamp) -> bool {
+        use AssistantMemoryGrantAction as A;
+        use AssistantMemoryGrantResult as R;
+        match (action, self) {
+            (
+                A::List { offset },
+                R::List {
+                    can_grant,
+                    rows,
+                    next_offset,
+                    devices,
+                    proposals,
+                },
+            ) => {
+                let mut targets = BTreeSet::new();
+                let mut ids = BTreeSet::new();
+                let next = usize::from(*offset).saturating_add(rows.len());
+                rows.len() <= ASSISTANT_MEMORY_PAGE
+                    && rows.iter().all(|row| {
+                        row.valid(*can_grant, now) && targets.insert((&row.space, &row.fact))
+                    })
+                    && next_offset.is_none_or(|cursor| {
+                        rows.len() == ASSISTANT_MEMORY_PAGE
+                            && usize::from(cursor) == next
+                            && next < MAX_GRANT_OFFSET
+                    })
+                    && (*can_grant || devices.is_empty() && proposals.is_empty())
+                    && devices.len() <= MAX_GRANT_DEVICES
+                    && devices
+                        .iter()
+                        .all(|device| device_id(device) && ids.insert(device.as_str()))
+                    && proposals.len() <= MAX_GRANT_PROPOSALS
+                    && proposals.iter().all(|row| {
+                        row.offer.valid() && row.offer.device.is_some() && row.valid_until > now
+                    })
+            }
+            (
+                A::Propose { offer: requested },
+                R::Proposal {
+                    offer,
+                    record_revision,
+                    provider,
+                    model,
+                    expires_at,
+                    replaces,
+                    proof,
+                    ..
+                },
+            ) => {
+                offer == requested
+                    && record_revision.is_some() == offer.fact.is_some()
+                    && *record_revision != Some(0)
+                    && processor(
+                        offer.right.discloses(),
+                        provider.as_deref(),
+                        model.as_deref(),
+                    )
+                    && expires_at.is_none_or(|end| end > now)
+                    && offer
+                        .expires_at
+                        .is_none_or(|end| expires_at.is_some_and(|actual| actual <= end))
+                    && *replaces != Some(0)
+                    && digest_set(proof)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -891,14 +1256,18 @@ fn route_id(value: &str) -> bool {
     !value.trim().is_empty() && text_safe(value, MAX_ROUTE_ID, false)
 }
 
+/// Provider and model together, exactly where a processor belongs.
+fn processor(named: bool, provider: Option<&str>, model: Option<&str>) -> bool {
+    if named {
+        provider.is_some_and(route_id) && model.is_some_and(route_id)
+    } else {
+        provider.is_none() && model.is_none()
+    }
+}
+
 /// A read right names its exact processor, a write right has none.
 fn route(right: AssistantSharedMemoryRight, provider: Option<&str>, model: Option<&str>) -> bool {
-    match right {
-        AssistantSharedMemoryRight::Read => {
-            provider.is_some_and(route_id) && model.is_some_and(route_id)
-        }
-        AssistantSharedMemoryRight::Write => provider.is_none() && model.is_none(),
-    }
+    processor(right == AssistantSharedMemoryRight::Read, provider, model)
 }
 
 fn shared_records(rows: &[AssistantSharedMemoryRecord], now: Timestamp) -> bool {
@@ -1038,10 +1407,17 @@ impl AssistantMemoryReply {
                             action: AssistantMemoryProfileAction::Inspect
                         }
                 )
-            // `writable` describes the private facts of this device only.
+            // `writable` describes the private facts of this device only. An
+            // approval has its own switch on the host.
             || request.action.writes()
                 && !self.writable
                 && !request.action.manages_shared()
+                && !matches!(
+                    &request.action,
+                    AssistantMemoryAction::Rights {
+                        action: AssistantMemoryGrantAction::Approve { .. }
+                    }
+                )
             || match &self.result {
                 AssistantMemoryResult::Overview {
                     can_select,
@@ -1154,6 +1530,10 @@ impl AssistantMemoryResult {
                 },
                 R::Changed { revision, .. },
             ) => expected.checked_add(1) == Some(*revision),
+            (A::Rights { action }, R::Rights { result }) => result.valid(action, now),
+            (A::Rights { action }, R::Changed { revision, .. }) => {
+                action.writes() && *revision != 0
+            }
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
             }
@@ -1797,5 +2177,301 @@ mod tests {
         );
         assert!(changed(3).validate(&INSPECT, now).is_err());
         assert!(conflict.validate(&INSPECT, now).is_err());
+    }
+
+    type Rights = AssistantMemoryGrantAction;
+    type RightsView = AssistantMemoryGrantResult;
+    type GrantRight = AssistantMemoryGrantRight;
+
+    fn rights(action: Rights) -> AssistantMemoryAction {
+        AssistantMemoryAction::Rights { action }
+    }
+
+    fn offered(right: GrantRight) -> AssistantMemoryGrantOffer {
+        AssistantMemoryGrantOffer {
+            space: "ideas".into(),
+            fact: (right != GrantRight::Write).then(|| "painting".into()),
+            right,
+            device: None,
+            expires_at: None,
+        }
+    }
+
+    fn approve(right: GrantRight) -> Rights {
+        Rights::Approve {
+            offer: offered(right),
+            acknowledged: right.discloses(),
+            proof: ContentDigest::of(b"proof"),
+        }
+    }
+
+    fn proposed(right: GrantRight) -> RightsView {
+        RightsView::Proposal {
+            offer: offered(right),
+            record_revision: (right != GrantRight::Write).then_some(2),
+            shared: false,
+            provider: right.discloses().then(|| "cloud".into()),
+            model: right.discloses().then(|| "large".into()),
+            expires_at: None,
+            replaces: None,
+            proof: ContentDigest::of(b"proof"),
+        }
+    }
+
+    fn granted(can_grant: bool) -> RightsView {
+        RightsView::List {
+            can_grant,
+            rows: vec![AssistantMemoryGrantRow {
+                space: "ideas".into(),
+                fact: Some("painting".into()),
+                revision: Some(2),
+                selected: true,
+                held: vec![AssistantMemoryHeldRight {
+                    right: GrantRight::Read,
+                    revision: 4,
+                    expires_at: None,
+                    state: AssistantMemoryGrantState::Active,
+                    provider: None,
+                    model: None,
+                }],
+                available: vec![],
+                renew: vec![],
+            }],
+            next_offset: None,
+            devices: vec![],
+            proposals: vec![],
+        }
+    }
+
+    fn answered(result: RightsView, action: Rights, now: Timestamp) -> bool {
+        AssistantMemoryResult::Rights {
+            result: Box::new(result),
+        }
+        .validate(&rights(action), now)
+        .is_ok()
+    }
+
+    #[test]
+    fn rights_round_trip_and_need_the_extension_and_a_known_sharing_revision() -> TestResult {
+        assert_eq!(
+            serde_json::to_string(&rights(Rights::Propose {
+                offer: offered(GrantRight::Write),
+            }))?,
+            r#"{"kind":"rights","action":{"kind":"propose","offer":{"space":"ideas","right":"write"}}}"#
+        );
+        let withdraw = || Rights::Withdraw {
+            space: "ideas".into(),
+            fact: Some("painting".into()),
+            right: GrantRight::Read,
+            expected: 4,
+        };
+        for (action, writes) in [
+            (Rights::List { offset: 0 }, false),
+            (Rights::List { offset: 16 }, false),
+            (
+                Rights::Propose {
+                    offer: offered(GrantRight::Read),
+                },
+                false,
+            ),
+            (approve(GrantRight::Outreach), true),
+            (withdraw(), true),
+        ] {
+            let first = action == Rights::List { offset: 0 };
+            let withdrawal = matches!(action, Rights::Withdraw { .. });
+            let action = rights(action);
+            let encoded = serde_json::to_string(&action)?;
+            assert!(serde_json::from_str::<AssistantMemoryAction>(&encoded)? == action);
+            assert!(action.requires_spaces_v2() && !action.manages_shared());
+            assert_eq!(action.writes(), writes);
+            assert_eq!(
+                AssistantMemoryAccess::default().admits(&action),
+                !withdrawal
+            );
+            assert!(action.validate(NonZeroU64::new(1)).is_ok());
+            assert_eq!(action.validate(None).is_ok(), first);
+        }
+        let revoke = AssistantMemoryAccess {
+            revoke: true,
+            ..Default::default()
+        };
+        assert!(revoke.admits(&rights(withdraw())));
+        for result in [granted(false), proposed(GrantRight::Inference)] {
+            let result = AssistantMemoryResult::Rights {
+                result: Box::new(result),
+            };
+            let encoded = serde_json::to_string(&result)?;
+            assert!(!encoded.contains("expires_at"));
+            assert!(serde_json::from_str::<AssistantMemoryResult>(&encoded)? == result);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_offer_names_one_exact_right_and_its_consequence() -> TestResult {
+        let now = Timestamp::now();
+        let valid = |action: Rights| rights(action).validate(NonZeroU64::new(1)).is_ok();
+        let propose = |change: &dyn Fn(&mut AssistantMemoryGrantOffer), right| {
+            let mut offer = offered(right);
+            change(&mut offer);
+            valid(Rights::Propose { offer })
+        };
+        let device = DeviceId::try_from_str("phone")?;
+        assert!(propose(&|_| {}, GrantRight::Read));
+        assert!(!propose(&|row| row.fact = None, GrantRight::Read));
+        assert!(!propose(
+            &|row| row.fact = Some("painting".into()),
+            GrantRight::Write
+        ));
+        // The asking device keeps its own right until it is withdrawn.
+        assert!(!propose(
+            &|row| row.expires_at = Some(now),
+            GrantRight::Read
+        ));
+        assert!(propose(
+            &|row| (row.device, row.expires_at) = (Some(device.clone()), Some(now)),
+            GrantRight::Read
+        ));
+        for right in [
+            GrantRight::Read,
+            GrantRight::Inference,
+            GrantRight::Outreach,
+            GrantRight::Write,
+        ] {
+            assert!(valid(approve(right)));
+            assert!(!valid(Rights::Approve {
+                offer: offered(right),
+                acknowledged: !right.discloses(),
+                proof: ContentDigest::of(b"proof"),
+            }));
+        }
+        assert!(!valid(Rights::Withdraw {
+            space: "ideas".into(),
+            fact: Some("painting".into()),
+            right: GrantRight::Read,
+            expected: 0,
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_repeats_the_offer_and_a_list_never_offers_an_active_right() -> TestResult {
+        let now = Timestamp::now();
+        let propose = |right| Rights::Propose {
+            offer: offered(right),
+        };
+        for right in [
+            GrantRight::Read,
+            GrantRight::Inference,
+            GrantRight::Outreach,
+            GrantRight::Write,
+        ] {
+            assert!(answered(proposed(right), propose(right), now));
+        }
+        assert!(!answered(
+            proposed(GrantRight::Read),
+            propose(GrantRight::Inference),
+            now
+        ));
+        let mut unnamed = proposed(GrantRight::Inference);
+        if let RightsView::Proposal { model, .. } = &mut unnamed {
+            *model = None;
+        }
+        assert!(!answered(unnamed, propose(GrantRight::Inference), now));
+
+        let listed = |can_grant, change: &dyn Fn(&mut AssistantMemoryGrantRow)| {
+            let mut list = granted(can_grant);
+            if let RightsView::List { rows, .. } = &mut list {
+                rows.iter_mut().for_each(change);
+            }
+            answered(list, Rights::List { offset: 0 }, now)
+        };
+        assert!(listed(false, &|_| {}));
+        assert!(listed(true, &|row| row.available = vec![GrantRight::Inference]));
+        assert!(!listed(false, &|row| row.available =
+            vec![GrantRight::Inference]));
+        for right in [GrantRight::Read, GrantRight::Write] {
+            assert!(!listed(true, &|row| row.available = vec![right]));
+            assert!(!listed(true, &|row| row.renew = vec![right]));
+        }
+        assert!(!listed(false, &|row| row.revision = None));
+        assert!(!listed(false, &|row| row.held[0].expires_at = Some(now)));
+        assert!(listed(false, &|row| {
+            row.held[0].expires_at = Some(now);
+            row.held[0].state = AssistantMemoryGrantState::Expired;
+        }));
+        assert!(!listed(false, &|row| row
+            .held
+            .extend_from_within(..)));
+        let mut foreign = granted(false);
+        if let RightsView::List { devices, .. } = &mut foreign {
+            devices.push(DeviceId::try_from_str("phone")?);
+        }
+        assert!(!answered(foreign, Rights::List { offset: 0 }, now));
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_needs_no_other_change_right_but_a_withdrawal_does() -> TestResult {
+        use crate::uia::{AssistantInstanceKey, AssistantScope, CoordinatorRef};
+        use harw_types::{NodeId, TenantId};
+        let now = Timestamp::now();
+        let request = |action| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(AssistantMemoryRequest {
+                instance: AssistantInstanceRef {
+                    key: AssistantInstanceKey {
+                        scope: AssistantScope {
+                            issuer: NodeId::try_from_str("node-a")?,
+                            issuer_key_fingerprint: [1; 32],
+                            tenant: TenantId::try_from_str("personal")?,
+                            user_id: "owner".into(),
+                        },
+                        instance_id: instance("personal")?,
+                    },
+                    coordinator: CoordinatorRef {
+                        node: NodeId::try_from_str("node-a")?,
+                        key_fingerprint: [1; 32],
+                        epoch: NonZeroU64::MIN,
+                    },
+                },
+                definition: DefinitionRef {
+                    id: "personal".into(),
+                    revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"definition"),
+                },
+                config_revision: NonZeroU64::MIN,
+                grant_revision: NonZeroU64::MIN,
+                sharing_revision: Some(NonZeroU64::MIN),
+                action: rights(action),
+            })
+        };
+        let accepted = |action| -> Result<bool, Box<dyn std::error::Error>> {
+            let request = request(action)?;
+            let reply = AssistantMemoryReply {
+                instance: request.instance.clone(),
+                definition: request.definition.clone(),
+                config_revision: request.config_revision,
+                grant_revision: request.grant_revision,
+                sharing_revision: NonZeroU64::MIN,
+                checked_at: now,
+                expires_at: now.checked_add(jiff::SignedDuration::from_secs(60))?,
+                access: AssistantMemoryAccess::default(),
+                writable: false,
+                partial: false,
+                result: AssistantMemoryResult::Changed {
+                    revision: 5,
+                    replay: false,
+                },
+            };
+            Ok(reply.validate_for(&request).is_ok())
+        };
+        assert!(accepted(approve(GrantRight::Read))?);
+        assert!(!accepted(Rights::Withdraw {
+            space: "ideas".into(),
+            fact: None,
+            right: GrantRight::Write,
+            expected: 4,
+        })?);
+        Ok(())
     }
 }

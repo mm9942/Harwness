@@ -254,13 +254,7 @@ impl Preferences {
         Ok(json!({"rejected":described(candidate), "changes_proposal":false}))
     }
 
-    fn reword(
-        &mut self,
-        id: &str,
-        wording: Option<&str>,
-        revision: u64,
-        at: i64,
-    ) -> Result<Value> {
+    fn reword(&mut self, id: &str, wording: Option<&str>, revision: u64, at: i64) -> Result<Value> {
         let wording = own_text(wording)?;
         let field = self
             .fields
@@ -523,29 +517,24 @@ fn proven(locked: &Locked<'_>, decision: &Decision) -> Result<Option<reflection:
 /// and every observation of it stay as they are.
 fn annotate(
     locked: &Locked<'_>,
-    a: &Assignment,
-    frame: &Frame,
-    receipt: &str,
+    decision: &Decision,
     rationale: Option<&str>,
     clear: bool,
     review: &DodReview,
 ) -> Result<Value> {
-    let decision = retained(a, frame, now())?
-        .into_iter()
-        .find(|d| d.receipt.request.request_id == receipt)
-        .ok_or(HostError::Revoked)?;
     let text = own_text(rationale)?;
     let read = match proven(locked, decision) {
         // Taking the own text back needs no readable incident store.
         Err(_) if clear => None,
         read => read?,
     };
+    let receipt = &decision.receipt.request.request_id;
     let mut next = locked.current.revised()?;
     let noted = next
         .edit(&locked.principal)?
         .decisions
         .iter_mut()
-        .find(|d| d.receipt.request.request_id == receipt)
+        .find(|d| d.receipt.request.request_id == *receipt)
         .ok_or(HostError::NotFound)?;
     if clear || text.is_some() {
         noted.rationale = text;
@@ -584,9 +573,9 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
         } => confirmed(session, None, |locked, a, _| {
             let found = offered(locked, a, incident, candidate)?;
             let mut next = locked.current.revised()?;
-            let view =
-                next.preferences
-                    .accept(found, wording.as_deref(), next.revision, now())?;
+            let view = next
+                .preferences
+                .accept(found, wording.as_deref(), next.revision, now())?;
             fits(locked, &next)?;
             publish(locked, next, review, "accept_lesson", view)
         }),
@@ -606,9 +595,9 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
             review,
         } => confirmed(session, None, |locked, _, _| {
             let mut next = locked.current.revised()?;
-            let view =
-                next.preferences
-                    .reword(lesson, wording.as_deref(), next.revision, now())?;
+            let view = next
+                .preferences
+                .reword(lesson, wording.as_deref(), next.revision, now())?;
             fits(locked, &next)?;
             publish(locked, next, review, "reword_lesson", view)
         }),
@@ -625,11 +614,13 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
             clear_rationale,
             review,
         } => confirmed(session, Some(receipt.as_str()), |locked, a, frame| {
+            let decision = retained(a, frame, now())?
+                .into_iter()
+                .find(|d| d.receipt.request.request_id == *receipt)
+                .ok_or(HostError::Revoked)?;
             annotate(
                 locked,
-                a,
-                frame,
-                receipt,
+                decision,
                 rationale.as_deref(),
                 *clear_rationale,
                 review,

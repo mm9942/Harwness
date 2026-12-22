@@ -12,12 +12,12 @@ use harw_protocol::{
     endpoint::{
         CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticBundle,
         DiagnosticDestination, DiagnosticEventV2, DiagnosticRequester, DiagnosticStage,
-        EndpointDescriptorV2, EndpointKind, EndpointRequest, EndpointResponse, LastProgress,
+        EndpointDescriptorV2, EndpointFeature, EndpointKind, EndpointRequest, EndpointResponse, LastProgress,
         Observed, SessionInspect, StandingRow,
     },
 };
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, SessionId};
 use serde::{Deserialize, Serialize};
 
 use super::AssistantPresentationClient;
@@ -181,6 +181,34 @@ impl EndpointVisit {
                 id: ended,
                 confirmed,
             } if ended == id => Ok(confirmed),
+            _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+        }
+    }
+
+    /// The one chat which the owner of a phone shares. `None` without one, or
+    /// while the phone does not serve. The host answers from the grant.
+    ///
+    /// # Errors
+    /// Refuses a malformed answer and a changed authority.
+    pub async fn shared_session(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+    ) -> crate::Result<Option<SessionId>> {
+        // An older host refuses the request as unknown.
+        if endpoint.kind != EndpointKind::Android
+            || !endpoint.features.contains(&EndpointFeature::Inspect)
+        {
+            return Ok(None);
+        }
+        match self
+            .exchange(EndpointRequest::SharedSession {
+                target: endpoint.target.clone(),
+            })
+            .await?
+        {
+            EndpointResponse::SharedSession { target, session } if target == endpoint.target => {
+                Ok(session)
+            }
             _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
         }
     }
@@ -469,7 +497,7 @@ fn refused(reply: &DiagnosticResult) -> SdkError {
 }
 
 /// No new step for this long counts as standing still.
-pub const STILL_MS: u64 = 10_000;
+pub const STILL_MS: u64 = harw_protocol::endpoint::QUIET_MS;
 /// Events kept per source.
 const MAX_COMPARED: usize = 256;
 

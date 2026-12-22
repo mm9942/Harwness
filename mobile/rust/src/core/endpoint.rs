@@ -1170,6 +1170,7 @@ impl MobileEndpointVisit {
     /// file. With `exposure` it may also read the state of that one chat. Only
     /// a v2 relay can state them.
     #[uniffi::method(default(allow_export = false, exposure = None))]
+    #[allow(clippy::too_many_arguments)]
     pub async fn share(
         &self,
         review_id: u64,
@@ -2449,10 +2450,11 @@ impl Standing {
         }
         let named = {
             let held = locked(&self.held);
-            let named = !self.stop.is_cancelled()
-                && held.document.grant.as_ref().is_some_and(|grant| {
-                    grant.terms.session.as_ref() == Some(exposure.session())
-                });
+            let named =
+                !self.stop.is_cancelled()
+                    && held.document.grant.as_ref().is_some_and(|grant| {
+                        grant.terms.session.as_ref() == Some(exposure.session())
+                    });
             if named {
                 // Under `held`, so that a withdrawal meanwhile finds it.
                 *locked(&self.exposed) = Some(Arc::clone(&exposure));
@@ -2656,7 +2658,7 @@ impl MobileStandingDiagnosis {
             .unzip();
         let exposure = locked(&self.inner.exposed).clone();
         let session_readable = phase == MobileStandingPhase::Sharing
-            && exposure.is_some_and(|exposure| exposure.eligible());
+            && exposure.is_some_and(|exposure| exposure.shown());
         MobileStandingStatus {
             phase,
             grant: document.grant.map(Into::into),
@@ -3618,7 +3620,11 @@ mod tests {
         let shown = status.grant.ok_or("grant")?;
         assert!(shown.device == "viewer-device" && shown.allow_capture && !shown.allow_subscribe);
         // One grant only, and a review is used once.
-        assert!(standing.grant(2, Domain::Stream, false, false, None).is_err());
+        assert!(
+            standing
+                .grant(2, Domain::Stream, false, false, None)
+                .is_err()
+        );
 
         store.broken.store(true, Ordering::Release);
         assert!(!standing.withdraw());

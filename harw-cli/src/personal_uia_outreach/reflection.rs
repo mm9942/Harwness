@@ -1920,33 +1920,21 @@ impl Pass<'_> {
         let Some(text) = report.text.as_deref() else {
             return Ok(());
         };
-        let shown_until = report.at.checked_add(SHOWN).map_err(|_| invalid())?;
         let target = &mounted.target;
         let written = mounted.authorized(approval, |dir, _, record, epoch| {
             require_local_writer(target)?;
             let grant = target.current_send_grant()?;
             target.with_current_work_grant(epoch, grant.revision, grant.expires_at, || {
-                let entered = notices::enqueue(
-                    &Writer {
-                        dir,
-                        record,
-                        member: target.member(),
-                        grant_revision: grant.revision,
-                        due: None,
-                        created_at: report.at,
-                        retry_until: report.retry_until,
-                    },
-                    AssistantNoticeKind::Briefing,
-                    &report.id,
-                    None,
-                    text,
-                    Some(shown_until),
-                );
-                match entered {
-                    // An earlier try entered it under another grant.
-                    Err(HostError::Revoked) => Ok(()),
-                    other => other,
-                }
+                let writer = Writer {
+                    dir,
+                    record,
+                    member: target.member(),
+                    grant_revision: grant.revision,
+                    due: None,
+                    created_at: report.at,
+                    retry_until: report.retry_until,
+                };
+                enter(&writer, &report.id, text)
             })
         });
         match written {
@@ -1961,6 +1949,32 @@ impl Pass<'_> {
             Err(error) if gone(&error) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// Enter the report into the inbox once. An earlier try may have entered it
+/// under another grant, and the owner may have withdrawn it since. A refusal
+/// without such an entry stays one, for example after the clock was set back.
+fn enter(writer: &Writer<'_>, id: &WorkId, text: &str) -> Result<(), HostError> {
+    let shown_until = writer
+        .created_at
+        .checked_add(SHOWN)
+        .map_err(|_| invalid())?;
+    let entered = notices::enqueue(
+        writer,
+        AssistantNoticeKind::Briefing,
+        id,
+        None,
+        text,
+        Some(shown_until),
+    );
+    match entered {
+        Err(HostError::Revoked)
+            if notices::reported(writer.dir, &writer.record.instance, id)? =>
+        {
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -2566,6 +2580,8 @@ fn turn_on(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError
 }
 
 /// The first reason why no look back can run now. None means that it is due.
+/// Without new messages a newly finished result can still start one, and the
+/// status does not read the list of work.
 fn waits_for(
     home: &Path,
     target: &Target,
@@ -2595,7 +2611,7 @@ fn waits_for(
     if due(approval, ledger.run.as_ref(), now).is_none() {
         return Some("time");
     }
-    ledger.fresh().is_empty().then_some("new_sources")
+    ledger.fresh().is_empty().then_some("no_new_messages")
 }
 
 /// Counts and fixed reasons only, no text, topic, message or device.
@@ -3007,6 +3023,38 @@ mod tests {
         }
         assert!(status(&ledger, None, at)["last_run"]["tokens"].is_null());
         assert_eq!(status(&Ledger::default(), None, at)["reflection"], "off");
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_counts_as_delivered_only_with_its_entry() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let (record, member) = fixture()?;
+        let id = WorkId::try_from_str("look-back-1")?;
+        let now = Timestamp::now();
+        let writer = |grant_revision, created_at: Timestamp| -> TestResult<Writer<'_>> {
+            Ok(Writer {
+                dir: &dir,
+                record: &record,
+                member: &member,
+                grant_revision,
+                due: None,
+                created_at,
+                retry_until: created_at.checked_add(DELIVERY)?,
+            })
+        };
+        let first = NonZeroU64::MIN;
+        // The clock was set back, or the time for delivery is over.
+        for at in [now.checked_add(DELIVERY)?, now.checked_sub(DELIVERY)?] {
+            let refused = enter(&writer(first, at)?, &id, "text");
+            assert!(matches!(refused, Err(HostError::Revoked)));
+            assert!(!notices::reported(&dir, &record.instance, &id)?);
+        }
+        let later = first.checked_add(1).ok_or("revision")?;
+        for grant in [first, first, later] {
+            enter(&writer(grant, now)?, &id, "text")?;
+        }
+        assert!(notices::reported(&dir, &record.instance, &id)?);
         Ok(())
     }
 

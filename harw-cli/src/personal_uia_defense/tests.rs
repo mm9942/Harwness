@@ -138,6 +138,7 @@ fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
         "decision --receipt R --usage forget",
         "preferences disable --field decision-pattern",
         "preferences clear --field decision-pattern",
+        "preferences remove --lesson X",
         "share --access off",
     ] {
         assert!(withdraws(line)?, "{line}");
@@ -157,6 +158,11 @@ fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
         "preferences enable --field decision-pattern",
         "preferences pin --field decision-pattern",
         "preferences unpin --field decision-pattern",
+        "preferences review",
+        "preferences accept --incident X --candidate Y",
+        "preferences reject --incident X --candidate Y",
+        "preferences reword --lesson X",
+        "preferences annotate --receipt R",
     ] {
         assert!(!withdraws(line)?, "{line}");
     }

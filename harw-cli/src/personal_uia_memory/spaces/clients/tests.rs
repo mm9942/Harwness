@@ -3,6 +3,7 @@
 
 mod assistants;
 mod conversation;
+mod grants;
 mod projects;
 
 use std::{cell::Cell, error::Error};
@@ -41,6 +42,7 @@ fn policy(f: &Fixture, spaces: &[&str], view: bool, change: bool) -> TestResult<
         select: change,
         revoke: change,
         manage_shared: false,
+        grant: false,
     }))
 }
 

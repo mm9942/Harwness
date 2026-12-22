@@ -273,8 +273,10 @@ pub enum EndpointCommand {
     },
     StopCapture {},
     CaptureStatus {},
+    /// A phone shares exactly one chat, so it takes no session.
     Inspect {
-        session: String,
+        #[serde(default)]
+        session: Option<String>,
     },
     /// The target is the row of the phone, `server` the key of the other row.
     PreviewCompare {

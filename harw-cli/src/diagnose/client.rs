@@ -40,6 +40,9 @@ const CHANGED: &str = "Die Diagnosefreigabe fehlt oder hat sich geändert. Bitte
 const UNSUPPORTED: &str =
     "Der Host unterstützt diesen Diagnosezugang nicht oder die Antwort ist ungültig.";
 const INVALID: &str = "Diese Aktion ist für die Freigabe oder Restdauer ungültig.";
+const NO_CHAT: &str =
+    "Das Handy hat gerade keinen Chat zur Diagnose freigegeben, oder die App ist nicht geöffnet.";
+const SESSION_NEEDED: &str = "Für einen Server ist --session mit der Sitzungs-ID nötig.";
 /// A phone renews the lease of a standing grant with every poll. An action
 /// for the whole lease would be refused if the last poll is seconds ago.
 const LEASE_SLACK_SECS: u16 = 20;
@@ -518,6 +521,30 @@ impl Client {
             visit,
             language: crate::onboarding::setup_language(home).unwrap_or_default(),
         })
+    }
+
+    /// The stated session, or the one chat which the phone shares.
+    async fn session(
+        &self,
+        row: &Row,
+        session: Option<String>,
+    ) -> Result<Option<SessionId>, String> {
+        let shared = row.detail.as_ref().filter(|detail| {
+            detail.kind == EndpointKind::Android
+                && detail.features.contains(&EndpointFeature::Inspect)
+        });
+        if let Some(session) = session {
+            if row.endpoint.kind != EndpointKind::Server && shared.is_none() {
+                return Err(INVALID.into());
+            }
+            return SessionId::try_from_str(session)
+                .map(Some)
+                .map_err(|_| DISABLED.into());
+        }
+        match shared {
+            Some(detail) => self.visit.shared_session(detail).await.map_err(message),
+            None => Ok(None),
+        }
     }
 
     /// The standing grants this viewer holds. `None` means that the host does
@@ -1645,6 +1672,7 @@ fn value(reply: &Reply) -> Result<serde_json::Value, String> {
         } => Ok(json!({
             "result":"inspection", "session":inspect.session, "state":inspect.state.value(),
             "last_event_age_ms":last_event_age_ms, "inspect":inspect,
+            "reason":inspect.wait_reason(*last_event_age_ms),
             "recovery":propose_recovery(inspect, *last_event_age_ms),
         })),
         _ => serde_json::to_value(reply).map_err(|_| DISABLED.into()),
@@ -1759,23 +1787,22 @@ async fn operate(
         }
         Action::CaptureStatus { capture, .. } => Op::CaptureStatus { id: capture },
         Action::Stop { capture, .. } => Op::StopCapture { id: capture },
-        Action::Session { session, .. } => inspect(
-            row.detail.as_ref(),
-            SessionId::try_from_str(session).map_err(|_| DISABLED)?,
-        ),
+        Action::Session { session, .. } => {
+            let missing = if endpoint.kind == EndpointKind::Server {
+                SESSION_NEEDED
+            } else {
+                NO_CHAT
+            };
+            let session = client.session(row, session).await?.ok_or(missing)?;
+            inspect(row.detail.as_ref(), session)
+        }
         Action::Tui {
             seconds,
             options,
             session,
             ..
         } => {
-            let session = session
-                .map(SessionId::try_from_str)
-                .transpose()
-                .map_err(|_| DISABLED)?;
-            if session.is_some() && endpoint.kind != EndpointKind::Server {
-                return Err(INVALID.into());
-            }
+            let session = client.session(row, session).await?;
             // Without the capture right the view still reads and follows.
             let limits = if endpoint.allow_capture || options.stated() {
                 client.limits(row, options).await?

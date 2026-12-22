@@ -247,8 +247,9 @@ fn observed<T: serde::Serialize>(observed: &Observed<T>) -> Value {
     })
 }
 
-fn detailed(inspect: &SessionInspect) -> Value {
+fn detailed(inspect: &SessionInspect, last_event_age_ms: Option<u64>) -> Value {
     json!({
+        "reason":inspect.wait_reason(last_event_age_ms),
         "owner":inspect.owner, "observed":inspect.observed_at.to_string(),
         "attached":observed(&inspect.attached), "state":observed(&inspect.state),
         "stage":observed(&inspect.stage), "approval":observed(&inspect.approval),
@@ -918,7 +919,25 @@ impl Inspection {
                 id: self.capture.ok_or(Failure::Invalid)?,
             },
             Action::Inspect { session } => {
-                let session = SessionId::try_from_str(session).map_err(|_| Failure::Invalid)?;
+                let session = match (endpoint.kind, session) {
+                    (EndpointKind::Server, Some(session)) => {
+                        SessionId::try_from_str(session).map_err(|_| Failure::Invalid)?
+                    }
+                    (EndpointKind::Android, None) => {
+                        let shared = match &row.detail {
+                            Some(detail) => visit.shared_session(detail).await?,
+                            None => None,
+                        };
+                        let Some(session) = shared else {
+                            self.session = None;
+                            self.proposed = None;
+                            self.state = Some("unavailable");
+                            return Ok(());
+                        };
+                        session
+                    }
+                    _ => return Err(Failure::Invalid),
+                };
                 if row.detail.as_ref().is_some_and(|d| d.protocol >= 2) {
                     Op::InspectV2 { session }
                 } else {
@@ -1029,7 +1048,7 @@ impl Inspection {
                 self.session = Some(json!({
                     "id":inspect.session.as_str(),
                     "state":state.map_or_else(|| "unknown".into(), |state| format!("{state:?}")),
-                    "age":last_event_age_ms.map(|v| v.to_string()), "detail":detailed(&inspect),
+                    "age":last_event_age_ms.map(|v| v.to_string()), "detail":detailed(&inspect, last_event_age_ms),
                     "recovery":recovery, "verification":verification,
                 }))
             }
@@ -1113,7 +1132,8 @@ mod tests {
             view.recover(&read("one", 1_030_000, running.clone())?, STILL);
         assert!(recovery.is_some());
         assert_eq!(verification, Some(RecoveryVerification::NotRecovered));
-        let (recovery, verification) = view.recover(&read("one", 1_060_000, running.clone())?, None);
+        let (recovery, verification) =
+            view.recover(&read("one", 1_060_000, running.clone())?, None);
         assert!(recovery.is_none() && view.proposed.is_some());
         assert_eq!(verification, Some(RecoveryVerification::Unverified));
         let (recovery, verification) =

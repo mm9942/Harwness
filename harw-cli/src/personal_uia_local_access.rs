@@ -951,6 +951,13 @@ fn enable(
     })
 }
 
+/// The real key of this gateway. `None` while it cannot be read.
+pub(crate) async fn gateway_key(home: &Path, profile: &str) -> Option<(NodeId, [u8; 32])> {
+    let layers = harw_home::profile_dir(home, profile).ok()?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), layers]).ok()?;
+    local_coordinator(&config).await.ok()
+}
+
 async fn status(
     home: &Path,
     remote_dir: &Path,
@@ -981,13 +988,8 @@ async fn status(
     let Some(policy) = policy else {
         return Ok(off());
     };
-    let layers = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
-    let coordinator = match harw_config::discover_config(&[home.to_path_buf(), layers]) {
-        Ok(config) => local_coordinator(&config).await.ok(),
-        Err(_) => None,
-    };
     // Without the real key nobody can say whether the permission holds.
-    let Some(coordinator) = coordinator else {
+    let Some(coordinator) = gateway_key(home, profile).await else {
         return Ok(broken("gateway_key"));
     };
     let access = LocalAccess::new(

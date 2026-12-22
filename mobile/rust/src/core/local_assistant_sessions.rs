@@ -268,13 +268,23 @@ pub(super) mod exposure {
             *self.policy() = ExposurePolicy::Hidden;
         }
 
+        /// Whether another device can read the chat now. A chat which its host
+        /// has listed as closed is hidden, also while its window is open.
+        pub(in crate::core) fn shown(&self) -> bool {
+            self.inspectable() && self.eligible()
+        }
+
+        pub(in crate::core) fn inspectable(&self) -> bool {
+            *self.policy() == ExposurePolicy::Inspectable
+        }
+
         fn policy(&self) -> MutexGuard<'_, ExposurePolicy> {
             self.policy.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         /// The link while the chat may be read.
         fn readable(&self) -> Option<Arc<Link>> {
-            if *self.policy() != ExposurePolicy::Inspectable {
+            if !self.inspectable() {
                 return None;
             }
             let (shared, link) = (self.shared.upgrade()?, self.link.upgrade()?);
@@ -292,7 +302,9 @@ pub(super) mod exposure {
             let listed = tokio::time::timeout(LIST_TIMEOUT, AbortOnDropHandle::new(list)).await;
             let row = if let Ok(Ok(Ok(rows))) = listed {
                 // Its title and model stay here.
-                let row = rows.into_iter().find(|row| row.session_id == self.session)?;
+                let row = rows
+                    .into_iter()
+                    .find(|row| row.session_id == self.session)?;
                 if row.state == HostedState::Closed {
                     self.hide();
                     return None;
@@ -324,11 +336,6 @@ pub(super) mod exposure {
                 detail.as_ref(),
                 now_ms(),
             ))
-        }
-
-        #[cfg(test)]
-        pub(in crate::core) fn inspectable(&self) -> bool {
-            *self.policy() == ExposurePolicy::Inspectable
         }
     }
 
@@ -766,7 +773,10 @@ pub(super) mod exposure {
             list(Some(Vec::new()));
             assert!(sample().is_none() && chat.inspectable());
             list(Some(vec![row(&id, HostedState::Closed)]));
+            assert!(chat.shown());
             assert!(sample().is_none() && !chat.inspectable());
+            // Its window is still open, but nobody can read it.
+            assert!(chat.eligible() && !chat.shown());
             Ok(())
         }
 
@@ -824,11 +834,7 @@ pub(super) mod exposure {
                     Stage::TurnAborted,
                     Some(Reason::Interrupted),
                 ),
-                (
-                    HostedState::Failed,
-                    Stage::TurnFailed,
-                    Some(Reason::Failed),
-                ),
+                (HostedState::Failed, Stage::TurnFailed, Some(Reason::Failed)),
             ] {
                 let (inspect, age) = described(Some(state.clone()), Some(&quiet()), NOW)?;
                 assert_eq!(inspect.state, known(state));
@@ -989,7 +995,14 @@ pub(super) mod exposure {
                 }
             );
             assert_eq!(
-                count_jobs(["running", "queued", "blocked", "succeeded", "timed_out", "x"]),
+                count_jobs([
+                    "running",
+                    "queued",
+                    "blocked",
+                    "succeeded",
+                    "timed_out",
+                    "x"
+                ]),
                 WorkCounts {
                     running: 1,
                     waiting: 2,
