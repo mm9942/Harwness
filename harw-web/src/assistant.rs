@@ -2,6 +2,9 @@
 //! The Unix principal is checked first. It cannot grant an Assistant session.
 //! Pairing and the pinned SDK client live at the trusted composition root.
 
+mod manage;
+pub use manage::{ManagedChange, ManagementCommand, MemoryRight};
+
 use std::sync::{Arc, OnceLock};
 
 use harw_operations::{OpContext, OpError, operation::OpFuture};
@@ -32,6 +35,7 @@ pub enum AssistantCommand {
     Login {},
     Resume {},
     Logout {},
+    SessionContext {},
     Discover {},
     Endpoints {},
     InviteEndpoint {},
@@ -78,6 +82,9 @@ pub enum AssistantCommand {
     Notebook {
         operation: NotebookCommand,
     },
+    Manage {
+        operation: ManagementCommand,
+    },
     OriginalQuestion {
         review: String,
     },
@@ -101,6 +108,8 @@ pub enum AssistantCommand {
 pub enum NotebookCommand {
     List { query: String, archived: bool },
     Scheduled {},
+    Suggest { head: String, turn: String },
+    ConfirmSuggestion { review: String },
     More { cursor: String },
     Get { note: String },
     Renew {},

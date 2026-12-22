@@ -97,6 +97,7 @@ impl AssistantPermissionsReply {
             } else if permission == SendMessage
                 && method != methods::METHOD_ASSISTANT_SETUP
                 && method != methods::METHOD_ASSISTANT_WORKBENCH
+                && channel::AssistantReview::from_method(method).is_none()
                 && view.availability != AssistantAvailability::Available
             {
                 AssistantRouteStatus::ConversationOffline
@@ -135,6 +136,36 @@ impl AssistantPermissionsReply {
             route(
                 methods::METHOD_ASSISTANT_WORKBENCH,
                 channel::ASSISTANT_WORKBENCH_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_LEARNING,
+                channel::ASSISTANT_LEARNING_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_MEMORY,
+                channel::ASSISTANT_MEMORY_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_PLANNING,
+                channel::ASSISTANT_PLANNING_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_OUTREACH,
+                channel::ASSISTANT_OUTREACH_FEATURE,
+                SendMessage,
+                Selection,
+            ),
+            route(
+                methods::METHOD_ASSISTANT_SCHEDULING,
+                channel::ASSISTANT_SCHEDULING_FEATURE,
                 SendMessage,
                 Selection,
             ),

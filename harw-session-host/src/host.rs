@@ -180,6 +180,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_INBOX_PAGES_V1,
     features::DOD_ASSIGNED_V1,
+    features::DOD_OVERVIEW_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -310,6 +311,8 @@ struct HostInner {
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
+    dod_overview: std::sync::OnceLock<dod_overview::Publisher>,
+    dod_wake: std::sync::OnceLock<dod_wake::Service>,
     application_audit: std::sync::OnceLock<std::sync::Weak<crate::dod_read::LocalDodService>>,
     human_decision: Mutex<()>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
@@ -441,6 +444,8 @@ impl SessionHost {
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 dod_read: std::sync::OnceLock::new(),
+                dod_overview: std::sync::OnceLock::new(),
+                dod_wake: std::sync::OnceLock::new(),
                 application_audit: std::sync::OnceLock::new(),
                 human_decision: Mutex::new(()),
                 slots: Mutex::new(HashMap::new()),
@@ -787,6 +792,8 @@ impl SessionHost {
             dod_receipt_negotiated: AtomicBool::new(false),
             dod_pages_negotiated: AtomicBool::new(false),
             dod_assigned_negotiated: AtomicBool::new(false),
+            dod_overview: Arc::new(dod_overview::Visit::default()),
+            dod_wake: std::sync::OnceLock::new(),
             dod_read_current: None,
             dod_projection_visit: false,
             dod_policy_gate: None,
@@ -2325,6 +2332,8 @@ pub struct HostConnection {
     dod_receipt_negotiated: AtomicBool,
     dod_pages_negotiated: AtomicBool,
     dod_assigned_negotiated: AtomicBool,
+    dod_overview: Arc<dod_overview::Visit>,
+    dod_wake: std::sync::OnceLock<Arc<dod_wake::Visit>>,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     dod_projection_visit: bool,
     dod_policy_gate: Option<crate::dod_read::DodDecisionGate>,
@@ -2568,6 +2577,10 @@ impl HostConnection {
         let Some(service) = self.dod_read_service() else { return false; };
         if feature == features::DOD_READ_V1 { return true; }
         if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
+        if feature == features::DOD_OVERVIEW_V1 {
+            return self.dod_projection_visit && self.host.dod_overview.get().is_some()
+                && matches!(service, crate::dod_read::AdmittedDodService::Onion(_));
+        }
         if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
         // Hello describes the mounted authority. Source freshness changes
         // during a connection and is evaluated by the owner for each answer.
@@ -2740,7 +2753,7 @@ impl HostConnection {
             .granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?;
-        if granted.is_some() {
+        if granted.is_some() || self.dod_wake.get().is_some() {
             return Err(HostError::Protocol(
                 "session.hello already completed".into(),
             ));
@@ -2862,6 +2875,10 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
+                    features::DOD_OVERVIEW_V1 => caps == ClientCaps::OBSERVE
+                        && harw_protocol::channel::ClientChannel::Dod.dod_overview_hello(
+                            params.wire_minor, params.requested_caps, &params.features)
+                        && self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe),
                     features::DOD_READ_V1 | features::DOD_VERDICTS_V1 | features::DOD_FEED_V1
                     | features::DOD_INBOX_V1 | features::DOD_INBOX_PAGES_V1 | features::DOD_ASSIGNED_V1 | features::DOD_ANSWER_V1
                     | features::DOD_ANSWER_RECEIPT_V1 =>
@@ -2980,6 +2997,8 @@ impl HostConnection {
             .any(|feature| feature == features::DOD_INBOX_PAGES_V1), Ordering::Release);
         self.dod_assigned_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_ASSIGNED_V1), Ordering::Release);
+        self.dod_overview.negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_OVERVIEW_V1), Ordering::Release);
         self.dod_answer_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
         self.dod_receipt_negotiated.store(granted_features.iter()
@@ -5546,9 +5565,32 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
+    fn dod_wake(&self, request: harw_protocol::dod::WakeRequest)
+        -> PortFuture<'_, harw_protocol::dod::WakeReply> {
+        Box::pin(self.serve_wake(request))
+    }
+
+    fn while_dod_wake_current(&self, write: &mut dyn FnMut() -> Result<(), PortError>)
+        -> Result<(), PortError> {
+        self.guard_wake(write)
+    }
+
+    fn dod_overview(&self, request: harw_protocol::dod::OverviewRequest)
+        -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
+        Box::pin(self.serve_overview(request))
+    }
+
+    fn while_dod_overview_current(&self, write: &mut dyn FnMut() -> Result<(), PortError>)
+        -> Result<(), PortError> {
+        self.guard_overview(write)
+    }
+
     fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
         -> PortFuture<'_, harw_protocol::dod::Snapshot> {
         Box::pin(async move {
+            if self.dod_overview.negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("overview visit is summary only".into()));
+            }
             let caps = self.granted()?;
             if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
                 || self.host.is_draining() {
@@ -5853,6 +5895,11 @@ impl SessionPort for HostConnection {
     }
 
     fn hello(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
+        // Wake is an exclusive visit. It never grants ordinary session caps
+        // or enters the general feature intersection, even for mixed offers.
+        if params.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+            return Box::pin(self.hello_wake(params));
+        }
         port(self.hello_sync(params))
     }
 
@@ -6284,6 +6331,8 @@ mod manual_cloud_work;
 mod media_preview;
 mod session_files;
 mod client_domains;
+mod dod_overview;
+mod dod_wake;
 mod owner_relay;
 mod fleet_turn;
 mod persistent_uia;
@@ -6302,6 +6351,7 @@ pub use persistent_uia::{
     AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
     AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
     AssistantWorkbenchProjection, AssistantWorkbenchProvider,
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider,
     AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,

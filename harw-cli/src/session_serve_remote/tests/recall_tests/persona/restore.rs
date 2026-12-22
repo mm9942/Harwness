@@ -140,7 +140,10 @@ async fn discovery_skips_only_absent_catalog_slots_on_restart() -> TestResult {
     Box::pin(run_gateway_fixture(Exercise::MissingSibling)).await
 }
 
+mod events;
+
 enum Exercise {
+    EventRoster,
     Persona,
     Historical,
     MissingSibling,
@@ -224,6 +227,9 @@ async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     other.apply_fixture_grant(expiry, &[AssistantCapability::Discover])?;
     initial_host.assert_name(&peer, PERSONA_NAME)?;
     initial_host.assert_name(&other, PERSONA_NAME)?;
+    if matches!(exercise, Exercise::EventRoster) {
+        return events::exercise(initial_host, &remote, &record, &sibling).await;
+    }
     if matches!(exercise, Exercise::MissingSibling) {
         assert!(initial_host.host.persistent_uia_history_available());
         drop(initial_host);

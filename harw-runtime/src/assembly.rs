@@ -109,7 +109,8 @@ use harw_provider_http::{ProviderLoadRegistry, SecretResolver};
 use harw_registry_defaults::ConfigAgents;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{
-    HostPermitWiring, IdentityOverrides, RegistryProfile, role_names,
+    HostPermitWiring, IdentityOverrides, InstructionSource, NamedInstruction, RegistryProfile,
+    role_names,
 };
 use harw_sandbox::{ExtraRootsCell, HostPermitSessionRegistry, ProcessPermitLedger};
 use harw_session_store::{ApprovalStore, ChildLeaseStore, JobStore};
@@ -1456,6 +1457,8 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 /// dann bewusst, statt durch einen erfundenen Vorgabewert ersetzt zu werden.
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
+    #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+    remote_child_dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
     personal_selection: Option<PersonalAssemblySelection>,
     personal_driver: Option<Arc<dyn harw_ops::work_driver::personal::PersonalDriverControl>>,
     personal_work: Option<(
@@ -1604,6 +1607,18 @@ impl RuntimeAssemblyBuilder {
         profile: Option<crate::deployment::TransportProfile>,
     ) -> Self {
         self.embedded_transport = profile;
+        self
+    }
+
+    /// Enables the durable launcher only for the selected DualPlane
+    /// creator. The dispatch queue is separate from all profile jobs.
+    #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+    #[must_use]
+    pub fn remote_child_dispatch(
+        mut self,
+        dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
+    ) -> Self {
+        self.remote_child_dispatch = dispatch;
         self
     }
 
@@ -1910,6 +1925,8 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            remote_child_dispatch,
             mut personal_selection,
             personal_work,
             personal_driver,
@@ -2066,6 +2083,18 @@ impl RuntimeAssemblyBuilder {
         let stores = stores.ok_or_else(|| RuntimeError::Store {
             detail: "no stores were given to the runtime builder".to_owned(),
         })?;
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        if let Some(dispatch) = remote_child_dispatch.as_ref() {
+            if embedded_transport != Some(crate::deployment::TransportProfile::DualPlane)
+                || stores.job_store.is_some() || stores.approval_store.is_some()
+                || spec.active_agent.is_some()
+            {
+                return Err(RuntimeError::Trust {
+                    detail: "remote child dispatch needs an isolated DualPlane gateway".into(),
+                });
+            }
+            dispatch.check(&spec, root_session_id.as_ref())?;
+        }
         if personal_compose && (stores.job_store.is_some() || stores.approval_store.is_some()) {
             return Err(RuntimeError::Store {
                 detail: "personal composition uses the coordinator's isolated transcript".to_owned(),
@@ -2538,11 +2567,15 @@ impl RuntimeAssemblyBuilder {
         let trace = new_root_trace(spec.entry).map_err(|error| RuntimeError::Spawner {
             detail: error.to_string(),
         })?;
+        let approval_actor = spec.principal.approval_actor();
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        let approval_actor = remote_child_dispatch.as_ref().map(|dispatch| dispatch.actor())
+            .or(approval_actor);
         let spawn_context = SpawnContext {
             sandbox: sandbox.clone(),
             suggestions: None,
             capability_snapshot: None,
-            approval_actor: spec.principal.approval_actor(),
+            approval_actor,
             // Die Rolle der Wurzel ist die der aktiven UIA bzw. des explizit
             // gewählten Wurzel-Agenten; ohne beide entscheidet die
             // Spawner-Politik.
@@ -2613,6 +2646,7 @@ impl RuntimeAssemblyBuilder {
         // 7. Registry: ein Projektkontext, eine Kette. Der Modellkontext folgt
         //    `profile.project_context` und einem gebundenen `workspace_root`.
         let mut overrides = root_identity(&spec, narrowing.as_ref());
+        let mut named_context = Vec::new();
         // Addendum F+G: die organisatorische Rolle der Wurzel-Identität folgt
         // exakt derselben Regel wie `spawn_context.organizational_role` oben
         // (Rolle der aktiven UIA-IR bzw. `root_organizational_role(...)`) —
@@ -2631,7 +2665,7 @@ impl RuntimeAssemblyBuilder {
             if let Some(agent_dir) = config_agents.agent_definition_dirs.get(&definition_id) {
                 uia_agent_dir_for_self_document = Some(agent_dir.clone());
                 let fragments =
-                    harw_config::load_uia_personalization(agent_dir).map_err(|error| {
+                    harw_config::load_uia_personalization_parts(agent_dir).map_err(|error| {
                         RuntimeError::Registry {
                             detail: format!(
                                 "could not load UIA personalization from {}: {error}",
@@ -2639,7 +2673,14 @@ impl RuntimeAssemblyBuilder {
                             ),
                         }
                     })?;
-                overrides.extra_context.extend(fragments);
+                named_context.extend(fragments.into_iter().map(|(part, body)| {
+                    let source = match part {
+                        harw_config::PersonalizationPart::Identity => InstructionSource::UiaIdentity,
+                        harw_config::PersonalizationPart::Personality => InstructionSource::UiaPersonality,
+                        harw_config::PersonalizationPart::User => InstructionSource::UiaUserContext,
+                    };
+                    NamedInstruction::new(source, body)
+                }));
             }
         }
         // Welle 4 (Skill-Proposals) / Plan R9, Teil A: die fest gebundenen
@@ -2680,7 +2721,7 @@ impl RuntimeAssemblyBuilder {
             None => overrides.agent_name.clone(),
         };
         if !personal_compose {
-            overrides.extra_context.extend(crate::children::root_skill_fragments(
+            named_context.extend(crate::children::root_named_skills(
                 &config,
                 &trust_report.layers,
                 &skill_index,
@@ -2716,9 +2757,9 @@ impl RuntimeAssemblyBuilder {
             } else {
                 std::borrow::Cow::Owned(skill_index.without_imported())
             };
-            overrides.extra_context.push(skill_catalog_fragment(
-                &catalog_index,
-                skill_injection_settings.l0_bytes,
+            named_context.push(NamedInstruction::new(
+                InstructionSource::SkillCatalog,
+                skill_catalog_fragment(&catalog_index, skill_injection_settings.l0_bytes),
             ));
             skill_injection_settings
                 .enabled
@@ -2959,7 +3000,7 @@ impl RuntimeAssemblyBuilder {
                 // Fuer die UIA-Wurzel: Profil weiterreichen.
                 let project_ctx = registry_project_context(&project, &profile, narrowed_root);
                 let granted = registry_profile.required_permissions();
-                harw_registry_defaults::profile::assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits(
+                harw_registry_defaults::profile::assemble_registry_with_named_context(
                     registry_profile,
                     &project_ctx,
                     overrides,
@@ -2968,13 +3009,14 @@ impl RuntimeAssemblyBuilder {
                     Some(access),
                     &sandbox_profile,
                     Some(host_permit_wiring),
+                    named_context,
                 )
             }
         } else {
             {
                 let project_ctx = registry_project_context(&project, &profile, narrowed_root);
                 let granted = registry_profile.required_permissions();
-                harw_registry_defaults::profile::assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits(
+                harw_registry_defaults::profile::assemble_registry_with_named_context(
                     registry_profile,
                     &project_ctx,
                     overrides,
@@ -2983,6 +3025,7 @@ impl RuntimeAssemblyBuilder {
                     None,
                     &sandbox_profile,
                     Some(host_permit_wiring),
+                    named_context,
                 )
             }
         }
@@ -3269,10 +3312,16 @@ impl RuntimeAssemblyBuilder {
         // Child/job ownership must be durable before the submitter can make
         // work Ready. Derive the lease root from the actual ledger, including
         // caller-injected stores, rather than from the runtime's home path.
-        let child_lease_store = stores
-            .job_store
+        let queue = stores.job_store.as_ref().map(|jobs| (
+            Arc::clone(jobs),
+            sandbox.workspace().tenant().clone(),
+            sandbox.workspace().workspace().clone(),
+        ));
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        let queue = remote_child_dispatch.as_ref().map(|dispatch| dispatch.queue()).or(queue);
+        let child_lease_store = queue
             .as_ref()
-            .map(|store| {
+            .map(|(store, _, _)| {
                 let root = store.root().parent().ok_or_else(|| RuntimeError::Store {
                     detail: "durable job store has no parent storage root".to_owned(),
                 })?;
@@ -3363,31 +3412,40 @@ impl RuntimeAssemblyBuilder {
         // fences the JobStore first, then may address a live execution only
         // through the exact prior LeaseToken returned by that transition.
         let mut agent_job_executions: Option<Arc<JobExecutionRegistry>> = None;
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        if remote_child_dispatch.is_some() && spawner.is_none() {
+            return Err(RuntimeError::Spawner {
+                detail: "remote child policy requires the managed child spawner".to_owned(),
+            });
+        }
         // The generic agent job ledger cannot restore a named approval and
         // model route after restart. The dedicated WorkDriver launcher owns
         // that route instead. In-process delegation keeps the exact model.
         if personal_work.is_none()
-            && let (Some(spawner), Some(job_store), Some(actor)) = (
+            && let (Some(spawner), Some((job_store, tenant, workspace)), Some(actor)) = (
                 spawner.as_ref(),
-                stores.job_store.as_ref(),
+                queue,
                 spawn_context.approval_actor.clone(),
             )
         {
             let runtime_submitter =
-                Arc::new(crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
+                crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
                     Arc::clone(spawner),
                     Arc::clone(&stores.state_store),
                     stores.approval_store.clone(),
-                    Arc::clone(job_store),
+                    job_store,
                     {
                         let executions = Arc::new(JobExecutionRegistry::new());
                         agent_job_executions = Some(Arc::clone(&executions));
                         executions
                     },
                     actor,
-                    sandbox.workspace().tenant().clone(),
-                    sandbox.workspace().workspace().clone(),
-                ));
+                    tenant,
+                    workspace,
+                );
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            let runtime_submitter = runtime_submitter.with_remote_dispatch(remote_child_dispatch);
+            let runtime_submitter = Arc::new(runtime_submitter);
             runtime_submitter.start_recovery_worker();
             let submitter: Arc<dyn harw_extension_api::AgentJobSubmitter> = runtime_submitter;
             if let Some(slot) = agent_job_submitter_slot.as_ref() {
@@ -7761,6 +7819,8 @@ impl RuntimeAssembly {
     pub fn builder(spec: RuntimeSpec) -> RuntimeAssemblyBuilder {
         RuntimeAssemblyBuilder {
             spec,
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            remote_child_dispatch: None,
             personal_selection: None,
             personal_work: None,
             personal_driver: None,

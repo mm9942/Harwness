@@ -713,6 +713,19 @@ impl LocalHost {
         Self::open_project_host(config, model, contributors, surface, projects_root, true)
     }
 
+    /// Open a desktop in-process client using the same read-only catalogue
+    /// and durable notices as the embedded client. The caller must keep
+    /// exclusive custody of the state directory until host shutdown.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_client(
+        config: LocalHostConfig,
+        model: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LocalHostError> {
+        Self::open_project_host(config, model, Vec::new(), None, None, true)
+    }
+
     fn open_project_host(
         config: LocalHostConfig,
         model: Arc<dyn ModelProvider>,

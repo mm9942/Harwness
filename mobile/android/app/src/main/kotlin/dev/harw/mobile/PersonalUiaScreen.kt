@@ -178,6 +178,8 @@ internal fun PersonalUiaScreen(
     chooseWorkFile: () -> Unit,
     jobImport: PersonalUiaJobPicker,
     chooseJobFile: () -> Unit,
+    documentPicker: PersonalDocumentPicker,
+    chooseDocument: (Array<String>) -> Unit,
     workUnlocked: () -> Boolean,
     onBack: () -> Unit,
 ) {
@@ -294,6 +296,7 @@ internal fun PersonalUiaScreen(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
+            PendingPersonalDocument(documentPicker)
             if (personalUiaDirectoryVisible(selected != null, showWork, workOwner != null)) {
                 PersonalUiaDirectory(
                     localConnection = localConnection,
@@ -367,7 +370,10 @@ internal fun PersonalUiaScreen(
                 )
             }
             if (presentation != null) {
-                PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
+                PersonalUiaConversationControls(
+                    connection, source, lifecycle, state, outstanding, onProtectHistory,
+                    documentPicker, chooseDocument, workUnlocked,
+                )
             }
             // A picker can return after the visit retired. Only a live visit can check the persona.
             if (source != null && workOwner != null && (presentation != null || showWork)) {
@@ -949,6 +955,9 @@ private fun PersonalUiaConversationControls(
     state: PersonalUiaScreenState,
     outstanding: PersonalUiaReceiptEntry?,
     onProtectHistory: () -> Unit,
+    documentPicker: PersonalDocumentPicker,
+    chooseDocument: (Array<String>) -> Unit,
+    unlocked: () -> Boolean,
 ) {
     val selected = state.selection.access ?: return
     state.conversation.submitStatus?.let { status ->
@@ -996,6 +1005,17 @@ private fun PersonalUiaConversationControls(
                 view.request(row, section, SystemClock.uptimeMillis(), doubleTapMillis)
             ) onProtectHistory()
         },
+        canSuggest = outstanding == null,
+        onSuggest = { row ->
+            if (view != null && current() && unlocked() && state.conversationIdle() &&
+                !view.expired && row in view.rows && outstanding == null
+            ) {
+                row.noteSelector()?.let { selector ->
+                    onProtectHistory()
+                    selected.requestedSuggestion.value = selector
+                }
+            }
+        },
         onRead = { older, interactive ->
             if (state.conversation.history === view) {
                 requestPersonalUiaHistory(connection, lifecycle, state, onProtectHistory, older, interactive)
@@ -1003,6 +1023,16 @@ private fun PersonalUiaConversationControls(
         },
     )
     state.conversation.history?.permit?.takeIf { outstanding == null }?.let { permit ->
+        if (source != null && !permit.invalidated && !permit.used) {
+            PersonalDocumentControls(
+                documentPicker, connection, source, selected, permit,
+                active = {
+                    current() && unlocked() && state.conversationIdle() && selected.canSubmitNow() &&
+                        connection.personalUiaSelections.value.selectedSlot?.let { it in connection.personalUiaReceipts.value } == false
+                },
+                protect = onProtectHistory, launchPicker = chooseDocument,
+            )
+        }
         PersonalUiaComposer(
             permit = permit,
             readingPart = { state.conversation.history?.opened != null || state.conversation.cycle?.busy == true },
@@ -1089,6 +1119,8 @@ private fun PersonalUiaHistory(
     enabled: Boolean,
     onReopen: (PersonalUiaHistoryRow, PersonalUiaHistoryRow.Section) -> Unit,
     onPart: (PersonalUiaHistoryRow, PersonalUiaHistoryRow.Section) -> Unit,
+    canSuggest: Boolean,
+    onSuggest: (PersonalUiaHistoryRow) -> Unit,
     onRead: (older: Boolean, interactive: Boolean) -> Unit,
 ) {
     OutlinedButton(enabled = enabled, onClick = { onRead(false, false) }) {
@@ -1133,6 +1165,11 @@ private fun PersonalUiaHistory(
                     )
                 }
                 Text(message.text, style = MaterialTheme.typography.bodyMedium)
+                if (!shown.expired && message.noteSelector() != null) {
+                    TextButton(enabled = enabled && canSuggest, onClick = { onSuggest(message) }) {
+                        Text(stringResource(R.string.owner_note_from_turn))
+                    }
+                }
                 if (section.number > 1) {
                     OutlinedButton(enabled = enabled, onClick = { onReopen(message, section) }) {
                         Text(stringResource(R.string.personal_uia_history_reopen_part))

@@ -31,6 +31,9 @@ use crate::{
 const PREPARE: Duration = Duration::from_secs(420);
 const RPC: Duration = Duration::from_secs(30);
 
+#[path = "signed_cutover/internal.rs"]
+mod internal;
+
 /// The synchronous fixture owns teardown also when a setup step or a
 /// parked-worker assertion fails. No detached receipt task is needed.
 struct Server<'a> {
@@ -78,6 +81,7 @@ pub(super) struct Cutover<'a> {
     client: Arc<MountedRollover>,
     cancel: ConnectCancellation,
     observed: Option<Observation>,
+    parallel: Option<internal::Window>,
     server: Server<'a>,
 }
 
@@ -149,6 +153,9 @@ impl<'a> Cutover<'a> {
         let cancel = ConnectCancellation::new();
         let routes = server.routes()?;
         runtime.block_on(routes.publish(intake))?;
+        // The optional independent Internal worker gets its own startup
+        // budget before either Client stage freshness or cycle lease starts.
+        let parallel = runtime.block_on(internal::Window::open())?;
         let (predecessor, activity) = runtime.block_on(async {
             let deadline = Deadline::now() + PREPARE;
             timeout_at(deadline, async {
@@ -186,6 +193,7 @@ impl<'a> Cutover<'a> {
             client,
             cancel,
             observed: None,
+            parallel,
             server,
         })
     }
@@ -247,6 +255,9 @@ impl<'a> Cutover<'a> {
         let before = jobs.get(&selector.work_id)?;
         assert!(before.revision >= previous.job_revision);
         check_lease(original, &before)?;
+        if let Some(window) = &mut self.parallel {
+            window.before(&before)?;
+        }
         if Deadline::now() >= deadline {
             return Err("cycle cutover timed out before commit".into());
         }
@@ -298,6 +309,9 @@ impl<'a> Cutover<'a> {
         check_lease(&before, &held)?;
         routes.check_cutover()?;
         routes.check_confirmation()?;
+        if let Some(window) = &mut self.parallel {
+            window.after(&held)?;
+        }
         if Deadline::now() >= deadline {
             return Err("cycle cutover exceeded its live claim budget".into());
         }
@@ -349,6 +363,9 @@ impl<'a> Cutover<'a> {
             .await?
         })?;
         self.server.routes()?.check_confirmation()?;
+        if let Some(window) = self.parallel {
+            self.server.runtime.block_on(window.complete())?;
+        }
         drop((self.activity, self.predecessor, self.client));
         self.server.shutdown()
     }

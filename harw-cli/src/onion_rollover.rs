@@ -30,13 +30,14 @@ mod runtime;
 mod recovery_export;
 mod reachability;
 pub(crate) mod recipients;
+pub(crate) mod authority;
 pub(crate) mod operator;
 mod store;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod internal;
 pub(crate) use runtime::{ConfiguredRollover, RunningRollover};
 #[cfg(test)]
-pub(crate) use runtime::signed_routes::SignedRoutes;
+pub(crate) use runtime::signed_routes::{SignedRoutes, SupervisedRoutes};
 use store::Journal;
 
 const KEY_FILE: &str = "locator-authority.pk8";
@@ -114,6 +115,25 @@ impl LocatorSigner {
             return Err("invalid locator authority pin");
         }
         let directory = PrivateDirectory::open(directory)?;
+        authority::require_role(&directory, &scope, &public_key)?;
+        let (key, custody, after) = Self::read_key(&directory)?;
+        if key.public_key().as_ref() != public_key.as_slice() {
+            return Err("locator authority key differs from the independent pin");
+        }
+        let verifier = ParsedPublicKey::new(&ML_DSA_87, &public_key)
+            .map_err(|_| "invalid locator authority public pin")?;
+        Ok(Self {
+            scope,
+            key,
+            verifier,
+            public_key,
+            directory,
+            custody,
+            changed_at: (after.ctime(), after.ctime_nsec()),
+        })
+    }
+
+    fn read_key(directory: &PrivateDirectory) -> Result<(PqdsaKeyPair, File, std::fs::Metadata)> {
         let key = directory
             .file(KEY_FILE)?
             .ok_or("locator authority key is absent")?;
@@ -147,24 +167,12 @@ impl LocatorSigner {
         let custody = key;
         let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, &bytes)
             .map_err(|_| "invalid ML-DSA-87 locator authority key")?;
-        if key.public_key().as_ref() != public_key.as_slice() {
-            return Err("locator authority key differs from the independent pin");
-        }
-        let verifier = ParsedPublicKey::new(&ML_DSA_87, &public_key)
-            .map_err(|_| "invalid locator authority public pin")?;
-        Ok(Self {
-            scope,
-            key,
-            verifier,
-            public_key,
-            directory,
-            custody,
-            changed_at: (after.ctime(), after.ctime_nsec()),
-        })
+        Ok((key, custody, after))
     }
 
     fn require_custody(&self) -> Result<()> {
         self.directory.still_owned()?;
+        authority::require_role(&self.directory, &self.scope, &self.public_key)?;
         self.directory.require_file(&self.custody)?;
         let meta = self.custody.metadata().map_err(|_| "locator authority key unavailable")?;
         if self.changed_at != (meta.ctime(), meta.ctime_nsec())

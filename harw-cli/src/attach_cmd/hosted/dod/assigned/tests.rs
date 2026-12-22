@@ -3,6 +3,7 @@ use super::*;
 // Public locator vector from harw-onion. These tests resolve an in-memory
 // alias table only. No transport is installed.
 const HOST: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+const OTHER: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion";
 
 fn target(alias: &str, port: u16) -> Target {
     Target::Node {
@@ -34,14 +35,20 @@ fn validate_the_whole_alias_list_before_resolution() {
         assert_eq!(calls, 0);
     }
     let hosts: Vec<_> = (1..=8).rev().map(|i| format!("h{i}")).collect();
+    assert!(AssignmentVisit::valid_selection(&hosts));
+    let hosts = &hosts[..2];
     let mut resolved = Vec::new();
-    let mut port = 443;
-    let selected = targets(&hosts, |name| {
+    let selected = targets(hosts, |name| {
         resolved.push(name.to_owned());
-        port += 1;
-        Ok(target(name, port))
+        let host = if name == hosts[0] { HOST } else { OTHER };
+        Ok(Target::Node {
+            alias: name.to_owned(),
+            endpoint: format!("{host}:443"),
+            expected_node: format!("node-{name}"),
+            route: NodeRoute::OnionOnly,
+        })
     });
-    assert!(matches!(selected, Ok(nodes) if nodes.len() == 8));
+    assert!(matches!(selected, Ok(nodes) if nodes.len() == 2));
     assert_eq!(resolved, hosts);
 }
 
@@ -51,6 +58,7 @@ fn no_alias_substitution_duplicate_route_or_direct_downgrade() {
     for second in [
         Err("unavailable".into()),
         Ok(target("other", 444)),
+        Ok(target("west", 8443)),
         Ok(Target::Unix("/tmp/other.sock".into())),
         Ok(Target::Node {
             alias: "west".into(),

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_outreach">Contact et heures calmes</string>
+    <string name="outreach_contact">Contact %1$s</string>
+    <string name="outreach_quiet_rule">Prolongez les heures calmes dans le fuseau indiqué. Conservez chaque minute déjà protégée. La plage peut passer minuit.</string>
+    <string name="outreach_from">Début · HH:mm</string>
+    <string name="outreach_until">Fin · HH:mm</string>
+    <string name="outreach_policy">Version des règles de contact %1$s</string>
+    <string name="outreach_on">Contact proactif activé</string>
+    <string name="outreach_off">Contact proactif désactivé</string>
+    <string name="outreach_paused">En pause jusqu’au %1$s</string>
+    <string name="outreach_pause_hint">Choisissez de 1 à 24 heures à partir du contrôle du serveur à %1$s. Une pause existante peut seulement être prolongée.</string>
+    <string name="outreach_hours">Heures</string>
+    <string name="outreach_watch_hint">Vérifier les messages non lus sur cet appareil à l’ouverture de cette vue. Les notifications et les confirmations de lecture restent inchangées.</string>
+    <string name="outreach_watch_off">Désactiver la vérification des messages non lus</string>
+    <string name="outreach_watch_on">Activer la vérification des messages non lus</string>
+    <string name="outreach_pause">Suspendre le contact</string>
+    <string name="outreach_stop">Arrêter le contact proactif</string>
+    <string name="outreach_stop_confirm">Arrêter le contact proactif ? La réactivation nécessite une configuration locale.</string>
+    <string name="outreach_empty">Aucun contact en attente.</string>
+    <string name="outreach_extend">Prolonger les heures calmes</string>
+    <string name="outreach_withdraw">Retirer ce contact</string>
+    <string name="outreach_new_hours">Nouvelles heures calmes · %1$s – %2$s</string>
+</resources>

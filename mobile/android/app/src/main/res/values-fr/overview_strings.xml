@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overview_agent_changed">Cet agent a changé ou n’est plus disponible. Vérifiez son état avant de décider à nouveau.</string>
+</resources>

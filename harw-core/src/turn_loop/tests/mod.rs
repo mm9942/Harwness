@@ -1,5 +1,6 @@
 use super::*;
 
+mod attachments;
 mod personal;
 mod retrieval;
 
@@ -972,6 +973,37 @@ async fn workflow_request_inspected(
     let inspector = round.inspect(session, &request, size, 1, false);
     let _attempt = round.before_dispatch(session, &input, &request)?;
     Ok((request, inspector))
+}
+
+#[tokio::test]
+async fn instruction_sources_keep_legacy_activation_and_reject_identity_collisions() -> TestResult {
+    use harw_instructions::{AgentIdentity, BaselineInstructionsProvider, InstructionSource, NamedInstruction};
+    let make = |duplicate: bool| {
+        let mut named = vec![
+            NamedInstruction::new(InstructionSource::UiaPersonality, "tone".to_owned()),
+            NamedInstruction::new(InstructionSource::UiaUserContext, "private".to_owned()),
+            NamedInstruction::new(InstructionSource::BoundSkill("lint".to_owned()), "lint rules".to_owned()),
+            NamedInstruction::new(InstructionSource::BoundSkill("style".to_owned()), "style rules".to_owned()),
+        ];
+        if duplicate {
+            named.push(NamedInstruction::new(InstructionSource::BoundSkill("lint".to_owned()), "replacement".to_owned()));
+        }
+        let provider = BaselineInstructionsProvider::with_named_context(
+            AgentIdentity::new("agent", "workspace").with_extra_context(vec!["legacy".to_owned()]),
+            named,
+        );
+        let registry = ExtensionRegistryBuilder::default().instructions_provider(Arc::new(provider)).build();
+        let mut activation = SessionActivation::new(ToolProfile::Full);
+        activation.disable_instructions("fragment_0_0");
+        activation.disable_instructions("harw.uia.user-context.v1");
+        let (tx, _) = mpsc::unbounded_channel();
+        AgentSession::new(AgentRole::Assistant, None, registry, tx).with_activation(activation)
+    };
+    let (request, inspector) = workflow_request_inspected(&make(false)).await?;
+    assert_eq!(request.instruction_fragments, ["tone", "lint rules", "style rules"]);
+    assert_eq!(inspector.skill_ids.len(), 2);
+    assert!(workflow_request(&make(true)).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -9371,6 +9403,36 @@ fn discovery_next_model_tools(session: &AgentSession) -> TestResult<Vec<ToolSpec
         .into_iter()
         .filter(|tool| projection.allows_current(session, tool))
         .collect())
+}
+
+#[test]
+fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> TestResult {
+    use harw_tools::{discovery::TOOL_DISCOVER_NAME, spec::TOOL_DESCRIBE_NAME};
+    let source = StubToolProvider::with_names(&[TOOL_DISCOVER_NAME, TOOL_DESCRIBE_NAME, "fs.read"]);
+    let mut session = make_session(source, SessionActivation::new(ToolProfile::Full));
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let describe = ToolCall {
+        id: Default::default(),
+        name: ToolName::new(TOOL_DESCRIBE_NAME),
+        arguments: serde_json::json!({"name":"fs.read"}),
+    };
+    for mode_switch in [true, false] {
+        let (described, receipt) = prepare_tool_discovery(&session, context.clone(), &describe);
+        assert!(described.described_tool().is_some() && receipt.is_some());
+        if mode_switch {
+            session.set_mode(crate::mode::InteractionMode::Plan);
+            session.set_mode(crate::mode::InteractionMode::Chat);
+        } else {
+            session.set_active_provider(Some(harw_types::ProviderId::from("other")));
+            session.set_active_provider(None);
+        }
+        let mut result = ToolCallResult::success(serde_json::json!({"name":"fs.read"}));
+        finish_tool_discovery(&mut session, receipt, &mut result);
+        assert!(!result.is_success());
+        assert!(discovery_next_model_tools(&session)?.iter().all(|tool| tool.name() != "fs.read"));
+    }
+    Ok(())
 }
 
 #[test]

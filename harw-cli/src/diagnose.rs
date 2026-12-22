@@ -96,6 +96,9 @@ enum Action {
         /// Auch begrenzte Fortschrittserfassung nach erneuter Bestätigung zulassen.
         #[arg(long)]
         capture: bool,
+        /// Nur die anonymisierten Kontextzähler dieser Sitzung freigeben.
+        #[arg(long, conflicts_with = "capture")]
+        context: bool,
     },
 }
 
@@ -182,9 +185,10 @@ pub(crate) fn run(global: &GlobalArgs, args: Args) -> Result<(), String> {
                     session,
                     seconds,
                     capture,
+                    context,
                 },
                 None,
-            ) => server::allow(&home, &profile, device, session, seconds, capture).await,
+            ) => server::allow(&home, &profile, device, session, seconds, capture, context).await,
             (Action::Allow { .. }, Some(_)) => {
                 Err("Freigaben erfolgen am lokalen Server ohne --host.".into())
             }

@@ -541,9 +541,31 @@ impl ManagedOnionRollover {
         cancellation: &ConnectCancellation,
         lease: Option<&mut Option<crate::channel_manager::UniqueChannelLease<RemoteConnection>>>,
     ) -> Result<Arc<RemoteConnection>> {
+        // Never attach a registration to a cached read, or to another
+        // registration with a reused caller label. Its lease owns the exact
+        // manager row, including a failed or cancelled negotiation.
+        let wake = crate::conn::wake::requested(&options);
+        let private_purpose;
+        let purpose = if wake {
+            if lease.as_ref().is_none_or(|slot| slot.is_some())
+                || !(1..=256).contains(&purpose.len())
+                || !channel.dod_wake_hello(
+                    harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                    options.requested_caps, &options.features,
+                )
+            {
+                return Err(RolloverError::Unsupported);
+            }
+            let visit = harw_types::SessionId::new();
+            private_purpose = [digest(purpose), digest(visit.as_str().as_bytes())].concat();
+            private_purpose.as_slice()
+        } else {
+            purpose
+        };
         let label = match channel {
             ClientChannel::Session => b"session".as_slice(),
             ClientChannel::Files => b"files".as_slice(),
+            ClientChannel::Dod if wake => b"dod-wake".as_slice(),
             ClientChannel::Dod => b"dod".as_slice(),
             ClientChannel::Assistant => b"assistant-presentation".as_slice(),
             ClientChannel::Endpoint => b"endpoint-diagnostics".as_slice(),

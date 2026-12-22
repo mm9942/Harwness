@@ -1,12 +1,6 @@
 //! Gateway projection of protected WorkDriver launches for the named UIA.
 
-use std::{
-    collections::HashMap,
-    fs::File,
-    os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use harw_protocol::uia::{
     AssistantInstanceRef, AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
@@ -20,21 +14,12 @@ use harw_session_store::JobStore;
 use jiff::Timestamp;
 
 use super::MountedInstance;
-use crate::{
-    admin::membership::Registry, personal_uia_capabilities::activity::ApprovedWorkDriver,
-    personal_uia_provision::open_private,
-};
+use crate::{admin::membership::Registry, personal_uia_capabilities::activity::ApprovedWorkDriver};
 
 struct WorkDriverStatus {
-    mounts: HashMap<AssistantInstanceRef, Mount>,
+    mounts: HashMap<AssistantInstanceRef, MountedInstance>,
     jobs: JobStore,
     membership: Arc<Registry>,
-}
-
-struct Mount {
-    record: PersonalUiaRecord,
-    directory: PathBuf,
-    private_state: Arc<File>,
 }
 
 pub(super) fn install(
@@ -45,12 +30,10 @@ pub(super) fn install(
 ) -> Result<(), HostError> {
     let mut mounts = HashMap::new();
     for mounted in instances {
-        let mount = Mount {
-            record: mounted.record.clone(),
-            directory: mounted.directory.clone(),
-            private_state: Arc::clone(&mounted.instance_state),
-        };
-        if mounts.insert(mounted.instance.clone(), mount).is_some() {
+        if mounts
+            .insert(mounted.instance.clone(), mounted.clone())
+            .is_some()
+        {
             return Err(HostError::NotFound);
         }
     }
@@ -64,30 +47,27 @@ pub(super) fn install(
     }))
 }
 
-impl Mount {
-    fn require_pinned_directory(&self) -> Result<(), HostError> {
-        let current = open_private(&self.directory)?.metadata()?;
-        let pinned = self.private_state.metadata()?;
-        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
-            return Err(HostError::NotFound);
-        }
-        Ok(())
-    }
-}
-
 impl AssistantWorkDriverStatusProvider for WorkDriverStatus {
     fn read_work_driver_status(
         &self,
         request: &AssistantWorkDriverStatusRequest,
+        record: &PersonalUiaRecord,
         viewer: &VerifiedUserMembership,
     ) -> Result<(AssistantWorkDriverStatusReply, AssistantWorkDriverOrigin), HostError> {
         let mount = self
             .mounts
             .get(&request.instance)
             .ok_or(HostError::NotFound)?;
-        if viewer.tenant != mount.record.instance.scope.tenant
-            || viewer.user_id != mount.record.instance.scope.user_id
-            || request.config_revision != mount.record.config_revision
+        // The host supplies the exact current revision under the delivery
+        // gate. Keep the installation pinned, but allow work approved after
+        // a pause/resume or profile change without restarting the listener.
+        if record.instance != mount.record.instance
+            || record.canonical_session != mount.record.canonical_session
+            || record.coordinator_node != mount.record.coordinator_node
+            || record.coordinator_key != mount.record.coordinator_key
+            || viewer.tenant != record.instance.scope.tenant
+            || viewer.user_id != record.instance.scope.user_id
+            || request.config_revision != record.config_revision
         {
             return Err(HostError::NotFound);
         }
@@ -96,8 +76,8 @@ impl AssistantWorkDriverStatusProvider for WorkDriverStatus {
         // independently held by the host. Resolve the persisted work origin
         // against the original device's current membership under that gate.
         let approved = ApprovedWorkDriver::read(
-            &mount.private_state,
-            &mount.record,
+            &mount.instance_state,
+            record,
             &self.jobs,
             &request.work_id,
             |source| {

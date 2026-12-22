@@ -11,6 +11,9 @@ pub struct AttachArgs {
     /// angeboten.
     #[arg(value_name = "SESSION", value_hint = ValueHint::Other)]
     pub session: Option<String>,
+    /// Sitzungen des aktuellen Arbeitsverzeichnisses ohne Socket im lokalen Prozess öffnen.
+    #[arg(long, conflicts_with_all = ["socket", "host", "rollover_preflight", "rollover_recover"])]
+    pub in_process: bool,
     /// Lokalen Host-Socket (AF_UNIX) statt des Standard-Sockets verwenden.
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, conflicts_with = "host")]
     pub socket: Option<PathBuf>,

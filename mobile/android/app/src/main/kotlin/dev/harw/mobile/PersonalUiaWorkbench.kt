@@ -48,10 +48,13 @@ private val NoteId = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 internal fun validNoteId(value: String) = NoteId.matches(value)
 
 internal fun validNoteText(text: String, query: Boolean = false): Boolean {
-    val limit = if (query) 256 else 16_384
-    if (text.length > limit || (!query && text.isBlank())) return false
+    return validOwnerText(text, if (query) 256 else 16_384, multiline = !query, allowEmpty = query)
+}
+
+internal fun validOwnerText(text: String, limit: Int, multiline: Boolean, allowEmpty: Boolean = false): Boolean {
+    if (text.length > limit || (!allowEmpty && text.isBlank())) return false
     if (text.any { c ->
-        (c.isISOControl() && (query || c != '\n' && c != '\t')) || c == '\u061c' ||
+        (c.isISOControl() && (!multiline || c != '\n' && c != '\t')) || c == '\u061c' ||
             c in '\u200e'..'\u200f' || c in '\u2028'..'\u202e' || c in '\u2066'..'\u206f'
     }) return false
     return try { text.encodeToByteArray(throwOnInvalidSequence = true).size <= limit }

@@ -18,6 +18,9 @@ use crate::durability::sync_parent_directory;
 use crate::{JobStore, SessionStoreError};
 
 mod status;
+#[cfg(feature = "admission-test-barrier")]
+#[doc(hidden)]
+pub mod test_barrier;
 pub use status::{TriggerJobState, TriggerJobStatus, TriggerPendingAdmission};
 
 const OUTBOX: &str = "admission";
@@ -285,6 +288,8 @@ impl TriggerAdmissionStore {
         require_fresh_job(&schedule.key, &occurrence, job)?;
         record.occurrence = Some(occurrence.clone());
         save(&store, &id, &record)?;
+        #[cfg(feature = "admission-test-barrier")]
+        test_barrier::arrive(test_barrier::Point::Outbox, schedule, &occurrence, job);
         Ok(occurrence)
     }
 
@@ -399,6 +404,8 @@ impl TriggerAdmissionClaim {
             Ok(()) | Err(SessionStoreError::JobAlreadyExists { .. }) => {}
             Err(error) => return Err(error.into()),
         }
+        #[cfg(feature = "admission-test-barrier")]
+        test_barrier::arrive(test_barrier::Point::Job, &self.record.schedule, occurrence, job);
         let stored = jobs.get(&occurrence.work_id)?;
         acknowledge(jobs, occurrence, &stored)?;
         let acknowledged = occurrence.clone();

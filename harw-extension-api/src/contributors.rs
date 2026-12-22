@@ -216,6 +216,14 @@ pub trait ContextProvider: Send + Sync {
         None
     }
 
+    /// Opt in only for independent, read-only projections whose futures
+    /// can be dropped without side effects. A complete output declaration
+    /// is required. Unknown providers and dependent reads stay sequential.
+    /// No permission, caching or cross-turn reuse follows from this flag.
+    fn independent_context_read(&self) -> bool {
+        false
+    }
+
     /// Probe a versioned source without effects or a cached authorization.
     /// Opting in requires a complete output declaration, a matching revision
     /// from `read_context`, and a live read and access check on each call.
@@ -417,6 +425,13 @@ pub trait InstructionsProvider: Send + Sync {
     /// Stable semantic fragment identity, independent of registry order.
     /// Providers may opt in; old index-based activation remains supported.
     fn fragment_id(&self, _index: usize) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional stable member of a versioned family, for example a named
+    /// bound skill. The member comes from the registry that supplied the
+    /// fragment. Prompt text and registry positions never define identity.
+    fn fragment_member(&self, _index: usize) -> Option<&str> {
         None
     }
 }

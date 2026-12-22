@@ -1,22 +1,17 @@
 # Harw-DoD (Detect · Orient · Defend)
 
-> Status: partially implemented · Last reviewed: 2026-11-08
+> Source guidance updated 2026-12-21. Installed acceptance remains open. See the [disposable VM checklist](../planning/pr180-persistent-uia/vm-walkthrough.md).
 
-Harw-DoD (short: DoD) is Harwness's on-device observation-and-defense suite: it watches
-what is happening on the host around agent activity (process starts,
-network connections, file writes, authentication, resource pressure, …)
-and — behind an explicit, disabled-by-default enforcement path — can act on
-what it observes. It is a **separate, privileged, opt-in install**: a
-set of crates under `harw-dod/` (members of the root Cargo workspace since
-PL-60, built with `-p` selections — one `Cargo.lock`, no nested workspace)
-with its own Makefile, its own system accounts, and its own FHS layout. Nothing in `make install`/`make service`
-(the ordinary Harwness install described in
-[`docs/setup/install.md`](install.md)) touches DoD, and nothing in DoD
-requires it.
+Harw-DoD monitors host activity around agent operations, including process
+starts, network connections, configured integrity watches, authentication
+and resource pressure. Independent Linux operators can provision a separate
+path for a timed Freeze and optional early Thaw. Ordinary installation
+leaves that path off.
 
-This page explains what DoD is made of, how it is installed, and — as
-honestly as the code allows — what currently works and what is still a
-contract rather than a live capability.
+The suite uses its own Makefile, service accounts and system directories.
+Its crates live under `harw-dod/` in the root Cargo workspace. The ordinary
+[Harwness installation](install.md) and this privileged package have
+separate installation procedures.
 
 **Naming.** "Harw-DoD" is the name of the suite in human-facing text. Crate
 names (`harw-dod`, `harw-dod-*`), binary names (`harw-sentinel`,
@@ -67,7 +62,7 @@ harw-aware suite. Each step links to the details further down.
    `sudo harw dod config check`.
 4. **Enable**: `sudo harw dod enable` (the same steps as
    `make -C harw-dod enable`: config check, `systemctl daemon-reload`,
-   `systemctl enable --now harw-dod.target`). The Warden stays disabled.
+   `systemctl enable --now harw-dod.target`). This leaves any independent Warden activation unchanged.
 5. **Read the posture**: add the operator to `harw-dod-readers`
    ([Exports read by harw](#exports-read-by-harw)), log in again, then
    `harw dod status`, `harw dod doctor` (prerequisites, the three
@@ -90,13 +85,12 @@ never treats its own cgroup as a delegated root (resolver step 3), and
 for `SUDO_UID`) only as candidates with the reason "root can write every
 cgroup".
 
-**Known gaps.** `/dod config suggest` in the chat prints the static
-template with `<R>` placeholders (only the CLI fills in the resolved root);
-`harw serve` and `harw web` do not read `[jobs] cgroup_root` or
-`[jobs] trampoline`; jobs ↔ findings correlation (a per-job `⛨` badge,
-`job_id` filter) is not built yet (PL-97 E4); a TUI mark for the execution
-chain report does not exist (the report is in `harw doctor` and
-`harw dod doctor`).
+Use `harw dod findings --job JOB_ID` in the project containing the job
+records. Current findings need the exact observed cgroup and launch identity
+for job attribution. A matching path alone cannot establish that association.
+See [job identity and retained counts](dod-observations.md).
+The chat command `/dod config suggest` supplies a static template. Use the
+CLI for local root resolution and `harw dod doctor` for the execution chain.
 
 ## Purpose
 
@@ -285,9 +279,10 @@ which is the system-level sensor/profile configuration DoD itself reads.
 > validated at load time; no consumer outside config loading was found in
 > the code today, so it is configuration for that same display path.
 
-Components that do not exist yet are marked **planned (PL-100 Phase N)**
-(German: "geplant (PL-100 Phase N)"); the plan is in
-[`docs/planning/100-dod-ai-integration/`](../planning/100-dod-ai-integration/README.md).
+The [configuration reader](../../harw-config/src/dod_toml.rs) defines accepted
+keys. The [PL-100 plan](../planning/100-dod-ai-integration/README.md) also
+describes proposed interfaces. Check installed paths below before using a
+planned operation.
 
 The `[dod]` section's defaults are deliberately restrictive
 ("secure/off"):
@@ -331,55 +326,38 @@ files that harw cannot change:
 
 - `/etc/harw-dod/config.toml` — sensor/profile configuration, loaded with
   `load_system_config` (requires root-trusted ownership of the path).
-- `/etc/harw-dod/warden.toml` — the Warden's own proof policy and deny
-  list; **planned (PL-100 Phase 3.1)**, it does not exist yet and the
-  Warden reads no policy file today.
+- `/etc/harw-dod/warden.toml` supplies the Warden proof policy, permitted
+  actions, scope prefixes and additional deny rules. The built-in deny
+  rules still apply. The Warden loads policy at service startup.
+- `/etc/harw-dod/escalator.toml` sets the independent reviewer and service
+  identities, exact target, evidence spool group and early-Thaw opt-in.
+  Each pending review rechecks the applicable policy and original requester.
 
-### Planned keys (PL-100)
+### Owner settings and activation
 
-None of the following tables exists in the code yet. The `[dod]` table is
-parsed with `deny_unknown_fields`, so **adding `[dod.triage]`,
-`[dod.approve]` or `[dod.watch]` to a config today makes config loading
-fail**. Do not add them until the matching phase has shipped.
+Use trusted home or active-profile configuration. A repository cannot
+select the triage model or opt into dispatch. The dispatcher is off by
+default. Set `[dod.dispatch] owner = true` only for the designated host
+owner. Its protected lease prevents two homes from dispatching concurrently.
+See the [local owner prerequisites](../planning/dod-onion-terminal/07-dod-watch-deployment.md#explicit-opt-in).
 
-`[dod.triage]` — **planned (PL-100 Phase 1.9; the triage run itself Phase
-2)**. The triage model is the owner's explicit choice:
-
-- `model` (`"<provider>/<model>"`), `effort`, `max_tokens`, `max_parallel`.
-- Set via the `/dod model set|show|clear` command or the TUI settings
-  (PL-100 Phase 1.9), or by editing the trusted config file.
-- Read from trusted layers only (home/profile). A repository layer can
-  neither set nor change the model.
-- Without a `model`, no automatic triage runs; the watch mode falls back
-  to `notify` with a clear notice. There is **no silent fallback to the
-  session model**.
-- `harw dod doctor` will show provider, model and locality (loopback or
-  Unix socket is local, anything else is remote). The locality is shown,
-  not enforced; with a remote model the provider sees bounded evidence
-  cards.
-
-`[dod.watch]` — **planned (PL-100 Phase 2.2)**:
-
-- `mode = "off" | "notify" | "triage"` (default `triage`). `notify` shows
-  deterministic notices only; `triage` additionally runs the triage model
-  (needs `[dod.triage].model`).
-- `autoconnect` — the `harw-dod-watch` systemd user unit connects to the
-  gateway on start. Default: on (README O5: the unit connects
-  automatically); the exact default and the behaviour of
-  `autoconnect = false` are not yet fixed (planned, PL-100 Phase 2.2). The
-  unit is planned too.
-- `[dod.dispatch] owner = true` — only one dispatcher per host (host
-  lock); **planned (PL-100 Phase 2.2)**.
-
-`[dod.approve]` — **planned (PL-100 Phase 3.3)**:
-
-- `tui_tty` (default `true`; written to `~/.harw/config.toml` by `install`
-  and `update`) allows an approval via `pkttyagent` in the TUI's own
-  terminal. A compromised harw can alter what that terminal displays, so
-  the binding to the shown proposal is weaker; the mode therefore covers
-  only the reversible actions freeze and thaw. Kill and isolation are
-  refused in this mode. The doctor and Mission Control label it as a
-  weaker binding.
+- `[dod.watch] mode` accepts `off`, `notify` and `triage`. The configured
+  default is `triage`. Without a triage model, the effective mode is
+  `notify`. The gateway publishes deterministic notices and cannot borrow
+  a model from the chat session. The parsed `autoconnect` setting defaults
+  to true. It cannot itself create a running service or grant access.
+- `[dod.triage]` accepts `model = "provider/model"`, `effort`, `max_tokens`
+  and `max_parallel`. Use `harw dod model show`, `set` or `clear` as the
+  home owner. Review provider locality with `harw dod doctor`. A remote
+  provider can receive bounded evidence. The gateway also checks the
+  active profile's egress readiness before starting model triage.
+- The separate installed Owner profile uses `HARW_DOD_OWNER_CONFIG` on
+  its root gateway and a private socket to the independent service account.
+  Its notify-only service cannot generate a new answerable question.
+  Choose one supported setup and retain the original socket permissions.
+- `[dod.approve] tui_tty` is a parsed preference. It does not create an
+  approval requester or give a TUI, model or assistant control over a
+  Warden action. The supported approval helper uses a separate login.
 
 ### Independent approval of a timed freeze
 
@@ -440,15 +418,9 @@ Warden socket and service after those releases. The package installer
 checks the prior table without changing it and refuses replacement if
 the table still contains objects or its state cannot be verified.
 
-The TUI approval path remains planned. The TUI would send
-   `RequestApproval{proposal_id}` to the escalator; harw starts no
-   `pkexec` and no dialog. The escalator calls polkit
-   `CheckAuthorization` with details taken from its own proposal (action,
-   cgroup, rule, short hash, digest) and the desktop's graphical polkit
-   agent renders them. A different `proposal_id` shows a different
-   dialog, so harw cannot misrepresent what is approved. This path has no
-   free-text input, so the hold is "until lifted"; set a hold duration via
-   path A. **Planned (PL-100 Phase 3.3).**
+The TUI can display evidence and authorized Inbox actions. A decision about
+triage never enters the independent approval process. Use the separate
+helper and administrator challenge below for any supported action.
 
 For a policy with `allow_early_thaw = true`, the same enrolled requester
 can run the helper with the original Freeze spool ID and `--thaw`. It
@@ -460,30 +432,25 @@ available. An unresolved receipt means the effect is uncertain. Check
 the existing receipt and the cgroup state before considering any new
 request. The packaged helper accepts the spool ID and optional `--thaw`.
 
-The Escalator publishes bounded outcome history through
+The Escalator publishes bounded outcome history in
 `/run/harw-escalator/audit/outcomes.json` for `harw-dod-readers`.
-Authenticated DoD readers can view that history under **Decisions** on
-Android. Each row describes a recorded outcome at a point in time.
-A missing or stale report cannot establish the present containment state.
+The active journal owner checks exact Warden receipts between approvals
+and refreshes the projection while idle. Consult [the readback guide](dod-observations.md)
+for independent expiry and unknown fields. Android **Decisions** shows
+recorded history. The installed helper has no network isolation, lift or
+kill requester. The shipped Warden unit also lacks `CAP_NET_ADMIN`.
 
-TUI-originated approval and the generic proposal interface remain planned.
-The independent Escalator has no kill or network isolation action.
-See [opt-in setup and exercise](#opt-in-escalator-setup-and-exercise).
-
-### Planned components at a glance
+### Component availability
 
 | Component | State |
 |---|---|
-| `[dod.triage]`, `/dod model` | planned (PL-100 Phase 1.9) |
-| `DodWatch`, dispatch, `[dod.watch]`, `harw-dod-watch` user unit | planned (PL-100 Phase 2.1-2.2) |
-| Verdict store, `harw dod verdicts` | planned (PL-100 Phase 2.3-2.4) |
-| Independent `harw-escalator` socket service and exact timed Freeze proposals | packaged opt-in Linux path |
-| Root-owned `warden.toml`, Warden deny list, kill and isolation | source-implemented; real VM and kernel acceptance remain open |
-| Independent `harw-dod-approve` and Freeze/early-Thaw Polkit actions | packaged opt-in Linux path |
-| TUI `RequestApproval` and `[dod.approve]` | planned (PL-100 Phase 3.3) |
-| `harw dod proposals`, `harw dod frozen` | planned (PL-100 Phase 3.3) |
-| `security-hunter`, `/dod tune` | planned (PL-100 Phase 4) |
-| `harw dod warden enable/disable/status`, `/dod status`, `/dod view` | implemented |
+| `[dod.triage]`, `harw dod model`, dispatch and `[dod.watch]` | Local gateway path with explicit owner and model selection |
+| `harw dod verdicts` | Read-only access to retained verdicts |
+| Independent Escalator, `harw-dod-approve` and Polkit | Opt-in timed Freeze and separately enabled early Thaw |
+| `warden.toml`, Warden deny rules and network backend | Implemented in source. Installed kernel acceptance remains open |
+| `harw dod status`, `sensors`, `warden status` and `inbox` | Read-only views. Inbox uses the local gateway and separate grants |
+| `harw dod assistant` | Optional owner-scoped observation and isolated analysis on supported builds |
+| TUI approval, generic proposals, `harw dod frozen` and `/dod tune` | Outside the installed approval path |
 
 ### Observe harw jobs (PL-97 E3)
 
@@ -943,12 +910,16 @@ either unit. To opt into enforcement explicitly:
 sudo harw dod warden enable   # or: sudo make -C harw-dod enable-warden
 ```
 
-This creates `/etc/harw-dod/warden.enable`, reloads systemd, and enables
-the socket. Harw's own `[dod]` config (see
-[above](#how-it-integrates-with-harw)) authorizes nothing: it is advisory.
-The Warden reads its own root-owned `/etc/harw-dod/warden.toml` and checks
-the signing key and kernel-authenticated peer. The observation target
-does not start the independent Escalator.
+This creates `/etc/harw-dod/warden.enable`, reloads systemd, starts the
+static socket and checks whether it is active. The marker alone does not
+start it at boot. If the start fails, check `harw dod warden status` and
+the system journal. The marker can still be present.
+
+Activation means the endpoint is armed. It cannot prove the Warden loaded
+a given policy, applied a hold or released a target. Consult the exact
+receipt and current independent observations. A stopped service may leave
+an earlier effect in place. The observation target does not start the
+independent Escalator.
 
 ### Opt-in Escalator setup and exercise
 
@@ -1002,31 +973,56 @@ Escalator, and the Warden out of one another's cgroups.
    Sentinel state directory at the standard `/var/lib/harw-dod`.
    Its separate private spool remains mode `0700`.
 
-4. With the VM's observation target configured, opt in to both sockets.
-   The unit files are shipped without an enable target.
+4. **Create the scope before starting the probes.** On a clean disposable
+   guest, choose a dedicated unprivileged test user with no access to the
+   approval sockets or protected data. The example uses `pr180work`.
+   Use an executable guest `/tmp`. The transient unit waits inside its
+   final cgroup until the observer creates a one-way marker. Keep a second
+   independent comparison workload outside that cgroup for a full exercise.
+
+   ```sh
+   fixture_dir=$(sudo mktemp -d /tmp/harw-dod-fixture.XXXXXX)
+   sudo install -m 0755 /usr/bin/sleep "$fixture_dir/hold"
+   sudo chmod 0755 "$fixture_dir"
+   sudo systemd-run --unit=harw-dod-fixture --slice=harwfixture.slice \
+     --property=User=pr180work --property=NoNewPrivileges=yes \
+     --property=RuntimeMaxSec=600 --expand-environment=no \
+     /bin/sh -eu -c 'while [ ! -e "$1/go" ]; do /usr/bin/sleep 1; done
+     exec "$1/hold" 300' fixture "$fixture_dir"
+   systemctl show -p ControlGroup --value harw-dod-fixture.service
+   ```
+
+   Compare the exact systemd cgroup and its inode to the configured scope.
+   A mismatch means stop this exercise without arming either socket.
+
+5. Start the scoped observation services and check Sentinel and probe health
+   before enabling the independent endpoints.
 
    ```sh
    sudo systemctl daemon-reload
-   sudo systemctl restart harw-sentinel.service
+   sudo systemctl start harw-dod.target
+   sudo systemctl is-active harw-sentinel.service harw-probe-bpf.service
+   sudo cat /var/lib/harw-dod/export/health.json
+   ```
+
+   Continue only after verifying the selected scope and live exec telemetry.
+   The two sockets have no install target. Start each explicitly and check
+   the actual activation state. The final marker triggers a benign re-exec
+   in the same cgroup for the `exec-writable-path` rule.
+
+   ```sh
    sudo install -o root -g root -m 0644 /dev/null /etc/harw-dod/warden.enable
    sudo systemctl start harw-warden.socket
    sudo install -o root -g root -m 0644 /dev/null /etc/harw-dod/escalator.enable
    sudo systemctl start harw-escalator.socket
-   ```
-
-5. In this VM only, launch a copy of the system `sleep` binary from its
-   own temporary directory. This exercises the `exec-writable-path`
-   rule through the real exec probe. It requires an executable
-   `/tmp` in the fixture VM.
-
-   ```sh
-   fixture_dir=$(mktemp -d /tmp/harw-dod-fixture.XXXXXX)
-   install -m 0755 "$(command -v sleep)" "$fixture_dir/hold"
-   sudo systemd-run --unit=harw-dod-fixture --slice=harwfixture.slice \
-     --property="User=$(id -un)" "$fixture_dir/hold" 300
-   systemctl show -p ControlGroup --value harw-dod-fixture.service
+   sudo systemctl is-active harw-warden.socket harw-escalator.socket
+   sudo install -o root -g root -m 0644 /dev/null "$fixture_dir/go"
    sudo journalctl -u harw-sentinel.service -b -g 'Escalator evidence receipt committed'
    ```
+
+   A sleeping process checks journal and freezer integration only. Use a
+   synthetic heartbeat target and a separate control for independent
+   progress measurements in [AC-18](../planning/pr180-persistent-uia/vm-walkthrough.md).
 
    Match the Sentinel journal's `finding_id`, `record_digest` and
    `spool_id` to the fixture's fresh finding. If no qualifying receipt
@@ -1052,28 +1048,55 @@ Escalator, and the Warden out of one another's cgroups.
    `harw-dod-approve <spool-id> --thaw` from the same approver login
    using the original Freeze ID and complete the new authorization.
 
-To withdraw approval access, first remove the Escalator marker and then
-stop its socket and service:
+### Withdrawing approval and stopping Warden
+
+Remove the Escalator marker first. Then stop its socket and service.
 
 ```sh
 sudo rm -f /etc/harw-dod/escalator.enable
 sudo systemctl stop harw-escalator.socket harw-escalator.service
 ```
 
-Removing the marker withdraws new and pending approvals. An already
-dispatched action can still have taken effect. Keep Warden running until
-all holds have settled and the fixture is confirmed unfrozen. After the
-VM exercise, stop the fixture and remove the temporary copy. Remove the
-Sentinel drop-in and restart Sentinel if the dedicated spool is no
-longer needed. Keep the journals and audit for reconciliation. Only
-disable Warden separately when there are no remaining holds to manage.
+This withdraws new and pending approvals. An already dispatched request
+can still have taken effect. Keep Warden available until every hold has
+settled and each affected workload is independently confirmed unfrozen.
+Check network state and other controls separately. Never use job resume
+or a direct freezer write to clear a Warden hold.
 
-## Current status and limitations (honest)
+`sudo harw dod warden disable` stops both static units and removes the
+opt-in file only after the stop succeeds. `sudo harw dod disable` stops
+observation and any installed independent units while preserving the
+Warden marker. Both paths check for the approval marker and socket first.
+They take an exclusive, nonblocking lock on the private Warden state
+directory and hold it through the service stop. A running request or
+reconciliation, outstanding hold, replacement, containment record,
+protective marker or unreadable state prevents withdrawal. A package
+without Warden state, opt-in or sockets can still stop observation.
 
-- **Observation is the default.** The independent Escalator and Warden
-  path described above requires explicit Linux provisioning and activation.
-  The planned `[dod.triage]`, `[dod.watch]` and `[dod.approve]` config
-  tables and TUI approval entrypoint are separate from that path.
+On installations with the private state directory, `harw dod warden enable`
+and `make -C harw-dod enable-warden` hold a shared lock while arming and
+checking the socket. Concurrent withdrawal prevents activation until the
+maintenance operation ends. Existing holds do not prevent normal Warden
+activation for independent recovery. Activation leaves every hold in place.
+If the stop succeeds but guard removal fails, verify the flag and socket
+again before treating activation as withdrawn.
+
+Use a matching Warden and maintenance client. Earlier binaries cannot
+participate in the new lock. Confirm earlier versions are inactive and
+all prior effects settled before upgrading. The package maintenance scripts
+also require `/usr/bin/python3` for the bounded state check. Direct systemd
+commands bypass these checks. A refusal never releases a target. Keep the
+original ledger for independent review and wait for normal timer recovery.
+
+After the VM exercise, stop only the synthetic fixtures. Remove the
+temporary copy and the test Sentinel drop-in after the relevant IDs,
+effects and recovery have been recorded. Restore the disposable snapshot.
+
+## Current status and limitations
+
+- **Observation is the default.** The Escalator and Warden require
+  separate Linux provisioning. Watch and triage settings affect the
+  local advisory path. The TUI preference grants no enforcement authority.
 - **Binary integration boundary.** Both observation units pass the
   configuration explicitly: `harw-sentinel --config
   /etc/harw-dod/config.toml --home /var/lib/harw-dod --socket
@@ -1139,22 +1162,16 @@ access is set per socket unit (mode `0660` plus a client group such as
 sudo make dod-uninstall   # from the repo root, or: sudo make -C harw-dod uninstall
 ```
 
-Removes only the files listed in `harw-dod/packaging/manifest` (binaries, eBPF
-objects, systemd units, sysusers/tmpfiles config snippets, and the
-`config.toml.example`). It deliberately leaves `/etc/harw-dod/config.toml`,
-state, logs, runtime data, and the system accounts in place, so an upgrade or a rollback never silently discards
-operator evidence or configuration. Remove those by hand if you want a
-full teardown:
+Before uninstalling, follow [the withdrawal procedure](#withdrawing-approval-and-stopping-warden).
+The host installer checks Warden state before stopping units and removing
+manifest-owned files. An active or uncertain state requires independent
+review. A staging operation under `DESTDIR` never controls host services.
 
-```sh
-sudo systemctl disable --now harw-dod.target harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service
-# only if you added it (see "Letting harw-security-hub read the findings"):
-sudo rm -f /etc/systemd/system/harw-security-hub.service.d/dod-readers.conf && sudo systemctl daemon-reload
-sudo rm -rf /etc/harw-dod /var/lib/harw-dod /var/log/harw-dod
-sudo rm -f /run/harw/sentinel.sock /run/harw/warden.sock
-for u in harw-sentinel harw-probe-fs harw-probe-bpf harw-warden; do sudo userdel "$u"; done
-sudo groupdel harw-dod-config; sudo groupdel harw-ipc; sudo groupdel harw-warden-clients; sudo groupdel harw-dod-readers
-```
+The installer preserves configuration, journals, runtime evidence and
+service accounts. Retain the protected records for reconciliation and
+follow the host's data-retention policy for any later cleanup. Check
+separately for independently configured readers, gateway grants and
+service drop-ins.
 
 ## Troubleshooting
 

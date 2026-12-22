@@ -151,12 +151,23 @@ impl<'a> DodAssignmentOverview<'a> {
     /// challenge, permission or cursor is shared between these visits.
     ///
     /// # Errors
-    /// Returns an error on duplicate or excessive sources.
+    /// Returns an error on duplicate or excessive sources. Multi-host
+    /// correlation requires assignment-only summaries from the same
+    /// currently authenticated issuer via [`super::DodOverviewSource`].
     pub fn from_sources(visits: impl IntoIterator<Item = &'a DodSnapshot>) -> Result<Self, DodError> {
         let mut selected = Vec::new();
+        let mut checked: Vec<&DodSnapshot> = Vec::new();
         let mut sources = std::collections::BTreeSet::new();
         for (index, snapshot) in visits.into_iter().enumerate() {
             if index >= 8 { return Err(DodError::Invalid); }
+            if snapshot.inbox.as_ref().is_some_and(|page| page.questions.iter().any(|q| q.recipient.is_some()))
+                || snapshot.overview.as_ref().is_some_and(|proof| !proof.live(snapshot))
+                || checked.iter().any(|prior| !prior.overview.as_ref().zip(snapshot.overview.as_ref())
+                    .is_some_and(|(a,b)| a.distinct_sibling(b)))
+            {
+                return Err(DodError::Denied);
+            }
+            checked.push(snapshot);
             if let Some(first) = snapshot.current_assignments().next() {
                 if !sources.insert(&first.source) { return Err(DodError::Invalid); }
                 selected.push(snapshot);
@@ -190,6 +201,7 @@ pub struct DodSnapshot {
     pub assignments: Vec<AssignedIncident>,
     /// Whether this exact Owner connection negotiated the optional projection.
     pub assignments_supported: bool,
+    pub(super) overview: Option<super::overview::Evidence>,
     pub(super) assignment_start: Instant,
     pub(super) retirement: harw_session_remote::ConnectCancellation,
     /// Exact authenticated source and client visit of this read.
@@ -247,13 +259,22 @@ pub struct DodSnapshot {
 }
 
 impl DodSnapshot {
+    /// Outer monotonic deadline for this read, including a uniform empty
+    /// assignment result. For individual incidents use current_assignments()
+    /// because sensor evidence and grants can expire earlier.
+    #[must_use]
+    pub fn assignment_observation_deadline(&self) -> Option<Instant> {
+        let until = self.assignment_start.checked_add(super::MAX_VIEW_AGE)?;
+        (self.assignments_supported && !self.visit_retired() && Instant::now() < until
+            && self.overview.as_ref().is_none_or(|proof| proof.live(self))).then_some(until)
+    }
+
     /// Suppress retired visits, stale observations and expired grants even
     /// after a client wall-clock rollback. Includes the RPC in the age bound.
     pub fn current_assignments(&self) -> impl Iterator<Item = &AssignedIncident> {
         self.assignments.iter().filter(|row| {
             let age = self.assignment_start.elapsed();
-            self.assignments_supported && self.current_health_stale() == Some(false)
-                && !self.retirement.is_cancelled() && age < super::MAX_VIEW_AGE
+            self.assignment_observation_deadline().is_some() && self.current_health_stale() == Some(false)
                 && row.expires_unix > self.as_of_unix
                 && age.as_secs() < row.expires_unix.abs_diff(self.as_of_unix)
         })
@@ -281,10 +302,13 @@ impl DodSnapshot {
     ) -> Self {
         let verified_source = view.source == wire::ExportSource::System;
         let defense_audit_state = view.defense_audit_state(super::MAX_VIEW_AGE);
+        let started = Instant::now();
+        let retirement = harw_session_remote::ConnectCancellation::new();
         let inbox = view.inbox.map(|inbox| {
             let current = inbox.source_current && !inbox.question_gap;
             let recipient = caller
-                .filter(|_| verified_source && view.health_stale == Some(false) && current)
+                .filter(|_| verified_source && view.installed && view.health == wire::ReadState::Readable
+                    && view.health_stale == Some(false) && current)
                 .and_then(|caller| {
                     if paged {
                         inbox.answer_scope
@@ -294,6 +318,7 @@ impl DodSnapshot {
                 });
             DodInbox {
                 current,
+                as_of_unix: inbox.as_of_unix,
                 coverage_gap: inbox.coverage_gap,
                 pending_total: inbox.pending_total,
                 answered: inbox
@@ -310,7 +335,11 @@ impl DodSnapshot {
                     .into_iter()
                     .map(|row| DodQuestion {
                         visit: visit.clone(),
-                        received: Instant::now(),
+                        received: started,
+                        lifetime: super::question_lifetime(
+                            view.as_of_unix, inbox.as_of_unix, view.health_written_unix, row.expires_unix,
+                        ),
+                        retirement: retirement.clone(),
                         recipient: recipient
                             .clone()
                             .filter(|_| row.expires_unix > inbox.as_of_unix.max(view.as_of_unix)),
@@ -323,8 +352,9 @@ impl DodSnapshot {
         Self {
             assignments: view.assignments,
             assignments_supported: false,
-            assignment_start: Instant::now(),
-            retirement: harw_session_remote::ConnectCancellation::new(),
+            overview: None,
+            assignment_start: started,
+            retirement,
             source: visit.clone(),
             as_of_unix: view.as_of_unix,
             verified_source,
@@ -436,6 +466,7 @@ pub struct DodPageCursor {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DodInbox {
+    pub(super) as_of_unix: i64,
     /// Whether this is a current question page.
     pub current: bool,
     /// Whether the durable history reports a coverage gap.
@@ -455,6 +486,8 @@ pub struct DodInbox {
 pub struct DodQuestion {
     pub(super) visit: DodSourceIdentity,
     pub(super) received: Instant,
+    pub(super) lifetime: std::time::Duration,
+    pub(super) retirement: harw_session_remote::ConnectCancellation,
     pub(super) recipient: Option<String>,
     pub(super) after: Option<wire::DodQuestionCursor>,
     pub(super) row: wire::QuestionRow,
@@ -504,7 +537,7 @@ impl DodQuestion {
     /// Whether the observed page included answer authority.
     #[must_use]
     pub fn answer_available(&self) -> bool {
-        self.recipient.is_some()
+        self.recipient.is_some() && self.received.elapsed() < self.lifetime && !self.retirement.is_cancelled()
     }
 }
 
@@ -512,6 +545,7 @@ impl DodQuestion {
 pub struct DodAnswerIntent {
     pub(super) visit: DodSourceIdentity,
     pub(super) received: Instant,
+    pub(super) lifetime: std::time::Duration,
     pub(super) page: Option<wire::DodQuestionCursor>,
     pub(super) recovery: DodRecovery,
 }

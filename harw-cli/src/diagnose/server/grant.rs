@@ -38,6 +38,8 @@ pub(super) struct Grant {
     pub runtime_epoch: u64,
     pub revision: u64,
     pub capture: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context: bool,
     pub duration: u16,
     issued_ms: u64,
 }
@@ -116,6 +118,9 @@ impl Grant {
             || grant.tenant != member.tenant
             || grant.user != member.user_id
             || grant.revision == 0
+            || grant.context
+                && (grant.capture
+                    || !harw_protocol::endpoint::context::valid_session(grant.session.as_str()))
             || grant.remaining().is_none()
         {
             return None;
@@ -173,7 +178,11 @@ pub(crate) async fn allow(
     session: String,
     seconds: u16,
     capture: bool,
+    context: bool,
 ) -> Result<(), String> {
+    if context && (capture || !harw_protocol::endpoint::context::valid_session(&session)) {
+        return Err(DISABLED.into());
+    }
     let device = DeviceId::try_from_str(device).map_err(|_| DISABLED)?;
     let session = SessionId::try_from_str(session).map_err(|_| DISABLED)?;
     let remote = remote_state_dir_for_profile(home, profile)?;
@@ -212,7 +221,9 @@ pub(crate) async fn allow(
     if !(1..=MAX_LEASE_SECS).contains(&seconds) || !viewer(&member).valid() {
         return Err(DISABLED.into());
     }
-    let scope = if capture {
+    let scope = if context {
+        "Nur Kontextzähler, Auslassungen und pseudonyme Modell-, Werkzeug- und Skill-IDs"
+    } else if capture {
         "Sitzungsstatus, Anbindung und zeitlich begrenzte Fortschrittserfassung"
     } else {
         "Sitzungsstatus und Anbindung ohne Fortschrittserfassung"
@@ -237,6 +248,7 @@ pub(crate) async fn allow(
             session: session.clone(),
             runtime_epoch,
             capture,
+            context,
             duration: seconds,
             revision: random_id()?,
             issued_ms: now().ok_or(DISABLED)?,
@@ -294,6 +306,7 @@ mod tests {
             revision: 9,
             session: SessionId::new(),
             capture: false,
+            context: false,
             duration: 60,
             issued_ms: now().ok_or("time")?,
         };

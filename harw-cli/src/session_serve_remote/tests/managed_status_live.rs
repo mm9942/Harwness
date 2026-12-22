@@ -3,6 +3,7 @@
 //! the client's recovery proof and confirmation use the real Owner publisher.
 
 use super::*;
+mod publisher_cutover;
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
@@ -390,6 +391,7 @@ fn fingerprint(node: &TestNode) -> TestResult<[u8; 32]> {
 struct OwnerTasks {
     ingress: Option<RemoteIngress>,
     publisher: Option<OnionSupervisor>,
+    candidate: Option<harw_onion::OnionCandidatePublisher>,
     receipts: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -399,6 +401,10 @@ impl OwnerTasks {
             writer.abort();
             let _ = writer.await;
         }
+        let successor = match self.candidate {
+            Some(mut candidate) => candidate.stop_and_confirm().await,
+            None => Ok(()),
+        };
         let stopped = match self.publisher {
             Some(mut publisher) => publisher.stop_and_confirm().await,
             None => Ok(()),
@@ -407,13 +413,20 @@ impl OwnerTasks {
             ingress.shutdown().await;
         }
         stopped.map_err(|_| "managed Owner publisher shutdown unconfirmed")?;
+        successor.map_err(|_| "successor publisher shutdown unconfirmed")?;
         outcome
     }
 }
 
 pub(super) async fn exercise(root: &Path) -> TestResult {
     let mut tasks = OwnerTasks::default();
-    let outcome = Box::pin(run_fixture(root, &mut tasks)).await;
+    let outcome = Box::pin(run_fixture(root, &mut tasks, false)).await;
+    tasks.finish(outcome).await
+}
+
+pub(super) async fn exercise_process(root: &Path) -> TestResult {
+    let mut tasks = OwnerTasks::default();
+    let outcome = Box::pin(run_fixture(root, &mut tasks, true)).await;
     tasks.finish(outcome).await
 }
 
@@ -451,8 +464,8 @@ where
     result
 }
 
-async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
-    let onion = FixtureOnion::provision(root)?;
+async fn run_fixture(root: &Path, tasks: &mut OwnerTasks, external: bool) -> TestResult {
+    let onion = FixtureOnion::with_external_hub(root, external)?;
     let owner = wrapped_node("managed-fixture-owner", 1)?;
     let phone = wrapped_node("managed-fixture-phone", 2)?;
     let hub = wrapped_node("managed-fixture-hub", 3)?;
@@ -608,7 +621,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             committed: 0,
         },
     };
-    let (_routes, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
+    let (routes, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
         scope.clone(),
         genesis.clone(),
         CommittedRoutes {
@@ -617,14 +630,19 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             candidate: None,
             draining: None,
             handover: None,
-            completed: Arc::from([completed]),
+            completed: Arc::from([completed.clone()]),
         },
     )?;
     // Use the ordinary publisher limits. The phone's recovery, control,
     // Chat and status channels and the Hub's two proof paths use independent
     // Tor isolation scopes. Closed streams can still leave idle circuits
     // charged when the Hub restarts and proves the successor again.
-    let owner_config = onion.owner_config.clone();
+    let mut owner_config = onion.owner_config.clone();
+    if external {
+        // Two concurrent publications must fit the one process-wide budget.
+        owner_config.limits.max_circuits = 32;
+        owner_config.limits.max_streams = 32;
+    }
     private_dir(&owner_config.state_dir)?;
     private_dir(&owner_config.cache_dir)?;
     let spec = OnionServiceSpec {
@@ -634,13 +652,14 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         config: owner_config,
     };
     let inventory = OnionServiceManager::new(
-        OnionAggregateLimits {
+        if external { OnionAggregateLimits { circuits: 64, streams: 64 } } else { OnionAggregateLimits {
             circuits: spec.config.limits.max_circuits,
             streams: spec.config.limits.max_streams,
-        },
+        } },
         [spec.clone()],
     )?;
     let intake = ingress.intake();
+    let successor_gate = gate.clone();
     let progress = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&progress);
     let published = inventory.start(
@@ -656,7 +675,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         },
     )?;
     let published = tasks.publisher.insert(published);
-    let _publication = published.wait_published(BUILD).await.ok_or_else(|| {
+    let publication = published.wait_published(BUILD).await.ok_or_else(|| {
         // Never render the publication, locator, or free-form Tor messages.
         let phase = match &*published.status().borrow() {
             OnionPublisherStatus::Starting => "starting",
@@ -750,7 +769,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         .map_err(|error| format!("managed Chat channel failed ({error})"))?;
     let phone_port = RemotePort::from_rollover_session(Arc::clone(&chat), Arc::clone(&client));
     let session = phone_port.create(CreateParams::default()).await?.session_id;
-    let (_, attachment) = phone_port
+    let (attach, attachment) = phone_port
         .attach(AttachParams {
             session_id: session.clone(),
             from: None,
@@ -793,6 +812,22 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         .pending_owner_reporter
         .as_ref()
         .ok_or("managed Owner reporter was not composed")?;
+    if external {
+        let run = publisher_cutover::Run {
+            root, onion: &onion, observer: &observer, scope: &scope, prior: &completed,
+            owner: &owner.identity, phone: &phone.identity, process: &process.identity,
+            prior_checkpoint: &checkpoint, signed: &signed, history: &history, remote: &remote,
+            observer_key: &observer_authority, client_key: &client_authority, anchor, routes,
+            gate: successor_gate, inventory: &inventory, publication, publisher: &mut tasks.publisher,
+            candidate: &mut tasks.candidate, intake: ingress.intake(), client, profile: &profile,
+            cancel: &cancel, session: &session, reporter: reporter.fixture_client(),
+            placement: &placement, first: &attach, original: &phone_port, genesis: genesis.to_string(),
+        };
+        let result = Box::pin(run.exercise()).await;
+        drop(attachment);
+        return result;
+    }
+    let local_proof = onion.local_proof()?;
     let pin = || {
         DestinationProcessKeyPin::new(
             owner.id.as_str(),
@@ -841,7 +876,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         let proof = Arc::new(ObservedExchange {
             pinned: PinnedOwnerPlacementProofExchange::new_onion(
                 hub.local.clone(),
-                Arc::clone(&onion.proof),
+                Arc::clone(local_proof),
             ),
             attempts: AtomicUsize::new(0),
             opened: AtomicUsize::new(0),
@@ -875,7 +910,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             config: observers(provision),
             hub_locator: &onion.hub_locator,
             hub: &hub.local,
-            tor: &onion.proof,
+            tor: local_proof,
             node: owner.identity.clone(),
             process_pin: &process_pin,
         }

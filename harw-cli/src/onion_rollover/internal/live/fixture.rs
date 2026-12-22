@@ -1,7 +1,8 @@
+use crate::onion_rollover::operator::exercise::Control;
 use std::fs::DirBuilder;
 use std::num::NonZeroU64;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use harw_fsutil::{AtomicWriteOptions, write_atomic};
@@ -107,7 +108,8 @@ pub(super) fn spec(
 
 pub(super) struct Deployment {
     pub(super) genesis: OnionServiceSpec,
-    pub(super) next: OnionLocator,
+    next: OnceLock<OnionLocator>,
+    pub(super) operator: Option<Control>,
     pub(super) intake: InternalProbeIntake,
     pub(super) server: NodeIdentity,
     pub(super) peer: LocalNode,
@@ -124,7 +126,21 @@ pub(super) struct Deployment {
 }
 
 impl Deployment {
+    pub(super) fn next(&self) -> TestResult<&OnionLocator> {
+        self.next
+            .get()
+            .ok_or_else(|| "successor not yet staged".into())
+    }
+
     pub(super) fn provision(root: &Path, gateway: &NodeIdentity) -> TestResult<Self> {
+        Self::configure(root, gateway, false)
+    }
+
+    pub(super) fn configure(
+        root: &Path,
+        gateway: &NodeIdentity,
+        supervised: bool,
+    ) -> TestResult<Self> {
         let (server, hub) = identity("internal-owner")?;
         let (agent, agent_key) = identity("internal-peer")?;
         let signer = AuthHubNodeSigner::for_service(agent_key, &agent.node_id)?
@@ -149,11 +165,10 @@ impl Deployment {
             .expected_locator
             .clone()
             .ok_or("missing genesis")?;
-        let storage = spec(root, "agent-next", service, OnionPlane::Internal, 2, 12)?.config;
-        let next = storage
-            .expected_locator
-            .clone()
-            .ok_or("missing successor")?;
+        let next = OnceLock::new();
+        let operator = supervised
+            .then(|| Control::new(root, "internal", service, DRAIN_MS))
+            .transpose()?;
         let node = peer.node_id().clone();
         let fingerprint = node_key_fingerprint(&peer.identity.public_key).ok_or("peer pin")?;
         let intake = InternalProbeIntake::new(
@@ -197,17 +212,27 @@ impl Deployment {
         )?;
         drop(key);
         let config = settings.join("rollover.json");
-        let document = json!({
+        let mut document = json!({
             "version": VERSION, "scope": scope, "provision": true,
             "authority_public_key_hex": data_encoding::HEXLOWER.encode(&authority),
             "authority_directory": custody, "journal_directory": journal,
             "exchange_directory": exchange, "offer_lifetime_ms": 1_800_000,
-            "candidate": {
-                "locator": next.to_string(), "state": storage.state_dir, "cache": storage.cache_dir,
-                "nickname": storage.nickname,
-            },
-            "commit": {"candidate_generation": 2, "drain_ms": DRAIN_MS},
         });
+        if let Some(control) = &operator {
+            document["operator"] = json!(control.plan);
+        } else {
+            let storage = spec(root, "agent-next", service, OnionPlane::Internal, 2, 12)?.config;
+            let locator = storage
+                .expected_locator
+                .clone()
+                .ok_or("missing successor")?;
+            document["candidate"] = json!({
+                "locator": locator.to_string(), "state": storage.state_dir, "cache": storage.cache_dir,
+                "nickname": storage.nickname,
+            });
+            document["commit"] = json!({"candidate_generation": 2, "drain_ms": DRAIN_MS});
+            next.set(locator).map_err(|_| "duplicate generation")?;
+        }
         write_atomic(
             &config,
             &serde_json::to_vec(&document)?,
@@ -244,6 +269,7 @@ impl Deployment {
         let installed = Self {
             genesis,
             next,
+            operator,
             intake,
             server,
             peer,
@@ -351,7 +377,14 @@ impl Deployment {
         let checkpoint = state.offer.offer.staged_checkpoint(self.anchor)?;
         assert_eq!(&staged.checkpoint().retained_bytes()[32..], &checkpoint);
         assert_eq!(state.offer.offer.candidate.generation, 2);
-        assert!(state.offer.offer.candidate.locator == self.next.to_string());
+        // Only the recipient's independently authenticated offer can
+        // supply a dynamically generated operator candidate.
+        if self.operator.is_some() {
+            self.next
+                .set(state.offer.offer.candidate.locator.parse()?)
+                .map_err(|_| "duplicate supervised generation")?;
+        }
+        assert!(state.offer.offer.candidate.locator == self.next()?.to_string());
         assert!(self.recipient().is_err());
         drop(recipient);
         assert!(self.recipient()?.current()?.checkpoint() == staged.checkpoint());
@@ -384,7 +417,7 @@ impl Deployment {
         let id = ack.decision_digest;
         let committed = self.recipient()?.current()?;
         assert!(committed.active_record() == id);
-        assert!(committed.active().locator() == &self.next);
+        assert!(committed.active().locator() == self.next()?);
         assert!(!committed.is_recovering() && committed.pending().is_none());
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.config)?)?;
         config["provision"] = false.into();
@@ -397,7 +430,7 @@ impl Deployment {
         let (trial, spec) = self.controller()?;
         assert!(!trial.has_candidate());
         assert_eq!(spec.locator_generation.get(), 2);
-        assert!(spec.config.expected_locator.as_ref() == Some(&self.next));
+        assert!(spec.config.expected_locator.as_ref() == Some(self.next()?));
         assert!(trial.journal.read_confirmation(ack.commitment()?)?.as_ref() == Some(&ack));
         Ok(())
     }

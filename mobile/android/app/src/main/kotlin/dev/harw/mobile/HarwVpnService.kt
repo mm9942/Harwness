@@ -226,6 +226,8 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun prepareHub(key: String) {
+        val current = connection.state.value
+        if (current.hasConnection && !readManualDisconnect(this)) requestedVisit = current.profileVisit()
         handoff?.cancel()
         handoff = jobs.launch {
             if (!connection.state.value.stopping) connection.disconnect()
@@ -377,7 +379,14 @@ internal class HarwVpnService : VpnService() {
                 2 -> if (!stoppingWorker) {
                     workerReadyAt = SystemClock.elapsedRealtime()
                     publish(VpnPhase.TorReady)
-                    chatVisit?.let { connection.connect(expected = it) }
+                    val state = connection.state.value
+                    val requested = requestedVisit
+                    requestedVisit = null
+                    if (shouldStartVpnChat(
+                            chatVisit, state.profileVisit(), readManualDisconnect(this), readAutoConnect(this),
+                            requested, state.phase == uniffi.harw_mobile_ffi.ConnectionPhase.REVOKED,
+                        )
+                    ) chatVisit?.let { connection.connect(expected = it) }
                     HarwConnectionService.observeVpnHub(this)
                 }
                 5 -> if (!stoppingWorker) publish(VpnPhase.Retrying)
@@ -498,7 +507,25 @@ internal class HarwVpnService : VpnService() {
         private const val STOP = "dev.harw.mobile.VPN_STOP"
         private var hubOwner = 0L
         private var chatOwner: HarwVpnService? = null
+        private var requestedVisit: SessionProfileVisit? = null
         fun ownsHub(): Boolean = hubOwner != 0L
+
+        fun readyForChat(visit: SessionProfileVisit?): Boolean {
+            val owner = chatOwner ?: return false
+            return visit != null && owner.hubToken == hubOwner && owner.chatVisit == visit &&
+                !owner.destroyed && !owner.stoppingWorker && owner.worker != 0L &&
+                phase.value == VpnPhase.TorReady
+        }
+
+        /** Only a visible connection request can restart a previously
+         * authorized VPN. A sticky service restoration just waits for the gate. */
+        fun requestChat(activity: android.app.Activity, expected: SessionProfileVisit) {
+            if (readyForChat(expected) || readManualDisconnect(activity)) return
+            if (runCatching { VpnService.prepare(activity) == null }.getOrDefault(false)) {
+                requestedVisit = expected
+                if (!ownsHub() && runCatching { refresh(activity) }.isFailure) requestedVisit = null
+            }
+        }
 
         fun needsChatRoute(visit: SessionProfileVisit?): Boolean =
             ownsHub() && (visit == null || chatOwner?.chatVisit != visit)

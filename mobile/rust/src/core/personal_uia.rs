@@ -53,13 +53,22 @@ pub struct MobilePersonalUiaChoice {
 
 #[cfg(feature = "onion")]
 mod discovery;
+mod document;
 #[cfg(feature = "onion")]
 mod history;
 #[cfg(feature = "onion")]
 mod persona_revision;
+mod reviews;
 mod settings;
 mod management;
 mod setup;
+pub use reviews::{
+    MobileLearningProposal, MobileLearningScope, MobileLearningValue, MobileMemoryAccess,
+    MobileMemoryRight, MobileMemoryRow, MobileMemorySource, MobileOutreachChange,
+    MobileOutreachContact, MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage,
+    MobilePersonalUiaOwnerResult, MobilePersonalUiaOwnerReview, MobilePlanningItem,
+    MobilePlanningSummary, MobileReviewedSchedule, MobileScheduleChange,
+};
 mod workbench;
 pub use workbench::{
     MobilePersonalUiaNote, MobilePersonalUiaSchedule, MobilePersonalUiaScheduleKind,
@@ -115,6 +124,9 @@ pub struct MobilePersonalUiaMessage {
     /// Original commit instant from the authenticated history, if supported.
     #[uniffi(default = None)]
     pub recorded_at: Option<String>,
+    /// Random local selector, usable only while this complete item remains visible.
+    #[uniffi(default = None)]
+    pub note_selector: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -375,6 +387,10 @@ pub struct MobilePersonalUiaVisit {
     reader: Arc<PersonalUiaReader>,
     #[cfg(feature = "onion")]
     presentation: MobilePersonalUiaPresentation,
+    #[cfg(feature = "onion")]
+    verified_presentation: harw_protocol::uia::AssistantPresentationSnapshot,
+    #[cfg(feature = "onion")]
+    visible_notes: Mutex<Option<Arc<history::VisibleNotes>>>,
     #[cfg(feature = "onion")]
     config_revision: NonZeroU64,
     #[cfg(feature = "onion")]
@@ -800,6 +816,8 @@ impl MobileCore {
             .await?;
         Ok(Arc::new(MobilePersonalUiaVisit {
             reader,
+            verified_presentation: snapshot.clone(),
+            visible_notes: Mutex::default(),
             presentation: MobilePersonalUiaPresentation {
                 display_name: snapshot.display_name,
                 availability: snapshot.availability.into(),
@@ -1038,6 +1056,7 @@ impl MobilePersonalUiaVisit {
                 return Err(MobileError::Disconnected);
             }
             self.invalidate_inbox_page();
+            self.invalidate_note_page();
             // Do not change the message between preview validation and dispatch.
             let _slot = PersonalUiaLane::Conversation.acquire(&self.reader.shared)?;
             let mut history = self.history.lock().map_err(|_| unavailable())?;
@@ -1081,6 +1100,7 @@ impl MobilePersonalUiaVisit {
         {
             self.reader.stop.cancel();
             self.invalidate_inbox_page();
+            self.invalidate_note_page();
             if let Ok(mut cycle) = self.cycle.lock() {
                 cycle.retire();
             }

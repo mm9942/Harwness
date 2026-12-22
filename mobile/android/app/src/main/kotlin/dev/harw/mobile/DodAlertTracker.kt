@@ -24,11 +24,14 @@ internal data class DodAlertFrame(
     val verifiedEmpty: Boolean = false,
 )
 
-internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAlertFrame(
+internal fun dodAlertFrame(snapshot: MobileDodSnapshot, elapsedMillis: Long): DodAlertFrame = DodAlertFrame(
     installed = snapshot.installed,
     verified = snapshot.source == "system" && snapshot.findingsState == "readable",
-    healthy = snapshot.source == "system" && snapshot.health == "readable" &&
-        snapshot.healthStale == false && snapshot.sensors.isNotEmpty() &&
+    healthy = snapshot.currentHealth(elapsedMillis) && snapshot.sensors.isNotEmpty() &&
+        dodSensorInventory(
+            snapshot.source, snapshot.health, snapshot.healthStale, snapshot.sensorsTruncated,
+            snapshot.expectedSensors, snapshot.sensors,
+        )?.missing?.isEmpty() == true &&
         !snapshot.sensorsTruncated && snapshot.sensors.all { it.state == "bound" && it.readings != null && it.errors != null },
     head = snapshot.feedHead,
     hasUnpositionedHistory = snapshot.findings.any { it.instance == null || it.sequence == null },

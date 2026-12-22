@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_open">Comparer les nœuds DoD</string>
+    <string name="dod_multi_required">Utilisez un profil Onion géré. Chaque nœud sélectionné doit être inscrit séparément.</string>
+    <string name="dod_multi_rule">Lecture seule. Chaque nœud vérifie son autorisation pour le même propriétaire, émetteur et locataire. Pour répondre, ouvrez le profil d’origine séparément.</string>
+    <string name="dod_multi_choose">Choisissez jusqu’à %1$d profils Onion directs.</string>
+    <string name="dod_multi_assigned">Affectations uniquement</string>
+    <string name="dod_multi_assigned_hint">Demander uniquement les incidents attribués. Aucun état global ne sera sollicité.</string>
+    <string name="dod_multi_summary">Consulter la couverture des capteurs, le nombre de constats conservés, les questions ouvertes et les incidents attribués.</string>
+    <string name="dod_multi_limit">Limite de sélection atteinte.</string>
+    <string name="dod_multi_alias">Nœud, clé ou adresse Onion déjà choisis.</string>
+    <string name="dod_multi_read">Vérifier les nœuds choisis</string>
+    <string name="dod_multi_pin">Clé épinglée · SHA-256 · %1$s</string>
+    <string name="dod_multi_count">Résultats à jour · %1$d nœuds sur %2$d</string>
+    <string name="dod_multi_offline">Hors ligne ou inaccessible</string>
+    <string name="dod_multi_denied">Accès refusé ou révoqué</string>
+    <string name="dod_multi_busy">Occupé. Réessayez plus tard.</string>
+    <string name="dod_multi_expired">Données périmées ou expirées. Actualisez pour vérifier.</string>
+    <string name="dod_multi_no_assignment">Aucune affectation visible</string>
+    <string name="dod_multi_unverified">Impossible de vérifier la source ou l’accès.</string>
+    <string name="dod_multi_epoch">Époque du coordinateur · %1$s</string>
+    <string name="dod_multi_sensors_unknown">État des capteurs inconnu</string>
+    <string name="dod_multi_inventory_unknown">Capteurs attendus inconnus</string>
+    <string name="dod_multi_pending_unknown">Nombre de questions ouvertes inconnu</string>
+    <string name="dod_multi_pending">Questions ouvertes · %1$s</string>
+    <string name="dod_multi_rule_id">Règle · %1$s</string>
+    <string name="dod_multi_skipped">Certaines sources enregistrées n’ont pas pu être vérifiées et sont indisponibles.</string>
+    <string name="dod_multi_not_enrolled">Aucune inscription Onion gérée pour ce nœud</string>
+</resources>

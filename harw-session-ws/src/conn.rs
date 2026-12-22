@@ -43,7 +43,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::codec::{CloseReason, Inbound, decode, encode_response, error_response};
-use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello};
+use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello, wake};
 use crate::limits::WsLimits;
 use crate::response_guard::PrivateResponseGuard;
 
@@ -210,6 +210,12 @@ pub trait ConnectionAdmission: Send + Sync + 'static {
     fn isolated_domain(&self) -> Option<harw_protocol::channel::ClientChannel> {
         None
     }
+
+    /// True only for a dedicated DoD route authenticated by the listener.
+    /// Generic session ports and method allow-lists cannot establish this.
+    fn authenticated_dod(&self) -> bool {
+        false
+    }
 }
 
 /// Drive a connection with the admitted transport's method policy.
@@ -315,6 +321,15 @@ where
     let mut hello_done = false;
     let mut hello_pending: Option<PendingHello> = None;
     let domain = admission.as_ref().and_then(|authority| authority.isolated_domain());
+    let wake_available = cfg!(feature = "private-payload-logs")
+        && domain.is_none()
+        && admission.as_ref().is_some_and(|scope| scope.authenticated_dod())
+        && ports.dod_carrier.is_some()
+        && ports.tools.is_none()
+        && ports.gateway.is_none()
+        && ports.agent_tools.is_none()
+        && ports.assistant_presentation.is_none();
+    let mut wake_active = false;
     let mut negotiated = None;
     let mut granted = ClientCaps::NONE;
     let mut cloud_files = false;
@@ -360,10 +375,16 @@ where
                         {
                             break close(&mut ws, reason, &denial_tx).await;
                         }
-                        if domain.is_some() && !domain::valid_id(&request.id) {
+                        // Keep echoed IDs shorter than any bearer, including
+                        // on malformed, premature or wrong-channel requests.
+                        let wake_visit = wake_active || wake::handles(&request);
+                        if ((domain.is_some() || wake_visit) && !domain::valid_id(&request.id))
+                            || (wake_visit && request.id.len() >= harw_protocol::dod::WakeRequest::MIN_TOKEN_BYTES)
+                        {
                             break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                         }
-                        if !method_allowed(&request.method)
+                        if !wake::allowed(&request, wake_available, wake_active)
+                            || !method_allowed(&request.method)
                             || domain.is_some_and(|channel| {
                                 !channel.session_method_allowed(&request.method)
                                     || (hello_done && !negotiated.as_ref().is_some_and(|ack|
@@ -373,6 +394,11 @@ where
                         {
                             let error = error_response(request.id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel");
                             if let Err(end) = send(&mut ws, encode_response(&error), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
+                            continue;
+                        }
+                        if wake_active && !in_flight_ids.is_empty() {
+                            let busy = error_response(request.id, error_codes::BUSY, "DoD wake request pending");
+                            if let Err(end) = send(&mut ws, encode_response(&busy), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await { break end; }
                             continue;
                         }
                         let is_file_pull = request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
@@ -436,12 +462,20 @@ where
                 if pending_file_pull.as_ref() == Some(&finished.request_id) {
                     pending_file_pull = None;
                 }
+                let mut failed_wake_hello = false;
                 if hello_pending.as_ref().is_some_and(|pending| pending.id == finished.request_id)
                     && let Some(pending) = hello_pending.take()
                     && let Dispatched::Response(response) = &finished.dispatched
                 {
                     hello_done = response.error.is_none();
+                    failed_wake_hello = pending.wake && !hello_done;
                     if let Some(ack) = hello_ack(response) {
+                        if pending.wake || wake::requested(&ack.features) {
+                            if !pending.wake || !wake::negotiated(&ack) {
+                                break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
+                            }
+                            wake_active = true;
+                        }
                         if domain.is_some_and(|channel| {
                             !channel.domain_hello(ack.wire_minor, ack.granted, &ack.features)
                         }) {
@@ -455,7 +489,7 @@ where
                         if domain.is_some() {
                             negotiated = Some(ack);
                         }
-                    } else if hello_done && domain.is_some() {
+                    } else if hello_done && (domain.is_some() || pending.wake) {
                         break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                     }
                 }
@@ -498,6 +532,10 @@ where
                 };
                 if let Err(end) = result {
                     break end;
+                }
+                if failed_wake_hello {
+                    // A rejected registration handshake cannot retry as a read.
+                    break close(&mut ws, CloseReason::ProtocolError, &denial_tx).await;
                 }
             }
 
@@ -547,6 +585,7 @@ where
 struct PendingHello {
     id: String,
     background_results: bool,
+    wake: bool,
 }
 
 /// Only a decoded acknowledgement enables optional capabilities.
@@ -633,16 +672,22 @@ fn admit_request(
         *hello_pending = Some(PendingHello {
             id: id.clone(),
             background_results,
+            wake: wake::handles(&request),
         });
     }
     let ports = ports.clone();
     let done_tx = done_tx.clone();
     let denial_tx = denial_tx.clone();
     let admission = admission.cloned();
-    let budget = admission.as_ref()
-        .and_then(|authority| authority.isolated_domain())
-        .and_then(|channel| channel.domain_limits())
-        .map(|(bytes, _)| bytes.min(limits.max_message_bytes));
+    let wake_request = wake::handles(&request);
+    let budget = if wake_request {
+        Some(harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES.min(limits.max_message_bytes))
+    } else {
+        admission.as_ref()
+            .and_then(|authority| authority.isolated_domain())
+            .and_then(|channel| channel.domain_limits())
+            .map(|(bytes, _)| bytes.min(limits.max_message_bytes))
+    };
     let deadline = Instant::now() + domain::RPC_LIFETIME;
     tokio::spawn(async move {
         if admit_carrier(&denial_tx, || {
@@ -657,7 +702,11 @@ fn admit_request(
         // After the operation enters its domain owner, it keeps that owner's
         // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
         let execute = async {
-            let dispatched = dispatch_ports_with_background_results(&ports, granted, background_results, request).await;
+            let dispatched = if wake_request {
+                wake::execute(ports.session, request).await
+            } else {
+                dispatch_ports_with_background_results(&ports, granted, background_results, request).await
+            };
             let delivery = done_tx.reserve_owned().await.ok()?;
             Some((dispatched, delivery))
         };

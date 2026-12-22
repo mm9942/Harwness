@@ -1089,7 +1089,7 @@ async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortErro
     let hello = call(port.hello(HelloParams {
         client_label: "harw attach".into(),
         wire_minor: SESSION_WIRE_MINOR,
-        features: Vec::new(),
+        features: super::chat_features(),
         requested_caps: None,
     }))
     .await?;

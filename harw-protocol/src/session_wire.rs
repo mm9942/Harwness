@@ -184,6 +184,10 @@ pub mod features {
     pub const DOD_INBOX_PAGES_V1: &str = "dod_inbox_pages_v1";
     /// Optional read-only incident assignment on the authenticated Owner inbox.
     pub const DOD_ASSIGNED_V1: &str = "dod_assigned_v1";
+    /// Opaque issuer binding and closed read-only multi-source projection.
+    pub const DOD_OVERVIEW_V1: &str = "dod_overview_v1";
+    /// Dedicated registration visit. No inbox, read or answer features.
+    pub const DOD_WAKE_V1: &str = "dod_wake_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.

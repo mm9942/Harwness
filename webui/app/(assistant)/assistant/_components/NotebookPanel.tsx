@@ -5,14 +5,15 @@ import {
   type Notebook, type NotebookCommand, type Notes, type Opened, type Schedule,
 } from "@/lib/assistantNotebook";
 import type { Run } from "./useAssistant";
+import { CodeForm } from "./CodeForm";
 
-type Invoke = (operation: NotebookCommand) => void;
+type Invoke = (operation: NotebookCommand, code?: string) => void;
 
 function when(value: string) {
   return new Date(value).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" });
 }
 
-function ScheduleRow({ row }: { row: Schedule }) {
+export function ScheduleRow({ row }: { row: Schedule }) {
   return <article>
     <h3>{scheduleKinds[row.kind]} · <bdi>{row.id}</bdi></h3>
     <p>{scheduleStates[row.status]} · Revision {row.revision}</p>
@@ -28,7 +29,8 @@ function ScheduleRow({ row }: { row: Schedule }) {
   </article>;
 }
 
-function Editor({ page, invoke, busy, cancel }: {
+function Editor({ page, invoke, busy, cancel, host }: {
+  host: string;
   page: Notes | Opened; invoke: Invoke; busy: boolean; cancel: () => void;
 }): JSX.Element {
   const existing = page.status === "note" ? page : undefined;
@@ -46,11 +48,12 @@ function Editor({ page, invoke, busy, cancel }: {
       <p>{approved.delete ? "Die Kennung bleibt nach dem Löschen gesperrt." : "Prüfe den vollständigen Inhalt."}
         {" "}Diese Vorschau läuft nach spätestens 90 Sekunden ab.</p>
       <div className="assistant-bar">
-        <button disabled={busy} onClick={() => invoke(approved.delete
-          ? { op: "delete", review: approved.review }
-          : { op: "save", review: approved.review, text })}>
-          {approved.delete ? "Löschen bestätigen" : "Speichern bestätigen"}
-        </button>
+        {approved.delete
+          ? <CodeForm key={approved.review} host={host} label="Löschen bestätigen" review={approved.review}
+              disabled={busy} onCode={code => invoke({ op: "delete", review: approved.review }, code)} />
+          : <button disabled={busy} onClick={() => invoke({ op: "save", review: approved.review, text })}>
+              Speichern bestätigen
+            </button>}
         <button disabled={busy} onClick={() => invoke({ op: "renew" })}>Zurück zum Entwurf</button>
       </div>
     </article>;
@@ -97,13 +100,15 @@ function Result({ view }: { view: Notebook }) {
   }
 }
 
-export function NotebookPanel({ view, busy, pending, run }: {
+export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss }: {
+  dismiss: () => void;
+  host: string; remind: (handle: string) => void;
   view?: Notebook; busy: boolean; pending: boolean; run: Run;
 }): JSX.Element {
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
   const [edit, setEdit] = useState(false);
-  const invoke: Invoke = operation => { void run({ action: "notebook", operation }); };
+  const invoke: Invoke = (operation, code) => { void run({ action: "notebook", operation }, code); };
   const page = view && (view.status === "notes" || view.status === "note") ? view : undefined;
   const editable = page?.writable && !pending && (page.status === "notes" || !page.note.protected);
   const editing = edit && editable;
@@ -133,6 +138,19 @@ export function NotebookPanel({ view, busy, pending, run }: {
       </div>
     </form>
     {view && <Result view={view} />}
+    {view?.status === "suggestion" && <article>
+      <h3>Gesprächsbeitrag als neue Notiz</h3>
+      <p>Übernimm nur den geprüften Text. Eine vorhandene Notiz wird nicht überschrieben.</p>
+      <bdi>{view.id}</bdi>
+      <pre className="assistant-note-body">{view.text}</pre>
+      <p>Diese Vorschau läuft nach spätestens 90 Sekunden ab.</p>
+      <div className="assistant-bar">
+        <button className="primary" disabled={busy || pending} onClick={() => invoke({
+          op: "confirm_suggestion", review: view.review.review,
+        })}>Als neue Notiz speichern</button>
+        <button disabled={busy} onClick={dismiss}>Vorschlag verwerfen</button>
+      </div>
+    </article>}
     {page && <>
       {!page.writable && <p>Für dieses Gerät ist nur Lesen freigegeben.</p>}
       {pending && <p>Prüfe zuerst die offene Nachricht.</p>}
@@ -141,8 +159,11 @@ export function NotebookPanel({ view, busy, pending, run }: {
         <p><bdi>{page.note.id}</bdi> · Revision {page.note.revision} · {when(page.note.updated_at)}</p>
         {page.note.protected && <p>Geschützte Notiz · nur lokal bearbeitbar</p>}
         {!editing && <pre className="assistant-note-body">{page.text}</pre>}
+        {!editing && !page.review && !page.note.protected && page.note.author === "owner"
+          && !page.note.id.startsWith("setup-") && new TextEncoder().encode(page.text).length <= 4096
+          && <button disabled={busy || pending} onClick={() => remind(page.note.handle)}>Als Erinnerung planen</button>}
       </>}
-      {editing ? <Editor page={page} busy={busy} invoke={invoke} cancel={() => setEdit(false)} />
+      {editing ? <Editor host={host} page={page} busy={busy} invoke={invoke} cancel={() => setEdit(false)} />
         : editable && <button disabled={busy} onClick={() => setEdit(true)}>
           {page.status === "note" ? "Bearbeiten" : "Neue Notiz"}
         </button>}

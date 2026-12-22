@@ -232,7 +232,7 @@ fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
             .is_some_and(|names| {
                 names
                     .iter()
-                    .any(|name| matches!(name.as_str(), Some(ASSISTANT_PERSONA_REVISION_FEATURE | ASSISTANT_INBOX_FEATURE | ASSISTANT_PERMISSIONS_FEATURE | ASSISTANT_SETUP_FEATURE | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE | ASSISTANT_SETTINGS_FEATURE | ASSISTANT_LIFECYCLE_FEATURE | harw_protocol::endpoint::FEATURE)))
+                    .any(|name| matches!(name.as_str(), Some(ASSISTANT_PERSONA_REVISION_FEATURE | ASSISTANT_INBOX_FEATURE | ASSISTANT_PERMISSIONS_FEATURE | ASSISTANT_SETUP_FEATURE | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE | harw_protocol::channel::ASSISTANT_LEARNING_FEATURE | harw_protocol::channel::ASSISTANT_MEMORY_FEATURE | harw_protocol::channel::ASSISTANT_PLANNING_FEATURE | harw_protocol::channel::ASSISTANT_OUTREACH_FEATURE | harw_protocol::channel::ASSISTANT_SCHEDULING_FEATURE | ASSISTANT_SETTINGS_FEATURE | ASSISTANT_LIFECYCLE_FEATURE | harw_protocol::endpoint::FEATURE)))
             }),
         _ => false,
     }
@@ -254,16 +254,24 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
             let wire = serde_json::from_str::<WireMessage>(text.as_str())
                 .map_err(|error| CodecError::Malformed(error.to_string()))?;
             Ok(match wire {
+                WireMessage::Request(request)
+                    if text.len() > harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES
+                        && crate::dispatch::wake::handles(&request) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
                 // A submission-capable listener can have a larger generic limit.
                 // Count the original request, including JSON whitespace.
                 WireMessage::Request(request)
-                    if request.method == harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                    if (request.method == harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        || harw_protocol::channel::AssistantReview::from_method(&request.method).is_some())
                         && text.len() > harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES =>
                 {
                     return Err(CodecError::TooBig);
                 }
                 WireMessage::Request(request)
                     if request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        && harw_protocol::channel::AssistantReview::from_method(&request.method).is_none()
                         && request.method.starts_with("assistant.")
                         && text.len() > harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES =>
                 {

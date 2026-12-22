@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harw_node_transport::{LocalNode, NodeVerifier, TranscriptWrappedVerifier};
-use harw_protocol::session_wire::features;
 use harw_protocol::{ClientCaps, PortError, PortFuture, SessionPort};
 use harw_session_remote::{
     ConnectCancellation, ConnectFailure, ConnectOptions, NodeEndpoint, RemotePort,
@@ -29,6 +28,7 @@ mod files;
 mod fleet;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod personal;
+pub(super) mod in_process;
 mod receipts;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod rollover;
@@ -671,17 +671,7 @@ impl HostedConnector for PinnedSource {
         Box::pin(async move {
             let mut options = ConnectOptions::new("harw attach (fullscreen)");
             options.requested_caps = Some(ClientCaps::ALL);
-            options.features = [
-                features::HISTORY,
-                features::BACKGROUND_RESULTS_V1,
-                features::CHILD_FRAMES,
-                features::JOB_FRAMES,
-                features::MANAGE,
-                features::EXACT_TURN_INTERRUPT_V1,
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+            options.features = harw_tui::hosted::chat_features();
             let port = self.connect_port(options).await?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
             if self.rollover_role.is_some() {

@@ -12,6 +12,40 @@ Current ChatGateway exposes mutable AgentSession/store/model. The interactive dr
 5. Migrate resume/fork/export/title and shutdown with hosted ownership, detach vs cancel semantics, and migration rollback.
 6. Retire direct mutable gateway only after parity tests pass on Linux/macOS, terminal and hosted/Android.
 
+### Desktop migration entry
+
+`harw attach --in-process [SESSION]` selects the local desktop host in the
+current profile and working directory. It opens no listener and uses no
+host alias. A configured model provider is required. The fullscreen UI
+opens the same session chooser as hosted attach. Use `/new` to create a
+session. The line client follows its existing zero, one or multiple session
+selection rules. A supplied session ID or unambiguous prefix must resolve
+within this workspace.
+
+The [source](../../../harw-cli/src/attach_cmd/hosted/in_process.rs) keeps
+one writer lock through runtime shutdown. Host records, approvals,
+transcripts and pending operation receipts live below the active profile
+in `local-tui-v1/<workspace digest>/`. The process checks the effective UID,
+profile, workspace and directory identities. A change fences subsequent
+actions and model dispatch. Local operator rights apply. Gateway control,
+shell, file export services and remote enrollments are unavailable through
+this connection. Use the existing specialized clients for those actions.
+
+Use `/detach` to leave the view. Closing the local process drains this
+host. On restart select the same workspace and session, inspect history
+and use `/continue` for interrupted work. An uncertain mutation leaves a
+pending record. Inspect `/receipts` in fullscreen mode and acknowledge
+only the reviewed ID using `/review ID`. The client never resends input
+or an approval when it reconnects.
+
+The existing `harw chat` path remains available, retaining its original
+stores and local-only operations. This opt-in entry performs no import or
+rewrite of direct-chat or daemon sessions. The
+[source fixtures](../../../harw-cli/src/attach_cmd/hosted/in_process/tests.rs)
+cover a line-to-fullscreen reopen, receipt recovery, terminal selection
+and directory replacement. Cross-platform terminal and parity acceptance
+remain pending.
+
 ## U04 — shared read models and operations
 Reuse harw-protocol SessionEvent/TurnEvent, harw-core AgentEvent, harw-activity reducer, harw-plan, harw-step-list and job model. Define versioned read-only projections for conversation, agent graph, job lifecycle, goal/plan/kanban, context usage, workspace and approval requests. Preserve unique IDs, scope, revision, timestamps and cursor semantics; clients render their own widgets. OperationRegistry and CommandAdapter remain application boundary; TUI completion/local intercepts derive metadata rather than generating independent business rules. Keep approval kinds, actor identity, expiry, arming, and response semantics distinct; never merge tool approval with DoD verdict authority. No model invocation for deterministic UI/control operations.
 

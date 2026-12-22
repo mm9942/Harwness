@@ -23,6 +23,13 @@ fn lineage(grant: &Grant) -> native_worker::WorkerLineage {
     }
 }
 
+#[cfg(feature = "eop-dual-plane")]
+pub(super) fn current(channel: &Channels, grant: &Grant) -> bool {
+    channel.journal.policy.grants.first().is_some_and(|permit| {
+        crate::gateway::remote_worker_current(&grant.root, permit, &lineage(grant))
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Boot {
@@ -122,7 +129,10 @@ pub(super) fn operation(
         // A refresh may overlap the final signed handoff. Reading this
         // original receipt never creates or reopens a start slot.
         (Permit::Reconcile { subject }, Some(WorkerOperation::Refresh { nonce, .. }))
-            if *subject == NonZeroU32::MIN && nonce == slot.nonce => return accepted(),
+            if *subject == NonZeroU32::MIN && nonce == slot.nonce =>
+        {
+            return accepted();
+        }
         (Permit::StartWorker { .. }, Some(op)) if op == first && slot.result.is_none() => op,
         (Permit::WorkerResult, Some(op @ WorkerOperation::Finish { nonce, .. }))
             if nonce == slot.nonce =>
@@ -190,13 +200,19 @@ pub(super) fn finalize(
     }
     let slot: Boot = serde_json::from_slice(&bytes).ok()?;
     if slot.nonce != nonce
-        || slot.operation != channel.journal.policy.request(channel.journal.scope, 0, 0)?.operation
+        || slot.operation
+            != channel
+                .journal
+                .policy
+                .request(channel.journal.scope, 0, 0)?
+                .operation
         || slot.result != Some(op)
     {
         return None;
     }
     let scoped = || {
-        current() && Timestamp::now() < slot.stop_at
+        current()
+            && Timestamp::now() < slot.stop_at
             && native_worker::held(&store, &key, &parent, permit, Some(&lineage)).is_some()
     };
     if row.stage != Stage::Consumed || row.evidence != op.commitment() || !scoped() {

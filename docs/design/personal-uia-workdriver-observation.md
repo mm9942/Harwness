@@ -32,6 +32,26 @@ harw --home "$STAGE_HOME" --json uia workbench --device "$PHONE_A" \
 
 Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list. Reading the workbench starts no work, creates no reminders and copies no result into memory.
 
+## Review a stop from local work
+
+Start in the approved workspace. Use the same originating Owner device,
+a current messaging and activity grant, and device approval opt-in.
+
+```bash
+harw uia capabilities --purpose work --device "$DEVICE" --instance "$INSTANCE" --allow-reviewed-stop
+harw uia work --device "$DEVICE" --instance "$INSTANCE" --allow-reviewed-stop
+```
+
+The flag applies to this interactive work session. Ask for the exact
+WorkDriver job ID. A successful `work_driver.status` can supply a
+`stop_review` selector tied to the current job attempt. The model must
+present that selector with the job ID to request `work_driver.stop`.
+Inspect the local approval prompt. Reject it if the attempt or scope is
+unexpected. A changed attempt, device policy, workspace, grant or route
+requires fresh authorization. A cancellation request still needs a later
+status read to verify the observed outcome. Chat, exported activity handles
+and observation visits cannot stop a job.
+
 ## Recover a parked Goal on the Owner
 
 Use the same local operator account, staging profile and canonical workspace that launched the Goal. Inspect the current request privately. Keep this output off the observing device.

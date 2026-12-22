@@ -72,7 +72,9 @@ It reads a legacy `lane-status.json` only before the first profile index.
    reservation in `jobs/lane-profile-v2.json` before claim. It records work,
    lane, worker, next epoch and a digest of the immutable scope and input.
 3. Recheck the launch and claim the exact unchanged row under its job lock.
-   Confirm the worker, token and epoch. Release the profile writer before
+   Confirm the worker, token and epoch. Activation stores a commitment to
+   the persisted lease token. A replaced lease cannot inherit a prior
+   charge even if the worker name and epoch match. Release the profile writer before
    running any model or tool. Hold presence and the compatibility barrier
    through the durable result. A parked approval releases execution capacity.
 4. After process death the next admission or daemon refresh can discard
@@ -99,6 +101,10 @@ profile, loopback model and listener isolated from production.
 - The same fixtures kill a worker across its actual lease deadline, edit a
   goal during a model reply and exercise disabled planning, missing provider
   and malformed limits. Check visible failure and unchanged configuration.
+- Exercise `tui_reopen_without_a_daemon_reclaims_only_abandoned_local_attempts`
+  with competing launchers on the same project and an unrelated profile.
+  Recovery requires the exact project, lease observation and abandoned
+  presence lock. An active owner must keep its capacity.
 - [Approval interruption](../../harw-session-store/src/job_store/tests/interruption.rs)
   exercises process death before and after Ready and before Running.
   Check replacement checkpoints, cancellation, legacy evidence, and two

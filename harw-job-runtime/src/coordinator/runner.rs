@@ -559,6 +559,37 @@ fn job_outcome<I>(record: &AttemptRecord<I>) -> JobOutcome {
     }
 }
 
+impl<I> AttemptRecord<I> {
+    /// Compare a persisted attempt with the original scoped job completion.
+    /// Read-only recovery can use the same checks as a live coordinator
+    /// without constructing an executor or claiming another lease.
+    #[must_use]
+    pub fn matches_completion(
+        &self,
+        stored: &StoredJob,
+        scope: &JobScope,
+        runner: &RunnerId,
+        attempt: &AttemptId,
+    ) -> bool {
+        stored.lease.is_none()
+            && &stored.scope == scope
+            && self.job_id == stored.job.id
+            && &self.attempt_id == attempt
+            && &self.runner_id == runner
+            && self.epoch == stored.lease_epoch
+            && self.is_terminal()
+            && stored.completion.as_ref().is_some_and(|completion| {
+                job_outcome(self) == completion.outcome
+                    && stored.job.state
+                        == match self.state {
+                            LifecycleState::Succeeded => JobState::Completed,
+                            LifecycleState::Cancelled => JobState::Cancelled,
+                            _ => JobState::Failed,
+                        }
+            })
+    }
+}
+
 impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     /// Creates a coordinator.
     ///
@@ -612,9 +643,9 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             .store
             .load_job(job)
             .map_err(RuntimeError::from_store)?;
-        let Some(completion) = stored.completion else {
+        if stored.completion.is_none() || &stored.job.id != job {
             return Ok(None);
-        };
+        }
         if stored.scope != self.inner.config.scope || stored.lease.is_some() {
             return Ok(None);
         }
@@ -627,13 +658,12 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             return Ok(None);
         };
         let record = AttemptRecord::<E::Identity>::from_bytes(attempt.as_str(), &bytes)?;
-        if &record.job_id != job
-            || &record.attempt_id != attempt
-            || record.runner_id != self.inner.config.runner_id
-            || record.epoch != stored.lease_epoch
-            || !record.is_terminal()
-            || job_outcome(&record) != completion.outcome
-        {
+        if !record.matches_completion(
+            &stored,
+            &self.inner.config.scope,
+            &self.inner.config.runner_id,
+            attempt,
+        ) {
             return Ok(None);
         }
         Ok(Some(result_of(&record, Output::default())))

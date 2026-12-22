@@ -31,6 +31,40 @@ pub(crate) struct Reader<'a> {
 }
 
 impl AssignedSource {
+    /// Keep the exact assignment writer excluded while publishing a private
+    /// overview. This inspects only sealed local grants, never finding text.
+    pub(crate) fn overview_pin(
+        directory: &File,
+        reader: Reader<'_>,
+        row: &dod::AssignedIncident,
+    ) -> Result<Box<dyn Send + Sync>> {
+        let principal = Principal::bind(reader.record, reader.member, reader.epoch, &row.rule)?;
+        let slot = principal.slot()?;
+        let saved = state::read(directory, &slot)?;
+        let pin = state::Pinned::hold(directory, slot, saved)?;
+        let assignment = pin.state.current(&principal)?;
+        let grant = assignment.grant.as_ref().ok_or(HostError::Revoked)?;
+        let source = digest(&(
+            "harw.dod.assignment.source.v1",
+            &principal.assistant.key.scope,
+            &principal.assistant.coordinator,
+            &assignment.source,
+        ))?;
+        if source.to_string() != row.source
+            || principal.assistant.key.instance_id.as_str() != row.assistant_instance
+            || reader.name != row.assistant_name
+            || reader.epoch.get() != row.coordinator_epoch
+            || row.assignment_revision != assignment.revision.get()
+            || row.grant_revision != grant.revision.get()
+            || row.expires_unix <= now()
+            || row.expires_unix > reader.until.min(grant.expires_unix).min(assignment.expires_unix)
+            || (!grant.orient && row.advice != dod::AssignmentAdvice::MonitorOnly)
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(Box::new(pin))
+    }
+
     pub(crate) fn admitted(
         directory: &File,
         member: &VerifiedUserMembership,

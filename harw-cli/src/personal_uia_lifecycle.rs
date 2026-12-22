@@ -16,7 +16,10 @@ use harw_session_host::{
     record::RecordStore,
     uia_catalog::{LifecycleChange, PersonalUiaRecord, PersonalUiaState},
 };
-use harw_session_store::{HolderKind, SessionLease, TranscriptStore};
+use harw_session_store::TranscriptStore;
+
+mod handover;
+use handover::TransferLease;
 use harw_types::{ContentDigest, DeviceId, PermissionTier};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -180,19 +183,15 @@ fn inspect_or_apply(
     // Pausing has already fenced canonical writes. Hashing the retained
     // transcript must not block enrollment or another instance's writer.
     let change = operation.change(target)?;
-    // Taking a writer lease writes holder metadata. Do it only following
-    // an exact confirmation, and never while holding policy/epoch locks.
-    let _lease = if transfer && let (Some(token), Some(change)) = (confirm, change) {
+    // A transfer can create the lock file. Acquire it only after an exact
+    // confirmation, and never while holding policy or epoch locks.
+    let lease = if transfer && let (Some(token), Some(change)) = (confirm, change) {
         let exact = confirmation(target, target.record(), change, epoch, identity)?;
         if token != exact.to_string() {
             return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
         }
         let root = target.instance_dir().join("transcripts");
-        let lease = SessionLease::acquire(
-            &root,
-            &target.record().canonical_session,
-            HolderKind::Gateway,
-        )?;
+        let lease = TransferLease::acquire(&root, &target.record().canonical_session)?;
         let retained = match change {
             LifecycleChange::Release { checkpoint, .. }
             | LifecycleChange::Accept { checkpoint } => checkpoint,
@@ -239,6 +238,9 @@ fn inspect_or_apply(
                         value["confirmation"] = json!(exact);
                     }
                     Some(token) if token == exact.to_string() => {
+                        if let Some(lease) = &lease {
+                            lease.validate()?;
+                        }
                         catalog.change_lifecycle(record, change, epoch, identity)?;
                         value["state"] = json!("applied");
                         value["revision"] = json!(next.config_revision);

@@ -27,6 +27,15 @@ harw --json uia chat --host ALIAS status
 | F10 | Für das letzte in dieser Ansicht bestätigte Nachrichtenpaar einen bereits genehmigten Leseauftrag prüfen |
 | F11 | Die Instanz pausieren oder fortsetzen |
 | F12 | Lokale Auswahl und Wiederherstellungsdaten der Instanz entfernen |
+| Strg+A | Lokales Dokument als Entwurf prüfen |
+| Strg+B | Termine nach separater Freigabe verwalten |
+| Strg+G | Operatoransicht für freigegebene Endpunkte öffnen |
+| Strg+L | Lernvorschläge prüfen |
+| Strg+O | Kontaktregeln und Ruhezeiten prüfen |
+| Strg+P | Das freigegebene Ziel und den Plan prüfen |
+| Strg+R | Persönliche Erinnerungen und deren Freigaben prüfen |
+| Strg+S | Bei leerem Entwurf eine sichtbare Nachricht als Notiz vorschlagen |
+| Strg+D | Bei leerem Eingabefeld separat autorisierte DoD-Hinweise für diese UIA anzeigen |
 | Strg+E | Die freigegebene lokale Einrichtung abrufen |
 | Strg+N | Das für dieses Gerät freigegebene Notizbuch öffnen |
 | Strg+T | Freigegebene Termine und ihren letzten Stand lesen |
@@ -35,6 +44,16 @@ harw --json uia chat --host ALIAS status
 Pfeiltasten wählen eine Option aus. Bild auf und Bild ab verschieben den Text. Eingabe sendet einen vorhandenen Entwurf oder öffnet die gewählte Option. Strg+J fügt einen Zeilenumbruch ein. Änderungen mit Sicherheitsabfrage erst nach der Prüfung mit `Y` bestätigen. Escape verwirft die Abfrage. Der Chat kennzeichnet eine eigenständig begonnene Nachricht der UIA als Initiative.
 
 Eine offene neueste Seite ohne Entwurf wird nach einer Minute neu geprüft. Andere Ansichten, Entwürfe und Bestätigungen verfallen nach fünf Minuten. Bei einer geänderten Berechtigung erneut auswählen. Nachrichten werden erst nach dem Abruf aus dem freigegebenen Verlauf angezeigt.
+
+## Zugewiesene DoD-Hinweise
+
+Mit F4 die Zugriffsübersicht öffnen. Dort lassen sich gesonderte Abfragen für die Einrichtung, das Notizbuch, Termine und DoD aufrufen. Das Vorhandensein der Menüpunkte bestätigt keine Berechtigung. Strg+D öffnet die DoD-Ansicht bei leerem Chatfeld direkt. Beim Bearbeiten eines Entwurfs löscht Strg+D das nächste Zeichen.
+
+```sh
+harw --json uia chat --host ALIAS --instance UIA assigned
+```
+
+Der Operator benötigt eine eigene Freigabe am gewählten Host. Die Ansicht zeigt nur Hinweise mit passender Instanz-ID, aktuellem Namen und Koordinatorepoche. Die Quellenbezeichnung A gilt ausschließlich in dieser einzelnen Ansicht. Sie verbindet keine Geräte oder Mandanten. Der Client prüft die Zuordnung zweimal, blendet abgelaufene Hinweise aus und schließt die Ansicht spätestens nach 20 Sekunden. Die Hinweise gelangen weder in den Chatverlauf noch ins Notizbuch oder an das Modell. Die Entscheidung über einen Vorfall bleibt im Operator-Postfach. Eine gesonderte Übersicht mehrerer unabhängig autorisierter Hosts liefert `harw dod assigned --host ALIAS --host ANDERER_ALIAS`.
 
 ## Verlauf und Versand im Terminal
 
@@ -137,3 +156,75 @@ harw uia chat --host ALIAS --instance UIA notebook save --id NOTE --revision 4 -
 ```
 
 Der erste Aufruf zeigt die Vorschau. Die Bestätigung aus `data.confirmation` gilt für exakt diesen Text und die gewählte Revision. Beim Löschen dieselben Schritte mit `delete` ohne stdin durchführen. **Löschen entfernt auch frühere Revisionen.** Nach einer unklaren Antwort oder einem Konflikt die bestehende ID erneut prüfen. Der Client führt keinen automatischen Schreibversuch aus. Die Ansicht und ihre Prüfwerte gelten höchstens 90 Sekunden und enden spätestens mit der Gerätefreigabe. Der Client speichert keine Kopie des Notizbuchs.
+
+## Lokale Dokumententwürfe
+
+Strg+A öffnet im schreibbaren Gespräch die lokale Dateiauswahl. Mit den Pfeiltasten links und rechts zwischen Datei, Bild und Text wechseln. Den lokalen Pfad eingeben, mit Eingabe an den bisherigen Entwurf anhängen und anschließend den vollständigen Entwurf prüfen. Strg+U leert die Pfadeingabe. Escape schließt die Auswahl. Der Pfad bleibt in dieser Eingabe. Verknüpfungen, Geräte und während des Lesens geänderte Dateien werden abgelehnt.
+
+Die Voreinstellung Datei übernimmt nur Größe und SHA-256-Prüfsumme. Bild prüft zusätzlich die Kennung von PNG oder JPEG. Beide Varianten sind auf 8 MiB beschränkt. Die Assistenz sieht nach dem Versand den Verweis und hat dadurch keinen Zugriff auf die Datei. Text übernimmt ausdrücklich bis zu 2.048 UTF-8-Bytes als wörtliches Zitat. Bei größeren Texten einen kürzeren Auszug wählen oder nur den Verweis senden. Der gesamte Entwurf muss in eine Nachricht passen. Mit Eingabe öffnet sich die abschließende Vorschau. Erst `Y` nach Prüfung bis zum Textende verwendet den normalen Versand mit aktuellem Verlaufsbeleg.
+
+Die CLI erzeugt die Vorschau lokal aus einer Pipe oder der Standardeingabe einer regulären Datei. Es gibt keinen Dateipfad als Programmargument und keinen automatischen Versand.
+
+```sh
+printf '%s' 'Auszug zur Diskussion' | harw --json uia chat --host ALIAS draft --kind text
+harw --json uia chat --host ALIAS draft --kind image < bild.png
+harw --json uia chat --host ALIAS draft --kind file < dokument.pdf
+```
+
+`draft` zeigt die spätere Nachricht in der JSON-Ausgabe im Feld `draft`. Die Textausgabe zeigt Zeilenumbrüche und andere Steuerzeichen als sichtbare Zeichenfolgen. Nach der Prüfung den gewünschten Text auf dem üblichen Weg mit einem frischen `history`-Beleg senden. Bei der Dateiumleitung löst die Shell den Pfad auf. Im Terminal nur eine selbst ausgewählte, vertrauenswürdige Quelle verwenden.
+
+## Aus einer Nachricht eine Notiz erstellen
+
+Bei leerem Eingabefeld mit Strg+S eine vollständige Nachricht der angezeigten Seite wählen. Das Notizbuch benötigt die Freigabe `edit`. Die Vorschau zeigt den genauen Notiztext und die aus dieser Nachricht abgeleitete ID. Die Bestätigung prüft die Nachricht, die Gerätefreigabe und das Notizbuch erneut. Sie legt ausschließlich eine neue Notiz an. Vorhandene Notizen und frühere Fassungen werden nicht überschrieben. Eine gekürzte Nachricht oder ein einzeln geladener Teil ist ungeeignet.
+
+```sh
+harw --json uia chat --host ALIAS --instance UIA history
+harw --json uia chat --host ALIAS --instance UIA suggest-note --item ID --review PICK
+harw --json uia chat --host ALIAS --instance UIA suggest-note --item ID --review PICK --confirm APPROVAL
+```
+
+`ID` und `PICK` stammen aus `data.messages[].id` und `data.messages[].note_review` derselben Zeile. `APPROVAL` steht in `data.confirmation` der Vorschau. Nach einem Verbindungsverlust zuerst den Notizstand über die angezeigte ID prüfen.
+
+## Gesonderte Freigaben für persönliche Daten und Aktionen
+
+F4 öffnet die Zugriffsübersicht. Jede Aktion prüft die Freigabe für diese Instanz und dieses Gerät gesondert. Für Lernvorschläge, Erinnerungen, Ziele und Pläne, Termine und Kontaktregeln werden ein aktives Owner-Gerät mit Zustimmungs- und Steuerungsrecht sowie die aktuellen Rechte `Discover`, `ReadConversation` und `SendMessage` benötigt. Der Owner prüft zusätzlich am Koordinator den jeweiligen Umfang. Alle folgenden Ansichten bleiben unabhängig von den Modellrechten.
+
+| Ansicht | Lokale Freigabe am Koordinator | Erster Abruf nach `harw --json uia chat --host ALIAS --instance UIA` |
+|---|---|---|
+| Lernvorschläge | `uia persona … learning configure … --learning-mode propose --allow-remote-review` | `learning list` |
+| Erinnerungen | `uia memory … spaces clients share --spaces NAME --expires-at TIME` mit einzeln gewählten Rechten | `memory overview` |
+| Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan` | `planning inspect` |
+| Terminverwaltung | `uia notebook … scheduling --access on` und Lese- oder Schreibfreigabe des Notizbuchs | `scheduling inspect` |
+| Kontaktregeln | `uia outreach … share --access read` oder `restrict`, gegebenenfalls `--allow-watch` | `outreach inspect` |
+
+Die Auslassung steht für `--device DEVICE --instance UIA` und gegebenenfalls die in der lokalen Hilfe benannten Felder. Nach einer Änderung der Freigabe die Ansicht neu öffnen. Prüfwerte gelten höchstens 90 Sekunden und enden spätestens mit der Freigabe. Bei unbekannter Zustellung den Stand erneut abfragen. Die Oberfläche wiederholt keine Änderung selbstständig.
+
+### Lernvorschläge
+
+Strg+L zeigt nur aktuell zulässige [Vorschläge und Korrekturen](../design/personal-uia-learning.md). Eine Zeile mit `learning approve --review TOKEN` übernehmen oder mit `learning reject --review TOKEN` ablehnen. Der einmalige Wert steht in `data.result.rows[].review`. Nur die jeweiligen Feld-, Geltungsbereichs- und Wertangaben werden zur Prüfung übertragen. Private Quellen, Arbeitsauswertungen und Modellaufrufe gehören nicht zu dieser Freigabe.
+
+### Persönliche Erinnerungen
+
+Strg+R zeigt die erlaubten Quellen und die aktuelle Auswahl. `memory search` liefert Metadaten. `--filter-stdin` liest einen Suchbegriff mit höchstens 256 UTF-8-Bytes. Bei Folgeseiten die bisherige Suche mit `--offset` und `--review` aus `data.result.next_offset` und `data.next_review` wiederholen. Die Zugriffsrechte stehen einzeln in `data.access`. Bei `data.partial = true` sind einzelne freigegebene Quellen vorübergehend nicht erreichbar. Eine leere Teilliste erlaubt dann keine Aussage über die fehlenden Quellen. Projektfakten müssen lokal einzeln mit `--project-records projekt:fakt --view` freigegeben werden und bleiben schreibgeschützt.
+
+| Befehl nach `memory` | Prüfwert |
+|---|---|
+| `get --space SPACE --fact KEY` | `get_review` der passenden Zeile in `data.targets` |
+| `save --space SPACE --fact KEY --revision 0` | `create_review` des aktuellen Schreibziels |
+| `save` oder `forget` mit `--space SPACE --fact KEY --revision N` | `record_review` und aktuelle Inhaltsrevision |
+| `select --read SPACE --write SPACE --revision N` | `data.select_review` und Auswahlrevision |
+| `revoke --space SPACE --fact KEY --right read --revision N` | `read_review` und `read_revision` dieser Berechtigung |
+
+Den jeweiligen Prüfwert mit `--review` angeben. `save` liest bis zu 3.072 UTF-8-Bytes von stdin. `select` ersetzt die gesamte Auswahl. Mehrere `--read` sind möglich. Ohne Quellen wird die Auswahl geleert. Bei `revoke` gelten für `inference` und `outreach` jeweils der zugehörige Prüfwert und die eigene Revisionsnummer. Zur Bestätigung der angezeigten Änderung exakt dieselben Eingaben mit `--confirm` aus `data.confirmation` wiederholen.
+
+### Ziele, Pläne, Termine und Kontakte
+
+Nach `inspect` die Aktion mit der angegebenen Revision und `--review` aus der zugehörigen Zeile in `data.targets` zur Vorschau aufrufen. Für neue Erinnerungen gilt `data.create_review`, für die gerätebezogene Anzeige, Pause und Stopp der Kontaktaufnahme `data.policy_review`. Die Bestätigung benötigt denselben Befehl, dieselben Daten einschließlich stdin und drei Werte aus der Vorschau. `--review` erhält `data.apply_review`, `--confirm` erhält `data.result.review` und `--until` erhält `data.result.review_until`. Bei mehreren Seiten die nächste mit `inspect --offset N --review TOKEN` aus `data.result.next_offset` und `data.next_review` öffnen.
+
+* Strg+P öffnet Ziele und Pläne. `planning edit-goal` und `edit-task` lesen eine einzelne Zeile von stdin mit höchstens 512 UTF-8-Bytes. `block-goal` und `block-task` markieren einen Eintrag als blockiert. Jeweils `--id ALIAS --revision N` angeben. Für Aufgaben gilt die Planrevision. Eine Statusänderung startet oder stoppt keinen laufenden Auftrag.
+* Strg+B öffnet die Terminverwaltung. Zum Erstellen zuerst mit Strg+N eine eigene aktive, ungeschützte Textnotiz mit höchstens 4.096 UTF-8-Bytes wählen. In der Terminansicht die neue Termin-ID, Zeitzone, Fälligkeit und Ablauf mit Leerzeichen getrennt eingeben. Die CLI verwendet `scheduling remind --id ID --note NOTE --note-revision N --time-zone UTC --due-at TIME --expires-at TIME`. Beide Zeitangaben benötigen einen UTC-Versatz. Vor der Bestätigung den gesamten Erinnerungstext prüfen. `pause`, `cancel` und `snooze --due-at TIME` verwenden die aktuelle Termin-ID und Revision. Nur einmalige Erinnerungen lassen sich auf einen späteren Zeitpunkt vor Ablauf verschieben. In Bearbeitung befindliche Termine bleiben gesperrt.
+* Strg+O zeigt Kontaktregeln und aktuelle Ruhezeiten. `outreach quiet-hours --id ID --from 21:00 --to 07:00` darf die bisherige Ruhezeit nur erweitern. `withdraw --id ID` zieht eine einzelne Kontaktmöglichkeit zurück. `pause --pause-until TIME` erlaubt bis zu 24 Stunden Pause. `stop` beendet Initiativen bis zur erneuten lokalen Einwilligung. `watch --enabled true` oder `false` steuert bei eigener Freigabe die Anzeige ungelesener Nachrichten auf diesem Gerät im Vordergrund. Die Anzeige löst keine Systembenachrichtigung aus und markiert keine Nachricht als gelesen. Alle Änderungen verwenden `--revision N` aus `data.policy_revision`.
+
+### Endpunktstatus
+
+Strg+G oder `endpoints` öffnet eine gesondert authentifizierte Operatoransicht. `endpoints --review TOKEN` mit dem Wert aus `data.endpoints[].review` liest den erlaubten Status des ausgewählten Endpunkts. Die Ansicht zeigt die Zeit seit dem letzten Ereignis sowie die Anzahl laufender Aufzeichnungen und Abonnements. Sie startet keine Aufzeichnung und übermittelt keine Diagnosedaten an das Gesprächsmodell.

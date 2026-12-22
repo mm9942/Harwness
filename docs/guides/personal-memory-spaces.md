@@ -75,6 +75,59 @@ access. A derivative remains dependent on its exact contributing grants.
 Derived copies cannot be re-exported as new source facts. Private mode
 disallows transfers.
 
+## Manage hosted memory from an Owner client
+
+On the current host, choose the exact device and hosted spaces. The device
+needs Owner membership, the approval opt-in, steering and a live grant for
+discovery, reading and sending. Share only the intended operations. As with other
+operator changes, review the preview and repeat it with `--confirm`. Use a
+fixed `EXPIRY` no later than the device grant expiry and within 24 hours.
+
+```sh
+memory_spaces clients share --spaces ideas --view --expires-at "$EXPIRY" --mutation-id view-ideas
+memory_spaces clients status
+memory_spaces clients share --spaces ideas,drafts --view --save --forget --select --revoke --expires-at "$EXPIRY" --mutation-id edit-ideas
+memory_spaces clients revoke --mutation-id close-memory
+```
+
+Each share replaces the device's previous policy. A share without any
+operation flags allows overview and name search. The overview lists only
+the chosen spaces. Search covers only selected, online records with a live
+read grant. It matches space and fact names and returns at most 16 rows per
+page. Only direct hosted spaces belong in `--spaces`. A separate option
+allows exact project facts as described below. Profile mounts, derivatives,
+remote sources, local stores and private stores are excluded. Grant
+indicators show approvals that can be withdrawn. They do not predict model
+or contact availability.
+
+| Operator flag | Additional client operation |
+| --- | --- |
+| `--view` | Read a single authorized fact by exact space and name. The text limit is 3 KiB. |
+| `--save` | Create or replace direct text at the selected online destination under an independent write grant. Replacing a record requires its current read grant and revision. |
+| `--forget` | Forget the exact readable revision and retire dependent copies. Existing transcripts and exports may remain. |
+| `--select` | Replace a fully visible profile by revision. Select up to eight read spaces and at most one online write destination with a write grant. |
+| `--revoke` | Withdraw this device's read, inference or outreach approval by exact grant revision. |
+
+Use the SDK's `AssistantPresentationClient::memory` or `memory_if_current`.
+Start with `Overview` or the first page of `Search` and retain its sharing
+revision. Present it on subsequent pages, `Get` and every mutation. Use zero
+only for a new record or an initial selection. Check `can_select` and
+`can_save` on current results. Grant creation and expiry extension stay on
+the host. An edit retires existing read and disclosure approvals. Reapprove
+the new revision locally before trying to read it.
+
+An overview or search with `partial` set means some selected sources could
+not be checked. An empty partial page cannot establish that no matches
+exist. Unavailable project entries disclose no names. If a project-only
+policy has no usable entries, the visit fails closed.
+
+The host binds a share to this profile, directory, catalog, coordinator
+epoch, device membership and grant. After a change, review a new share
+locally. An interrupted mutation may have committed. Repeating the exact
+request under the same live policy returns only the previous receipt.
+`clients revoke` closes this channel for the device and leaves underlying
+source grants intact. Revoke those separately as needed.
+
 ## Read existing project or profile facts
 
 ```sh
@@ -95,6 +148,39 @@ owner blocks use. Project and profile mounts cannot receive writes, transfers
 or background access. A local `forget` removes the reference. The original
 fact remains under its existing project's or profile's controls. Private mode
 does not offer these mounts.
+
+### Read an exact project fact on one approved Owner device
+
+After mounting, selecting and granting read access to a project fact, the
+host owner may choose up to eight exact project entries for this device.
+Use an expiry within every underlying read grant. The first example shares
+only one project fact. The second replaces that policy and adds a direct
+space. Review the project key, selected alias, name, revisions, digest and
+expiry before confirming each command. A project-only policy requires
+`--view` and accepts no editing permissions.
+
+```sh
+memory_spaces clients share --project-records project:deadline --view --expires-at "$EXPIRY" --mutation-id view-deadline
+memory_spaces clients share --spaces ideas --project-records project:deadline --view --expires-at "$EXPIRY" --mutation-id view-ideas-deadline
+memory_spaces clients unproject --space project --fact deadline --mutation-id hide-deadline
+```
+
+Only `Get` for the approved name returns the reviewed text. Overview and
+search return metadata marked `project`. The client receives no project
+path, raw file, other records or automatic updates. Mutating permissions
+apply only to the direct spaces. While a project is selected, change source
+selection locally. `unproject` removes one device approval, keeping the
+local reference and its read grant. It also invalidates old client sharing
+revisions. Removing the last approved entry closes a project-only policy.
+
+The host rechecks the local selection, read grant, mounted revision, project
+identity, directory placement and file identity before release. The home,
+project and mounted directories must belong to the host account and disallow
+group and public writes. Changing the approved versions or their placement
+requires fresh approval. Rewriting the trust registry, including
+for an unrelated project, also invalidates existing project projections.
+Direct spaces remain available under their own live permissions. Previously
+delivered text may remain on the device.
 
 ## Hosted release and withdrawal
 

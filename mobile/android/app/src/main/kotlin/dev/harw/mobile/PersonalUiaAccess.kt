@@ -4,6 +4,9 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaLifecycleReview
+import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand
+import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerPage
+import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerReview
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsReview
@@ -21,6 +24,9 @@ internal class PersonalUiaAccess(
     val reopenedSlot: PersonalUiaReopenSlot? = null,
     val recoveredCycle: PersonalUiaSavedCycle? = null,
 ) {
+    // A one-shot foreground request for a currently visible complete message.
+    val requestedSuggestion = androidx.compose.runtime.mutableStateOf<String?>(null)
+
     fun presentation() = if (current()) visit.presentation() else null
 
     fun reference() = if (current()) visit.selection() else null
@@ -36,6 +42,17 @@ internal class PersonalUiaAccess(
     ): uniffi.harw_mobile_ffi.MobilePersonalUiaInbox? {
         if (!matchesSelection(entry)) return null
         val reply = if (mark == null) visit.inbox() else visit.markInboxRead(mark)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    suspend fun ownerReview(
+        entry: PersonalUiaEntry, command: MobilePersonalUiaOwnerCommand,
+        review: MobilePersonalUiaOwnerReview?,
+    ): MobilePersonalUiaOwnerPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.ownerReview(command, review)
         if (matchesSelection(entry)) return reply
         reply.review?.close()
         return null
@@ -153,5 +170,8 @@ internal class PersonalUiaAccess(
     fun prepareSubmit(text: String): MobilePersonalUiaPendingSend? =
         if (canSubmitNow()) visit.prepareSubmit(text) else null
 
-    fun retire() = visit.retire()
+    fun retire() {
+        requestedSuggestion.value = null
+        visit.retire()
+    }
 }

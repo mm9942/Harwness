@@ -225,7 +225,7 @@ pub(super) fn prepare_model_catalog(
 
 /// The exact source/catalog consumed by a discovery operation.
 pub(super) struct DiscoveryReceipt {
-    catalog_revision: Option<ContentDigest>,
+    catalog_revision: ContentDigest,
     reveals: Vec<Reveal>,
 }
 
@@ -244,18 +244,18 @@ pub(super) fn prepare_tool_discovery(
         else {
             return (context, None);
         };
-        let tool = collect_tool_catalog(session, false).ok().and_then(|tools| {
-            tools
-                .into_iter()
-                .find(|tool| tool.full.name() == name && tool.source.tool_source_is_current())
-        });
-        if let Some(tool) = tool
+        // A description can finish after the current mode or provider was
+        // replaced and restored. A matching name and schema alone cannot
+        // make that previous visit current again.
+        if let Ok(tools) = collect_tool_catalog(session, false)
+            && let Some(revision) = catalog_revision(session, &tools)
+            && let Some(tool) = tools.into_iter().find(|tool| tool.full.name() == name)
             && let Some(reveal) = Reveal::from_current(&tool)
         {
             return (
                 context.with_described_tool(tool.full),
                 Some(DiscoveryReceipt {
-                    catalog_revision: None,
+                    catalog_revision: revision,
                     reveals: vec![reveal],
                 }),
             );
@@ -282,9 +282,7 @@ pub(super) fn finish_tool_discovery(
         return;
     };
     let valid = collect_tool_catalog(session, false).is_ok_and(|current| {
-        receipt
-            .catalog_revision
-            .is_none_or(|revision| catalog_revision(session, &current) == Some(revision))
+        catalog_revision(session, &current) == Some(receipt.catalog_revision)
             && receipt
                 .reveals
                 .iter()
@@ -399,7 +397,7 @@ fn page(
     (
         response,
         Some(DiscoveryReceipt {
-            catalog_revision: Some(revision),
+            catalog_revision: revision,
             reveals,
         }),
     )

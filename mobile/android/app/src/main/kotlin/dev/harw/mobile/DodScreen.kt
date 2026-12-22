@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Badge
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
@@ -225,11 +226,15 @@ internal fun DodScreen(
         }
     }
     val ready = (read as? DodReadResult.Ready)?.takeIf { scope != null && dodAlertScope(connection.state.value) == scope }
-    val snapshot = ready?.value?.snapshot
+    val snapshot = if (ready != null) ready.value.snapshot.agedHealth(ready.observedAt) else null
     val audit = if ((section == DodSection.Decisions || section == DodSection.Incidents) && snapshot != null) {
         rememberDefenseAudit(snapshot, auditRequestedAt)
     } else DodDefenseAuditView(MobileDodDefenseAuditState.MISSING)
     val inbox = snapshot?.inbox
+    val inboxCurrent = if (ready != null && inbox != null && snapshot != null) {
+        currentSample(maxOf(snapshot.asOfUnix, inbox.asOfUnix), minOf(snapshot.asOfUnix, inbox.asOfUnix),
+            ready.observedAt)
+    } else false
     val actor = inbox?.answerScope
     val rawAnswerState by connection.dodAnswers.state.collectAsState()
     val answer = rawAnswerState.takeIf { it.scope == scope && it.recipient == actor && actor != null } ?: DodAnswerStatus()
@@ -373,7 +378,9 @@ internal fun DodScreen(
                     if (!current()) return@launch
                     if (!questionCurrent(refreshed, request.ticket) || refreshed?.value?.snapshot?.inbox?.answerScope != actor) {
                         confirmationError = context.getString(R.string.dod_status_revalidate_failed)
-                    } else connection.dodAnswers.submit(scope, actor, request, ::current)
+                    } else connection.dodAnswers.submit(scope, actor, request) {
+                        current() && questionCurrent(ready, request.ticket) && questionCurrent(refreshed, request.ticket)
+                    }
                 } finally {
                     if (current()) checkingAnswer = false
                 }
@@ -381,13 +388,38 @@ internal fun DodScreen(
         }
     }
 
+    val allowOverview = route.scope == null && section == DodSection.Overview
+    var overviewAccess by remember(route.visit, allowOverview, state.profileCatalog, state.generation,
+        state.sessionResetEpoch, state.deviceNodeId) { mutableStateOf<DodOverviewAccess?>(null) }
+    var overviewUnavailable by remember(route.visit, allowOverview, state.profileCatalog, state.generation,
+        state.sessionResetEpoch, state.deviceNodeId) { mutableStateOf(false) }
+    if (allowOverview) overviewAccess?.let { access ->
+        DodMultiNodeOverview(access, currentRoute) {
+            if (overviewAccess === access) overviewAccess = null
+        }
+    }
+
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
+        if (allowOverview) item(key = "dod-multi-node") {
+            DodCard {
+                val eligible = PinnedOnionAnchor.of(state) != null && !state.workerProfile && state.profileReady
+                OutlinedButton(enabled = eligible && overviewAccess == null, onClick = {
+                    if (currentRoute() && overviewAccess == null) {
+                        overviewAccess = connection.dodOverviewAccess()
+                        overviewUnavailable = overviewAccess == null
+                    }
+                }) { Text(stringResource(R.string.dod_multi_open)) }
+                if (!eligible) Text(stringResource(R.string.dod_multi_required))
+                else if (overviewUnavailable) Text(stringResource(R.string.dod_multi_unverified))
+            }
+        }
         notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
         if (snapshot == null || ready == null) {
             item { DodUnavailable(state, read, loading) }
         } else {
             val reportedSensors = dodReportedSensors(snapshot.health, snapshot.sensors, snapshot.sensorsTruncated)
+                .takeIf { snapshot.healthStale == false }
             item { DodSourceCard(snapshot, state.profile?.serverNodeId, reportedSensors) }
             if (snapshot.healthStale != false || snapshot.inbox?.sourceCurrent == false || snapshot.inbox?.coverageGap == true) {
                 item { DodSourceNotice(snapshot) }
@@ -446,7 +478,7 @@ internal fun DodScreen(
                     inbox, ready.value.pagingSupported,
                     ready.value.answerSupported && inbox?.answerScope != null, answer,
                     confirmationError, lookup?.requestId, receiptNotice, !loading && !checkingAnswer && !authorization.busy && scope != null && snapshot.healthStale == false &&
-                        snapshot.source == "system", questionAfter, { questionAfter = it },
+                        snapshot.source == "system" && inboxCurrent, questionAfter, { questionAfter = it },
                     focused = linkedTicket,
                     search = inboxSearch,
                     onSearch = { inboxSearch = it.take(160) },
@@ -482,11 +514,14 @@ private fun questionCurrent(read: DodReadResult.Ready?, expected: MobileDodTicke
 }
 
 private fun dodQuestionStillOpen(ready: DodReadResult.Ready, expected: MobileDodTicket): Boolean {
-    val inbox = ready.value.snapshot.inbox ?: return false
+    val snapshot = ready.value.snapshot
+    val inbox = snapshot.inbox ?: return false
     val age = android.os.SystemClock.elapsedRealtime() - ready.observedAt
-    if (age !in 0L..30_000L || !inbox.sourceCurrent || inbox.ownerEpoch != expected.ownerEpoch) return false
+    if (!snapshot.currentHealth(age) || inbox.questionGap || !inbox.sourceCurrent ||
+        inbox.ownerEpoch != expected.ownerEpoch) return false
     return inbox.questions.singleOrNull { it.ticket == expected }?.let {
-        it.expiresUnix > inbox.asOfUnix && it.expiresUnix - inbox.asOfUnix > age / 1_000L
+        dodSampleRemaining(maxOf(snapshot.asOfUnix, inbox.asOfUnix), minOf(snapshot.asOfUnix, inbox.asOfUnix),
+            age, plannedEnd = it.expiresUnix) > 0L
     } == true
 }
 
@@ -561,7 +596,7 @@ private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?, sensors: D
         if (sensors != null) {
             val label = if (sensors.truncated) R.string.dod_health_bound_partial else R.string.dod_health_bound
             Text(stringResource(label, sensors.bound, sensors.reported), style = MaterialTheme.typography.labelLarge)
-        } else if (snapshot.health == "readable") {
+        } else if (snapshot.health == "readable" && snapshot.healthStale == false) {
             Text(stringResource(R.string.dod_health_no_rows))
         }
         snapshot.inbox?.let {
@@ -693,7 +728,7 @@ private fun dodValue(value: Any?): String = value?.toString() ?: stringResource(
 private fun LazyListScope.sensors(snapshot: MobileDodSnapshot, onFindings: (String) -> Unit) {
     item { DodCard {
         DodHeading(stringResource(R.string.dod_status_coverage))
-        val coverage = snapshot.coverage
+        val coverage = snapshot.coverage.takeIf { snapshot.healthStale == false }
         Text(stringResource(R.string.dod_status_filesystem, dodStatus(coverage?.filesystem)))
         Text(stringResource(R.string.dod_status_advisory, dodStatus(coverage?.advisoryDb)))
         Text(stringResource(R.string.dod_status_docker, dodStatus(coverage?.dockerCgroupfs)))
@@ -1262,7 +1297,7 @@ private fun DodDispatchCard(row: MobileDodDispatchEvent) {
 // Display only. Keep the original protocol values for matching, paging and authorization.
 // Future values from the server stay visible even when the app has no translation yet.
 @Composable
-private fun dodStatus(value: String?): String =
+internal fun dodStatus(value: String?): String =
     dodStatusLabel(value)?.let { stringResource(it) } ?: dodValue(value)
 
 private fun dodStatusLabel(value: String?): Int? = when (value) {

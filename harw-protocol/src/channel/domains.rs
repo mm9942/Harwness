@@ -93,7 +93,8 @@ impl ClientChannel {
             Self::Library => method == METHOD_CLOUD_LIBRARY,
             // The actor and pending question are refreshed on the same socket
             // that will send a decision. A plain DoD read cannot send one.
-            Self::DodAction => is_dod_method(method),
+            Self::DodAction => matches!(method,
+                METHOD_DOD_SNAPSHOT | METHOD_DOD_ASK_ANSWER | METHOD_DOD_ASK_RECEIPT),
             _ => false,
         }
     }
@@ -202,10 +203,50 @@ impl ClientChannel {
         }
     }
 
+    /// Dedicated summary visits accept a closed, read-only subset on both
+    /// sides of hello. A missing capabilities field asks for the full ceiling.
+    #[must_use]
+    pub fn dod_overview_hello(self, minor: u32, caps: Option<ClientCaps>, names: &[String]) -> bool {
+        use crate::session_wire::features::*;
+        let has = |needle: &str| names.iter().any(|name| name == needle);
+        self == Self::Dod
+            && minor == DOMAIN_WIRE_MINOR
+            && caps == Some(ClientCaps::OBSERVE)
+            && names.len() <= 4
+            && names.iter().enumerate().all(|(i, name)| {
+                matches!(name.as_str(), DOD_READ_V1 | DOD_OVERVIEW_V1 | DOD_INBOX_V1 | DOD_ASSIGNED_V1)
+                    && !names[..i].contains(name)
+            })
+            && has(DOD_READ_V1)
+            && has(DOD_OVERVIEW_V1)
+            && (!has(DOD_ASSIGNED_V1) || has(DOD_INBOX_V1))
+    }
+
+    /// A separate DoD visit for this device's registration. Neither the
+    /// ordinary read nor the decision features are part of this exchange.
+    #[must_use]
+    pub fn dod_wake_hello(self, minor: u32, caps: Option<ClientCaps>, names: &[String]) -> bool {
+        self == Self::Dod
+            && minor == DOMAIN_WIRE_MINOR
+            && caps == Some(ClientCaps::OBSERVE)
+            && matches!(names, [only] if only == features::DOD_WAKE_V1)
+    }
+
     /// An admitted path never stands in for a method's own negotiation.
     #[must_use]
     pub fn negotiated_domain_method(self, method: &str, ack: &HelloAck) -> bool {
         use crate::session_wire::features::*;
+        if self == Self::Dod {
+            return ack.host_epoch > 0 && match method {
+                METHOD_DOD_OVERVIEW => self.dod_overview_hello(
+                    ack.wire_minor, Some(ack.granted), &ack.features,
+                ),
+                METHOD_DOD_WAKE => self.dod_wake_hello(
+                    ack.wire_minor, Some(ack.granted), &ack.features,
+                ),
+                _ => false,
+            };
+        }
         if method == METHOD_SESSION_HELLO
             || !self.domain_method_allowed(method)
             || !self.domain_hello(ack.wire_minor, ack.granted, &ack.features)

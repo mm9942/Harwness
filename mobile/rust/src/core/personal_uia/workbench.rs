@@ -291,7 +291,7 @@ impl MobilePersonalUiaVisit {
         if !self.reader.current() {
             return Err(Status::RefreshRequired);
         }
-        let (grant_revision, sharing_revision, action) = if let Some(review) = review {
+        let (grant_revision, sharing_revision, action, until) = if let Some(review) = review {
             if !review.reader.ptr_eq(&Arc::downgrade(&self.reader)) {
                 return Err(Status::RefreshRequired);
             }
@@ -305,6 +305,7 @@ impl MobilePersonalUiaVisit {
                 saved.grant,
                 Some(saved.sharing),
                 saved.action(command, started)?,
+                Some(saved.valid_until),
             )
         } else {
             // Only a new read is allowed to widen from the prior sharing
@@ -328,7 +329,7 @@ impl MobilePersonalUiaVisit {
                     false,
                 )
                 .await?;
-            (permissions.grant_revision, None, initial)
+            (permissions.grant_revision, None, initial, None)
         };
         let request = AssistantWorkbenchRequest {
             instance: self.reader.expected.clone(),
@@ -346,7 +347,7 @@ impl MobilePersonalUiaVisit {
             } => Some((query.clone(), *archived)),
             _ => None,
         };
-        let reply = self.exchange_workbench(request, writing).await?;
+        let reply = self.exchange_workbench(request, (writing, until)).await?;
         self.project_workbench(started, list, reply)
     }
 

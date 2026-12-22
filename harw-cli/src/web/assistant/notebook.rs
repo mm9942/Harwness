@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 use super::*;
 
 mod plan;
+mod suggestion;
 #[cfg(test)]
 mod tests;
 use plan::{Plan, Step};
@@ -25,10 +26,12 @@ pub(super) struct Notebook {
     share: Option<Share>,
     rows: Vec<Entry>,
     opened: Option<Entry>,
+    reminder: Option<blake3::Hash>,
     next: Option<(String, Action)>,
     // Always a read (query or note id) and digest of its observed page.
     observation: Option<(Action, blake3::Hash)>,
     review: Option<Review>,
+    suggested: Option<suggestion::Offer>,
 }
 
 struct Share {
@@ -77,7 +80,16 @@ fn note(row: &AssistantNoteRow) -> Result<(Entry, Value)> {
 }
 
 impl Session {
-    pub(super) async fn notebook(&mut self, operation: Op, home: &Path) -> Result<Value> {
+    pub(super) async fn notebook(
+        &mut self,
+        operation: Op,
+        home: &Path,
+        access: &BrowserAccess,
+    ) -> Result<Value> {
+        let deletion = match &operation {
+            Op::Delete { review } => Some(review.clone()),
+            _ => None,
+        };
         let mut book = std::mem::take(&mut self.notebook);
         let Some(grant) = &self.permissions else {
             return Ok(json!({"status":"unavailable"}));
@@ -92,7 +104,16 @@ impl Session {
         {
             return Ok(json!({"status":"unavailable"}));
         }
-        let Plan { action, step } = book.plan(operation, grant)?;
+        let Plan { action, step } =
+            if matches!(operation, Op::Suggest { .. } | Op::ConfirmSuggestion { .. }) {
+                if self.chat.pending() {
+                    return Err(Failure::Review);
+                }
+                self.suggest(&mut book, operation, home, grant).await?
+            } else {
+                book.suggested = None;
+                book.plan(operation, grant)?
+            };
         let writing = action.writes();
         let start = Instant::now();
         if writing {
@@ -110,6 +131,18 @@ impl Session {
             {
                 return Err(Failure::Expired);
             }
+        }
+        if let Some(review) = deletion {
+            if !matches!(&action, Action::Delete { .. }) {
+                return Err(Failure::Review);
+            }
+            self.binding
+                .authorize(
+                    home,
+                    &review,
+                    access.code.as_deref().ok_or(Failure::Review)?,
+                )
+                .map_err(|_| Failure::Review)?;
         }
         let revision = book.share.as_ref().map(|share| share.revision);
         let reviewed_until = book.share.as_ref().map(|share| share.until);
@@ -170,7 +203,21 @@ impl Session {
             until,
         });
         let mut data = book.project(action, step, reply.result, until)?;
-        if book.observation.is_some() {
+        if let Some(proposal) = book.review.as_ref().filter(|row| row.change.delete) {
+            let approval = pairing::Review {
+                id: proposal.handle.clone(),
+                summary: format!(
+                    "UIA {} · Notiz {} in Revision {} löschen",
+                    grant.instance.key.instance_id.as_str(),
+                    proposal.change.id,
+                    proposal.change.expected
+                ),
+            };
+            self.binding
+                .reviews(home, vec![approval])
+                .map_err(|_| Failure::Review)?;
+        }
+        if book.observation.is_some() || book.suggested.is_some() {
             data["writable"] = json!(reply.writable);
             data["valid_ms"] = json!(until.saturating_duration_since(start).as_millis());
             self.notebook = book;
@@ -179,7 +226,35 @@ impl Session {
     }
 }
 
+/// Only a digest of the explicitly opened plain owner note leaves this
+/// visit. Preview must return the very same message under a fresh grant.
+pub(super) struct ReminderNote {
+    pub(super) id: String,
+    pub(super) revision: u64,
+    pub(super) digest: blake3::Hash,
+    pub(super) until: Instant,
+}
+
 impl Notebook {
+    pub(super) fn reminder(self, handle: &str) -> Result<ReminderNote> {
+        let until = self.share.ok_or(Failure::Review)?.until;
+        let row = self.opened.ok_or(Failure::Review)?;
+        if row.handle != handle
+            || row.protected
+            || self.review.is_some()
+            || self.observation.is_none()
+            || until <= Instant::now()
+        {
+            return Err(Failure::Review);
+        }
+        Ok(ReminderNote {
+            id: row.id,
+            revision: row.revision,
+            digest: self.reminder.ok_or(Failure::Review)?,
+            until,
+        })
+    }
+
     fn next_page(&mut self, action: Option<Action>) -> Result<Option<String>> {
         let handle = action.as_ref().map(|_| token()).transpose()?;
         self.next = handle.clone().zip(action);
@@ -195,6 +270,7 @@ impl Notebook {
     ) -> Result<Value> {
         let proof = stamp(&result)?;
         match step {
+            Step::Suggest(draft) => return self.preview_suggestion(result, draft),
             Step::Renew => {
                 if self
                     .observation
@@ -274,6 +350,12 @@ impl Notebook {
                 self.rows.clear();
                 self.next = None;
                 let (entry, data) = note(&row)?;
+                self.reminder = (!row.protected
+                    && !row.archived
+                    && row.author == harw_protocol::uia::AssistantNoteAuthor::Owner
+                    && !row.id.starts_with("setup-")
+                    && text.len() <= harw_protocol::uia::ASSISTANT_REMINDER_BYTES)
+                    .then(|| blake3::hash(text.as_bytes()));
                 self.opened = Some(entry);
                 return Ok(json!({"status":"note","note":data,"text":text}));
             }
@@ -281,6 +363,7 @@ impl Notebook {
         }
         self.rows.clear();
         self.opened = None;
+        self.reminder = None;
         self.observation = Some((action.clone(), proof));
         match (action, result) {
             (

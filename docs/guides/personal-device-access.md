@@ -114,6 +114,22 @@ enrollment replaces the previous pairing. Avoid sending the message or starting 
 again until its outcome is known. A downloaded activity or source reference
 contains private identifiers. Keep those files in protected storage.
 
+## Discuss a local document
+
+In **Gespräch**, expand **Lokales Dokument einfügen**. The browser
+calculates a SHA-256 digest locally using Web Crypto on the secure origin.
+The default file reference includes the file size and digest. An image
+reference also identifies a PNG or JPEG signature. These options accept
+files up to 8 MiB. No path, filename or file bytes are uploaded. Anyone
+with the same bytes can recognize the digest.
+
+To share an excerpt, choose **UTF-8-Text einfügen** and select a plain
+UTF-8 file containing only the desired passage, at most 2048 bytes.
+This choice includes its complete text. Review the literal preview, choose
+**In Nachricht übernehmen** and check the whole message in the original
+composer. Only **Senden** submits it. A message including references is
+limited to 4096 UTF-8 bytes.
+
 ## Open a separately shared notebook
 
 Choose **Notizbuch** after selecting the assistant. The owner device must
@@ -131,6 +147,80 @@ periodically rechecks the same observation. No draft is retained after
 leaving. On a conflict or lost response, fetch the current state again.
 Do not retry the change without reviewing the observed revision.
 
+To save one visible conversation item, choose **Als Notiz vormerken** on
+the complete message. An edit grant is required. Review the exact text
+and the generated note ID, then choose **Als neue Notiz speichern**.
+The app rechecks the same item before saving, including when you opened
+an older page. It never replaces an existing note with that ID.
+
+Deleting a note requires the short-lived confirmation code from the
+enrolled device. Compare the exact note and revision before confirming.
+
+## Review preferences, memory and plans
+
+Select **Verwaltung** from an assistant with current chat access. Each
+area also requires its own owner authorization for this device. Choose a
+section to fetch it. Unavailable or older peers expose no controls.
+
+* **Lernvorschläge** shows each proposed value, scope and previous value
+  when known. Review one proposal and explicitly confirm acceptance or
+  rejection. The browser never receives the conversation that produced it
+  through this operation.
+* **Gedächtnis** shows authorized sources, selected readers and the write
+  target. Search lists names and rights. Open one record to read its text
+  if that right was granted. An independent withdrawal grant can permit
+  revoking a specific right without revealing the text. A profile containing
+  hidden sources cannot be replaced here. Project records are always
+  read-only. Their source selection is managed locally. The browser flags
+  results as incomplete when an authorized source is unavailable. An empty
+  result then applies only to reachable sources.
+* **Ziele und Plan** shows the shared goal, plan and task pages. Available
+  changes depend on each row's current status and grant. Editing a draft
+  or blocking a task does not start or stop any running job.
+
+The review expires within 90 seconds. Memory changes and blocking a goal
+or task also require a fresh code on the enrolled device. Compare the
+target, revision and displayed fingerprint before entering the code. If
+access changes or the response is lost, fetch the current state and check
+the result before taking further action. The browser never retries a write.
+
+## Manage reminders and optional contacts
+
+On the coordinator, the owner can review the following device-specific
+grants independently. Scheduling requires an existing notebook share.
+Omit `--allow-watch` when the device should only restrict contacts.
+Use `--access read` on the second command to share timing metadata alone.
+
+```sh
+harw uia notebook --device "$DEVICE" --instance "$INSTANCE" scheduling --access on
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access restrict --allow-watch
+```
+
+Check the proposed grant, then repeat the exact command with its own
+`--confirm` token. Use `--access off` without `--allow-watch` for revocation.
+
+In **Notizbuch**, open your own active plain-text note of at most 4096
+bytes. Choose **Als Erinnerung planen**. Enter a new schedule ID, local
+time and expiration. Verify the entire message, time zone and UTC instants.
+The preview binds the opened note revision. Changing that note invalidates
+the proposed reminder. In **Verwaltung → Zeitpläne**, you can delay a
+one-shot reminder within its original expiry, pause a scheduled entry or
+cancel an eligible entry. In-flight runs and pending publications stay
+locked. Creation, pause and cancellation require a fresh device code.
+
+In **Verwaltung → Kontakte und Hinweise** you can extend an existing
+quiet interval, pause optional conversations for up to 24 hours, withdraw
+one pending contact or stop future contacts. Keep every previously quiet
+minute in the contact's displayed time zone. Withdrawal and stopping
+require a device code. Stopping optional conversations leaves reminders
+independent.
+
+To enable foreground notices on this device, choose **Hinweise einschalten**
+and confirm with a device code. After pairing or resuming, open **Kontakte und
+Hinweise** to check this preference. An active browser checks the
+authorized unread marker during conversation refreshes. The indicator
+never marks messages read or sends a system notification.
+
 ## Inspect shared observations in the browser
 
 Select the exact assistant and open **Einstellungen**. Choose **Übergabe
@@ -145,6 +235,33 @@ same occurrence and question again. A changed assignment, grant, source or
 question invalidates the link. Match the finding, digest and revision in
 the separately authorized human DoD inbox before making a decision. The
 assistant cannot submit an answer. Reads disappear after at most 30 seconds.
+
+## Inspect the live context of one hosted session
+
+On the server, authorize only the device that created this ordinary hosted
+session. Confirm the session identifier, device and time limit locally.
+Keep the command open. Ctrl+C withdraws the grant. This mode excludes
+capture, subscription and progress logs.
+
+```sh
+harw diagnose allow --device "$DEVICE" --session "$SESSION" --seconds 180 --context
+```
+
+On that enrolled device, create a separate browser login while the grant
+is active. The code replaces the previous browser login. A new server grant
+or coordinator generation requires a new code.
+
+```sh
+harw uia web-login --host "$ALIAS" --origin https://chat.example.org --context-session "$SESSION"
+```
+
+Enter the code at `/assistant` and choose **Messwerte abrufen**. This login
+cannot open personal chats or ordinary diagnosis controls. A measurement
+comes from the live turn only. It displays the latest available request
+estimate, measured usage, compaction and pseudonymous identifiers without
+retrieving a transcript. Missing measurements remain unavailable. Signed
+differences compare the measured prompt count with its estimate. The view
+clears after at most 30 seconds. Refresh explicitly for a new observation.
 
 ## Diagnose an endpoint
 

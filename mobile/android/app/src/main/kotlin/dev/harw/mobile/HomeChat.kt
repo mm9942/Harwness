@@ -641,9 +641,9 @@ internal fun NewProjectDialog(
     onDismiss: () -> Unit,
     onCreate: (String, (String?) -> Unit) -> Unit,
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
-    var error by rememberSaveable { mutableStateOf<String?>(null) }
-    var working by rememberSaveable { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var working by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.directory_new_project)) },

@@ -71,13 +71,13 @@
 //! | action | steps |
 //! |---|---|
 //! | `enable` | config check (present, valid, `active_profile`), `systemctl daemon-reload`, `systemctl enable --now harw-dod.target` |
-//! | `disable` | disable and stop the observation units, stop the Escalator socket and service, then disable and stop the Warden socket and service (both optional steps tolerate failure) |
+//! | `disable` | refuse unresolved Warden state or Escalator access, disable and stop observation, stop the optional static units while holding the withdrawal lock |
 //! | `restart` | config check, `systemctl daemon-reload`, `systemctl restart harw-dod.target` |
-//! | `warden enable` | `install -d -m 0750 /etc/harw-dod` (only when missing), create `/etc/harw-dod/warden.enable`, `systemctl daemon-reload`, `systemctl enable --now harw-warden.socket` |
-//! | `warden disable` | `systemctl disable --now harw-warden.socket harw-warden.service`, remove the flag file |
+//! | `warden enable` | exclude concurrent withdrawal, create the opt-in flag, reload units, start and check the static socket |
+//! | `warden disable` | under the same withdrawal guard, stop the static units and remove the flag file |
 //!
 //! `warden disable` has no Makefile target; it undoes `enable-warden`. A
-//! test compares the `systemctl` calls of `enable`, `restart` and `disable`
+//! test compares the `systemctl` calls of `enable`, `warden enable`, `restart` and `disable`
 //! with the `"$systemctl_bin"` lines of the matching `service.sh` arms.
 //!
 //! `disable` deliberately does not name the opt-in
@@ -130,6 +130,9 @@ use crate::output::Printer;
 
 #[cfg(feature = "onion-dod-client")]
 mod assigned;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod overview_binding;
+mod withdrawal;
 
 /// Exit code: success.
 pub(crate) const EXIT_OK: i32 = 0;
@@ -280,6 +283,8 @@ pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
     let outcome = match action {
         DodAction::Inbox(args) => crate::dod_operator_cmd::inbox(global, args),
         DodAction::Answer(args) => crate::dod_operator_cmd::answer(global, args),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DodAction::OverviewBinding { device } => overview_binding::run(global, &device),
         #[cfg(feature = "onion-dod-client")]
         DodAction::Assigned { hosts } => {
             // Hold the original authenticated visits through the single
@@ -436,7 +441,7 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
             json!({"state": "authenticated_hosts_required"}),
         ),
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        DodAction::Assistant(_) => Outcome::new(
+        DodAction::Assistant(_) | DodAction::OverviewBinding { .. } => Outcome::new(
             EXIT_REFUSED,
             "Die DoD-Zuweisung benötigt den authentifizierten Owner und das aktuelle Profil.",
             json!({"state": "authenticated_owner_required"}),
@@ -532,7 +537,7 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
             action: DodConfigAction::Suggest { drop_in },
         } => config_suggest(&env.cgroup_root, &env.root_candidates, drop_in),
         DodAction::Enable => enable(env, system),
-        DodAction::Disable => disable(system),
+        DodAction::Disable => disable(env, system),
         DodAction::Restart => restart(env, system),
         DodAction::Warden { action } => match action {
             DodWardenAction::Status => warden_status(env),
@@ -1477,7 +1482,7 @@ fn enable(env: &DodEnv, system: &mut dyn System) -> Outcome {
         "enable",
         system,
         &[&["daemon-reload"], &["enable", "--now", "harw-dod.target"]],
-        "Observation target enabled and started; Warden remains disabled.",
+        "Observation target enabled and started. Independent Warden activation unchanged.",
     )
 }
 
@@ -1495,43 +1500,54 @@ fn restart(env: &DodEnv, system: &mut dyn System) -> Outcome {
     )
 }
 
-fn disable(system: &mut dyn System) -> Outcome {
+fn disable(env: &DodEnv, system: &mut dyn System) -> Outcome {
     if let Some(refused) = require_root("disable", system) {
         return refused;
     }
+    let maintenance = match withdrawal::acquire(env) {
+        Ok(guard) => guard,
+        Err(reason) => return withdrawal::refused("disable", reason),
+    };
     let mut stop: Vec<&str> = vec!["disable", "--now"];
     stop.extend(OBSERVATION_UNITS);
     let outcome = run_steps(
         "disable",
         system,
         &[stop.as_slice()],
-        "Observation stopped and disabled. Escalator and Warden cleanup attempted.",
+        "Observation stopped and disabled.",
     );
     if outcome.code != EXIT_OK {
         return outcome;
     }
-    // Stop the optional approval endpoint before withdrawing its Warden
-    // dependency. Packages without either endpoint can still disable DoD.
+    // Older observation-only packages have no private state or endpoints.
+    // Without a lock, never attempt to stop an independently activated unit.
+    if maintenance.is_none() {
+        return outcome;
+    }
     let mut json = outcome.json;
-    for (component, mut args, units) in [
-        ("escalator", vec!["stop"], ESCALATOR_UNITS),
-        ("warden", vec!["disable", "--now"], WARDEN_UNITS),
+    for (component, units) in [
+        ("escalator", ESCALATOR_UNITS),
+        ("warden", WARDEN_UNITS),
     ] {
+        let mut args = vec!["stop"];
         args.extend(units);
         let result = system.systemctl(&args);
         if let Some(object) = json.as_object_mut() {
-            object.insert(
-                component.to_owned(),
-                match result {
-                    Ok(()) => json!({ "ran": systemctl_line(&args) }),
-                    Err(error) => {
-                        json!({ "ran": systemctl_line(&args), "ignored_error": truncate(&error) })
-                    }
-                },
+            object.insert(component.to_owned(), json!({ "ran": systemctl_line(&args) }));
+        }
+        if let Err(error) = result {
+            json["ok"] = json!(false);
+            json[component]["error"] = json!(truncate(&error));
+            return Outcome::new(
+                EXIT_FAILURE,
+                format!("{} Stop of {component} failed. Verify the unit state independently.", outcome.text),
+                json,
             );
         }
     }
-    Outcome::new(EXIT_OK, outcome.text, json)
+    let text = format!("{} Independent services and sockets stopped. Warden opt-in unchanged.", outcome.text);
+    json["message"] = json!(&text);
+    Outcome::new(EXIT_OK, text, json)
 }
 
 fn flag_present(flag: &Path) -> Result<bool, String> {
@@ -1582,7 +1598,7 @@ fn warden_status(env: &DodEnv) -> Outcome {
         },
     );
     let text = format!(
-        "warden     {state}\nflag       {} {flag_state}\nsocket     {} {socket_text}",
+        "activation {state}\nflag       {} {flag_state}\nsocket     {} {socket_text}\npolicy     effect unknown from activation. Check exact target readback and independent audit.\nwithdrawal pending holds and approvals require a separate root check.",
         flag.display(),
         WARDEN_UNITS[0]
     );
@@ -1591,6 +1607,9 @@ fn warden_status(env: &DodEnv) -> Outcome {
         text,
         json!({
             "warden": state,
+            "activation": state,
+            "policy_effect": "unknown",
+            "withdrawal_checked": false,
             "flag": { "path": ops::bounded(&flag.to_string_lossy()), "state": flag_state },
             "socket": socket_text,
         }),
@@ -1631,6 +1650,10 @@ fn warden_enable(env: &DodEnv, system: &mut dyn System) -> Outcome {
     if let Some(refused) = require_root("warden enable", system) {
         return refused;
     }
+    let _activation = match withdrawal::activation(env) {
+        Ok(guard) => guard,
+        Err(reason) => return withdrawal::refused("warden enable", reason),
+    };
     let flag = &env.client.warden_flag;
     if let Err(error) = create_flag(flag) {
         return Outcome::new(
@@ -1642,8 +1665,8 @@ fn warden_enable(env: &DodEnv, system: &mut dyn System) -> Outcome {
     let mut outcome = run_steps(
         "warden enable",
         system,
-        &[&["daemon-reload"], &["enable", "--now", WARDEN_UNITS[0]]],
-        "Warden guard file created and socket enabled/started.",
+        &[&["daemon-reload"], &["start", WARDEN_UNITS[0]], &["is-active", "--quiet", WARDEN_UNITS[0]]],
+        "Warden opt-in present and static socket active. Policy effect requires independent readback.",
     );
     if outcome.code == EXIT_OK {
         outcome.text = format!("{}\n{KILL_REMINDER}", outcome.text);
@@ -1654,6 +1677,10 @@ fn warden_enable(env: &DodEnv, system: &mut dyn System) -> Outcome {
             );
             object.insert("reminder".to_owned(), json!(KILL_REMINDER));
         }
+    } else {
+        outcome.text.push_str("\nWarden opt-in remains present. Check socket and service state before retrying.");
+        outcome.json["flag_present"] = json!(true);
+        outcome.json["activation"] = json!("unknown");
     }
     outcome
 }
@@ -1662,13 +1689,22 @@ fn warden_disable(env: &DodEnv, system: &mut dyn System) -> Outcome {
     if let Some(refused) = require_root("warden disable", system) {
         return refused;
     }
-    let mut steps: Vec<&str> = vec!["disable", "--now"];
+    let _maintenance = match withdrawal::acquire(env) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Outcome::new(
+            EXIT_OK,
+            "Warden opt-in, socket and state absent. No unit changed.".to_owned(),
+            json!({"action": "warden disable", "ok": true, "units_changed": false}),
+        ),
+        Err(reason) => return withdrawal::refused("warden disable", reason),
+    };
+    let mut steps: Vec<&str> = vec!["stop"];
     steps.extend(WARDEN_UNITS);
     let mut outcome = run_steps(
         "warden disable",
         system,
         &[steps.as_slice()],
-        "Warden socket and service disabled; guard file removed.",
+        "Warden socket and service stopped. Guard file removed.",
     );
     if outcome.code != EXIT_OK {
         return outcome;
@@ -1683,10 +1719,11 @@ fn warden_disable(env: &DodEnv, system: &mut dyn System) -> Outcome {
             return Outcome::new(
                 EXIT_FAILURE,
                 format!(
-                    "`harw dod warden disable`: units disabled, but {}",
+                    "`harw dod warden disable`: socket and service stopped. Guard removal failed. Check activation before retrying. {}",
                     ops::bounded(&error)
                 ),
-                json!({ "action": "warden disable", "ok": false, "error": ops::bounded(&error) }),
+                json!({ "action": "warden disable", "ok": false, "error": ops::bounded(&error),
+                    "units_stopped": true, "flag_removed": false, "activation": "unknown" }),
             );
         }
     }
@@ -1864,6 +1901,72 @@ mod tests {
             .iter()
             .map(|line| line.iter().map(|arg| (*arg).to_owned()).collect())
             .collect()
+    }
+
+    fn warden_state(env: &DodEnv) -> TestResult<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let state = env.doctor.root.join("var/lib/harw-warden");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&state).map_err(ctx("state"))?;
+        Ok(state)
+    }
+
+    #[test]
+    fn withdrawal_refuses_inflight_or_unverified_warden_state_before_any_stop() -> TestResult {
+        use rustix::fs::{flock, FlockOperation::NonBlockingLockShared};
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let env = env_in(dir.path());
+        let state = warden_state(&env)?;
+        create_flag(&env.client.warden_flag).map_err(ctx("flag"))?;
+        let refusal = || {
+            for action in [
+                DodAction::Disable,
+                DodAction::Warden { action: DodWardenAction::Disable },
+            ] {
+                let mut system = FakeSystem::new(0);
+                let result = execute(action, &env, &mut system);
+                assert_eq!(result.code, EXIT_REFUSED, "{}", result.text);
+                assert_eq!(result.json["units_changed"], false);
+                assert!(system.calls.is_empty());
+                assert!(env.client.warden_flag.is_file());
+            }
+        };
+        let busy = fs::File::open(&state).map_err(ctx("state pin"))?;
+        flock(&busy, NonBlockingLockShared).map_err(ctx("shared"))?;
+        refusal();
+        drop(busy);
+        for (name, value) in [
+            ("holds.v2.json", r#"{"version":2,"holds":[{}]}"#),
+            ("holds.v2.json", r#"{"version":2,"holds":[],"replacement":{}}"#),
+            ("holds.v2.json", r#"{"version":2,"holds":[],"extra":false}"#),
+            ("holds.v2.json", "{"),
+            ("containment.v1.json", r#"{"version":1,"containments":[{}]}"#),
+        ] {
+            let path = state.join(name);
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(&path).map_err(ctx("open state"))?
+                .write_all(value.as_bytes()).map_err(ctx("state fixture"))?;
+            refusal();
+            fs::remove_file(path).map_err(ctx("remove state fixture"))?;
+        }
+        let marker = env.client.warden_flag.with_file_name("escalator.enable");
+        create_flag(&marker).map_err(ctx("escalator marker"))?;
+        refusal();
+        fs::remove_file(&marker).map_err(ctx("remove escalator marker"))?;
+        let holds = env.doctor.root.join("run/harw-warden/holds");
+        fs::create_dir_all(holds.join("readback")).map_err(ctx("markers"))?;
+        fs::write(holds.join("42"), []).map_err(ctx("marker"))?;
+        refusal();
+        fs::remove_file(holds.join("42")).map_err(ctx("remove marker"))?;
+        let guard = withdrawal::acquire(&env).map_err(ctx("acquire"))?;
+        let reader = fs::File::open(&state).map_err(ctx("live reader"))?;
+        assert!(flock(&reader, NonBlockingLockShared).is_err());
+        drop(guard);
+        flock(&reader, NonBlockingLockShared).map_err(ctx("post withdrawal"))?;
+        Ok(())
     }
 
     fn valid_config(path: Option<&Path>) -> Result<ConfigReport, DodClientError> {
@@ -2102,6 +2205,7 @@ mod tests {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut env = env_in(dir.path());
         env.read_config = valid_config;
+        warden_state(&env)?;
 
         let mut system = FakeSystem::new(0);
         let outcome = execute(DodAction::Enable, &env, &mut system);
@@ -2110,7 +2214,7 @@ mod tests {
             system.calls,
             calls(&[&["daemon-reload"], &["enable", "--now", "harw-dod.target"]])
         );
-        assert!(outcome.text.contains("Warden remains disabled"));
+        assert!(outcome.text.contains("Warden activation unchanged"));
 
         let mut system = FakeSystem::new(0);
         let outcome = execute(DodAction::Restart, &env, &mut system);
@@ -2124,8 +2228,8 @@ mod tests {
         system.fail_when = Some("harw-warden.socket");
         let outcome = execute(DodAction::Disable, &env, &mut system);
         assert_eq!(
-            outcome.code, EXIT_OK,
-            "warden failure is ignored: {}",
+            outcome.code, EXIT_FAILURE,
+            "warden failure is reported: {}",
             outcome.text
         );
         assert_eq!(
@@ -2141,22 +2245,22 @@ mod tests {
                 ],
                 &["stop", "harw-escalator.socket", "harw-escalator.service"],
                 &[
-                    "disable",
-                    "--now",
+                    "stop",
                     "harw-warden.socket",
                     "harw-warden.service"
                 ],
             ])
         );
         assert!(outcome.json["escalator"]["ran"].is_string());
-        assert!(outcome.json["warden"]["ignored_error"].is_string());
+        assert!(outcome.json["warden"]["error"].is_string());
 
         let mut system = FakeSystem::new(0);
         system.fail_when = Some("harw-escalator.socket");
         let outcome = execute(DodAction::Disable, &env, &mut system);
-        assert_eq!(outcome.code, EXIT_OK, "{}", outcome.text);
-        assert!(outcome.json["escalator"]["ignored_error"].is_string());
-        assert!(outcome.json["warden"]["ran"].is_string());
+        assert_eq!(outcome.code, EXIT_FAILURE, "{}", outcome.text);
+        assert!(outcome.json["escalator"]["error"].is_string());
+        assert_eq!(system.calls.len(), 2);
+        assert!(outcome.json.get("warden").is_none());
 
         let mut system = FakeSystem::new(0);
         system.fail_when = Some("harw-dod.target");
@@ -2174,14 +2278,13 @@ mod tests {
         assert_eq!(outcome.code, EXIT_OK, "{}", outcome.text);
         assert_eq!(system.calls.len(), 3, "{:?}", system.calls);
         let warden = calls(&[&[
-            "disable",
-            "--now",
+            "stop",
             "harw-warden.socket",
             "harw-warden.service",
         ]]);
         assert_eq!(system.calls.last(), warden.first(), "{:?}", system.calls);
         assert!(outcome.json.pointer("/warden/ran").is_some());
-        assert!(outcome.json.pointer("/warden/ignored_error").is_none());
+        assert!(outcome.json.pointer("/warden/error").is_none());
         Ok(())
     }
 
@@ -2302,8 +2405,10 @@ mod tests {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut env = env_in(dir.path());
         env.read_config = valid_config;
+        warden_state(&env)?;
         for (action, arm) in [
             (DodAction::Enable, "enable"),
+            (DodAction::Warden { action: DodWardenAction::Enable }, "enable-warden"),
             (DodAction::Restart, "restart"),
             (DodAction::Disable, "disable"),
         ] {
@@ -2320,7 +2425,7 @@ mod tests {
         stop.extend(OBSERVATION_UNITS);
         let mut escalator: Vec<&str> = vec!["stop"];
         escalator.extend(ESCALATOR_UNITS);
-        let mut warden: Vec<&str> = vec!["disable", "--now"];
+        let mut warden: Vec<&str> = vec!["stop"];
         warden.extend(WARDEN_UNITS);
         assert_eq!(
             service_sh_calls(&script, "disable")?,
@@ -2383,7 +2488,8 @@ mod tests {
                 system.calls,
                 calls(&[
                     &["daemon-reload"],
-                    &["enable", "--now", "harw-warden.socket"]
+                    &["start", "harw-warden.socket"],
+                    &["is-active", "--quiet", "harw-warden.socket"]
                 ])
             );
             assert!(
@@ -2414,6 +2520,7 @@ mod tests {
             .collect();
         created.sort();
         assert_eq!(created, ["etc-harw-dod"]);
+        warden_state(&env)?;
 
         let mut system = FakeSystem::new(0);
         let outcome = execute(
@@ -2427,13 +2534,33 @@ mod tests {
         assert_eq!(
             system.calls,
             calls(&[&[
-                "disable",
-                "--now",
+                "stop",
                 "harw-warden.socket",
                 "harw-warden.service"
             ]])
         );
         assert!(!flag.exists(), "flag removed");
+        Ok(())
+    }
+
+    #[test]
+    fn activation_waits_for_withdrawal_but_can_restore_recovery_with_a_pending_hold() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let env = env_in(dir.path());
+        let state = warden_state(&env)?;
+        let guard = withdrawal::acquire(&env).map_err(ctx("maintenance"))?;
+        let mut system = FakeSystem::new(0);
+        let result = warden_enable(&env, &mut system);
+        assert_eq!(result.code, EXIT_REFUSED);
+        assert!(system.calls.is_empty());
+        assert!(!env.client.warden_flag.exists());
+        drop(guard);
+        let holds = state.join("holds.v2.json");
+        fs::write(&holds, br#"{"version":2,"holds":[{}]}"#).map_err(ctx("fixture"))?;
+        let result = warden_enable(&env, &mut system);
+        assert_eq!(result.code, EXIT_OK);
+        assert!(env.client.warden_flag.exists());
+        assert_eq!(fs::read(&holds).map_err(ctx("hold"))?, br#"{"version":2,"holds":[{}]}"#);
         Ok(())
     }
 

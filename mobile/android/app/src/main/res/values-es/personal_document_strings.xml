@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_document_add">Elegir un documento local</string>
+    <string name="personal_document_file">Referencia de archivo</string>
+    <string name="personal_document_image">Referencia de imagen (JPEG o PNG)</string>
+    <string name="personal_document_text">Citar un archivo de texto UTF-8</string>
+    <string name="personal_document_privacy">Las referencias solo incluyen el tamaño y SHA-256, hasta 8 MiB. Al citar se incluye el texto completo, hasta 2048 bytes. Al enviar compartes el borrador con esta conversación y su modelo.</string>
+    <string name="personal_document_waiting">Documento seleccionado. Vuelve a abrir este asistente y sus últimos mensajes para revisar el borrador en cinco minutos.</string>
+    <string name="personal_document_discard">Descartar documento</string>
+    <string name="personal_document_review">Añadir al borrador para revisar</string>
+    <string name="personal_document_failed">No se pudo preparar el documento. Comprueba la selección, el formato y el tamaño.</string>
+</resources>

@@ -2,6 +2,8 @@
 //! local and private profiles are disjoint sealed stores. Only a hosted
 //! profile is reachable from a gateway, and only by exact record selector.
 
+mod clients;
+pub(crate) use clients::install_memory;
 mod inference;
 mod local;
 mod model;
@@ -75,6 +77,9 @@ enum Mode {
 #[derive(Debug, Subcommand, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Action {
+    /// Begrenzte Speicherverwaltung für dieses Owner-Gerät freigeben.
+    #[command(subcommand)]
+    Clients(clients::Command),
     /// Einzelne Speicher auf getrennten, authentifizierten Internal-Diensten freigeben.
     #[command(subcommand)]
     Remote(remote::Command),
@@ -233,6 +238,7 @@ impl Action {
         matches!(
             self,
             Self::Status
+                | Self::Clients(clients::Command::Status)
                 | Self::Read(_)
                 | Self::Inspect(_)
                 | Self::Search { .. }
@@ -249,6 +255,11 @@ impl Action {
         matches!(
             self,
             Self::Status
+                | Self::Clients(
+                    clients::Command::Status
+                        | clients::Command::Revoke
+                        | clients::Command::Unproject(_)
+                )
                 | Self::Inspect(_)
                 | Self::Revoke(_)
                 | Self::Forget { .. }
@@ -293,6 +304,9 @@ pub(super) fn run(
         .is_some_and(|v| v.len() != 64 || !v.bytes().all(|c| c.is_ascii_hexdigit()))
     {
         return Err(INVALID_CONFIRMATION.into());
+    }
+    if args.mode != Mode::Hosted && matches!(args.action, Action::Clients(_)) {
+        return Err("Für lokale und private Speicher gibt es keine Gerätefreigabe.".into());
     }
     if args.mode != Mode::Hosted && args.action.discloses() {
         return Err(
@@ -369,17 +383,30 @@ pub(super) fn run(
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    let enroll = matches!(args.action, Action::Clients(clients::Command::Share { .. }));
     let work = |directory: &File, catalog: &PersonalUiaRecord, source_epoch| {
         require_host(&home, catalog, &args.action)?;
         let member = target.member();
-        let send = args
-            .action
-            .discloses()
+        require_owner(target.remote_dir(), member)?;
+        if enroll {
+            crate::personal_uia_grant::require_delegate_owner(target.remote_dir(), member)?;
+        }
+        let send = (args.action.discloses() || enroll)
             .then(|| target.current_send_grant())
             .transpose()?;
+        if enroll
+            && !send.as_ref().is_some_and(|grant| {
+                grant
+                    .capabilities
+                    .contains(&harw_protocol::uia::AssistantCapability::Discover)
+            })
+        {
+            return Err(HostError::Revoked);
+        }
         let apply = || {
             let route = send
                 .as_ref()
+                .filter(|_| args.action.discloses())
                 .map(|_| observation_processor(&home, &target, catalog))
                 .transpose()?;
             let context = Context {
@@ -398,6 +425,10 @@ pub(super) fn run(
                 digest(&(target.profile_name(), target.directory_identity()?, catalog))?;
             let recheck = || {
                 require_host(&home, catalog, &args.action)?;
+                require_owner(target.remote_dir(), member)?;
+                if enroll {
+                    crate::personal_uia_grant::require_delegate_owner(target.remote_dir(), member)?;
+                }
                 #[cfg(feature = "onion-internal-probe")]
                 if remote_pins.as_ref().is_some_and(|pins| !pins.current()) {
                     return Err(HostError::Revoked);
@@ -419,11 +450,17 @@ pub(super) fn run(
             )
         };
         match &send {
+            Some(current) if enroll => target.with_current_work_grant(
+                source_epoch.ok_or(HostError::Revoked)?,
+                current.revision,
+                current.expires_at,
+                apply,
+            ),
             Some(current) => target.with_current_recall_grant(current, apply),
             None => apply(),
         }
     };
-    if matches!(&args.action, Action::Remote(c) if !c.cleanup()) {
+    if enroll || matches!(&args.action, Action::Remote(c) if !c.cleanup()) {
         target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
             work(directory, catalog, Some(epoch))
         })
@@ -431,6 +468,14 @@ pub(super) fn run(
         target.with_current_work_directory(|directory, catalog| work(directory, catalog, None))
     }
     .map_err(|error| error.to_string())
+}
+
+fn require_owner(remote: &Path, member: &VerifiedUserMembership) -> Result<(), HostError> {
+    let device = crate::personal_uia_grant::active_device(remote, member)?;
+    if device.tier != harw_types::PermissionTier::Owner {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
 }
 
 fn require_host(
@@ -459,6 +504,7 @@ fn execute(
     let mut state = store.read()?;
     if args.action.readonly() {
         let reply = match &args.action {
+            Action::Clients(clients::Command::Status) => state.client_status(context)?,
             Action::Search { limit } => {
                 state.search(context, body.ok_or_else(unavailable)?, *limit)?
             }
@@ -505,6 +551,10 @@ fn execute(
         Action::Mount(mount) => Some(mount.probe(context, namespace.mode)?),
         _ => None,
     };
+    let projects = match &args.action {
+        Action::Clients(command) => state.review_projects(context, command)?,
+        _ => Vec::new(),
+    };
     let token = digest(&(
         "uia-space-review/v1",
         &mounted,
@@ -517,15 +567,23 @@ fn execute(
         context.send.map(|s| (s.revision, s.expires_at)),
     ))?
     .to_string();
+    let token = if projects.is_empty() {
+        token
+    } else {
+        digest(&("uia-client-project-review/v1", token, &projects))?.to_string()
+    };
     if args.confirm.as_ref().is_some_and(|value| value != &token) {
         return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
     }
     if !state.has_room(
-        1,
+        1 + projects.len(),
         matches!(&args.action, Action::Remote(c) if c.cleanup())
             || matches!(
                 args.action,
-                Action::Revoke(_) | Action::Forget { .. } | Action::ForgetTurn { .. }
+                Action::Revoke(_)
+                    | Action::Forget { .. }
+                    | Action::ForgetTurn { .. }
+                    | Action::Clients(clients::Command::Revoke | clients::Command::Unproject(_))
             ),
     ) {
         return Err(HostError::Busy(
@@ -537,7 +595,12 @@ fn execute(
         .checked_add(1)
         .and_then(NonZeroU64::new)
         .ok_or_else(unavailable)?;
-    let outcome = state.apply(context, &args.action, body, next, commit, mounted.as_ref())?;
+    let outcome = match &args.action {
+        Action::Clients(command) => {
+            state.change_clients(context, command, next, confirmation_scope, &projects)?
+        }
+        _ => state.apply(context, &args.action, body, next, commit, mounted.as_ref())?,
+    };
     let mut report = json!({
         "state": if commit { "applied" } else { "preview" },
         "instance": context.catalog.instance.instance_id.as_str(),
@@ -565,6 +628,12 @@ fn execute(
         },
     );
     store.commit(&state, outcome.deadline, || {
+        if projects
+            .iter()
+            .any(|pin| !pin.current(&state, context, outcome.deadline))
+        {
+            return Err(HostError::Revoked);
+        }
         if let (Action::Mount(mount), Some(pin)) = (&args.action, mounted)
             && mount.probe(context, namespace.mode)? != pin
         {

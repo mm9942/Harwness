@@ -40,7 +40,15 @@ pub(super) enum Input<'a> {
     },
 }
 
-impl Context<'_> {
+pub(super) struct MessageSource<'a> {
+    pub catalog: &'a PersonalUiaCatalog,
+    pub record: &'a PersonalUiaRecord,
+    pub path: &'a Path,
+    pub member: &'a harw_session_host::membership::VerifiedUserMembership,
+    pub epoch: NonZeroU64,
+}
+
+impl MessageSource<'_> {
     pub(super) fn message(
         &self,
         source: &AssistantOwnerWorkReference,
@@ -60,12 +68,12 @@ impl Context<'_> {
                 "Der Beleg gehört nicht zur exakten Präferenzanweisung.".into(),
             ));
         }
-        let transcripts = TranscriptStore::new(&self.target.instance_dir().join("transcripts"));
+        let transcripts = TranscriptStore::new(&self.path.join("transcripts"));
         let receipt = read_persistent_uia_completed_receipt(
             self.catalog,
             self.record,
             &transcripts,
-            self.target.member(),
+            self.member,
             PersonalUiaReceiptRequest {
                 client_request_id: &source.client_request_id,
                 user_message: &source.user_message,
@@ -90,6 +98,25 @@ impl Context<'_> {
             value: Some(value),
             replaces,
         })
+    }
+}
+
+impl Context<'_> {
+    pub(super) fn message(
+        &self,
+        source: &AssistantOwnerWorkReference,
+        policy: Policy,
+        value: PreferenceValue,
+        replaces: Option<ContentDigest>,
+    ) -> Result<Observation, HostError> {
+        MessageSource {
+            catalog: self.catalog,
+            record: self.record,
+            path: &self.target.instance_dir(),
+            member: self.target.member(),
+            epoch: self.epoch,
+        }
+        .message(source, policy, value, replaces)
     }
 
     pub(super) fn work(
@@ -173,8 +200,8 @@ impl Context<'_> {
         })
     }
 
-    fn gate(
-        &self,
+    pub(super) fn gate(
+        snapshot: &Snapshot,
         event: Observation,
         base: &PersonalPersonaProjection,
         policy: Policy,
@@ -184,7 +211,7 @@ impl Context<'_> {
             || !base.permits_learning(slot.field, policy.mode == Mode::Automatic)
             || slot.work() != matches!(event.evidence, Evidence::VerifiedWork { .. })
             || slot.work() && policy.mode == Mode::Automatic
-            || self.snapshot.fields.owner().owns(slot.field)
+            || snapshot.fields.owner().owns(slot.field)
         {
             return Err(HostError::Revoked);
         }
@@ -194,8 +221,7 @@ impl Context<'_> {
         if value.field() != slot.field {
             return Err(HostError::Revoked);
         }
-        let existing = self
-            .snapshot
+        let existing = snapshot
             .fields
             .preferences()
             .iter()
@@ -226,7 +252,7 @@ impl Context<'_> {
         // can still intentionally override a broader, different default.
         let now = Timestamp::now();
         let projected = base
-            .at(&self.snapshot.fields, slot.scope, now)
+            .at(&snapshot.fields, slot.scope, now)
             .map_err(|_| HostError::Revoked)?;
         let same = match slot.field {
             PreferenceField::CommunicationStyle => {
@@ -285,7 +311,7 @@ impl Context<'_> {
                 }));
             }
             let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
-            let verdict = if reject { Verdict::Rejected } else { self.gate(event, &base, policy)? };
+            let verdict = if reject { Verdict::Rejected } else { Self::gate(&self.snapshot, event, &base, policy)? };
             let route = if use_model {
                 let route = processor(&config, self.record)?;
                 if !policy.allow_model || policy.processor != Some(ContentDigest::of(route.as_bytes()))

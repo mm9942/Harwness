@@ -38,6 +38,10 @@ pub struct AssignedIncident {
 }
 
 pub(super) fn valid(snapshot: &Snapshot) -> bool {
+    valid_rows(snapshot, false)
+}
+
+pub(super) fn valid_rows(snapshot: &Snapshot, overview: bool) -> bool {
     if snapshot.assignments.is_empty() {
         return true;
     }
@@ -129,7 +133,8 @@ pub(super) fn valid(snapshot: &Snapshot) -> bool {
                         .count()
                         == 1
             }
-            (None, AssignmentAdvice::AwaitingOwner) | (Some(_), _) => false,
+            (None, AssignmentAdvice::AwaitingOwner) => overview,
+            (Some(_), _) => false,
             (None, _) => true,
         }
     })

@@ -5,6 +5,7 @@ fn fixture() -> State {
         version: 1,
         binding: Binding {
             alias: "test".into(),
+            context: None,
             origin: "https://ui.example".into(),
             enrollment: "fixture".into(),
             generation: "one".into(),

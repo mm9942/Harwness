@@ -22,6 +22,11 @@ pub const METHOD_ASSISTANT_INBOX: &str = "assistant.inbox";
 pub const METHOD_ASSISTANT_PERMISSIONS: &str = "assistant.permissions.get";
 pub const METHOD_ASSISTANT_SETUP: &str = "assistant.setup.get";
 pub const METHOD_ASSISTANT_WORKBENCH: &str = "assistant.workbench";
+pub const METHOD_ASSISTANT_LEARNING: &str = "assistant.learning";
+pub const METHOD_ASSISTANT_MEMORY: &str = "assistant.memory";
+pub const METHOD_ASSISTANT_PLANNING: &str = "assistant.planning";
+pub const METHOD_ASSISTANT_OUTREACH: &str = "assistant.outreach";
+pub const METHOD_ASSISTANT_SCHEDULING: &str = "assistant.scheduling";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_SESSION_CREATE: &str = "session.create";
 pub const METHOD_SESSION_ATTACH: &str = "session.attach";
@@ -213,6 +218,10 @@ pub const GATEWAY_ADMIN_METHODS: &[&str] = &[
 pub const METHOD_CLOUD_FILES: &str = "cloud.files";
 /// Read-only, feature-gated security snapshot.
 pub const METHOD_DOD_SNAPSHOT: &str = "dod.snapshot";
+/// A separate read-only projection of admitted sources with no decision handles.
+pub const METHOD_DOD_OVERVIEW: &str = "dod.overview";
+/// Manage this authenticated enrollment's optional private wake registration.
+pub const METHOD_DOD_WAKE: &str = "dod.wake";
 /// Answer one exact operator triage question; never a Warden action.
 pub const METHOD_DOD_ASK_ANSWER: &str = "dod.ask.answer";
 /// Read a retained receipt for one exact triage answer under its original grant.

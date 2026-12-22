@@ -19,6 +19,7 @@ pub use delivery::{
 };
 pub use activity::AssistantJobStatusProvider;
 pub use delivery::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
+pub use delivery::{AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider};
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{

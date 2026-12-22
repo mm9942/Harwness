@@ -105,6 +105,23 @@ struct Table {
     receipts: usize,
 }
 
+impl Table {
+    fn check_capacity(&self, device: &DeviceId) -> Result<(), Refusal> {
+        if self.receipts >= MAX_RECEIPTS
+            || self.active.len() >= MAX_JOBS
+            || self
+                .active
+                .values()
+                .filter(|job| &job.device == device)
+                .count()
+                >= MAX_DEVICE_JOBS
+        {
+            return Err(Refusal::Busy);
+        }
+        Ok(())
+    }
+}
+
 /// Service composed only from a root-owned startup file and separate grants.
 pub struct OperatorCommandService {
     execution_scope: ExecutionScope,
@@ -468,17 +485,7 @@ impl CommandAuthority {
         if !available {
             return Err(Refusal::Unavailable);
         }
-        if table.receipts >= MAX_RECEIPTS
-            || table.active.len() >= MAX_JOBS
-            || table
-                .active
-                .values()
-                .filter(|job| job.device == self.identity.device)
-                .count()
-                >= MAX_DEVICE_JOBS
-        {
-            return Err(Refusal::Busy);
-        }
+        table.check_capacity(&self.identity.device)?;
         if !ingress_current() {
             return Err(Refusal::Unavailable);
         }

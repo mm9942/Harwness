@@ -1,0 +1,140 @@
+//! Device-bound wake registration. Authenticated scope is selected by the
+//! transport. A registration confers no authority to read or answer an event.
+
+use super::digest_hex;
+use crate::PortError;
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Upper bound for the complete JSON envelope, including whitespace.
+pub const MAX_WAKE_MESSAGE_BYTES: usize = 8 * 1024;
+/// The host chooses the expiration, including on token rotation.
+pub const MAX_WAKE_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// The bearer is write-only. Keep the entire request out of diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WakeRequest {
+    #[serde(deserialize_with = "empty_inspect")]
+    Inspect,
+    Register {
+        expected_authority: String,
+        expected_revision: u64,
+        token: String,
+    },
+    Withdraw {
+        expected_authority: String,
+        expected_revision: u64,
+    },
+}
+
+// Serde's internally tagged unit visitor ordinarily ignores extra fields.
+// Inspect must reject selectors, tokens and revisions just like the writes.
+fn empty_inspect<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
+}
+
+fn invalid() -> PortError {
+    PortError::Protocol("invalid DoD wake registration".into())
+}
+
+impl WakeRequest {
+    pub const MIN_TOKEN_BYTES: usize = 32;
+    pub const MAX_TOKEN_BYTES: usize = 4096;
+
+    /// Validate in place, including after opening an encrypted registration.
+    #[must_use]
+    pub fn valid_token(token: &str) -> bool {
+        (Self::MIN_TOKEN_BYTES..=Self::MAX_TOKEN_BYTES).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    }
+
+    pub fn validate(&self) -> Result<(), PortError> {
+        self.expectation().map(|_| ())
+    }
+
+    /// Check a proposed write against the inspected slot before sending
+    /// its bearer. The host repeats this check under its own commit lock.
+    #[must_use]
+    pub fn matches_inspection(&self, current: &WakeReply) -> bool {
+        let Ok(Some((authority, revision))) = self.expectation() else {
+            return false;
+        };
+        authority == current.authority
+            && revision == current.revision
+            && current.validate_for(&Self::Inspect).is_ok()
+    }
+
+    fn expectation(&self) -> Result<Option<(&str, u64)>, PortError> {
+        let (authority, revision) = match self {
+            Self::Inspect => return Ok(None),
+            Self::Register {
+                expected_authority,
+                expected_revision,
+                token,
+            } => {
+                if !Self::valid_token(token) {
+                    return Err(invalid());
+                }
+                (expected_authority, expected_revision)
+            }
+            Self::Withdraw {
+                expected_authority,
+                expected_revision,
+            } => (expected_authority, expected_revision),
+        };
+        if !digest_hex(authority) || *revision == u64::MAX {
+            return Err(invalid());
+        }
+        Ok(Some((authority, *revision)))
+    }
+}
+
+/// Revision zero is an unused slot. A withdrawn or expired registration
+/// keeps its revision, so stale requests cannot restore an older token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeReply {
+    /// Opaque commitment to the current enrollment and grant. Mutations
+    /// echo this value to fence consent, never to select a different scope.
+    pub authority: String,
+    pub revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expires_unix: Option<i64>,
+}
+
+impl WakeReply {
+    pub fn validate_for(&self, query: &WakeRequest) -> Result<(), PortError> {
+        self.validate_at(query, jiff::Timestamp::now().as_second())
+    }
+
+    fn validate_at(&self, query: &WakeRequest, now: i64) -> Result<(), PortError> {
+        let expected = query.expectation()?;
+        if !digest_hex(&self.authority) {
+            return Err(invalid());
+        }
+        if let Some(expiry) = self.expires_unix
+            && (self.revision == 0
+                || expiry <= 0
+                || expiry <= now
+                || expiry > now.saturating_add(MAX_WAKE_TTL_SECS))
+        {
+            return Err(invalid());
+        }
+        if let Some((authority, revision)) = expected
+            && (authority != self.authority
+                || revision.checked_add(1) != Some(self.revision)
+                || self.expires_unix.is_some() != matches!(query, WakeRequest::Register { .. }))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

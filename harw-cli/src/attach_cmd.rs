@@ -211,6 +211,9 @@ pub(crate) async fn load_node_identity_for_profile(home: &Path, profile: &str) -
 }
 
 pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
+    if args.in_process {
+        return Err("Der lokale Prozess hat kein externes Attach-Ziel.".to_owned());
+    }
     if let Some(socket) = &args.socket {
         return Ok(Target::Unix(socket.clone()));
     }
@@ -295,6 +298,9 @@ pub(crate) fn require_unmanaged_alias(home: &Path, alias: &str) -> Result<(), St
 /// # Errors
 /// Deutscher Fehlertext: Auflösung, Verbindung oder Attach-Fehler.
 pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), String> {
+    if args.in_process {
+        return hosted::in_process::run(args, home_override);
+    }
     run_target(args, home_override, resolve_target(args)?)
 }
 
@@ -879,6 +885,7 @@ mod tests {
 
     fn args(socket: Option<&str>, host: Option<&str>) -> AttachArgs {
         AttachArgs {
+            in_process: false,
             rollover_preflight: false,
             rollover_recover: None,
             session: None,

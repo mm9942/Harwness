@@ -1,6 +1,44 @@
 use super::*;
 use harw_types::dod_audit::DefenseAudit;
 
+#[test]
+fn time_spent_reading_or_saving_can_retire_the_original_question() -> TestResult {
+    let saved = recovery()?;
+    let raw = inbox(&saved)?;
+    assert!(eligible_at(&raw, &saved, true, Duration::from_secs(9)));
+    assert!(!eligible_at(&raw, &saved, true, Duration::from_secs(10)));
+    assert_eq!(
+        question_lifetime(200, 201, Some(82), 300),
+        Duration::from_secs(1)
+    );
+    assert_eq!(question_lifetime(200, 201, Some(80), 300), Duration::ZERO);
+    assert_eq!(
+        question_lifetime(200, 190, Some(158), 300),
+        Duration::from_secs(20)
+    );
+    assert_eq!(question_lifetime(200, 200, Some(201), 300), Duration::ZERO);
+    assert_eq!(question_lifetime(200, 200, None, 300), Duration::ZERO);
+    let mut snapshot = projection()?;
+    let cancel = ConnectCancellation::new();
+    snapshot.bind_observation(Instant::now(), cancel.clone());
+    let detached = snapshot
+        .inbox
+        .as_ref()
+        .and_then(|inbox| inbox.questions.first())
+        .ok_or("question missing")?
+        .clone();
+    assert!(detached.answer_available());
+    cancel.cancel();
+    assert!(!detached.answer_available());
+    let mut delayed = projection()?;
+    delayed.bind_observation(
+        Instant::now() - Duration::from_secs(10),
+        ConnectCancellation::new(),
+    );
+    assert!(!delayed.current_answer_available(0));
+    Ok(())
+}
+
 fn projection() -> Result<DodSnapshot, Box<dyn std::error::Error>> {
     let saved = recovery()?;
     let mut raw = inbox(&saved)?;
@@ -33,14 +71,22 @@ fn projection() -> Result<DodSnapshot, Box<dyn std::error::Error>> {
         }),
     });
     let visit = DodSourceIdentity(harw_types::SessionId::new());
-    Ok(DodSnapshot::from_wire(raw, &visit, None, Some("caller"), true))
+    Ok(DodSnapshot::from_wire(
+        raw,
+        &visit,
+        None,
+        Some("caller"),
+        true,
+    ))
 }
 
 #[test]
 fn old_network_or_timer_never_erases_an_independent_freezer_sample() -> TestResult {
     let mut view = projection()?;
     assert!(view.current_answer_available(0));
-    let live = view.current_containment(0).ok_or("missing current sample")?;
+    let live = view
+        .current_containment(0)
+        .ok_or("missing current sample")?;
     assert_eq!(live.warden_thaw_at_unix, Some(75));
     assert_eq!(live.kernel_frozen, Some(false));
     view.assignment_start = Instant::now() - Duration::from_secs(8);
@@ -55,10 +101,16 @@ fn old_network_or_timer_never_erases_an_independent_freezer_sample() -> TestResu
     assert_eq!(no_rules.network_ingress, None);
     assert_eq!(no_rules.freeze_requested, Some(true));
     assert!(!view.current_answer_available(0));
-    assert_eq!(view.current_defense_audit_state(), DodDefenseAuditState::Verified);
+    assert_eq!(
+        view.current_defense_audit_state(),
+        DodDefenseAuditState::Verified
+    );
     view.assignment_start = Instant::now() - Duration::from_secs(31);
     assert!(view.current_containment(0).is_none());
-    assert_eq!(view.current_defense_audit_state(), DodDefenseAuditState::Stale);
+    assert_eq!(
+        view.current_defense_audit_state(),
+        DodDefenseAuditState::Stale
+    );
     assert_eq!(view.current_health_stale(), Some(false));
     view.assignment_start = Instant::now() - Duration::from_secs(116);
     assert_eq!(view.current_health_stale(), Some(true));
@@ -68,7 +120,11 @@ fn old_network_or_timer_never_erases_an_independent_freezer_sample() -> TestResu
 #[test]
 fn projected_timer_expires_before_the_marker_and_bound_connection_can_retire() -> TestResult {
     let mut view = projection()?;
-    view.findings[0].containment.as_mut().ok_or("sample")?.warden_thaw_at_unix = Some(52);
+    view.findings[0]
+        .containment
+        .as_mut()
+        .ok_or("sample")?
+        .warden_thaw_at_unix = Some(52);
     view.assignment_start = Instant::now() - Duration::from_secs(3);
     let sample = view.current_containment(0).ok_or("missing freezer")?;
     assert_eq!(sample.warden_thaw_at_unix, None);
@@ -77,7 +133,10 @@ fn projected_timer_expires_before_the_marker_and_bound_connection_can_retire() -
     cancelled.cancel();
     assert!(view.visit_retired());
     assert_eq!(view.current_health_stale(), None);
-    assert_eq!(view.current_defense_audit_state(), DodDefenseAuditState::Missing);
+    assert_eq!(
+        view.current_defense_audit_state(),
+        DodDefenseAuditState::Missing
+    );
     assert!(!view.current_inbox());
     assert!(!view.current_answer_available(0));
     assert!(view.current_containment(0).is_none());

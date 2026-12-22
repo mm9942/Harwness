@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn temporary_wake_visit_shares_the_dod_limit_and_releases_only_its_slot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let table = LiveConnections::new();
+    let device = DeviceId::try_from_str("wake-owner")?;
+    let open = |id| table.register_channel(id, device.clone(), ClientChannel::Dod);
+    let existing = (0..3)
+        .map(|_| open(ConnectionId::next()).ok_or("missing read slot"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wake = ConnectionId::next();
+    let temporary = open(wake).ok_or("missing wake slot")?;
+    assert!(open(ConnectionId::next()).is_none());
+    table.unregister(wake);
+    assert!(temporary.has_changed().is_err());
+    let replacement = open(ConnectionId::next()).ok_or("slot leaked")?;
+    assert_eq!(table.count_for(&device), 4);
+    assert!(existing.iter().all(|rx| !*rx.borrow()));
+    for sender in table.senders_for(&device) {
+        sender.send_replace(true);
+    }
+    assert!(*replacement.borrow());
+    assert!(existing.iter().all(|rx| *rx.borrow()));
+    Ok(())
+}
+
+#[test]
 fn optional_channels_preserve_control_capacity_and_share_the_revocation_table()
 -> Result<(), Box<dyn std::error::Error>> {
     let table = LiveConnections::new();

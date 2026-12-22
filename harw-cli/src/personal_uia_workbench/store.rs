@@ -59,6 +59,10 @@ pub(super) struct State {
     pub(super) enrolled: Vec<Binding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) sharing: Vec<Sharing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) planning: Vec<super::planning::Grant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) scheduling: Vec<super::scheduling::Grant>,
     #[serde(default, skip_serializing_if = "super::diagnosis::History::empty")]
     pub(super) diagnosis: super::diagnosis::History,
 }
@@ -73,7 +77,9 @@ pub(super) struct Sharing {
 
 impl State {
     fn valid_sharing(&self, revision: u64) -> bool {
-        self.sharing.len() <= self.enrolled.len()
+        super::scheduling::valid(self, revision)
+            && super::planning::valid(&self.planning, &self.enrolled, revision)
+            && self.sharing.len() <= self.enrolled.len()
             && self.sharing.iter().enumerate().all(|(index, share)| {
                 share.revision.get() <= revision
                     && share.revision.get() > share.binding.enrollment
@@ -272,6 +278,8 @@ impl<'a> Session<'a> {
                     agenda: Agenda::default(),
                     enrolled: Vec::new(),
                     sharing: Vec::new(),
+                    planning: Vec::new(),
+                    scheduling: Vec::new(),
                     diagnosis: Default::default(),
                 },
             });

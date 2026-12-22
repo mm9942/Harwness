@@ -16,6 +16,9 @@ use super::{
 };
 use crate::ConnectionRoute;
 
+#[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+pub(crate) mod wake;
+
 const DIAL_DEADLINE: Duration = Duration::from_secs(20);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(12);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -26,6 +29,8 @@ pub(super) struct DodLink {
     dedicated_only: bool,
     connection: Mutex<DodConnection>,
     decision: Mutex<DodConnection>,
+    #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+    wake: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -55,6 +60,8 @@ impl DodLink {
             dedicated_only,
             connection: Mutex::new(DodConnection::default()),
             decision: Mutex::new(DodConnection::default()),
+            #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+            wake: Mutex::new(()),
         })
     }
 

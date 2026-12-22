@@ -24,6 +24,7 @@ use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
 mod setup;
 mod workbench;
+mod review;
 
 fn selector() -> TestResult<AssistantPersonaRevisionRequest> {
     Ok(AssistantPersonaRevisionRequest {
@@ -85,6 +86,17 @@ impl AssistantPresentationPort for Reader {
 
     fn setup_available(&self) -> bool {
         self.available.load(Ordering::Acquire)
+    }
+
+    fn learning_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    fn learning(
+        &self,
+        request:harw_protocol::uia::AssistantLearningRequest,
+    )->PortFuture<'_,PrivateResponse<harw_protocol::uia::AssistantLearningReply>>{
+        review::read(self,request)
     }
 
     fn workbench_available(&self) -> bool {

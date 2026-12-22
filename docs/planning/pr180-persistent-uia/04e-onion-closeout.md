@@ -4,6 +4,17 @@ The [original plan](../onion-dual-plane/README.md) and its [verification ledger]
 
 Treat the original ledger as a baseline. Use [04b](04b-gateway-evidence.md#transport-and-channel-acceptance) for current scope and [the integration exit criteria](04-source-closeout.md#integration-exit-criteria) for evidence and exclusions. Record each pass or refusal with the exact commit, tree, features, command, fixture, platform and redacted observations. A failed dial cannot prove an admission refusal.
 
+## Source additions after the earlier comparison
+
+The [supervised publisher](../../guides/supervised-onion-rollover.md),
+[Client recipient set](../../guides/managed-client-recipients.md),
+[Internal recipient](../../setup/onion-internal-recipient.md),
+[fixed-address backup procedure](../../guides/fixed-onion-backups.md) and
+[peer runtime](19a-peer-runtime.md) add operating paths to the earlier
+snapshot. Exercise those paths against the candidate, including startup,
+an interrupted write, missing ACK, offline recovery and withdrawal.
+The earlier observations below describe their respective commits.
+
 ## Which results carry forward?
 
 - [0223f844](04b-gateway-evidence.md#paired-cutover-checks-on-0223f844) covers separate Client and Internal transitions, including a test Internal controller, desktop transcript replay and a managed Hub listener task restart at the same signed checkpoint. The managed case starts above genesis.
@@ -28,6 +39,25 @@ The [manager](../../../harw-onion/src/server/manager.rs) allows three publishers
 Fail each publisher in turn with the other authenticated visit active. Refuse aliased roots, duplicate hosts, wrong plane, port, key or registry, stale policy and revocation after upgrade. Record redacted per-service bootstrap, descriptor, reachability and application health separately. A published Client locator alone establishes none of the other service's health.
 
 Exercise the actual [gateway startup](../../../harw-cli/src/session_listener.rs) with independently provisioned AuthHub NodeHandshake and ServiceHandshake keys. Load the [probe settings](../../../harw-cli/src/session_listener_internal_probe.rs) with the ordered peer registry digest and separate Client and Internal rollover files. Change a peer, reorder the list and replace the pinned file during admission. Require refusal without inheriting Client membership. Check odd lane splits, a lane too small to split, both waiting orders and cancellation while the waiting service still handles its current receipts. Record the peak for each resource and the unaffected visit's identity across each independent restart.
+
+## Local operator over disposable Tor services
+
+In addition to the signed transition exercises below, build the CLI library
+tests with `linux-product,onion-internal-probe` on Linux. Use a disposable
+staging environment and run the following ignored cases individually.
+Only the test cases explicitly selected should acquire the live publishers.
+
+| Test filter | Required opt-in | Observations to record |
+| --- | --- | --- |
+| `supervised_client_rotation_keeps_the_same_personal_assistant` | `HARW_TEST_LIVE_CLIENT_OPERATOR=1` | CLI action preview, stale consent after pause, staging via the managed SDK, authenticated predecessor refusal, same assistant through generation two and exact persisted ACK after reopening |
+| `supervised_internal_cutover_preserves_one_client_job_and_cursor` | `HARW_TEST_LIVE_INTERNAL_ONION=1` | Service-specific consent, separate recipient floor, original Client lease and cursor, stage on the still-live service channel, drop before ACK, recovery and committed identity after restart |
+
+The [Client supervisor fixture](../../../harw-cli/src/personal_uia_cycle/launch/supervised_client_tests.rs)
+uses a private settings file and the installed publisher entry point. The
+[Internal fixture](../../../harw-cli/src/onion_rollover/internal/live.rs)
+runs the automatic and supervised configurations separately. Each uses
+isolated test identities. Keep the hardware and real AuthHub service
+checks distinct from these cases.
 
 ## Installed Internal controller
 

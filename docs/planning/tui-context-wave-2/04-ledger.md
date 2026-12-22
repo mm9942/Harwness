@@ -19,4 +19,17 @@ Baseline: f0a811f07ae7fb92653eacccd08673288588eb50. Draft; no build or runtime a
 | U05 | planned | Cloud Files, Terminal, DoD |
 | V01 | pending | Exact-head CI, benchmarks and device/VM acceptance |
 
+## Integrated source additions awaiting verification
+
+These updates supplement the historical baseline above. No build, test,
+benchmark, device or terminal result is asserted here.
+
+| Area | Source and remaining checks |
+|---|---|
+| C01–C03, C08, U01 | The shared [inspector](../../../harw-types/src/usage/inspector.rs) separates observed and estimated counts. [Provider fixtures](../../../harw-provider-http/src/tests/context_admission.rs) cover the explicit admitted V1 path. Check mixed providers, cancellation and repeated wire attempts on the integrated tree. |
+| C04–C05 | [Scoped snapshots](../../../harw-core/src/attachments.rs) and [named instruction sources](../../../harw-instructions/src/named.rs) are wired to production assembly. Check legacy records and attachment display across all transports. |
+| C06–C07 | [Discovery](../../../harw-core/src/turn_loop/discovery.rs) fences late descriptions after a mode or route switch. [Retrieval](../../../harw-core/src/turn_loop/retrieval.rs) can overlap two adjacent independent read futures in registry order. Incomplete or dependent providers remain sequential. Check cancellation, role changes and actual provider latency before any performance claim. |
+| U02–U03 | The [desktop migration entry](02-tui-session.md#desktop-migration-entry) shares the hosted session driver and frame handling. Existing direct-chat ownership and its local-only controls remain available during migration. Verify terminal recovery, interrupted approvals and migration parity. |
+| U04 | [Shared worker admission](../../design/local-cycle-worker-admission.md) and Jobs projections include source fixtures for concurrent owners and interrupted approvals. Real process and device acceptance remains open. |
+
 Do not mark complete without source and executed verification evidence. Distinguish implemented-unverified, verified, partial, and planned.

@@ -20,7 +20,7 @@ pub(super) const MAX_AGE: SignedDuration = SignedDuration::from_hours(24);
 pub(super) const CONVERSATION_GAP: SignedDuration = SignedDuration::from_secs(300);
 const WEEK: SignedDuration = SignedDuration::from_hours(168);
 const MAX_EVENTS: usize = 512;
-const MAX_PENDING: usize = 8;
+const MAX_PENDING: usize = harw_protocol::uia::ASSISTANT_OUTREACH_MAX_CONTACTS;
 const MAX_MUTED: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, clap::Args)]
@@ -265,6 +265,8 @@ pub(super) struct Outbox {
     pub paused_until: Option<Timestamp>,
     pub muted: BTreeSet<ContentDigest>,
     pub events: Vec<Opening>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sharing: Vec<super::remote::Share>,
 }
 
 impl Journal for Outbox {
@@ -285,7 +287,8 @@ impl Journal for Outbox {
         let mut ids = BTreeSet::new();
         let mut receipts = BTreeSet::new();
         let mut positions = BTreeSet::new();
-        self.muted.len() <= MAX_MUTED
+        super::remote::valid_shares(&self.sharing, self.revision)
+            && self.muted.len() <= MAX_MUTED
             && self.events.len() <= MAX_EVENTS
             && self.events.iter().filter(|e| e.state.cancellable()).count() <= MAX_PENDING
             && self.events.iter().filter(|e| e.in_flight()).count() <= 1

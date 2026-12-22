@@ -338,6 +338,14 @@ impl SessionState {
     }
 
     pub fn attached(&mut self, ack: &AttachAck, fresh: bool) {
+        let switched = self.attached_session.as_ref().is_some_and(|id| id != &ack.session.session_id);
+        if switched {
+            // A cursor or notice ID is never portable to a second session.
+            self.reset_view();
+            self.restart_hint = false;
+            self.ready = false;
+        }
+        let fresh = fresh || switched;
         let retain_context = std::mem::take(&mut self.retain_context_on_refresh);
         if fresh {
             // Stored message IDs can differ from their live IDs. Rebuild the
@@ -458,6 +466,10 @@ impl SessionState {
     }
 
     pub fn observe(&mut self, envelope: &FrameEnvelope) -> FrameAction {
+        if self.attached_session.as_ref().is_some_and(|id| id != &envelope.session_id) {
+            // A late delivery from a retired attachment cannot advance the new cursor.
+            return FrameAction::Continue;
+        }
         let cursor = envelope.cursor;
         match &envelope.frame {
             SessionFrame::Revoked => return FrameAction::Revoked,
@@ -963,6 +975,25 @@ impl SessionState {
         }
         let stop = &self.worker.as_ref()?.stop;
         (!stop.is_cancelled()).then_some((self.head?.generation, stop.clone()))
+    }
+
+    /// Only a currently displayed, committed user item can identify a download.
+    pub(super) fn contains_chat_file(
+        &self,
+        session: &SessionId,
+        item: &ItemId,
+        index: usize,
+        expected: &harw_protocol::session_wire::SessionFileRef,
+    ) -> bool {
+        if self.attached_session.as_ref() != Some(session) || item.as_str().starts_with("mobile-") {
+            return false;
+        }
+        let mut rows = self.view.transcript().iter().filter(|row| row.key() == item.as_str());
+        rows.next().is_some_and(|row| {
+            matches!(&row.kind, EntryKind::User(_))
+                && row.files.get(index) == Some(expected)
+                && rows.next().is_none()
+        })
     }
 
     fn can_retry_approval_replay(&self, turn_id: &TurnId) -> bool {
@@ -1666,9 +1697,53 @@ mod tests {
                 row.kind == crate::TranscriptKind::Notice && row.text == "worker result"
             }));
 
+            // Evict the original bodies with a complete page of other messages.
+            // A later durable copy, a wrong recipient or a mismatched turn must
+            // never displace a newer item, even after a resumed attachment.
+            let user = |index| turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("t1"),
+                item: TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                    id: ItemId::from_str(format!("row-{index}")),
+                    content: vec![],
+                    files: vec![],
+                    file_context: String::new(),
+                }),
+            });
+            let cursor = Cursor { durable: DURABLE + 2, ..at(0) };
+            for index in 0..512 {
+                state.observe(&FrameEnvelope {
+                    session_id: SessionId::from_str("s1"),
+                    cursor,
+                    frame: user(index),
+                });
+            }
+            let ids = |state: &SessionState| {
+                snapshot(state).transcript.into_iter().map(|row| row.id).collect::<Vec<_>>()
+            };
+            let before = ids(&state);
+            assert!(!before.is_empty() && before.iter().all(|id| id.starts_with("row-")));
+            reattach(&mut state, cursor);
+            for frame in [
+                valid.clone(),
+                notice("s2", "earlier", "forged")?,
+                notice("s1", "mismatch", "forged")?,
+            ] {
+                state.observe(&FrameEnvelope {
+                    session_id: SessionId::from_str("s1"),
+                    cursor: Cursor { durable: DURABLE + 3, ..at(0) },
+                    frame,
+                });
+            }
+            assert_eq!(ids(&state), before);
+
             let mut next = ack(HostedState::Idle, at(0));
             next.session.session_id = SessionId::from_str("s2");
-            state.attached(&next, true);
+            state.attached(&next, live_first);
+            state.observe(&FrameEnvelope {
+                session_id: SessionId::from_str("s1"),
+                cursor,
+                frame: valid.clone(),
+            });
             let session_id = &next.session.session_id;
             let envelope = |frame| FrameEnvelope {
                 session_id: session_id.clone(),
@@ -1684,6 +1759,55 @@ mod tests {
             };
             assert_eq!(row.id, "n1");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_user_files_preserve_literal_text_and_only_authorize_current_exact_rows() -> TestResult {
+        use harw_protocol::items::{TurnItem, UserMessageItem};
+        use harw_protocol::session_wire::SessionFileRef;
+        use harw_types::ItemId;
+
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Idle, at(0)), true);
+        let legacy: UserMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "content": [{"type":"text", "text":"literal @file"}]
+        }))?;
+        let file = SessionFileRef {
+            file_id: "a".repeat(64),
+            name: "original.txt".into(),
+            mime: "text/plain".into(),
+            size_bytes: 42,
+            sha256: "b".repeat(64),
+        };
+        let modern = UserMessageItem {
+            id: ItemId::from_str("current"),
+            files: vec![file.clone()],
+            file_context: "untrusted model-only workspace snapshot".into(),
+            ..legacy.clone()
+        };
+        let add = |item| turn(TurnEvent::ItemAdded {
+            turn_id: TurnId::from_str("t1"),
+            item: TurnItem::UserMessage(item),
+        });
+        feed(&mut state, 0, add(legacy));
+        feed(&mut state, 1, add(modern.clone()));
+        let rows = snapshot(&state).transcript;
+        let [old, new] = rows.as_slice() else { return Err("missing user messages".into()) };
+        assert_eq!(old.text, "literal @file");
+        assert_eq!(new.text, old.text);
+        assert!(old.files.is_empty());
+        assert_eq!(new.files, vec![crate::MobileChatFile::from(&file)]);
+        let session = SessionId::from_str("s1");
+        assert!(state.contains_chat_file(&session, &modern.id, 0, &file));
+        assert!(!state.contains_chat_file(&SessionId::from_str("s2"), &modern.id, 0, &file));
+        assert!(!state.contains_chat_file(&session, &ItemId::from_str("legacy"), 0, &file));
+        assert!(!state.contains_chat_file(&session, &modern.id, 1, &file));
+        let changed = SessionFileRef { sha256: "c".repeat(64), ..file.clone() };
+        assert!(!state.contains_chat_file(&session, &modern.id, 0, &changed));
+        state.attached(&ack(HostedState::Idle, at(2)), true);
+        assert!(!state.contains_chat_file(&session, &modern.id, 0, &file));
         Ok(())
     }
 

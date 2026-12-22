@@ -261,6 +261,23 @@ pub(super) struct Gathered {
     pub revisions: ContextRevisions,
 }
 
+struct Projection {
+    fragments: Vec<Fragment>,
+    witness: Option<RevisionWitness>,
+    cache_miss: Option<ReadKey>,
+}
+
+impl Gathered {
+    fn append(&mut self, session: &AgentSession, projection: Option<Projection>) {
+        let Some(projection) = projection else { return };
+        if let Some(key) = projection.cache_miss {
+            session.context_cache.insert(key, &projection.fragments);
+        }
+        self.revisions.0.extend(projection.witness);
+        self.fragments.extend(projection.fragments);
+    }
+}
+
 pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> Gathered {
     let scope = CacheScope::for_request(session, input);
     let can_reuse = scope.is_some();
@@ -287,7 +304,7 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
         .unwrap_or_default();
     let user_query = session.history().last_user_text();
 
-    for source in session.registry().context_providers() {
+    let project = async |source: &Arc<dyn ContextProvider>| {
         let outputs = source.context_outputs().map(|outputs| {
             outputs
                 .iter()
@@ -324,18 +341,24 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
                 }))
         {
             tracing::debug!(provider = source.namespace(), "context.provider_disabled");
-            continue;
+            return None;
         }
         let request = ContextReadRequest {
             input,
             outputs: outputs.as_deref(),
             user_query,
         };
+        let mut witness = None;
+        let mut cache_miss = None;
         let mut fragments = match source.context_revision(&request) {
             ContextSourceRevision::Unversioned => {
                 session.context_cache.invalidate(&Arc::downgrade(source));
                 let read = source.read_context(&request).await;
-                if read.revision == ContextSourceRevision::Unversioned {
+                if read.revision == ContextSourceRevision::Unversioned
+                    && outputs
+                        .as_ref()
+                        .is_none_or(|outputs| matches_projection(&read.fragments, outputs))
+                {
                     read.fragments
                 } else {
                     Vec::new()
@@ -343,19 +366,15 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
             }
             ContextSourceRevision::Unavailable => {
                 session.context_cache.invalidate(&Arc::downgrade(source));
-                continue;
+                return None;
             }
             ContextSourceRevision::Current(revision) => {
-                let Some(outputs) = outputs.as_ref() else {
-                    continue;
-                };
-                let Some(fragments) =
-                    read_current(session, source, &request, revision, can_reuse).await
-                else {
-                    continue;
-                };
+                let outputs = outputs.as_ref()?;
+                let (fragments, miss) =
+                    read_current(session, source, &request, revision, can_reuse).await?;
+                cache_miss = miss;
                 if !fragments.is_empty() {
-                    result.revisions.0.push(RevisionWitness {
+                    witness = Some(RevisionWitness {
                         source: Arc::downgrade(source),
                         revision,
                         outputs: outputs.clone(),
@@ -369,9 +388,47 @@ pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> 
             let label = if label.is_empty() { "unlabeled" } else { label };
             activation.is_context_enabled(label)
         });
-        result.fragments.extend(fragments);
+        Some(Projection {
+            fragments,
+            witness,
+            cache_miss,
+        })
+    };
+
+    // At most two borrowed futures. Only adjacent independent sources may
+    // overlap. Dropping this gather drops both reads, with no detached task
+    // or partial publication from a pair. Always admit in registry order.
+    let independent = |source: &Arc<dyn ContextProvider>| {
+        source.independent_context_read() && source.context_outputs().is_some()
+    };
+    let sources = session.registry().context_providers();
+    let mut index = 0;
+    while let Some(left) = sources.get(index) {
+        index += 1;
+        if independent(left)
+            && let Some(right) = sources.get(index)
+            && independent(right)
+        {
+            index += 1;
+            let (first, second) = tokio::join!(biased; project(left), project(right));
+            result.append(session, first);
+            result.append(session, second);
+        } else {
+            result.append(session, project(left).await);
+        }
     }
     result
+}
+
+fn matches_projection(fragments: &[Fragment], outputs: &[ContextOutput]) -> bool {
+    fragments.iter().all(|fragment| {
+        fragment.digest == ContentDigest::of(fragment.body.as_bytes())
+            && outputs.iter().any(|output| {
+                output.label == fragment.label.as_str()
+                    && output.section == fragment.section.as_str()
+                    && output.trust == fragment.trust
+            })
+    })
 }
 
 async fn read_current(
@@ -380,7 +437,7 @@ async fn read_current(
     request: &ContextReadRequest<'_>,
     revision: ContentDigest,
     can_reuse: bool,
-) -> Option<Vec<Fragment>> {
+) -> Option<(Vec<Fragment>, Option<ReadKey>)> {
     let outputs = request.outputs?;
     let weak = Arc::downgrade(source);
     let key = if !can_reuse {
@@ -418,14 +475,7 @@ async fn read_current(
         None => source.read_context(request).await,
     };
     if revision != expected
-        || !fragments.iter().all(|fragment| {
-            fragment.digest == ContentDigest::of(fragment.body.as_bytes())
-                && outputs.iter().any(|output| {
-                    output.label == fragment.label.as_str()
-                        && output.section == fragment.section.as_str()
-                        && output.trust == fragment.trust
-                })
-        })
+        || !matches_projection(&fragments, outputs)
         || source.context_revision(request) != expected
     {
         session.context_cache.invalidate(&weak);
@@ -434,8 +484,6 @@ async fn read_current(
     }
     if hit {
         tracing::debug!(provider = source.namespace(), "context.source_cache_hit");
-    } else if let Some(key) = key {
-        session.context_cache.insert(key, &fragments);
     }
-    Some(fragments)
+    Some((fragments, key.filter(|_| !hit)))
 }

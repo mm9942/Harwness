@@ -15,7 +15,7 @@ use harw_protocol::{
     endpoint::{
         DiagnosticOperation, DiagnosticResult, DiagnosticViewer, EndpointDelivery,
         EndpointDescriptor, EndpointKind, EndpointRef, EndpointRequest, EndpointResponse,
-        INVITATION_SECS, MAX_ENDPOINTS,
+        INVITATION_SECS, MAX_ENDPOINTS, context,
     },
 };
 use harw_session_host::{HostConnection, membership::VerifiedUserMembership as Member};
@@ -31,6 +31,27 @@ use crate::{ClientStreamScope, identity::IdentityMapper};
 /// Implementations must read the local grant on every descriptor lookup,
 /// recheck it at operation time and remain independent of phone approvals.
 pub trait ServerDiagnostics: Send + Sync {
+    /// An independent local approval is required for this context-only read.
+    fn session_context(
+        &self,
+        _viewer: &Member,
+        _route_epoch: u64,
+        _request: &context::Request,
+    ) -> Option<context::Reply> {
+        None
+    }
+
+    /// Revalidate the exact record and grant during guarded delivery.
+    fn session_context_current(
+        &self,
+        _viewer: &Member,
+        _route_epoch: u64,
+        _request: &context::Request,
+        _expected: &context::Reply,
+    ) -> bool {
+        false
+    }
+
     fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor>;
     fn query<'a>(
         &'a self,
@@ -437,6 +458,37 @@ impl Binding {
 
     pub(super) fn available(&self) -> bool {
         self.carrier.live()
+    }
+
+    pub(super) fn context_available(&self) -> bool {
+        self.available() && self.relay.server.get().is_some()
+    }
+
+    pub(super) fn session_context(
+        &self,
+        request: context::Request,
+    ) -> Result<PrivateResponse<context::Reply>, PortError> {
+        if !request.valid() {
+            return Err(PortError::NotFound);
+        }
+        let member = self.carrier.member()?;
+        let source = self.relay.server.get().cloned().ok_or(PortError::NotFound)?;
+        let carrier = self.carrier.clone();
+        let route = carrier.route_epoch();
+        let value = source.session_context(&member, route, &request)
+            .filter(|reply| reply.valid_for(&request) && reply.viewer == viewer(&member)
+                && reply.target.route_epoch == route)
+            .ok_or(PortError::NotFound)?;
+        let expected = value.clone();
+        let guard = PrivateResponseGuard::new(move |write| {
+            carrier.guarded_write(std::slice::from_ref(&member), &mut || {
+                if !source.session_context_current(&member, route, &request, &expected) {
+                    return Err(PortError::Revoked);
+                }
+                write()
+            })
+        });
+        Ok(PrivateResponse { value, guard })
     }
 
     pub(super) async fn exchange(

@@ -7,9 +7,11 @@ import {
   type Action, type Activity, type Cycle, type Entry, type Failure,
   type History, type Session, type Settings,
 } from "@/lib/assistant";
+import { readManagement, type Management } from "@/lib/assistantManagement";
 import { readNotebook, type Notebook } from "@/lib/assistantNotebook";
 import { readIncidents, readSetup, type Incidents, type Setup } from "@/lib/assistantEvidence";
 import { readDiagnostics, type Diagnostics } from "@/lib/diagnostics";
+import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted";
@@ -18,7 +20,10 @@ export type State = {
   notice?: Notice;
   entries?: Entry[];
   notebook?: Notebook;
+  management?: Management;
+  alert?: boolean;
   diagnostics?: Diagnostics;
+  context?: SessionContext;
   setup?: Setup;
   incidents?: Incidents;
   history?: History;
@@ -58,6 +63,9 @@ export function useAssistant() {
   const expiry = useRef<number | undefined>(undefined);
   const notebookLimit = useRef<number | undefined>(undefined);
   const changingNote = useRef(false);
+  const managementLimit = useRef<number | undefined>(undefined);
+  const changingManagement = useRef(false);
+  const alertLimit = useRef<number | undefined>(undefined);
   const observationLimit = useRef<number | undefined>(undefined);
   const diagnosticLimit = useRef<number | undefined>(undefined);
 
@@ -78,6 +86,12 @@ export function useAssistant() {
     if (previous.notebook) update({ ...previous, notebook: undefined });
   }, [update]);
 
+  const dismissManagement = useCallback(() => {
+    window.clearTimeout(managementLimit.current);
+    const previous = current.current;
+    if (previous.management) update({ ...previous, management: undefined });
+  }, [update]);
+
   const closeDiagnosticVisit = useCallback(() => {
     const auth = proof.current;
     window.clearTimeout(diagnosticLimit.current);
@@ -91,6 +105,8 @@ export function useAssistant() {
     window.clearTimeout(expiry.current);
     window.clearTimeout(observationLimit.current);
     window.clearTimeout(notebookLimit.current);
+    window.clearTimeout(managementLimit.current);
+    window.clearTimeout(alertLimit.current);
     task.current?.abort();
     task.current = null;
     proof.current = null;
@@ -106,11 +122,22 @@ export function useAssistant() {
     setBusy(action.action);
     // Never present a previous independent observation during reauthorization.
     dismissEvidence();
-    changingNote.current = action.action === "notebook" && ["save", "delete"].includes(action.operation.op);
+    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion"].includes(action.operation.op);
+    const opened = current.current.notebook;
+    const source = action.action === "manage" && action.operation.op === "scheduling" && action.operation.note
+      && opened?.status === "note" && !opened.review && !opened.note.protected && opened.note.author === "owner"
+      ? { id: opened.note.id, revision: opened.note.revision, handle: opened.note.handle } : undefined;
     if (action.action !== "notebook") dismissNotebook();
+    changingManagement.current = action.action === "manage" && action.operation.op === "apply";
+    if (action.action !== "manage") dismissManagement();
     let next = current.current;
     let command: Action | undefined = action;
     let outcome: Notice | undefined;
+    if (action.action === "session_context") {
+      window.clearTimeout(diagnosticLimit.current);
+      next = { session: next.session };
+      update(next);
+    }
     if (action.action === "logout" || action.action === "discover" || action.action === "close_endpoints") {
       window.clearTimeout(diagnosticLimit.current);
       update({});
@@ -138,6 +165,10 @@ export function useAssistant() {
           if (isToken(reply.csrf)) {
             proof.current = { csrf: reply.csrf, selection: reply.selection ?? null };
           }
+          if (sent.action === "manage") {
+            window.clearTimeout(managementLimit.current);
+            next.management = { status: changingManagement.current ? "uncertain" : "unavailable" };
+          }
           if (sent.action === "notebook") {
             window.clearTimeout(notebookLimit.current);
             next.notebook = { status: changingNote.current ? "uncertain" : "unavailable" };
@@ -159,7 +190,15 @@ export function useAssistant() {
         if (lifetime <= 0) { clear("expired"); return; }
         expiry.current = window.setTimeout(() => clear("expired"), lifetime);
         if (session.selection !== next.session?.selection || !session.selection) next = {};
-        next = { ...next, session, notice: outcome };
+        next = { ...next, session, notice: outcome, alert: false };
+        window.clearTimeout(alertLimit.current);
+        const alertTime = (session.inbox_alert_ms ?? 0) - transit;
+        if (alertTime > 0 && !document.hidden && (sent.action === "history" || sent.action === "refresh")) {
+          next.alert = true;
+          alertLimit.current = window.setTimeout(() => {
+            if (current.current.session === session && current.current.alert) update({ ...current.current, alert: false });
+          }, alertTime);
+        }
         if (session.view && session.view.availability !== "available") next.notice = "offline";
         switch (sent.action) {
           case "resume":
@@ -167,10 +206,22 @@ export function useAssistant() {
           case "reconnect":
           case "select":
             next = { session };
+            if (session.context_only) break;
             if (diagnosticLogin) command = { action: "endpoints" };
             else if (!session.selection) command = { action: "discover" };
             else if (readable(session)) command = { action: "history" };
             break;
+          case "session_context": {
+            if (!session.context_only) throw Error();
+            const projection = readSessionContext(data);
+            const remaining = projection.valid - transit;
+            if (remaining <= 0) { clear("expired"); return; }
+            next.context = projection;
+            diagnosticLimit.current = window.setTimeout(() => {
+              if (current.current.context === projection) update({ session });
+            }, remaining);
+            break;
+          }
           case "endpoint":
           case "endpoints":
           case "invite_endpoint": {
@@ -207,9 +258,26 @@ export function useAssistant() {
             if (readable(session)) command = { action: "history" };
             break;
           }
+          case "manage": {
+            window.clearTimeout(managementLimit.current);
+            const view = readManagement(data, sent.operation, next.management, source);
+            if ("valid_ms" in view) {
+              const remaining = view.valid_ms - transit;
+              if (remaining <= 0) { clear("expired"); return; }
+              managementLimit.current = window.setTimeout(() => {
+                if (task.current) {
+                  clear(changingManagement.current ? "unknown" : "expired");
+                  return;
+                }
+                update({ ...current.current, management: { status: "expired" } });
+              }, remaining);
+            }
+            next.management = view;
+            break;
+          }
           case "notebook": {
             window.clearTimeout(notebookLimit.current);
-            const view = readNotebook(data, sent.operation, next.notebook);
+            const view = readNotebook(data, sent.operation, next.notebook, next.history);
             if ("valid_ms" in view) {
               const remaining = view.valid_ms - transit;
               if (remaining <= 0) { clear("expired"); return; }
@@ -283,7 +351,7 @@ export function useAssistant() {
         window.clearTimeout(notebookLimit.current);
         const effect = changingNote.current || ["send", "start_cycle", "apply_settings", "apply_lifecycle", "mark_read"].includes(action.action)
           || (action.action === "endpoint" && ["start_capture", "stop_capture"].includes(action.operation.op));
-        update({ notice: effect ? "unknown" : "offline" });
+        update({ notice: effect || changingManagement.current ? "unknown" : "offline" });
       }
     } finally {
       if (task.current === controller) {
@@ -291,7 +359,7 @@ export function useAssistant() {
         setBusy(undefined);
       }
     }
-  }, [clear, update, dismissEvidence, dismissNotebook]);
+  }, [clear, update, dismissEvidence, dismissNotebook, dismissManagement]);
 
   useEffect(() => {
     const hide = () => { if (document.hidden) clear("idle"); };
@@ -307,7 +375,8 @@ export function useAssistant() {
     }, 3_000);
     const interval = window.setInterval(() => {
       const { session, expanded, settings, cycle, notice, diagnostics, notebook } = current.current;
-      if (diagnostics) return;
+      const management = current.current.management;
+      if (diagnostics || session?.context_only || (management && "valid_ms" in management)) return;
       if (document.hidden || !session || task.current || notice === "restart") return;
       if (notebook && "valid_ms" in notebook) {
         // Only re-read the originally opened page. A reviewed proposal
@@ -325,6 +394,8 @@ export function useAssistant() {
       window.clearInterval(heartbeat);
       window.clearTimeout(observationLimit.current);
       window.clearTimeout(notebookLimit.current);
+      window.clearTimeout(managementLimit.current);
+      window.clearTimeout(alertLimit.current);
       window.clearTimeout(expiry.current);
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", hide);
@@ -332,7 +403,7 @@ export function useAssistant() {
     };
   }, [clear, run, closeDiagnosticVisit]);
 
-  return { state, busy, run, dismissEvidence, dismissNotebook, authenticated: !!proof.current };
+  return { state, busy, run, dismissEvidence, dismissNotebook, dismissManagement, authenticated: !!proof.current };
 }
 
 export type Run = ReturnType<typeof useAssistant>["run"];

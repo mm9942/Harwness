@@ -430,6 +430,119 @@ pub struct FileGoalStore {
 }
 
 impl FileGoalStore {
+    /// Examine the durable current goal under its shared file lock. The
+    /// callback must stay bounded and must not re-enter this store.
+    ///
+    /// # Errors
+    /// Fails for a missing goal or an unreadable or busy store.
+    pub fn with_current_snapshot<T>(&self, inspect: impl FnOnce(&Goal) -> T) -> PlanResult<T> {
+        let inner = self.inner.read().map_err(|_| poisoned_lock())?;
+        let _lock = Self::read_lock(&inner.root)?;
+        let (goal, _, _) = Self::load(&inner.root)?;
+        Ok(inspect(goal.as_ref().ok_or(PlanError::GoalNotFound)?))
+    }
+
+    /// Check the full durable snapshot and proposed next revision under the
+    /// writer lock, then check external authority immediately before the
+    /// history append. Neither callback may re-enter this store.
+    ///
+    /// # Errors
+    /// Returns guard errors without publishing a change. Other failures are
+    /// equivalent to those of [`GoalStore::apply_guarded`].
+    pub fn apply_current_checked(
+        &self,
+        action: GoalAction,
+        actor: &str,
+        guard: &dyn Fn(Option<&Goal>, u64) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<GoalEvent> {
+        let mut inner = self.inner.write().map_err(|_| poisoned_lock())?;
+        let _lock = Self::lock_root(&inner.root)?;
+        let state = Self::load(&inner.root)?;
+        // A session may preserve evidence appended to the same target, but
+        // never carry an action across a replacement or a tenant change.
+        if let (Some(before), Some(after)) = (&inner.goal, &state.0)
+            && (before.id != after.id || before.tenant != after.tenant)
+        {
+            return Err(PlanError::StoreContended);
+        }
+        self.refresh(&mut inner, state)?;
+        guard(inner.goal.as_ref(), inner.next_revision)?;
+        validate_goal_action(inner.goal.as_ref(), &action, actor)?;
+
+        let now = OffsetDateTime::now_utc();
+        let revision = inner.next_revision;
+
+        // Auf einem Kandidaten mutieren: er wird erst nach dem dauerhaften
+        // History-Append sichtbar.
+        let mut candidate = match &action {
+            GoalAction::Set { goal } => {
+                info!(goal_id = %goal.id, actor = actor, "Persistentes Ziel gesetzt");
+                let mut candidate = goal.clone();
+                candidate.created_at = inner
+                    .goal
+                    .as_ref()
+                    .map_or(now, |existing| existing.created_at);
+                candidate
+            }
+            other => {
+                // `validate_goal_action` hat das Ziel bereits erzwungen; der
+                // Zweig hält die Funktion frei von `unwrap()`.
+                let Some(current) = inner.goal.as_ref() else {
+                    return Err(PlanError::GoalNotFound);
+                };
+                let mut candidate = current.clone();
+                apply_goal_action(&mut candidate, other, now);
+                candidate
+            }
+        };
+        // Revisions- und Zeitstempelhoheit liegt beim Store.
+        candidate.revision = revision;
+        candidate.updated_at = now;
+
+        let bytes = serde_json::to_vec_pretty(&candidate)?;
+        let snapshot_path = Self::goal_path(&inner.root, revision);
+        let (seal_bytes, link) = seal::build(inner.seal.as_ref(), revision, &bytes)?;
+        let staged_snapshot = Self::stage_atomic_write(&snapshot_path, &bytes)?;
+        let staged_seal = match seal::stage(&seal::seal_path(&snapshot_path), &seal_bytes) {
+            Ok(staged) => staged,
+            Err(error) => {
+                staged_snapshot.discard();
+                return Err(error);
+            }
+        };
+
+        let event = GoalEvent {
+            revision,
+            action,
+            actor: actor.to_owned(),
+            applied_at: now,
+        };
+        if let Err(error) = before_publish().and_then(|()| Self::append_event(&inner.root, &event))
+        {
+            staged_seal.discard();
+            staged_snapshot.discard();
+            return Err(error);
+        }
+        // Siegel vor dem Snapshot (siehe `FilePlanStore`): ein Absturz
+        // dazwischen hinterlässt nie einen unversiegelten neuesten Snapshot.
+        if let Err(error) = staged_seal.commit() {
+            staged_snapshot.discard();
+            return Err(error);
+        }
+        staged_snapshot.commit()?;
+
+        debug!(
+            revision = revision,
+            actor = actor,
+            "Persistente Ziel-Aktion angewendet"
+        );
+        inner.next_revision = revision.saturating_add(1);
+        inner.goal = Some(candidate);
+        inner.seal = Some(link);
+        Ok(event)
+    }
+
     /// Öffnet das Wurzelverzeichnis eines Ziels und lädt seinen letzten Stand.
     ///
     /// # Description
@@ -469,6 +582,22 @@ impl FileGoalStore {
     pub fn new(root: impl AsRef<Path>) -> PlanResult<Self> {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)?;
+        Self::open_inner(root)
+    }
+
+    /// Open an existing store without provisioning its root. Accepts an
+    /// absolute path anchored by a caller-held descriptor.
+    ///
+    /// # Errors
+    /// Fails for a missing root or an unreadable snapshot.
+    pub fn open_existing(root: &Path) -> PlanResult<Self> {
+        if !root.is_absolute() || !root.is_dir() || !Self::history_path(root).is_file() {
+            return Err(PlanError::GoalNotFound);
+        }
+        Self::open_inner(root.to_path_buf())
+    }
+
+    fn open_inner(root: PathBuf) -> PlanResult<Self> {
         let _lock = Self::read_lock(&root)?;
         let (goal, next_revision, seal) = Self::load(&root)?;
         Ok(Self {
@@ -762,90 +891,7 @@ impl GoalStore for FileGoalStore {
         actor: &str,
         guard: &dyn Fn(Option<&Goal>) -> PlanResult<()>,
     ) -> PlanResult<GoalEvent> {
-        let mut inner = self.inner.write().map_err(|_| poisoned_lock())?;
-        let _lock = Self::lock_root(&inner.root)?;
-        let state = Self::load(&inner.root)?;
-        // A session may preserve evidence appended to the same target, but
-        // never carry an action across a replacement or a tenant change.
-        if let (Some(before), Some(after)) = (&inner.goal, &state.0)
-            && (before.id != after.id || before.tenant != after.tenant)
-        {
-            return Err(PlanError::StoreContended);
-        }
-        self.refresh(&mut inner, state)?;
-        guard(inner.goal.as_ref())?;
-        validate_goal_action(inner.goal.as_ref(), &action, actor)?;
-
-        let now = OffsetDateTime::now_utc();
-        let revision = inner.next_revision;
-
-        // Auf einem Kandidaten mutieren: er wird erst nach dem dauerhaften
-        // History-Append sichtbar.
-        let mut candidate = match &action {
-            GoalAction::Set { goal } => {
-                info!(goal_id = %goal.id, actor = actor, "Persistentes Ziel gesetzt");
-                let mut candidate = goal.clone();
-                candidate.created_at = inner
-                    .goal
-                    .as_ref()
-                    .map_or(now, |existing| existing.created_at);
-                candidate
-            }
-            other => {
-                // `validate_goal_action` hat das Ziel bereits erzwungen; der
-                // Zweig hält die Funktion frei von `unwrap()`.
-                let Some(current) = inner.goal.as_ref() else {
-                    return Err(PlanError::GoalNotFound);
-                };
-                let mut candidate = current.clone();
-                apply_goal_action(&mut candidate, other, now);
-                candidate
-            }
-        };
-        // Revisions- und Zeitstempelhoheit liegt beim Store.
-        candidate.revision = revision;
-        candidate.updated_at = now;
-
-        let bytes = serde_json::to_vec_pretty(&candidate)?;
-        let snapshot_path = Self::goal_path(&inner.root, revision);
-        let (seal_bytes, link) = seal::build(inner.seal.as_ref(), revision, &bytes)?;
-        let staged_snapshot = Self::stage_atomic_write(&snapshot_path, &bytes)?;
-        let staged_seal = match seal::stage(&seal::seal_path(&snapshot_path), &seal_bytes) {
-            Ok(staged) => staged,
-            Err(error) => {
-                staged_snapshot.discard();
-                return Err(error);
-            }
-        };
-
-        let event = GoalEvent {
-            revision,
-            action,
-            actor: actor.to_owned(),
-            applied_at: now,
-        };
-        if let Err(error) = Self::append_event(&inner.root, &event) {
-            staged_seal.discard();
-            staged_snapshot.discard();
-            return Err(error);
-        }
-        // Siegel vor dem Snapshot (siehe `FilePlanStore`): ein Absturz
-        // dazwischen hinterlässt nie einen unversiegelten neuesten Snapshot.
-        if let Err(error) = staged_seal.commit() {
-            staged_snapshot.discard();
-            return Err(error);
-        }
-        staged_snapshot.commit()?;
-
-        debug!(
-            revision = revision,
-            actor = actor,
-            "Persistente Ziel-Aktion angewendet"
-        );
-        inner.next_revision = revision.saturating_add(1);
-        inner.goal = Some(candidate);
-        inner.seal = Some(link);
-        Ok(event)
+        self.apply_current_checked(action, actor, &|goal, _| guard(goal), &|| Ok(()))
     }
 
     /// Liest die Event-History aus `history.jsonl`.

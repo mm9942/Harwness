@@ -413,6 +413,11 @@ impl MobileTerminalSource {
     pub fn retire(&self) {
         self.visit_stop.cancel();
     }
+    /// Opaque equality key for automatic reattachment. Both caller and
+    /// server pins plus the enrollment remain stable across a signed move.
+    pub fn recovery_scope(&self) -> String {
+        self.receipts.recovery_scope.to_string()
+    }
     pub fn is_current(&self) -> bool {
         self.require_live().is_ok()
     }

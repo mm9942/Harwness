@@ -86,7 +86,7 @@ struct Schedule {
 
 #[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Access {
+pub(super) enum Access {
     Off,
     Read,
     Edit,
@@ -94,6 +94,10 @@ enum Access {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Gibt genau die im geprüften Projekt ausgewählten Ziel- und Planrevisionen frei.
+    Planning(super::planning::Args),
+    /// Gibt einmalige Erinnerungen und eingeschränkte Terminsteuerung für dieses Gerät frei.
+    Scheduling(super::scheduling::Args),
     /// Gibt Notizen und eigene Terminübersichten gesondert für dieses Owner-Gerät frei.
     Share {
         /// Ohne Auswahl nur den aktuellen Freigabestand anzeigen.
@@ -358,6 +362,8 @@ fn dispatch(
     }
     let binding = owner.enrollment(session)?;
     match command {
+        Command::Planning(args) => super::planning::manage(owner, session, &binding, args),
+        Command::Scheduling(args) => super::scheduling::manage(owner, session, &binding, args),
         Command::Share { access, confirm } => {
             sharing(owner, session, &binding, access, confirm.as_deref())
         }
@@ -666,6 +672,14 @@ fn enrollment(
         session.state.diagnosis.withdraw(previous);
         session
             .state
+            .scheduling
+            .retain(|grant| &grant.binding != previous);
+        session
+            .state
+            .planning
+            .retain(|grant| &grant.binding != previous);
+        session
+            .state
             .sharing
             .retain(|share| &share.binding != previous);
         for row in &mut session.state.agenda.entries {
@@ -734,10 +748,12 @@ fn sharing(
                 vec!["current_note_text_including_archived","working_notes","this_enrollment_schedule_summaries"]
             },
             "can_edit_unscheduled_plain_owner_notes":next == Access::Edit,
+            "revokes_schedule_controls_and_their_pending_reminders":session.state.scheduling.iter().any(|grant|&grant.binding==binding),
             "can_start_jobs":false, "can_read_diagnoses":false, "can_grant_access":false,
             "model_access":false, "separate_setup_projection_unchanged":true,
         }));
     }
+    super::scheduling::withdraw(owner, session, binding)?;
     session.state.sharing.retain(|row| &row.binding != binding);
     if next != Access::Off {
         session.state.sharing.push(super::store::Sharing {
@@ -782,7 +798,7 @@ fn mutate(
     Ok(json!({"receipt": receipt, "invalidated_schedules": stopped}))
 }
 
-fn confirmed(supplied: Option<&str>, token: ContentDigest) -> Result<bool, HostError> {
+pub(super) fn confirmed(supplied: Option<&str>, token: ContentDigest) -> Result<bool, HostError> {
     match supplied {
         Some(value) if value != token.to_string() => Err(denied(INVALID_CONFIRMATION)),
         Some(_) => Ok(true),

@@ -43,7 +43,30 @@ und nach dem Update.
    eine eigene. Ändere sie auf dem zweiten Gerät vor der Bestätigung.
    Die ältere Fassung darf den neueren Stand nicht überschreiben.
    Prüfe Ablauf, Sperren, Abbruch, Löschbestätigung und offene Rückmeldung.
-   Zeitpläne bleiben schreibgeschützt.
+   Zeitpläne in dieser Ansicht bleiben schreibgeschützt. Wähle im
+   Gespräch **Als Notiz speichern** für eine vollständige Nachricht.
+   Vergleiche den Wortlaut, bestätige einmal und wiederhole die Auswahl.
+   Erwarte keine zweite Notiz. Ein Ausschnitt darf keinen Vorschlag liefern.
+8. Öffne **Lernen und Korrekturen** mit und ohne eigene Freigabe. Vergleiche
+   alte und vorgeschlagene Präferenz sowie Geltungsbereich. Prüfe Annahme,
+   Ablehnung und eine bereits auf dem anderen Gerät geprüfte Korrektur.
+   Prüfe in **Ziele und Pläne** die Vorschau vor Änderung oder Sperre.
+   Ändere einen Plan zwischen Vorschau und Bestätigung auf Gerät B.
+   Gerät A darf weder die Änderung überschreiben noch einen Auftrag starten.
+9. Prüfe in **Gedächtnis und Quellen** die Lesereihenfolge und das Schreibziel.
+   Vergleiche reine Metadaten, Einzelansicht, Ersetzen verborgenen Textes,
+   Vergessen und getrennten Rechteentzug. Eine erneuerte Freigabe darf die
+   alte Prüfung nicht entziehen. Projekteinträge bleiben schreibgeschützt.
+   Trenne eine freigegebene Quelle. Übersicht und Suche müssen das
+   unvollständige Ergebnis kennzeichnen, auch bei null Treffern.
+10. Prüfe **Kontakt und Ruhezeiten** über Mitternacht. Versuche die Ruhezeit
+    zu verkürzen und eine laufende Pause zu verkürzen. Der Hinweis auf
+    ungelesene Nachrichten gilt nur in der geöffneten Ansicht.
+11. Lege in **Erinnerungen und Termine verwalten** eine Erinnerung aus
+    einer freigegebenen eigenen Notiz an. Prüfe genauen Text, Zeitzone,
+    Ablauf und alte Notizversion. Teste eine doppelte Ortszeit, Verschieben,
+    Pause, Absage und eine schon laufende Ausführung. Sperre das Gerät
+    während der Bestätigung. Kein Schreibvorgang darf automatisch erneut laufen.
 
 ## Verbindungen, Modell und Freigaben
 
@@ -70,6 +93,17 @@ und nach dem Update.
    geschätzten Token und den gemessenen Eingang der letzten Modellrunde.
    Prüfe getrennte Cache-Zählung und fehlende Messwerte. Die Kurzkennungen
    dürfen keine Namen, Anweisungen oder Pfade preisgeben.
+5. Sende eine Textdatei und eine Binärdatei. Prüfe nach dem Wiederöffnen
+   die Originale über **Speichern**. Wechsle während der Zielauswahl
+   das Profil. Der alte Anhang darf nicht übertragen werden. Prüfe mit
+   `/export` die Anzahl ausgelassener Dateien und jede Hintergrundmeldung
+   genau einmal. Dateikennungen und Modellkontext bleiben privat.
+6. Öffne bei zwei Profilen mit gleich benannten Projekten und Chats je
+   einen Job und einen laufenden Agenten. Wechsle das Profil oder stelle
+   dieselbe Verbindung neu her, während die Bestätigung geöffnet ist.
+   Die alte Auswahl darf keine Aktion auslösen. Prüfe getrennte Anzeigenamen
+   und verworfene Vorschläge. Alte Cloud-Namen ohne eindeutiges Profil
+   werden nicht übernommen. Lokale Projektnamen sollen erhalten bleiben.
 
 ## DoD und getrennte Zugriffe
 
@@ -94,6 +128,16 @@ und nach dem Update.
    Befund und die ursprüngliche Rückfrage. Prüfe eine Änderung der
    Zuweisung und ein abgelaufenes Ticket zwischen beiden Ansichten.
    Ohne eigenes Antwortrecht muss die Rückfrage schreibgeschützt bleiben.
+6. Öffne **DoD-Knoten vergleichen** mit drei getrennt registrierten,
+   verwalteten Onion-Profilen. Die aktive Chatverbindung prüft die
+   Freigabe der weiteren Knoten. Teste auch eine Auswahl ohne Abfrage
+   des aktiven Knotens und eine fehlende Registrierung des Zielknotens.
+   Prüfe aktuelle, unerreichbare und abgelehnte Quelle gleichzeitig.
+   Vergleiche mit **Nur Zuweisungen**. Prüfe getrennt einen anderen
+   Aussteller, Mandanten oder Eigentümer, doppelte Schlüssel, Ablauf,
+   Netzwechsel und Widerruf eines einzelnen Knotens. Die Übersicht
+   bietet keine Antwort an. Einzelchat und Warnungen bleiben beim
+   ursprünglichen Profil.
 
 Wiederhole kritische Bestätigungen mit TalkBack, großer Schrift und schmalem
 Fenster auf Deutsch, Englisch, Französisch und Spanisch.

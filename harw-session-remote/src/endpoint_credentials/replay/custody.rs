@@ -24,6 +24,8 @@ pub(in super::super) enum Role {
     Sender,
     Recipient,
     Receipts,
+    Enrollment,
+    EnrollmentFloor,
 }
 
 impl Role {
@@ -32,12 +34,16 @@ impl Role {
             Self::Sender => b"outbox",
             Self::Recipient => b"reservations",
             Self::Receipts => b"receipts",
+            Self::Enrollment => b"endpoint-enrollment",
+            Self::EnrollmentFloor => b"endpoint-enrollment-floor",
         }
     }
 
     pub(super) fn records(self) -> Vec<(String, u64)> {
         let wire_limit = MAX_SEALED_CONTROL_FRAME_BYTES as u64;
         match self {
+            Self::Enrollment => vec![(history::ARCHIVE.into(), history::MAX_ARCHIVE)],
+            Self::EnrollmentFloor => vec![(history::HEAD.into(), history::MAX_HEAD)],
             Self::Sender => {
                 use super::super::child_info_outbox::{MAX_STATE, STATE};
                 vec![(STATE.into(), MAX_STATE)]
@@ -80,6 +86,12 @@ struct Location {
     binding: ContentDigest,
 }
 
+pub(super) fn key_path(root: &Path) -> PathBuf {
+    let root: PathBuf = root.components().collect();
+    let path = ContentDigest::of(root.as_os_str().as_encoded_bytes());
+    root.with_file_name(format!(".harw-child-info-{path}.key"))
+}
+
 impl Location {
     fn new(root: &Path, role: Role, scope: ContentDigest) -> Result<Self, Error> {
         if scope.as_bytes() == &[0; 32] || !root.is_absolute() {
@@ -93,8 +105,9 @@ impl Location {
         {
             return Err(Error::Storage);
         }
-        let path = ContentDigest::of(root.as_os_str().as_encoded_bytes());
-        let name = PathBuf::from(format!(".harw-child-info-{path}.key"));
+        let normalized: PathBuf = root.components().collect();
+        let path = ContentDigest::of(normalized.as_os_str().as_encoded_bytes());
+        let name = PathBuf::from(key_path(root).file_name().ok_or(Error::Storage)?);
         let binding = ContentDigest::of(
             &[
                 b"harw:child-info:metadata-custody:v1\0".as_slice(),

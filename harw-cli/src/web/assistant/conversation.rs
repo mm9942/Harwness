@@ -17,6 +17,10 @@ use zeroize::Zeroizing;
 pub(super) struct Chat {
     page: Option<Page>,
     head: Option<(String, blake3::Hash)>,
+    // Position and proof only, never the displayed transcript or a search
+    // grant. A suggestion must revisit the identical page before each step.
+    page_index: usize,
+    displayed: HashMap<String, (usize, blake3::Hash)>,
     latest: Option<harw_types::ItemId>,
     receipt: Option<AssistantSubmitReceipt>,
     checkpoint: Option<Checkpoint>,
@@ -100,6 +104,8 @@ impl Chat {
     pub(super) fn reset_history(&mut self) {
         self.page = None;
         self.head = None;
+        self.displayed.clear();
+        self.page_index = 0;
         self.latest = None;
     }
 
@@ -142,9 +148,22 @@ impl Chat {
             .map_err(page_error)?;
         let row = observed.page;
         let recorded_at = observed.recorded_at.as_deref();
+        let version = digest(&row.messages, recorded_at)?;
         if cursor.is_none() {
-            self.head = Some((token()?, digest(&row.messages, recorded_at)?));
+            self.head = Some((token()?, version));
             self.latest = row.messages.last().map(|message| message.id.clone());
+        } else {
+            self.page_index = self.page_index.checked_add(1).ok_or(Failure::Page)?;
+        }
+        for item in &row.messages {
+            if !item.truncated
+                && self
+                    .displayed
+                    .insert(item.id.as_str().to_owned(), (self.page_index, version))
+                    .is_some()
+            {
+                return Err(Failure::Page);
+            }
         }
         let mut messages = Vec::new();
         page.parts.clear();
@@ -182,6 +201,56 @@ impl Chat {
             self.page = Some(page);
         }
         Ok(json!({"messages":messages, "older":older, "head":self.head.as_ref().map(|(k,_)| k)}))
+    }
+
+    /// Replay only the cursor chain already traversed by this browser. A
+    /// stale selection, changed position, new head, changed timestamp or
+    /// different text invalidates the review. No hidden turn is searched.
+    pub(super) async fn displayed_page(
+        &self,
+        client: &Client,
+        selected: &PersonalUiaSelection,
+        head: &str,
+        turn: &str,
+        current: impl Fn() -> bool,
+    ) -> Result<harw_protocol::uia::AssistantHistoryPage> {
+        let (_, newest) = self
+            .head
+            .as_ref()
+            .filter(|(token, _)| token == head && !self.pending)
+            .ok_or(Failure::Refresh)?;
+        let (target, version) = self.displayed.get(turn).ok_or(Failure::Page)?;
+        let view = selected.presentation().ok_or(Failure::Changed)?;
+        let visit = client.open_history_visit(selected).await?;
+        let mut cursor = None;
+        for index in 0..=*target {
+            if !current() {
+                return Err(Failure::Review);
+            }
+            let observed = visit
+                .observed_page(selected, cursor.as_ref(), limit())
+                .await
+                .map_err(page_error)?;
+            let page = observed.page;
+            let stamp = digest(&page.messages, observed.recorded_at.as_deref())?;
+            if index == 0 && stamp != *newest {
+                return Err(Failure::Refresh);
+            }
+            if index == *target {
+                if stamp != *version || !current() {
+                    return Err(Failure::Page);
+                }
+                return Ok(harw_protocol::uia::AssistantHistoryPage {
+                    instance: view.instance.clone(),
+                    config_revision: view.config_revision,
+                    messages: page.messages,
+                    next: None,
+                    submit_proof: None,
+                });
+            }
+            cursor = Some(page.next.ok_or(Failure::Page)?);
+        }
+        Err(Failure::Page)
     }
 
     pub(super) async fn part(

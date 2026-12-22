@@ -135,6 +135,14 @@ impl Journal {
     }
 
     pub(super) fn labels(self, caller: &Caller) -> Vec<String> {
+        self.labels_for(caller, false)
+    }
+
+    pub(super) fn local_labels(self, caller: &Caller) -> Vec<String> {
+        self.labels_for(caller, true)
+    }
+
+    fn labels_for(self, caller: &Caller, local: bool) -> Vec<String> {
         let mut labels = Vec::new();
         let mut legacy = 0;
         let mut other_caller = 0;
@@ -146,6 +154,13 @@ impl Journal {
                     let session = entry
                         .session
                         .map_or_else(String::new, |id| format!(" · session {id}"));
+                    if local {
+                        labels.push(format!(
+                            "{} · outcome unknown · {} · local workspace {} · {}{}",
+                            entry.id, entry.operation, entry.pin, caller.node, session,
+                        ));
+                        continue;
+                    }
                     labels.push(format!(
                         "{} · outcome unknown · {} · {} · node {} · pin {} · caller {} · caller key {}{}",
                         entry.id, entry.operation, entry.alias, entry.node, entry.pin,

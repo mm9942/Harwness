@@ -195,8 +195,13 @@ fn begin(owner: &Owner<'_>, session: &mut Session<'_>, id: &WorkId) -> Result<Ad
     let row = authorized(owner, session, &binding, id)?;
     let now = Timestamp::now();
     let expiry = row.plan.expires_at;
-    if now >= expiry || session.state.notes.resolve(&row.plan.source).is_none() {
-        let status = if now >= expiry {
+    let revoked = session.state.scheduling.iter().any(|grant| {
+        grant.reminders.contains(id) && grant.config_revision != owner.record.config_revision
+    });
+    if revoked || now >= expiry || session.state.notes.resolve(&row.plan.source).is_none() {
+        let status = if revoked {
+            Status::Revoked
+        } else if now >= expiry {
             Status::Expired
         } else {
             Status::SourceChanged

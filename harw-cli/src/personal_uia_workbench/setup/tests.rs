@@ -73,6 +73,8 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         agenda,
         enrolled: vec![binding.clone()],
         sharing: Vec::new(),
+        planning: Vec::new(),
+        scheduling: Vec::new(),
         diagnosis: Default::default(),
     };
     let (answer, _) = project(&state, scope, &binding, expires)?;

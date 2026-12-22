@@ -5,6 +5,7 @@ mod cycle;
 mod history_bound;
 mod history_parts;
 mod interaction;
+mod lifecycle;
 mod persona_revision;
 mod setup;
 
@@ -72,6 +73,22 @@ async fn mount(
     AssistantInstanceRef,
     Arc<PersonalUiaGrantStore>,
 )> {
+    let catalog = Arc::new(PersonalUiaCatalog::open(&root.join("catalog"))?);
+    mount_catalog(host, root, record, gate, readers, catalog).await
+}
+
+async fn mount_catalog(
+    host: &SessionHost,
+    root: &Path,
+    record: &PersonalUiaRecord,
+    gate: AssistantSendGate,
+    readers: &[VerifiedUserMembership],
+    catalog: Arc<PersonalUiaCatalog>,
+) -> TestResult<(
+    Arc<HostConnection>,
+    AssistantInstanceRef,
+    Arc<PersonalUiaGrantStore>,
+)> {
     let scope = &record.instance.scope;
     let instance = AssistantInstanceRef {
         key: record.instance.clone(),
@@ -92,7 +109,6 @@ async fn mount(
     let mut members = vec![author.clone()];
     members.extend_from_slice(readers);
     let roster = Arc::new(Roster(members));
-    let catalog = Arc::new(PersonalUiaCatalog::open(&root.join("catalog"))?);
     let grants = Arc::new(PersonalUiaGrantStore::open(
         &root.join("grants"),
         instance.clone(),

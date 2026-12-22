@@ -33,7 +33,7 @@ linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
 onion = [
-    "onion-dod-client", "onion-files-client", "dep:harw-tool-remote",
+    "onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "rustix/net",
     "dep:harw-egress", "dep:harw-tool-web", "dep:aws-lc-rs",
     "harw-session-remote/onion", "harw-node-listener/onion-rollover",
     "harw-node-listener/onion-files", "harw-node-listener/onion-internal",
@@ -208,8 +208,8 @@ harw-observe = { path = "../harw-observe" }
 harw-tailscale = { path = "../harw-tailscale" }
 harw-web = { path = "../harw-web" }
 # Ermittelt die eigene UID für `harw_web::authz::StaticUidTierMap` — dieselbe
-# Crate wie `harw-web`s eigenes `SO_PEERCRED`, hier nur das `process`-Feature
-# für `rustix::process::getuid` statt `net`.
+# Crate wie `harw-web`s eigenes `SO_PEERCRED`. Der Onion-Gateway prüft zusätzlich
+# über das Feature `net` den systemd-Socket für optionale DoD-Weckmeldungen.
 rustix = { workspace = true, features = ["process", "fs"] }
 # Bottom-up-Befund: `harw-observe-prom`/`harw-observe-otlp` hatten null
 # Produktionskonsumenten. `src/observe.rs` ist die eine Kompositionsstelle,
@@ -284,6 +284,7 @@ harw-dod-encrypt = { path = "../harw-dod/crates/harw-dod-encrypt" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 harw-auth-hub = { path = "../harw-auth-hub" }
+harw-session-store = { path = "../harw-session-store", features = ["admission-test-barrier"] }
 
 [lints]
 workspace = true

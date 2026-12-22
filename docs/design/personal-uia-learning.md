@@ -60,6 +60,27 @@ harw uia persona --device DEVICE --instance UIA learning observe \
   --scope explain --field communication-style --value concise --source PATH
 ```
 
+## Review a proposal from an enrolled device
+
+The owner can opt one exact device into remote review of a message-based field. Check the coordinator's proposed policy and confirm it with the same arguments plus `--confirm TOKEN`.
+
+```sh
+harw uia persona --device DEVICE --instance UIA learning configure \
+  --scope explain --field communication-style --learning-mode propose \
+  --allow-remote-review --expires-at RFC3339_TIME
+```
+
+This requires an active owner device with approval and steering authority, discovery, conversation read access and send permission. It is available for only `communication-style` and `interests` in proposal mode. Existing policies remain local unless the owner explicitly replaces them. Model evaluation, automatic changes, work evidence and Persona disclosure each retain their own authorization boundaries.
+
+After sending a verified directive, use Ctrl+L in the full-screen client or request the pending choices.
+
+```sh
+harw --json uia chat --host ALIAS --instance UIA learning list
+harw --json uia chat --host ALIAS --instance UIA learning approve --review TOKEN
+```
+
+Use `learning reject --review TOKEN` to decline instead. A pending row shows the field, purpose, previous value if present, proposed value, correction flag and one-use review value. It omits source text and evidence references. Eligibility is checked against the exact device and grant, coordinator, policy, field ownership, active revision and completed message. A decision consumes its ticket and expires within 90 seconds or sooner at the underlying deadline. Review again after a restart, configuration change or competing update. Check the current state before repeating an uncertain decision.
+
 ## Evaluate a work checkpoint
 
 Grant the exact work field as above with `--learning-mode propose`. This additionally needs the device’s activity permission. Select the authorized trigger and work ID. The owner supplies one of `useful`, `needs-review` or `uncertain`. Review the evidence and repeat with the preview token. A reflection cannot accept the work, change the job or authorize another operation.

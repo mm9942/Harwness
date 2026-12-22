@@ -854,7 +854,11 @@ pub struct FindingRow {
 }
 
 mod assigned;
+mod overview;
+mod wake;
 pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
+pub use overview::{MAX_OVERVIEW_PEERS, OverviewReply, OverviewRequest, OverviewScope, OverviewSummary};
+pub use wake::{MAX_WAKE_MESSAGE_BYTES, MAX_WAKE_TTL_SECS, WakeReply, WakeRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {

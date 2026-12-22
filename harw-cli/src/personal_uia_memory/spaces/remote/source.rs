@@ -158,7 +158,8 @@ impl MemorySource {
         self,
         proof: InternalMemoryAdmission,
         request: MemoryRead,
-    ) -> Option<MemoryPage> {
+        publish: Box<dyn FnOnce(MemoryPage) -> bool + Send>,
+    ) -> Option<()> {
         if !proof.is_live() || self.host.is_draining() {
             return None;
         }
@@ -182,6 +183,7 @@ impl MemorySource {
                         return Err(HostError::Revoked);
                     }
                     let member = target.member();
+                    require_owner(target.remote_dir(), member)?;
                     let context = Context {
                         home: &self.home,
                         instance: directory,
@@ -212,10 +214,11 @@ impl MemorySource {
                                 == ContentDigest::of(publication.locator().to_string().as_bytes())
                     })?;
                     store.current()?;
+                    require_owner(target.remote_dir(), member)?;
                     if !current() || !page.current(&request) {
                         return Err(HostError::Revoked);
                     }
-                    Ok(page)
+                    publish(page).then_some(()).ok_or(HostError::Revoked)
                 })
                 .ok()
         })
@@ -230,7 +233,11 @@ impl InternalMemoryHandler for MemorySource {
         &self,
         proof: InternalMemoryAdmission,
         command: MemoryRead,
-    ) -> Pin<Box<dyn Future<Output = Option<MemoryPage>> + Send + '_>> {
-        Box::pin(self.clone().dispatch(proof, command))
+        publish: Box<dyn FnOnce(MemoryPage) -> bool + Send>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let source = self.clone();
+        Box::pin(async move {
+            let _ = source.dispatch(proof, command, publish).await;
+        })
     }
 }

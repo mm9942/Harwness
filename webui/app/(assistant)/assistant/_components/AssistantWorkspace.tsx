@@ -8,6 +8,10 @@ import { avatar, type Entry, type Session, type View } from "@/lib/assistant";
 import { ChatComposer } from "../../../(chat)/chat/_components/ChatComposer";
 import { ChatTurnList } from "../../../(chat)/chat/_components/ChatTurnList";
 import { CodeForm } from "./CodeForm";
+import { ContextPanel } from "./ContextPanel";
+import { ManagementPanel } from "./ManagementPanel";
+import { DocumentDraft } from "./DocumentDraft";
+import { noteText } from "@/lib/assistantNotebook";
 import { NotebookPanel } from "./NotebookPanel";
 import { IncidentEvidence } from "./Evidence";
 import { DiagnosticPanel } from "./DiagnosticPanel";
@@ -44,16 +48,30 @@ function availability(view: View): string {
   return view.unread ? word + " · " + view.unread + " ungelesen" : word;
 }
 
-function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook }: {
+function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook, dismissManagement }: {
+  dismissManagement: () => void;
   state: State; session: Session; busy?: string; run: Run; dismissEvidence: () => void; dismissNotebook: () => void;
 }) {
-  type Tab = "chat" | "work" | "notebook" | "incidents" | "preferences";
+  type Tab = "chat" | "work" | "notebook" | "manage" | "incidents" | "preferences";
   const [tab, setTab] = useState<Tab>("chat");
   const [recover, setRecover] = useState(false);
+  function discardReview() {
+    dismissNotebook();
+    dismissManagement();
+    // A refresh drops both server-side visits before revalidating this
+    // selection. An abandoned preview cannot be reused by its old handle.
+    void run({ action: "refresh" });
+  }
   function show(next: Tab) {
     if (next !== tab) {
       dismissEvidence();
-      dismissNotebook();
+      if ((state.management && "valid_ms" in state.management && state.management.review)
+        || (state.notebook && "valid_ms" in state.notebook && state.notebook.review)) {
+        discardReview();
+      } else {
+        dismissNotebook();
+        dismissManagement();
+      }
     }
     setTab(next);
   }
@@ -63,7 +81,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook 
   const index = new Map(history?.messages.map(m => [m.id, m]));
   const disabled = !!busy;
   const image = avatar(view);
-  const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook";
+  const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage";
   return (
     <>
       <div className="assistant-bar">
@@ -73,6 +91,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook 
         <bdi>{view.instance}</bdi>
         <button disabled={disabled || session.pending} onClick={() => void run({ action: "discover" })}>UIA wechseln</button>
       </div>
+      {state.alert && <p role="status">Neue ungelesene Nachricht im persönlichen Gespräch.</p>}
       {view.availability !== "available" && <button disabled={disabled} onClick={() => void run({ action: "resume" })}>Verbindung prüfen</button>}
       {session.permissions_supported === false && <p>Der Dienst unterstützt die erweiterte Rechteabfrage nicht.</p>}
       <>
@@ -81,6 +100,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook 
           <button disabled={observing} aria-pressed={tab === "work"} onClick={() => show("work")}>Aufträge</button>
           {session.permissions_supported && caps.includes("read_conversation") && caps.includes("send_message")
             && <button disabled={observing} aria-pressed={tab === "notebook"} onClick={() => show("notebook")}>Notizbuch</button>}
+          {session.permissions_supported && caps.includes("read_conversation") && caps.includes("send_message")
+            && <button disabled={observing} aria-pressed={tab === "manage"} onClick={() => show("manage")}>Verwaltung</button>}
           {session.permissions_supported && caps.includes("discover")
             && <button disabled={observing} aria-pressed={tab === "incidents"} onClick={() => show("incidents")}>Sicherheit</button>}
           <button disabled={observing} aria-pressed={tab === "preferences"} onClick={() => show("preferences")}>Einstellungen</button>
@@ -91,7 +112,15 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook 
           <button disabled={disabled} onClick={() => void run({ action: "receipt", restart: false })}>Empfang prüfen</button>
         </aside>}
         {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run} />}
-        {tab === "notebook" && <NotebookPanel view={state.notebook} busy={disabled} pending={session.pending} run={run} />}
+        {tab === "manage" && <ManagementPanel view={state.management} host={session.host}
+          busy={disabled} pending={session.pending} run={run} dismiss={discardReview} />}
+        {tab === "notebook" && <NotebookPanel dismiss={discardReview} host={session.host} view={state.notebook} busy={disabled} pending={session.pending} run={run}
+          remind={note => {
+            // Capture the exact open note before run clears the notebook.
+            // A regular tab switch discards the source before that check.
+            void run({ action: "manage", operation: { op: "scheduling", note } });
+            setTab("manage");
+          }} />}
         {tab === "incidents" && <IncidentEvidence view={state.incidents} busy={disabled} run={run} />}
         {tab === "work" && <Tasks session={session} state={state} busy={disabled} run={run} />}
         {tab === "chat" && (caps.includes("read_conversation") ? <>
@@ -117,11 +146,18 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook 
                 const message = index.get(id);
                 const cursor = message?.more;
                 return cursor ? <button disabled={disabled} onClick={() => void run({ action: "history_part", cursor })}>Weiterlesen</button>
-                  : message?.truncated ? <span>Gekürzt</span> : null;
+                  : message?.truncated ? <span>Gekürzt</span>
+                    : session.permissions_supported && view.availability === "available" && history
+                      && message && caps.includes("send_message") && noteText(message.text)
+                      ? <button className="assistant-suggest" disabled={disabled || session.pending} onClick={() => {
+                        show("notebook");
+                        void run({ action: "notebook", operation: { op: "suggest", head: history.head, turn: id } });
+                      }}>Als Notiz vormerken</button> : null;
               },
             }} />
           {caps.includes("send_message") ? <>
             <ChatComposer pending={busy === "send"} byteLimit={4096}
+              draftTool={props => <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />}
               disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"}
               onSubmit={text => history && void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}) })} />
             {session.permissions_supported && !session.pending && <label className="assistant-recovery">
@@ -166,7 +202,7 @@ function Directory({ entries, busy, run }: { entries: Entry[]; busy: boolean; ru
 }
 
 export function AssistantWorkspace(): JSX.Element {
-  const { state, authenticated, busy, run, dismissEvidence, dismissNotebook } = useAssistant();
+  const { state, authenticated, busy, run, dismissEvidence, dismissNotebook, dismissManagement } = useAssistant();
   const { session, notice, entries, diagnostics } = state;
   const [diagnosticLogin, preferDiagnostic] = useState(false);
   return (
@@ -175,7 +211,7 @@ export function AssistantWorkspace(): JSX.Element {
         <Link href="/" prefetch={false}>Sitzungen</Link>
         {authenticated && <button disabled={busy === "logout"} onClick={() => void run({ action: "logout" })}>Abmelden</button>}
       </header>
-      <h1 id="personal-uia-title"><bdi>{diagnostics ? session?.host : session?.view?.name ?? personalUiaTitle}</bdi></h1>
+      <h1 id="personal-uia-title"><bdi>{diagnostics || session?.context_only ? session?.host : session?.view?.name ?? personalUiaTitle}</bdi></h1>
       <div role="status" aria-live="polite">
         {busy ? busy === "send" ? "Nachricht wird gesendet …" : "Verbindung wird geprüft …" : notice && notices[notice]}
       </div>
@@ -192,14 +228,16 @@ export function AssistantWorkspace(): JSX.Element {
         <button disabled={!!busy} onClick={() => void run({ action: "receipt", restart: true })}>Offenen Empfang nach Neustart prüfen</button>
       </>}
       {authenticated && !session && <button disabled={!!busy} onClick={() => void run({ action: "resume" })}>Zugriff erneut prüfen</button>}
+      {session?.context_only && <ContextPanel context={state.context} busy={!!busy}
+        onRead={() => void run({ action: "session_context" })} />}
       {session && diagnostics && <DiagnosticPanel host={session.host} data={diagnostics} busy={!!busy} run={run} />}
-      {authenticated && !diagnostics && !session?.selection && <button disabled={!!busy} onClick={() => void run({ action: "endpoints" })}>Gerätediagnose öffnen</button>}
-      {session && !session.selection && !diagnostics && <>
+      {authenticated && !diagnostics && !session?.selection && !session?.context_only && <button disabled={!!busy} onClick={() => void run({ action: "endpoints" })}>Gerätediagnose öffnen</button>}
+      {session && !session.selection && !session.context_only && !diagnostics && <>
         <h2>Posteingang</h2>
         {entries && <Directory entries={entries} busy={!!busy} run={run} />}
         <button disabled={!!busy} onClick={() => void run({ action: "discover" })}>Liste aktualisieren</button>
       </>}
-      {session?.view && <Selected key={session.selection} dismissEvidence={dismissEvidence} dismissNotebook={dismissNotebook} state={state} session={session} busy={busy} run={run} />}
+      {session?.view && <Selected key={session.selection} dismissManagement={dismissManagement} dismissEvidence={dismissEvidence} dismissNotebook={dismissNotebook} state={state} session={session} busy={busy} run={run} />}
     </main>
   );
 }

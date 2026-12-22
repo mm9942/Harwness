@@ -27,7 +27,10 @@ use harw_types::{
     cancel::{CancelReason, CancelToken},
 };
 use serde_json::json;
-use tokio::{sync::{mpsc, oneshot}, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 use super::{Deployment, Pin, now_ms, refused};
 use crate::{EmbeddedAgent, RuntimeResult, embedded::EffectiveRights};
@@ -46,6 +49,13 @@ const DIAL: Duration = Duration::from_secs(20);
 const FRESH: Duration = Duration::from_secs(10);
 const REFRESH: Duration = Duration::from_secs(3);
 
+fn initial_headroom(start: Duration, confirmation: Duration) -> (bool, bool) {
+    // The owner records the boot before its first confirmation. The second
+    // channel therefore needs time for both exchanges, in that order.
+    let one = AttemptChannel::EXCHANGE_TIMEOUT;
+    (start > one, confirmation > one + one)
+}
+
 struct Owner {
     settings: Settings,
     credentials: Credentials,
@@ -57,7 +67,48 @@ struct Owner {
 }
 
 impl Owner {
-    async fn connect(&self, route: Route, lease: &Lease, budget: Duration) -> Option<AttemptChannel> {
+    async fn initial_channels(&self, lease: &Lease) -> Option<(AttemptChannel, AttemptChannel)> {
+        let (control, coordination) = tokio::join!(
+            self.connect(Route::AgentControl, lease, FIRST_DIAL),
+            self.connect(Route::OwnerCoordination, lease, FIRST_DIAL)
+        );
+        let mut start = control?;
+        let mut confirmation = coordination?;
+        // Independent Tor circuits can become ready far apart. Replace only
+        // an unused stream that aged while the other one was opening. Never
+        // resubmit an operation or retry a failed negotiation.
+        for _ in 0..2 {
+            let (usable_start, usable_confirmation) = initial_headroom(
+                start.remaining_lifetime(),
+                confirmation.remaining_lifetime(),
+            );
+            if usable_start && usable_confirmation {
+                break;
+            }
+            if !usable_start {
+                drop(start);
+                start = self.connect(Route::AgentControl, lease, DIAL).await?;
+            }
+            if !usable_confirmation {
+                drop(confirmation);
+                confirmation = self.connect(Route::OwnerCoordination, lease, DIAL).await?;
+            }
+        }
+        start.binding()?;
+        confirmation.binding()?;
+        (initial_headroom(
+            start.remaining_lifetime(),
+            confirmation.remaining_lifetime(),
+        ) == (true, true))
+            .then_some((start, confirmation))
+    }
+
+    async fn connect(
+        &self,
+        route: Route,
+        lease: &Lease,
+        budget: Duration,
+    ) -> Option<AttemptChannel> {
         lease.current_time()?;
         let budget = budget.min(lease.deadline.saturating_duration_since(Instant::now()));
         let channel = AttemptChannel::open(
@@ -120,6 +171,7 @@ impl Owner {
         lease: &Lease,
         start: Request,
     ) -> Option<()> {
+        let _exchange = lease.exchange.lock().await;
         let WorkerOperation::Start { nonce } = start.worker? else {
             return None;
         };
@@ -128,8 +180,14 @@ impl Owner {
             challenge: ContentDigest::of(SessionId::new().as_str().as_bytes()),
         };
         let sent = Instant::now();
-        self.exchange(stream, lease, self.request(1, Some(query))?, &start, start.worker?)
-            .await?;
+        self.exchange(
+            stream,
+            lease,
+            self.request(1, Some(query))?,
+            &start,
+            start.worker?,
+        )
+        .await?;
         let binding = stream.binding()?;
         if sent.elapsed() >= FRESH || !binding.is_live() {
             return None;
@@ -159,6 +217,9 @@ struct Lease {
     deadline: Instant,
     valid_until_ms: u64,
     confirmed: Mutex<Option<(OwnerProcessChannelBinding, Instant)>>,
+    // Keep renewal and the final handoff ordered within this lease. The
+    // separate watchdog still expires the existing proof during both.
+    exchange: tokio::sync::Mutex<()>,
     dispatch: mpsc::Sender<oneshot::Sender<()>>,
     roots: Vec<(std::path::PathBuf, [(u64, u64); 3])>,
     #[cfg(feature = "eop-agent-peer")]
@@ -202,10 +263,9 @@ impl Lease {
         self.confirmed()
     }
 
-    /// Periodic lease confirmations do not authorize a new model effect.
-    /// Ask the owning task to revalidate this exact attempt over its
-    /// authenticated channel after the request and budget have been checked.
-    async fn confirm_dispatch(&self) -> Option<()> {
+    /// Ask the owning task for a new challenge response after the dispatch
+    /// or handoff request and its budget have been checked.
+    async fn confirm_effect(&self) -> Option<()> {
         if !self.ready() || !self.started.load(Ordering::Acquire) {
             return None;
         }
@@ -439,6 +499,7 @@ impl MountedNetworkWorker {
             deadline: Instant::now().checked_add(ttl)?,
             valid_until_ms,
             confirmed: Mutex::new(None),
+            exchange: tokio::sync::Mutex::new(()),
             dispatch,
             roots,
             #[cfg(feature = "eop-agent-peer")]
@@ -469,18 +530,19 @@ impl MountedNetworkWorker {
             nonce: launch.nonce,
         };
         let start = owner.request(0, Some(operation))?;
-        let (init, lookup) = tokio::join!(
-            owner.connect(Route::AgentControl, &lease, FIRST_DIAL),
-            owner.connect(Route::OwnerCoordination, &lease, FIRST_DIAL)
-        );
-        let mut lookup = lookup?;
-        let mut init = init?;
+        let (mut init, mut lookup) = owner.initial_channels(&lease).await?;
         owner
             .exchange(&mut init, &lease, start, &start, operation)
             .await?;
         drop(init);
         owner.confirm(&mut lookup, &lease, start).await?;
-        let refresh = tokio::spawn(refresh(owner.clone(), lease.clone(), lookup, start, admissions));
+        let refresh = tokio::spawn(refresh(
+            owner.clone(),
+            lease.clone(),
+            lookup,
+            start,
+            admissions,
+        ));
         let watch = tokio::spawn(watch(lease.clone()));
         #[allow(unused_mut)]
         let mut this = Self {
@@ -542,6 +604,11 @@ impl MountedNetworkWorker {
             .connect(Route::AgentHandoff, &self.lease, DIAL)
             .await
             .ok_or_else(refused)?;
+        self.lease.confirm_effect().await.ok_or_else(refused)?;
+        // A successful finish consumes the owner's live claim. A concurrent
+        // renewal must not race that transition and cancel its in-flight
+        // signed reply. Only this worker's own renewals wait here.
+        let _exchange = self.lease.exchange.lock().await;
         if !self.lease.ready() {
             return Err(refused());
         }
@@ -659,7 +726,8 @@ async fn refresh(
                     },
                     () = tokio::time::sleep(REFRESH) => None,
                 };
-                if !lease.confirmed() || owner.confirm(&mut stream, &lease, start).await.is_none()
+                if !lease.confirmed()
+                    || owner.confirm(&mut stream, &lease, start).await.is_none()
                     || admission.is_some_and(|pending| pending.send(()).is_err())
                 {
                     break 'monitor;
@@ -669,7 +737,10 @@ async fn refresh(
                 break;
             }
             stream = next;
-        } else if confirm_due(&owner, &lease, &mut stream, start, &mut admissions).await.is_none() {
+        } else if confirm_due(&owner, &lease, &mut stream, start, &mut admissions)
+            .await
+            .is_none()
+        {
             break;
         }
     }
@@ -696,4 +767,19 @@ async fn watch(lease: Arc<Lease>) {
         }
     }
     lease.stop.cancel(CancelReason::LeaseLost);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_start_slot_is_spent_with_an_aged_confirmation_stream() {
+        let full = AttemptChannel::LIFETIME;
+        let one = AttemptChannel::EXCHANGE_TIMEOUT;
+        assert_eq!(initial_headroom(full, full), (true, true));
+        assert_eq!(initial_headroom(one, full), (false, true));
+        assert_eq!(initial_headroom(full, one + one), (true, false));
+        assert_eq!(initial_headroom(Duration::ZERO, one), (false, false));
+    }
 }

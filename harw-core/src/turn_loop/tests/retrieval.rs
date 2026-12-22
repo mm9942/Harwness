@@ -287,3 +287,129 @@ async fn dispatched_worker_check_expires_with_its_owning_model_future() -> TestR
     assert!(crate::model::check_model_context_freshness().is_ok());
     Ok(())
 }
+
+#[derive(Default)]
+struct ReadActivity {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+struct ParallelSource {
+    name: &'static str,
+    independent: bool,
+    declared: bool,
+    wrong_label: bool,
+    activity: Arc<ReadActivity>,
+}
+
+impl ContextProvider for ParallelSource {
+    fn namespace(&self) -> &'static str {
+        self.name
+    }
+
+    fn independent_context_read(&self) -> bool {
+        self.independent
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(LABEL)];
+        self.declared.then_some(OUTPUTS)
+    }
+
+    fn contribute<'a>(&'a self, _: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
+        Box::pin(async move {
+            let count = self.activity.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.activity.peak.fetch_max(count, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            if self.name == "ctx.a" {
+                // Force the right-hand projection to complete before the left.
+                tokio::task::yield_now().await;
+            }
+            self.activity.active.fetch_sub(1, Ordering::SeqCst);
+            self.activity.completed.fetch_add(1, Ordering::SeqCst);
+            vec![ContextFragment {
+                label: if self.wrong_label {
+                    "undeclared.secret"
+                } else {
+                    LABEL
+                }
+                .to_owned(),
+                content: self.name.to_owned(),
+            }]
+        })
+    }
+}
+
+#[tokio::test]
+async fn read_overlap_requires_two_consenting_complete_sources_and_is_bounded_and_ordered()
+-> TestResult {
+    for (independent, declared, expected_peak) in
+        [(true, true, 2), (false, true, 1), (true, false, 1)]
+    {
+        let activity = Arc::new(ReadActivity::default());
+        let mut registry = ExtensionRegistryBuilder::default();
+        for (index, name) in ["ctx.a", "ctx.b", "ctx.c", "ctx.d"].into_iter().enumerate() {
+            registry = registry
+                .context_provider(Arc::new(ParallelSource {
+                    name,
+                    independent: index % 2 == 0 || independent,
+                    declared: index % 2 == 0 || declared,
+                    wrong_label: false,
+                    activity: activity.clone(),
+                }))
+                .map_err(ctx("register independent context"))?;
+        }
+        let (events, _) = mpsc::unbounded_channel();
+        let session = AgentSession::new_with_id(
+            SessionId::new(),
+            AgentRole::Assistant,
+            None,
+            registry.build(),
+            events,
+        );
+        let input = TurnInputContext {
+            session_id: session.id().clone(),
+            turn_id: TurnId::new(),
+            metadata: serde_json::Value::Null,
+        };
+        let rows = gather_context(&session, &input).await;
+        assert_eq!(activity.completed.load(Ordering::SeqCst), 4);
+        assert_eq!(activity.peak.load(Ordering::SeqCst), expected_peak);
+        assert_eq!(
+            rows.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(),
+            ["ctx.a", "ctx.b", "ctx.c", "ctx.d"]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn complete_unversioned_declaration_cannot_emit_a_hidden_label() -> TestResult {
+    let source = ParallelSource {
+        name: "ctx.a",
+        independent: true,
+        declared: true,
+        wrong_label: true,
+        activity: Arc::new(ReadActivity::default()),
+    };
+    let registry = ExtensionRegistryBuilder::default()
+        .context_provider(Arc::new(source))
+        .map_err(ctx("register context with declared projection"))?
+        .build();
+    let (events, _) = mpsc::unbounded_channel();
+    let session = AgentSession::new_with_id(
+        SessionId::new(),
+        AgentRole::Assistant,
+        None,
+        registry,
+        events,
+    );
+    let input = TurnInputContext {
+        session_id: session.id().clone(),
+        turn_id: TurnId::new(),
+        metadata: serde_json::Value::Null,
+    };
+    assert!(gather_context(&session, &input).await.is_empty());
+    Ok(())
+}

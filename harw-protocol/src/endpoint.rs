@@ -1,6 +1,8 @@
 //! Closed, redacted observations over a separately negotiated Client Onion
 //! visit. A verified viewer and a scoped grant are both necessary. There is
 //! no text, provider argument, proxy, session mutation or log export method.
+pub mod context;
+
 use harw_types::{DeviceId, NodeId, SessionId, TenantId};
 use serde::{Deserialize, Serialize};
 

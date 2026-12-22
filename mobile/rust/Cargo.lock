@@ -4115,6 +4115,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4565,6 +4566,7 @@ dependencies = [
  "harw-types",
  "hex",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
  "tokio-stream",
  "tracing",

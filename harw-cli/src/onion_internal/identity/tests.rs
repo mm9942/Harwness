@@ -138,3 +138,56 @@ fn internal_migration_refuses_missing_live_key_then_replaces_only_a_verified_bac
     assert!(fs::read(path.join(KEY_FILE))? == *key);
     Ok(())
 }
+
+#[test]
+fn internal_rollback_floor_remains_independent_across_path_spellings_and_lost_keys() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let configured = settings(home.path())?;
+    let path = &configured.directory;
+    let dir = sealed::directory(path)?;
+    let _lock = identity_lock(&dir)?;
+    let authority = Authority::fixture(8);
+    let service = Service {
+        home: home.path(),
+        settings: &configured,
+        dir: &dir,
+        authority: &authority,
+    };
+    service.provision()?;
+    let record = read_record(&dir)?;
+    let alternate = Settings {
+        service_id: configured.service_id.clone(),
+        node_id: configured.node_id.clone(),
+        directory: home.path().join("./internal//"),
+        peers_file: configured.peers_file.clone(),
+    };
+    let alias = Service {
+        settings: &alternate,
+        ..service
+    };
+    alias.backup(&record)?;
+    let original = fs::read(path.join(KEY_FILE))?;
+    crate::onion_identity::write_private(&path.join(KEY_FILE), b"different live identity")?;
+    assert!(service.restore(&record).is_err());
+    assert_eq!(fs::read(path.join(KEY_FILE))?, b"different live identity");
+    fs::remove_file(path.join(KEY_FILE))?;
+    let slot = blake3::hash(path.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string();
+    let custody = home.path().join(".onion-identity-custody").join(slot);
+    let floor = custody.join("floor.v3");
+    let retained = fs::read(&floor)?;
+    fs::remove_file(&floor)?;
+    assert!(alias.restore(&record).is_err());
+    assert!(!path.join(KEY_FILE).exists());
+    assert!(!floor.exists());
+    crate::onion_identity::write_private(&floor, &retained)?;
+    alias.restore(&record)?;
+    assert!(fs::read(path.join(KEY_FILE))? == original);
+    fs::remove_file(path.join(KEY_FILE))?;
+    fs::remove_file(custody.join("kek"))?;
+    assert!(service.restore(&record).is_err());
+    assert!(!path.join(KEY_FILE).exists());
+    assert!(!custody.join("kek").exists());
+    Ok(())
+}

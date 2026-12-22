@@ -2,8 +2,14 @@
 //! cannot invoke setup, refresh health, edit a note or request credentials.
 
 mod notebook;
+mod planning;
+mod scheduling;
 #[cfg(test)]
 pub(crate) use notebook::workbench_fixture;
+#[cfg(test)]
+pub(crate) use planning::planning_fixture;
+#[cfg(test)]
+pub(crate) use scheduling::scheduling_fixture;
 
 use std::{
     collections::HashMap,
@@ -40,13 +46,13 @@ use super::{
 };
 
 #[derive(Clone)]
-struct Source {
-    home: PathBuf,
-    remote: PathBuf,
-    profile: String,
-    identity: (u64, u64),
-    instance: AssistantInstanceRef,
-    directory: Arc<File>,
+pub(crate) struct Source {
+    pub(crate) home: PathBuf,
+    pub(crate) remote: PathBuf,
+    pub(crate) profile: String,
+    pub(crate) identity: (u64, u64),
+    pub(crate) instance: AssistantInstanceRef,
+    pub(crate) directory: Arc<File>,
 }
 
 struct Opened<'a> {
@@ -56,13 +62,13 @@ struct Opened<'a> {
     scope: ContentDigest,
 }
 
-fn identity(file: &File) -> Result<(u64, u64), HostError> {
+pub(crate) fn identity(file: &File) -> Result<(u64, u64), HostError> {
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))
 }
 
 impl Source {
-    fn current(&self) -> Result<(), HostError> {
+    pub(crate) fn current(&self) -> Result<(), HostError> {
         if harw_home::active_profile_name(&self.home) != self.profile
             || !matches!(self.remote.join("private-writer-v1").symlink_metadata(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound)
@@ -310,6 +316,8 @@ pub(crate) fn install(
     }
     let provider = Arc::new(Fleet(sources));
     host.install_persistent_uia_setup(provider.clone())?;
+    host.install_persistent_uia_planning(provider.clone())?;
+    host.install_persistent_uia_scheduling(provider.clone())?;
     host.install_persistent_uia_workbench(provider)
 }
 

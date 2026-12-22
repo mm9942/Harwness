@@ -5,6 +5,8 @@ mod settings;
 mod permissions;
 mod setup;
 mod workbench;
+mod review;
+pub use review::{AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider};
 pub use workbench::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 pub use setup::{
     AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,

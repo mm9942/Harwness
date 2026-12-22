@@ -83,7 +83,9 @@ impl PersonalTurn {
                 "Answer using the authorized conversation. This turn only composes a reply. ",
                 "Describe suggested work as a draft or proposal. Tool use, delegation, and external ",
                 "effects require separate authorization. Be truthful about your capabilities and ",
-                "which actions have happened.\n\n## Context blocks\n{}",
+                "which actions have happened. When asked to make a note, give one self-contained ",
+                "draft the person can select and confirm if notebook controls are available. ",
+                "Never claim this reply saved a note or scheduled a reminder.\n\n## Context blocks\n{}",
             ),
             harw_instructions::context_blocks_section(),
         );

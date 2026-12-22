@@ -94,13 +94,18 @@ fn recheck_binds_the_complete_set_even_across_reordering_and_expiry() {
         }
         assert_ne!(expected, evidence([&first, &row].into_iter(), 2));
     }
+    let until = Instant::now() + RECHECK_BUDGET;
     assert!(matches!(
-        Sample::Unavailable.confirms(Sample::Empty),
+        Sample::Unavailable.confirms(Sample::Empty(until)),
         Sample::Unavailable
     ));
     assert!(matches!(
-        Sample::Empty.confirms(Sample::Unavailable),
-        Sample::Empty
+        Sample::Empty(until).confirms(Sample::Unavailable),
+        Sample::Empty(value) if value == until
+    ));
+    assert!(matches!(
+        Sample::Empty(Instant::now()).confirms(Sample::Unavailable),
+        Sample::Unavailable
     ));
 }
 

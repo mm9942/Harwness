@@ -146,7 +146,10 @@ impl LiveConnections {
             }
         }
         let channel_limit = match channel {
-            ClientChannel::Dod | ClientChannel::DodAction => 2,
+            // Live alerts, issuer binding, a local summary and a short-lived
+            // wake visit can overlap. Keep the aggregate cap and reserves.
+            ClientChannel::Dod => 4,
+            ClientChannel::DodAction => 2,
             ClientChannel::Files => 4,
             ClientChannel::Session => 8,
             _ => 2,

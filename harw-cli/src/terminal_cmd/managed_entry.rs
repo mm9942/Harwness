@@ -19,6 +19,7 @@ fn resolve_terminal_alias(alias: &str) -> Result<crate::attach_cmd::Target, Stri
         host: Some(alias.to_owned()),
         socket: None,
         session: None,
+        in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
     })

@@ -1,6 +1,7 @@
 use super::*;
 use crate::ImageFormat;
 use crate::test_support::{TestResult, ctx};
+mod note_suggestion;
 
 fn presentation() -> TestResult<AssistantPresentationSnapshot> {
     Ok(AssistantPresentationSnapshot {

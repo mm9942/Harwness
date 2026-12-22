@@ -1,5 +1,7 @@
 # 14 — Assistant-guided system setup, configuration and lifecycle
 
+See the [reviewed setup guide](../../design/assistant-guided-setup.md) for the implemented command grammar, evidence and recovery boundaries. This proposal preserves the broader lifecycle design.
+
 Status: PROPOSED. Extends 02, 05, 06, 08, 10–13. Inspected PR180 f5b7eb76f3f5baa58a9839e324cc9b20429619be. Source consolidation #177–179 and exact-tree acceptance remain prerequisites. This is a plan, not an installed service, permission grant or implementation. No real user credentials, hosts or private conversations in examples.
 
 ## S0 — Product contract

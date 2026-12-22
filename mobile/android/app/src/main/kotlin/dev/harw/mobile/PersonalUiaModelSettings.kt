@@ -183,6 +183,11 @@ internal fun PersonalUiaModelSettings(
             session.clear()
         }
     }
+    PersonalUiaOwnerReviews(
+        access, entry, displayName, source.profile.serverNodeId, ::current,
+        idle = { idle() && !session.visible && !session.busy },
+        canChange = canChange, onProtect = onProtect, onRetire = onRetire,
+    )
     PersonalUiaWorkbench(
         access, entry, displayName, source.profile.serverNodeId, ::current,
         idle = { idle() && !session.visible && !session.busy },

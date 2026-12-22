@@ -337,13 +337,27 @@ impl MobileCore {
     ) -> Result<(), MobileError> {
         let item_id = ItemId::try_from_str(item_id).map_err(|_| invalid_transfer())?;
         let file = SessionFileRef::from(file);
-        if file.size_bytes > MAX_SESSION_FILE_BYTES || file_index as usize >= MAX_SUBMIT_FILES {
+        if file.size_bytes > MAX_SESSION_FILE_BYTES
+            || file_index as usize >= MAX_SUBMIT_FILES
+            || file.file_id.is_empty()
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(invalid_transfer());
         }
         let shared = self.shared.clone();
         self.run(async move {
             let link = shared.state().active()?;
-            scope.check(&shared.state(), &link, false)?;
+            let current = |state: &CoreState| {
+                scope.check(state, &link, false)?;
+                if !state.session(&scope.session)?.contains_chat_file(
+                    &scope.session, &item_id, file_index as usize, &file,
+                ) {
+                    return Err(invalid_transfer());
+                }
+                Ok(())
+            };
+            current(&shared.state())?;
             let destination = Path::new(&destination_path);
             let parent = destination.parent().ok_or_else(invalid_transfer)?;
             let (output, temporary) = tempfile::NamedTempFile::new_in(parent)
@@ -353,7 +367,7 @@ impl MobileCore {
             let mut digest = Context::new(&SHA256);
             let mut offset = 0u64;
             loop {
-                scope.check(&shared.state(), &link, false)?;
+                current(&shared.state())?;
                 let part = link
                     .domain_request_with_timeout(
                         FILE_REQUEST_TIMEOUT,
@@ -379,7 +393,7 @@ impl MobileCore {
             output.flush().await.map_err(file_io)?;
             drop(output);
             let state = shared.state();
-            scope.check(&state, &link, false)?;
+            current(&state)?;
             temporary
                 .persist_noclobber(destination)
                 .map_err(|e| file_io(e.error))?;
@@ -454,6 +468,7 @@ mod tests {
                 crate::local::open_local_with_model(home, model, requested_features()).await?;
             let mut state = shared.state();
             state.link = Some(Arc::new(Link {
+                overview_id: harw_types::SessionId::new().to_string(),
                 backend,
                 stop: CancellationToken::new(),
                 failure: watch::channel(None).0,

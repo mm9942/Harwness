@@ -36,6 +36,15 @@ pub struct MemoryRead {
     pub nonce: [u8; 16],
 }
 
+impl MemoryRead {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.nonce != [0; 16]
+            && self.share.as_bytes() != &[0; 32]
+            && self.consumer.as_bytes() != &[0; 32]
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryPage {
@@ -55,7 +64,9 @@ impl MemoryPage {
     /// expected digest, expiry, current local mount and destination grant.
     #[must_use]
     pub fn matches(&self, request: &MemoryRead, now: Timestamp) -> bool {
-        &self.request == request
+        request.valid()
+            && &self.request == request
+            && self.digest.as_bytes() != &[0; 32]
             && self.expires_at > now
             && match (request.operation, &self.text) {
                 (Operation::Read, Some(text)) => {
@@ -91,6 +102,9 @@ mod tests {
         };
         let now = Timestamp::now();
         assert!(page.matches(&request, now));
+        let mut missing_nonce = request.clone();
+        missing_nonce.nonce = [0; 16];
+        assert!(!missing_nonce.valid());
         assert!(!page.matches(&request, Timestamp::MAX));
         page.request.nonce[0] ^= 1;
         assert!(!page.matches(&request, now));

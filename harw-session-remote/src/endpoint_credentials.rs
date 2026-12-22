@@ -49,7 +49,7 @@ pub use child_info_receipt::{
 #[cfg(unix)]
 pub use replay::{
     ChildInfoEvidence, ChildInfoJournal, ChildInfoJournalReview, ChildInfoRejection,
-    ChildInfoTranscriptReference, PendingChildInfo,
+    ChildInfoTranscriptReference, EndpointApproval, EndpointApprovalPin, EndpointApprovalReview, PendingChildInfo,
     SealedDeliveryCheckpoint, SealedDeliveryError, SealedDeliveryLedger, SealedDeliveryStore,
 };
 #[cfg(unix)]
@@ -129,6 +129,8 @@ pub enum EndpointCredentialError {
 pub struct VerifiedEndpointCredential<'a> {
     signed: SignedEndpointCredential<'a>,
     digest: ContentDigest,
+    #[cfg(unix)]
+    issuer_key: ContentDigest,
     purpose: EndpointUse,
     valid_until_ms: u64,
 }
@@ -188,6 +190,8 @@ impl<'a> EndpointIssuerPin<'a> {
         Ok(VerifiedEndpointCredential {
             signed,
             digest: expected.credential_digest,
+            #[cfg(unix)]
+            issuer_key: self.fingerprint,
             purpose,
             valid_until_ms,
         })

@@ -42,6 +42,13 @@ pub enum DodAction {
     /// Bindet eine vorhandene persönliche UIA an eine Regel des lokalen, verifizierten DoD.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Assistant(DodAssistantArgs),
+    /// Zeigt die lokale, gerätegebundene Kennung zur einmaligen Konfiguration einer DoD-Übersicht.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    OverviewBinding {
+        /// Bereits registriertes Owner-Gerät auf diesem Server.
+        #[arg(long)]
+        device: String,
+    },
     /// Liest nur aktuelle Hinweise der zugewiesenen Assistenten auf den gewählten Onion-Hosts.
     #[cfg(feature = "onion-dod-client")]
     Assigned {
@@ -58,9 +65,10 @@ pub enum DodAction {
         action: DodConfigAction,
     },
     /// Prüft die Konfiguration und aktiviert die Beobachtung
-    /// (`harw-dod.target`); der Warden bleibt aus. Nur als root.
+    /// (`harw-dod.target`). Die Warden-Aktivierung bleibt unverändert. Nur als root.
     Enable,
-    /// Beendet und deaktiviert die Beobachtung samt jeder Warden-Aktivierung.
+    /// Beendet die Beobachtung und die unabhängigen Dienste nach dem Entzug
+    /// der Freigaben. Offene Sperren verhindern das Abschalten.
     /// Nur als root.
     Disable,
     /// Prüft die Konfiguration und startet die Beobachtung neu. Nur als root.
@@ -331,7 +339,8 @@ pub enum DodWardenAction {
     /// Legt `/etc/harw-dod/warden.enable` an und aktiviert den Warden-Socket.
     /// Nur als root.
     Enable,
-    /// Deaktiviert Warden-Socket und -Dienst und entfernt die Freigabedatei.
+    /// Stoppt Warden-Socket und -Dienst nach Entzug der Escalator-Freigabe
+    /// und entfernt die Freigabedatei. Verweigert bei offenen Sperren.
     /// Nur als root.
     Disable,
 }

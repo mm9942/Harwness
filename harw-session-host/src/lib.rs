@@ -80,6 +80,7 @@ pub use host::{
     AssistantDeliveryGuard, AssistantDeliveryScope, AssistantInboxDeliveryGuard,
     AssistantNotebookDeliveryGuard, AssistantSetupProjection, AssistantSetupProvider, AssistantNotebookWitness,
     AssistantWorkbenchProjection, AssistantWorkbenchProvider,
+    AssistantLearningProvider, AssistantMemoryProvider, AssistantPlanningProvider, AssistantOutreachProvider, AssistantSchedulingProvider,
     AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,

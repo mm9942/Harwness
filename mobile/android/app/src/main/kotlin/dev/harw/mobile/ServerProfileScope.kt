@@ -48,3 +48,16 @@ internal fun chatgptGatewayScope(serverNodeId: String, serverPublicKeyHex: Strin
         MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray()),
     )
 }
+
+/** Intent and Compose restoration bind a chat to one backend, enrollment
+ * and exact profile. A session ID by itself carries no route information. */
+internal fun WorkspaceState.windowOwnerKey(): String? {
+    val scope = sessionHomeScope(this) ?: return null
+    if (scope.backend == SessionHomeBackend.Local) return "local:${scope.profileId}"
+    val route = profile?.routePreferenceKey() ?: return null
+    return "cloud:${scope.profileId}:$route"
+}
+
+internal fun windowCanRestore(expected: String?, source: WorkspaceState): Boolean =
+    expected != null && source.canSetUp && !source.forgetting &&
+        source.phase != uniffi.harw_mobile_ffi.ConnectionPhase.REVOKED && expected == source.windowOwnerKey()

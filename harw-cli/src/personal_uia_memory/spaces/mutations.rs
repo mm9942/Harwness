@@ -263,6 +263,7 @@ impl State {
                 Ok(Outcome::new(json!({"retired_turns": count})))
             }
             Action::Read(_)
+            | Action::Clients(_)
             | Action::Status
             | Action::Inspect(_)
             | Action::Search { .. }

@@ -568,8 +568,9 @@ impl MountedRollover {
         ))
     }
 
-    /// One caller-owned visit. Dropping its lease closes precisely its reused
+    /// One caller-owned visit. Dropping its lease closes precisely this
     /// channel, even while the target and other visits remain active.
+    /// DoD wake requires an empty lease and always opens a fresh channel.
     pub async fn acquire_visit(
         &self,
         channel: ClientChannel,
@@ -710,6 +711,21 @@ impl MountedRollover {
         .map(crate::EndpointConnection::new)
     }
 
+    /// Open one observation-only request for an explicitly granted creator session.
+    pub async fn connect_session_context(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::SessionContextConnection> {
+        self.connect_assistant(
+            crate::endpoint::context_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::SessionContextConnection::new)
+    }
+
     /// Open a unique dedicated visit for one lifecycle request
     /// on the current publication of this signed Client enrollment.
     pub async fn connect_assistant_lifecycle(
@@ -806,6 +822,86 @@ impl MountedRollover {
         .map(crate::AssistantWorkbenchConnection::new)
     }
 
+    /// Open a unique visit for one personal learning operation
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_learning(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantLearningConnection> {
+        self.connect_assistant(
+            crate::AssistantLearningConnection::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantLearningConnection::new)
+    }
+
+    /// Open a unique visit for one personal memory operation
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_memory(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantMemoryConnection> {
+        self.connect_assistant(
+            crate::AssistantMemoryConnection::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantMemoryConnection::new)
+    }
+
+    /// Open a unique visit for one personal planning operation
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_planning(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantPlanningConnection> {
+        self.connect_assistant(
+            crate::AssistantPlanningConnection::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantPlanningConnection::new)
+    }
+
+    /// Open a unique visit for one personal outreach operation
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_outreach(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantOutreachConnection> {
+        self.connect_assistant(
+            crate::AssistantOutreachConnection::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantOutreachConnection::new)
+    }
+
+    /// Open a unique visit for one personal scheduling operation
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_scheduling(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantSchedulingConnection> {
+        self.connect_assistant(
+            crate::AssistantSchedulingConnection::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantSchedulingConnection::new)
+    }
+
     /// Open a unique OBSERVE-only visit for one Persona revision read
     /// on the current publication of this signed Client enrollment.
     pub async fn connect_assistant_persona_revision(
@@ -831,7 +927,7 @@ impl MountedRollover {
         self.synchronize_channel_before(deadline, cancellation).await?;
         let purpose = harw_types::SessionId::new();
         let mut lease = None;
-        let channel = if options.features.as_slice() == [harw_protocol::endpoint::FEATURE] {
+        let channel = if crate::endpoint::endpoint_features(&options.features) {
             ClientChannel::Endpoint
         } else {
             ClientChannel::Assistant

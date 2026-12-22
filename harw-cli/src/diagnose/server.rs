@@ -20,7 +20,7 @@ use harw_protocol::{
     PortError, PortFuture,
     endpoint::{
         DiagnosticDomain, DiagnosticOperation as Op, DiagnosticResult, EndpointDescriptor,
-        EndpointKind, EndpointRef, MAX_ENDPOINTS,
+        EndpointKind, EndpointRef, MAX_ENDPOINTS, context,
     },
 };
 use harw_session_host::{SessionHost, membership::VerifiedUserMembership as Member};
@@ -114,11 +114,19 @@ impl Core {
         Some(grant)
     }
 
-    fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
+    fn descriptor(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+        context: bool,
+    ) -> Option<EndpointDescriptor> {
         if route_epoch == 0 {
             return None;
         }
         let grant = self.authorized(viewer)?;
+        if grant.context != context {
+            return None;
+        }
         self.host
             .endpoint_session_sample(viewer, &grant.session, false)?;
         let now = Instant::now();
@@ -149,6 +157,45 @@ impl Core {
         Some(row)
     }
 
+    fn session_context(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+        request: &context::Request,
+        initial: bool,
+    ) -> Option<context::Reply> {
+        if !request.valid() {
+            return None;
+        }
+        let target = self.descriptor(viewer, route_epoch, true)?.target;
+        let grant = self.authorized(viewer)?;
+        let mut records = self.records.try_lock().ok()?;
+        let record = records.get_mut(&viewer.device)?;
+        let now = Instant::now();
+        if !grant.context
+            || grant.session != request.session
+            || grant.runtime_epoch != request.runtime_epoch
+            || grant != record.grant
+            || record.descriptor(now)?.target != target
+            || initial && !record.projection.admit(now)
+        {
+            return None;
+        }
+        let observation = self.host.endpoint_session_context(viewer, &grant.session)?;
+        let remaining = record
+            .deadline
+            .checked_duration_since(Instant::now())?
+            .min(grant.remaining()?);
+        let reply = context::Reply {
+            viewer: grant.viewer,
+            target,
+            session: grant.session,
+            remaining_ms: u32::try_from(remaining.as_millis()).ok()?,
+            observation,
+        };
+        reply.valid_for(request).then_some(reply)
+    }
+
     fn query(
         self: &Arc<Self>,
         viewer: &Member,
@@ -167,7 +214,8 @@ impl Core {
         let record = records.get_mut(&viewer.device).ok_or(PortError::NotFound)?;
         let now = Instant::now();
         let descriptor = record.descriptor(now).ok_or(PortError::NotFound)?;
-        if record.grant != grant
+        if grant.context
+            || record.grant != grant
             || descriptor.target != *target
             || !descriptor.allows(&operation)
             || matches!(&operation, Op::Inspect { session } if session != &grant.session)
@@ -260,7 +308,34 @@ async fn sample_loop(source: Weak<Core>, viewer: Member, grant: Grant) {
 
 impl ServerDiagnostics for Server {
     fn descriptor(&self, viewer: &Member, route_epoch: u64) -> Option<EndpointDescriptor> {
-        self.0.descriptor(viewer, route_epoch)
+        self.0.descriptor(viewer, route_epoch, false)
+    }
+
+    fn session_context(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+        request: &context::Request,
+    ) -> Option<context::Reply> {
+        self.0.session_context(viewer, route_epoch, request, true)
+    }
+
+    fn session_context_current(
+        &self,
+        viewer: &Member,
+        route_epoch: u64,
+        request: &context::Request,
+        expected: &context::Reply,
+    ) -> bool {
+        self.0
+            .session_context(viewer, route_epoch, request, false)
+            .is_some_and(|reply| {
+                reply.target == expected.target
+                    && reply.viewer == expected.viewer
+                    && reply.session == expected.session
+                    && reply.observation == expected.observation
+                    && reply.remaining_ms <= expected.remaining_ms
+            })
     }
 
     fn query<'a>(

@@ -206,6 +206,10 @@ impl ContextProvider for RepoTreeContextProvider {
         Some(OUTPUTS)
     }
 
+    fn independent_context_read(&self) -> bool {
+        true
+    }
+
     fn read_context<'a>(
         &'a self,
         request: &'a ContextReadRequest<'a>,

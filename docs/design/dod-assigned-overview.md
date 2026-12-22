@@ -9,6 +9,17 @@ harw --json dod assigned --host ost
 
 Der Befehl gehört zum Feature `onion-dod-client`, das auch in `onion` enthalten ist. Die Beispiele setzen eingerichtete Onion-Aliase im aktiven Profil voraus. Die lokalen Zuweisungen und Lesefreigaben werden auf dem jeweiligen Host mit `harw dod assistant` verwaltet.
 
+## Einrichtung für mehrere Hosts
+
+Jeder Server benötigt seine eigene DoD-Lesefreigabe `HARW_DOD_MOBILE_READ_GRANT`, die aktive Owner-Mitgliedschaft des angemeldeten Geräts und einen eigenen verifizierten Onion-Schlüssel. Für mehrere Hosts bestätigt ein ausgewählter Server, welche konkreten Mitgliedschaften zu diesem Owner gehören. In der CLI übernimmt der erste `--host` diese Rolle. Android verwendet die aktive verwaltete Onion-Chatverbindung. Der aktive Server muss auf Android nur dann als Datenquelle ausgewählt werden, wenn seine eigenen Befunde erscheinen sollen.
+
+1. Als lokaler Administrator auf jedem beteiligten Server `harw --json dod overview-binding --device "$DEVICE"` ausführen. Die Ausgabe enthält das Feld `binding`. Es bindet den lokalen Server und Schlüssel, Mandanten, Benutzer, Gerät, Geräte-Node, Schlüssel und die ausgestellte Mitgliedschaftsrevision. Es gewährt keinen Zugriff.
+2. Vor dem Verknüpfen die Identität des Owners und die Zugehörigkeit sämtlicher ausgewählter Mitgliedschaften selbst prüfen. Die Gerätekennung kann auf jedem Server anders heißen. Der Mandant und der authentifizierte Geräte-Node samt Schlüssel müssen übereinstimmen.
+3. Nur beim Start des bestätigenden Gateways `HARW_DOD_MOBILE_OVERVIEW_PEERS` auf die eigene Kennung und anschließend bis zu sieben weitere geprüfte Kennungen setzen, jeweils durch Leerzeichen getrennt. Für den ersten Beispielaufruf auf `ost` wäre das `HARW_DOD_MOBILE_OVERVIEW_PEERS="$OST_BINDING $WEST_BINDING"`. Keine Benutzerkennungen oder vollständigen Mitgliedschaftsdateien übertragen. Ein Server kann seine Freigabe nicht über einen weiteren Server vererben.
+4. Zum Entfernen einer Verknüpfung die betreffende Kennung aus der Startkonfiguration streichen und das bestätigende Gateway neu starten. Ein laufender Besuch endet auch beim Entzug der Mitgliedschaft, des Geräte-Pins oder der Lesefreigabe. Neue Mitgliedschaftsrevisionen erfordern eine erneute Prüfung.
+
+Eine einzelne Quelle bleibt unabhängig von der Liste lesbar. Ohne ausdrückliche Zuordnung lassen sich getrennte Server weder anhand gleicher Anzeigenamen noch über ähnlich benannte Konten verknüpfen. Ein Leserecht, eine Assistentenzuweisung und die Befugnis zur Beantwortung einer Frage bleiben getrennt.
+
 ## Quellen und Freigaben
 
 * Jede Option `--host` nennt genau einen Alias. Eine Abfrage umfasst einen bis acht verschiedene Hosts. Bei einem unbekannten Alias, einem direkten Ziel, einer abweichenden Profilbindung oder doppelten Knoten, Endpunkten oder Schlüsseln endet die Auswahl vor der ersten DoD-Abfrage.
@@ -16,6 +27,14 @@ Der Befehl gehört zum Feature `onion-dod-client`, das auch in `onion` enthalten
 * Jeder Host liefert höchstens 16 freigegebene Hinweise. Bei leerer oder zurückgezogener Freigabe enthält eine erfolgreiche leere Antwort keine Angaben über Befunde, Uhrzeit oder Gesundheitszustand des Hosts.
 * Vor der Anzeige liest die CLI positive Antworten noch einmal im selben authentifizierten Besuch. Die Reihenfolge darf sich ändern. Die Vorkommnisse, Datensatzprüfsummen, Zuweisungen, Freigaben und etwaigen Fragen müssen noch exakt übereinstimmen. Die zweite Antwort muss zeitlich mindestens der ersten entsprechen. Abgelaufene Hinweise und Antworten außerhalb des 30-Sekunden-Anzeigefensters scheiden aus.
 * Die CLI prüft vor der Ausgabe den lokalen Anmeldeschlüssel, das Profil und die Bindung an die ursprünglich ausgewählten Ziele erneut. Ein Wechsel der verwalteten Route verwirft den betroffenen Stand. Schlägt eine letzte Prüfung während der Zusammenstellung fehl, verwirft die CLI die gesamte Ausgabe.
+
+## Android und SDK
+
+Android öffnet im Vordergrund höchstens drei ausgewählte verwaltete Onion-Quellen gleichzeitig. Der bestätigende Server beantwortet eine getrennte Identitätsabfrage. Jede ausgewählte Quelle erhält ein eigenes Zeitlimit. Ein nicht erreichbarer Server und eine abgelehnte Freigabe erscheinen getrennt. Bei der Auswahl „Nur Zuweisungen“ bleibt eine leere Antwort frei von Uhrzeit und Gesundheitsdaten. Die alternative Übersicht zeigt den Sensorzustand, die Abdeckung und Zählwerte des eigenen Servers. Freie Befundtexte, Fragetickets, Antwortbelege und Ausführungsdaten sind in beiden Fällen ausgeschlossen.
+
+Die Anzeigedauer beträgt höchstens 30 Sekunden ab dem Absenden der Datenabfrage. Die Übertragungsdauer, die ursprüngliche Sensorveröffentlichung und der früheste Ablauf einer Zuweisung werden berücksichtigt. Bei Verbindungsverlust, Wechsel der aktiven Verbindung oder Ablauf verwirft der Client die betreffende Ansicht. Ein Widerruf am bestätigenden Server beendet die gemeinsame Ansicht. Erneutes Öffnen erfordert eine neue Prüfung.
+
+Im SDK öffnet `DodClient::overview_source()` einen eigenen Lesezugang pro Quelle. `DodOverviewSource::read_assignments(&issuer)` verwendet jeweils denselben bestätigenden Zugang. `DodAssignmentOverview::from_sources` nimmt nur entsprechend geprüfte Ansichten gemeinsam an. Die Verbindungen und zugehörigen Clients müssen bis zur Ausgabe aktiv bleiben. `DodClient::read_assignments()` bleibt für den einzelnen Host verfügbar.
 
 ## Anzeige und Rückgabecodes
 

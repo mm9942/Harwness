@@ -143,6 +143,9 @@ pub struct ConnectionStatus {
     pub next_retry_at_ms: Option<u64>,
     /// Live pinned Onion generation eligible for the optional DoD stream.
     pub dod_link_generation: Option<u64>,
+    /// Ephemeral identity of this authenticated host link, including the local host.
+    #[uniffi(default = None)]
+    pub overview_link: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

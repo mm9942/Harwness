@@ -54,6 +54,8 @@ The final `Revoked` receipt must include a process signal. The production launch
 
 ## Linux Client controller
 
+For an operator-controlled candidate, see [scheduling, staging, retirement and recovery](../../guides/supervised-onion-rollover.md) and [additional Client recipients](../../guides/managed-client-recipients.md).
+
 Set `HARW_ONION_ROLLOVER_CONFIG` to the private controller JSON on a Linux gateway with the `onion` feature and `onion = true`. The independently prepared publications must have private state and cache directories and their configured locators must match the existing keys. The configuration supplies the exact Client scope and recipient transport pin, the locator authority directory and public key, the journal directory, the genesis locator, and an independently retained journal checkpoint. First-time provisioning and recovery of a previously marked write use the explicit `provision` and `reconcile` settings respectively. When the isolated Internal role is configured alongside the managed Client controller, both publishers share one capacity inventory and release ingress only after both are live. Each lane with a configured candidate splits its capacity between the current publication and its candidate. Both lanes queue for the shared slot before writing a fresh signed reservation and keep serving their current receipts while waiting. The running candidate holds the slot until its shutdown or promotion is confirmed.
 
 An optional proposal names a pre-provisioned locator, its offer lifetime and the drain budget. `commit_on_staged` explicitly authorizes switching after the exact enrolled recipient's candidate proof has been durably staged. The predecessor stops admitting new effects at cutover and retains admitted reply delivery until the signed drain deadline. On restart the controller verifies the pinned journal and publishes its committed locator. An unfinished reservation with a stage proof from an earlier process is signed closed.
@@ -61,6 +63,8 @@ An optional proposal names a pre-provisioned locator, its offer lifetime and the
 An optional private, separate `recovery_directory` receives the verified, ordered offer/decision history as `client-recovery-<scope commitment>.json`. A successful startup checkpoint check, a durable commit, or an abort refreshes the artifact. The running controller retries a failed export while the journal remains verifiable. Distribute this signed artifact through the enrolled recipient's independent recovery channel. Live acceptance is pending.
 
 ## Linux Internal controller
+
+Use the [local operator workflow](../../guides/supervised-onion-rollover.md) with the separate [Internal recipient](../../setup/onion-internal-recipient.md). For fixed services see [encrypted backups](../../guides/fixed-onion-backups.md).
 
 `HARW_INTERNAL_PROBE_CONFIG` supplies the Internal locator, ServiceHandshake identity and independently pinned peers. An optional `[rollover_probe_policy]` binds the deployment, tenant, recipient, enrollment revision and policy revision. Its `peer_registry_digest` is the BLAKE3 digest of the compact JSON array of configured peers, in list order, with each record encoded as `node` followed by `public_key_hex`. Changing the probe file withdraws the installed peer admission.
 

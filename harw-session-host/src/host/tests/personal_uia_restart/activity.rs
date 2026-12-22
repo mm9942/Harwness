@@ -37,8 +37,11 @@ impl AssistantWorkDriverStatusProvider for Jobs {
     fn read_work_driver_status(
         &self,
         request: &AssistantWorkDriverStatusRequest,
+        record: &PersonalUiaRecord,
         viewer: &VerifiedUserMembership,
     ) -> Result<(AssistantWorkDriverStatusReply, AssistantWorkDriverOrigin), HostError> {
+        assert!(request.instance.key == record.instance);
+        assert_eq!(request.config_revision, record.config_revision);
         self.reads.fetch_add(1, Ordering::SeqCst);
         if viewer != &self.viewer || request.work_id != self.driver.work_id {
             return Err(HostError::NotFound);

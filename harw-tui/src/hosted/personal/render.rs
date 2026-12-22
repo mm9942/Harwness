@@ -123,6 +123,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
         screen.focus_changed = false;
     }
     frame.render_widget(body.scroll((offset(screen.scroll), 0)), boxes[1]);
+    screen.reviewed_end =
+        screen.confirmation.is_some() && screen.scroll == screen.maximum && visible > 0;
 
     let notice = if screen.confirmation.is_some() {
         if screen.scroll == screen.maximum {
@@ -132,6 +134,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
         }
     } else if !screen.hint.is_empty() {
         screen.hint.clone()
+    } else if screen.picker.is_some() {
+        tr(
+            "personal.artifact_hint",
+            "Local path · ← → Type · Enter Draft · Esc Cancel",
+        )
+        .to_owned()
     } else if let Some(update) = &screen.activity {
         match update {
             ActivityUpdate::Checking => {
@@ -155,15 +163,34 @@ pub(super) fn draw(frame: &mut Frame<'_>, screen: &mut Screen) {
     );
 
     if composing {
-        let label = screen.editor.as_ref().map_or_else(
-            || tr("personal.compose", "Message · Enter Send · Ctrl+J New line"),
-            super::NoteEditor::prompt,
-        );
+        let label = if let Some(picker) = &screen.picker {
+            picker.label()
+        } else if let Some(editor) = &screen.editor {
+            editor.prompt()
+        } else if screen.document {
+            tr(
+                "personal.artifact_review",
+                "Enter Review message · Ctrl+J New line",
+            )
+        } else if screen.reader.is_some() {
+            tr(
+                "personal.artifact_open",
+                "Ctrl+A Local document · Enter Send · Ctrl+J New line",
+            )
+        } else {
+            tr("personal.compose", "Message · Enter Send · Ctrl+J New line")
+        };
         let prompt = Block::default().borders(Borders::TOP).title(label);
         let rect = prompt.inner(boxes[3]);
         frame.render_widget(prompt, boxes[3]);
-        let before = clean(&screen.draft[..screen.cursor]);
-        let after = clean(&screen.draft[screen.cursor..]);
+        let (before, after) = if let Some(picker) = &screen.picker {
+            (clean(&picker.path), String::new())
+        } else {
+            (
+                clean(&screen.draft[..screen.cursor]),
+                clean(&screen.draft[screen.cursor..]),
+            )
+        };
         let mut content = before
             .split('\n')
             .map(|s| Line::raw(s.to_owned()))

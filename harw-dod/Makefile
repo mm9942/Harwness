@@ -206,12 +206,7 @@ enable:
 	@CONFIG='$(if $(CONFIG),$(CONFIG),$(SYSCONFDIR)/config.toml)' exec scripts/service.sh enable
 
 enable-warden:
-	@set -eu; \
-	$(PRIV_ESC) install -d -m 0750 '$(SYSCONFDIR)'; \
-	$(PRIV_ESC) touch '$(SYSCONFDIR)/warden.enable'; \
-	$(PRIV_ESC) systemctl daemon-reload; \
-	$(PRIV_ESC) systemctl enable --now harw-warden.socket; \
-	printf '%s\n' 'Warden guard file created and socket enabled/started.'
+	@$(PRIV_ESC) SYSCONFDIR='$(SYSCONFDIR)' scripts/service.sh enable-warden
 
 disable:
 	@exec scripts/service.sh disable

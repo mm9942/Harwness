@@ -15,6 +15,34 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobileDodContainment
+import uniffi.harw_mobile_ffi.MobileDodSnapshot
+
+/** An unchanged page can stay composed across busy refreshes and sleep.
+ * The host is the only source of publication time. Recalculate on resume. */
+@Composable
+internal fun MobileDodSnapshot.agedHealth(requestedAt: Long): MobileDodSnapshot {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val sample = healthWrittenUnix
+    val asOf = asOfUnix
+    if (source != "system" || !installed || health != "readable" ||
+        sample == null || sample !in 1L..asOf || healthStale == null
+    ) return copy(healthStale = null)
+    if (healthStale == true) return this
+    var current by remember(lifecycle, sample, asOf, requestedAt) {
+        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            dodHealthRemaining(asOf, sample, SystemClock.elapsedRealtime() - requestedAt) > 0L)
+    }
+    LaunchedEffect(lifecycle, sample, asOf, requestedAt) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val remaining = dodHealthRemaining(asOf, sample, SystemClock.elapsedRealtime() - requestedAt)
+            current = remaining > 0L
+            if (current) {
+                try { delay(remaining) } finally { current = false }
+            }
+        }
+    }
+    return if (current) this else copy(healthStale = true)
+}
 
 /** Include transit time in the 30-second budget. Sample time comes from the
  * authenticated host. The phone's wall clock never extends that budget. */

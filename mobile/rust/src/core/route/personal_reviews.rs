@@ -84,4 +84,29 @@ impl Dialer {
         connect_assistant_setup_over,
         AssistantSetupConnection
     );
+    reviewed_dial!(
+        connect_assistant_learning,
+        connect_assistant_learning_over,
+        AssistantLearningConnection
+    );
+    reviewed_dial!(
+        connect_assistant_scheduling,
+        connect_assistant_scheduling_over,
+        AssistantSchedulingConnection
+    );
+    reviewed_dial!(
+        connect_assistant_outreach,
+        connect_assistant_outreach_over,
+        AssistantOutreachConnection
+    );
+    reviewed_dial!(
+        connect_assistant_planning,
+        connect_assistant_planning_over,
+        AssistantPlanningConnection
+    );
+    reviewed_dial!(
+        connect_assistant_memory,
+        connect_assistant_memory_over,
+        AssistantMemoryConnection
+    );
 }

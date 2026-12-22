@@ -110,6 +110,12 @@ pub enum AdminAction {
         #[command(subcommand)]
         operation: InternalRecipientOperation,
     },
+    /// Erstellt oder prüft getrennte Signaturschlüssel für Client- und interne Onion-Adressen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    OnionLocatorAuthorities {
+        #[command(flatten)]
+        options: crate::onion_rollover::authority::Arguments,
+    },
     /// Verwaltet den lokalen Wechsel genau eines überwachten Onion-Dienstes.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     OnionRollover {

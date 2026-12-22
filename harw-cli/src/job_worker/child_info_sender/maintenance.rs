@@ -1,5 +1,5 @@
 //! Local maintenance never reads a signing seed or starts a Worker.
-use harw_session_remote::endpoint_credentials::ChildInfoJournal;
+use harw_session_remote::endpoint_credentials::{ChildInfoJournal, EndpointApproval};
 use serde_json::Value;
 
 use super::*;
@@ -29,7 +29,7 @@ pub(crate) fn sender_journal(path: &Path, operation: &Operation) -> Result<Value
         config: ContentDigest::of(&bytes),
     };
     let current = || config.current() && private_directory(directory) == Some(owner);
-    if !operation.provisioning() {
+    if !operation.enrolling() {
         return operation.apply(scope, current);
     }
     let load = |name: &str, limit| Pin::read(&directory.join(name), limit).ok_or(DENIED);
@@ -50,7 +50,25 @@ pub(crate) fn sender_journal(path: &Path, operation: &Operation) -> Result<Value
         public.as_slice().try_into().map_err(|_| DENIED)?,
     )
     .map_err(|_| DENIED)?;
-    operation.apply(scope, || {
+    let now = unix_ms().ok_or(DENIED)?;
+    let source = grant
+        .sender
+        .verify_for(&grant, &issuer, &sender, now, EndpointUse::SealedControl)
+        .ok_or(DENIED)?;
+    let target = grant
+        .recipient
+        .verify_for(&grant, &issuer, &recipient, now, EndpointUse::SealedControl)
+        .ok_or(DENIED)?;
+    let pair = EndpointApproval::from_verified(
+        &grant.context(),
+        &source,
+        &target,
+        &grant.outbox,
+        &grant.checkpoint_floor,
+        now,
+    )
+    .map_err(|_| DENIED)?;
+    operation.authorize(path, scope, &pair, || {
         let Some(now) = unix_ms() else { return false };
         current()
             && now < grant.valid_until_ms.get()

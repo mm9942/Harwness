@@ -65,7 +65,7 @@ fn output_offsets_preserve_each_channel_and_capture_is_bounded() {
 struct Gateway {
     service: Arc<OperatorCommandService>,
     owner: TerminalIdentity,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Gateway {
@@ -100,7 +100,7 @@ impl Gateway {
         Ok(Self {
             service,
             owner,
-            _dir: dir,
+            dir,
         })
     }
 
@@ -179,6 +179,55 @@ fn command_receipt(spec: &CommandSpec) -> Receipt {
         digest: spec.digest().expect("valid fixture spec"),
         ..receipt()
     }
+}
+
+#[test]
+fn full_receipt_journal_retains_originals_and_refuses_new_work_after_restart() -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let gateway = Gateway::new()?;
+    let access = gateway.access().expect("fixture authorization");
+    let spec = gateway.specification();
+    let first = command_receipt(&spec);
+    let (key, _) = gateway.seed_pending(first.clone())?;
+    let journal = &gateway.service.journal;
+    let mut row = journal.get::<Record>(&key)?.expect("seeded receipt");
+    row.status.state = CommandState::Exited;
+    row.status.exit_code = Some(0);
+    // Seed independent completed receipts without thousands of journal
+    // syncs. Recovery itself must handle the actual number of distinct files.
+    let seed = |index: usize| -> io::Result<()> {
+        let mut item = row.clone();
+        item.status.receipt.request_id = format!("{index:032x}");
+        let key = record_key(&gateway.owner, &item.status.receipt)?;
+        let path = gateway.dir.path().join(format!("{key}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(&serde_json::to_vec(&item)?)
+    };
+    for index in 1..MAX_RECEIPTS {
+        seed(index)?;
+    }
+    let reopen = || recover(journal, &gateway.service.profiles, &gateway.owner.node);
+    {
+        let mut table = gateway.service.table.lock().expect("fixture table");
+        table.receipts = reopen()?;
+        assert_eq!(table.receipts, MAX_RECEIPTS);
+        assert_eq!(table.check_capacity(&gateway.owner.device), Err(Refusal::Busy));
+    }
+    let retry = access.submit(spec, first.clone()).expect("original receipt");
+    assert!(retry.run.is_none());
+    assert_eq!(retry.status.state, CommandState::OutcomeUnknown);
+    assert_eq!(journal.record_count()?, MAX_RECEIPTS);
+    seed(MAX_RECEIPTS)?;
+    assert!(reopen().is_err());
+    assert_eq!(journal.record_count()?, MAX_RECEIPTS + 1);
+    assert_eq!(access.status(&first).expect("retained receipt"), retry.status);
+    Ok(())
 }
 
 #[test]

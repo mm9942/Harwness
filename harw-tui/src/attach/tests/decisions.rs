@@ -57,7 +57,11 @@ async fn replay_controls_cannot_advance_history_or_open_an_incomplete_roster() {
     view.roster = ApprovalRoster::Loading;
     let mut frame = FrameEnvelope {
         session_id: view.session.clone(),
-        cursor: Cursor { generation: 1, durable: 12, live: 3 },
+        cursor: Cursor {
+            generation: 1,
+            durable: 12,
+            live: 3,
+        },
         frame: SessionFrame::ApprovalRequested(approval("queued")),
     };
     assert!(matches!(view.on_frame(&frame), Ok(Flow::Continue)));
@@ -74,7 +78,9 @@ async fn replay_controls_cannot_advance_history_or_open_an_incomplete_roster() {
     });
     assert!(matches!(view.on_frame(&frame), Ok(Flow::Continue)));
     assert_eq!(view.replay_cursor, Cursor::default());
-    frame.frame = SessionFrame::Presence { attached: Vec::new() };
+    frame.frame = SessionFrame::Presence {
+        attached: Vec::new(),
+    };
     assert!(matches!(view.on_frame(&frame), Ok(Flow::Continue)));
     assert!(matches!(view.on_input("/approve queued").await, Ok(false)));
     assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
@@ -90,13 +96,23 @@ async fn approvals_from_a_saved_chat_require_an_unambiguous_offered_action() {
     receive(&mut view, first.clone());
     receive(&mut view, approval("review-b"));
     assert_eq!(view.pending.len(), 2);
-    for command in ["/approve", "/once review-a", "/reject review", "/approve review-a other"] {
+    for command in [
+        "/approve",
+        "/once review-a",
+        "/reject review",
+        "/approve review-a other",
+    ] {
         assert!(matches!(view.on_input(command).await, Ok(false)));
     }
     assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
-    assert!(matches!(view.on_input("/approve review-a").await, Ok(false)));
+    assert!(matches!(
+        view.on_input("/approve review-a").await,
+        Ok(false)
+    ));
     assert!(fake.responds.lock().is_ok_and(|calls| {
-        calls.len() == 1 && calls[0].request_id == first.id && calls[0].decision == ReviewDecision::Approved
+        calls.len() == 1
+            && calls[0].request_id == first.id
+            && calls[0].decision == ReviewDecision::Approved
     }));
     assert_eq!(view.pending.len(), 1);
     let text = String::from_utf8_lossy(&out);
@@ -112,10 +128,25 @@ async fn conflicting_replay_and_expired_rows_cannot_issue_decisions() {
     let mut view = visit(&fake, &mut out);
     let first = approval("review-a");
     receive(&mut view, first.clone());
-    receive(&mut view, ApprovalRequest { summary: "changed".into(), ..first.clone() });
+    receive(
+        &mut view,
+        ApprovalRequest {
+            summary: "changed".into(),
+            ..first.clone()
+        },
+    );
     receive(&mut view, first);
-    receive(&mut view, ApprovalRequest { timeout_at: jiff::Timestamp::UNIX_EPOCH, ..approval("old") });
-    assert!(matches!(view.on_input("/approve review-a").await, Ok(false)));
+    receive(
+        &mut view,
+        ApprovalRequest {
+            timeout_at: jiff::Timestamp::UNIX_EPOCH,
+            ..approval("old")
+        },
+    );
+    assert!(matches!(
+        view.on_input("/approve review-a").await,
+        Ok(false)
+    ));
     assert!(matches!(view.on_input("/reject old").await, Ok(false)));
     receive(&mut view, approval("late"));
     if let Some(late) = view.pending.back_mut() {
@@ -128,13 +159,23 @@ async fn conflicting_replay_and_expired_rows_cannot_issue_decisions() {
 
 #[tokio::test]
 async fn application_refusals_keep_the_same_chat_open_and_never_resubmit() {
-    for error in [PortError::Busy("busy".into()), PortError::NotFound, PortError::Denied("no".into())] {
+    for error in [
+        PortError::Busy("busy".into()),
+        PortError::NotFound,
+        PortError::Denied("no".into()),
+    ] {
         let lost = matches!(error, PortError::NotFound);
-        let fake = Arc::new(Fake { respond_error: Some(error), ..Fake::default() });
+        let fake = Arc::new(Fake {
+            respond_error: Some(error),
+            ..Fake::default()
+        });
         let mut out = Vec::new();
         let mut view = visit(&fake, &mut out);
         receive(&mut view, approval("review-a"));
-        assert!(matches!(view.on_input("/approve review-a").await, Ok(false)));
+        assert!(matches!(
+            view.on_input("/approve review-a").await,
+            Ok(false)
+        ));
         assert_eq!(view.pending.is_empty(), lost);
         assert!(matches!(view.on_input("/help").await, Ok(false)));
         assert!(fake.responds.lock().is_ok_and(|calls| calls.len() == 1));

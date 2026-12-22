@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_view">Text lesen</string>
+    <string name="memory_edit">Text schreiben</string>
+    <string name="memory_forget">Eintrag vergessen</string>
+    <string name="memory_select">Quellen auswählen</string>
+    <string name="memory_revoke">Rechte entziehen</string>
+    <string name="memory_metadata">Metadaten</string>
+    <string name="memory_rights">Erlaubte Aktionen · %1$s</string>
+    <string name="memory_body">Text des Eintrags</string>
+    <string name="memory_limit">Text mit höchstens 3.072 UTF-8-Bytes eingeben.</string>
+    <string name="memory_add">Neuer Eintrag in %1$s</string>
+    <string name="memory_id">Eintrags-ID</string>
+    <string name="memory_id_rule">1–60 lateinische Kleinbuchstaben, Ziffern oder Bindestriche. Mit Buchstabe oder Ziffer beginnen.</string>
+    <string name="memory_create">%1$s/%2$s anlegen?</string>
+    <string name="memory_text_hidden">Der Text ist für dieses Gerät verborgen.</string>
+    <string name="memory_search">Einträge filtern</string>
+    <string name="memory_list">Metadaten laden</string>
+    <string name="memory_profile">Quellenprofil · Version %1$s</string>
+    <string name="memory_selection">Lesereihenfolge · %1$s\nSchreibziel · %2$s</string>
+    <string name="memory_selection_hint">Bis zu acht Quellen in Lesereihenfolge wählen. Entfernen und erneut hinzufügen verschiebt eine Quelle ans Ende.</string>
+    <string name="memory_shared">Geteilt</string>
+    <string name="memory_personal">Persönlich</string>
+    <string name="memory_online">Erreichbar</string>
+    <string name="memory_offline">Offline</string>
+    <string name="memory_add_read">Zur Lesereihenfolge hinzufügen</string>
+    <string name="memory_remove_read">Von Position %1$s entfernen</string>
+    <string name="memory_clear_write">Schreibziel entfernen</string>
+    <string name="memory_set_write">Als Schreibziel wählen</string>
+    <string name="memory_select_confirm">Quellenprofil ersetzen?</string>
+    <string name="memory_empty">Keine passenden Einträge.</string>
+    <string name="memory_open">Text des Eintrags laden</string>
+    <string name="memory_replace_hidden">Den gesamten verborgenen Text ersetzen? Du kannst den bisherigen Inhalt nicht einsehen.</string>
+    <string name="memory_replace">Den gesamten Text ersetzen?</string>
+    <string name="memory_read">Lesen</string>
+    <string name="memory_inference">Modellverarbeitung</string>
+    <string name="memory_outreach">Eigenständige Kontaktaufnahme</string>
+    <string name="memory_inactive">Inaktiv</string>
+    <string name="memory_inactive_revision">Inaktiv · Version %1$s</string>
+    <string name="memory_withdraw">Recht für %1$s entziehen</string>
+    <string name="memory_forget_confirm">Diesen Eintrag vergessen?</string>
+    <string name="memory_project">Projekt · nur Lesen</string>
+    <string name="memory_partial">Die Ergebnisse sind unvollständig. Einige ausgewählte Quellen konnten nicht gelesen werden.</string>
+</resources>

@@ -917,7 +917,12 @@ fn detached_terminal_expires_only_after_a_full_idle_hour() -> Test {
     assert!(!session.deadline_expired(detached + hour));
     assert!(session.deadline_expired(detached + hour + hour));
 
-    session.cpu_usage = None;
+    session.activity_file = None;
+    session.sample_detached_activity(detached + hour + hour);
+    assert!(session.cpu_usage.is_none());
     assert!(!session.deadline_expired(detached + hour + hour));
+    let absolute = detached + Duration::from_secs(u64::from(LIMITS.lifetime_secs));
+    assert!(!session.deadline_expired(absolute - Duration::from_secs(1)));
+    assert!(session.deadline_expired(absolute));
     Ok(())
 }

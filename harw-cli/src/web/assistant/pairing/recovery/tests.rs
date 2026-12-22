@@ -12,6 +12,7 @@ impl Fixture {
         fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).map_err(|_| ())?;
         let binding = Binding {
             alias: "test".into(),
+            context: None,
             origin: "https://control.example".into(),
             enrollment: "device and pin".into(),
             generation: "login1".into(),

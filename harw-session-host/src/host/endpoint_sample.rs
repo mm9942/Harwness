@@ -1,7 +1,13 @@
 //! Local nonblocking projection for an explicitly granted ordinary session.
 //! No transcript, title, child output or approval content crosses this API.
 
-use harw_protocol::{HostedState, endpoint::DiagnosticStage};
+use harw_protocol::{
+    HostedState, SessionFrame, TurnEvent,
+    endpoint::{
+        DiagnosticStage,
+        context::{Compaction, Observation, Round},
+    },
+};
 use harw_types::{AuthStrength, IngressSurface, PrincipalKind, SessionId, TrustZone};
 
 use super::SessionHost;
@@ -29,6 +35,87 @@ impl SessionHost {
         id: &SessionId,
         trace: bool,
     ) -> Option<EndpointSessionSample> {
+        self.sample_creator(viewer, id, |state| EndpointSessionSample {
+            state: state.record.state.clone(),
+            attached: state
+                .attachments
+                .iter()
+                .any(|entry| !entry.queue.is_closed()),
+            live_position: if trace { state.ring.next_index() } else { 0 },
+            progress: if trace {
+                state.ring.diagnostic_progress()
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Requires an independent, current context-only server grant for this
+    /// exact device and live session. Never loads a transcript or attaches.
+    #[must_use]
+    pub fn endpoint_session_context(
+        &self,
+        viewer: &VerifiedUserMembership,
+        id: &SessionId,
+    ) -> Option<Observation> {
+        self.sample_creator(viewer, id, |state| {
+            let mut observed = Observation::default();
+            if state.ring.is_finished() {
+                return observed;
+            }
+            for frame in state.ring.snapshot_context() {
+                match frame {
+                    SessionFrame::Turn(TurnEvent::ContextUpdated {
+                        used_tokens,
+                        window_tokens,
+                        history_items_dropped,
+                        estimated_next_tokens,
+                        threshold_tokens,
+                        reserve_tokens,
+                        diagnostics,
+                        ..
+                    }) => {
+                        observed.round = Some(Round {
+                            used_tokens,
+                            window_tokens,
+                            history_items_dropped,
+                            estimated_next_tokens,
+                            threshold_tokens,
+                            reserve_tokens,
+                            diagnostics,
+                        });
+                    }
+                    SessionFrame::Turn(TurnEvent::CompactionApplied {
+                        items_before,
+                        items_after,
+                        tokens_before,
+                        tokens_after,
+                        summarized,
+                        elided_results,
+                        ..
+                    }) => {
+                        observed.compaction = Some(Compaction {
+                            items_before,
+                            items_after,
+                            tokens_before,
+                            tokens_after,
+                            summarized,
+                            elided_results,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            observed
+        })
+    }
+
+    fn sample_creator<T>(
+        &self,
+        viewer: &VerifiedUserMembership,
+        id: &SessionId,
+        read: impl FnOnce(&super::SlotState) -> T,
+    ) -> Option<T> {
         if self.is_draining() {
             return None;
         }
@@ -56,18 +143,6 @@ impl SessionHost {
         {
             return None;
         }
-        Some(EndpointSessionSample {
-            state: record.state.clone(),
-            attached: state
-                .attachments
-                .iter()
-                .any(|entry| !entry.queue.is_closed()),
-            live_position: if trace { state.ring.next_index() } else { 0 },
-            progress: if trace {
-                state.ring.diagnostic_progress()
-            } else {
-                None
-            },
-        })
+        Some(read(&state))
     }
 }

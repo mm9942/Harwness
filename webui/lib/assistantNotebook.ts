@@ -1,10 +1,12 @@
 // Read and edit are negotiated separately on the enrolled owner device.
 // Review handles are short-lived and scoped to the current selection.
-import { isToken } from "./assistant";
+import { isToken, type History } from "./assistant";
 
 export type NotebookCommand =
   | { op: "list"; query: string; archived: boolean }
   | { op: "scheduled" | "renew" }
+  | { op: "suggest"; turn: string; head: string }
+  | { op: "confirm_suggestion"; review: string }
   | { op: "more"; cursor: string }
   | { op: "get" | "preview_delete"; note: string }
   | { op: "preview_create"; id: string; text: string }
@@ -41,7 +43,8 @@ type Review = {
 type Access = { valid_ms: number; writable: boolean; review?: Review };
 export type Notes = Access & { status: "notes"; rows: Note[]; more: string | null };
 export type Opened = Access & { status: "note"; note: Note; text: string };
-export type Notebook = Notes | Opened
+type Suggested = Access & { status: "suggestion"; review: Review; text: string; turn: string; id: string };
+export type Notebook = Notes | Opened | Suggested
   | (Access & { status: "scheduled"; rows: Schedule[]; more: string | null })
   | { status: "saved"; id: string; revision: string; current: string; replay: boolean; deleted: boolean }
   | { status: "conflict"; id: string; current: string | null }
@@ -71,24 +74,34 @@ function note(row: Note) {
     && typeof row.pinned === "boolean" && typeof row.archived === "boolean"
     && typeof row.protected === "boolean" && (row.protected || (!row.archived && row.author === "owner"));
 }
-function schedule(row: Schedule) {
-  return noteId(row.id) && revision(row.revision) && Object.hasOwn(scheduleKinds, row.kind)
-    && Object.hasOwn(scheduleStates, row.status) && date(row.expires_at)
+export function schedule(row: Schedule) {
+  return noteId(row.id) && revision(row.revision) && typeof row.kind === "string" && Object.hasOwn(scheduleKinds, row.kind)
+    && typeof row.status === "string" && Object.hasOwn(scheduleStates, row.status) && date(row.expires_at)
     && (row.next_due === null || (date(row.next_due) && Date.parse(row.next_due) < Date.parse(row.expires_at)))
     && !!row.time_zone && label(row.time_zone, 80) && Number.isInteger(row.runs) && row.runs >= 0 && row.runs <= 65_535
     && (row.runs === 0 ? row.last_run_at === null : date(row.last_run_at))
     && (row.last_change === null || (row.runs > 0 && typeof row.last_change === "boolean"));
 }
 
-export function readNotebook(data: unknown, op: NotebookCommand, previous?: Notebook): Notebook {
-  const view = data as Notebook | Review | { status: "renewed"; valid_ms: number; writable: boolean };
+export function readNotebook(data: unknown, op: NotebookCommand, previous?: Notebook, history?: History): Notebook {
+  const view = data as Exclude<Notebook, Suggested> | Review | { status: "renewed"; valid_ms: number; writable: boolean }
+    | { status: "suggestion"; valid_ms: number; writable: boolean; turn: string; review: string; id: string; text: string };
   if (view.status === "unavailable" || view.status === "changed" || view.status === "uncertain") {
     return { status: view.status };
   }
-  if (["note", "notes", "scheduled", "renewed", "review"].includes(view.status) && !("valid_ms" in view)) throw Error();
+  if (["note", "notes", "scheduled", "renewed", "review", "suggestion"].includes(view.status) && !("valid_ms" in view)) throw Error();
   if ("valid_ms" in view && (!Number.isInteger(view.valid_ms) || view.valid_ms < 0
     || view.valid_ms > 90_000 || typeof view.writable !== "boolean")) throw Error();
   switch (view.status) {
+    case "suggestion": {
+      if (op.op !== "suggest" || !history || op.head !== history.head || op.turn !== view.turn || !view.writable
+        || !isToken(view.review) || !/^turn-[a-f0-9]{64}$/.test(view.id) || !noteText(view.text)) throw Error();
+      const original = history.messages.find(item => item.id === op.turn);
+      if (!original || original.truncated || original.more || original.text !== view.text) throw Error();
+      const review: Review = { status: "review", id: view.id, review: view.review, valid_ms: view.valid_ms,
+        expected: "0", delete: false, writable: true };
+      return { ...view, review };
+    }
     case "notes":
     case "scheduled": {
       if (op.op === "more") {
@@ -113,7 +126,7 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
       return view;
     }
     case "renewed":
-      if (op.op !== "renew" || !previous || !("valid_ms" in previous) || previous.writable !== view.writable) throw Error();
+      if (op.op !== "renew" || !previous || previous.status === "suggestion" || !("valid_ms" in previous) || previous.writable !== view.writable) throw Error();
       return { ...previous, valid_ms: view.valid_ms, review: undefined };
     case "review": {
       if (!view.writable || !isToken(view.review) || !noteId(view.id) || !previous
@@ -130,7 +143,8 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
     case "saved":
     case "protected":
     case "conflict": {
-      if ((op.op !== "save" && op.op !== "delete") || !previous || !("valid_ms" in previous)
+      if ((op.op !== "save" && op.op !== "delete" && op.op !== "confirm_suggestion")
+        || !previous || !("valid_ms" in previous) || (op.op === "confirm_suggestion") !== (previous.status === "suggestion")
         || !previous.review || previous.review.review !== op.review || previous.review.id !== view.id
         || previous.review.delete !== (op.op === "delete")) throw Error();
       if (view.status === "conflict" && view.current !== null && !revision(view.current)) throw Error();

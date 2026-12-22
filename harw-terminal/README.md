@@ -16,7 +16,14 @@ The launcher requires a delegated cgroup v2 subtree with CPU, memory and process
 
 ## Terminal links and recovery
 
-Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path with subprotocol `harw.terminal.v1` over the authenticated node transport. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
+Use a separate Terminal-purpose Arti circuit and the fixed `/v1/terminal-ws` path over the authenticated node transport. The upgrade offers `harw.terminal.v2, harw.terminal.v1`. Match the Hello feature to the selected subprotocol. Session and Files routes retain their own circuits and grant decisions. PTY bytes are bounded and kept in the gateway's in-memory ring for live delivery. Recovery journals contain metadata only.
+
+| Selected subprotocol | Hello feature | Input and resizing |
+|---|---|---|
+| `harw.terminal.v1` | `terminal_v1` | Wait for each receipt, including the resize receipt, before sending more input. |
+| `harw.terminal.v2` | `terminal_v2` | Short input blocks may be in flight together. One resize can follow them, with an ordered result confirming the new or unchanged grid. |
+
+After an incomplete write or uncertain acknowledgment, stop the writer. Never replay unconfirmed keystrokes. For a lost Open reply, find the original request ID with `harw terminal --host lab list --request-id ID`. Reattach using the returned handle and the last output offset actually applied on that client. An output gap means the retained ring has moved past that offset.
 
 The broker prepares a stopped trampoline with the launcher and journals its assigned lease ID before committing under the current grant and enrollment. It receives the PTY only after the kernel confirms exec. A broker restart closes lease sockets. The launcher kills the exact owned cgroups, reaps its children by pidfd and empties the private workspaces through verified descriptors. Its cleanup worker also handles leases that failed before the broker received an ID. On startup it attempts every independently verified cgroup termination before reporting unresolved custody. Journal I/O stays on the locked directory descriptor after any path change. A detected replacement fences readiness, closes live leases and keeps recovery bound to the original directory. The broker reports a prior live session lost only after receiving cleanup proof from the same launcher custody or detecting a different system boot. Existing PTYs cannot be reattached after a broker restart.
 
@@ -40,6 +47,28 @@ harw command cancel --host lab RECEIPT
 ```
 
 The example assumes the installed `diagnostics` profile advertises the exact shown vector. The CLI writes a versioned receipt bound to the original node, server pin, and enrolled device key before submission. Save the whole receipt for status or cancellation. A verified locator change for the same identities preserves that binding. The CLI sanitizes output before rendering it. The CLI never submits that intent again after a lost reply. Verify the command capability in a disposable Linux VM with the intended delegated cgroup, kernel and service-manager account setup before enabling it on a live gateway.
+
+## Isolated launcher recovery fixture
+
+[The disposable guest runner](tests/isolated_vm.py) uses the installed launchers and a [non-root broker test executable](tests/isolated.rs). It requires a dedicated disposable Linux VM. Build the three binaries and select the executable for the `isolated` test target from the final command's compiler artifacts.
+
+```sh
+cargo build -p harw-job-exec --bin harw-job-exec
+cargo build -p harw-terminal --features operator-command --bins
+cargo test -p harw-terminal --features operator-command --test isolated --no-run --message-format=json
+```
+
+In the guest image, stage `harw-job-exec`, `harw-terminal-launcher`, `harw-operator-command-launcher` and the test executable named `isolated` under `/opt/harw-pr180/terminal`. Use root-owned directories and executables with mode `0755`. Place the runner in that directory as `guest.py` with mode `0644`. The accounts are `pr180work` (2001), `pr180review` (2002) and `pr180gw` (2003), each with its own matching primary GID.
+
+The guest must identify itself as `HarwPR180-Disposable` and boot with `harw_pr180_disposable=1 harw_pr180_suite=terminal harw_pr180_terminal=1`. Run the following in the root observer unit `harw-pr180-observe.service` with `Delegate=yes` and `DelegateSubgroup=observer`.
+
+```sh
+/usr/bin/python3.13 -I -S -B /opt/harw-pr180/terminal/guest.py
+```
+
+The observer creates fresh grants, directories and cgroups. It launches the broker as UID 2003, the PTY launcher as UID 2001 and the fixed command launcher as UID 2002. It replaces a grant during Open, revokes a detached PTY, interrupts the broker and launcher separately and checks process exit through pidfds and `cgroup.events`. When a launcher dies before reaping its children, the same-boot restart must refuse new work despite empty leaves. The observer retains unresolved records until guest shutdown.
+
+For commands, the observer witnesses a file written inside the real lease workspace. It interrupts one reply after the final receipt is durable and another while the command is still running. A retry must return only the original receipt, with no second lease. The runner also checks independent output offsets, truncation, cancellation and offline receipt access. Require a zero exit and a final `HARW_ISOLATED` event of `complete`. These checks exercise the local services. Authenticated Onion transport, desktop terminal restoration, Android and explicit sharing still require client exercises.
 
 ## Explicit Owner host execution
 

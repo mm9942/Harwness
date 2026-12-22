@@ -99,8 +99,9 @@ pub use internal_models::{
     openrouter_available, resolve_internal_model,
 };
 pub use loader::{
-    MAX_AGENT_INSTRUCTIONS_BYTES, load_agent_instructions, load_skill_instructions,
-    load_system_prompt, load_uia_personalization, load_uia_user_name,
+    MAX_AGENT_INSTRUCTIONS_BYTES, PersonalizationPart, load_agent_instructions,
+    load_skill_instructions, load_system_prompt, load_uia_personalization,
+    load_uia_personalization_parts, load_uia_user_name,
 };
 pub use mcp_toml::{McpServerToml, McpTransportToml};
 pub use memory_toml::MemorySection;

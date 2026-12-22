@@ -35,6 +35,7 @@ pub async fn read_memory(
         || key == target.fingerprint
         || timeout.is_zero()
         || timeout > Duration::from_secs(60)
+        || !command.valid()
         || !current()
     {
         return Err(Configuration);

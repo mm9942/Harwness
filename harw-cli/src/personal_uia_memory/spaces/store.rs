@@ -84,10 +84,32 @@ impl<'a> Store<'a> {
         namespace: &'a Namespace,
         exclusive: bool,
     ) -> Result<Self, HostError> {
+        Self::open_with(instance, namespace, exclusive, exclusive)
+    }
+
+    /// Remote review can never bootstrap a new store, even on a write.
+    pub(super) fn existing(
+        instance: &'a File,
+        namespace: &'a Namespace,
+        exclusive: bool,
+    ) -> Result<Self, HostError> {
+        let store = Self::open_with(instance, namespace, exclusive, false)?;
+        if store.directory.is_none() {
+            return Err(HostError::Revoked);
+        }
+        Ok(store)
+    }
+
+    fn open_with(
+        instance: &'a File,
+        namespace: &'a Namespace,
+        exclusive: bool,
+        create: bool,
+    ) -> Result<Self, HostError> {
         let name = Self::directory_name(namespace);
         // Linux flock on the directory pins a single generation under both
         // readers and writers. Opening a reader never creates state or keys.
-        let directory = if exclusive {
+        let directory = if create {
             Some(private_child(instance, &name)?)
         } else {
             match open_private_child(instance, &name) {

@@ -20,6 +20,7 @@ class RemoteTerminalResumeTest {
         val target = RemoteTerminalVisit.ResumeTarget(
             key = RemoteTerminalVisit.WindowKey("node", "device", "terminal", 4uL),
             sourceScope = "source",
+            recoveryScope = "original-enrollment",
             requestId = "open",
             account = "operator",
             profile = "shell",
@@ -41,7 +42,9 @@ class RemoteTerminalResumeTest {
         assertEquals(RemoteTerminalVisit.ResumeIssue.WriterChanged, target.directoryIssue(row.copy(writerEpoch = 5uL)))
         assertEquals(RemoteTerminalVisit.ResumeIssue.InputRegressed, target.directoryIssue(row.copy(inputOffset = 8uL)))
         val attached = row.copy(phase = MobileTerminalPhase.ATTACHED, writerEpoch = 5uL)
-        assertTrue(target.acceptsAttachment(attached, "device", "source"))
-        assertFalse(target.acceptsAttachment(attached, "device", "another-source"))
+        assertTrue(target.acceptsAttachment(attached, "device", "source", "original-enrollment"))
+        assertFalse(target.acceptsAttachment(attached, "device", "another-source", "original-enrollment"))
+        assertFalse(target.sameSource("source", "new-enrollment"))
+        assertFalse(target.acceptsAttachment(attached, "device", "source", "new-enrollment"))
     }
 }

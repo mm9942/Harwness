@@ -3,7 +3,7 @@
 //! # Verantwortung
 //! - [`classify_mention`] unterscheidet `@rolle` (bekannte Agentenrolle) von
 //!   `@pfad` (Datei im Projekt).
-//! - [`expand_file_mentions`] snapshots mentioned files separately from
+//! - [`expand_authorized_mentions`] snapshots mentioned files separately from
 //!   the original user text as bounded JSON data.
 //! - [`role_mention_text`] formuliert `@rolle text` als *Bitte* an die UIA, an
 //!   diese Rolle zu delegieren (kein direktes Routing).
@@ -70,14 +70,14 @@ impl Default for MentionLimits {
     /// 64 KiB je Datei, 256 KiB gesamt, höchstens 8 Dateien.
     fn default() -> Self {
         Self {
-            max_file_bytes: 64 * 1024,
-            max_total_bytes: 256 * 1024,
-            max_files: 8,
+            max_file_bytes: harw_core::attachments::MAX_FILE_BYTES,
+            max_total_bytes: harw_core::attachments::MAX_TOTAL_BYTES,
+            max_files: harw_core::attachments::MAX_FILES,
         }
     }
 }
 
-/// Ergebnis von [`expand_file_mentions`].
+/// Ergebnis von [`expand_authorized_mentions`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ExpandedChat {
     /// Original user text, never modified by file retrieval.
@@ -104,7 +104,7 @@ pub(crate) struct ExpandedChat {
 /// `./name` erwähnen. Sonst wird das Token als Pfad relativ zu `root`
 /// aufgelöst und nur dann als [`MentionTarget::File`] gemeldet, wenn alle
 /// Sicherheitsregeln (Wurzel, Sperrliste, reguläre Datei) erfüllt sind.
-/// Größe und Inhalt prüft erst [`expand_file_mentions`].
+/// Größe und Inhalt prüft erst [`expand_authorized_mentions`].
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_mention(token: &str, root: &Path, roles: &[&str]) -> MentionTarget {
     let token = token.strip_prefix('@').unwrap_or(token);
@@ -167,7 +167,36 @@ pub(crate) fn role_mention_text(role: &str, body: &str) -> String {
 /// digest and full UTF-8 snapshot. Replay uses that snapshot, not a reread.
 /// The core applies the common untrusted-data framing when projecting history.
 ///
+#[cfg(test)]
 pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimits) -> ExpandedChat {
+    expand_inner(text, root, limits, None)
+}
+
+pub(crate) fn expand_authorized_mentions(
+    text: &str,
+    root: &Path,
+    limits: MentionLimits,
+    access: &harw_core::attachments::WorkspaceFileAccess,
+) -> ExpandedChat {
+    let mut expanded = expand_inner(text, root, limits, Some(access));
+    if !expanded.file_context.is_empty() {
+        if let Some(scoped) = access.bind(&expanded.file_context) {
+            expanded.file_context = scoped;
+        } else {
+            expanded.file_context.clear();
+            expanded.attached.clear();
+            expanded.rejected.push(("file".to_owned(), "Dateidaten ungültig".to_owned()));
+        }
+    }
+    expanded
+}
+
+fn expand_inner(
+    text: &str,
+    root: &Path,
+    limits: MentionLimits,
+    access: Option<&harw_core::attachments::WorkspaceFileAccess>,
+) -> ExpandedChat {
     let mut out = ExpandedChat {
         text: text.to_owned(),
         ..ExpandedChat::default()
@@ -188,10 +217,24 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
         }
     };
 
+    if let Some(access) = access {
+        let allowed = workspace.root.metadata().is_ok_and(|opened| {
+            access.permits(&workspace.canonical_root, &opened)
+        });
+        if !allowed {
+            for token in tokens {
+                if looks_like_path(token) {
+                    out.rejected.push((token.to_owned(), "Arbeitsbereich wurde geändert".to_owned()));
+                }
+            }
+            return out;
+        }
+    }
     let mut total_bytes = 0usize;
     let mut snapshots = Vec::new();
     for token in tokens {
-        let resolved = match resolve_with_trim(token, &workspace.canonical_root) {
+        let full = token.strip_prefix("full:");
+        let resolved = match resolve_with_trim(full.unwrap_or(token), &workspace.canonical_root) {
             Ok(resolved) => resolved,
             Err(ResolveError::NotFound) if !looks_like_path(token) => continue,
             Err(error) => {
@@ -212,7 +255,12 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
             ));
             continue;
         }
-        let content = match workspace.read_text_capped(&resolved, limits.max_file_bytes) {
+        let limit = if full.is_some() {
+            limits.max_total_bytes.saturating_sub(total_bytes)
+        } else {
+            limits.max_file_bytes
+        };
+        let content = match workspace.read_text_capped(&resolved, limit) {
             Ok(content) => content,
             Err(reason) => {
                 out.rejected.push((token.to_owned(), reason));
@@ -233,6 +281,7 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
         snapshots.push(serde_json::json!({
             "path": resolved.relative,
             "size_bytes": content.len(),
+            "full": full.is_some(),
             "content_digest": harw_types::ContentDigest::of(content.as_bytes()).to_string(),
             "utf8_text": content,
         }));
@@ -649,6 +698,29 @@ mod tests {
             snapshots[0]["content_digest"],
             harw_types::ContentDigest::of(body.as_bytes()).to_string(),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_file_request_uses_the_shared_budget_without_partial_or_binary_content() -> TestResult {
+        let dir = project()?;
+        let limits = MentionLimits { max_files: 3, max_file_bytes: 4, max_total_bytes: 12 };
+        fs::write(dir.path().join("exact.txt"), "ä".repeat(6)).map_err(ctx("exact file"))?;
+        fs::write(dir.path().join("big.txt"), "x".repeat(13)).map_err(ctx("large file"))?;
+        fs::write(dir.path().join("binary.txt"), b"a\0b").map_err(ctx("binary file"))?;
+        let small = expand_file_mentions("@exact.txt", dir.path(), limits);
+        assert!(small.attached.is_empty());
+        let explicit = expand_file_mentions("@full:exact.txt @README.md", dir.path(), limits);
+        assert_eq!(explicit.attached.len(), 1);
+        let snapshot: serde_json::Value = serde_json::from_str(&explicit.file_context)
+            .map_err(ctx("full snapshot"))?;
+        assert_eq!(snapshot[0]["utf8_text"], "ä".repeat(6));
+        assert_eq!(snapshot[0]["size_bytes"], 12);
+        assert_eq!(snapshot[0]["full"], true);
+        let denied = expand_file_mentions("@full:big.txt @full:binary.txt", dir.path(), limits);
+        assert_eq!(denied.rejected.len(), 2);
+        assert!(denied.attached.is_empty());
+        assert!(denied.file_context.is_empty());
         Ok(())
     }
 

@@ -17,6 +17,30 @@ class WorkspaceRevocationTest {
     private val profile = ServerProfile(1U, "Private label", "127.0.0.1:7410", "server-node", "abcd")
 
     @Test
+    fun matchingSessionNamesCannotTransferAWindowBetweenDevicesOrBackends() {
+        val current = WorkspaceState(
+            profile = profile.copy(onion = "one.onion"), deviceNodeId = "phone-A", setupPending = false,
+            phase = ConnectionPhase.CONNECTED, generation = 7L, sessionsLoaded = true,
+            sessionSummariesGeneration = 7L, sessions = listOf(
+                MobileSession("same", "Example", MobileSessionState.IDLE, 1U, "", null),
+            ),
+        )
+        val local = current.copy(local = true, profile = null)
+        val owner = current.windowOwnerKey()
+        assertTrue(windowCanRestore(owner, current))
+        assertTrue(windowCanRestore(local.windowOwnerKey(), local))
+        for (replacement in listOf(
+            current.copy(deviceNodeId = "phone-B"), current.copy(profile = profile.copy(onion = "two.onion")),
+            current.copy(setupPending = true), current.invalidated(), local,
+        )) assertFalse(windowCanRestore(owner, replacement))
+        val legacy = DeepLink(null, "same")
+        assertFalse(legacy.visibleOn(current, local))
+        assertFalse(legacy.visibleOn(local, current))
+        assertFalse(legacy.visibleOn(current.copy(sessionSummariesGeneration = 6L), local.copy(sessions = emptyList())))
+        assertTrue(legacy.visibleOn(current, local.copy(sessions = emptyList())))
+    }
+
+    @Test
     fun invalidationClearsSessionViewsAndPreservesEnrollmentForReconnect() {
         val view = SessionSnapshot(
             approvalVisit = "attachment-1",

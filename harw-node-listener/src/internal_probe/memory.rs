@@ -11,6 +11,7 @@ use std::{
 };
 
 use harw_node_transport::NodeBody;
+mod frame;
 use harw_protocol::internal_probe::memory::{
     CAPABILITY, CAPABILITY_HEADER, MAX_REQUEST, MAX_RESPONSE, MEDIA_TYPE, MemoryPage, MemoryRead,
 };
@@ -26,12 +27,15 @@ use super::{
 
 /// The peer proof only authenticates the transport. Every read, including a
 /// recheck, must independently resolve a live, owner-approved source grant.
+/// Invoke publish once on a blocking worker, under the source guards.
+/// Publication returns true only after the transport has taken the frame.
 pub trait InternalMemoryHandler: Send + Sync {
     fn read(
         &self,
         admission: InternalMemoryAdmission,
         command: MemoryRead,
-    ) -> Pin<Box<dyn Future<Output = Option<MemoryPage>> + Send + '_>>;
+        publish: Box<dyn FnOnce(MemoryPage) -> bool + Send>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 #[derive(Clone)]
@@ -127,20 +131,45 @@ impl Connection {
         let Ok(command) = serde_json::from_slice::<MemoryRead>(&body.to_bytes()) else {
             return denied();
         };
-        let Some(page) = self.handler.read(proof.clone(), command.clone()).await else {
-            return denied();
-        };
-        let Ok(bytes) = serde_json::to_vec(&page) else {
-            return denied();
-        };
-        if bytes.len() > MAX_RESPONSE || !proof.is_live() || !page.current(&command) {
+        if !command.valid() {
             return denied();
         }
+        let (ready, body) = tokio::sync::oneshot::channel();
+        let read = self.handler.read(
+            proof.clone(),
+            command.clone(),
+            Box::new(move |page| {
+                if !proof.is_live() || !page.current(&command) {
+                    return false;
+                }
+                let Ok(bytes) = serde_json::to_vec(&page) else {
+                    return false;
+                };
+                if bytes.len() > MAX_RESPONSE {
+                    return false;
+                }
+                frame::publish(
+                    bytes,
+                    move || proof.is_live() && page.current(&command),
+                    ready,
+                )
+            }),
+        );
+        // The publish callback runs on the source's blocking worker. When a
+        // ready frame wins, dropping its JoinHandle detaches the worker. The
+        // callback still owns its authority guards until poll_frame or abort.
+        let body = tokio::select! {
+            result = body => match result { Ok(value) => value, Err(_) => return denied() },
+            () = read => return denied(),
+        };
         let mut response = reply(StatusCode::OK);
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
-        *response.body_mut() = harw_node_transport::full_body(bytes::Bytes::from(bytes));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        *response.body_mut() = body;
         response
     }
 }

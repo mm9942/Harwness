@@ -54,7 +54,7 @@ use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
     AssistantActivityConnection, AssistantWorkDriverConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
-    AssistantCycleStartConnection, AssistantInboxConnection, AssistantPermissionsConnection, AssistantSetupConnection, AssistantWorkbenchConnection, AssistantPersonaRevisionConnection, AssistantSettingsConnection, AssistantLifecycleConnection,
+    AssistantCycleStartConnection, AssistantInboxConnection, AssistantPermissionsConnection, AssistantSetupConnection, AssistantWorkbenchConnection, AssistantLearningConnection, AssistantMemoryConnection, AssistantPlanningConnection, AssistantOutreachConnection, AssistantSchedulingConnection, AssistantPersonaRevisionConnection, AssistantSettingsConnection, AssistantLifecycleConnection,
     AssistantSubmitStatusConnection, assistant_conversation, assistant_cycle_start,
     assistant_history, assistant_inbox, assistant_permissions, assistant_setup, assistant_workbench, assistant_persona_revision, assistant_presentation, assistant_settings, assistant_lifecycle,
     assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
@@ -637,6 +637,21 @@ impl OnionConnector {
         .map(crate::EndpointConnection::new)
     }
 
+    /// Open one observation-only request for an explicitly granted creator session.
+    pub async fn connect_session_context(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::SessionContextConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            crate::endpoint::context_options(),
+            cancellation,
+        )
+        .await
+        .map(crate::SessionContextConnection::new)
+    }
+
     /// Open a dedicated visit for exactly one lifecycle request.
     pub async fn connect_assistant_lifecycle(
         &self,
@@ -727,6 +742,81 @@ impl OnionConnector {
         .map(AssistantWorkbenchConnection::new)
     }
 
+    /// Open a dedicated visit for the selected personal learning operation.
+    pub async fn connect_assistant_learning(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantLearningConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            AssistantLearningConnection::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantLearningConnection::new)
+    }
+
+    /// Open a dedicated visit for the selected personal memory operation.
+    pub async fn connect_assistant_memory(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantMemoryConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            AssistantMemoryConnection::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantMemoryConnection::new)
+    }
+
+    /// Open a dedicated visit for the selected personal planning operation.
+    pub async fn connect_assistant_planning(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPlanningConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            AssistantPlanningConnection::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantPlanningConnection::new)
+    }
+
+    /// Open a dedicated visit for the selected personal outreach operation.
+    pub async fn connect_assistant_outreach(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantOutreachConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            AssistantOutreachConnection::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantOutreachConnection::new)
+    }
+
+    /// Open a dedicated visit for the selected personal scheduling operation.
+    pub async fn connect_assistant_scheduling(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSchedulingConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            AssistantSchedulingConnection::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantSchedulingConnection::new)
+    }
+
     /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
     pub async fn connect_assistant_persona_revision(
         &self,
@@ -755,7 +845,7 @@ impl OnionConnector {
         let connection = self.connect_onion(
             locator,
             peer,
-            if options.features.as_slice() == [harw_protocol::endpoint::FEATURE] {
+            if crate::endpoint::endpoint_features(&options.features) {
                 OnionPurpose::Domain(ClientChannel::Endpoint)
             } else {
                 OnionPurpose::Assistant
@@ -960,7 +1050,9 @@ impl OnionConnector {
         mut options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
-        if matches!(purpose, OnionPurpose::Session) && locator_generation != LocatorGeneration::FIRST {
+        if crate::conn::wake::requested(&options)
+            || matches!(purpose, OnionPurpose::Session) && locator_generation != LocatorGeneration::FIRST
+        {
             return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
         }
         let OnionConnectBudgets {
@@ -1694,6 +1786,131 @@ pub async fn connect_assistant_workbench_over(
     .map(AssistantWorkbenchConnection::new)
 }
 
+/// Authenticate a platform's sealed stream for one personal learning operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_learning_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantLearningConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        AssistantLearningConnection::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantLearningConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one personal memory operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_memory_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantMemoryConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        AssistantMemoryConnection::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantMemoryConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one personal planning operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_planning_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantPlanningConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        AssistantPlanningConnection::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantPlanningConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one personal outreach operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_outreach_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantOutreachConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        AssistantOutreachConnection::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantOutreachConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one personal scheduling operation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_scheduling_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantSchedulingConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        AssistantSchedulingConnection::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantSchedulingConnection::new)
+}
+
 /// Authenticate a platform's sealed stream for one Persona revision read.
 #[cfg(feature = "onion-files")]
 pub async fn connect_assistant_persona_revision_over(
@@ -1799,6 +2016,9 @@ async fn connect_direct(
     options: ConnectOptions,
     cancellation: &ConnectCancellation,
 ) -> Result<RemoteConnection, ConnectFailure> {
+    if crate::conn::wake::requested(&options) {
+        return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
+    }
     let now = Instant::now();
     let transport = ClientOptions::default();
     let deadline = checked_deadline(now, options.limits.hello_timeout)?;
@@ -1848,12 +2068,26 @@ async fn finish(
     lifetime: Option<crate::ChannelLiveness>,
 ) -> Result<RemoteConnection, ConnectFailure> {
     let mut bounded;
-    let options = if let Some((bytes, items)) = channel.domain_limits() {
+    let wake = crate::conn::wake::requested(options);
+    let bounds = if wake {
+        if !cfg!(feature = "onion-files") || peer.fingerprint.is_none() || lifetime.is_none()
+            || !channel.dod_wake_hello(
+                harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                options.requested_caps, &options.features,
+            )
+        {
+            return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
+        }
+        Some((harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES, 1))
+    } else if let Some(bounds) = channel.domain_limits() {
         if !options.requested_caps.is_some_and(|caps| channel.domain_hello(
             harw_protocol::session_wire::SESSION_WIRE_MINOR, caps, &options.features,
         )) {
             return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
         }
+        Some(bounds)
+    } else { None };
+    let options = if let Some((bytes, items)) = bounds {
         bounded = options.clone();
         bounded.limits.max_message_bytes = bytes.min(options.limits.max_message_bytes);
         bounded.limits.max_frame_bytes = bytes.min(options.limits.max_frame_bytes);
@@ -1896,6 +2130,17 @@ async fn finish(
     .map_err(hello_failure)?;
     #[cfg(feature = "onion-files")]
     { connection.authenticated_key = authenticated_key; }
+    #[cfg(feature = "onion-files")]
+    if wake {
+        // Inspect the unfiltered acknowledgement before publishing this
+        // connection. A legacy read or a mixed grant is never a fallback.
+        if !connection.wake_negotiated() {
+            connection.abort_transport();
+            return Err(ConnectFailure::new(ConnectStage::SessionHello, ConnectFailureKind::UnsupportedRoute));
+        }
+        connection.isolated_domain = Some(channel);
+        return Ok(connection);
+    }
     if channel.domain_route().is_some() {
         connection.isolated_domain = Some(channel);
     }
@@ -1935,8 +2180,16 @@ async fn finish(
             features::DOD_ANSWER_RECEIPT_V1,
             features::DOD_INBOX_PAGES_V1,
             features::DOD_ASSIGNED_V1,
+            features::DOD_OVERVIEW_V1,
         ];
+        let overview = ack.features.iter().any(|feature| feature == features::DOD_OVERVIEW_V1);
+        let requested_overview = options.features.iter().any(|f| f == features::DOD_OVERVIEW_V1);
         if ack.granted != caps
+            || requested_overview != overview
+            || (overview && (!channel.dod_overview_hello(
+                    harw_protocol::session_wire::SESSION_WIRE_MINOR, options.requested_caps, &options.features)
+                || !channel.negotiated_domain_method(harw_protocol::methods::METHOD_DOD_OVERVIEW, ack)
+                || !ack.features.iter().all(|feature| options.features.contains(feature))))
             || ack.features.iter().any(|feature| !allowed.contains(&feature.as_str()))
             || (!ack.features.is_empty() && !caps.observe)
         {
@@ -1946,10 +2199,13 @@ async fn finish(
                 ConnectFailureKind::UnsupportedRoute,
             ));
         }
+        if overview {
+            connection.isolated_domain = Some(channel);
+        }
     }
     #[cfg(feature = "onion-files")]
     if matches!(channel, ClientChannel::Assistant | ClientChannel::Endpoint)
-        && ((channel == ClientChannel::Endpoint) != (options.features.as_slice() == [harw_protocol::endpoint::FEATURE])
+        && ((channel == ClientChannel::Endpoint) != crate::endpoint::endpoint_features(&options.features)
             || !assistant_presentation::negotiated_connection(&connection, options))
     {
         connection.abort_transport();

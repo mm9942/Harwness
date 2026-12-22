@@ -3,6 +3,7 @@
 
 export type Action =
   | { action: "login" | "resume" | "logout" | "discover" | "refresh" | "reconnect" }
+  | { action: "session_context" }
   | { action: "endpoints" | "invite_endpoint" | "close_endpoints" }
   | { action: "endpoint"; target: string; operation: import("./diagnostics").Operation }
   | { action: "select"; choice: string }
@@ -14,6 +15,7 @@ export type Action =
   | { action: "settings" | "persona" | "activity" | "export_source" | "preview_cycle" }
   | { action: "lifecycle" | "setup" | "assigned_incidents" }
   | { action: "original_question"; review: string }
+  | { action: "manage"; operation: import("./assistantManagement").ManagementCommand }
   | { action: "notebook"; operation: import("./assistantNotebook").NotebookCommand }
   | { action: "apply_lifecycle"; review: string }
   | { action: "apply_settings"; review: string; choice: number }
@@ -85,8 +87,10 @@ export type Session = {
   view: View | null;
   pending: boolean;
   restored?: boolean;
+  context_only?: boolean;
   exportable: boolean;
   watching: boolean;
+  inbox_alert_ms?: number | null;
   permissions_supported?: boolean;
 };
 
@@ -146,6 +150,12 @@ export function readReply(value: unknown): Reply {
     || result.expires_in > 900 || typeof result.host !== "string"
     || typeof result.pending !== "boolean" || typeof result.watching !== "boolean"
     || typeof result.exportable !== "boolean"
+    || (result.inbox_alert_ms != null && (!Number.isInteger(result.inbox_alert_ms)
+      || result.inbox_alert_ms <= 0 || result.inbox_alert_ms > 30_000 || !result.view?.inbox_supported
+      || !result.view.unread || !result.permissions_supported))
+    || (result.context_only !== undefined && typeof result.context_only !== "boolean")
+    || (result.context_only && (result.selection !== null || result.view !== null || result.pending
+      || result.watching || result.exportable || result.permissions_supported || result.expires_in > 600))
     || (result.restored !== undefined && typeof result.restored !== "boolean")
     || (result.restored && (!result.pending || result.exportable || !result.selection || !result.permissions_supported))
     || (result.permissions_supported === true) !== (result.view?.grant_ms !== undefined)

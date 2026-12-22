@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_outreach">Contact and quiet hours</string>
+    <string name="outreach_contact">Contact %1$s</string>
+    <string name="outreach_quiet_rule">Extend quiet hours in the displayed time zone. Keep every existing quiet minute. Times can cross midnight.</string>
+    <string name="outreach_from">Start · HH:mm</string>
+    <string name="outreach_until">End · HH:mm</string>
+    <string name="outreach_policy">Contact policy revision %1$s</string>
+    <string name="outreach_on">Proactive contact enabled</string>
+    <string name="outreach_off">Proactive contact disabled</string>
+    <string name="outreach_paused">Paused until %1$s</string>
+    <string name="outreach_pause_hint">Choose 1 to 24 hours from the server check at %1$s. An existing pause can only be extended.</string>
+    <string name="outreach_hours">Hours</string>
+    <string name="outreach_watch_hint">Check unread messages on this device when this view loads. Notifications and read receipts stay unchanged.</string>
+    <string name="outreach_watch_off">Turn off unread check</string>
+    <string name="outreach_watch_on">Turn on unread check</string>
+    <string name="outreach_pause">Pause contact</string>
+    <string name="outreach_stop">Stop proactive contact</string>
+    <string name="outreach_stop_confirm">Stop proactive contact? Restoring it requires local setup.</string>
+    <string name="outreach_empty">No pending contacts.</string>
+    <string name="outreach_extend">Extend quiet hours</string>
+    <string name="outreach_withdraw">Withdraw this contact</string>
+    <string name="outreach_new_hours">New quiet hours · %1$s – %2$s</string>
+</resources>

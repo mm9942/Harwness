@@ -117,7 +117,20 @@ Client address. This offline command leaves enrollment, journals and running
 services unchanged. An enrolled Worker needs a separately coordinated
 migration before changing its control address.
 
+## Onion publication and recovery
+
+For a fixed address, follow the [encrypted Client and Internal backup
+procedure](guides/fixed-onion-backups.md). For a managed address, use
+[`harw admin onion-rollover`](guides/supervised-onion-rollover.md) on the
+publisher and review the [Client recipient inventory](guides/managed-client-recipients.md)
+or [Internal recipient journal](setup/onion-internal-recipient.md) separately.
+
 ## Sealed ChildInfo receipts on Internal Onion
+
+Use [sealed ChildInfo custody](guides/sealed-child-info-custody.md) for the
+separate sender and recipient files, recovery floor and locally reviewed
+enrollment history. Review [provider and MCP destinations](planning/pr180-persistent-uia/provider-mcp-egress.json)
+before enabling model or connector traffic for the corresponding role.
 
 To recover an uncertain direct delivery, keep the sender's original outbox
 and use the [ChildInfo recipient settings and recovery procedure](planning/onion-dual-plane/09-rotation-integration.md#recover-one-direct-childinfo-receipt).
@@ -185,6 +198,20 @@ A language change redraws implemented live interface labels and affects future
 notices; it does not translate completed historical content.
 
 ## Personal UIA (`harw uia`)
+
+### Choose the operation
+
+- [Set up a device](guides/personal-device-access.md), [chat from a named
+  host](setup/personal-uia-chat.md) or [diagnose a connection](setup/personal-uia-diagnosis.md).
+- [Pause, resume, retire or transfer](setup/personal-uia-lifecycle.md) a
+  specific personal assistant with `harw uia lifecycle`.
+- Review [personal memory spaces](guides/personal-memory-spaces.md),
+  [corrections and learning](design/personal-uia-learning.md) and
+  [opt-in contact](design/personal-uia-outreach.md) independently.
+- Follow a [specific WorkDriver job](design/personal-uia-workdriver-observation.md)
+  or grant [bounded peer work](planning/pr180-persistent-uia/19a-peer-runtime.md).
+- View [assigned DoD incidents](design/dod-assigned-overview.md) using
+  the operator visit appropriate for each gateway.
 
 ### Discover personal instances from an enrolled client
 

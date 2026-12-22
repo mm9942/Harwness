@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Firebase (FCM-Push fuer Updates): nur aktiv, wenn die lokale, nicht eingecheckte google-services.json vorhanden ist.
+// Firebase (Updates und optionale DoD-Hinweise) nur mit lokaler google-services.json.
 if (file("google-services.json").isFile) apply(plugin = "com.google.gms.google-services")
 
 // One explicit setting for both Cargo and Gradle. A normal build is unchanged.
@@ -125,6 +125,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.android.gms:play-services-tasks:18.4.0")
     implementation("com.google.zxing:core:3.5.4")
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)

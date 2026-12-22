@@ -1,5 +1,6 @@
 //! Kill the first mounted gateway at each durable admission write before acknowledgment.
-//! Reopen the mounted gateway on the same profile. No worker runs in this fixture.
+//! Reopen the gateway on the same profile. Only a reconciled job may run
+//! after a fresh explicit launch. No restart or receipt read starts a worker.
 
 use std::{
     io::{Read as _, Write as _},
@@ -14,11 +15,13 @@ use harw_plan_bridge::cycle_job::IntentCycleJobInput;
 use harw_protocol::uia::AssistantCapability::{
     Discover, ObserveActivity, ReadConversation, SendMessage,
 };
-use harw_session_store::{TriggerAdmissionStore, TriggerOccurrence, TriggerSchedule, TriggerStoreError};
+use harw_session_store::{
+    TriggerAdmissionStore, TriggerOccurrence, TriggerSchedule, TriggerStoreError,
+};
 
 use super::*;
 use crate::personal_uia_cycle::{
-    integration_tests::{commit_outbox_before_job, cycle_spec, owner_fixture},
+    integration_tests::{cycle_spec, owner_fixture},
     selector,
 };
 
@@ -124,24 +127,42 @@ fn first_gateway(root: &Path, boundary: Boundary) -> TestResult {
     let document = document.to_str().ok_or("source")?;
     let spec = spec.to_str().ok_or("spec")?;
     let preview = invoke_without_launch(home, &["submit", "--source", document, "--spec", spec])?;
-    let jobs = JobStore::new(&profile);
-    let (schedule, occurrence, job) =
-        commit_outbox_before_job(home, &origin, &jobs, &source, preview["review"].clone())?;
-    let _claim = if boundary == Boundary::JobWrite {
-        let claim = TriggerAdmissionStore::new(&state)
-            .claim(&schedule, &occurrence)?
-            .ok_or("missing claim")?;
-        jobs.admit(&job)?;
-        Some(claim)
-    } else {
-        None
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("missing Owner review")?
+        .to_owned();
+    use harw_session_store::trigger::test_barrier::{Point, on_next};
+    let point = match boundary {
+        Boundary::Handoff => Point::Outbox,
+        Boundary::JobWrite => Point::Job,
     };
-    // EOF on the write half delimits the evidence. Keep the read half open
-    // so a lost parent also releases this child, without polling or sleeps.
-    barrier.write_all(&serde_json::to_vec(&(preview, schedule, occurrence, job))?)?;
-    barrier.shutdown(std::net::Shutdown::Write)?;
-    barrier.read_exact(&mut observer)?;
-    Err("the admission child must be terminated at the barrier".into())
+    on_next(point, move |schedule, occurrence, job| {
+        // The parent receives the real durable handoff with its lock held.
+        // On any I/O failure unwind this child instead of continuing to launch.
+        let parked = || -> TestResult {
+            serde_json::to_writer(&barrier, &(&preview, schedule, occurrence, job))?;
+            barrier.shutdown(std::net::Shutdown::Write)?;
+            (&barrier).read_exact(&mut [0])?;
+            Err("the admission child must be terminated at the barrier".into())
+        };
+        assert!(
+            parked().is_ok(),
+            "admission barrier closed without termination"
+        );
+    });
+    let _unexpected = invoke_without_launch(
+        home,
+        &[
+            "submit",
+            "--source",
+            document,
+            "--spec",
+            spec,
+            "--confirm",
+            &token,
+        ],
+    )?;
+    Err("confirmed production admission skipped its write boundary".into())
 }
 
 fn kill_at_boundary(
@@ -180,14 +201,12 @@ fn kill_at_boundary(
     let observed = (|| -> TestResult<Handoff> {
         let evidence: Handoff = serde_json::from_reader(io::BufReader::new(&barrier))?;
         let (_, schedule, occurrence, _) = &evidence;
-        if boundary == Boundary::JobWrite
-            && !matches!(
-                TriggerAdmissionStore::new(state).claim(schedule, occurrence),
-                Err(TriggerStoreError::Storage(
-                    harw_job_store::StoreError::Contended { .. }
-                ))
-            )
-        {
+        if !matches!(
+            TriggerAdmissionStore::new(state).claim(schedule, occurrence),
+            Err(TriggerStoreError::Storage(
+                harw_job_store::StoreError::Contended { .. }
+            ))
+        ) {
             return Err("the first gateway lost its admission lock before termination".into());
         }
         Ok(evidence)
@@ -218,6 +237,23 @@ fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
     let state = remote.join(STORE);
     let record = &mut fixture.record;
     let profile_name = harw_home::active_profile_name(home);
+    let running = Arc::new(OnceLock::new());
+    let (address, requests) = serve_script(
+        runtime,
+        Arc::clone(&running),
+        remote.join("host"),
+        profile.clone(),
+        None,
+        Some(LiveWork::CycleCutover),
+        Arc::new(ForegroundBarrier::default()),
+    )?;
+    write_provider(
+        &profile
+            .join("providers")
+            .join(format!("{PERSONAL_PROVIDER}.toml")),
+        PERSONAL_PROVIDER,
+        &format!("http://{address}/v1"),
+    )?;
     install_definition(home, profile, &profile_name, &state, record)?;
     let (preview, schedule, occurrence, job) = kill_at_boundary(
         &root,
@@ -236,6 +272,7 @@ fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
     let submit = ["submit", "--source", document, "--spec", spec];
 
     let work = occurrence.work_id();
+    running.set(work.clone()).map_err(|_| "duplicate Work ID")?;
     assert!(!occurrence.admitted());
     assert_eq!(preview["work_id"], work.as_str());
     assert_eq!(&job.job.id, work);
@@ -344,6 +381,71 @@ fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
                 .read_sidecar("personal-cycle-launches", work.as_str())?
                 .is_none()
         );
+        assert!(requests.try_recv().is_err());
+        let workspace = root.join("workspace");
+        let launch = [
+            "launch",
+            "--trigger",
+            trigger.as_str(),
+            "--work",
+            work.as_str(),
+        ];
+        let ticket = Cell::new(None);
+        let issue = || {
+            invoke(
+                home,
+                &launch,
+                |home, target, jobs, trigger, work, explicit| {
+                    assert!(explicit);
+                    start_with_spawner(
+                        home,
+                        target,
+                        jobs,
+                        trigger,
+                        work,
+                        explicit,
+                        |_, _, _, _, value| {
+                            assert!(ticket.replace(Some(value)).is_none());
+                            Ok(())
+                        },
+                    )
+                },
+            )
+        };
+        if boundary == Boundary::Handoff {
+            assert!(issue().is_err());
+            assert!(ticket.take().is_none());
+            assert!(requests.try_recv().is_err());
+            assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+            return Ok(());
+        }
+        // Lose the first launch reply and hold its worker until a replacement
+        // has been explicitly armed. A stale child must never reach the model.
+        assert_eq!(issue()?["launch"], "requested");
+        let stale = ticket.take().ok_or("no first ticket")?;
+        assert_eq!(issue()?["launch"], "requested");
+        let current = ticket.take().ok_or("no replacement ticket")?;
+        assert_ne!(stale, current);
+        let run =
+            |value| run_detached_in_scope(home.clone(), workspace.clone(), work.clone(), value);
+        assert!(run(stale).is_err());
+        assert_eq!(jobs.get(work)?, job);
+        assert!(requests.try_recv().is_err());
+        run(current)?;
+        assert!(run(current).is_err());
+        let completed = jobs.get(work)?;
+        assert_eq!(completed.lease_epoch, 1);
+        assert_eq!(completed.job.attempts, 0);
+        assert!(completed.lease.is_none());
+        assert!(matches!(
+            completed.completion.as_ref().map(|c| &c.outcome),
+            Some(JobOutcome::Succeeded { .. })
+        ));
+        assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![completed]);
+        assert_eq!(requests.try_iter().count(), 3);
+        assert!(issue().is_err());
+        assert!(ticket.take().is_none());
+        assert_eq!(cli(&recover)?["activity"]["work_id"], work.as_str());
         Ok(())
     };
     if publish {

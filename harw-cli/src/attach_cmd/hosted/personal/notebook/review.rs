@@ -16,14 +16,40 @@ use super::{CHANGED, Chat};
 const MAX_AGE: SignedDuration = SignedDuration::from_secs(90);
 
 #[derive(Clone, Copy, Serialize)]
-pub(super) enum Scope<'a> {
+pub(in super::super) enum Scope<'a> {
     Read,
     Create,
     Note(&'a str, u64),
+    Suggestion(&'a str),
+    SuggestionApproval(&'a str),
+    Learning,
+    Memory,
+    MemoryCreate(&'a str),
+    MemoryGet(&'a str, &'a str),
+    MemoryRecord(&'a str, &'a str, u64),
+    MemorySelection(u64),
+    MemoryRight(
+        &'a str,
+        &'a str,
+        u64,
+        harw_protocol::uia::AssistantMemoryRight,
+    ),
+    Planning,
+    Goal(&'a str, u64),
+    Task(&'a str, u64),
+    PlanningApply(&'a str),
+    Scheduling,
+    ScheduleCreate,
+    ScheduleTarget(&'a str, u64),
+    ScheduleApply(&'a str),
+    Outreach,
+    ContactPolicy(u64),
+    Contact(&'a str, u64),
+    ContactApply(&'a str),
 }
 
 impl Scope<'_> {
-    pub(super) fn for_action(action: &Action) -> Scope<'_> {
+    pub(in super::super) fn for_action(action: &Action) -> Scope<'_> {
         match action {
             Action::Save { expected: 0, .. } => Scope::Create,
             Action::Save { id, expected, .. } | Action::Delete { id, expected } => {
@@ -35,31 +61,41 @@ impl Scope<'_> {
 }
 
 #[derive(Clone, Copy, Serialize)]
-pub(super) struct Review {
+pub(in super::super) struct Review {
     sharing: NonZeroU64,
     checked: Timestamp,
     expires: Timestamp,
 }
 
 impl Review {
-    pub(super) fn new(reply: &Reply) -> Result<Self, String> {
-        let expires = reply
-            .checked_at
+    pub(in super::super) fn new(reply: &Reply) -> Result<Self, String> {
+        Self::at(reply.sharing_revision, reply.checked_at, reply.expires_at)
+    }
+
+    pub(in super::super) fn at(
+        sharing: NonZeroU64,
+        checked: Timestamp,
+        expires: Timestamp,
+    ) -> Result<Self, String> {
+        let expires = checked
             .checked_add(MAX_AGE)
             .map_err(|_| CHANGED)?
-            .min(reply.expires_at);
+            .min(expires);
+        if checked >= expires {
+            return Err(CHANGED.into());
+        }
         Ok(Self {
-            sharing: reply.sharing_revision,
-            checked: reply.checked_at,
+            sharing,
+            checked,
             expires,
         })
     }
 
-    pub(super) fn deadline(self, start: Instant) -> Result<Instant, String> {
+    pub(in super::super) fn deadline(self, start: Instant) -> Result<Instant, String> {
         projection_deadline(start, self.checked, self.expires)
     }
 
-    pub(super) fn token(self, context: &str, scope: Scope<'_>) -> Result<String, String> {
+    pub(in super::super) fn token(self, context: &str, scope: Scope<'_>) -> Result<String, String> {
         let proof = digest(&("harw.cli.notebook.review/v1", context, self, scope))?;
         Ok(format!(
             "{}.{}.{}.{}",
@@ -70,7 +106,7 @@ impl Review {
         ))
     }
 
-    pub(super) fn verify(
+    pub(in super::super) fn verify(
         token: &str,
         context: &str,
         scope: Scope<'_>,
@@ -100,7 +136,7 @@ impl Review {
     }
 }
 
-pub(super) fn context(
+pub(in super::super) fn context(
     chat: &Chat,
     authority: &AssistantPermissionsReply,
 ) -> Result<String, String> {
@@ -116,6 +152,51 @@ pub(super) fn context(
 mod tests {
     use super::*;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn shared_numbers_and_matching_ids_never_cross_domains_or_rights() -> TestResult {
+        use harw_protocol::uia::AssistantMemoryRight as Right;
+        let checked = Timestamp::from_second(10)?;
+        let review = Review::at(NonZeroU64::MIN, checked, Timestamp::from_second(30)?)?;
+        let scopes = [
+            Scope::Read,
+            Scope::Note("trip", 1),
+            Scope::Suggestion("trip"),
+            Scope::SuggestionApproval("trip"),
+            Scope::Learning,
+            Scope::Memory,
+            Scope::MemoryCreate("trip"),
+            Scope::MemoryGet("book", "trip"),
+            Scope::MemoryRecord("book", "trip", 1),
+            Scope::MemorySelection(1),
+            Scope::MemoryRight("book", "trip", 1, Right::Read),
+            Scope::MemoryRight("book", "trip", 1, Right::Inference),
+            Scope::MemoryRight("book", "trip", 1, Right::Outreach),
+            Scope::MemoryRight("book", "trip", 2, Right::Outreach),
+            Scope::Planning,
+            Scope::Goal("trip", 1),
+            Scope::Task("trip", 1),
+            Scope::PlanningApply("trip"),
+            Scope::Scheduling,
+            Scope::ScheduleCreate,
+            Scope::ScheduleTarget("trip", 1),
+            Scope::ScheduleApply("trip"),
+            Scope::Outreach,
+            Scope::ContactPolicy(1),
+            Scope::Contact("trip", 1),
+            Scope::ContactApply("trip"),
+        ];
+        for (i, granted) in scopes.iter().enumerate() {
+            let token = review.token("alice", *granted)?;
+            for (j, used) in scopes.iter().enumerate() {
+                assert_eq!(
+                    Review::verify(&token, "alice", *used, checked, Instant::now()).is_ok(),
+                    i == j
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn read_and_edit_tickets_are_not_interchangeable_or_portable() -> TestResult {

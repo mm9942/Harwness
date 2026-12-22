@@ -1,6 +1,8 @@
 # Harw Android phone test
 
-[Beta 79 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-79-DE.md)
+[Beta 80 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-80-DE.md)
+· [Beta 80 Zusatzprüfungen](PHONE-TEST-BETA-80-FEATURES-DE.md)
+· [Beta 79 (Deutsch)](PHONE-TEST-BETA-79-DE.md)
 · [Beta 78 (Deutsch)](PHONE-TEST-BETA-78-DE.md)
 · [Beta 77 (Deutsch)](PHONE-TEST-BETA-77-DE.md)
 

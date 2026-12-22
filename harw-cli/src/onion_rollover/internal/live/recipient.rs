@@ -94,7 +94,7 @@ async fn stage(
     let offer = &signed.offer;
     // Warm up descriptor discovery before opening the predecessor's
     // short-lived control channel. This read-only preflight cannot stage.
-    let mut warm = open(setup, dial, &setup.next).await?;
+    let mut warm = open(setup, dial, setup.next()?).await?;
     exchange(&mut warm, INTERNAL_PROBE_PATH, None, StatusCode::NOT_FOUND).await?;
     drop(warm);
     let started = Instant::now();
@@ -166,7 +166,7 @@ pub(super) async fn cutover(
     offer: SignedOffer,
 ) -> TestResult<CommittedAck> {
     let (proof, ack) = stage(setup, dial, primary, &offer).await?;
-    let mut active = open(setup, dial, &setup.next).await?;
+    let mut active = open(setup, dial, setup.next()?).await?;
     readiness(
         &mut active,
         &ack.scope.service,
@@ -216,7 +216,7 @@ pub(super) async fn cutover(
         manager.wait_candidate_turn().await
     })
     .await??;
-    let mut reopened = open(setup, dial, &setup.next).await?;
+    let mut reopened = open(setup, dial, setup.next()?).await?;
     readiness(
         &mut reopened,
         &ack.scope.service,

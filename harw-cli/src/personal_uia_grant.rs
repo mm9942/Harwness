@@ -396,9 +396,9 @@ impl Target {
                 return Err("Die gespeicherte Host-Epoche liegt vor der Übernahme dieser UIA.".into());
             }
         }
-        if target.record.lifecycle.host.is_some() {
-            target.custody_home = Some(home.to_path_buf());
-        }
+        // A team operation can also read a migrated second instance.
+        // Keep the host identity source even when the first is still local.
+        target.custody_home = Some(home.to_path_buf());
         Ok(target)
     }
 
@@ -870,10 +870,15 @@ impl Target {
     // A long-lived maintenance target may outlive local receiver custody.
     // Always check the configured host again before an authorized effect.
     fn require_current_custody(&self) -> Result<(), HostError> {
-        if let Some(home) = &self.custody_home
-            && !crate::personal_uia_lifecycle::hosted_here(home, &self.record)
-        {
+        let Some(home) = &self.custody_home else { return Ok(()) };
+        if !crate::personal_uia_lifecycle::hosted_here(home, &self.record) {
             return Err(HostError::Revoked);
+        }
+        if let Some(floor) = self.record.lifecycle.minimum_epoch {
+            let records = harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+            if records.durable_epoch()? < floor {
+                return Err(HostError::Revoked);
+            }
         }
         Ok(())
     }
@@ -898,6 +903,11 @@ impl Target {
             return Err(HostError::Revoked);
         }
         let catalog = PersonalUiaCatalog::from_directory(open_child(&current_state, "catalog")?)?;
+        if let Some(home) = self.custody_home.clone() {
+            catalog.install_custody_guard(move |row| {
+                crate::personal_uia_lifecycle::hosted_here(&home, row)
+            })?;
+        }
         let current = catalog
             .read(&self.record.instance)?
             .ok_or(HostError::Revoked)?;

@@ -94,3 +94,31 @@ fn edits_invalidate_a_prospective_source_and_old_replays_cannot_resurrect() -> T
     assert!(recovered.search("", true).is_empty());
     Ok(())
 }
+
+#[test]
+fn exact_target_precedes_pinned_hits_without_disclosing_deleted_or_archived_entries() -> TestResult
+{
+    let now = Timestamp::UNIX_EPOCH;
+    let mut store = fixture(b"one");
+    let other = WorkId::from_str("pinned");
+    store.apply(&other, 0, create(), now)?;
+    store.apply(&other, 1, NoteChange::Pin { pinned: true }, now)?;
+    let target = WorkId::from_str("station");
+    store.apply(&target, 0, create(), now)?;
+    assert_eq!(
+        store.search("station", false).first().map(|note| &note.id),
+        Some(&target)
+    );
+    store.apply(&target, 1, NoteChange::Archive { archived: true }, now)?;
+    assert_eq!(
+        store.search("station", false).first().map(|note| &note.id),
+        Some(&other)
+    );
+    assert_eq!(
+        store.search("station", true).first().map(|note| &note.id),
+        Some(&target)
+    );
+    store.apply(&target, 2, NoteChange::Delete, now)?;
+    assert_eq!(store.search("station", true).len(), 1);
+    Ok(())
+}

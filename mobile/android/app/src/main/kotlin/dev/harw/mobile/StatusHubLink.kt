@@ -55,7 +55,7 @@ private fun JsonReader.hubFields(nested: Boolean): JsonObject {
     return result
 }
 
-private fun fingerprint(publicKey: String): String {
+internal fun reviewedPublicKeyFingerprint(publicKey: String): String {
     require(publicKey.length == 1952 * 2 && publicKey.all { it in '0'..'9' || it in 'a'..'f' })
     val raw = publicKey.hexToByteArray()
     require(raw.any { it != 0.toByte() })
@@ -76,7 +76,7 @@ internal fun savedStatusHubReview(
         label(R.string.harw_route_onion_address), chat,
         label(R.string.harw_link_hub_node), hub.nodeId,
         label(R.string.harw_route_status_hub_address), hub.onion,
-        label(R.string.harw_link_hub_fingerprint), fingerprint(hub.publicKeyHex),
+        label(R.string.harw_link_hub_fingerprint), reviewedPublicKeyFingerprint(hub.publicKeyHex),
     )
 }
 
@@ -115,11 +115,11 @@ internal class StatusHubLink private constructor(
                 fields
             }
             require(link["owner_node_id"].asString == saved.serverNodeId &&
-                link["owner_key_sha256"].asString == fingerprint(saved.serverPublicKeyHex) &&
+                link["owner_key_sha256"].asString == reviewedPublicKeyFingerprint(saved.serverPublicKeyHex) &&
                 link["owner_onion"].asString == saved.onion)
             val hub = link.getAsJsonObject("owner_status_hub")
             val pin = OwnerStatusHubPin(hub["node_id"].asString, hub["public_key_hex"].asString, hub["onion"].asString)
-            val digest = fingerprint(pin.publicKeyHex)
+            val digest = reviewedPublicKeyFingerprint(pin.publicKeyHex)
             // The native profile parser checks both v3 addresses, node IDs and
             // public keys, including independence. Keep every other field exact.
             val merged = JsonParser.parseString(row.document).asJsonObject.apply {

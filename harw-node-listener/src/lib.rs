@@ -324,12 +324,19 @@ impl ClientStreamScope {
 
 struct ClientConnectionAdmission {
     channel: ClientChannel,
+    exact_dod_upgrade: bool,
     scope: Arc<ClientStreamScope>,
     revoked: watch::Receiver<bool>,
     port: Arc<HostConnection>,
 }
 
 impl ConnectionAdmission for ClientConnectionAdmission {
+    fn authenticated_dod(&self) -> bool {
+        // Only issued after the accepted stream's same-device witness and
+        // bind_dod_read checked the current, independently granted Owner.
+        self.exact_dod_upgrade && self.channel == ClientChannel::Dod && self.scope.onion.is_some()
+    }
+
     fn isolated_domain(&self) -> Option<ClientChannel> {
         self.channel.domain_route().map(|_| self.channel)
     }
@@ -351,7 +358,9 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         if *self.revoked.borrow() || !self.port.identity_is_current() {
             return Err(CloseReason::Revoked);
         }
-        let current = if matches!(self.channel, ClientChannel::Assistant | ClientChannel::Endpoint) || self.channel.domain_route().is_some() {
+        let current = if matches!(self.channel, ClientChannel::Assistant | ClientChannel::Endpoint)
+            || self.channel.domain_route().is_some() || self.port.dod_wake_armed()
+        {
             self.scope.current()
         } else {
             self.scope.replying()
@@ -378,6 +387,17 @@ impl ConnectionAdmission for ClientConnectionAdmission {
             tokio::select! {
                 biased;
                 _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
+                () = async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let wake = self.port.dod_wake_armed();
+                        if !wake && !self.port.dod_overview_armed() { continue; }
+                        let visit = Arc::clone(&self.port);
+                        if !tokio::task::spawn_blocking(move || {
+                            if wake { visit.dod_wake_current() } else { visit.dod_overview_current() }
+                        }).await.unwrap_or(false) { break; }
+                    }
+                }, if self.channel == ClientChannel::Dod => CloseReason::Revoked,
                 () = retired => CloseReason::Draining,
             }
         })
@@ -504,6 +524,9 @@ impl UpgradeHandler {
         if let Err(rejection) = upgrade::validate_upgrade_for(&request, path, subprotocol) {
             return upgrade::rejection_response(&rejection);
         }
+        let exact_dod_upgrade = channel == ClientChannel::Dod
+            && cfg!(all(target_os = "linux", feature = "onion-files"))
+            && exact_client_upgrade(&request, subprotocol);
         // The private transport witness is present only on this exact
         // accepted request; a public AuthenticatedPeer extension alone does
         // not enable the status port. Approval, grants and owner identity
@@ -736,7 +759,7 @@ impl UpgradeHandler {
             } else {
                 ceiling
             };
-            // Only a bound human owner can negotiate the notebook. The
+            // Only a bound human owner can negotiate the larger review methods. The
             // codec still enforces the smaller per-method limits, including
             // the 16 KiB chat ceiling, on this same Assistant path.
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -745,7 +768,12 @@ impl UpgradeHandler {
                 && port.identity().caps.approve
                 && port.identity().caps.steer
                 && port.identity().principal.tier() == harw_types::PermissionTier::Owner
-                && self.host.persistent_uia_workbench_available()
+                && (self.host.persistent_uia_workbench_available()
+                    || self.host.persistent_uia_learning_available()
+                    || self.host.persistent_uia_memory_available()
+                    || self.host.persistent_uia_planning_available()
+                    || self.host.persistent_uia_outreach_available()
+                    || self.host.persistent_uia_scheduling_available())
             {
                 harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES
             } else {
@@ -830,6 +858,7 @@ impl UpgradeHandler {
                 let end = if let Some(scope) = scope {
                     let authority = Arc::new(ClientConnectionAdmission {
                         channel,
+                        exact_dod_upgrade,
                         scope,
                         port,
                         revoked: closed,
@@ -845,7 +874,10 @@ impl UpgradeHandler {
                     )
                     .await
                 };
-                tracing::debug!(?end, "session connection ended");
+                // A transport diagnostic may contain peer-controlled frame data.
+                if channel != ClientChannel::Dod {
+                    tracing::debug!(?end, "session connection ended");
+                }
             },
         ) {
             Ok(response) => {

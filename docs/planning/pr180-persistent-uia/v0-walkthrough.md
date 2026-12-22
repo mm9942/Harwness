@@ -56,7 +56,7 @@ harw --home "$STAGE_HOME" model list
 
 Check the [CLI inventory](../../cli.md#personal-uia-harw-uia) for the gateway's Harw home and active profile. Set `DEFINITION` to the exact `definition_id` of a row with a valid `display_name`. A project-only definition is outside this inventory. `selected_for_profile` marks the local default, and any eligible installed UIA can be provisioned. No definition file goes to either phone.
 
-For this fresh staging run, review the owner, tenant, coordinator, device, definition and digest in the preview. Provisioning creates a new canonical conversation and no device grants. Save the returned instance ID. For an existing instance, set `INSTANCE` to its ID and skip the next block. A gateway profile supports up to eight instances for the same issuer, tenant and user. Use `--instance` to distinguish them even if names match.
+For this fresh staging run, review the owner, tenant, coordinator, device, definition and digest in the preview. Provisioning creates a new canonical conversation and no device grants. Save the returned instance ID. For an existing instance, set `INSTANCE` to its ID and skip the next block. A gateway profile supports up to 64 instances for the same issuer, tenant and user. Use `--instance` to distinguish them even if names match.
 
 ```bash
 review uia provision-personal --device "$PHONE_A" --definition "$DEFINITION" > "$RUN/instance.json"
@@ -333,8 +333,13 @@ cargo test --locked --offline -p harw-cli --lib --features onion live_onion_read
 ```
 
 Record the two ordinary test names and the second reader's result separately.
-The full acceptance case also requires a production submit request, dispatch
-evidence and a stale-ticket rejection on the staging deployment.
+The CLI test build enables a thread-local one-shot barrier at the actual
+outbox and job writes. The child submits the confirmed Owner request, and
+the parent stops that child with its admission lock held. Check that the
+outbox-only case cannot launch. For the surviving job verify the fresh
+explicit launch, rejection of the displaced ticket, one worker lease and
+three requests to the synthetic model. Preserve separate evidence from
+the staging deployment and the original remote reader.
 
 The review helper saves the Work ID, approval ID and, for phone preparation, the approval digest in the private staging directory. A prepared occurrence alone has no pending handoff. The status reference on A cannot authorize a replacement worker. If the confirmation reply is lost, first use the original Work ID from that file with `recover`. An interrupted write between the durable trigger outbox and the JobStore requires a separate read-only diagnostic.
 

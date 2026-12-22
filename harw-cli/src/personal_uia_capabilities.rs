@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod origin;
+pub(crate) use origin::workspace_fingerprint;
 mod routes;
 pub(crate) mod activity;
 #[cfg(test)]

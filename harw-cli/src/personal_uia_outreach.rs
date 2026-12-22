@@ -7,12 +7,15 @@ mod calendar;
 mod driver;
 mod inbox;
 mod policy;
+mod remote;
 mod storage;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::simulate_receipt_loss;
+#[cfg(test)]
+pub(crate) use remote::fixture as remote_fixture;
 
 use std::{fs::File, path::Path};
 
@@ -32,6 +35,7 @@ use crate::{
 
 pub(crate) use calendar::CalendarContact;
 pub(crate) use driver::tick;
+pub(crate) use remote::install;
 use inbox::Kind;
 pub(crate) use inbox::{enqueue_reminder, withdraw_reminder};
 use policy::{Outbox, State, Suppression, Timing, Topic};
@@ -55,6 +59,8 @@ enum Command {
     Status,
     /// Review or authorize a low-risk remembered topic. No message is sent by this command.
     Enable(Enable),
+    /// Review or revoke remote controls for this exact owner device.
+    Share(remote::Args),
     /// Stop new openings and cancel queued or composing ones. Reminders are independent.
     Off,
     /// Defer optional conversations through this absolute RFC-3339 instant.
@@ -226,6 +232,7 @@ pub(crate) fn controls_for(target: &Target) -> Result<bool, HostError> {
 
 fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, HostError> {
     match command {
+        Command::Share(args) => remote::manage(home, target, args),
         Command::Enable(request) => target.with_current_work_directory_at_live_epoch(
             |dir, _, record, epoch| {
                 let timing = request.timing()?;
@@ -387,6 +394,7 @@ fn status(store: &Outbox, record: &PersonalUiaRecord) -> Value {
     json!({
         "instance": record.instance.instance_id, "enabled": store.enabled,
         "policy_revision": store.revision, "paused_until": store.paused_until,
+        "remote_device_policies": store.sharing.len(),
         "muted_topics": store.muted.len(), "openings": recent,
         "delivery": "canonical_chat_only", "reminders": "independent",
     })

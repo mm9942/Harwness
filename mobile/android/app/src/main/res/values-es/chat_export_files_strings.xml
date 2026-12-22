@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_slash_export_files">[Se han omitido %1$d archivos adjuntos. Guarda los originales por separado en el chat.]</string>
+</resources>

@@ -48,6 +48,7 @@ internal class TerminalImeView(
     private val deadKey = TerminalDeadKey(KeyCharacterMap::getDeadChar)
     private var hardwareDevice: Int? = null
     private var initialFocusPending = true
+    private var rebindAfterWindowLoss = false
     private var keyboardRequest: (() -> Boolean)? = null
     private var composingKeyHandler: ((Int) -> Boolean?)? = null
     private val showKeyboard = Runnable {
@@ -117,9 +118,17 @@ internal class TerminalImeView(
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (hasWindowFocus) {
+            if (rebindAfterWindowLoss && hasFocus() && ownsWriter()) {
+                context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
+            }
+            rebindAfterWindowLoss = false
             focusNewWriter()
             showKeyboardWhenFocused()
         } else {
+            // A dialog can take window focus while the editor retains View
+            // focus. Its old IME callbacks must remain invalid after return.
+            rebindAfterWindowLoss = hasFocus()
+            retireEditor()
             deadKey.clear()
         }
     }
@@ -159,7 +168,7 @@ internal class TerminalImeView(
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (!ownsWriter()) return super.onKeyDown(keyCode, event)
+        if (!hasWindowFocus() || !hasFocus() || !ownsWriter()) return super.onKeyDown(keyCode, event)
         // A rejected draft submission must not fall through to a bare hardware Return.
         if (composingKeyHandler?.invoke(keyCode) != null) return true
         return onHardwareKey(event) || super.onKeyDown(keyCode, event)

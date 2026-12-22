@@ -121,6 +121,8 @@ fn long_prompt_must_be_read_to_the_end_before_confirming() -> io::Result<()> {
     for _ in 0..screen.maximum {
         assert!(screen.key(key(KeyCode::Down)).is_none());
     }
+    assert!(screen.key(key(KeyCode::Char('y'))).is_none());
+    terminal.draw(|frame| render::draw(frame, &mut screen))?;
     assert!(matches!(
         screen.key(key(KeyCode::Char('Y'))),
         Some(Command::Transition { pause: true, .. })
@@ -272,7 +274,14 @@ fn live_status_preserves_draft_and_cannot_paint_a_different_selection() -> io::R
     let mut terminal = Terminal::new(TestBackend::new(72, 22))?;
     assert!(screen.read_activity());
     terminal.draw(|frame| render::draw(frame, &mut screen))?;
-    assert!(format!("{:?}", terminal.backend().buffer()).contains("WorkDriver 27"));
+    let content = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(content.contains("WorkDriver 27"));
     assert_eq!(screen.draft.as_str(), "still writing");
     updates.send_replace(ActivityUpdate::Status {
         line: "expired job".into(),
@@ -307,4 +316,53 @@ fn page_scroll_preserves_a_visible_overlap_during_long_review() -> io::Result<()
     assert!(screen.key(key(KeyCode::PageUp)).is_none());
     assert_eq!(screen.scroll, 0);
     Ok(())
+}
+
+#[test]
+fn operator_view_requires_an_empty_composer_and_its_own_current_visit() {
+    let mut screen = Screen::default();
+    let open = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.show(Ok(chat()));
+    screen.insert("draft");
+    screen.key(key(KeyCode::Home));
+    assert!(screen.key(open).is_none());
+    assert_eq!(screen.draft.as_str(), "raft");
+    screen.show(Ok(chat()));
+    assert!(matches!(screen.key(open), Some(Command::Assigned)));
+    screen.show(Ok(View {
+        current_visit: Some(Box::new(|| false)),
+        ..View::default()
+    }));
+    assert!(screen.view.expired());
+    assert!(screen.key(open).is_none());
+}
+
+#[test]
+fn explicit_message_choice_is_private_preview_and_never_steals_a_draft() {
+    let mut screen = Screen::default();
+    let mut view = chat();
+    view.note_choices.push(OptionRow {
+        label: "One complete message".into(),
+        command: Command::SuggestNote {
+            item: "turn".into(),
+            review: "proof".into(),
+            confirm: None,
+        },
+        confirmation: None,
+    });
+    screen.show(Ok(view));
+    let choose = || KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    screen.insert("draft");
+    assert!(screen.key(choose()).is_none());
+    assert_eq!(screen.draft.as_str(), "draft");
+    assert!(screen.view.submit_review.is_some());
+    screen.draft.clear();
+    screen.cursor = 0;
+    assert!(screen.key(choose()).is_none());
+    assert!(screen.view.submit_review.is_none());
+    assert!(
+        matches!(screen.key(key(KeyCode::Enter)),Some(Command::SuggestNote{item,review,confirm:None}) if item=="turn" && review=="proof")
+    );
+    screen.show(Err("withdrawn".into()));
+    assert!(screen.view.note_choices.is_empty());
 }

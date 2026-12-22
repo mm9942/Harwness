@@ -371,6 +371,57 @@ impl SessionPort for RemotePort {
         })
     }
 
+    #[cfg(feature = "onion-files")]
+    fn dod_wake(&self, request: harw_protocol::dod::WakeRequest)
+        -> PortFuture<'_, harw_protocol::dod::WakeReply> {
+        use crate::conn::wake::redact;
+        use harw_protocol::{channel::ClientChannel, methods::METHOD_DOD_WAKE};
+        let guarded = crate::GuardedWakeRequest::new(request);
+        Box::pin(async move {
+            if self.connection.isolated_domain != Some(ClientChannel::Dod)
+                || !self.connection.wake_negotiated()
+            {
+                return Err(harw_protocol::PortError::Denied("DoD wake not negotiated".into()));
+            }
+            let request = guarded.query();
+            request.validate().map_err(redact)?;
+            // domain_call owns the in-flight slot and retires only this
+            // visit on cancellation. It never redials or retries a write.
+            let reply: harw_protocol::dod::WakeReply = self
+                .domain_call(ClientChannel::Dod, METHOD_DOD_WAKE, request)
+                .await.map_err(redact)?;
+            reply.validate_for(request).map_err(redact)?;
+            self.connection.require_live().map_err(redact)?;
+            Ok(reply)
+        })
+    }
+
+    fn dod_overview(&self, request: harw_protocol::dod::OverviewRequest)
+        -> PortFuture<'_, harw_protocol::dod::OverviewReply> {
+        Box::pin(async move {
+            let hello = self.connection.hello_ack();
+            let has = |name: &str| hello.features.iter().any(|f| f == name);
+            if self.connection.authenticated_node().is_none()
+                || self.connection.isolated_domain != Some(harw_protocol::channel::ClientChannel::Dod)
+                || !has(features::DOD_READ_V1) || !has(features::DOD_OVERVIEW_V1)
+                || matches!(&request, harw_protocol::dod::OverviewRequest::Read { assignments_only: true, .. })
+                    && (!has(features::DOD_ASSIGNED_V1) || !has(features::DOD_INBOX_V1))
+            {
+                return Err(harw_protocol::PortError::Denied("DoD overview not negotiated".into()));
+            }
+            request.validate()?;
+            let reply: harw_protocol::dod::OverviewReply = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_OVERVIEW, &request, Effect::None).await?;
+            reply.validate_for(&request)?;
+            if reply.summary.as_ref().is_some_and(|summary| !summary.negotiated(
+                has(features::DOD_INBOX_V1), has(features::DOD_ASSIGNED_V1))) {
+                return Err(harw_protocol::PortError::Protocol("unsolicited DoD overview data".into()));
+            }
+            self.connection.require_live()?;
+            Ok(reply)
+        })
+    }
+
     fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
         -> PortFuture<'_, harw_protocol::dod::Snapshot> {
         Box::pin(async move {

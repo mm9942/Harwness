@@ -5,6 +5,7 @@ pub(crate) use access::review_access;
 mod event;
 mod ingest;
 mod model;
+pub(crate) mod remote;
 mod state;
 
 use std::{
@@ -143,6 +144,9 @@ enum Action {
         /// Permit separate review of a tool-free model check of verified work counts.
         #[arg(long)]
         allow_model: bool,
+        /// Allow this exact Owner device to review pending preference messages remotely.
+        #[arg(long, conflicts_with = "allow_model")]
+        allow_remote_review: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -300,6 +304,7 @@ impl Context<'_> {
                 budget,
                 interval_seconds,
                 allow_model,
+                allow_remote_review,
                 confirm,
             } => {
                 if !self.active()
@@ -309,11 +314,15 @@ impl Context<'_> {
                     || !(1..=MAX_BUDGET).contains(budget)
                     || !(1..=86_400).contains(interval_seconds)
                     || *allow_model && !slot.work()
+                    || *allow_remote_review && (slot.work() || *mode != Mode::Propose)
                 {
                     return Err(HostError::Revoked);
                 }
                 crate::personal_uia_cycle::require_local_writer(self.target)?;
-                self.require_policy_owner(*mode == Mode::Automatic, *allow_model)?;
+                self.require_policy_owner(
+                    *mode == Mode::Automatic || *allow_remote_review,
+                    *allow_model,
+                )?;
                 let (base, config) = installed_persona_base(self.home, self.target, self.record)?;
                 if !base.permits_learning(slot.field, *mode == Mode::Automatic) {
                     return Err(HostError::Denied(
@@ -360,6 +369,19 @@ impl Context<'_> {
                     interval_seconds: *interval_seconds,
                     allow_model: *allow_model,
                     processor,
+                    remote: if *allow_remote_review {
+                        Some(remote::approval(
+                            self.target.profile_name(),
+                            self.target.directory_identity()?,
+                            self.target.member(),
+                            self.record,
+                            current.revision,
+                            current.expires_at,
+                            (*slot, binding),
+                        )?)
+                    } else {
+                        None
+                    },
                 };
                 next.pending.retain(|row| row.event.slot != *slot);
                 next.incomplete.remove(slot);

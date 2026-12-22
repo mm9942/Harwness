@@ -231,7 +231,10 @@ pub(crate) fn held(
     (reservation.work_id == parent.job.id
         && reservation.epoch == parent.lease_epoch
         && Some(reservation.attempt.get()) == parent.job.attempts.checked_add(1)
-        && reservation.lineage.as_ref().is_some_and(|expected| Some(expected) == lineage)
+        && reservation
+            .lineage
+            .as_ref()
+            .is_some_and(|expected| Some(expected) == lineage)
         && reservation.current(lease, permit, Timestamp::now())
         && matches!(store.lock(key), Err(StoreError::Contended { .. })))
     .then_some(reservation.deadline)

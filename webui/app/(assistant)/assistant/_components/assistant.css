@@ -52,6 +52,15 @@
 .harw-assistant :is(.assistant-list, .harw-chat-turn-list) { padding: 0; list-style: none; }
 .harw-assistant .assistant-list button { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; gap: .45rem; text-align: left; margin-bottom: .7rem; }
 .harw-assistant .assistant-list small { grid-column: 1/-1; }
+.harw-assistant .context-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; }
+.harw-assistant .context-counts div { border-left: .2rem solid var(--accent); padding-inline: .7rem; }
+.harw-assistant .context-counts dt { font-size: .88rem; }
+.harw-assistant .context-counts dd { margin: .1rem 0; font-size: 1.15rem; font-weight: 600; }
+.harw-assistant .context-panel { font-variant-numeric: tabular-nums; }
+.harw-assistant .context-panel table { width: 100%; text-align: right; border-collapse: collapse; table-layout: fixed; }
+.harw-assistant .context-panel th:first-child { text-align: left; }
+.harw-assistant .context-panel caption { text-align: left; font-weight: 650; margin: .6rem 0; }
+.harw-assistant .context-panel :is(th, td) { border-bottom: 1px solid var(--harw-border); padding: .5rem .3rem; }
 .harw-assistant .assistant-presence { font-size: .88rem; }
 .harw-assistant .assistant-presence::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%; background: var(--harw-muted); margin-right: .4rem; }
 .harw-assistant .assistant-presence[data-status="available"]::before { background: var(--accent); }
@@ -115,3 +124,14 @@
   white-space: pre-wrap;
   tab-size: 4;
 }
+.harw-assistant .assistant-sources { min-width: 0; border: 1px solid var(--harw-border); border-radius: .65rem; }
+.harw-assistant .assistant-sources label:has(input) { display: flex; align-items: center; gap: .65rem; }
+.harw-assistant .assistant-sources input[type="checkbox"] { width: 1.15rem; min-height: 1.15rem; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.harw-assistant .assistant-details code { overflow-wrap: anywhere; }
+.harw-assistant .assistant-document { padding: .5rem .3rem; }
+.harw-assistant .assistant-document summary { color: var(--accent); cursor: pointer; font-weight: 550; }
+.harw-assistant .assistant-document[open] { background: var(--paper); padding: 1rem; border-radius: .65rem; }
+.harw-assistant .assistant-document .assistant-note-body { max-height: 20rem; overflow: auto; }
+.harw-assistant .harw-chat-composer small { display: block; color: var(--harw-muted); }
+.harw-assistant button.assistant-suggest { border: none; background: transparent; padding: .35rem; min-height: 2rem; color: var(--accent); font-size: .88rem; }
+.harw-assistant button.assistant-suggest:hover { text-decoration: underline; }

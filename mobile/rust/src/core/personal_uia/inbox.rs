@@ -183,7 +183,7 @@ impl MobilePersonalUiaVisit {
         }
     }
 
-    fn inbox_request(&self) -> AssistantInboxRequest {
+    pub(super) fn inbox_request(&self) -> AssistantInboxRequest {
         AssistantInboxRequest {
             instance: self.reader.expected.clone(),
             definition: self.definition.clone(),

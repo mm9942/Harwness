@@ -98,6 +98,7 @@ private class DodAlertObservation(
     private var ownerCurrent: Boolean? = null
     private var defense = DodDefenseTracker(saved?.defense)
     private var activeTicket: MobileDodTicket? = null
+    private var questionDeadline = 0L
     private var lastPolicy = -1L
 
     private suspend fun refreshPolicy() {
@@ -164,7 +165,8 @@ private class DodAlertObservation(
         if (!current()) return false
         return when (result) {
             is DodReadResult.Ready -> {
-                val update = if (result.value.feedSupported) findings.update(dodAlertFrame(result.value.snapshot))
+                val transit = android.os.SystemClock.elapsedRealtime() - requestedAt
+                val update = if (result.value.feedSupported) findings.update(dodAlertFrame(result.value.snapshot, transit))
                 else {
                     findings = DodAlertTracker()
                     notifications.cancel(scope, DodNotificationKind.High)
@@ -181,7 +183,14 @@ private class DodAlertObservation(
                 if (changed != null) {
                     notifications.post(scope, DodNotificationKind.Enforcement, DodAlertDestination.Enforcement(changed))
                 } else if (defense.active == null) notifications.cancel(scope, DodNotificationKind.Enforcement)
-                val hasMore = updateInbox(result.value.snapshot.inbox)
+                val inbox = snapshot.inbox
+                val remaining = if (inbox != null && snapshot.currentHealth(transit)) {
+                    minOf(dodSampleRemaining(maxOf(snapshot.asOfUnix, inbox.asOfUnix),
+                        minOf(snapshot.asOfUnix, inbox.asOfUnix), transit),
+                        dodHealthRemaining(snapshot.asOfUnix, snapshot.healthWrittenUnix, transit))
+                } else 0L
+                val hasMore = updateInbox(inbox, remaining = remaining,
+                    observed = snapshot.asOfUnix, transit = transit)
                 // This checkpoint records an authenticated observation, not Android delivery.
                 // A crash between posting and saving can re-observe the same page.
                 val checkpoint = DodReconnectCheckpoint(findings.checkpoint, journal.cursor, defense.checkpoint)
@@ -201,7 +210,15 @@ private class DodAlertObservation(
                 persistCheckpoint(null)
                 false
             }
-            DodReadResult.Busy -> false
+            DodReadResult.Busy -> {
+                if (android.os.SystemClock.elapsedRealtime() >= questionDeadline) {
+                    clearPendingQuestions()
+                    notifications.cancel(scope, DodNotificationKind.Question)
+                    questions.invalidateDelivery()
+                    activeTicket = null
+                }
+                false
+            }
             DodReadResult.Unavailable -> {
                 notifications.cancel(scope, DodNotificationKind.High)
                 notifications.cancel(scope, DodNotificationKind.Dispatch)
@@ -232,9 +249,16 @@ private class DodAlertObservation(
         }
     }
 
-    private fun updateInbox(inbox: MobileDodInbox?, authoritative: Boolean = true): Boolean {
+    private fun updateInbox(
+        inbox: MobileDodInbox?,
+        authoritative: Boolean = true,
+        remaining: Long = 0L,
+        observed: Long = 0L,
+        transit: Long = 0L,
+    ): Boolean {
         val update = journal.update(inbox?.journalFrame())
-        if (inbox?.sourceCurrent == true && current()) {
+        questionDeadline = android.os.SystemClock.elapsedRealtime() + remaining
+        if (inbox?.sourceCurrent == true && !inbox.questionGap && remaining > 0L && current()) {
             pendingQuestions.value = DodPendingQuestions(scope, inbox.pendingTotal)
         } else {
             clearPendingQuestions()
@@ -253,8 +277,11 @@ private class DodAlertObservation(
             notifications.cancel(scope, DodNotificationKind.Dispatch)
         }
 
-        val live = inbox?.takeIf { it.sourceCurrent && it.pendingTotal > 0u }
-        val candidates = live?.questions?.filter { it.expiresUnix > live.asOfUnix }.orEmpty()
+        val live = inbox?.takeIf { it.sourceCurrent && !it.questionGap && remaining > 0L && it.pendingTotal > 0u }
+        val candidates = live?.questions?.filter {
+            dodSampleRemaining(maxOf(observed, live.asOfUnix), minOf(observed, live.asOfUnix),
+                transit, plannedEnd = it.expiresUnix) > 0L
+        }.orEmpty()
         if (activeTicket != null && candidates.none { it.ticket == activeTicket }) {
             notifications.cancel(scope, DodNotificationKind.Question)
             questions.invalidateDelivery()
@@ -264,9 +291,15 @@ private class DodAlertObservation(
             DodQuestionFrame(it.ownerEpoch, true, it.pendingTotal, candidates.map { row -> row.ticket.revision }.toSet())
         })
         if (question.cancel) notifications.cancel(scope, DodNotificationKind.Question)
-        val ticket = candidates.maxByOrNull { it.ticket.revision }?.ticket
-        if (ticket != null && (question.post || update.questionOpened)) {
-            if (current() && notifications.post(scope, DodNotificationKind.Question, DodAlertDestination.Question(ticket))) {
+        val next = candidates.maxByOrNull { it.ticket.revision }
+        if (next != null && live != null && (question.post || update.questionOpened)) {
+            val ticket = next.ticket
+            // A stale notification must never outlive the original question,
+            // including while a later request is busy. Opening rechecks it.
+            val seconds = next.expiresUnix - maxOf(observed, live.asOfUnix)
+            val timeout = minOf(seconds, Long.MAX_VALUE / 1_000L) * 1_000L - transit
+            if (timeout > 0L && current() && notifications.post(scope, DodNotificationKind.Question,
+                    DodAlertDestination.Question(ticket), timeout = timeout)) {
                 activeTicket = ticket
             } else {
                 notifications.cancel(scope, DodNotificationKind.Question)
@@ -382,6 +415,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
         kind: DodNotificationKind,
         destination: DodAlertDestination,
         message: Int = kind.message,
+        timeout: Long = 0L,
     ): Boolean {
         if (scope != binding || policyRevision != dodAlertPolicyRevision.value ||
             policy?.allows(kind) != true || !manager.areNotificationsEnabled() || manager.blocks(kind)
@@ -395,6 +429,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
                 .setContentText(context.getString(message))
                 .setContentIntent(openIntent(scope, kind, destination))
                 .setAutoCancel(true)
+                .setTimeoutAfter(timeout)
                 .setOnlyAlertOnce(kind == DodNotificationKind.High || kind == DodNotificationKind.Coverage)
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
                 .setVisibility(NotificationCompat.VISIBILITY_SECRET)

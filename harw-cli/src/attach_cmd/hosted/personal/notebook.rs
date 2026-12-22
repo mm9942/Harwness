@@ -2,9 +2,10 @@
 //! reviewed share generation and owner-authorized visit are all independent
 //! of the foreground conversation and its processor.
 
-mod arguments;
+pub(super) mod arguments;
 mod display;
-mod review;
+pub(super) mod review;
+mod suggestion;
 
 use std::time::Instant;
 
@@ -23,6 +24,8 @@ enum Approval<'a> {
     Interactive,
     /// CLI mutations require a separate preview of the same input bytes.
     Cli(Option<&'a str>),
+    /// Exact complete conversation item and authenticated suggestion preview.
+    Suggestion(&'a str),
 }
 
 fn unpack(command: NotebookCommand) -> Result<(Action, Option<String>), String> {
@@ -104,7 +107,15 @@ impl Chat {
                 Review::verify(
                     token,
                     &context,
-                    Scope::for_action(&action),
+                    match &approval {
+                        Approval::Suggestion(binding)
+                            if matches!(action, Action::Save { expected: 0, .. }) =>
+                        {
+                            Scope::SuggestionApproval(binding)
+                        }
+                        Approval::Suggestion(_) => return Err(CHANGED.into()),
+                        _ => Scope::for_action(&action),
+                    },
                     authority.checked_at,
                     self.permission_start.ok_or(CHANGED)?,
                 )
@@ -175,6 +186,9 @@ impl Chat {
             .map_err(|_| failure)?;
         self.verify().await.map_err(|_| failure)?;
         self.require_grant(grant).map_err(|_| failure)?;
+        if Instant::now() >= deadline {
+            return Err(failure.into());
+        }
         reply.validate_for(&request).map_err(|_| failure)?;
         let review = Review::new(&reply)?;
         let expiry = review.deadline(start).map_err(|_| failure)?;

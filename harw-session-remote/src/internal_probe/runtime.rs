@@ -28,6 +28,12 @@ pub struct AttemptChannel {
 }
 
 impl AttemptChannel {
+    /// Connection lifetime is measured from the start of authentication.
+    /// The listener has a separate, slightly longer, absolute timeout.
+    pub const LIFETIME: Duration = Duration::from_secs(28);
+    /// One signed exchange must finish inside both limits.
+    pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+
     /// Connection-owned liveness for a mounted worker. A witness cannot
     /// keep the transport alive after its owner drops this channel.
     #[must_use]
@@ -77,7 +83,7 @@ impl AttemptChannel {
             () = stop.cancelled() => Err(Cancelled),
             result = timeout(budget, async {
                 let io = dialer.dial(target.locator.locator(), isolation, budget).await?;
-                let until = Instant::now() + Duration::from_secs(28);
+                let until = Instant::now() + Self::LIFETIME;
                 let mut transport = authenticate_transport(io, target, local).await?;
                 negotiate_probe(&mut transport, target, Some((HEADER, route.path()))).await?;
                 if crate::conn::verified_node_key(&transport, &target.node) != Some(target.fingerprint) {
@@ -120,7 +126,7 @@ impl AttemptChannel {
             .body(full_body(frame))
             .map_err(|_| Configuration)?;
         let remaining = std::mem::take(&mut self.remaining);
-        let deadline = self.until.min(Instant::now() + Duration::from_secs(8));
+        let deadline = self.until.min(Instant::now() + Self::EXCHANGE_TIMEOUT);
         let result = tokio::select! {
             biased;
             () = self.stop.cancelled() => Err(Cancelled),

@@ -31,17 +31,64 @@ fn connect_telegram_pairing_parses() -> TestResult {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[test]
+fn web_login_binds_one_optional_context_or_step_up_only() -> TestResult {
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(
+            [
+                "harw",
+                "uia",
+                "web-login",
+                "--host",
+                "studio",
+                "--origin",
+                "https://chat.example.org",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+    };
+    let session = "00000000-0000-4000-8000-000000000001";
+    let parsed = parse(&["--context-session", session]).map_err(ctx("creator context pairing"))?;
+    assert!(
+        matches!(parsed.command, Some(Command::Uia { action: UiaAction::WebLogin {
+        context_session: Some(id), step_up: None, ..
+    }}) if id == session)
+    );
+    assert!(parse(&[]).is_ok());
+    assert!(parse(&["--step-up", "review"]).is_ok());
+    assert!(parse(&["--context-session", session, "--step-up", "review"]).is_err());
+    assert!(parse(&["--context-session", ""]).is_err());
+    assert!(parse(&["--context-session", "../foreign"]).is_err());
+    assert!(Cli::try_parse_from(["harw", "uia", "web-login", "--host", "studio"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "harw",
+            "uia",
+            "web-login",
+            "--origin",
+            "https://chat.example.org"
+        ])
+        .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn client_identity_provision_is_an_explicit_operator_action() -> TestResult {
-    let parsed = Cli::try_parse_from(["harw","admin","onion-client-identity","provision"])
+    let parsed = Cli::try_parse_from(["harw", "admin", "onion-client-identity", "provision"])
         .map_err(ctx("client onion provision"))?;
-    assert!(matches!(parsed.command, Some(Command::Admin {
-        action: AdminAction::OnionClientIdentity {
-            agent_tools:false,
-            operation:ClientOnionIdentityOperation::Provision,
-        }
-    })));
-    assert!(Cli::try_parse_from(["harw","admin","onion-client-identity"]).is_err());
+    assert!(matches!(
+        parsed.command,
+        Some(Command::Admin {
+            action: AdminAction::OnionClientIdentity {
+                agent_tools: false,
+                operation: ClientOnionIdentityOperation::Provision,
+            }
+        })
+    ));
+    assert!(Cli::try_parse_from(["harw", "admin", "onion-client-identity"]).is_err());
     Ok(())
 }
 
@@ -3192,6 +3239,9 @@ fn sample_value(arg: &clap::Arg, path: &[String]) -> String {
             _ => {}
         }
     }
+    if path == ["uia", "chat", "outreach", "watch"] && arg.get_id() == "enabled" {
+        return "true".into();
+    }
     if path == ["uia", "memory", "spaces", "availability"] && arg.get_id() == "online" {
         return "true".into();
     }
@@ -3251,6 +3301,8 @@ fn probe_argv(node: &CommandNode) -> Vec<String> {
         argv.extend(["--expires-at", "2027-01-01T10:00:00Z"].map(str::to_owned));
     } else if node.path == ["uia", "memory", "spaces", "mount"] {
         argv.push("--profile-source".to_owned());
+    } else if node.path == ["uia", "memory", "spaces", "clients", "share"] {
+        argv.extend(["--spaces", "private"].map(str::to_owned));
     }
     append_probe_arguments(&mut argv, &node.command, &node.path, true);
     argv

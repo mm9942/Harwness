@@ -2,7 +2,7 @@
 //! interval starts before the RPC on the same connection. No client wall
 //! clock, new network visit or authority is involved.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_protocol::dod::MAX_CONTAINMENT_AGE_SECS;
 use harw_types::{dod_audit::MAX_TIMED_HOLD_AGE_SECS, dod_health::MAX_HEALTH_AGE_SECS};
@@ -11,6 +11,21 @@ use super::{DodDefenseAuditState, DodSnapshot, LiveContainment};
 use crate::dod::MAX_VIEW_AGE;
 
 impl DodSnapshot {
+    pub(in crate::dod) fn bind_observation(
+        &mut self,
+        started: Instant,
+        retirement: harw_session_remote::ConnectCancellation,
+    ) {
+        self.assignment_start = started;
+        if let Some(inbox) = &mut self.inbox {
+            for question in &mut inbox.questions {
+                question.received = started;
+                question.retirement = retirement.clone();
+            }
+        }
+        self.retirement = retirement;
+    }
+
     /// Retirement belongs to this exact authenticated visit, including
     /// snapshots retained after a client closes or switches endpoint.
     #[must_use]
@@ -88,9 +103,9 @@ impl DodSnapshot {
                 deadline > self.as_of_unix
                     && self.assignment_start.elapsed()
                         < Duration::from_secs(deadline.abs_diff(self.as_of_unix))
-                    && self.elapsed_at(stamp).is_some_and(|age| {
-                        age <= Duration::from_secs(MAX_TIMED_HOLD_AGE_SECS)
-                    })
+                    && self
+                        .elapsed_at(stamp)
+                        .is_some_and(|age| age <= Duration::from_secs(MAX_TIMED_HOLD_AGE_SECS))
             });
         if !valid_timer {
             sample.warden_hold_checked_unix = None;
@@ -103,9 +118,14 @@ impl DodSnapshot {
     /// ticket checks during answer preparation and delivery.
     #[must_use]
     pub fn current_inbox(&self) -> bool {
-        self.inbox.as_ref().is_some_and(|page| page.current)
-            && self.current_health_stale() == Some(false)
-            && self.assignment_start.elapsed() < MAX_VIEW_AGE
+        self.inbox.as_ref().is_some_and(|page| {
+            page.current
+                && page.as_of_unix > 0
+                && self.as_of_unix > 0
+                && Duration::from_secs(self.as_of_unix.abs_diff(page.as_of_unix))
+                    .saturating_add(self.assignment_start.elapsed())
+                    < MAX_VIEW_AGE
+        }) && self.current_health_stale() == Some(false)
             && !self.visit_retired()
     }
 

@@ -23,6 +23,9 @@ use std::task::{Context, Poll};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+#[path = "wake_tests.rs"]
+mod wake;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const WAIT: Duration = Duration::from_secs(10);
 const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
@@ -67,6 +70,7 @@ fn pinned(nodes: &[&LocalNode]) -> TestResult<TranscriptWrappedVerifier<PinnedPe
 #[derive(Clone)]
 struct Gate {
     calls: Arc<AtomicUsize>,
+    wake: Option<tokio::sync::mpsc::Sender<wake::Socket>>,
     deny: bool,
     locator_generation: u64,
     end_hello: Option<CloseReason>,
@@ -96,12 +100,17 @@ impl tower_service::Service<hyper::Request<Incoming>> for Gate {
             return std::future::ready(Ok(denied));
         };
         let end = self.end_hello;
+        let wake = self.wake.clone();
         let upgraded = upgrade::upgrade_server_for(
             request,
             WsLimits::default().tungstenite_config(),
             path,
             protocol,
             move |mut ws| async move {
+                if let Some(peer) = wake {
+                    let _ = peer.send(ws).await;
+                    return;
+                }
                 let Some(Ok(message)) = ws.next().await else {
                     return;
                 };
@@ -172,6 +181,7 @@ impl Fixture {
             )?,
             gate: Gate {
                 calls: Arc::new(AtomicUsize::new(0)),
+                wake: None,
                 deny,
                 locator_generation: 2,
                 end_hello,

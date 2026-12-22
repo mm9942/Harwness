@@ -55,8 +55,8 @@ use harw_operations::operation::Operation;
 use harw_project_discovery::ProjectContext;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{
-    HostPermitWiring, IdentityOverrides,
-    assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits,
+    HostPermitWiring, IdentityOverrides, InstructionSource, NamedInstruction,
+    assemble_registry_with_named_context,
     composition_tools_for_role, profile_for_role, role_names,
 };
 
@@ -1059,7 +1059,7 @@ impl RuntimeChildRegistryFactory {
     /// dann bit-identisch zum Verhalten vor dieser Ergänzung.
     ///
     /// Mit Aufruf reicht [`Self::build_registry`] beide Werte an
-    /// [`assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits`]
+    /// [`assemble_registry_with_named_context`]
     /// durch; nur ein mit [`harw_sandbox::SandboxProfile::Host`] gebauter
     /// `ShellToolProvider` hängt die Verdrahtung tatsächlich an (siehe deren
     /// Dokumentation) — `uia-shell-worker` und `host-process-worker` erreicht
@@ -1193,15 +1193,28 @@ impl RuntimeChildRegistryFactory {
     }
 
     /// Die Kontextfragmente einer Kind-Rolle: fest gebundene Skills
-    /// ([`Self::skill_fragments_for_role`]) und — wenn die Rolle den
+    /// ([`Self::named_skills_for_role`]) und — wenn die Rolle den
     /// Skill-Katalog bekommt — die einzeilige Katalog-Zeile
     /// ([`harw_registry_defaults::skill_catalog_hint`]).
-    fn skill_context_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
-        let mut fragments = self.skill_fragments_for_role(role)?;
+    fn named_context_for_role(&self, role: &str) -> Result<Vec<NamedInstruction>, AgentSpawnError> {
+        let mut fragments = self.named_skills_for_role(role)?;
         if let Some(index) = self.skill_catalog_index_for(role) {
-            fragments.push(harw_registry_defaults::skill_catalog_hint(index.len()));
+            fragments.push(NamedInstruction::new(
+                InstructionSource::SkillCatalog,
+                harw_registry_defaults::skill_catalog_hint(index.len()),
+            ));
         }
         Ok(fragments)
+    }
+
+    #[cfg(test)]
+    fn skill_context_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+        Ok(self.named_context_for_role(role)?.into_iter().map(|entry| entry.body).collect())
+    }
+
+    #[cfg(test)]
+    fn skill_fragments_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+        Ok(self.named_skills_for_role(role)?.into_iter().map(|entry| entry.body).collect())
     }
 
     /// PL-100 WP 1.5 (PL-97 §8.1): der Skill-Injektor einer Kind-Sitzung von
@@ -1220,7 +1233,7 @@ impl RuntimeChildRegistryFactory {
     ///   (Triage, `intel-scout`, `context-steward`, Matrix-Sitze) und
     ///   benutzerdefinierte Agenten über ihnen bekommen deshalb keinen: ihr
     ///   Kontext bleibt bei ihren fest gebundenen Skills (etwa `harw-dod` der
-    ///   Triage-Rollen, [`Self::skill_fragments_for_role`]), und Sensor- oder
+    ///   Triage-Rollen, [`Self::named_skills_for_role`]), und Sensor- oder
     ///   Werkzeugtext kann ihnen keinen weiteren Skill zuspielen.
     /// - Werkzeug-Filter ([`harw_core::skill_injection::ToolAvailability`]):
     ///   registriert sind die Werkzeuge, die das Kind höchstens aufrufen kann
@@ -1314,7 +1327,7 @@ impl RuntimeChildRegistryFactory {
     /// PL-100 WP 1.5: die Namen der fest gebundenen Skills von `role` — die
     /// direkt konfigurierten des Katalogs vor denen der eingebauten
     /// Definition, ohne Dubletten (dieselbe Liste, aus der
-    /// [`Self::skill_fragments_for_role`] die Instruktionsfragmente lädt).
+    /// [`Self::named_skills_for_role`] die Instruktionsfragmente lädt).
     fn fixed_skill_names(&self, role: &str) -> Vec<String> {
         let definition: &[String] = self
             .builtin_definitions
@@ -1907,7 +1920,7 @@ impl RuntimeChildRegistryFactory {
     /// Definition der Rolle Skills verlangt, aber kein Skill-Katalog
     /// hinterlegt ist ([`Self::with_skill_catalog`]): ohne Katalog lässt sich
     /// weder „aktiviert" prüfen noch der Skill laden.
-    fn skill_fragments_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+    fn named_skills_for_role(&self, role: &str) -> Result<Vec<NamedInstruction>, AgentSpawnError> {
         let definition_skills: &[String] = self
             .builtin_definitions
             .get(role)
@@ -1949,10 +1962,7 @@ impl RuntimeChildRegistryFactory {
                 "runtime.child_skill.injected"
             );
         }
-        Ok(snapshots
-            .iter()
-            .map(SkillRuntimeSnapshot::instruction_fragment)
-            .collect())
+        Ok(snapshots.iter().map(bound_skill).collect())
     }
 
     /// Liefert Provider-/Modell-Reasoning-Effort-Defaults für eine bereits
@@ -2338,37 +2348,41 @@ impl RuntimeChildRegistryFactory {
                 .builtin_definitions
                 .get(role)
                 .map(ExecutableAgentIr::role),
+            extra_context: Vec::new(),
+        };
+        let named_context = {
             // Welle 4: die direkt konfigurierten Skills der Rolle als
             // Instruktionsfragmente (leer ohne Skill-Katalog). Runde 7,
             // Teil M: rollenspezifische Regeln (Game Master) stehen davor.
-            extra_context: {
-                let mut fragments = self.skill_context_for_role(role)?;
-                if let Some(prompt) =
-                    harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
-                {
-                    fragments.insert(0, prompt.to_owned());
-                }
-                // Plan R9, Teil B: die Arbeitsanweisung eines
-                // benutzerdefinierten Agenten (aus seiner IR:
-                // `instructions_file` bzw. `system.md`, #22 Welle 1B).
-                if let Some(instructions) = self
-                    .custom_agents
-                    .get(role)
-                    .and_then(|wiring| wiring.instructions.as_deref())
-                {
-                    fragments.insert(0, format!("# Arbeitsanweisung ({role})\n{instructions}"));
-                }
-                // #22 Welle 1B: `job.goal_kind` und `spawn.workspace_hint`
-                // der IR als Auftragsrahmen des Kindes.
-                if let Some(note) = self
-                    .builtin_definitions
-                    .get(role)
-                    .and_then(|ir| spawn_metadata_note(role, ir))
-                {
-                    fragments.push(note);
-                }
-                fragments
-            },
+            let mut fragments = self.named_context_for_role(role)?;
+            if let Some(prompt) =
+                harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
+            {
+                fragments.insert(0, NamedInstruction::new(InstructionSource::BuiltinRole, prompt.to_owned()));
+            }
+            // Plan R9, Teil B: die Arbeitsanweisung eines
+            // benutzerdefinierten Agenten (aus seiner IR:
+            // `instructions_file` bzw. `system.md`, #22 Welle 1B).
+            if let Some(instructions) = self
+                .custom_agents
+                .get(role)
+                .and_then(|wiring| wiring.instructions.as_deref())
+            {
+                fragments.insert(0, NamedInstruction::new(
+                    InstructionSource::AgentInstructions,
+                    format!("# Arbeitsanweisung ({role})\n{instructions}"),
+                ));
+            }
+            // #22 Welle 1B: `job.goal_kind` und `spawn.workspace_hint`
+            // der IR als Auftragsrahmen des Kindes.
+            if let Some(note) = self
+                .builtin_definitions
+                .get(role)
+                .and_then(|ir| spawn_metadata_note(role, ir))
+            {
+                fragments.push(NamedInstruction::new(InstructionSource::SpawnContract, note));
+            }
+            fragments
         };
         // Eine Kette je Kind: `for_child` legt eine Folgezelle an
         // ([`ApprovalModeCell::follower`], seit 2026-09-24 ungedeckelt —
@@ -2409,7 +2423,7 @@ impl RuntimeChildRegistryFactory {
         // Ein reiner Schnitt: nie mehr als das Profil.
         let granted = self.granted_for(role, profile);
         let assembled =
-            assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits(
+            assemble_registry_with_named_context(
                 profile,
                 &self.project,
                 overrides,
@@ -2418,6 +2432,7 @@ impl RuntimeChildRegistryFactory {
                 None,
                 &self.sandbox_profile,
                 self.host_permit_wiring.clone(),
+                named_context,
             )
             .map_err(|error| AgentSpawnError {
                 kind: Default::default(),
@@ -3027,9 +3042,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
                 .builtin_definitions
                 .get(role)
                 .map(ExecutableAgentIr::role),
-            extra_context: self.skill_context_for_role(role)?,
             ..IdentityOverrides::default()
         };
+        let named_context = self.named_context_for_role(role)?;
         // Runde 7, Teil A6: wie in `build_registry`.
         let child_chain = self.chain.for_child_with_mandate(
             harw_extension_api::auto_mode::ChildMandate::from_spawn_input(role, input),
@@ -3061,12 +3076,16 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         };
 
         let assembled =
-            harw_registry_defaults::profile::assemble_registry_for_project_with_definition_access(
+            assemble_registry_with_named_context(
                 profile,
                 &self.project,
                 overrides,
                 child_chain.mode().clone(),
+                &profile.required_permissions(),
                 Some(access),
+                &harw_sandbox::SandboxProfile::Strict,
+                None,
+                named_context,
             )
             .map_err(|error| AgentSpawnError {
                 kind: Default::default(),
@@ -3421,6 +3440,23 @@ pub fn skill_instruction_fragments_with_index(
     index: Option<&SkillIndex>,
     skill_names: &[String],
 ) -> RuntimeResult<Vec<String>> {
+    Ok(named_skills(config, skill_roots, index, skill_names)?
+        .into_iter().map(|entry| entry.body).collect())
+}
+
+fn bound_skill(snapshot: &SkillRuntimeSnapshot) -> NamedInstruction {
+    NamedInstruction::new(
+        InstructionSource::BoundSkill(snapshot.name.clone()),
+        snapshot.instruction_fragment(),
+    )
+}
+
+fn named_skills(
+    config: &ResolvedConfig,
+    skill_roots: &[PathBuf],
+    index: Option<&SkillIndex>,
+    skill_names: &[String],
+) -> RuntimeResult<Vec<NamedInstruction>> {
     let snapshots = load_enabled_skills(
         |name| config.skills.get(name),
         skill_roots,
@@ -3430,10 +3466,7 @@ pub fn skill_instruction_fragments_with_index(
     .map_err(|detail| RuntimeError::Registry {
         detail: format!("could not load skills: {detail}"),
     })?;
-    Ok(snapshots
-        .iter()
-        .map(SkillRuntimeSnapshot::instruction_fragment)
-        .collect())
+    Ok(snapshots.iter().map(bound_skill).collect())
 }
 
 /// Die Skill-Fragmente eines benannten Agenten aus `agents/<agent>/agent.toml`
@@ -3476,6 +3509,17 @@ pub fn root_skill_fragments(
     root_ir: Option<&ExecutableAgentIr>,
     legacy_agent: Option<&str>,
 ) -> RuntimeResult<Vec<String>> {
+    Ok(root_named_skills(config, skill_roots, index, root_ir, legacy_agent)?
+        .into_iter().map(|entry| entry.body).collect())
+}
+
+pub(crate) fn root_named_skills(
+    config: &ResolvedConfig,
+    skill_roots: &[PathBuf],
+    index: &SkillIndex,
+    root_ir: Option<&ExecutableAgentIr>,
+    legacy_agent: Option<&str>,
+) -> RuntimeResult<Vec<NamedInstruction>> {
     let legacy: &[String] = legacy_agent
         .and_then(|agent| config.agents.get(agent))
         .map(|agent| agent.skills.as_slice())
@@ -3485,7 +3529,7 @@ pub fn root_skill_fragments(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    skill_instruction_fragments_with_index(config, skill_roots, Some(index), &names)
+    named_skills(config, skill_roots, Some(index), &names)
 }
 
 /// Die Fragmente **aller** aktivierten Skills der Konfiguration, nach Namen

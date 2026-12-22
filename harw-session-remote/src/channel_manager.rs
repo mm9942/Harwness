@@ -277,6 +277,35 @@ impl<T: ReusableChannel> UniqueChannelLease<T> {
     pub fn key(&self) -> &ChannelKey {
         &self.key
     }
+
+    /// The caller still owns one live static Session. Admission, locator,
+    /// purpose and manager are immutable. Only the platform network can
+    /// advance, after the manager has already retired every older socket.
+    #[cfg(feature = "onion")]
+    pub(crate) fn retain_pinned_network(
+        &mut self,
+        manager: &ChannelManager<T>,
+        channel: ClientChannel,
+        key: &ChannelKey,
+    ) -> Result<(), ConnectFailure> {
+        if !Arc::ptr_eq(&self.manager.0, &manager.0)
+            || channel.domain_route().is_none()
+            || key.family != ChannelFamily::Client(channel)
+            || key.carrier.is_some()
+            || key.optional_route.is_some()
+            || key.network_generation != manager.network_generation()
+            || key.network_generation < self.key.network_generation
+        {
+            return Err(failure(ConnectFailureKind::Cancelled));
+        }
+        let mut current = self.key.clone();
+        current.network_generation = key.network_generation;
+        if &current != key {
+            return Err(failure(ConnectFailureKind::Cancelled));
+        }
+        self.key = current;
+        Ok(())
+    }
 }
 
 impl<T: ReusableChannel> Drop for UniqueChannelLease<T> {
@@ -1013,6 +1042,32 @@ mod tests {
         // Exercise isolation between cache families without granting a route.
         key.family = ChannelFamily::Client(channel);
         Ok(key)
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn platform_handover_changes_only_the_network_of_a_pinned_domain() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let other = ChannelManager::<TestConnection>::default();
+        let first = manager.network_generation();
+        let next = first.checked_add(1).ok_or("network generation overflow")?;
+        let channel = ClientChannel::SessionQuery;
+        let old = key(channel, first)?;
+        let new = key(channel, next)?;
+        let mut lease = manager.lease_unique(old.clone());
+        assert!(lease.retain_pinned_network(&manager, channel, &new).is_err());
+        manager.advance_network(next)?;
+        other.advance_network(next)?;
+        assert!(lease.retain_pinned_network(&other, channel, &new).is_err());
+        let mut foreign = new.clone();
+        foreign.peer_key = [3; 32];
+        assert!(lease.retain_pinned_network(&manager, channel, &foreign).is_err());
+        assert!(lease.retain_pinned_network(&manager, ClientChannel::Attachments, &new).is_err());
+        assert!(lease.retain_pinned_network(&manager, channel, &old).is_err());
+        assert_eq!(lease.key(), &old);
+        lease.retain_pinned_network(&manager, channel, &new)?;
+        assert_eq!(lease.key(), &new);
+        Ok(())
     }
 
     #[tokio::test]

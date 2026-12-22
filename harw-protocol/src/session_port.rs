@@ -199,6 +199,29 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_DOD_SNAPSHOT)
     }
 
+    /// Resolve a live owner binding or query an exact, ticket-free DoD summary.
+    fn dod_overview(&self, _request: crate::dod::OverviewRequest) -> PortFuture<'_, crate::dod::OverviewReply> {
+        unsupported(crate::methods::METHOD_DOD_OVERVIEW)
+    }
+
+    /// Host-only delivery guard for this private projection. Never an RPC.
+    fn while_dod_overview_current(&self, _write: &mut dyn FnMut() -> Result<(), PortError>)
+        -> Result<(), PortError> {
+        Err(PortError::Revoked)
+    }
+
+    /// Manage only the current authenticated device's wake registration.
+    fn dod_wake(&self, _request: crate::dod::WakeRequest) -> PortFuture<'_, crate::dod::WakeReply> {
+        unsupported(crate::methods::METHOD_DOD_WAKE)
+    }
+
+    /// Check the live enrollment and grant around each wake response write poll.
+    /// Hosts must opt in explicitly. Never exposed as an RPC.
+    fn while_dod_wake_current(&self, _write: &mut dyn FnMut() -> Result<(), PortError>)
+        -> Result<(), PortError> {
+        Err(PortError::Revoked)
+    }
+
     /// Independently granted triage-routing answer, not a tool/defense approval.
     fn dod_answer(&self, _request: crate::dod::AnswerRequest) -> PortFuture<'_, crate::dod::AnswerReceipt> {
         unsupported(crate::methods::METHOD_DOD_ASK_ANSWER)

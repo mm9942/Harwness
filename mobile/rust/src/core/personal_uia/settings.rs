@@ -207,6 +207,52 @@ impl MobilePersonalUiaVisit {
 
 // Keep cancellation, coordinator checks and the lost-ack rule identical
 // across separately typed visits. No negotiated feature implies another.
+/// A short-lived review can expire while an isolated carrier is dialing.
+/// Recheck its local monotonic budget immediately before dispatch.
+#[cfg(feature = "onion")]
+pub(super) struct ReviewedOperation {
+    writing: bool,
+    until: Option<std::time::Instant>,
+    visible: Option<Weak<super::history::VisibleNotes>>,
+}
+
+#[cfg(feature = "onion")]
+impl ReviewedOperation {
+    pub(super) fn note(
+        writing: bool,
+        until: Option<std::time::Instant>,
+        page: Weak<super::history::VisibleNotes>,
+    ) -> Self {
+        Self {
+            writing,
+            until,
+            visible: Some(page),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<bool> for ReviewedOperation {
+    fn from(writing: bool) -> Self {
+        Self {
+            writing,
+            until: None,
+            visible: None,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<(bool, Option<std::time::Instant>)> for ReviewedOperation {
+    fn from((writing, until): (bool, Option<std::time::Instant>)) -> Self {
+        Self {
+            writing,
+            until,
+            visible: None,
+        }
+    }
+}
+
 #[cfg(feature = "onion")]
 macro_rules! reviewed_exchange {
     ($name:ident, $request:ty, $response:ty, $dial:ident, $method:ident) => {
@@ -214,10 +260,10 @@ macro_rules! reviewed_exchange {
             pub(super) async fn $name(
                 &self,
                 request: $request,
-                writing: bool,
+                operation: impl Into<ReviewedOperation>,
             ) -> Result<$response, Status> {
                 self.reader
-                    .$name(request, writing, PersonalUiaLane::Activity)
+                    .$name(request, operation, PersonalUiaLane::Activity)
                     .await
             }
         }
@@ -226,9 +272,14 @@ macro_rules! reviewed_exchange {
             pub(super) async fn $name(
                 self: &Arc<Self>,
                 request: $request,
-                writing: bool,
+                operation: impl Into<ReviewedOperation>,
                 lane: PersonalUiaLane,
             ) -> Result<$response, Status> {
+                let ReviewedOperation {
+                    writing,
+                    until,
+                    visible,
+                } = operation.into();
                 let epoch = request.instance.coordinator.epoch.get();
                 // An optional background check has a shorter deadline and
                 // cannot occupy either foreground operation lane.
@@ -270,6 +321,10 @@ macro_rules! reviewed_exchange {
                             if !reader.current()
                                 || reader.link.backend.host_epoch() != epoch
                                 || connection.coordinator_epoch() != epoch
+                                || visible
+                                    .as_ref()
+                                    .is_some_and(|page| page.strong_count() == 0)
+                                || until.is_some_and(|time| std::time::Instant::now() >= time)
                             {
                                 return Ok(Err(Status::RefreshRequired));
                             }
@@ -313,6 +368,46 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantInboxReply,
     connect_assistant_inbox,
     inbox
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_learning,
+    harw_protocol::uia::AssistantLearningRequest,
+    harw_protocol::uia::AssistantLearningReply,
+    connect_assistant_learning,
+    learning
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_scheduling,
+    harw_protocol::uia::AssistantSchedulingRequest,
+    harw_protocol::uia::AssistantSchedulingReply,
+    connect_assistant_scheduling,
+    scheduling
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_outreach,
+    harw_protocol::uia::AssistantOutreachRequest,
+    harw_protocol::uia::AssistantOutreachReply,
+    connect_assistant_outreach,
+    outreach
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_planning,
+    harw_protocol::uia::AssistantPlanningRequest,
+    harw_protocol::uia::AssistantPlanningReply,
+    connect_assistant_planning,
+    planning
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_memory,
+    harw_protocol::uia::AssistantMemoryRequest,
+    harw_protocol::uia::AssistantMemoryReply,
+    connect_assistant_memory,
+    memory
 );
 #[cfg(feature = "onion")]
 reviewed_exchange!(

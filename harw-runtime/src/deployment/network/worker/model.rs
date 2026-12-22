@@ -281,7 +281,9 @@ impl ModelProvider for Provider {
                     .as_ref()
                     .is_some_and(|id| id != &self.model)
                 || request.identity.as_ref().is_none_or(|id| {
-                    id.session != self.session.as_str() || id.agent != self.session.as_str()
+                    id.session != self.session.as_str()
+                        || id.agent != self.session.as_str()
+                        || id.role != "worker"
                 })
             {
                 return Err(rejected());
@@ -292,7 +294,7 @@ impl ModelProvider for Provider {
                 .model
                 .reserve(&mut request, lease.task, self.limit)
                 .ok_or_else(rejected)?;
-            lease.confirm_dispatch().await.ok_or_else(rejected)?;
+            lease.confirm_effect().await.ok_or_else(rejected)?;
             let response = tokio::select! {
                 biased;
                 () = lease.stop.cancelled() => return Err(rejected()),

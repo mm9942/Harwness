@@ -22,7 +22,7 @@
     <string name="dod_status_questions">Preguntas al operador · %1$s · En cola · %2$s</string>
     <string name="dod_status_installed">Instalación detectada</string>
     <string name="dod_status_not_installed">No se detectó ninguna instalación</string>
-    <string name="dod_status_warden">Warden · %1$s</string>
+    <string name="dod_status_warden">Activación de Warden · %1$s. Verifica los efectos de la política para cada objetivo.</string>
     <string name="dod_status_health_export">Exportación de estado · %1$s</string>
     <string name="dod_status_findings_export">Exportación de hallazgos · %1$s</string>
     <string name="dod_status_ipc_unknown">Contadores IPC de las sondas desconocidos</string>

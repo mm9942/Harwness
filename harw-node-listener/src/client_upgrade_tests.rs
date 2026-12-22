@@ -5,8 +5,8 @@ use http::{HeaderValue, Version, header::SEC_WEBSOCKET_PROTOCOL};
 #[test]
 fn isolated_upgrade_admits_one_exact_version_without_query_or_alias()
 -> Result<(), Box<dyn std::error::Error>> {
-    for channel in CLIENT_DOMAINS {
-        let (path, protocol) = channel.domain_route().ok_or("not a domain")?;
+    for channel in CLIENT_DOMAINS.into_iter().chain([ClientChannel::Dod]) {
+        let (path, protocol) = channel.session_wire_route().ok_or("missing route")?;
         let make = || upgrade::client_request_for("localhost", path, protocol).map(|pair| pair.0);
         let mut candidate = make()?;
         assert!(exact_client_upgrade(&candidate, protocol));

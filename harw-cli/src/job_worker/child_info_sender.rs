@@ -367,6 +367,7 @@ fn private_directory(path: &Path) -> Option<(u64, u64)> {
 }
 
 struct Policy {
+    endpoint_approval: Option<harw_session_remote::endpoint_credentials::EndpointApprovalPin>,
     grant: Grant,
     pins: [Pin; 7],
     work_id: WorkId,
@@ -386,6 +387,9 @@ impl Policy {
     }
 
     fn custody_current(&self) -> bool {
+        if self.endpoint_approval.as_ref().is_some_and(|pin| !pin.current()) {
+            return false;
+        }
         !self.withdrawn.load(Ordering::Acquire)
             && !*self.cancellation.borrow()
             && self.cancellation.has_changed().is_ok()
@@ -757,20 +761,25 @@ impl Sender {
         let now = unix_ms()?;
         let context = grant.context().commitment().ok()?;
         let route = grant.route.target(&grant, route_key.to_vec())?;
-        let channels = match &grant.channels {
+        let (channels, endpoint_approval) = match &grant.channels {
             None => {
                 if grant.outbox.as_os_str().is_empty() || grant.checkpoint_floor.as_os_str().is_empty() {
                     return None;
                 }
-                credentials.resolve(&grant, now)?;
-                None
+                use harw_session_remote::endpoint_credentials::{ChildInfoJournal, EndpointApproval};
+                let (sender, recipient) = credentials.resolve(&grant, now)?;
+                let pair = EndpointApproval::from_verified(
+                    &grant.context(), &sender, &recipient, &grant.outbox, &grant.checkpoint_floor, now,
+                ).ok()?;
+                let pin = ChildInfoJournal::Sender.pin_endpoints(path, &pair).ok()?;
+                (None, Some(pin))
             }
             Some(path) => {
                 if !matches!(route, Route::Direct(_)) || !matches!(grant.recipient.role, Role::Owner) {
                     return None;
                 }
                 credentials.resolve_for(&grant, now, EndpointUse::Direct)?;
-                Some(channels::Outbound::load(path, &grant, context, jobs.root())?)
+                (Some(channels::Outbound::load(path, &grant, context, jobs.root())?), None)
             }
         };
         let hub = crate::secret_store::authhub_client(&grant.infrastructure).ok()?;
@@ -799,6 +808,7 @@ impl Sender {
             private_directory(directory)?;
         }
         let policy = Arc::new(Policy {
+            endpoint_approval,
             pins: [
                 config_pin,
                 transport_pin,

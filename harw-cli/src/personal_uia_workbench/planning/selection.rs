@@ -1,0 +1,390 @@
+//! Resolve the project locally. A client cannot supply a path or store id.
+//! We retain file descriptors while the stores are in use. The workspace,
+//! store directories, project trust and effective policy are checked again
+//! at delivery and before the durable mutation.
+
+use std::{
+    fs::File,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+};
+
+use harw_fsutil::{OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow};
+use harw_plan::{FileGoalStore, FilePlanStore, Goal, Plan, PlanMeta, PlanToolConfig};
+use harw_session_host::HostError;
+use harw_types::{ContentDigest, TenantId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Owner, denied, digest, view};
+use crate::personal_uia_capabilities::workspace_fingerprint;
+
+fn invalid() -> HostError {
+    denied("Keine passende aktuelle Ziel- oder Planrevision im freigegebenen Projekt.")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::personal_uia_workbench) struct Selection {
+    workspace: PathBuf,
+    context: ContentDigest,
+    goal: Option<ContentDigest>,
+    plan: Option<ContentDigest>,
+    #[serde(default)]
+    catalog: Option<ContentDigest>,
+}
+
+struct Root {
+    directory: File,
+    path: PathBuf,
+}
+
+impl Root {
+    fn open(anchor: &File, workspace: &Path, path: PathBuf) -> Result<Self, HostError> {
+        let subpath = path.strip_prefix(workspace).map_err(|_| invalid())?;
+        let directory =
+            open_beneath(anchor.as_fd(), subpath, OpenMode::read_only()).map_err(|_| invalid())?;
+        ensure_owned_directory(&directory).map_err(|_| invalid())?;
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd as _;
+            PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        };
+        let mut budget = 16_384;
+        physical_tree(&path, 2, &mut budget)?;
+        Ok(Self { directory, path })
+    }
+
+    fn identity(&self) -> Result<(u64, u64), HostError> {
+        let meta = self.directory.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+}
+
+// Neither the lock nor a WAL or a staged snapshot may be redirected out
+// of the approved directory through hard links, symlinks or special files.
+fn physical_tree(path: &Path, depth: u8, budget: &mut usize) -> Result<(), HostError> {
+    for entry in path.read_dir().map_err(|_| invalid())? {
+        *budget = budget.checked_sub(1).ok_or_else(invalid)?;
+        let entry = entry.map_err(|_| invalid())?;
+        let metadata = entry.metadata().map_err(|_| invalid())?;
+        if metadata.is_dir() && depth > 0 {
+            let child = File::from(open_dir_nofollow(&entry.path()).map_err(|_| invalid())?);
+            ensure_owned_directory(&child).map_err(|_| invalid())?;
+            physical_tree(&entry.path(), depth - 1, budget)?;
+        } else if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o022 != 0 {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+struct Roots {
+    context: ContentDigest,
+    config: PlanToolConfig,
+    goal: Option<Root>,
+    plan: Option<Root>,
+}
+
+impl Roots {
+    fn open(
+        home: &Path,
+        profile: &str,
+        workspace: &Path,
+        goal: bool,
+        plan: bool,
+    ) -> Result<Self, HostError> {
+        let project =
+            harw_home::project::discover_project(workspace, &[]).map_err(|_| invalid())?;
+        if project.root != workspace
+            || (!goal && !plan)
+            || harw_home::active_profile_name(home) != profile
+        {
+            return Err(invalid());
+        }
+        let fingerprint = workspace_fingerprint(home, workspace).map_err(|_| invalid())?;
+        let anchor = File::from(open_dir_nofollow(workspace).map_err(|_| invalid())?);
+        let layers = harw_home::paths::config_layers_report_at_profile(home, profile, workspace)
+            .map_err(|_| invalid())?;
+        if layers.untrusted_repo.is_some() {
+            return Err(invalid());
+        }
+        let configured = harw_config::discover_config(&layers.layers).map_err(|_| invalid())?;
+        let config = crate::plan_tool_config_from_section(&configured.harness.tools.plan)
+            .map_err(|_| invalid())?;
+        if !config.enabled || !config.persist {
+            return Err(invalid());
+        }
+        let project_home = harw_home::project::ProjectHome::at(&project);
+        let goal = goal
+            .then(|| {
+                Root::open(
+                    &anchor,
+                    workspace,
+                    project_home.goals_dir().join(crate::DEFAULT_GOAL_SPACE),
+                )
+            })
+            .transpose()?;
+        let plan = plan
+            .then(|| {
+                Root::open(
+                    &anchor,
+                    workspace,
+                    project_home.plans_dir().join(crate::DEFAULT_PLAN_SPACE),
+                )
+            })
+            .transpose()?;
+        let context = digest(&(
+            "harw.personal-uia.project-sources/v1",
+            profile,
+            fingerprint,
+            &config,
+            goal.as_ref().map(Root::identity).transpose()?,
+            plan.as_ref().map(Root::identity).transpose()?,
+        ))?;
+        Ok(Self {
+            context,
+            config,
+            goal,
+            plan,
+        })
+    }
+
+    fn stores(self) -> Result<Stores, HostError> {
+        let goals = self
+            .goal
+            .as_ref()
+            .map(|root| FileGoalStore::open_existing(&root.path))
+            .transpose()
+            .map_err(|_| invalid())?;
+        let plans = self
+            .plan
+            .as_ref()
+            .map(|root| FilePlanStore::open_existing(&root.path, self.config.clone()))
+            .transpose()
+            .map_err(|_| invalid())?;
+        Ok(Stores {
+            goals,
+            plans,
+            roots: self,
+        })
+    }
+}
+
+pub(super) struct Stores {
+    pub(super) goals: Option<FileGoalStore>,
+    pub(super) plans: Option<FilePlanStore>,
+    roots: Roots,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Records<'a> {
+    pub(super) goal: Option<&'a Goal>,
+    pub(super) plan: Option<(&'a Plan, PlanMeta)>,
+}
+
+impl Stores {
+    // Approval and activation changes replace the catalog without advancing
+    // the plan revision. A switch back to the old values must not resurrect
+    // a proposal prepared under the earlier catalog.
+    fn catalog_generation(&self) -> Result<Option<ContentDigest>, HostError> {
+        let Some(plan) = &self.roots.plan else {
+            return Ok(None);
+        };
+        let file = open_beneath(
+            plan.directory.as_fd(),
+            Path::new(harw_plan::catalog::PLAN_INDEX_FILE),
+            OpenMode::read_only(),
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
+            return Err(invalid());
+        }
+        digest(&(
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.len(),
+        ))
+        .map(Some)
+    }
+
+    pub(super) fn with_goal<T>(&self, f: impl FnOnce(Option<&Goal>) -> T) -> Result<T, HostError> {
+        match &self.goals {
+            Some(store) => store
+                .with_current_snapshot(|goal| f(Some(goal)))
+                .map_err(|_| invalid()),
+            None => Ok(f(None)),
+        }
+    }
+
+    pub(super) fn with_plan<T>(
+        &self,
+        f: impl FnOnce(Option<(&Plan, PlanMeta)>) -> T,
+    ) -> Result<T, HostError> {
+        match &self.plans {
+            Some(store) => store
+                .with_current_snapshot(|plan, meta| f(Some((plan, meta))))
+                .map_err(|_| invalid()),
+            None => Ok(f(None)),
+        }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(Records<'_>) -> T) -> Result<T, HostError> {
+        self.with_goal(|goal| self.with_plan(|plan| f(Records { goal, plan })))?
+    }
+}
+
+fn goal_pin(goal: Option<&Goal>, tenant: &TenantId) -> Result<Option<ContentDigest>, HostError> {
+    goal.map(|row| {
+        if row.tenant.as_ref() != Some(tenant) || row.revision == 0 {
+            return Err(invalid());
+        }
+        digest(row)
+    })
+    .transpose()
+}
+
+fn plan_pin(
+    plan: Option<(&Plan, PlanMeta)>,
+    tenant: &TenantId,
+) -> Result<Option<ContentDigest>, HostError> {
+    plan.map(|(row, meta)| {
+        if row.tenant.as_ref() != Some(tenant)
+            || meta.archived
+            || row.revision.value() == 0
+            || row.nodes.len() > usize::from(u16::MAX)
+        {
+            return Err(invalid());
+        }
+        digest(&(row, meta))
+    })
+    .transpose()
+}
+
+impl Selection {
+    pub(super) fn capture(
+        owner: &Owner<'_>,
+        cwd: &Path,
+        goal: bool,
+        plan: bool,
+    ) -> Result<Self, HostError> {
+        let workspace = harw_home::project::discover_project(cwd, &[])
+            .map_err(|_| invalid())?
+            .root;
+        let roots = Roots::open(
+            owner.home,
+            owner.target.profile_name(),
+            &workspace,
+            goal,
+            plan,
+        )?;
+        let tenant = &owner.record.instance.scope.tenant;
+        let context = roots.context;
+        let stores = roots.stores()?;
+        stores.read(|records| {
+            Ok(Self {
+                workspace,
+                context,
+                goal: goal_pin(records.goal, tenant)?,
+                plan: plan_pin(records.plan, tenant)?,
+                catalog: stores.catalog_generation()?,
+            })
+        })?
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.workspace.is_absolute() && (self.goal.is_some() || self.plan.is_some())
+    }
+
+    pub(super) fn context_current(&self, home: &Path, profile: &str) -> bool {
+        Roots::open(
+            home,
+            profile,
+            &self.workspace,
+            self.goal.is_some(),
+            self.plan.is_some(),
+        )
+        .is_ok_and(|roots| roots.context == self.context)
+    }
+
+    pub(super) fn stores(&self, home: &Path, profile: &str) -> Result<Stores, HostError> {
+        let roots = Roots::open(
+            home,
+            profile,
+            &self.workspace,
+            self.goal.is_some(),
+            self.plan.is_some(),
+        )?;
+        if roots.context != self.context {
+            return Err(invalid());
+        }
+        roots.stores()
+    }
+
+    pub(super) fn catalog_current(&self, stores: &Stores) -> bool {
+        stores
+            .catalog_generation()
+            .is_ok_and(|value| value == self.catalog)
+    }
+
+    pub(super) fn matches(&self, stores: &Stores, records: Records<'_>, tenant: &TenantId) -> bool {
+        self.catalog_current(stores)
+            && goal_pin(records.goal, tenant).is_ok_and(|pin| pin == self.goal)
+            && plan_pin(records.plan, tenant).is_ok_and(|pin| pin == self.plan)
+    }
+
+    pub(super) fn inspect<T>(
+        &self,
+        stores: &Stores,
+        tenant: &TenantId,
+        inspect: impl FnOnce(Records<'_>) -> T,
+    ) -> Result<T, HostError> {
+        stores.read(|records| {
+            if !self.matches(stores, records, tenant) {
+                return Err(invalid());
+            }
+            Ok(inspect(records))
+        })?
+    }
+
+    pub(in crate::personal_uia_workbench) fn while_current<T>(
+        &self,
+        home: &Path,
+        profile: &str,
+        tenant: &TenantId,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, HostError> {
+        let stores = self.stores(home, profile)?;
+        self.inspect(&stores, tenant, |_| {
+            if !self.context_current(home, profile) {
+                return Err(invalid());
+            }
+            Ok(operation())
+        })?
+    }
+
+    pub(super) fn live(&self, home: &Path, profile: &str, tenant: &TenantId) -> bool {
+        self.while_current(home, profile, tenant, || ()).is_ok()
+    }
+
+    pub(super) fn preview(&self, owner: &Owner<'_>) -> Result<Value, HostError> {
+        let stores = self.stores(owner.home, owner.target.profile_name())?;
+        self.inspect(&stores,&owner.record.instance.scope.tenant,|records| {
+            json!({
+                "workspace":self.workspace,
+                "goal":records.goal.map(|goal|json!({
+                    "revision":goal.revision,"status":goal.status,"statement":view::display(&goal.statement).0
+                })),
+                "plan":records.plan.map(|(plan,meta)|json!({
+                    "revision":plan.revision.value(),"approval":meta.approval,"statement":view::display(&plan.goal_statement).0,
+                    "tasks":plan.nodes.iter().map(|task|json!({
+                        "objective":view::display(&task.objective).0,"status":task.status,
+                        "assigned":task.assignment.is_some(),
+                    })).collect::<Vec<_>>(),
+                })),
+            })
+        })
+    }
+}

@@ -19,6 +19,29 @@ const receipt = { status: "saved", id: row.id, revision: "9007199254740994", cur
   deleted: false, replay: false };
 
 describe("Exact notebook projections", () => {
+  it("accepts only a visible, unchanged turn and a dedicated create-only confirmation", () => {
+    const original = { id: "turn2", text: "Visible", role: "assistant" as const, opening: false, truncated: false, more: null };
+    const history = { head: observed, messages: [original], older: null };
+    const request = { op: "suggest", head: observed, turn: original.id } as const;
+    const id = "turn-" + "0".repeat(64);
+    const suggestion = { ...access, status: "suggestion", turn: original.id, id, text: original.text, review: handle };
+    const prepared = readNotebook(suggestion, request, undefined, history);
+    for (const altered of [{ ...suggestion, id: "other" }, { ...suggestion, text: "Other" },
+      { ...suggestion, writable: false }, { ...suggestion, turn: "b" }]) {
+      expect(() => readNotebook(altered, request, undefined, history)).toThrow();
+    }
+    expect(() => readNotebook(suggestion, request, undefined, { ...history, head: opened })).toThrow();
+    expect(() => readNotebook(suggestion, request, undefined, {
+      ...history, messages: [{ ...original, truncated: true }],
+    })).toThrow();
+    const confirm = { op: "confirm_suggestion", review: handle } as const;
+    const saved = { ...receipt, id, revision: "1", current: "1" };
+    expect(readNotebook(saved, confirm, prepared)).toEqual(saved);
+    expect(() => readNotebook({ ...saved, revision: "2", current: "2" }, confirm, prepared)).toThrow();
+    expect(() => readNotebook(saved, save, prepared)).toThrow();
+    expect(() => readNotebook({ ...access, status: "renewed" }, { op: "renew" }, prepared)).toThrow();
+  });
+
   it("keeps revisions lossless and requires an unchanged note before confirming a save", () => {
     const read = readNotebook(page, list);
     const selection = readNotebook(note, get, read);

@@ -425,6 +425,31 @@ async fn provider_status_rejects_a_consent_profile_with_a_different_pin() -> Tes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_and_project_actions_cannot_cross_a_reconnect_to_the_same_server() -> TestResult {
+    let fixture = HostFixture::start().await?;
+    let core = &fixture.core;
+    core.connect(fixture.profile.clone())?;
+    let original = core.status().overview_link.ok_or("first link")?;
+    core.disconnect();
+    assert!(core.status().overview_link.is_none());
+    core.connect(fixture.profile.clone())?;
+    let active = core.status().overview_link.ok_or("second link")?;
+    assert_ne!(original, active);
+    assert!(matches!(
+        core.overview_agents_on_link(Some(original.clone())),
+        Err(MobileError::Disconnected)
+    ));
+    assert!(matches!(
+        core.create_session_on_link(None, Some(original)),
+        Err(MobileError::Disconnected)
+    ));
+    assert!(core.list_sessions()?.is_empty());
+    let created = core.create_session_on_link(None, Some(active))?;
+    assert_eq!(core.list_sessions()?.first().map(|row| &row.session_id), Some(&created.session_id));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_sessions_resume_with_no_duplicate_submit_and_stale_cas() -> TestResult {
     let fixture = HostFixture::start().await?;
     let core = &fixture.core;
@@ -1544,7 +1569,7 @@ pub(super) async fn check_chat_files_roundtrip(
     core.open_session(other.clone())?;
     let other_head = await_chat_file_view(core, &other, "second attached", |v| v.can_submit).await?.head.ok_or("second head")?;
     let other_scope = core.chat_file_scope(profile.clone(), other)?;
-    assert!(core.submit_chat_files(other_scope, String::new(), other_head, "cross-session".into(),
+    assert!(core.submit_chat_files(other_scope.clone(), String::new(), other_head, "cross-session".into(),
         vec![], vec![attachment.clone()], None).is_err());
     let receipt = core.submit_chat_files(
         scope.clone(), String::new(), head, "file-only".into(),
@@ -1566,6 +1591,19 @@ pub(super) async fn check_chat_files_roundtrip(
     assert_eq!(first.sha256, hex::encode(digest(&SHA256, &bytes)));
     assert!(core.save_chat_file(scope, row.id.clone(), 0, first.clone(), path("stale")).is_err());
     let reopened = core.chat_file_scope(profile, id.clone())?;
+    let mut oversized = first.clone();
+    oversized.size_bytes = harw_protocol::session_wire::MAX_SESSION_FILE_BYTES + 1;
+    let mut replaced = first.clone();
+    replaced.file_id = row.files[2].file_id.clone();
+    for (name, attempt, index, file) in [
+        ("other-session", other_scope, 0, first.clone()),
+        ("other-ordinal", reopened.clone(), 1, first.clone()),
+        ("other-upload", reopened.clone(), 0, replaced),
+        ("oversized", reopened.clone(), 0, oversized),
+    ] {
+        assert!(core.save_chat_file(attempt, row.id.clone(), index, file, path(name)).is_err());
+        assert!(!dir.join(name).exists());
+    }
     let mut wrong = first.clone();
     wrong.sha256 = "0".repeat(64);
     assert!(core.save_chat_file(reopened.clone(), row.id.clone(), 0, wrong, path("wrong")).is_err());

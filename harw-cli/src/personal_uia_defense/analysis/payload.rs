@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{Evidence, PARSER, Result, digest, failure};
 
 pub(super) const MAX_OUTPUT: usize = 1024;
+pub(super) const WALL_SECONDS: i64 = 10;
 const FILTER: &str = r#"
 if .schema != 1 then error("schema") else
 {
@@ -22,12 +23,12 @@ if .schema != 1 then error("schema") else
      elif .requested != .frozen then "transition_or_conflict"
      elif .frozen then "frozen" else "not_frozen" end),
   network_rules:
-    (if .ingress == null or .egress == null then "unknown"
+    (if .ingress == null and .egress == null then "unknown"
      elif .ingress != .egress then "partial"
      elif .ingress then "both_observed" else "absent_at_readback" end),
   review:
     (if .unresolved then "original_receipt"
-     elif .gap or .marker == null or .frozen == null then "missing_evidence"
+     elif .gap or .marker == null or .requested == null or .frozen == null then "missing_evidence"
      elif .marker != .frozen or .requested != .frozen then "control_conflict"
      elif .severe then "urgent_human_review" else "baseline_comparison" end)
 } end"#;
@@ -94,12 +95,16 @@ impl Input {
         let network_rules = match (self.ingress, self.egress) {
             (Some(true), Some(true)) => Rules::BothObserved,
             (Some(false), Some(false)) => Rules::AbsentAtReadback,
-            (Some(_), Some(_)) => Rules::Partial,
-            _ => Rules::Unknown,
+            (None, None) => Rules::Unknown,
+            _ => Rules::Partial,
         };
         let review = if self.unresolved {
             Review::OriginalReceipt
-        } else if self.gap || self.marker.is_none() || self.frozen.is_none() {
+        } else if self.gap
+            || self.marker.is_none()
+            || self.requested.is_none()
+            || self.frozen.is_none()
+        {
             Review::MissingEvidence
         } else if self.marker != self.frozen || self.requested != self.frozen {
             Review::ControlConflict
@@ -186,7 +191,7 @@ pub(super) fn spec(scope: ContentDigest) -> Result<JobSpecEnvelope> {
         memory_max: Some(128 << 20),
         pids_max: Some(16),
         cpu_max: Some(CpuBandwidth::cpus(1)),
-        wall_timeout: Some(jiff::SignedDuration::from_secs(10)),
+        wall_timeout: Some(jiff::SignedDuration::from_secs(WALL_SECONDS)),
         cpu_time_max: Some(4),
         file_size_max: Some(1 << 20),
         open_files_max: Some(64),
@@ -260,6 +265,36 @@ mod tests {
                 .all(|arg| !arg.contains(&input.source.to_string()))
         );
         Ok(())
+    }
+
+    #[test]
+    fn incomplete_readback_cannot_claim_a_conflict_or_complete_network_rules() {
+        let mut input = Input {
+            schema: 1,
+            source: ContentDigest::of(b"partial"),
+            severe: false,
+            gap: false,
+            unresolved: false,
+            requested: None,
+            frozen: Some(false),
+            marker: Some(false),
+            ingress: None,
+            egress: None,
+        };
+        let mut report = json!({
+            "source": input.source, "execution": "unknown",
+            "network_rules": "unknown", "review": "missing_evidence"
+        });
+        assert!(input.decode(report.to_string().as_bytes()).is_some());
+        for value in [true, false] {
+            for (ingress, egress) in [(Some(value), None), (None, Some(value))] {
+                (input.ingress, input.egress) = (ingress, egress);
+                report["network_rules"] = json!("partial");
+                assert!(input.decode(report.to_string().as_bytes()).is_some());
+                report["network_rules"] = json!("absent_at_readback");
+                assert!(input.decode(report.to_string().as_bytes()).is_none());
+            }
+        }
     }
 
     #[test]

@@ -272,6 +272,8 @@ pub fn base_syscalls() -> Vec<AllowedSyscall> {
         // (`rustix::fs::Dir`) und den Eigentümer mit dem effektiven Nutzer
         // vergleichen. Landlock begrenzt Anlegen und Entfernen auf das
         // Indexverzeichnis.
+        // Zusätzlich LOCK_SH | LOCK_NB auf das private StateDirectory
+        // während Startabgleich, Durchsetzung und Timerdurchlauf.
         AllowedSyscall::any("flock", libc::SYS_flock),
         AllowedSyscall::one_of("unlinkat", libc::SYS_unlinkat, 2, &UNLINKAT_FILES_ONLY),
         AllowedSyscall::any("getdents64", libc::SYS_getdents64),

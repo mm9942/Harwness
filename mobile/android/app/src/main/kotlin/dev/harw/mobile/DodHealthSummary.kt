@@ -2,6 +2,20 @@ package dev.harw.mobile
 
 import uniffi.harw_mobile_ffi.MobileDodJournal
 import uniffi.harw_mobile_ffi.MobileDodSensor
+import uniffi.harw_mobile_ffi.MobileDodSnapshot
+
+/** Match the producer's two-minute publication window. Transit and time
+ * spent showing an older page both consume this budget. */
+internal fun dodHealthRemaining(asOf: Long, written: Long?, elapsedMillis: Long): Long {
+    if (written == null || written !in 1L..asOf || elapsedMillis < 0L) return 0L
+    val age = asOf - written
+    if (age > 120L) return 0L
+    return ((120L - age) * 1_000L + 1L - elapsedMillis).coerceAtLeast(0L)
+}
+
+internal fun MobileDodSnapshot.currentHealth(elapsedMillis: Long): Boolean =
+    source == "system" && installed && health == "readable" && healthStale == false &&
+        dodHealthRemaining(asOfUnix, healthWrittenUnix, elapsedMillis) > 0L
 
 internal data class DodReportedSensors(val bound: Int, val reported: Int, val truncated: Boolean) {
     val attention: Int get() = reported - bound

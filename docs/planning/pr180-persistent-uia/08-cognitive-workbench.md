@@ -1,5 +1,7 @@
 # 08 — Cognitive Workbench: notes, prospective memory, timed work and recurring research
 
+The [implementation guide](../../design/personal-uia-workbench.md) describes the integrated commands, independent grants, review boundaries and outstanding verification. This proposal preserves the original scope and design questions.
+
 Status: PROPOSED; planning extension to 02–06, not implementation or a merge. Source inspected at PR180 3523ef644a9f08007989a23a421dff2a6574176a. Examples are synthetic. Goal: personal UIA can write notes for the owner, maintain its own research questions and working hypotheses, remember what it promised, schedule future thinking, investigate changes on the web, continue long-running work and notify the owner across all authorized clients. Do not equate long-term identity with a continuously running LLM or expose private chain-of-thought; persist useful summaries, explicit decisions, evidence and next steps.
 
 ## W0 — Verified current seams

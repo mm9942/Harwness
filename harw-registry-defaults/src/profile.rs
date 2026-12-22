@@ -59,6 +59,7 @@ use harw_extension_api::{
     ExtensionRegistryBuilder, ToolExecutor, ToolName, ToolProvider, ToolSpec,
 };
 use harw_instructions::{AgentIdentity, BaselineInstructionsProvider};
+pub use harw_instructions::{InstructionSource, NamedInstruction};
 use harw_project_discovery::{
     DiscoveryConfig, ProjectContext, ProjectContextProvider, discover_project,
 };
@@ -4540,6 +4541,26 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
     sandbox_profile: &SandboxProfile,
     host_permits: Option<HostPermitWiring>,
 ) -> RegistryDefaultsResult<AssembledRegistry> {
+    assemble_registry_with_named_context(
+        profile, project, overrides, approval_mode, granted, access, sandbox_profile,
+        host_permits, Vec::new(),
+    )
+}
+
+/// Same assembly and policy as the compatibility entry point, with trusted
+/// instruction sources retained beside their text until turn activation.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_registry_with_named_context(
+    profile: RegistryProfile,
+    project: &ProjectContext,
+    overrides: IdentityOverrides,
+    approval_mode: ApprovalModeCell,
+    granted: &PermissionSet,
+    access: Option<AgentDefinitionAccess>,
+    sandbox_profile: &SandboxProfile,
+    host_permits: Option<HostPermitWiring>,
+    named_context: Vec<NamedInstruction>,
+) -> RegistryDefaultsResult<AssembledRegistry> {
     let agent_definition_access = access.unwrap_or_else(|| AgentDefinitionAccess {
         project_agents_dir: Some(
             project
@@ -4623,11 +4644,11 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
         );
     }
 
+    let instructions = BaselineInstructionsProvider::with_named_context(identity, named_context);
+    let identity = instructions.identity().clone();
     let mut builder = ExtensionRegistryBuilder::default()
         .approval_handler(Arc::new(DefaultApprovalPolicy::new(approval_mode)))
-        .instructions_provider(Arc::new(BaselineInstructionsProvider::new(
-            identity.clone(),
-        )))
+        .instructions_provider(Arc::new(instructions))
         // `context_provider` gibt seit der Trait-Erweiterung ein `Result`:
         // Namensraum und Vertrauensklasse werden an jedem Registrierungsweg
         // geprüft, und ein doppelt beanspruchter Namensraum ist ein Fehler,

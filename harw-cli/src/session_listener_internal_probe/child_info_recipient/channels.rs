@@ -261,6 +261,10 @@ pub(super) fn handle<O: ChildInfoOwner>(
         .min(recipient.valid_until_ms())
         .min(request.valid_until_ms.get());
     let current = || {
+        #[cfg(feature = "eop-dual-plane")]
+        if channel.journal.policy.worker() && !worker::current(channel, &receiver.grant) {
+            return false;
+        }
         receiver.time().is_some_and(|now| now < deadline)
             && receiver.resolves_peer(&peer)
             && channel.live()

@@ -3,7 +3,9 @@
 //! The private file contains code digests and optional encrypted, lookup-only
 //! receipts. It never contains browser cookies or messages.
 
+mod context;
 pub(super) mod recovery;
+pub(super) use context::ContextBinding;
 
 use std::{
     ffi::OsStr,
@@ -71,6 +73,8 @@ pub(super) struct Binding {
     pub origin: String,
     pub enrollment: String,
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextBinding>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +93,10 @@ impl State {
     fn active(&self, binding: &Binding, now: u64) -> bool {
         self.version == 1
             && self.binding == *binding
+            && binding
+                .context
+                .as_ref()
+                .is_none_or(|context| context.live(now))
             && self
                 .activated
                 .is_some_and(|at| now >= at && now - at < SESSION_SECONDS)
@@ -98,6 +106,11 @@ impl State {
         let challenge = self.challenge.as_ref().ok_or(())?;
         if self.version != 1
             || now < challenge.issued
+            || self
+                .binding
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.live(now) || review.is_some())
             || now - challenge.issued >= TTL
             || challenge.hash != digest(code)
             || challenge.review.as_deref() != review
@@ -219,9 +232,11 @@ pub(crate) fn issue(
     host: &str,
     origin: &str,
     step_up: Option<String>,
+    context_session: Option<String>,
 ) -> Result<(), String> {
     let home = crate::home::resolve_home(global.home.clone())?;
     if !valid_origin(origin)
+        || (step_up.is_some() && context_session.is_some())
         || global
             .profile
             .as_ref()
@@ -234,13 +249,25 @@ pub(crate) fn issue(
         .enable_all()
         .build()
         .map_err(|_| INVALID)?;
-    let (_, enrollment) = runtime.block_on(discovery::web_source(&home, host))?;
+    let (source, enrollment) = runtime.block_on(discovery::web_source(&home, host))?;
+    let context = match context_session {
+        Some(id) => Some(runtime.block_on(async {
+            let client = discovery::client(&source).await?;
+            let context = ContextBinding::pin(&client, &id).await.map_err(|_| {
+                "Die Kontextfreigabe für diese Sitzung und dieses Erstellergerät fehlt oder ist abgelaufen.".to_owned()
+            })?;
+            discovery::verify(&source).await?;
+            Ok::<_, String>(context)
+        })?),
+        None => None,
+    };
     let code = token().map_err(|_| INVALID)?;
     let store = Store::open(&home, step_up.is_none()).map_err(|_| INVALID)?;
     let now = time().map_err(|_| INVALID)?;
     let (mut row, purpose) = if let Some(id) = &step_up {
         let row = store.load().map_err(|_| INVALID)?;
         if !row.active(&row.binding, now)
+            || row.binding.context.is_some()
             || row.binding.alias != host
             || row.binding.origin != origin
             || row.binding.enrollment != enrollment
@@ -253,6 +280,10 @@ pub(crate) fn issue(
     } else {
         let previous = store.load_if_present().map_err(|_| INVALID)?;
         let pending = recovery::carry(previous, host, origin, &enrollment, now);
+        let purpose = context.as_ref().map_or_else(
+            || "Anmeldung".to_owned(),
+            |binding| format!("Nur Kontextzähler der Sitzung {}", binding.session),
+        );
         (
             State {
                 version: 1,
@@ -262,14 +293,23 @@ pub(crate) fn issue(
                     origin: origin.into(),
                     enrollment,
                     generation: token().map_err(|_| INVALID)?,
+                    context,
                 },
                 challenge: None,
                 activated: None,
                 reviews: Vec::new(),
             },
-            "Anmeldung".to_owned(),
+            purpose,
         )
     };
+    let lifetime = row
+        .binding
+        .context
+        .as_ref()
+        .map_or(TTL, |binding| binding.remaining(now).min(TTL));
+    if lifetime == 0 {
+        return Err(INVALID.into());
+    }
     row.challenge = Some(Challenge {
         hash: digest(&code),
         issued: now,
@@ -278,8 +318,8 @@ pub(crate) fn issue(
     store.save(&row).map_err(|_| INVALID)?;
     drop(store);
     Printer::new(global.output()).value(
-        &format!("{purpose} bei {origin}\nEinmalcode für drei Minuten. Nur dort eingeben.\n{code}"),
-        serde_json::json!({"origin":origin, "purpose":purpose, "expires_in":TTL, "code":code}),
+        &format!("{purpose} bei {origin}\nEinmalcode für höchstens {lifetime} Sekunden. Nur dort eingeben.\n{code}"),
+        serde_json::json!({"origin":origin, "purpose":purpose, "expires_in":lifetime, "code":code}),
     )
 }
 
@@ -334,7 +374,9 @@ impl Binding {
         row.activated = None;
         row.challenge = None;
         row.reviews.clear();
-        row.pending.clear();
+        if self.context.is_none() {
+            row.pending.clear();
+        }
         store.save(&row)
     }
 }

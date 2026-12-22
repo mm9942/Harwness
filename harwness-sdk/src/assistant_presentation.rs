@@ -3,12 +3,18 @@
 mod dod_reader;
 pub use dod_reader::DodReader;
 mod endpoint;
+mod session_context;
 pub use endpoint::EndpointVisit;
 mod persona_revision;
 mod inbox;
 mod permissions;
 mod setup;
+mod planning;
+mod outreach;
+mod scheduling;
 mod workbench;
+mod learning;
+mod memory;
 mod recovery;
 mod lifecycle;
 mod settings;

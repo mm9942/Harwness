@@ -413,6 +413,24 @@ impl ConversationHistory {
         self.messages_and_file_data_bytes().0
     }
 
+    /// Validate snapshots only on the provider copy. Keep the durable row
+    /// unchanged when another session imports it or read permission expires.
+    pub(crate) fn for_model(&self, session: &crate::AgentSession) -> Self {
+        let mut history = self.clone();
+        let scope = std::cell::OnceCell::new();
+        for item in &mut history.items {
+            let TurnItem::UserMessage(message) = item else { continue };
+            let data = &message.file_context;
+            let legacy = message.files.is_empty() && data.starts_with('[');
+            if crate::attachments::scoped(data) || legacy {
+                let access = scope.get_or_init(|| crate::attachments::WorkspaceFileAccess::current(session));
+                message.file_context = crate::attachments::replay(access.as_ref(), data)
+                    .unwrap_or_else(|| crate::attachments::WITHHELD.to_owned());
+            }
+        }
+        history
+    }
+
     /// Count only bytes appended from the typed, immutable file snapshots.
     /// A literal prompt containing matching markers still counts as history.
     pub(crate) fn messages_and_file_data_bytes(&self) -> (Vec<ModelMessage>, u64) {
@@ -443,7 +461,14 @@ impl ConversationHistory {
                             if !text.is_empty() {
                                 text.push_str("\n\n");
                             }
-                            crate::context_budget::append_user_file_data(&mut text, &m.file_context);
+                            // Direct projections lack a session grant. Only
+                            // for_model() unwraps protected workspace data.
+                            let body = if crate::attachments::scoped(&m.file_context) {
+                                crate::attachments::WITHHELD
+                            } else {
+                                &m.file_context
+                            };
+                            crate::context_budget::append_user_file_data(&mut text, body);
                             file_bytes = file_bytes.saturating_add((text.len() - literal) as u64);
                         }
                         text

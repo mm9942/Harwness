@@ -57,8 +57,11 @@ impl Fixture {
         }
     }
 
-    fn call(&self, args: &SpaceArgs, body: Option<&str>) -> Result<Value, HostError> {
-        let context = self.context(args.action.discloses());
+    pub(super) fn call(&self, args: &SpaceArgs, body: Option<&str>) -> Result<Value, HostError> {
+        let context = self.context(
+            args.action.discloses()
+                || matches!(args.action, Action::Clients(clients::Command::Share { .. })),
+        );
         execute(
             &context,
             &self.namespace()?,
@@ -119,7 +122,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn grant(&self, scope: GrantScope) -> Action {
+    pub(super) fn grant(&self, scope: GrantScope) -> Action {
         let right = scope.right;
         Action::Grant {
             scope,
@@ -221,6 +224,37 @@ fn cli_space_selection_keeps_global_session_mode_separate() -> TestResult {
     assert!(matches!(spaces.action, Action::Select { read, write, .. }
         if read == ["a", "b"] && write.as_deref() == Some("c")));
     assert!(parse(&["write", "--space", "a", "--fact", "f"]).is_err());
+    assert!(parse(&["clients", "status"]).is_ok());
+    assert!(
+        parse(&[
+            "clients",
+            "share",
+            "--spaces",
+            "a,b",
+            "--view",
+            "--save",
+            "--forget",
+            "--select",
+            "--revoke",
+            "--expires-at",
+            "2027-01-02T03:04:05Z",
+            "--mutation-id",
+            "share-a"
+        ])
+        .is_ok()
+    );
+    assert!(parse(&["clients", "share", "--view"]).is_err());
+    let project = [
+        "clients",
+        "share",
+        "--project-records",
+        "repo:label",
+        "--expires-at",
+        "2027-01-02T03:04:05Z",
+    ];
+    assert!(parse(&project).is_err());
+    assert!(parse(&[project.as_slice(), &["--view"]].concat()).is_ok());
+    assert!(parse(&["clients", "unproject", "--space", "repo", "--fact", "label"]).is_ok());
     assert!(
         parse(&[
             "availability",

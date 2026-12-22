@@ -27,6 +27,19 @@ class PersonalUiaHistoryPartsTest {
     ) = PersonalUiaHistoryView(MobilePersonalUiaHistoryPage(messages.toList(), true), interactive, permit, slot)
 
     @Test
+    fun onlyACompleteVisibleItemCarriesItsOwnLocalNoteSelector() {
+        val complete = message("whole", null).copy(noteSelector = "local")
+        assertEquals("local", view(complete).rows.single().noteSelector())
+        assertNull(view(complete.copy(truncated = true)).rows.single().noteSelector())
+        assertNull(view(complete.copy(text = "  ")).rows.single().noteSelector())
+        assertNull(view(complete.copy(text = "unsafe\u202e")).rows.single().noteSelector())
+        val partial = view(message("first", "next").copy(noteSelector = "local")).rows.single()
+        assertNull(partial.noteSelector())
+        partial.finish(complete)
+        assertNull(partial.noteSelector())
+    }
+
+    @Test
     fun partsRetainOriginalRecordedTimeAndLegacyRowsHaveNoSyntheticTime() {
         val recorded = "2026-03-20T14:12:34.123456789Z"
         val first = message("first", "next").copy(recordedAt = recorded)

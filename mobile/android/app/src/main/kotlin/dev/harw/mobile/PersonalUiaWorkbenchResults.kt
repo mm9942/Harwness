@@ -63,7 +63,7 @@ internal fun NoteSummary(row: MobilePersonalUiaNote, showExcerpt: Boolean) {
 }
 
 @Composable
-private fun ScheduleSummary(row: MobilePersonalUiaSchedule) {
+internal fun ScheduleSummary(row: MobilePersonalUiaSchedule) {
     Text(stringResource(R.string.uia_notes_revision, row.id, row.revision.toString()),
         style = MaterialTheme.typography.titleSmall)
     Text(stringResource(row.kind.scheduleLabel()) + " · " + stringResource(row.status.scheduleLabel()))

@@ -49,6 +49,7 @@ impl NotebookCommand {
 /// Local only. Inputs remain scoped to the same current notebook projection.
 #[derive(Clone)]
 pub enum NoteEditor {
+    Owner(super::OwnerEditor),
     Create {
         review: String,
     },
@@ -67,6 +68,7 @@ pub enum NoteEditor {
 impl NoteEditor {
     pub(super) fn prompt(&self) -> &'static str {
         match self {
+            Self::Owner(input) => input.prompt(),
             Self::Search { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -80,6 +82,7 @@ impl NoteEditor {
 
     pub(super) fn limit(&self) -> usize {
         match self {
+            Self::Owner(input) => input.limit(),
             Self::Create { .. } => 16_384 + 81,
             Self::Replace { .. } => 16_384,
             Self::Search { .. } => 256,
@@ -99,6 +102,7 @@ impl Screen {
         self.view.status.clear();
         self.draft = Zeroizing::default();
         self.view.rows.push(match &mut editor {
+            NoteEditor::Owner(input) => input.open(&mut self.draft),
             NoteEditor::Search { .. } => tr("personal.notes_find", "Search notes").to_owned(),
             NoteEditor::Create { .. } => tr(
                 "personal.notes_first",
@@ -122,6 +126,14 @@ impl Screen {
             "Check the ID and text. Start the ID with a letter or digit. Maximum text size 16,384 bytes.",
         );
         let (id, expected, text, review) = match self.editor.as_ref()? {
+            NoteEditor::Owner(input) => {
+                match input.finish(&self.draft) {
+                    Ok((command, Some(prompt))) => self.confirm(prompt, command),
+                    Ok((command, None)) => return Some(command),
+                    Err(message) => self.hint = message.into(),
+                }
+                return None;
+            }
             NoteEditor::Search { archived, review } => {
                 if self.draft.chars().any(char::is_control)
                     || clean(&self.draft) != self.draft.as_str()

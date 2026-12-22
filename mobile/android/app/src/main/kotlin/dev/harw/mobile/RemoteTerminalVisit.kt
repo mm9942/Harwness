@@ -131,6 +131,7 @@ internal class RemoteTerminalVisit(
         private set
 
     internal class Source(val pin: ServerProfile, val native: MobileTerminalSource, val lease: AutoCloseable, parent: CoroutineScope) {
+        val recoveryScope = native.recoveryScope()
         val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
         var retired = false
         var directory: MobileTerminalDirectory? = null
@@ -200,6 +201,7 @@ internal class RemoteTerminalVisit(
     data class ResumeTarget(
         val key: WindowKey,
         val sourceScope: String,
+        val recoveryScope: String,
         val requestId: String,
         val account: String,
         val profile: String,
@@ -227,8 +229,11 @@ internal class RemoteTerminalVisit(
             else -> null
         }
 
-        internal fun acceptsAttachment(status: MobileTerminalStatus, device: String, source: String): Boolean =
-            source == sourceScope && device == key.device && status.phase == MobileTerminalPhase.ATTACHED &&
+        internal fun sameSource(source: String, binding: String): Boolean =
+            source == sourceScope && binding == recoveryScope
+
+        internal fun acceptsAttachment(status: MobileTerminalStatus, device: String, source: String, binding: String): Boolean =
+            sameSource(source, binding) && device == key.device && status.phase == MobileTerminalPhase.ATTACHED &&
                 key.epoch != ULong.MAX_VALUE && status.writerEpoch == key.epoch + 1uL &&
                 matchesTerminal(status) && status.inputOffset >= confirmedInputOffset
     }
@@ -352,7 +357,7 @@ internal class RemoteTerminalVisit(
         target?.let { resume ->
             tabs.firstOrNull {
                 recoverable(it) && it.key == resume.key && resume.matchesTerminal(it.status) &&
-                    it.source.pin.chatgptGatewayScope() == resume.sourceScope
+                    resume.sameSource(it.source.pin.chatgptGatewayScope(), it.source.recoveryScope)
             }
         }
 
@@ -377,7 +382,7 @@ internal class RemoteTerminalVisit(
         val status = tab.status
         if (status.phase != MobileTerminalPhase.ATTACHED && status.phase != MobileTerminalPhase.UNKNOWN) return null
         return ResumeTarget(
-            tab.key, tab.source.pin.chatgptGatewayScope(), status.requestId,
+            tab.key, tab.source.pin.chatgptGatewayScope(), tab.source.recoveryScope, status.requestId,
             status.account, status.profile,
             TerminalZoomResume(tab.zoomPercent, tab.displayedZoomPercent, tab.pendingResize?.intent),
             resumeOwnerScope, access.anchor.reset, tab.rejectedResize,
@@ -428,6 +433,11 @@ internal class RemoteTerminalVisit(
         }
         val source = selected ?: return
         if (!selectedCurrent(source)) return
+        if (!target.sameSource(source.pin.chatgptGatewayScope(), source.recoveryScope)) {
+            cancelResume()
+            resumeIssue = ResumeIssue.Missing
+            return
+        }
         val matching = choices.firstOrNull { it.source === source && target.matchesDirectoryKey(it.status) }
         if (matching == null) {
             retryResume(source, target, lastIssue = ResumeIssue.Missing)
@@ -755,7 +765,10 @@ internal class RemoteTerminalVisit(
             val decoded = withContext(Dispatchers.Default) { decodeFrame(frame) }
             if (!current(source) || navigationEpoch != view) return false
             val status = decoded.status
-            if (resume != null && !resume.acceptsAttachment(status, access.anchor.device, source.pin.chatgptGatewayScope())) {
+            if (resume != null && !resume.acceptsAttachment(
+                    status, access.anchor.device, source.pin.chatgptGatewayScope(), source.recoveryScope,
+                )
+            ) {
                 return false
             }
             val previous = replacingTab(resume)

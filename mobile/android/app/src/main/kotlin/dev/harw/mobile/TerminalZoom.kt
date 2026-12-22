@@ -94,7 +94,20 @@ internal class TerminalPinchGesture {
     private var viewport: TerminalScrollViewport? = null
     private var pinch: TerminalPinch? = null
 
-    fun update(factor: Float, displayedZoom: Int, current: TerminalScrollViewport?, resizePending: Boolean): Int? {
+    fun update(
+        factor: Float,
+        displayedZoom: Int,
+        current: TerminalScrollViewport?,
+        resizePending: Boolean,
+        pointerCount: Int = 2,
+    ): Int? {
+        // A third finger or a degenerate span changes the reference distance.
+        // Consume this gesture until lift instead of resizing from a jump.
+        if (pointerCount != 2 || !factor.isFinite() || factor <= 0f) {
+            sawMultiplePointers = true
+            pinch = null
+            return null
+        }
         if (!sawMultiplePointers) {
             sawMultiplePointers = true
             if (current != null && !resizePending) {
@@ -125,7 +138,8 @@ internal data class TerminalGrid(val rows: UShort, val cols: UShort) {
 
         fun fit(width: Int, height: Int, columnWidth: Float, rowHeight: Int): TerminalGrid? {
             if (!columnWidth.isFinite() || columnWidth <= 0f || rowHeight <= 0) return null
-            val cols = (width / columnWidth).toInt().coerceAtMost(MaxCols)
+            // A rounded-up Float quotient can expose a clipped last column.
+            val cols = (width.toDouble() / columnWidth.toDouble()).toInt().coerceAtMost(MaxCols)
             val rows = (height / rowHeight).coerceAtMost(MaxRows)
             if (rows < 1 || cols < 1) return null
             return TerminalGrid(rows.toUShort(), cols.toUShort())

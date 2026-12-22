@@ -46,13 +46,17 @@ mod assistant_workbench;
 #[cfg(feature = "onion-files")]
 pub use assistant_workbench::AssistantWorkbenchConnection;
 #[cfg(feature = "onion-files")]
+mod assistant_review;
+#[cfg(feature = "onion-files")]
+pub use assistant_review::{AssistantLearningConnection, AssistantMemoryConnection, AssistantPlanningConnection, AssistantOutreachConnection, AssistantSchedulingConnection};
+#[cfg(feature = "onion-files")]
 mod assistant_lifecycle;
 #[cfg(feature = "onion-files")]
 mod assistant_settings;
 #[cfg(feature = "onion-files")]
 mod endpoint;
 #[cfg(feature = "onion-files")]
-pub use endpoint::EndpointConnection;
+pub use endpoint::{EndpointConnection, SessionContextConnection};
 #[cfg(feature = "onion-files")]
 mod assistant_presentation;
 #[cfg(feature = "onion-files")]
@@ -81,6 +85,9 @@ mod workspace_agent_tools;
 pub use workspace_agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
 pub use conn::ChannelLiveness;
+#[cfg(feature = "onion-files")]
+#[doc(hidden)]
+pub use conn::wake::GuardedWakeRequest;
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
@@ -135,6 +142,11 @@ pub use connector::{
     connect_assistant_inbox_over, connect_assistant_permissions_over, connect_assistant_persona_revision_over, connect_assistant_presentation_over, connect_assistant_settings_over, connect_assistant_lifecycle_over,
     connect_assistant_setup_over,
     connect_assistant_workbench_over,
+    connect_assistant_learning_over,
+    connect_assistant_memory_over,
+    connect_assistant_planning_over,
+    connect_assistant_outreach_over,
+    connect_assistant_scheduling_over,
     connect_assistant_submit_status_over, connect_endpoint_over,
     connect_onion_channel_over,
 };

@@ -1075,6 +1075,8 @@ internal fun SessionConversation(
                 when (val transcript = renderChatTranscript(
                     displayedEntries, ctx.getString(R.string.chat_slash_export_user),
                     ctx.getString(R.string.chat_slash_export_agent),
+                    ctx.getString(R.string.live_chat_notice_label),
+                    { count -> ctx.getString(R.string.chat_slash_export_files, count) },
                     { count -> ctx.getString(R.string.chat_slash_export_images, count) },
                 )) {
                     is ChatTranscriptText.Ready -> {

@@ -341,7 +341,7 @@ impl GatewayCoreFactory {
                 .unwrap_or_else(|| crate::runtime_entry::local_principal(IngressSurface::Tui)),
         );
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
-        let spec = crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
+        let (spec, remote_dispatch) = crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
             .map_err(runtime)?;
         // A hosted embedded UIA may have a narrower tool surface than
         // ordinary SessionHost. Its manifest remains an upper bound.
@@ -350,6 +350,8 @@ impl GatewayCoreFactory {
             |agent| harw_runtime::EntryProfile::for_embedded(agent.rights()).registry_profile,
         );
         let builder = RuntimeAssembly::builder(spec);
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        let builder = builder.remote_child_dispatch(remote_dispatch);
         #[cfg(all(target_os = "linux", any(feature = "eop-client-gateway", feature = "eop-dual-plane")))]
         let builder = builder.embedded_transport(crate::embedded_uia::profiled::gateway_profile());
         let assembly = builder

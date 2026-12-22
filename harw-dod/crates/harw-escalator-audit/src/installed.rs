@@ -99,34 +99,68 @@ impl<'owner> AuditPublisher<'owner> {
     /// Reconcile one bounded page of the exact committed journal entries.
     /// Keep a per-owner cursor to let later entries progress when a receipt is unavailable.
     pub fn reconcile_pass(&mut self, after: &mut Option<String>) -> io::Result<bool> {
+        self.reconcile_bounded(after, false)
+    }
+
+    /// Give the newest pending timer one slot and advance a rotating receipt
+    /// cursor by at most one other query. The active service calls this only
+    /// between reviews, holding the original exclusive journal lease.
+    ///
+    /// # Errors
+    /// Returns an error on ownership, journal validation or durability failure.
+    pub fn reconcile_active(&mut self, after: &mut Option<String>) -> io::Result<bool> {
+        self.reconcile_bounded(after, true)
+    }
+
+    fn reconcile_bounded(&mut self, after: &mut Option<String>, active: bool) -> io::Result<bool> {
         self.confirm_current()?;
         let entries = self.journal.entries()?;
         let start = after.as_deref().map_or(0, |previous| {
             entries.partition_point(|(name, _)| name.as_str() <= previous)
         });
+        let held = |entry: &crate::journal::Entry| {
+            matches!(&entry.authorization.action, WardenAction::FreezeCgroup { .. })
+                && !entry.hold_settled
+                && matches!(entry.outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution)
+        };
+        let newest = if active {
+            entries.iter().filter(|(_, entry)| held(entry))
+                .max_by_key(|(_, entry)| entry.authorization.issued_at)
+        } else {
+            None
+        };
         let mut changed = false;
+        if let Some((name, entry)) = newest {
+            changed = self.refresh(name, entry, true)?;
+        }
         let mut considered = 0;
-        for (name, entry) in entries.into_iter().skip(start) {
+        for (name, entry) in entries.iter().skip(start) {
             *after = Some(name.clone());
-            let freeze = matches!(&entry.authorization.action, WardenAction::FreezeCgroup { .. });
-            let has_hold = freeze && !entry.hold_settled
-                && matches!(entry.outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution);
+            if newest.is_some_and(|(first, _)| first == name) {
+                continue;
+            }
+            let has_hold = held(entry);
             if entry.outcome != DefenseOutcome::Unresolved && !has_hold {
                 continue;
             }
             considered += 1;
-            let (outcome, settled) = self.reconciled(&entry, has_hold);
-            if outcome != entry.outcome || settled != entry.hold_settled {
-                self.confirm_current()?;
-                self.journal.record_reconciliation(&name, &entry, outcome, settled)?;
-                changed = true;
-            }
-            if considered >= MAX_RECOVERY_PER_PASS {
+            changed |= self.refresh(name, entry, has_hold)?;
+            if active || considered >= MAX_RECOVERY_PER_PASS {
                 return Ok(changed);
             }
         }
         *after = None;
         Ok(changed)
+    }
+
+    fn refresh(&self, name: &str, entry: &crate::journal::Entry, has_hold: bool) -> io::Result<bool> {
+        let (outcome, settled) = self.reconciled(entry, has_hold);
+        if outcome == entry.outcome && settled == entry.hold_settled {
+            return Ok(false);
+        }
+        self.confirm_current()?;
+        self.journal.record_reconciliation(name, entry, outcome, settled)?;
+        Ok(true)
     }
 
     fn reconciled(

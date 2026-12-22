@@ -848,6 +848,7 @@ pub fn status_view(snapshot: &DodSnapshot) -> Value {
         "config": config_view(&status.config),
         "units": status.units.iter().map(unit_view).collect::<Vec<_>>(),
         "warden": warden_label(status.warden),
+        "warden_policy_effect": "unknown",
         "health": health_summary_view(snapshot),
         "findings": summary_view(&status.findings, &status.findings_export, source),
         "attention": attention_view(snapshot),
@@ -1035,7 +1036,7 @@ pub fn status_text(snapshot: &DodSnapshot) -> String {
         bounded_path(install_dir(&status.install))
     ));
     lines.push(format!("config     {}", config_text(&status.config)));
-    lines.push(format!("warden     {}", warden_label(status.warden)));
+    lines.push(format!("warden     {} (activation only, policy effect and residual holds unknown)", warden_label(status.warden)));
     lines.push("units".to_owned());
     lines.extend(status.units.iter().map(unit_text));
     lines.push(format!(

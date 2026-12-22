@@ -9,6 +9,18 @@ import uniffi.harw_mobile_ffi.MobileDodSensor
 
 class DodHealthSummaryTest {
     @Test
+    fun healthAgeIncludesTheTripAndAnUnchangedPageCannotRefreshItsOwnDeadline() {
+        assertEquals(120_001L, dodHealthRemaining(100, 100, 0))
+        assertEquals(1L, dodHealthRemaining(121, 1, 0))
+        assertEquals(0L, dodHealthRemaining(121, 1, 1))
+        assertEquals(0L, dodHealthRemaining(120, 1, 1_001))
+        assertEquals(0L, dodHealthRemaining(100, 101, 0))
+        assertEquals(0L, dodHealthRemaining(100, null, 0))
+        assertEquals(0L, dodHealthRemaining(100, 100, -1))
+        assertEquals(0L, dodHealthRemaining(Long.MAX_VALUE, 1, 0))
+    }
+
+    @Test
     fun onlyACompleteCurrentRosterCanIdentifyMissingSensors() {
         val degraded = MobileDodSensor("cpu", "degraded", null, null, null, null)
         val rows = listOf(degraded, degraded.copy(id = "CPU"))

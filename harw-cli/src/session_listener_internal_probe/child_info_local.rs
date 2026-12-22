@@ -169,6 +169,7 @@ impl BrokerSettings {
 }
 
 struct AttemptOwner {
+    endpoint_approval: Option<harw_session_remote::endpoint_credentials::EndpointApprovalPin>,
     host: SessionHost,
     runtime: Arc<HarwCoreRuntime>,
     work_id: WorkId,
@@ -185,6 +186,9 @@ struct AttemptOwner {
 
 impl AttemptOwner {
     fn custody_current(&self) -> bool {
+        if self.endpoint_approval.as_ref().is_some_and(|pin| !pin.current()) {
+            return false;
+        }
         #[cfg(feature = "onion-child-info-broker")]
         if !self.broker_pin.as_ref().is_none_or(ConfigPin::current) {
             return false;
@@ -323,6 +327,7 @@ fn prepare_grant(
     }).transpose()?;
     let jobs = JobStore::new(&settings.job_root);
     let mut owner = AttemptOwner {
+        endpoint_approval: None,
         channels,
         host, runtime, work_id, root_identity: directory_identity(jobs.root())?,
         jobs, commitment: settings.lease_commitment,
@@ -340,6 +345,7 @@ fn prepare_grant(
             intake, grant, sender_transport.to_vec(), direct, owner,
         ).map(PreparedRegistration::Direct);
     }
+    owner.endpoint_approval = Some(maintenance::pin_pair(path, &grant, &direct)?);
     let (recipient_pin, recipient_seed) = read_pin(&directory.join("recipient-encryption.seed"), 32)?;
     owner.pins.push(recipient_pin);
     let keys = RecipientKeys {

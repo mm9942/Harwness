@@ -22,7 +22,7 @@
     <string name="dod_status_questions">Operator questions · %1$s · Queued · %2$s</string>
     <string name="dod_status_installed">Installation detected</string>
     <string name="dod_status_not_installed">No installation detected</string>
-    <string name="dod_status_warden">Warden · %1$s</string>
+    <string name="dod_status_warden">Warden activation · %1$s. Verify policy effects for each target.</string>
     <string name="dod_status_health_export">Health export · %1$s</string>
     <string name="dod_status_findings_export">Findings export · %1$s</string>
     <string name="dod_status_ipc_unknown">Probe IPC counters unknown</string>

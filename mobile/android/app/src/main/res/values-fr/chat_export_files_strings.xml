@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_slash_export_files">[%1$d pièces jointes omises. Enregistrez les originaux séparément dans la discussion.]</string>
+</resources>

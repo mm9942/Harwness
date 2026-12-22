@@ -216,8 +216,15 @@ pub(crate) fn installed_base(
     target: &Target,
     record: &PersonalUiaRecord,
 ) -> Result<(PersonalPersonaProjection, harw_config::ResolvedConfig), HostError> {
-    let profile =
-        harw_home::profile_dir(home, target.profile_name()).map_err(|_| HostError::NotFound)?;
+    installed_profile_base(home, target.profile_name(), record)
+}
+
+pub(crate) fn installed_profile_base(
+    home: &Path,
+    profile_name: &str,
+    record: &PersonalUiaRecord,
+) -> Result<(PersonalPersonaProjection, harw_config::ResolvedConfig), HostError> {
+    let profile = harw_home::profile_dir(home, profile_name).map_err(|_| HostError::NotFound)?;
     let principal = Principal::trusted_ingress(
         PrincipalKind::Operation,
         "personal-uia-coordinator",

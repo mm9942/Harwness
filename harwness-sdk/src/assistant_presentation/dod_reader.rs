@@ -28,6 +28,15 @@ impl AssistantPresentationClient {
 }
 
 impl DodReader {
+    /// Read only current advisory assignments for this independently
+    /// authenticated operator visit. This cannot prepare a triage answer.
+    ///
+    /// # Errors
+    /// Returns an error when the narrow read is unsupported or access expired.
+    pub async fn read_assignments(&self) -> Result<DodSnapshot, DodError> {
+        self.0.read_assignments().await
+    }
+
     /// Request a fresh observation and the independently admitted inbox.
     /// No previous snapshot or cached assignment is used.
     ///

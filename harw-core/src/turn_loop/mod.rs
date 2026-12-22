@@ -1074,15 +1074,38 @@ fn extract_thinking_text(reasoning: &OpaqueReasoning) -> Option<String> {
 /// # Concurrency
 /// `async`; no locks held across `.await` points.
 pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
-    load_instructions_inner(session, None).await
+    load_instructions_inner(session, None).await.loaded
+}
+
+#[derive(Default)]
+struct InstructionAssembly {
+    loaded: LoadedInstructions,
+    seen: HashSet<(&'static str, Option<String>)>,
+    bound_skills: Vec<String>,
+    collision: bool,
+}
+
+impl InstructionAssembly {
+    fn admit(&mut self, id: &'static str, member: Option<&str>) {
+        if !self.seen.insert((id, member.map(str::to_owned))) {
+            self.collision = true;
+        }
+    }
+
+    fn check(&self) -> CoreResult<()> {
+        if self.collision {
+            return Err(CoreError::TurnRejected("duplicate instruction source".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 async fn load_instructions_inner(
     session: &AgentSession,
     effective_tools: Option<&[&str]>,
-) -> LoadedInstructions {
+) -> InstructionAssembly {
     let activation = session.activation();
-    let mut combined = LoadedInstructions::default();
+    let mut result = InstructionAssembly::default();
     for (provider_idx, provider) in session
         .registry()
         .instructions_providers()
@@ -1097,24 +1120,31 @@ async fn load_instructions_inner(
         // subsequent providers' system_prompts are implicitly labelled
         // "extra_<n>" and skipped if already combined (existing logic).
         if !loaded.system_prompt.is_empty()
-            && combined.system_prompt.is_empty()
+            && result.loaded.system_prompt.is_empty()
             && activation.is_instructions_enabled("baseline")
         {
-            combined.system_prompt = loaded.system_prompt;
+            result.loaded.system_prompt = loaded.system_prompt;
         }
         // Fragments: each gets a deterministic label for filtering.
         for (frag_idx, fragment) in loaded.fragments.into_iter().enumerate() {
             let label = format!("fragment_{provider_idx}_{frag_idx}");
-            if activation.is_instructions_enabled(&label)
-                && provider
-                    .fragment_id(frag_idx)
-                    .is_none_or(|id| activation.is_instructions_enabled(id))
-            {
-                combined.fragments.push(fragment);
+            let id = provider.fragment_id(frag_idx);
+            let member = provider.fragment_member(frag_idx);
+            if let Some(id) = id {
+                result.admit(id, member);
             }
+            if !activation.is_instructions_enabled(&label)
+                || id.is_some_and(|id| !activation.is_instructions_enabled(id))
+            {
+                continue;
+            }
+            if let (Some("harw.skills.bound.v1"), Some(name)) = (id, member) {
+                result.bound_skills.push(format!("skill:{name}"));
+            }
+            result.loaded.fragments.push(fragment);
         }
     }
-    combined
+    result
 }
 
 // Even session IDs and turn counts can enter a general diary on close.
@@ -2400,6 +2430,11 @@ async fn run_turn_with_approvals(
     approvals: Option<&ApprovalStore>,
     mut input: TurnInput,
 ) -> CoreResult<TurnOutcome> {
+    if !crate::attachments::allowed_input(session, &input.file_context) {
+        return Err(CoreError::TurnRejected(
+            "workspace file snapshot is stale or no longer permitted".to_owned(),
+        ));
+    }
     let personal_message_id = if let Some(personal) = input.control.personal_turn() {
         personal.check_session(session)?;
         if input.user_text.as_deref().is_none_or(|text| text.trim().is_empty())

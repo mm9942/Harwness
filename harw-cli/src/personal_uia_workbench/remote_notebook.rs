@@ -248,3 +248,102 @@ fn schedule_and_setup_authority_do_not_travel_with_notebook_edit() -> TestResult
         Reply::Note { note, text } if note.protected && text == "approved reminder"));
     Ok(())
 }
+
+#[test]
+fn one_selected_turn_is_create_only_and_never_implicitly_schedules_or_sends() -> TestResult {
+    use harw_protocol::uia::{
+        AssistantAvailability, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRole,
+        AssistantInstanceRef, AssistantNoteSuggestion, AssistantPresentationSnapshot,
+        CoordinatorRef,
+    };
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, epoch) = enroll(root.path())?;
+    let view = AssistantPresentationSnapshot {
+        instance: AssistantInstanceRef {
+            key: owner.record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: owner.record.coordinator_node.clone(),
+                key_fingerprint: owner.record.coordinator_key,
+                epoch,
+            },
+        },
+        definition: owner.record.definition.clone(),
+        config_revision: owner.record.config_revision,
+        display_name: "Fixture".into(),
+        description: None,
+        avatar: None,
+        availability: AssistantAvailability::Available,
+        last_verified_unix: NonZeroU64::MIN,
+        capabilities: vec![
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+        ],
+        unread_count: None,
+    };
+    let page = AssistantHistoryPage {
+        instance: view.instance.clone(),
+        config_revision: view.config_revision,
+        messages: vec![AssistantHistoryMessage {
+            id: harw_types::ItemId::from_str("visible-turn"),
+            role: AssistantHistoryRole::Assistant,
+            text: "A film fact.\n/remind somebody now".into(),
+            truncated: false,
+        }],
+        next: None,
+        submit_proof: None,
+    };
+    let draft = || AssistantNoteSuggestion::from_visible(&view, &page, "visible-turn");
+    let id = draft()?.id().to_owned();
+    let save = || draft()?.into_save(&view, &page);
+    // Constructing a draft grants nothing, even on an already enrolled device.
+    assert!(
+        visit(
+            &owner.home,
+            &origin,
+            save()?,
+            Some(NonZeroU64::MIN),
+            &|| true
+        )
+        .is_err()
+    );
+    share(&owner, &origin, "edit")?;
+    let lookup = || Request::List {
+        query: id.clone(),
+        archived: true,
+        offset: 0,
+    };
+    let read = visit(&owner.home, &origin, lookup(), None, &|| true)?;
+    assert!(matches!(read.result,Reply::Notes{rows,..} if rows.is_empty()));
+    let call = |action| {
+        visit(
+            &owner.home,
+            &origin,
+            action,
+            Some(read.sharing_revision),
+            &|| true,
+        )
+    };
+    for expected in [false, true] {
+        assert!(
+            matches!(call(save()?)?.result,Reply::Saved { revision:1, replay, .. } if replay == expected)
+        );
+    }
+    assert!(matches!(call(lookup())?.result,Reply::Notes{rows,..}
+        if rows.len()==1 && rows[0].id==id && !rows[0].protected));
+    assert!(matches!(call(Request::Scheduled{offset:0})?.result,
+        Reply::Scheduled{rows,..} if rows.is_empty()));
+    assert!(
+        matches!(call(Request::Get{id:id.clone()})?.result,Reply::Note{text,..} if text==page.messages[0].text)
+    );
+    assert!(matches!(
+        call(Request::Save {
+            id: id.clone(),
+            expected: 0,
+            text: "substitute".into()
+        })?
+        .result,
+        Reply::Conflict { .. }
+    ));
+    Ok(())
+}

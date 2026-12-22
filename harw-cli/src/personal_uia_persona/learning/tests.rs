@@ -17,6 +17,7 @@ fn policy() -> Policy {
         interval_seconds: 1,
         allow_model: false,
         processor: None,
+        remote: None,
     }
 }
 
@@ -294,5 +295,55 @@ fn operator_flags_cannot_turn_into_session_overrides() -> TestResult {
     assert!(parse(&["pin", "--field", "initiative"]).is_err());
     assert!(parse(&["resolve", "--scope", "plan", "--once", "launch-a-tool"]).is_err());
     assert!(parse(&["status", "--source", "private.json"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn independent_review_needs_local_opt_in_and_checked_head_publication() -> TestResult {
+    let directory = private_fixture_dir()?;
+    let instance = open_private(directory.path())?;
+    let record = fixture()?;
+    let (initial, mut state) = store::load_learning(&instance, &record)?;
+    let mut policy = policy();
+    let legacy = serde_json::to_value(policy)?;
+    assert!(legacy.get("remote").is_none());
+    assert!(serde_json::from_value::<Policy>(legacy)?.remote.is_none());
+    policy.remote = Some(ContentDigest::of(b"exact proposal review"));
+    state.policies.push(policy);
+    assert!(
+        state.validate(initial.revision).is_err(),
+        "automatic policy cannot grant review"
+    );
+    state.policies[0].mode = Mode::Propose;
+    state.validate(initial.revision)?;
+    let fields = initial.fields.clone();
+    let current = store::commit_learning(
+        &instance,
+        directory.path(),
+        &record,
+        &initial,
+        state,
+        fields,
+        ContentDigest::of(b"owner approved"),
+    )?;
+    let (snapshot, previous) = store::peek_learning(&instance, &record)?;
+    assert!(snapshot == current);
+    let mut next = previous.clone();
+    next.paused = true;
+    assert!(
+        store::commit_learning_guarded(
+            &instance,
+            directory.path(),
+            &record,
+            &snapshot,
+            next,
+            snapshot.fields.clone(),
+            ContentDigest::of(b"expired before atomic swap"),
+            &|| false
+        )
+        .is_err()
+    );
+    let (persisted, after) = store::peek_learning(&instance, &record)?;
+    assert!(persisted == current && after == previous);
     Ok(())
 }

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_outreach">Contacto y horas de silencio</string>
+    <string name="outreach_contact">Contacto %1$s</string>
+    <string name="outreach_quiet_rule">Amplía el silencio en la zona horaria indicada. Conserva todos los minutos ya protegidos. El horario puede cruzar la medianoche.</string>
+    <string name="outreach_from">Inicio · HH:mm</string>
+    <string name="outreach_until">Fin · HH:mm</string>
+    <string name="outreach_policy">Revisión de las reglas de contacto %1$s</string>
+    <string name="outreach_on">Contacto proactivo activado</string>
+    <string name="outreach_off">Contacto proactivo desactivado</string>
+    <string name="outreach_paused">En pausa hasta %1$s</string>
+    <string name="outreach_pause_hint">Elige entre 1 y 24 horas desde la comprobación del servidor a las %1$s. Una pausa en curso solo se puede ampliar.</string>
+    <string name="outreach_hours">Horas</string>
+    <string name="outreach_watch_hint">Consultar mensajes sin leer al abrir esta vista en el dispositivo. Los avisos y las confirmaciones de lectura no cambian.</string>
+    <string name="outreach_watch_off">Desactivar consulta de mensajes sin leer</string>
+    <string name="outreach_watch_on">Activar consulta de mensajes sin leer</string>
+    <string name="outreach_pause">Pausar contacto</string>
+    <string name="outreach_stop">Detener el contacto proactivo</string>
+    <string name="outreach_stop_confirm">¿Detener el contacto proactivo? Volver a activarlo requiere configuración local.</string>
+    <string name="outreach_empty">No hay contactos pendientes.</string>
+    <string name="outreach_extend">Ampliar horas de silencio</string>
+    <string name="outreach_withdraw">Retirar este contacto</string>
+    <string name="outreach_new_hours">Nuevo horario de silencio · %1$s – %2$s</string>
+</resources>

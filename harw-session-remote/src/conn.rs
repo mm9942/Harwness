@@ -45,7 +45,7 @@ use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
     ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
 };
-use harw_protocol::methods::{METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
+use harw_protocol::methods::{METHOD_DOD_WAKE, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
 use harw_protocol::session_wire::{
     HelloAck, HelloParams, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
     SESSION_WIRE_MINOR, features,
@@ -72,6 +72,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
+
+pub(crate) mod wake;
 
 /// Frames queued per attachment before the consumer is declared lagging.
 const FRAME_QUEUE_CAP: usize = 1024;
@@ -626,7 +628,7 @@ pub struct RemoteConnection {
     #[cfg(feature = "onion-files")]
     pub(crate) domain_scope: std::sync::Mutex<std::sync::Weak<DomainVisit>>,
     shared: Arc<Shared>,
-    out: mpsc::Sender<RequestEnvelope>,
+    out: mpsc::Sender<wake::Outgoing>,
     driver: AbortHandle,
     hello: HelloAck,
     #[cfg(feature = "onion-files")]
@@ -643,9 +645,11 @@ pub struct RemoteConnection {
 
 impl fmt::Debug for RemoteConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteConnection")
-            .field("hello", &self.hello)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("RemoteConnection");
+        if !self.hello.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+            debug.field("hello", &self.hello);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -799,15 +803,23 @@ impl RemoteConnection {
         params: Value,
         effect: Effect,
     ) -> Result<WireReply, PortError> {
+        let mut envelope = wake::Outgoing(RequestEnvelope {
+            jsonrpc: "2.0".to_owned(),
+            id: String::new(),
+            method: method.to_owned(),
+            params,
+            protocol: ProtocolVersion::default(),
+        });
         self.require_live()?;
+        if method == METHOD_DOD_WAKE && self.isolated_domain != Some(ClientChannel::Dod) {
+            return Err(PortError::Denied("DoD wake requires a private channel".into()));
+        }
         if self.isolated_domain.is_some_and(|channel| {
             !channel.negotiated_domain_method(method, &self.hello)
         }) {
             return Err(PortError::Denied("method not negotiated on this channel".into()));
         }
-        let params_len = serde_json::to_vec(&params)
-            .map_err(|error| PortError::Protocol(format!("encode params: {error}")))?
-            .len();
+        let params_len = envelope.params_len()?;
         if params_len.saturating_add(ENVELOPE_SLACK) > self.max_message_bytes {
             return Err(PortError::Protocol(format!(
                 "request exceeds the {} byte message limit",
@@ -848,13 +860,7 @@ impl RemoteConnection {
                 },
             );
         }
-        let envelope = RequestEnvelope {
-            jsonrpc: "2.0".to_owned(),
-            id: id.clone(),
-            method: method.to_owned(),
-            params,
-            protocol: ProtocolVersion::default(),
-        };
+        envelope.0.id = id;
         slot.send(envelope);
         match answer.await {
             Ok(outcome) => {
@@ -897,6 +903,9 @@ pub(crate) async fn start<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if wake::requested(options) {
+        return Err(PortError::Denied("DoD wake requires a private channel".into()));
+    }
     start_with_liveness(ws, options, authenticated_node, pinned_onion, None).await
 }
 
@@ -911,9 +920,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     ChannelLiveness::require(lifetime.as_ref())?;
+    let private_wake = wake::requested(options);
     let limits = options.limits;
     let shared = Arc::new(Shared::new());
-    let (out, mut out_rx) = mpsc::channel::<RequestEnvelope>(OUTBOUND_BUFFER);
+    let (out, mut out_rx) = mpsc::channel::<wake::Outgoing>(OUTBOUND_BUFFER);
     let (mut sink, mut stream) = ws.split();
 
     let offered_onion_files = pinned_onion && authenticated_node.is_some()
@@ -954,6 +964,9 @@ where
                             break error;
                         }
                     }
+                    Ok(Inbound::Notification(_)) if private_wake => {
+                        break PortError::Protocol("unsolicited notification".into());
+                    }
                     Ok(Inbound::Notification(notification)) => {
                         if notification.method == NOTIF_EVENT_FRAME {
                             match decode_frame_notification(&notification) {
@@ -982,8 +995,9 @@ where
                     let _ = tokio::time::timeout(limits.idle_timeout, sink.close()).await;
                     break PortError::Transport("connection closed locally".to_owned());
                 };
-                match encode_request(&request) {
+                match encode_request(&request.0) {
                     Ok(message) => {
+                        drop(request);
                         let mut send = std::pin::pin!(sink.send(message));
                         let write = poll_fn(|cx| {
                             if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
@@ -999,7 +1013,7 @@ where
                     }
                     Err(error) => {
                         task_shared
-                            .fail_request(&request.id, PortError::Protocol(error.to_string()));
+                            .fail_request(&request.0.id, PortError::Protocol(error.to_string()));
                     }
                 }
             }
@@ -1015,6 +1029,7 @@ where
             end = reader => end,
             end = writer => end,
         };
+        let end = if private_wake { wake::redact(end) } else { end };
         task_shared.finish(&end);
     }));
     let driver = supervisor.abort_handle();
@@ -1056,7 +1071,10 @@ where
     };
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
-        .await?;
+        .await.map_err(|error| if private_wake { wake::redact(error) } else { error })?;
+    if !private_wake && connection.hello.features.iter().any(|name| name == features::DOD_WAKE_V1) {
+        return Err(PortError::Protocol("unsolicited DoD wake feature".into()));
+    }
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
         #[cfg(feature = "onion-files")]
         let received = connection.hello.features.len();

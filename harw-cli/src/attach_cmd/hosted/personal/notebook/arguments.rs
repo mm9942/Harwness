@@ -61,7 +61,7 @@ struct Edit {
     confirm: Option<String>,
 }
 
-fn read(limit: usize) -> Result<Zeroizing<String>, String> {
+pub(in super::super) fn read(limit: usize) -> Result<Zeroizing<String>, String> {
     let input = std::io::stdin();
     if input.is_terminal() {
         return Err("Eingabe über stdin erforderlich.".to_owned());

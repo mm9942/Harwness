@@ -5,6 +5,8 @@ mod cycle_admission;
 mod device_setup;
 mod follow;
 mod history_parts;
+mod memory_clients;
+mod learning_clients;
 mod local;
 mod outreach;
 mod owner_recall;
@@ -105,12 +107,14 @@ enum FixtureScenario {
     SharedProfile,
     Recall,
     PersonaRevision,
+    MemoryClients,
+    LearningClients,
 }
 
 async fn run_fixture(scenario: FixtureScenario) -> TestResult {
     let carrier = match scenario {
         FixtureScenario::SharedProfile => FixtureCarrier::Loopback,
-        FixtureScenario::Recall | FixtureScenario::PersonaRevision => FixtureCarrier::Onion,
+        FixtureScenario::Recall | FixtureScenario::PersonaRevision | FixtureScenario::MemoryClients | FixtureScenario::LearningClients => FixtureCarrier::Onion,
     };
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
@@ -126,7 +130,7 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
     // SDK credentials wrap the handshake before calling the phone signer.
     // The lower-level connectors need the fixture signer to wrap it instead.
     let make_phone = match scenario {
-        FixtureScenario::PersonaRevision => node,
+        FixtureScenario::PersonaRevision | FixtureScenario::MemoryClients | FixtureScenario::LearningClients => node,
         FixtureScenario::SharedProfile | FixtureScenario::Recall => wrapped_node,
     };
     let phone = make_phone("recall-phone", 41)?;
@@ -156,7 +160,9 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
             3,
         ),
     ];
-    let (pins, pin_text) = enroll_devices(&remote, &tenant, &devices)?;
+    let (pins, pin_text) = enroll_devices_with_policy(
+        &remote, &tenant, &devices, matches!(scenario, FixtureScenario::MemoryClients | FixtureScenario::LearningClients),
+    )?;
     serve.peer_pins_digest = Some(*blake3::hash(pin_text.as_bytes()).as_bytes());
 
     let state = remote.join(STORE);
@@ -198,13 +204,14 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
     let dispatch = owner_recall::Dispatch::default();
     let mut ingress = Some(match scenario {
         FixtureScenario::Recall => Box::pin(dispatch.mount(start())).await?,
-        FixtureScenario::SharedProfile | FixtureScenario::PersonaRevision => Box::pin(start()).await?,
+        FixtureScenario::SharedProfile | FixtureScenario::PersonaRevision | FixtureScenario::MemoryClients | FixtureScenario::LearningClients => Box::pin(start()).await?,
     });
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
         let running = ingress.as_ref().ok_or("missing fixture ingress")?;
         assert!(running.host.persistent_uia_history_available());
         if matches!(carrier, FixtureCarrier::Loopback) {
+            Box::pin(memory_clients::reject_session(running, &gateway, &phone)).await?;
             return Box::pin(shared_profile::check_loopback(
                 running,
                 &gateway,
@@ -222,7 +229,7 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
                 epoch,
             },
         };
-        if matches!(scenario, FixtureScenario::PersonaRevision) {
+        if matches!(scenario, FixtureScenario::PersonaRevision | FixtureScenario::MemoryClients | FixtureScenario::LearningClients) {
             let fixture = persona_revision::Fixture {
                 root: root.path(),
                 remote: &remote,
@@ -232,8 +239,14 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
                 instance,
                 record: &record,
             };
-            Box::pin(fixture.exercise(&mut ingress, start)).await?;
+            Box::pin(fixture.exercise(
+                &mut ingress, start, scenario,
+            )).await?;
             let mut requests = mock.requests;
+            if matches!(scenario, FixtureScenario::LearningClients) {
+                let question=requests.try_recv()?;
+                assert!(question["messages"].to_string().contains("/prefer "));
+            }
             assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
             return Ok(());
         }
@@ -351,6 +364,15 @@ fn enroll_devices(
     tenant: &TenantId,
     devices: &[(&TestNode, DeviceId, &str, u64)],
 ) -> TestResult<(PinnedPeers, String)> {
+    enroll_devices_with_policy(remote, tenant, devices, false)
+}
+
+fn enroll_devices_with_policy(
+    remote: &Path,
+    tenant: &TenantId,
+    devices: &[(&TestNode, DeviceId, &str, u64)],
+    approve_optin: bool,
+) -> TestResult<(PinnedPeers, String)> {
     let mut pins = PinnedPeers::new();
     let mut pin_text = String::new();
     let mut bindings = Vec::new();
@@ -361,7 +383,7 @@ fn enroll_devices(
             tenant: tenant.clone(),
             tier: PermissionTier::Owner,
             revoked: false,
-            approve_optin: false,
+            approve_optin,
             label: device.as_str().to_owned(),
         })?;
         pins.pin_identity(&device_node.identity)?;

@@ -21,6 +21,12 @@ leaves coverage unknown. A present row can still be degraded or disabled.
 Advisory database freshness has its own status. File integrity coverage is
 limited to the configured watches. The fanotify path remains disabled.
 
+The SDK and phone include the request time when aging the original health
+publication. A delayed or busy refresh cannot renew that timestamp. A
+retired visit or unverified source cannot establish current health. The
+phone also treats a missing expected row as a coverage alert condition.
+Presence and health remain separate checks.
+
 `findings_retained_total` counts the rows in a complete verified export,
 including rows outside the recent page. A partial read or unstable source
 leaves the total unknown. The number of displayed rows cannot establish the
@@ -63,6 +69,28 @@ Absence, expiry, an unmatched target or an inaccessible directory leave the
 affected fields unknown. Even a fresh sample describes its stated observation
 time. A historical defense receipt remains separate. Consult the responsible
 operator before changing a hold or restoring access.
+
+Use `harw dod warden status` for the opt-in flag and socket. It reports
+`policy_effect = "unknown"` because endpoint activation cannot establish
+which controls were applied. The text view of `harw dod inbox` shows up to
+three recent target observations. Use its JSON form for the complete
+returned page. Use Page Up and Page Down to inspect the available
+read-only evidence in the hosted TUI. The SDK and Android age the
+independent timer even if the remaining kernel fields are still current.
+
+The active Escalator checks receipts between reviews. During idle periods
+it gives the latest open timer priority and rotates through older pending
+receipts every three seconds. It refreshes bounded journal history every
+fifteen seconds. A slow review or unavailable peer can delay those reads.
+An active timer observation expires after ten seconds or at its original
+deadline, whichever comes first. The history view marks a report older
+than thirty seconds stale. A refreshed report describes stored history.
+None of these reads can authorize a new action or release an existing hold.
+
+See [withdrawing approval and stopping Warden](dod.md#withdrawing-approval-and-stopping-warden)
+for the separate maintenance checks. Record any unresolved delivery or
+failed cleanup against the original request identity. Do not retry it as
+a fresh request.
 
 ## Distinguish application events from kernel reports
 

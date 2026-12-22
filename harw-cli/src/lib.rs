@@ -1408,8 +1408,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::WebLogin { host, origin, step_up } => {
-                web::assistant::issue(&global, &host, &origin, step_up)
+            cli::UiaAction::WebLogin { host, origin, step_up, context_session } => {
+                web::assistant::issue(&global, &host, &origin, step_up, context_session)
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Capabilities {
@@ -1577,10 +1577,10 @@ fn run_startup_migrations(
             action: Some(cli::GatewayAction::OwnerHubOnionIdentity { .. }),
             ..
         }) => return Ok(()),
+        Some(Command::Attach(args)) if !args.in_process => return Ok(()),
         // Der Modell-Katalog und der Wissensindex lesen keine Konfiguration.
         Some(
-            Command::Attach(_)
-            | Command::Gateway {
+            Command::Gateway {
                 action: Some(cli::GatewayAction::Control(_)),
                 ..
             }
@@ -1606,6 +1606,7 @@ fn run_startup_migrations(
         None
         | Some(
             Command::Chat(_)
+            | Command::Attach(_)
             | Command::Exec(_)
             | Command::Session { .. }
             | Command::Onboard

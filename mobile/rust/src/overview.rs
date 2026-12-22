@@ -13,7 +13,8 @@ use harw_types::SessionId;
 use crate::manage::{check_client_msg_id, check_target_id, run_result};
 use crate::{ManageRunResult, MobileCore, MobileError};
 
-const NO_OVERVIEW_DETAIL: &str = "Server kennt keine Jobs- und Agenten-Übersicht (Feature overview fehlt)";
+const NO_OVERVIEW_DETAIL: &str =
+    "Server kennt keine Jobs- und Agenten-Übersicht (Feature overview fehlt)";
 
 /// Ein dauerhafter Job des Profils.
 #[derive(Clone, Debug, uniffi::Record)]
@@ -201,23 +202,27 @@ impl From<AgentsListResult> for OverviewAgents {
     }
 }
 
-fn overview_call<T, F>(core: &MobileCore, isolated: bool, call: F) -> Result<T, MobileError>
+fn overview_call<T, F>(
+    core: &MobileCore,
+    isolated: bool,
+    expected_link: Option<&str>,
+    call: F,
+) -> Result<T, MobileError>
 where
     T: Send + 'static,
-    F: for<'a> FnOnce(
-            &'a dyn harw_protocol::SessionPort,
-        ) -> harw_protocol::PortFuture<'a, T>
+    F: for<'a> FnOnce(&'a dyn harw_protocol::SessionPort) -> harw_protocol::PortFuture<'a, T>
         + Send
         + 'static,
 {
-    core.manage_call_routed(features::OVERVIEW, isolated, call).map_err(|error| match error {
-        MobileError::Denied { detail } if detail == crate::manage::NO_MANAGE_DETAIL => {
-            MobileError::Denied {
-                detail: NO_OVERVIEW_DETAIL.to_owned(),
+    core.manage_call_routed(features::OVERVIEW, isolated, expected_link, call)
+        .map_err(|error| match error {
+            MobileError::Denied { detail } if detail == crate::manage::NO_MANAGE_DETAIL => {
+                MobileError::Denied {
+                    detail: NO_OVERVIEW_DETAIL.to_owned(),
+                }
             }
-        }
-        other => other,
-    })
+            other => other,
+        })
 }
 
 #[uniffi::export]
@@ -233,18 +238,41 @@ impl MobileCore {
         states: Vec<String>,
         limit: Option<u32>,
     ) -> Result<OverviewJobs, MobileError> {
+        self.overview_jobs_on_link(states, limit, None)
+    }
+
+    pub fn overview_jobs_on_link(
+        &self,
+        states: Vec<String>,
+        limit: Option<u32>,
+        expected_link: Option<String>,
+    ) -> Result<OverviewJobs, MobileError> {
         let params = JobsListParams { states, limit };
-        overview_call(self, true, move |port| port.jobs_list(params)).map(Into::into)
+        overview_call(self, true, expected_link.as_deref(), move |port| {
+            port.jobs_list(params)
+        })
+        .map(Into::into)
     }
 
     /// `jobs.get`: Spezifikation, Statusverlauf und Ausgabe-Ende eines Jobs.
     pub fn overview_job(&self, work_id: String) -> Result<OverviewJobDetail, MobileError> {
+        self.overview_job_on_link(work_id, None)
+    }
+
+    pub fn overview_job_on_link(
+        &self,
+        work_id: String,
+        expected_link: Option<String>,
+    ) -> Result<OverviewJobDetail, MobileError> {
         check_target_id(&work_id)?;
         let params = JobTargetParams {
             work_id,
             client_msg_id: String::new(),
         };
-        overview_call(self, true, move |port| port.job_view(params)).map(Into::into)
+        overview_call(self, true, expected_link.as_deref(), move |port| {
+            port.job_view(params)
+        })
+        .map(Into::into)
     }
 
     /// `jobs.cancel` (Cap steer).
@@ -274,14 +302,29 @@ impl MobileCore {
         retry: bool,
         control_observation: Option<String>,
     ) -> Result<ManageRunResult, MobileError> {
+        self.overview_job_decide_on_link(work_id, client_msg_id, retry, control_observation, None)
+    }
+
+    pub fn overview_job_decide_on_link(
+        &self,
+        work_id: String,
+        client_msg_id: String,
+        retry: bool,
+        control_observation: Option<String>,
+        expected_link: Option<String>,
+    ) -> Result<ManageRunResult, MobileError> {
         check_target_id(&work_id)?;
         check_client_msg_id(&client_msg_id)?;
-        let action = if retry { JobAction::Retry } else { JobAction::Cancel };
+        let action = if retry {
+            JobAction::Retry
+        } else {
+            JobAction::Cancel
+        };
         let params = JobTargetParams {
             work_id,
             client_msg_id,
         };
-        let result = overview_call(self, true, move |port| {
+        let result = overview_call(self, true, expected_link.as_deref(), move |port| {
             port.job_view_control(params, action, control_observation)
         })?;
         run_result(result, jiff::Timestamp::now())
@@ -289,7 +332,17 @@ impl MobileCore {
 
     /// `agents.list`: laufende Agenten ueber alle Sessions und die Agentenbibliothek.
     pub fn overview_agents(&self) -> Result<OverviewAgents, MobileError> {
-        overview_call(self, false, move |port| port.agents_list(AgentsListParams {})).map(Into::into)
+        self.overview_agents_on_link(None)
+    }
+
+    pub fn overview_agents_on_link(
+        &self,
+        expected_link: Option<String>,
+    ) -> Result<OverviewAgents, MobileError> {
+        overview_call(self, false, expected_link.as_deref(), move |port| {
+            port.agents_list(AgentsListParams {})
+        })
+        .map(Into::into)
     }
 
     /// `agents.stop` (Cap steer).
@@ -298,6 +351,16 @@ impl MobileCore {
         session_id: String,
         agent_id: String,
         client_msg_id: String,
+    ) -> Result<ManageRunResult, MobileError> {
+        self.overview_agent_stop_on_link(session_id, agent_id, client_msg_id, None)
+    }
+
+    pub fn overview_agent_stop_on_link(
+        &self,
+        session_id: String,
+        agent_id: String,
+        client_msg_id: String,
+        expected_link: Option<String>,
     ) -> Result<ManageRunResult, MobileError> {
         check_target_id(&agent_id)?;
         check_client_msg_id(&client_msg_id)?;
@@ -309,7 +372,9 @@ impl MobileCore {
             agent_id,
             client_msg_id,
         };
-        let result = overview_call(self, false, move |port| port.agents_stop(params))?;
+        let result = overview_call(self, false, expected_link.as_deref(), move |port| {
+            port.agents_stop(params)
+        })?;
         run_result(result, jiff::Timestamp::now())
     }
 }

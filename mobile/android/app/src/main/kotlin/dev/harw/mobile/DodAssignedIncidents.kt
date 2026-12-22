@@ -23,7 +23,7 @@ internal fun MobileDodSnapshot.currentAssignment(
     row: MobileDodAssignedIncident, elapsed: Long,
 ): Boolean {
     val dispatch = inbox ?: return false
-    return source == "system" && installed && health == "readable" && healthStale == false &&
+    return currentHealth(elapsed) &&
         findingsState == "readable" && dispatch.sourceCurrent &&
         assignments?.singleOrNull { it == row } != null &&
         findings.singleOrNull { it.id == row.findingId && it.rule == row.rule &&
@@ -50,7 +50,7 @@ internal fun MobileDodSnapshot.assignedTicket(
     }
 }
 
-private fun MobileDodAssignmentAdvice.label() = when (this) {
+internal fun MobileDodAssignmentAdvice.dodAdviceLabel() = when (this) {
     MobileDodAssignmentAdvice.MONITOR_ONLY -> R.string.dod_assigned_monitor
     MobileDodAssignmentAdvice.REVIEW_COVERAGE -> R.string.dod_assigned_coverage
     MobileDodAssignmentAdvice.INSPECT_CONTROLS -> R.string.dod_assigned_controls
@@ -77,7 +77,7 @@ internal fun DodAssignedIncident(
     DodCard {
         Text(stringResource(R.string.dod_assigned_title, row.assistantName), style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.dod_assigned_finding, row.findingId, row.rule))
-        Text(stringResource(row.advice.label()))
+        Text(stringResource(row.advice.dodAdviceLabel()))
         Text(stringResource(R.string.dod_assigned_until, dodTime(row.expiresUnix)), style = MaterialTheme.typography.bodySmall)
         if (onOpen != null && ticket != null && expires != null &&
             currentSample(asOf, sample, requestedAt, plannedEnd = expires)

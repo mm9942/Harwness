@@ -110,7 +110,11 @@ impl ChatApp {
             .iter()
             .map(|role| MentionCandidate::role(*role))
             .collect();
-        if !self.project_root.is_empty() {
+        if let Some(sandbox) = &self.sandbox
+            && sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+            && !self.project_root.is_empty()
+            && std::fs::canonicalize(&self.project_root)
+                .is_ok_and(|root| root == sandbox.workspace().canonical_root()) {
             candidates.extend(
                 scan_mention_candidates(
                     std::path::Path::new(&self.project_root),

@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use harw_session_remote::{OnionLocator, alias::validate_alias};
 use harw_tui::hosted::HostedConnector as _;
-use harwness_sdk::DodSnapshot;
+use harwness_sdk::{DodOverviewSource, DodSnapshot};
 use tokio::sync::OnceCell;
 
 use super::{PinnedSource, Source};
@@ -16,6 +16,7 @@ const MAX_SOURCES: usize = 8;
 pub(crate) struct AssignmentVisit {
     pinned: Arc<PinnedSource>,
     source: OnceCell<Source>,
+    overview: OnceCell<DodOverviewSource>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     route: OnceCell<harw_session_remote::rollover::ExternalRolloverRoute>,
 }
@@ -58,6 +59,7 @@ impl AssignmentVisit {
             selected.push(Arc::new(Self {
                 pinned: Arc::new(pinned),
                 source: OnceCell::new(),
+                overview: OnceCell::new(),
                 #[cfg(all(target_os = "linux", feature = "onion"))]
                 route: OnceCell::new(),
             }));
@@ -78,13 +80,17 @@ impl AssignmentVisit {
             return false;
         }
         self.pinned.verify().is_ok()
+            && self
+                .overview
+                .get()
+                .is_none_or(DodOverviewSource::is_current)
     }
 
     pub(crate) async fn verify(&self) -> bool {
         self.pinned.verify_caller().await.is_ok() && self.current()
     }
 
-    pub(crate) async fn read(&self) -> Result<DodSnapshot, ()> {
+    async fn client(&self) -> Result<&harwness_sdk::DodClient, ()> {
         // Never follow a changed route to confirm an earlier observation.
         if self.source.get().is_some() && !self.current() {
             return Err(());
@@ -100,9 +106,10 @@ impl AssignmentVisit {
         if self.route.get().is_some_and(|route| route.is_retired()) {
             return Err(());
         }
-        // Never call the general snapshot, traverse an inbox or open journal
-        // recovery here. A peer without the narrow capability is unavailable.
-        let result = client.read_assignments().await.map_err(|_| ())?;
+        Ok(client)
+    }
+
+    async fn hold_route(&self) -> Result<(), ()> {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(owner) = self.pinned.rollover().await.map_err(|_| ())? {
             self.route
@@ -116,6 +123,44 @@ impl AssignmentVisit {
                 })
                 .await?;
         }
+        self.verify().await.then_some(()).ok_or(())
+    }
+
+    /// Bind identity only. All selected visits finish this phase before
+    /// any request for advisories under the chosen issuer.
+    pub(crate) async fn bind(&self) -> Result<(), ()> {
+        let client = self.client().await?;
+        self.overview
+            .get_or_try_init(|| client.overview_source())
+            .await
+            .map_err(|_| ())?;
+        self.hold_route().await
+    }
+
+    pub(crate) async fn read(&self, issuer: Option<&Self>) -> Result<DodSnapshot, ()> {
+        // Never switch to a different issuer, full alert read or decision
+        // operation after a missing binding, denial or source timeout.
+        let result = if let Some(issuer) = issuer {
+            if !self.verify().await || !issuer.verify().await {
+                return Err(());
+            }
+            let observer = issuer.overview.get().ok_or(())?;
+            let source = self.overview.get().ok_or(())?;
+            let page = source.read_assignments(observer).await.map_err(|_| ())?;
+            if !issuer.verify().await {
+                return Err(());
+            }
+            page
+        } else {
+            let page = self
+                .client()
+                .await?
+                .read_assignments()
+                .await
+                .map_err(|_| ())?;
+            self.hold_route().await?;
+            page
+        };
         if !result.assignments_supported || !self.verify().await {
             return Err(());
         }
@@ -147,7 +192,7 @@ fn targets(
             };
             let locator: OnionLocator = endpoint.parse().map_err(|_| ())?;
             if alias != name
-                || !locators.insert(locator.to_string())
+                || !locators.insert(locator.host().to_owned())
                 || !identities.insert(expected_node.clone())
             {
                 return Err(());

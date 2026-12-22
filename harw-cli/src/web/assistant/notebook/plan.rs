@@ -5,6 +5,7 @@ pub(super) enum Step {
     List,
     Open(Entry),
     Preview(Change),
+    Suggest(suggestion::Draft),
     Confirm,
     Renew,
 }
@@ -86,6 +87,7 @@ impl Notebook {
         // data, a wrong handle or an interrupted transmission.
         let proposed = self.review.take();
         let (action, step) = match operation {
+            Op::Suggest { .. } | Op::ConfirmSuggestion { .. } => return Err(Failure::Review),
             Op::List { query, archived } => (
                 Action::List {
                     query,

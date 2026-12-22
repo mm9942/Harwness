@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_document_add">Choisir un document local</string>
+    <string name="personal_document_file">Référence de fichier</string>
+    <string name="personal_document_image">Référence d’image (JPEG ou PNG)</string>
+    <string name="personal_document_text">Citer un fichier texte UTF-8</string>
+    <string name="personal_document_privacy">Les références indiquent seulement la taille et la somme SHA-256, jusqu’à 8 Mio. La citation reprend le texte entier, jusqu’à 2 048 octets. L’envoi partage le brouillon avec cette conversation et son modèle.</string>
+    <string name="personal_document_waiting">Document sélectionné. Rouvrez cet assistant et ses derniers messages pour vérifier le brouillon dans les cinq minutes.</string>
+    <string name="personal_document_discard">Retirer le document</string>
+    <string name="personal_document_review">Ajouter au brouillon pour vérification</string>
+    <string name="personal_document_failed">Préparation du document impossible. Vérifiez la sélection, le format et la taille.</string>
+</resources>

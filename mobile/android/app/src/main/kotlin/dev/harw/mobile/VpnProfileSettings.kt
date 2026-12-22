@@ -54,6 +54,22 @@ internal data class VpnProfileSettings(
 internal class VpnSettingsStore(context: Context) {
     private val preferences = context.getSharedPreferences("harw_vpn", Context.MODE_PRIVATE)
 
+    /** A persistent selection is a gate even while Android is rebuilding its
+     * service. Malformed stored policy cannot authorize an ordinary route. */
+    fun requiresProtectedChat(legacyProfileKey: String): Boolean = synchronized(policyLock) {
+        try {
+            when (val selected = preferences.all[PolicyKey]) {
+                null -> preferences.getString(legacyProfileKey, null)?.let {
+                    JSONObject(it).getBoolean("enabled")
+                } ?: false
+                is String -> selected.isNotEmpty()
+                else -> true
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     fun policyKey(legacyProfileKey: String?): String? = synchronized(policyLock) {
         when (val selected = preferences.all[PolicyKey]) {
             null -> legacyProfileKey?.takeIf { read(it).enabled }

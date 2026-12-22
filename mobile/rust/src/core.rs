@@ -59,6 +59,8 @@ pub(crate) mod auto_title;
 pub(crate) mod uia_model;
 pub(crate) mod local_assistant_sessions;
 pub(crate) mod dod_link;
+#[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+pub(crate) mod dod_overview;
 
 use route::{Dialer, available_routes, route_label, route_plan};
 
@@ -132,6 +134,8 @@ struct Shared {
     device: Mutex<DeviceHandles>,
     #[cfg(feature = "onion")]
     owner_status_active: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+    dod_overview: dod_overview::Visits,
     #[cfg(feature = "onion")]
     personal_uia_reader: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
@@ -359,6 +363,7 @@ enum SubmissionState {
 }
 
 struct Link {
+    overview_id: String,
     backend: Backend,
     stop: CancellationToken,
     failure: watch::Sender<Option<LinkIssue>>,
@@ -367,6 +372,13 @@ struct Link {
 }
 
 impl Link {
+    fn require_visit(&self, expected: Option<&str>) -> Result<(), MobileError> {
+        if expected.is_some_and(|id| id != self.overview_id.as_str()) {
+            return Err(MobileError::Disconnected);
+        }
+        Ok(())
+    }
+
     async fn approval_request<T>(
         &self,
         request: impl Future<Output = Result<T, PortError>>,
@@ -742,6 +754,7 @@ impl MobileCore {
             tor,
             attempt: state.attempt,
             next_retry_at_ms: state.next_retry_at_ms,
+            overview_link: active.as_ref().map(|link| link.overview_id.clone()),
             dod_link_generation: active.as_ref().and_then(|link| link.dod.as_ref().map(|dod| dod.generation())),
         }
     }
@@ -886,8 +899,17 @@ impl MobileCore {
     }
 
     pub fn adopt_session(&self, session_id: String) -> Result<MobileSession, MobileError> {
+        self.adopt_session_on_link(session_id, None)
+    }
+
+    pub fn adopt_session_on_link(
+        &self,
+        session_id: String,
+        expected_link: Option<String>,
+    ) -> Result<MobileSession, MobileError> {
         let id = parse_session_id(session_id)?;
         let link = self.projects_link()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(link.backend.port().adopt(id))
                 .await
@@ -900,7 +922,17 @@ impl MobileCore {
         project_key: String,
         title: Option<String>,
     ) -> Result<MobileSession, MobileError> {
+        self.create_in_project_on_link(project_key, title, None)
+    }
+
+    pub fn create_in_project_on_link(
+        &self,
+        project_key: String,
+        title: Option<String>,
+        expected_link: Option<String>,
+    ) -> Result<MobileSession, MobileError> {
         let link = self.projects_link()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(
                 link.backend
@@ -917,8 +949,18 @@ impl MobileCore {
         session_id: String,
         project_key: String,
     ) -> Result<MobileSessionRow, MobileError> {
+        self.set_project_on_link(session_id, project_key, None)
+    }
+
+    pub fn set_project_on_link(
+        &self,
+        session_id: String,
+        project_key: String,
+        expected_link: Option<String>,
+    ) -> Result<MobileSessionRow, MobileError> {
         let session_id = parse_session_id(session_id)?;
         let link = self.projects_link()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(link.backend.port().set_project(SetProjectParams {
                 session_id,
@@ -934,8 +976,18 @@ impl MobileCore {
         session_id: String,
         title: String,
     ) -> Result<MobileSessionRow, MobileError> {
+        self.rename_session_on_link(session_id, title, None)
+    }
+
+    pub fn rename_session_on_link(
+        &self,
+        session_id: String,
+        title: String,
+        expected_link: Option<String>,
+    ) -> Result<MobileSessionRow, MobileError> {
         let session_id = parse_session_id(session_id)?;
         let link = self.projects_link()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(
                 link.backend
@@ -949,8 +1001,18 @@ impl MobileCore {
 
     /// `session.set_model`: `model` is `<provider>/<modell>`; applies from the next message of the session.
     pub fn set_session_model(&self, session_id: String, model: String) -> Result<(), MobileError> {
+        self.set_session_model_on_link(session_id, model, None)
+    }
+
+    pub fn set_session_model_on_link(
+        &self,
+        session_id: String,
+        model: String,
+        expected_link: Option<String>,
+    ) -> Result<(), MobileError> {
         let session_id = parse_session_id(session_id)?;
         let link = self.shared.state().active()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(
                 link.backend
@@ -966,8 +1028,18 @@ impl MobileCore {
         session_id: String,
         archived: bool,
     ) -> Result<MobileSessionRow, MobileError> {
+        self.archive_session_on_link(session_id, archived, None)
+    }
+
+    pub fn archive_session_on_link(
+        &self,
+        session_id: String,
+        archived: bool,
+        expected_link: Option<String>,
+    ) -> Result<MobileSessionRow, MobileError> {
         let session_id = parse_session_id(session_id)?;
         let link = self.projects_link()?;
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             link.request(link.backend.port().archive(ArchiveParams {
                 session_id,
@@ -992,6 +1064,14 @@ impl MobileCore {
     }
 
     pub fn create_session(&self, title: Option<String>) -> Result<MobileSession, MobileError> {
+        self.create_session_on_link(title, None)
+    }
+
+    pub fn create_session_on_link(
+        &self,
+        title: Option<String>,
+        expected_link: Option<String>,
+    ) -> Result<MobileSession, MobileError> {
         let link = self.shared.state().active()?;
         if !link.backend.granted().steer {
             return Err(MobileError::Denied {
@@ -999,6 +1079,7 @@ impl MobileCore {
             });
         }
         let shared = Arc::clone(&self.shared);
+        link.require_visit(expected_link.as_deref())?;
         self.run(async move {
             let params = CreateParams {
                 workspace: None,
@@ -1018,8 +1099,19 @@ impl MobileCore {
         before_item: String,
         title: Option<String>,
     ) -> Result<MobileSession, MobileError> {
+        self.fork_session_on_link(source_session_id, before_item, title, None)
+    }
+
+    pub fn fork_session_on_link(
+        &self,
+        source_session_id: String,
+        before_item: String,
+        title: Option<String>,
+        expected_link: Option<String>,
+    ) -> Result<MobileSession, MobileError> {
         let source = parse_session_id(source_session_id)?;
         let link = self.shared.state().active()?;
+        link.require_visit(expected_link.as_deref())?;
         if !link.backend.granted().steer {
             return Err(MobileError::Denied {
                 detail: "This device cannot create sessions".into(),
@@ -1844,6 +1936,7 @@ impl MobileCore {
                 }
                 let (failure, failure_rx) = watch::channel(None);
                 let link = Arc::new(Link {
+                    overview_id: harw_types::SessionId::new().to_string(),
                     backend,
                     stop: run.child_token(),
                     failure,
@@ -2149,15 +2242,24 @@ impl MobileCore {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
     {
-        self.manage_call_routed(feature, false, call)
+        self.manage_call_routed(feature, false, None, call)
     }
 
-    pub(crate) fn manage_call_routed<T, F>(&self, feature: &'static str, isolated: bool, call: F) -> Result<T, MobileError>
+    pub(crate) fn manage_call_routed<T, F>(
+        &self,
+        feature: &'static str,
+        isolated: bool,
+        expected_link: Option<&str>,
+        call: F,
+    ) -> Result<T, MobileError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a dyn SessionPort) -> PortFuture<'a, T> + Send + 'static,
     {
+        // The check and the request share this exact Arc. Reconnecting after
+        // the UI captured a row cannot retarget it to another host or session.
         let link = self.shared.state().active()?;
+        link.require_visit(expected_link)?;
         if !link.backend.features().iter().any(|f| f == feature) {
             let detail = if feature == features::STEPUP {
                 crate::manage::NO_STEPUP_DETAIL
@@ -2389,6 +2491,7 @@ async fn drive_connection(
         let dod = dod_link::DodLink::new(route, &profile, &connection);
         let (failure, failure_rx) = watch::channel(None);
         let link = Arc::new(Link {
+            overview_id: harw_types::SessionId::new().to_string(),
             backend: connection,
             stop: run.child_token(),
             failure,
@@ -3471,6 +3574,7 @@ mod profile_tests {
         .await?;
         let shared = Arc::new(Shared::default());
         let link = Arc::new(Link {
+            overview_id: harw_types::SessionId::new().to_string(),
             backend,
             stop: CancellationToken::new(),
             failure: watch::channel(None).0,

@@ -35,12 +35,14 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
+pub(crate) use persona::installed_profile_base;
 pub(crate) use persona::{PersonaArgs, installed_base as installed_persona_base, run as run_persona};
 #[cfg(test)]
 pub(crate) use persona::run_json as run_persona_json;
 pub(crate) use storage::{MemoryRecord, RecallDirectory};
 pub(crate) use correction::matches_source;
 pub(crate) use spaces::{with_outreach_fact, SpaceSelection};
+pub(crate) use spaces::install_memory;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) use spaces::MemorySource;
 #[cfg(test)]

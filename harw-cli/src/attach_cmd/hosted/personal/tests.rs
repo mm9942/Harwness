@@ -7,7 +7,7 @@ use harwness_sdk::AssistantHistoryMessage;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn row(id: &str) -> TestResult<Snapshot> {
+pub(super) fn row(id: &str) -> TestResult<Snapshot> {
     Ok(serde_json::from_value(json!({
         "instance": {
             "key": {
@@ -38,6 +38,8 @@ fn typed_personal_entry_rejects_text_secrets_and_implicit_changes() -> TestResul
     assert!(parse(&["--host", "studio", "send"]).is_err());
     assert!(parse(&["--host", "studio", "resume"]).is_err());
     assert!(parse(&["--host", "studio", "inbox"]).is_ok());
+    assert!(parse(&["--host", "studio", "assigned"]).is_ok());
+    assert!(parse(&["--host", "studio", "assigned", "--answer", "allow"]).is_err());
     assert!(parse(&["--host", "studio", "mark-read"]).is_err());
     assert!(parse(&["--host", "studio", "apply", "--index", "1"]).is_err());
     assert!(parse(&["--host", "studio", "history", "--part", "2"]).is_err());
@@ -82,6 +84,85 @@ fn typed_personal_entry_rejects_text_secrets_and_implicit_changes() -> TestResul
     };
     assert!(grant(&["--expires-at", "2030-01-01T10:00:00Z"]).is_ok());
     assert!(grant(&["--until-revoked", "--read-conversation", "--send-messages"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn independent_owner_commands_bind_their_own_input_and_confirmations() -> TestResult {
+    let parse = |args: &str| {
+        Cli::try_parse_from(
+            [
+                "harw",
+                "uia",
+                "chat",
+                "--host",
+                "studio",
+                "--instance",
+                "one",
+            ]
+            .into_iter()
+            .chain(args.split_whitespace()),
+        )
+    };
+    for good in [
+        "draft --kind text",
+        "draft --kind file",
+        "draft --kind image",
+        "suggest-note --item turn --review t",
+        "suggest-note --item turn --review t --confirm c",
+        "endpoints",
+        "endpoints --review t",
+        "learning list",
+        "learning approve --review t",
+        "learning reject --review t",
+        "memory overview",
+        "memory search --filter-stdin --offset 10 --review t",
+        "memory get --space private --fact coffee --review t",
+        "memory save --space private --fact coffee --revision 0 --review t",
+        "memory select --read private --read shared --write private --revision 4 --review t",
+        "memory revoke --space private --fact coffee --right outreach --revision 2 --review t --confirm c",
+        "planning inspect",
+        "planning edit-goal --id alias --revision 3 --review t",
+        "planning block-task --id alias --revision 4 --review t --confirm c --until 2027-01-03T08:30:00Z",
+        "scheduling inspect",
+        "scheduling pause --id item --revision 1 --review t",
+        "scheduling remind --id wake --note day --note-revision 3 --time-zone UTC --due-at 2027-01-03T08:30:00Z --expires-at 2027-01-03T09:30:00Z --review t",
+        "outreach inspect",
+        "outreach watch --enabled false --revision 5 --review t",
+        "outreach quiet-hours --id alias --revision 5 --from 21:00 --to 07:00 --review t",
+        "outreach pause --revision 5 --pause-until 2027-01-03T08:30:00Z --review t",
+    ] {
+        parse(good)?;
+    }
+    for bad in [
+        "draft --kind file --path private-name",
+        "draft --kind text --send",
+        "draft --kind image --review t",
+        "draft --kind raw",
+        "suggest-note --item turn",
+        "suggest-note --item turn --review t --text secret",
+        "suggest-note --item turn --review t --revision 2",
+        "endpoints --capture",
+        "learning approve",
+        "learning approve --review t --field role",
+        "memory search --query secret",
+        "memory save --space private --fact coffee --revision 0 --review t --text secret",
+        "memory forget --space private --fact coffee --revision 1",
+        "memory select --write new",
+        "memory revoke --space private --fact coffee --revision 2 --review t",
+        "planning edit-task --id task --revision 2 --review t --text hidden",
+        "planning edit-task --id task --revision 2 --review t --confirm c",
+        "planning block-goal --id goal --revision 2 --review t --until 2027-01-03T08:30:00Z",
+        "planning start",
+        "scheduling resume --id item --revision 2 --review t",
+        "scheduling cancel --id item --revision 2 --review t --confirm c",
+        "scheduling remind --id wake --message secret",
+        "outreach watch --review t --revision 1",
+        "outreach withdraw --revision 5 --review t",
+        "outreach stop --review t --revision 1 --confirm c",
+    ] {
+        assert!(parse(bad).is_err(), "unexpectedly admitted {bad}");
+    }
     Ok(())
 }
 

@@ -3,14 +3,17 @@
 //! resumes the source target or retries an ambiguous effect.
 
 mod environment;
+mod launch;
 mod payload;
 
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use harw_job_runtime::{
-    AttemptId, Coordinator, JobHandle, JobResult, LifecycleState, LinuxExecutor, Persistence,
-    SandboxReport, StoredJob, SubmitOptions,
+    AttemptId, Coordinator, Executor as JobExecutor, JobHandle, JobResult, JobState,
+    LifecycleState, Persistence, RunnerId, SandboxReport, StoredJob, SubmitOptions,
+    coordinator::{ATTEMPTS_SIDECAR, AttemptRecord, attempt_id_for},
 };
 use harw_job_store::{FsJobRecordStore, RecordStore};
 use harw_session_host::HostError;
@@ -28,8 +31,9 @@ use environment::{Artifact, Environment};
 use payload::Input;
 
 const PARSER: &str = "/usr/bin/jq";
+const RUNNER: &str = "dod-analysis";
 const SCRATCH_BYTES: u64 = 4 << 20;
-type AnalysisRunner = Coordinator<FsJobRecordStore, LinuxExecutor>;
+type AnalysisRunner = Coordinator<FsJobRecordStore, launch::Executor>;
 
 fn failure() -> HostError {
     denied("Analyse nicht bestätigt. Nur den ursprünglichen Job prüfen, nicht erneut einreichen.")
@@ -85,7 +89,7 @@ impl Execution {
             .remote_dir()
             .join(environment::name(self.plan))
             .join("jobs");
-        open_private(&path)?;
+        let directory = open_private(&path)?;
         if path.canonicalize()? != path {
             return Err(failure());
         }
@@ -97,27 +101,75 @@ impl Execution {
             return Err(failure());
         }
         let original = page.records.pop().ok_or_else(failure)?;
-        if original.scope != environment::scope(session, self.plan)?
+        let scope = environment::scope(session, self.plan)?;
+        let attempt =
+            attempt_id_for(&original.job.id, original.lease_epoch).map_err(|_| failure())?;
+        if original.scope != scope
             || match &self.status {
                 Status::Reserved => false,
-                Status::Submitted { job, .. } | Status::Finished { job, .. } => {
-                    *job != original.job.id
+                Status::Submitted {
+                    job,
+                    attempt: expected,
                 }
+                | Status::Finished {
+                    job,
+                    attempt: expected,
+                    ..
+                } => *job != original.job.id || expected != &attempt || original.lease_epoch == 0,
             }
+        {
+            return Err(failure());
+        }
+        let completion = if original.completion.is_some() {
+            let bytes = store
+                .read_sidecar(ATTEMPTS_SIDECAR, attempt.as_str())
+                .map_err(|_| failure())?
+                .ok_or_else(failure)?;
+            type Identity = <launch::Executor as JobExecutor>::Identity;
+            let record = AttemptRecord::<Identity>::from_bytes(attempt.as_str(), &bytes)
+                .map_err(|_| failure())?;
+            let runner = RunnerId::new(RUNNER).map_err(|_| failure())?;
+            if !record.matches_completion(&original, &scope, &runner, &attempt)
+                || record.recovered
+                || matches!(&self.status, Status::Finished { lifecycle, sandbox, .. }
+                    if *lifecycle != record.state || *sandbox != record.sandbox)
+            {
+                return Err(failure());
+            }
+            Some(json!({
+                "attempt":record.attempt_id, "lifecycle":record.state,
+                "sandbox":record.sandbox, "launcher_started":record.started_at.is_some(),
+            }))
+        } else {
+            if matches!(self.status, Status::Finished { .. })
+                || !matches!(
+                    original.job.state,
+                    JobState::Pending | JobState::Ready | JobState::Running
+                )
+            {
+                return Err(failure());
+            }
+            None
+        };
+        if store
+            .load(original.job.id.as_str())
+            .map_err(|_| failure())?
+            != original
+            || !environment::same_identity(&directory, &open_private(&path)?)?
         {
             return Err(failure());
         }
         Ok(json!({
             "job":original.job.id, "job_state":original.job.state,
             "lease_epoch":original.lease_epoch, "completion_recorded":original.completion.is_some(),
-            "automatic_retry":false,
+            "completion":completion, "automatic_retry":false, "output_recovered":false,
         }))
     }
 }
 
 struct Pending {
     coordinator: AnalysisRunner,
-    artifact: Artifact,
+    artifact: Arc<Artifact>,
     handle: JobHandle,
     expected: State,
     expires_unix: i64,
@@ -157,7 +209,7 @@ pub(super) fn run(
         frame.revalidate(&assignment.source)?;
         require_delegate_owner(session.target.remote_dir(), session.target.member())?;
         let grant = assignment.grant.as_ref().ok_or(HostError::Revoked)?;
-        if grant.expires_unix <= now().saturating_add(12)
+        if grant.expires_unix <= now().saturating_add(payload::WALL_SECONDS + 2)
             || assignment
                 .execution
                 .as_ref()
@@ -201,6 +253,7 @@ pub(super) fn run(
             "sandbox":"required_bwrap_trampoline", "network":"denied",
             "workspace":"readonly_single_document", "max_attempts":1,
             "resources":spec.spec.resources, "scratch_bytes":SCRATCH_BYTES,
+            "wall_seconds":payload::WALL_SECONDS,
             "output_limit_per_stream":payload::MAX_OUTPUT,
             "approval_expires_unix":grant.expires_unix,
             "retention":"private_job_metadata_and_digest_only",
@@ -218,12 +271,14 @@ pub(super) fn run(
 
         // A crash from here on leaves a consumed approval. Do not repair
         // uncertainty by submitting a new work id.
-        let artifact = Artifact::create(session, locked.remote, plan, &input)?;
+        let artifact = Arc::new(Artifact::create(session, locked.remote, plan, &input)?);
         let current = Environment::inspect(session)?;
         if current.platform != environment.platform {
             return Err(failure());
         }
-        let coordinator = current.coordinator(session, &artifact.directory, plan)?;
+        let gate = Arc::new(OnceLock::new());
+        let coordinator =
+            current.coordinator(session, &artifact.directory, plan, Arc::clone(&gate))?;
         artifact.verify(&input)?;
         frame.revalidate(&assignment.source)?;
         assignment.authorize(&locked.principal, &session.args.action, now())?;
@@ -231,6 +286,7 @@ pub(super) fn run(
             persistence: Persistence::MetadataOnly,
             ..SubmitOptions::default()
         };
+        let command = spec.spec.clone();
         let (handle, _) = session
             .runtime
             .block_on(coordinator.submit_with(spec, options))
@@ -249,6 +305,15 @@ pub(super) fn run(
                 return Err(error);
             }
         };
+        // The current-thread runtime cannot release the Linux executor until
+        // the owner record durably names this exact attempt. A premature or
+        // repeated launch observes a closed gate and fails before spawn.
+        let release = launch::Release::new(session, &expected, frame, &artifact, &input, command);
+        if gate.set(release).is_err() {
+            handle.cancel();
+            let _ = session.runtime.block_on(handle.wait());
+            return Err(failure());
+        }
         Ok((
             view,
             Some(Pending {
@@ -342,9 +407,11 @@ fn finish(
         require_delegate_owner(session.target.remote_dir(), session.target.member())?;
         frame.revalidate(&assignment.source)?;
         let receipt = status(Some(digest(&report)?));
+        let execution = assignment.execution.as_ref().ok_or_else(failure)?;
         update(&locked, receipt.clone())?;
         Ok(json!({
             "state":"analysis_verified", "record_digest":evidence.record,
+            "plan":execution.plan, "grant_revision":execution.grant, "input_digest":digest(&input)?,
             "source":assignment.source, "receipt":receipt, "result":report,
             "defense_authority":false, "source_target_changed":false,
         }))
@@ -358,4 +425,5 @@ fn same_outcome(live: &JobResult, durable: &JobResult) -> bool {
         && live.sandbox == durable.sandbox
         && live.exit == durable.exit
         && live.cancellation == durable.cancellation
+        && live.recovered == durable.recovered
 }

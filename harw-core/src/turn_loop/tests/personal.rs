@@ -99,6 +99,8 @@ async fn personal_compose_skips_provider_ingress_and_keeps_the_legacy_request_pa
         .ok_or(TestError::Missing("personal compose request"))?;
         assert!(request.system_prompt.contains(wording));
         assert!(request.system_prompt.contains("effects require separate authorization"));
+        assert!(request.system_prompt.contains("one self-contained draft"));
+        assert!(request.system_prompt.contains("Never claim this reply saved a note"));
         assert!(request.system_prompt.contains(harw_instructions::DATA_BLOCK_NOTICE));
         for marker in [
             "## Working environment",

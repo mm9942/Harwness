@@ -10,6 +10,7 @@ pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
 mod state;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use harw_dod_client::FindingsCursor;
 use harw_ops::dod_assignment::{
@@ -70,7 +71,7 @@ struct Session<'a> {
     global: &'a GlobalArgs,
     args: &'a DodAssistantArgs,
     home: PathBuf,
-    target: Target,
+    target: Arc<Target>,
     runtime: Runtime,
 }
 
@@ -93,7 +94,7 @@ impl<'a> Session<'a> {
             global,
             args,
             home,
-            target,
+            target: Arc::new(target),
             runtime,
         };
         session.locked(|_| Ok(()))?;
@@ -386,10 +387,16 @@ impl Frame {
         let at = now();
         if self.installation()? != *expected
             || snapshot.source != dod::ExportSource::System
+            || !snapshot.installed
             || !inbox.source_current
             || snapshot.health != dod::ReadState::Readable
             || snapshot.health_schema_version != Some(1)
             || snapshot.health_stale != Some(false)
+            || !snapshot.health_written_unix.is_some_and(|written| {
+                written > 0
+                    && written <= snapshot.as_of_unix
+                    && written.abs_diff(at) <= harw_types::dod_health::MAX_HEALTH_AGE_SECS
+            })
             || snapshot.findings_state != dod::ReadState::Readable
             || [snapshot.as_of_unix, inbox.as_of_unix]
                 .iter()

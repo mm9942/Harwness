@@ -952,6 +952,7 @@ private fun TerminalViewport(
                             val percent = pinch.update(
                                 event.calculateZoom(), currentZoom,
                                 pinchViewport(size.width, size.height), tab.pendingResize != null,
+                                pointerCount = pressed.size,
                             )
                             if (percent != null) {
                                 if (!pinching) {
@@ -1069,8 +1070,13 @@ private fun TerminalViewport(
                 TerminalZoomBadge.Phase.Retained -> R.string.remote_terminal_zoom_retained
             }
             val description = stringResource(label, badge.percent)
+            val labelText = "${badge.percent}%"
+            val labelStyle = MaterialTheme.typography.titleLarge
+            val size = measurer.measure(AnnotatedString(labelText), style = labelStyle).size
+            val diameter = maxOf(76.dp, with(density) { (size.width + size.height).toDp() })
+                .coerceAtMost(minOf(maxWidth, maxHeight))
             Box(
-                Modifier.align(Alignment.Center).size(76.dp).background(Color.Black.copy(alpha = 0.9f), CircleShape)
+                Modifier.align(Alignment.Center).size(diameter).background(Color.Black.copy(alpha = 0.9f), CircleShape)
                     .clearAndSetSemantics {
                         contentDescription = description
                         if (badge.phase == TerminalZoomBadge.Phase.Displayed || badge.phase == TerminalZoomBadge.Phase.Retained) {
@@ -1080,9 +1086,10 @@ private fun TerminalViewport(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    "${badge.percent}%",
+                    labelText,
                     color = Color.White,
-                    style = MaterialTheme.typography.titleLarge,
+                    style = labelStyle,
+                    softWrap = false,
                     maxLines = 1,
                 )
                 if (badge.phase == TerminalZoomBadge.Phase.Requested) {

@@ -255,7 +255,7 @@ impl PersonalUiaCatalog {
 
     /// Admit one outbound poll under the exact immutable catalog revision.
     /// A concurrent replacement or unrecognized lock refuses delivery.
-    pub(crate) fn with_current_delivery<T>(
+    pub fn with_current_delivery<T>(
         &self,
         instance: &AssistantInstanceRef,
         expected: &PersonalUiaRecord,
@@ -282,11 +282,21 @@ impl PersonalUiaCatalog {
         }
         let _lock = self.try_read_lock()?;
         for &record in expected {
-            if self.read(&record.instance)?.as_ref() != Some(record) {
+            if self.read(&record.instance)?.as_ref() != Some(record)
+                || !self.mounted_custody_current(record)
+            {
                 return Err(HostError::Revoked);
             }
         }
         action()
+    }
+
+    // Maintenance readers may have their own narrower cleanup authority.
+    // If a mounted guard is present, losing custody must also stop effects
+    // which do not need a separate conversation read.
+    fn mounted_custody_current(&self, record: &PersonalUiaRecord) -> bool {
+        record.lifecycle.host.is_none()
+            || self.custody_guard.get().is_none_or(|guard| guard(record))
     }
 
     fn try_read_lock(&self) -> Result<File, HostError> {
@@ -306,6 +316,7 @@ impl PersonalUiaCatalog {
     /// The caller holds this catalog's read lock over the exact record.
     pub(crate) fn current_turn_route(&self, current: &PersonalUiaRecord) -> bool {
         current.is_active()
+            && self.mounted_custody_current(current)
             && current.model_route.is_some()
             && (current.profile_policy.is_none()
                 || self
@@ -399,6 +410,7 @@ impl PersonalUiaCatalog {
         // A definition edit or an approved profile change can never resume
         // a paused assistant or change the custody of a released instance.
         if !record.is_active()
+            || !self.mounted_custody_current(record)
             || current.as_ref().map(|old| &old.lifecycle)
                 .map_or_else(|| !record.lifecycle.is_legacy(), |old| old != &record.lifecycle)
         {

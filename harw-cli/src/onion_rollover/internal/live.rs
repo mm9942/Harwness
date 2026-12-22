@@ -43,15 +43,25 @@ fn primary_publication(run: &AgentProbeRun) -> TestResult<OnionPublication> {
 #[ignore = "requires HARW_TEST_LIVE_INTERNAL_ONION=1 and three disposable Tor publishers"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn installed_internal_cutover_preserves_one_client_job_and_cursor() -> TestResult {
+    run(false).await
+}
+
+#[ignore = "requires HARW_TEST_LIVE_INTERNAL_ONION=1 and three disposable Tor publishers"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supervised_internal_cutover_preserves_one_client_job_and_cursor() -> TestResult {
+    run(true).await
+}
+
+async fn run(supervised: bool) -> TestResult {
     if std::env::var("HARW_TEST_LIVE_INTERNAL_ONION").as_deref() != Ok("1") {
         return Err("live Internal Onion fixture was not explicitly enabled".into());
     }
     let (root, client, client_spec, deployment, trial, internal_spec) =
-        tokio::task::spawn_blocking(|| -> TestResult<_> {
+        tokio::task::spawn_blocking(move || -> TestResult<_> {
             let root = private_root()?;
             let path = root.path().canonicalize()?;
             let (client, spec) = client::Client::provision(&path)?;
-            let deployment = fixture::Deployment::provision(&path, &client.gateway)?;
+            let deployment = fixture::Deployment::configure(&path, &client.gateway, supervised)?;
             let (trial, internal) = deployment.controller()?;
             Ok((root, client, spec, deployment, trial, internal))
         })
@@ -111,7 +121,13 @@ async fn installed_internal_cutover_preserves_one_client_job_and_cursor() -> Tes
             root.path().join("dial/state"),
             root.path().join("dial/cache"),
         ))?;
+        if let Some(operator) = &deployment.operator {
+            operator.prepare()?;
+        }
         let pending = deployment.offer().await?;
+        if let Some(operator) = &deployment.operator {
+            operator.request_commit()?;
+        }
         let transition = recipient::cutover(&deployment, &dial, &primary, &manager, pending);
         let ack = timeout_at(
             Instant::now() + Duration::from_secs(900),
@@ -120,6 +136,9 @@ async fn installed_internal_cutover_preserves_one_client_job_and_cursor() -> Tes
         .await??;
         assert!(published.is_live() && !primary.is_live());
         deployment.confirmed(&ack).await?;
+        if let Some(operator) = &deployment.operator {
+            operator.retired()?;
+        }
         Ok(())
     }
     .await;
@@ -128,6 +147,9 @@ async fn installed_internal_cutover_preserves_one_client_job_and_cursor() -> Tes
     })
     .await?;
     outcome?;
+    if let Some(operator) = &deployment.operator {
+        assert_eq!(operator.status()?["operator_online"], false);
+    }
     // Reopen against the same independently provisioned pins after the
     // supervisor released its single-writer lease. Only generation two can boot.
     tokio::task::spawn_blocking(move || deployment.verify_reopen()).await??;

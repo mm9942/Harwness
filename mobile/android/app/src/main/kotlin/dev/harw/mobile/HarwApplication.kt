@@ -5,7 +5,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal class HarwApplication : Application() {
-    val connection by lazy { HarwConnection(applicationContext) }
+    private val cloud by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { lazy { HarwConnection(applicationContext) } }
+    val connection get() = cloud.value
+    val existingConnection get() = if (cloud.isInitialized()) cloud.value else null
     val localConnection by lazy { HarwConnection(applicationContext, localBackend = true) }
     private val currentTerminalService = MutableStateFlow<RemoteTerminalServiceOwner?>(null)
     val terminalService = currentTerminalService.asStateFlow()

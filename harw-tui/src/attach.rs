@@ -490,7 +490,7 @@ struct View<'a> {
     roster: ApprovalRoster,
     pending: VecDeque<ApprovalRequest>,
     notices: RecentNotices,
-    counter: u64,
+    keys: harw_session_client::IdempotencyKeys,
     #[cfg(all(unix, feature = "onion-operator-command"))]
     commands: Option<Workspace>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -628,8 +628,7 @@ impl View<'_> {
     }
 
     fn next_msg_id(&mut self) -> String {
-        self.counter += 1;
-        format!("attach-{}-{}", std::process::id(), self.counter)
+        self.keys.next_key()
     }
 
     /// Handle one input line. `Ok(true)` means detach.
@@ -989,7 +988,7 @@ async fn attach_loop_inner(
         roster: ApprovalRoster::Loading,
         pending: VecDeque::new(),
         notices: RecentNotices::new(),
-        counter: 0,
+        keys: harw_session_client::IdempotencyKeys::new("attach"),
         #[cfg(all(unix, feature = "onion-operator-command"))]
         commands,
         #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -1980,7 +1979,7 @@ mod tests {
             roster: ApprovalRoster::Ready,
             pending: VecDeque::new(),
             notices: RecentNotices::new(),
-            counter: 0,
+            keys: harw_session_client::IdempotencyKeys::new("attach"),
             #[cfg(all(unix, feature = "onion-operator-command"))]
             commands: None,
             #[cfg(all(unix, feature = "onion-operator-command"))]

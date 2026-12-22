@@ -7,6 +7,8 @@ use jiff::tz::TimeZone;
 
 use super::*;
 
+mod remote;
+
 pub(super) const OPENING: &str = "How did your first pencil sketch turn out?";
 const REMEMBERED: &str = "I planned to try drawing a lighthouse in pencil.";
 const PHONE: &str = "opening-phone";
@@ -179,6 +181,7 @@ enum Intervention {
     Pause,
     Stop,
     Revoke,
+    RemoteRestrict,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -191,6 +194,7 @@ async fn owner_approved_opening_needs_no_connected_client_and_a_late_response_ca
         Intervention::Pause,
         Intervention::Stop,
         Intervention::Revoke,
+        Intervention::RemoteRestrict,
     ] {
         tokio::time::timeout(Duration::from_secs(60), Box::pin(exercise(intervention))).await??;
     }
@@ -216,13 +220,14 @@ async fn exercise(intervention: Intervention) -> TestResult {
     );
     let remote = config.remote_dir();
     private_dir(&remote)?;
-    let (pins, text) = enroll_devices(
+    let (pins, text) = enroll_devices_with_policy(
         &remote,
         &tenant,
         &[
             (&phone, device.clone(), OWNER, 1),
             (&peer, second.clone(), OWNER, 2),
         ],
+        intervention == Intervention::RemoteRestrict,
     )?;
     config.peer_pins_digest = Some(*blake3::hash(text.as_bytes()).as_bytes());
     let _socket = persona::owner_socket(&home, &gateway)?;
@@ -356,6 +361,7 @@ async fn exercise(intervention: Intervention) -> TestResult {
                 Intervention::Stop => {
                     command(&home, PEER, &["off"]).await?;
                 }
+                Intervention::RemoteRestrict => remote::restrict(&home).await?,
                 Intervention::Revoke => {
                     grants.revoke(&device, NonZeroU64::MIN)?;
                 }

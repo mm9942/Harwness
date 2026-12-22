@@ -57,6 +57,24 @@ class TerminalZoomTest : TestCase() {
         assertNull(gesture.update(1.25f, 100, resized, resizePending = false))
     }
 
+    fun testThirdTouchOrInvalidScaleCannotCommitOrRearmUntilLift() {
+        val viewport = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        for ((factor, count) in listOf(1.3f to 3, 0f to 2, Float.POSITIVE_INFINITY to 2, Float.NaN to 2)) {
+            val gesture = TerminalPinchGesture()
+            assertEquals(80, gesture.update(1.25f, 100, viewport, resizePending = false))
+            assertNull(gesture.update(factor, 100, viewport, resizePending = false, pointerCount = count))
+            assertTrue(gesture.sawMultiplePointers)
+            assertNull(gesture.update(1.25f, 100, viewport, resizePending = false))
+            assertNull(gesture.finish(viewport, resizePending = false))
+        }
+    }
+
+    fun testGridOnlyFitsCompleteColumnsEvenAtRoundingBoundary() {
+        // 7.23f is slightly wider than 7.23. A Float quotient rounds to 100.
+        assertEquals(TerminalGrid(50u, 99u), TerminalGrid.fit(723, 1000, 7.23f, 20))
+        assertEquals(TerminalGrid(50u, 100u), TerminalGrid.fit(724, 1000, 7.23f, 20))
+    }
+
     fun testChangingLocalViewportCancelsPinchEvenBeforeTheRemoteGridChanges() {
         val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
         val gesture = TerminalPinchGesture()

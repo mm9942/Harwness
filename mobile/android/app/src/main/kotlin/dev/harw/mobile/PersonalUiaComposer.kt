@@ -33,6 +33,12 @@ internal class PersonalUiaComposerPermit {
         invalidated = true
     }
 
+    fun acceptDocument(expected: String, preview: String): Boolean {
+        if (used || invalidated || draft != expected || !validPersonalUiaMessage(preview)) return false
+        draft = preview
+        return true
+    }
+
     fun consume(): Boolean {
         if (used || invalidated) return false
         used = true

@@ -511,6 +511,13 @@ internal class HarwConnectionService : Service() {
         }
 
         private fun startFrom(activity: android.app.Activity, action: String, expected: SessionProfileVisit? = null) {
+            if (expected != null && Build.VERSION.SDK_INT >= 29) {
+                val connection = (activity.application as HarwApplication).connection
+                val current = connection.state.value
+                if (current.profileVisit() == expected && current.profile != null &&
+                    connection.requiresProtectedChat(current.profile)
+                ) HarwVpnService.requestChat(activity, expected)
+            }
             val intent = Intent(activity, HarwConnectionService::class.java).setAction(action)
             if (expected != null) {
                 intent.putExtra(ExtraProfileId, expected.id)

@@ -265,7 +265,18 @@ impl Custody {
         }
         let home = directory(home)?;
         let base = child(&home, Path::new(CUSTODY), initialize)?;
-        let slot = blake3::hash(live.as_os_str().as_encoded_bytes())
+        // The same service path spelled with duplicate separators or "."
+        // must never select a second generation floor. Ancestor traversal
+        // and symlinks are refused by the pinned directory opens as well.
+        if !live.is_absolute()
+            || live
+                .components()
+                .any(|entry| matches!(entry, std::path::Component::ParentDir))
+        {
+            return Err(STORAGE.into());
+        }
+        let canonical: std::path::PathBuf = live.components().collect();
+        let slot = blake3::hash(canonical.as_os_str().as_encoded_bytes())
             .to_hex()
             .to_string();
         let name = Path::new(&slot);

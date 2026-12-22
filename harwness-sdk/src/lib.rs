@@ -55,6 +55,8 @@ mod assistant_activity;
 #[cfg(feature = "onion")]
 mod assistant_conversation;
 #[cfg(feature = "onion")]
+mod assistant_artifact;
+#[cfg(feature = "onion")]
 mod assistant_cycle_start;
 #[cfg(feature = "onion")]
 mod assistant_history;
@@ -145,16 +147,34 @@ pub use assistant_history::{
 #[cfg(feature = "onion")]
 pub use assistant_presentation::{AssistantPresentationClient, DodReader, EndpointVisit};
 #[cfg(feature = "onion")]
+pub use assistant_artifact::{AssistantArtifactDraft, AssistantArtifactKind};
+#[cfg(feature = "onion")]
 pub use harw_protocol::endpoint::{
     CaptureState, DiagnosticDomain, DiagnosticEvent, DiagnosticOperation, DiagnosticResult, DiagnosticStage,
     DiagnosticViewer, EndpointDescriptor, EndpointKind, EndpointRef,
 };
 #[cfg(feature = "onion")]
 pub use harw_protocol::uia::{
+    ASSISTANT_LEARNING_MAX_ROWS, AssistantLearningAction, AssistantLearningField,
+    AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
+    AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
     AssistantOperatorRoute, AssistantRouteInput, AssistantRouteStatus,
+    ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS, ASSISTANT_OUTREACH_REVIEW_SECS,
+    AssistantOutreachAction, AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
+    AssistantOutreachRequest, AssistantOutreachResult,
     AssistantModelChoice, AssistantInboxReply, AssistantPermissionsReply, AssistantPersonaRevisionReply, AssistantSettingsReply,
     AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply,
+    ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES,
+    AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
+    AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
+    ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_REMINDER_BYTES,
+    AssistantScheduleChange, AssistantSchedulingAction, AssistantSchedulingReply,
+    AssistantSchedulingRequest, AssistantSchedulingResult,
     ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
+    AssistantNoteSuggestion,
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
+    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySource,
     AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
     AssistantWorkbenchAction, AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
     AssistantLifecycleAction, AssistantLifecycleChange, AssistantLifecycleReply, AssistantLifecycleRequest,
@@ -177,10 +197,10 @@ pub use cloud_files::{
 pub use deployment::{DeploymentProfile, TransportProfile};
 #[cfg(feature = "onion")]
 pub use dod::{
-    AssignedIncident, AssignmentAdvice, DodAssignmentOverview,
+    AssignedIncident, AssignmentAdvice, DodAssignmentOverview, DodOverviewSource,
     DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding,
     DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
-    DodSnapshot, DodSourceIdentity, DodVerdict,
+    DodSnapshot, DodSourceIdentity, DodVerdict, DodWakeState,
 };
 pub use error::{Result, SdkError};
 pub use event::{BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};

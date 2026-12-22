@@ -1540,7 +1540,7 @@ async fn start_remote_composed(
         Err(_) => tracing::warn!("Current user membership lookup unavailable"),
     }
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    mount_mobile_dod(config, &host, assigned)?;
+    mount_mobile_dod(config, &host, assigned, &authenticated_local_node, server.local_public_key())?;
     let mapper: Arc<dyn IdentityMapper> = Arc::new(PolicyIdentityMapper {
         mapper: RegistryIdentityMapper::new(&remote_dir),
         pins: Arc::clone(&pins),
@@ -1806,6 +1806,7 @@ fn invalidated_devices(
 #[cfg(all(target_os = "linux", feature = "onion"))]
 fn mount_mobile_dod(
     config: &RemoteServeConfig, host: &Arc<SessionHost>, assigned: Option<personal_uia::AssignedRead>,
+    node: &harw_types::NodeId, public_key: &[u8],
 ) -> Result<(), String> {
     use harw_session_host::dod_read::{DodAnswerProvider, DodReadGrant, DodReceiptProvider};
     let raw = match std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
@@ -1838,6 +1839,8 @@ fn mount_mobile_dod(
     };
     let home = config.home.clone();
     let weak = Arc::downgrade(host);
+    let assigned = assigned.map(Arc::new);
+    let assignments = assigned.clone();
     host.install_dod_owner_with_receipts(grant, Arc::new(move |request, options| {
         let viewer = assigned.as_ref().zip(options.assignment_reader.clone()).zip(weak.upgrade());
         if request.assignments_only && !viewer.as_ref().is_some_and(|((projection, reader), host)| {
@@ -1850,7 +1853,25 @@ fn mount_mobile_dod(
             projection.append(&host, &reader, &mut snapshot);
         }
         Ok(snapshot)
-    }), inbox_mounted, answer, receipt).map_err(|error| format!("DoD read service: {error}"))
+    }), inbox_mounted, answer, receipt).map_err(|error| format!("DoD read service: {error}"))?;
+    let peers = match std::env::var("HARW_DOD_MOBILE_OVERVIEW_PEERS") {
+        Ok(raw) => Some(raw),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            tracing::warn!("DoD overview disabled by invalid peer binding configuration");
+            return Ok(());
+        }
+    };
+    let weak = Arc::downgrade(host);
+    if let Some(pin) = harw_node_transport::node_key_fingerprint(public_key)
+        && host.install_dod_overview(node.clone(), pin, peers.as_deref(), move |member, rows| {
+            let host = weak.upgrade()?;
+            assignments.as_ref()?.overview_proof(&host, member, rows).ok()
+        }).is_err()
+    {
+        tracing::warn!("DoD overview unavailable without current membership and valid source bindings");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2058,6 +2079,21 @@ mod tests {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    #[test]
+    #[ignore = "requires live Tor, three disposable publishers and HARW_TEST_LIVE_MANAGED_HUB=1"]
+    fn live_managed_hub_process_replacement_at_signed_client_cutover() -> TestResult {
+        if std::env::var_os("HARW_TEST_STALE_OWNER_HUB_ROOT").is_none()
+            && std::env::var("HARW_TEST_LIVE_MANAGED_HUB").as_deref() != Ok("1")
+        {
+            return Err("set HARW_TEST_LIVE_MANAGED_HUB=1 for the disposable Tor fixture".into());
+        }
+        run_owner_hub_test(
+            "live_managed_hub_process_replacement_at_signed_client_cutover",
+            OwnerHubCase::ManagedProcess,
+        )
+    }
+
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     enum OwnerHubCase {
         Stale,
@@ -2066,6 +2102,8 @@ mod tests {
         Onion,
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
         Managed,
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        ManagedProcess,
     }
 
     // Keep the large live-network state machines out of the libtest
@@ -2085,6 +2123,8 @@ mod tests {
             OwnerHubCase::Onion => (420, Box::pin(run_stale_owner_hub_fixture(root, true))),
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
             OwnerHubCase::Managed => (900, Box::pin(managed_status_live::exercise(root))),
+            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+            OwnerHubCase::ManagedProcess => (2400, Box::pin(managed_status_live::exercise_process(root))),
         }
     }
 
@@ -2113,7 +2153,9 @@ mod tests {
             return Ok(());
         }
 
-        let temp = tempfile::Builder::new().prefix(PREFIX).tempdir()?;
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .prefix(PREFIX).tempdir()?;
         let root = temp.path().canonicalize()?;
         let credentials = root.join("credentials");
         private_dir(&credentials)?;
@@ -2429,7 +2471,7 @@ mod tests {
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
         if let (Some((owner, _, _)), Some(onion)) = (&managed, &onion) {
             owner.hold_current_mutations();
-            let io = wait_for_fixture_onion(&onion.proof, &onion.owner_locator).await?;
+            let io = wait_for_fixture_onion(onion.local_proof()?, &onion.owner_locator).await?;
             let mut connection = NodeTransportClient::connect_over(
                 io,
                 &hub.local,
@@ -2528,12 +2570,20 @@ mod tests {
         hub_config: harw_onion::OnionServerConfig,
         hub_locator: harw_onion::OnionLocator,
         phone: Arc<harw_onion::OnionClient>,
-        proof: Arc<harw_onion::OnionClient>,
+        proof: Option<Arc<harw_onion::OnionClient>>,
     }
 
     #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
     impl FixtureOnion {
+        fn local_proof(&self) -> TestResult<&Arc<harw_onion::OnionClient>> {
+            self.proof.as_ref().ok_or_else(|| "proof client belongs to the Hub child".into())
+        }
+
         fn provision(root: &Path) -> TestResult<Self> {
+            Self::with_external_hub(root, false)
+        }
+
+        fn with_external_hub(root: &Path, external: bool) -> TestResult<Self> {
             use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
             let new_server = |role: &str| -> TestResult<_> {
                 let root = root.join(role);
@@ -2551,13 +2601,16 @@ mod tests {
             };
             let (owner_config, owner_locator) = new_server("fixture-owner-tor")?;
             let (hub_config, hub_locator) = new_server("fixture-hub-tor")?;
+            let phone = new_client("fixture-phone-tor")?;
+            // Only the separate Hub process may open its proof client state.
+            let proof = (!external).then(|| new_client("fixture-proof-tor")).transpose()?;
             Ok(Self {
                 owner_config,
                 owner_locator,
                 hub_config,
                 hub_locator,
-                phone: new_client("fixture-phone-tor")?,
-                proof: new_client("fixture-proof-tor")?,
+                phone,
+                proof,
             })
         }
     }
@@ -2706,13 +2759,13 @@ mod tests {
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let task = {
             #[cfg(feature = "owner-placement-hub-onion")]
-            let onion_service = onion.map(|onion| {
-                (
+            let onion_service = onion.map(|onion| -> TestResult<_> {
+                Ok((
                     onion.hub_config.clone(),
                     onion.hub_locator.clone(),
-                    Arc::clone(&onion.proof),
-                )
-            });
+                    Arc::clone(onion.local_proof()?),
+                ))
+            }).transpose()?;
             let hub = hub.local.clone();
             tokio::spawn(async move {
                 let shutdown = async {

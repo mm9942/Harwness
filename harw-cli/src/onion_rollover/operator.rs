@@ -12,6 +12,8 @@ use std::time::Duration;
 
 mod cli;
 mod files;
+#[cfg(test)]
+pub(in crate::onion_rollover) mod exercise;
 mod supervision;
 #[cfg(test)]
 mod tests;

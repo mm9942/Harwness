@@ -61,6 +61,9 @@ impl SpaceSelection {
         }
         directory.require_current()?;
         let member = admission.member();
+        let remote =
+            crate::session_serve_remote::remote_state_dir(home).map_err(|_| HostError::Revoked)?;
+        require_owner(&remote, member)?;
         let context = Context {
             home,
             instance: directory.instance_handle(),
@@ -103,6 +106,7 @@ impl SpaceSelection {
         }
         store.current()?;
         directory.require_current()?;
+        require_owner(&remote, member)?;
         if Timestamp::now() >= expires_at {
             return Err(unavailable());
         }
@@ -273,6 +277,7 @@ pub(crate) fn with_outreach_fact<T>(
         return Err(unavailable());
     }
     let member = target.member();
+    require_owner(target.remote_dir(), member)?;
     let namespace = Namespace::new(catalog, member, Mode::Hosted)?;
     let send = target.current_send_grant()?;
     target.with_current_recall_grant(&send, || {

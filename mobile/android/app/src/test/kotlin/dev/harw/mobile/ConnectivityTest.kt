@@ -20,6 +20,18 @@ class ConnectivityTest {
         assertTrue(tracker.changed(NetworkIdentity(1)))
     }
 
+    @Test
+    fun lossRetiresTheCurrentRouteOnceAndIgnoresDelayedCallbacksFromOlderNetworks() {
+        val tracker = DefaultNetworkTracker<Long>()
+        assertFalse(tracker.changed(1L))
+        assertTrue(tracker.changed(2L))
+        assertFalse(tracker.lost(1L))
+        assertTrue(tracker.lost(2L))
+        assertFalse(tracker.lost(2L))
+        assertFalse(tracker.changed(2L))
+        assertTrue(tracker.lost(2L))
+    }
+
     private fun signal(
         phase: ConnectionPhase,
         stopping: Boolean = false,

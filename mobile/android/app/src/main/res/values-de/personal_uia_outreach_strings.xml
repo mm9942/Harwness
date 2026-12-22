@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_outreach">Kontakt und Ruhezeiten</string>
+    <string name="outreach_contact">Kontakt %1$s</string>
+    <string name="outreach_quiet_rule">Ruhezeit in der angezeigten Zeitzone verlängern. Jede bisherige Ruheminute muss erhalten bleiben. Das Ende darf nach Mitternacht liegen.</string>
+    <string name="outreach_from">Beginn · HH:mm</string>
+    <string name="outreach_until">Ende · HH:mm</string>
+    <string name="outreach_policy">Version der Kontaktregeln %1$s</string>
+    <string name="outreach_on">Eigenständige Kontaktaufnahme aktiviert</string>
+    <string name="outreach_off">Eigenständige Kontaktaufnahme deaktiviert</string>
+    <string name="outreach_paused">Pausiert bis %1$s</string>
+    <string name="outreach_pause_hint">1 bis 24 Stunden ab der Serverprüfung um %1$s wählen. Eine laufende Pause lässt sich nur verlängern.</string>
+    <string name="outreach_hours">Stunden</string>
+    <string name="outreach_watch_hint">Ungelesene Nachrichten beim Öffnen dieser Ansicht auf diesem Gerät prüfen. Benachrichtigungen und Lesebestätigungen bleiben unverändert.</string>
+    <string name="outreach_watch_off">Prüfung ungelesener Nachrichten ausschalten</string>
+    <string name="outreach_watch_on">Prüfung ungelesener Nachrichten einschalten</string>
+    <string name="outreach_pause">Kontakt pausieren</string>
+    <string name="outreach_stop">Eigenständige Kontaktaufnahme beenden</string>
+    <string name="outreach_stop_confirm">Eigenständige Kontaktaufnahme beenden? Zum erneuten Aktivieren ist eine lokale Einrichtung erforderlich.</string>
+    <string name="outreach_empty">Keine ausstehenden Kontakte.</string>
+    <string name="outreach_extend">Ruhezeit verlängern</string>
+    <string name="outreach_withdraw">Diesen Kontakt zurückziehen</string>
+    <string name="outreach_new_hours">Neue Ruhezeit · %1$s – %2$s</string>
+</resources>

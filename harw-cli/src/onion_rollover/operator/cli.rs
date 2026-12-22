@@ -144,7 +144,7 @@ impl Arguments {
         Ok(())
     }
 
-    fn execute(self) -> Result<serde_json::Value> {
+    pub(super) fn execute(self) -> Result<serde_json::Value> {
         let plane = match self.plane {
             Plane::Client => RolloverPlane::Client,
             Plane::Internal => RolloverPlane::Internal,

@@ -19,6 +19,9 @@ pub(super) struct Policy {
     pub interval_seconds: u32,
     pub allow_model: bool,
     pub processor: Option<ContentDigest>,
+    /// Independent affirmative local approval. Legacy policies have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<ContentDigest>,
 }
 
 impl Policy {
@@ -161,6 +164,8 @@ impl State {
                     || policy.allow_model != policy.processor.is_some()
                     || policy.allow_model && !policy.slot.work()
                     || policy.mode == Mode::Automatic && policy.slot.work()
+                    || policy.remote.is_some()
+                        && (policy.slot.work() || policy.mode != Mode::Propose)
             })
         {
             return Err(HostError::Revoked);

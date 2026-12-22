@@ -177,7 +177,7 @@ impl Source {
 
 /// Setup receipts can be viewed only through their redacted channel. A
 /// later owner edit must not cause the original receipt to become public.
-fn setup_note(note: &Note) -> bool {
+pub(super) fn setup_note(note: &Note) -> bool {
     note.id.as_str().starts_with("setup-")
         || matches!(note.current.author, Author::Setup { .. })
         || note
@@ -186,7 +186,7 @@ fn setup_note(note: &Note) -> bool {
             .any(|revision| matches!(revision.author, Author::Setup { .. }))
 }
 
-fn protected(state: &State, note: &Note) -> bool {
+pub(super) fn protected(state: &State, note: &Note) -> bool {
     note.current.archived
         || !matches!(note.current.author, Author::Owner)
         || note.current.content.as_ref().is_none_or(|body| {
@@ -257,7 +257,7 @@ fn change_note(
     }
 }
 
-fn schedule(entry: &Entry) -> Result<AssistantScheduleRow, HostError> {
+pub(super) fn schedule(entry: &Entry) -> Result<AssistantScheduleRow, HostError> {
     let kind = match &entry.plan.action {
         Action::Reminder => Kind::Reminder,
         Action::SetupHealth { .. } => Kind::SetupHealth,

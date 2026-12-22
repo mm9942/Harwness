@@ -1,5 +1,7 @@
 # Beta 74 and successor physical Android walkthrough
 
+The current build target is **0.4.20-beta.19 (80)**. Use the [Beta 80 handset guide](../../../mobile/PHONE-TEST-BETA-80-DE.md) and its [feature checklist](../../../mobile/PHONE-TEST-BETA-80-FEATURES-DE.md) with the actual signed candidate, exact server build and the independent checks below. Record the private upgrade and the public OTA separately. The version in source alone provides no release evidence.
+
 For the [signed Beta 79 candidate](04c-dod-android-evidence.md#signed-beta-79-candidate) start with [the two predecessor upgrades](#candidate-upgrade-from-stable-61-and-beta-78) and the [handset guide](../../../mobile/PHONE-TEST-BETA-79-DE.md). Record the APK revision and staged server revision independently. The older Beta 74–77 procedures below describe historical comparisons. Beta 74 (`7f965f91bc8eb7be2c541e283e7bad09bcd03a39`, `dev.harw.mobile`, `0.4.20-beta.13`) is their baseline. Keep handset results open in the [acceptance matrix](20a-acceptance.md) until observed on the candidate.
 
 Use a disposable workspace, an enrolled Android handset and a separately authorized second device. Use only synthetic prompts and files. Pause all screen capture before entering credentials or opening imported references. Keep API keys, profiles, full Onion addresses, PINs, reference files and raw chat or notification data out of shared artifacts. Record redacted handset model, Android version, network, both build IDs, APK SHA-256, certificate fingerprint, UTC time and a pass/fail/unrun outcome per row.
@@ -44,11 +46,11 @@ Run the [German handset checklist](../../../mobile/PHONE-TEST-BETA-77-DE.md). Ve
 
 ### Candidate upgrade from Stable 61 and Beta 78
 
-Retain the public Stable and Beta manifests and the exact signed APKs before publishing. Use these codes only if the independent public check still yields 61 and 78. Build the [candidate](../../../mobile/PHONE-TEST-BETA-79-DE.md) from a clean checkout. Use its generated bindings and native library, APK provenance and actual source commit.
+Retain the public Stable and Beta manifests and the exact signed APKs before publishing. Use these codes only if the independent public check still yields 61 and 78. Build the [candidate](../../../mobile/PHONE-TEST-BETA-80-DE.md) from a clean checkout. Use its generated bindings and native library, APK provenance and actual source commit.
 
 ```sh
 python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit "$CANDIDATE_COMMIT" \
-  --ota-root "$OTA_BEFORE_79" --previous-stable-version-code 61 --previous-beta-version-code 78
+  --ota-root "$OTA_BEFORE_80" --previous-stable-version-code 61 --previous-beta-version-code 78
 ```
 
 Check for `predecessorEvidence=matched-prepublication-codes`, the retained file hashes and an unchanged signing certificate. Before public release, perform both in-place upgrades with the signed test copy on separate provisioned devices or restored test states. Only after [release clearance](04f-177-closeout.md#v1-release-decision) and authorized publication, verify the Beta event, full public download, unchanged Stable feed, in-app offer and user-confirmed installation independently. Record failures or unavailable fixtures separately for each source version. Keep PIN, credentials, conversation history and saved Chat and Hub addresses intact.

@@ -2,6 +2,13 @@
 
 use clap::Subcommand;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn context_session_id(id: &str) -> Result<String, String> {
+    harw_protocol::endpoint::context::valid_session(id)
+        .then(|| id.to_owned())
+        .ok_or_else(|| "Ungültige Sitzungskennung.".to_owned())
+}
+
 /// Aktionen des `harw uia`-Subcommands.
 #[derive(Debug, Subcommand)]
 pub enum UiaAction {
@@ -41,6 +48,9 @@ pub enum UiaAction {
         /// Bestätigt genau die angezeigte Änderung der angemeldeten Sitzung.
         #[arg(long, value_name = "REVIEW")]
         step_up: Option<String>,
+        /// Beschränkt diesen Code auf die separat freigegebenen Kontextzähler einer Sitzung.
+        #[arg(long, value_name = "ID", conflicts_with = "step_up", value_parser = context_session_id)]
+        context_session: Option<String>,
     },
     /// Zeigt die für die gewählte UIA und den Zweck verfügbaren Werkzeuge.
     #[cfg(all(target_os = "linux", feature = "onion"))]

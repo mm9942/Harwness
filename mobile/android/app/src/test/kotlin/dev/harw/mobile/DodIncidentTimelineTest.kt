@@ -109,6 +109,8 @@ class DodIncidentTimelineTest {
             page.copy(inbox = current.copy(coverageGap = true)),
             page.copy(inbox = current.copy(questionGap = true)),
             page.copy(healthStale = null),
+            page.copy(healthWrittenUnix = null),
+            page.copy(healthWrittenUnix = 9L),
             page.copy(inbox = current.copy(sourceCurrent = false)),
             page.copy(inbox = current.copy(ownerEpoch = "old")),
             page.copy(inbox = current.copy(questions = listOf(question, question))),

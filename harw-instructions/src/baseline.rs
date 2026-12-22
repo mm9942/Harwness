@@ -686,6 +686,8 @@ fn is_prompt_unsafe_char(c: char) -> bool {
 #[derive(Debug)]
 pub struct BaselineInstructionsProvider {
     state: AgentIdentity,
+    sources: Vec<crate::InstructionSource>,
+    legacy_count: usize,
 }
 
 impl BaselineInstructionsProvider {
@@ -695,11 +697,44 @@ impl BaselineInstructionsProvider {
     /// Construct a baseline provider for one agent identity.
     #[must_use]
     pub fn new(state: AgentIdentity) -> Self {
-        Self { state }
+        Self::with_named_context(state, Vec::new())
+    }
+
+    /// Preserve existing free-form instructions and their original indices.
+    /// Additional typed entries keep provenance independent of list order.
+    #[must_use]
+    pub fn with_named_context(mut state: AgentIdentity, entries: Vec<crate::NamedInstruction>) -> Self {
+        let legacy_count = state.extra_context.len();
+        let mut sources = Vec::with_capacity(entries.len());
+        for entry in entries {
+            sources.push(entry.source);
+            state.extra_context.push(entry.body);
+        }
+        Self { state, sources, legacy_count }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &AgentIdentity {
+        &self.state
+    }
+
+    fn source(&self, index: usize) -> Option<&crate::InstructionSource> {
+        self.sources.get(index.checked_sub(self.legacy_count)?)
     }
 }
 
 impl InstructionsProvider for BaselineInstructionsProvider {
+    fn fragment_id(&self, index: usize) -> Option<&'static str> {
+        self.source(index).map(crate::InstructionSource::id)
+    }
+
+    fn fragment_member(&self, index: usize) -> Option<&str> {
+        match self.source(index)? {
+            crate::InstructionSource::BoundSkill(name) => Some(name),
+            _ => None,
+        }
+    }
+
     fn load<'a>(&'a self) -> ExtFuture<'a, LoadedInstructions> {
         Box::pin(async move {
             LoadedInstructions {

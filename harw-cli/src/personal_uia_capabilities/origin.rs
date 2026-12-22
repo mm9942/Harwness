@@ -98,7 +98,7 @@ impl WorkOrigin {
     }
 }
 
-pub(super) fn workspace_fingerprint(
+pub(crate) fn workspace_fingerprint(
     home: &Path,
     workspace: &Path,
 ) -> Result<ContentDigest, String> {

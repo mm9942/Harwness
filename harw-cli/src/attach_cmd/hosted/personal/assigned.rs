@@ -1,0 +1,247 @@
+//! A user-initiated, assignment-only visit for the selected coordinator.
+//! No triage response, inbox, message, receipt, raw finding or prompt.
+
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodSnapshot};
+use serde_json::json;
+
+use super::{CHANGED, Capability, Chat, Report, Snapshot, UNAVAILABLE, digest, selection_review};
+
+fn selected<'a>(
+    selected: &Snapshot,
+    rows: impl Iterator<Item = &'a AssignedIncident>,
+) -> Result<Vec<&'a AssignedIncident>, String> {
+    let mut matched = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut source = None;
+    for row in
+        rows.filter(|row| row.assistant_instance == selected.instance.key.instance_id.as_str())
+    {
+        if row.assistant_name != selected.display_name
+            || row.coordinator_epoch != selected.instance.coordinator.epoch.get()
+            || source
+                .replace(row.source.as_str())
+                .is_some_and(|last| last != row.source)
+            || !seen.insert((&row.sentinel, row.sequence))
+            || matched.len() >= harw_protocol::dod::MAX_ASSIGNED_INCIDENTS
+        {
+            return Err(CHANGED.into());
+        }
+        matched.push(row);
+    }
+    matched.sort_by_key(|row| row.sequence);
+    Ok(matched)
+}
+
+fn current<'a>(
+    selected_row: &Snapshot,
+    page: &'a DodSnapshot,
+) -> Result<Vec<&'a AssignedIncident>, String> {
+    if !page.assignments_supported || page.visit_retired() {
+        return Err(UNAVAILABLE.into());
+    }
+    let rows = selected(selected_row, page.current_assignments())?;
+    // Disappearing rows during projection mean the selected lease expired.
+    let expected = page
+        .assignments
+        .iter()
+        .filter(|row| row.assistant_instance == selected_row.instance.key.instance_id.as_str())
+        .count();
+    if rows.len() != expected {
+        return Err(CHANGED.into());
+    }
+    Ok(rows)
+}
+
+fn public_row(row: &AssignedIncident, index: usize, expiry: jiff::Timestamp) -> serde_json::Value {
+    // The local source letter is meaningful only on this one-host view.
+    // Never publish the authority commitment as a correlation identifier.
+    json!({
+        "source": "A", "index": index,
+        "rule": row.rule, "advice": row.advice, "expires_at":expiry,
+        "assignment_revision": row.assignment_revision,
+    })
+}
+
+impl Chat {
+    pub(super) async fn assigned(&self) -> Result<Report, String> {
+        let target = self.require(Capability::Discover)?;
+        let review = selection_review(target)?;
+        self.verify().await?;
+        let reader = self.client.open_dod_reader().map_err(|_| UNAVAILABLE)?;
+        let first = reader.read_assignments().await.map_err(|_| UNAVAILABLE)?;
+        self.verify().await?;
+        let expected = digest(&current(target, &first)?)?;
+        let route = if let Some(owner) = self.source.rollover().await.map_err(|_| UNAVAILABLE)? {
+            let cancel = harw_session_remote::ConnectCancellation::new();
+            Some(
+                owner
+                    .external_route(
+                        tokio::time::Instant::now() + Duration::from_secs(3),
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|_| UNAVAILABLE)?,
+            )
+        } else {
+            None
+        };
+        let latest = self
+            .client
+            .presentation(&target.instance)
+            .await
+            .map_err(|_| CHANGED)?;
+        if selection_review(&latest)? != review || latest.availability != target.availability {
+            return Err(CHANGED.into());
+        }
+        self.verify().await?;
+        let start = Instant::now();
+        let mut visit = reader.read_assignments().await.map_err(|_| UNAVAILABLE)?;
+        self.verify().await?;
+        let rows = current(target, &visit)?;
+        if first.source != visit.source
+            || visit.as_of_unix < first.as_of_unix
+            || expected != digest(&rows)?
+            || expected != digest(&current(target, &first)?)?
+            || route.as_ref().is_some_and(|owner| owner.is_retired())
+        {
+            return Err(CHANGED.into());
+        }
+        let count = rows.len();
+        let mut report = self.report(
+            self.label("personal.assigned", "DoD guidance · Assigned to this UIA"),
+            json!({}),
+        )?;
+        let mut output = Vec::with_capacity(count);
+        if rows.is_empty() {
+            report.view.rows.push(
+                self.label(
+                    "personal.assigned_empty",
+                    "No current guidance visible for this UIA.",
+                )
+                .into(),
+            );
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            let expiry = jiff::Timestamp::from_second(row.expires_unix).map_err(|_| CHANGED)?;
+            let index = i + 1;
+            let advice = match row.advice {
+                AssignmentAdvice::MonitorOnly => {
+                    self.label("personal.assigned_watch", "Monitor only")
+                }
+                AssignmentAdvice::ReviewCoverage => {
+                    self.label("personal.assigned_coverage", "Review coverage")
+                }
+                AssignmentAdvice::InspectControls => {
+                    self.label("personal.assigned_controls", "Inspect controls")
+                }
+                AssignmentAdvice::AwaitingOwner => {
+                    self.label("personal.assigned_owner", "Awaiting operator")
+                }
+            };
+            report.view.rows.push(format!("{}  ·  {advice}", row.rule));
+            report.view.rows.push(self.translated(
+                "personal.assigned_source",
+                "Source {source} · Guidance {index} · Expires {expiry}",
+                &[
+                    ("source", "A"),
+                    ("index", &index.to_string()),
+                    ("expiry", &expiry.to_string()),
+                ],
+            ));
+            output.push(public_row(row, index, expiry));
+        }
+        report.json["data"] = json!({
+            "current_guidance": output, "observed_unix": visit.as_of_unix, "read_only": true,
+        });
+        report.view.status = self
+            .label(
+                "personal.assigned_hint",
+                "Read only · Decisions remain in the operator inbox. Ctrl+D refreshes.",
+            )
+            .into();
+        let stop = start + Duration::from_secs(20);
+        report.view.valid_until = Some(report.view.valid_until.map_or(stop, |end| end.min(stop)));
+        // Keep only this UIA's filtered rows under the live SDK visit. Dropping
+        // the reader retires that visit, so ownership follows this one frame.
+        visit.inbox = None;
+        visit
+            .assignments
+            .retain(|row| row.assistant_instance == target.instance.key.instance_id.as_str());
+        let pinned = Arc::clone(&self.source);
+        report.view.current_visit = Some(Box::new(move || {
+            let _retained = &reader;
+            !visit.visit_retired()
+                && route.as_ref().is_none_or(|r| !r.is_retired())
+                && visit.current_assignments().count() == count
+                && pinned.verify().is_ok()
+        }));
+        if report.view.expired() {
+            return Err(CHANGED.into());
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::row;
+    use super::*;
+
+    fn item(instance: &str) -> AssignedIncident {
+        AssignedIncident {
+            finding_id: "private-finding".into(),
+            record_digest: "private-digest".into(),
+            rule: "owner.rule".into(),
+            assistant_instance: instance.into(),
+            assistant_name: "Sol".into(),
+            source: "private-source".into(),
+            coordinator_epoch: 1,
+            sentinel: "private-sentinel".into(),
+            sequence: 91,
+            assignment_revision: 10,
+            grant_revision: 11,
+            expires_unix: 1_900_000_000,
+            advice: AssignmentAdvice::MonitorOnly,
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn exact_instance_and_epoch_bind_a_single_authorized_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let target = row("one")?;
+        let mut rows = vec![item("two"), item("one")];
+        assert_eq!(selected(&target, rows.iter())?, vec![&rows[1]]);
+        rows[1].assistant_name = "renamed".into();
+        assert!(selected(&target, rows.iter()).is_err());
+        rows[1] = item("one");
+        rows[1].coordinator_epoch += 1;
+        assert!(selected(&target, rows.iter()).is_err());
+        rows[1] = item("one");
+        rows.push(item("one"));
+        assert!(selected(&target, rows.iter()).is_err());
+        rows[2].sequence += 1;
+        rows[2].source = "different".into();
+        assert!(selected(&target, rows.iter()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn operator_projection_never_exports_private_associations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let item = item("private-instance");
+        let output = public_row(&item, 1, jiff::Timestamp::from_second(item.expires_unix)?);
+        assert_eq!(output["source"], "A");
+        assert_eq!(output["advice"], "monitor_only");
+        assert!(!output.to_string().contains("private-"));
+        assert!(output.get("ticket").is_none());
+        assert!(output.get("grant_revision").is_none());
+        Ok(())
+    }
+}

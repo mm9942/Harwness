@@ -8,8 +8,10 @@ mod calendar;
 mod commands;
 mod diagnosis;
 mod jobs;
+mod planning;
 mod research;
 mod scheduler;
+mod scheduling;
 pub(crate) mod setup;
 mod store;
 
@@ -41,6 +43,11 @@ pub(crate) use commands::fixture;
 pub(crate) use jobs::reserve_for_restart;
 pub(crate) use scheduler::tick;
 use store::Session;
+
+enum RejectedChange {
+    Conflict,
+    Protected,
+}
 
 pub(crate) fn run(global: &GlobalArgs, args: NotebookArgs) -> Result<(), String> {
     let home = crate::home::resolve_home(global.home.clone())?;

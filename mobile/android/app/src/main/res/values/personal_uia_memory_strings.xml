@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_view">Read text</string>
+    <string name="memory_edit">Write text</string>
+    <string name="memory_forget">Forget entry</string>
+    <string name="memory_select">Select sources</string>
+    <string name="memory_revoke">Withdraw rights</string>
+    <string name="memory_metadata">Metadata</string>
+    <string name="memory_rights">Allowed actions · %1$s</string>
+    <string name="memory_body">Entry text</string>
+    <string name="memory_limit">Enter text up to 3,072 UTF-8 bytes.</string>
+    <string name="memory_add">New entry in %1$s</string>
+    <string name="memory_id">Entry ID</string>
+    <string name="memory_id_rule">Use 1–60 lowercase Latin letters, digits or hyphens. Start with a letter or digit.</string>
+    <string name="memory_create">Create %1$s/%2$s?</string>
+    <string name="memory_text_hidden">Entry text is hidden for this device.</string>
+    <string name="memory_search">Filter entries</string>
+    <string name="memory_list">Load metadata</string>
+    <string name="memory_profile">Source profile · revision %1$s</string>
+    <string name="memory_selection">Reading order · %1$s\nWrite destination · %2$s</string>
+    <string name="memory_selection_hint">Select up to eight sources in reading order. Remove and add a source to move it to the end.</string>
+    <string name="memory_shared">Shared</string>
+    <string name="memory_personal">Personal</string>
+    <string name="memory_online">Online</string>
+    <string name="memory_offline">Offline</string>
+    <string name="memory_add_read">Append to reading order</string>
+    <string name="memory_remove_read">Remove from position %1$s</string>
+    <string name="memory_clear_write">Clear write destination</string>
+    <string name="memory_set_write">Use as write destination</string>
+    <string name="memory_select_confirm">Replace the source profile?</string>
+    <string name="memory_empty">No matching entries.</string>
+    <string name="memory_open">Load entry text</string>
+    <string name="memory_replace_hidden">Replace the entire hidden text? You cannot see the previous content.</string>
+    <string name="memory_replace">Replace the entire text?</string>
+    <string name="memory_read">Read</string>
+    <string name="memory_inference">Inference</string>
+    <string name="memory_outreach">Proactive contact</string>
+    <string name="memory_inactive">Inactive</string>
+    <string name="memory_inactive_revision">Inactive · revision %1$s</string>
+    <string name="memory_withdraw">Withdraw permission for %1$s</string>
+    <string name="memory_forget_confirm">Forget this entry?</string>
+    <string name="memory_project">Project · read only</string>
+    <string name="memory_partial">Results are incomplete. Some selected sources could not be read.</string>
+</resources>

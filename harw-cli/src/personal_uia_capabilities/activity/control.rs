@@ -160,7 +160,7 @@ impl Control {
                         },
                     )?;
                     return Ok(OpOutput {
-                        text: format!("WorkDriver {} stopped at revision {}.", work.as_str(), transition.revision),
+                        text: format!("WorkDriver {} cancellation recorded at revision {}.", work.as_str(), transition.revision),
                         data: Some(json!({
                             "job_id": work, "state": "cancelled", "revision": transition.revision,
                         })),

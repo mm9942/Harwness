@@ -3,7 +3,7 @@
 use crate::ClientIdentity;
 use harw_protocol::{
     PortError,
-    dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest},
+    dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest, WakeReply, WakeRequest},
 };
 use harw_types::{
     AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TenantId, TrustZone,
@@ -66,6 +66,31 @@ impl DodReadGrant {
         })
     }
 
+    /// Compare all four fields of two independently configured startup grants.
+    #[must_use]
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    /// Exact tenant, device, peer node and pinned key fingerprint. Used for
+    /// matching current enrolled Owner policy even without an open visit.
+    #[must_use]
+    pub fn scope(&self) -> (&str, &str, &str, &[u8; 32]) {
+        (&self.tenant, &self.device, &self.peer_node, &self.key)
+    }
+
+    /// Compare an issued binding to this grant. A match alone supplies no
+    /// evidence of current Owner status or an unrevoked membership.
+    #[must_use]
+    pub fn matches_member(&self, member: &crate::membership::VerifiedUserMembership) -> bool {
+        self.scope() == (
+            member.tenant.as_str(),
+            member.device.as_str(),
+            member.node.as_str(),
+            &member.key_fingerprint,
+        )
+    }
+
     /// Stable audit identity derived from the exact grant, not user input.
     pub(crate) fn answer_actor(&self) -> String {
         let mut material = format!(
@@ -115,6 +140,30 @@ pub struct DodReadOptions {
     /// Exact actor allowed to see its receipts. `None` withholds receipts.
     pub actor: Option<String>,
 }
+
+/// Enter the still-current advisory authority for one nonblocking socket
+/// poll. Implementations must not retain any policy lock across polls.
+pub type DodOverviewDelivery = Arc<
+    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync,
+>;
+
+/// Run one immediate local registration change under live visit authority.
+/// Prepare data before entry. Never perform network I/O in this callback.
+pub type DodWakeCommit<'a> =
+    dyn FnMut(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + 'a;
+
+/// The application compares the provisioned authority before any change and
+/// enters the commit gate once before returning success, including for an
+/// idempotent no-op. The exact member is pinned at hello.
+pub type DodWakeProvider = Arc<
+    dyn Fn(
+            &crate::membership::VerifiedUserMembership,
+            WakeRequest,
+            &mut DodWakeCommit<'_>,
+        ) -> Result<WakeReply, PortError>
+        + Send
+        + Sync,
+>;
 
 /// Runs the local decision rename while its authority is held. Remote I/O and
 /// staged-file writes precede this action. Directory sync follows the rename.

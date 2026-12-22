@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_view">Lire le texte</string>
+    <string name="memory_edit">Écrire du texte</string>
+    <string name="memory_forget">Oublier l’entrée</string>
+    <string name="memory_select">Choisir les sources</string>
+    <string name="memory_revoke">Retirer des droits</string>
+    <string name="memory_metadata">Métadonnées</string>
+    <string name="memory_rights">Actions autorisées · %1$s</string>
+    <string name="memory_body">Texte de l’entrée</string>
+    <string name="memory_limit">Saisissez un texte de 3 072 octets UTF-8 maximum.</string>
+    <string name="memory_add">Nouvelle entrée dans %1$s</string>
+    <string name="memory_id">Identifiant de l’entrée</string>
+    <string name="memory_id_rule">Utilisez 1 à 60 lettres latines minuscules, chiffres ou traits d’union. Commencez par une lettre ou un chiffre.</string>
+    <string name="memory_create">Créer %1$s/%2$s ?</string>
+    <string name="memory_text_hidden">Le texte est masqué sur cet appareil.</string>
+    <string name="memory_search">Filtrer les entrées</string>
+    <string name="memory_list">Charger les métadonnées</string>
+    <string name="memory_profile">Profil des sources · version %1$s</string>
+    <string name="memory_selection">Ordre de lecture · %1$s\nDestination d’écriture · %2$s</string>
+    <string name="memory_selection_hint">Choisissez jusqu’à huit sources dans l’ordre de lecture. Retirez puis ajoutez une source pour la placer à la fin.</string>
+    <string name="memory_shared">Partagée</string>
+    <string name="memory_personal">Personnelle</string>
+    <string name="memory_online">En ligne</string>
+    <string name="memory_offline">Hors ligne</string>
+    <string name="memory_add_read">Ajouter à l’ordre de lecture</string>
+    <string name="memory_remove_read">Retirer de la position %1$s</string>
+    <string name="memory_clear_write">Retirer la destination d’écriture</string>
+    <string name="memory_set_write">Définir comme destination d’écriture</string>
+    <string name="memory_select_confirm">Remplacer le profil des sources ?</string>
+    <string name="memory_empty">Aucune entrée correspondante.</string>
+    <string name="memory_open">Charger le texte de l’entrée</string>
+    <string name="memory_replace_hidden">Remplacer tout le texte masqué ? L’ancien contenu est inaccessible.</string>
+    <string name="memory_replace">Remplacer tout le texte ?</string>
+    <string name="memory_read">Lecture</string>
+    <string name="memory_inference">Inférence</string>
+    <string name="memory_outreach">Contact proactif</string>
+    <string name="memory_inactive">Inactif</string>
+    <string name="memory_inactive_revision">Inactif · version %1$s</string>
+    <string name="memory_withdraw">Retirer le droit de %1$s</string>
+    <string name="memory_forget_confirm">Oublier cette entrée ?</string>
+    <string name="memory_project">Projet · lecture seule</string>
+    <string name="memory_partial">Résultats incomplets. Certaines sources sélectionnées sont inaccessibles.</string>
+</resources>

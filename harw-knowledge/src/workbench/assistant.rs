@@ -171,10 +171,13 @@ impl Notebook {
     }
 
     /// Search only the selected notebook and only the latest visible revision.
-    /// Deleted history and pinned-but-archived notes never enter matching.
+    /// An exact ID takes precedence over pinned text hits so that a caller
+    /// can locate an existing create target on the first page. Deleted
+    /// history stays invisible and the normal archive filter still applies.
     #[must_use]
     pub fn search(&self, query: &str, include_archived: bool) -> Vec<&Note> {
-        let query = query.trim().to_lowercase();
+        let exact_id = query.trim();
+        let query = exact_id.to_lowercase();
         let contains = |text: &str| text.to_lowercase().contains(&query);
         let mut results: Vec<_> = self
             .notes
@@ -182,14 +185,21 @@ impl Notebook {
             .filter(|note| {
                 (include_archived || !note.current.archived)
                     && note.current.content.as_ref().is_some_and(|content| {
-                        contains(&content.text)
+                        note.id.as_str() == exact_id
+                            || contains(&content.text)
                             || content.title.as_deref().is_some_and(contains)
                             || content.tags.iter().any(|tag| contains(tag))
                             || content.checklist.iter().any(|item| contains(&item.text))
                     })
             })
             .collect();
-        results.sort_by_key(|note| std::cmp::Reverse((note.current.pinned, note.current.at)));
+        results.sort_by_key(|note| {
+            std::cmp::Reverse((
+                note.id.as_str() == exact_id,
+                note.current.pinned,
+                note.current.at,
+            ))
+        });
         results
     }
 

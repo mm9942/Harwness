@@ -412,8 +412,11 @@ pub(super) async fn assemble_round_request(
     }
 
     // Load the baseline only after tools and generated handoffs are composed.
-    let mut instructions = if personal.is_some() {
-        super::personal::PersonalTurn::baseline()
+    let mut selected = if personal.is_some() {
+        super::InstructionAssembly {
+            loaded: super::personal::PersonalTurn::baseline(),
+            ..Default::default()
+        }
     } else {
         let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
         load_instructions_inner(session, Some(&tool_names)).await
@@ -434,15 +437,17 @@ pub(super) async fn assemble_round_request(
             &names,
             session.mode() == crate::mode::InteractionMode::Plan,
         );
-        if workflow
-            .fragment_id(0)
-            .is_some_and(|id| session.activation().is_instructions_enabled(id))
+        if let Some(id) = workflow.fragment_id(0)
+            && session.activation().is_instructions_enabled(id)
         {
-            instructions
+            selected.admit(id, None);
+            selected.loaded
                 .fragments
                 .extend(workflow.load().await.fragments);
         }
     }
+    selected.check()?;
+    let instructions = selected.loaded;
 
     // A granted ceiling governs both ordinary context and the skill suffix.
     // The default program does not enlarge that ceiling.
@@ -468,7 +473,7 @@ pub(super) async fn assemble_round_request(
         instructions,
         fragments,
         &skill_fragments,
-        session.history().clone(),
+        session.history().for_model(session),
         tools,
         session.context_budget(),
         program,
@@ -505,12 +510,15 @@ pub(super) async fn assemble_round_request(
     .with_identity(request_identity(session));
     // Reconcile only exact selected skill excerpts, not another provider
     // with an identically named fragment.
-    let skill_labels = assembled.included_skill_labels;
+    let mut skill_labels = assembled.included_skill_labels;
     if personal.is_none() && let Some(injector) = session.skill_injector() {
         for label in injector.reconcile(&skill_labels) {
             tracing::debug!(%label, "skills.triggered.omitted");
         }
     }
+    // Bound skills are already part of trusted instructions. They count
+    // for the inspector but never enter the triggered-delivery ledger.
+    skill_labels.extend(selected.bound_skills);
     let round_context = RoundContext {
         revisions,
         admitted_cost: assembled.admitted_cost,

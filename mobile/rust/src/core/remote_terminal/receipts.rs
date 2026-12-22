@@ -41,6 +41,7 @@ struct Record {
 pub(super) struct Receipts {
     directory: PathBuf,
     scope: Scope,
+    pub(super) recovery_scope: harw_types::ContentDigest,
 }
 
 impl Receipts {
@@ -48,9 +49,11 @@ impl Receipts {
         if !parent.is_absolute() || !parent.is_dir() {
             return Err(Error::Storage);
         }
+        let binding = serde_json::to_vec(&scope).map_err(|_| Error::Storage)?;
         Ok(Self {
             directory: parent.join("terminal-open-receipts"),
             scope,
+            recovery_scope: harw_types::ContentDigest::of(&binding),
         })
     }
 
@@ -268,8 +271,12 @@ mod tests {
         let open = |scope| Receipts::new(dir.path().into(), scope).unwrap();
         open(original.clone()).save(&receipt).unwrap();
         assert_eq!(open(original.clone()).list().unwrap(), vec![receipt]);
+        let binding = open(original.clone()).recovery_scope;
+        assert_eq!(binding, open(original.clone()).recovery_scope);
         for enrollment in [None, Some(harw_types::ContentDigest::of(b"replacement"))] {
-            assert!(open(Scope { enrollment, ..original.clone() }).list().unwrap().is_empty());
+            let other = open(Scope { enrollment, ..original.clone() });
+            assert_ne!(other.recovery_scope, binding);
+            assert!(other.list().unwrap().is_empty());
         }
     }
 

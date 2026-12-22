@@ -48,6 +48,13 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
         }
     }
 
+    fun noteSelector(): String? {
+        val message = section.message
+        if (expired || failed || section.number != 1 || message.truncated || message.continuation != null ||
+            !validNoteText(message.text)) return null
+        return message.noteSelector?.takeIf { it.isNotBlank() }
+    }
+
     fun expire() {
         val last = section.message
         if (!last.hasNextPart()) return

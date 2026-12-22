@@ -162,11 +162,100 @@ impl Root {
         }
     }
 
-    fn key(&self) -> Option<&str> {
+    pub(super) fn key(&self) -> Option<&str> {
         match &self.source {
             Source::Project { project, .. } => Some(project),
             Source::Profile { .. } => None,
         }
+    }
+
+    /// Pin the current trust-store generation and every directory from the
+    /// trusted project root through the mounted facts directory. No fact
+    /// bytes are read here. Replacing an ancestor while retaining the same
+    /// facts directory must invalidate a reviewed device projection.
+    pub(super) fn project_placement(
+        &self,
+        context: &Context<'_>,
+        name: &str,
+    ) -> Result<ContentDigest, HostError> {
+        let key = self.key().ok_or_else(unavailable)?;
+        if !self.owned_by(context) || !valid_fact_name(name) {
+            return Err(HostError::Revoked);
+        }
+        let home = File::from(open_dir_nofollow(context.home).map_err(|_| unavailable())?);
+        ensure_owned_directory(&home).map_err(|_| unavailable())?;
+        let home_meta = home.metadata().map_err(|_| unavailable())?;
+        if home_meta.mode() & 0o022 != 0 {
+            return Err(HostError::Revoked);
+        }
+        let trust_path = Path::new(harw_home::trust::TRUST_STORE_FILE);
+        let trust = open_beneath(home.as_fd(), trust_path, OpenMode::read_only())
+            .map_err(|_| unavailable())?;
+        let fingerprint = |file: &File| {
+            ensure_private_regular(file).map_err(|_| unavailable())?;
+            let meta = file.metadata().map_err(|_| unavailable())?;
+            (meta.nlink() == 1)
+                .then_some((
+                    meta.dev(),
+                    meta.ino(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    meta.len(),
+                ))
+                .ok_or(HostError::Revoked)
+        };
+        let generation = fingerprint(&trust)?;
+        let (memories, source) = project(context.home, key)?;
+        if self.source != source {
+            return Err(HostError::Revoked);
+        }
+        let path = memories
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|path| path.strip_prefix("/").ok())
+            .ok_or_else(unavailable)?;
+        let project_path = ContentDigest::of(path.as_os_str().as_encoded_bytes());
+        let mut directory =
+            File::from(open_dir_nofollow(Path::new("/")).map_err(|_| unavailable())?);
+        let mut placement = vec![(home_meta.dev(), home_meta.ino())];
+        for component in [
+            path,
+            Path::new(".harw"),
+            Path::new("memories"),
+            Path::new("facts"),
+        ] {
+            directory = open_beneath(directory.as_fd(), component, OpenMode::read_only())
+                .map_err(|_| unavailable())?;
+            ensure_owned_directory(&directory).map_err(|_| unavailable())?;
+            let meta = directory.metadata().map_err(|_| unavailable())?;
+            if !meta.is_dir() || meta.mode() & 0o022 != 0 {
+                return Err(HostError::Revoked);
+            }
+            placement.push((meta.dev(), meta.ino()));
+        }
+        if placement.last() != Some(&self.directory) {
+            return Err(HostError::Revoked);
+        }
+        let file_name = format!("{name}.md");
+        let path = Path::new(&file_name);
+        let file = open_beneath(directory.as_fd(), path, OpenMode::read_only())
+            .map_err(|_| unavailable())?;
+        let file_generation = fingerprint(&file)?;
+        if !(1..=MAX_DISK).contains(&file_generation.4)
+            || !same_file_at(directory.as_fd(), path, &file).map_err(|_| unavailable())?
+            || !same_file_at(home.as_fd(), trust_path, &trust).map_err(|_| unavailable())?
+            || fingerprint(&trust)? != generation
+        {
+            return Err(HostError::Revoked);
+        }
+        digest(&(
+            "uia-client-project-placement/v1",
+            self,
+            project_path,
+            placement,
+            file_generation,
+            generation,
+        ))
     }
 
     fn read(

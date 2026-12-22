@@ -39,6 +39,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 mod domain_pressure;
 mod frame_pressure;
+mod wake;
 
 struct ChannelSource(mpsc::Receiver<FrameEnvelope>);
 

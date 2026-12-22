@@ -270,6 +270,25 @@ async fn echo_succeeds_and_is_recorded() -> TestResult {
     let attempt = read_attempt(store, attempt_id.as_str())?.ok_or(TestError::Missing("attempt"))?;
     assert_eq!(attempt.state, LifecycleState::Succeeded);
     assert!(attempt.identity.is_some(), "identity was persisted");
+    let stored = store.load_job(&job_id).map_err(ctx("completed record"))?;
+    assert!(attempt.matches_completion(&stored, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed.lease_epoch += 1;
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed.job.state = JobState::Failed;
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed
+        .completion
+        .as_mut()
+        .ok_or(TestError::Missing("completion"))?
+        .outcome = JobOutcome::Succeeded {
+        result: serde_json::json!({"attempt_id":"another-attempt", "exit":"0"}),
+    };
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let other = attempt_id_for(&job_id, stored.lease_epoch + 1).map_err(ctx("later attempt"))?;
+    assert!(!attempt.matches_completion(&stored, &stored.scope, &runner, &other));
     assert!(attempt.started_at.is_some());
     let states: Vec<_> = attempt
         .transitions

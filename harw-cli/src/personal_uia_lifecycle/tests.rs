@@ -73,3 +73,49 @@ fn transcript_must_match_the_live_name_and_be_private() -> TestResult {
     assert!(transcript_digest(&root, name, File::open(&path)?).is_err());
     Ok(())
 }
+
+#[test]
+fn transfer_excludes_even_a_same_process_writer_and_rechecks_file_identity() -> TestResult {
+    use harw_session_store::{HolderKind, SessionLease, lease_path};
+    use harw_types::SessionId;
+    let temp = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path();
+    let session = SessionId::new();
+    let lock = lease_path(root, &session)?;
+    let writer = SessionLease::acquire(root, &session, HolderKind::Gateway)?;
+    let holder = fs::read(&lock)?;
+    assert!(matches!(
+        TransferLease::acquire(root, &session),
+        Err(HostError::Busy(_))
+    ));
+    drop(writer);
+    let fence = TransferLease::acquire(root, &session)?;
+    assert_eq!(fs::read(&lock)?, holder);
+    assert!(TransferLease::acquire(root, &session).is_err());
+    assert!(SessionLease::acquire(root, &session, HolderKind::Gateway).is_err());
+    fence.validate()?;
+    let transcript = TranscriptStore::new(root).transcript_path(&session)?;
+    let dir = open_private(root)?;
+    let output = open_beneath(
+        dir.as_fd(),
+        Path::new(transcript.file_name().ok_or("missing session path")?),
+        OpenMode::write_create_new(0o600),
+    )?;
+    (&output).write_all(b"first")?;
+    assert!(fence.validate().is_err());
+    drop(fence);
+    let fence = TransferLease::acquire(root, &session)?;
+    (&output).write_all(b"second")?;
+    assert!(fence.validate().is_err());
+    drop(fence);
+    let fence = TransferLease::acquire(root, &session)?;
+    fs::rename(&lock, root.join("old-lock"))?;
+    assert!(fence.validate().is_err());
+    drop(fence);
+    fs::hard_link(&transcript, &lock)?;
+    assert!(TransferLease::acquire(root, &session).is_err());
+    assert_eq!(fs::read(&transcript)?, b"firstsecond");
+    Ok(())
+}

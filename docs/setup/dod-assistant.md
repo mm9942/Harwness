@@ -47,7 +47,9 @@ harw dod assistant "${scope[@]}" show
 
 The fixed parser sees a read-only normalized document up to 2 KiB. It receives no arbitrary command, shell, supplied filter, network, credentials or operator socket. Limits include 4 MiB scratch space, 128 MiB memory, 16 processes, ten seconds elapsed and 1 KiB of output per stream. Only an independently checked result from a finalized attempt can be displayed.
 
-One analysis consumes its approval before submission. A changed grant, expired authorization or uncertain submission prevents automatic replay. Use `show` to inspect the existing job identity and completion metadata. An unknown outcome requires independent reconciliation. The original source and DoD controls stay in place.
+One analysis consumes its approval before submission. The owner record must identify the exact job and attempt before the runtime can start the parser. At launch it rechecks the grant, original export and occurrence, input bytes, private directory identities, tools and delegated cgroup. A changed grant, expired authorization or uncertain submission prevents automatic replay. The successful result includes the plan, grant revision and input digest from the reviewed preview.
+
+Use `show` to inspect the original job identity and completion metadata. It compares the stored attempt with the scoped job, runner, lease epoch, terminal state and recorded outcome. Missing or conflicting evidence leaves the result unknown. A completed job alone cannot recover lost parser output. Independent reconciliation is required before deciding what to do next. The original source and DoD controls stay in place.
 
 ## Manage decision hints and stop assistance
 

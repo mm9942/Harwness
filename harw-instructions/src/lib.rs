@@ -15,9 +15,11 @@
 
 #![forbid(unsafe_code)]
 pub mod baseline;
+mod named;
 pub mod trust_boundary;
 mod workflow;
 pub use baseline::{AgentIdentity, BaselineInstructionsProvider};
+pub use named::{InstructionSource, NamedInstruction};
 pub use trust_boundary::{DATA_BLOCK_NOTICE, context_blocks_section};
 pub use workflow::{WorkflowInstructionsProvider, workflow_capabilities};
 

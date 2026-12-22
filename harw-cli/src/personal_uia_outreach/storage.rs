@@ -62,6 +62,15 @@ impl<'a, T: Journal> Transaction<'a, T> {
     /// Check the clock again at rename, after key access, encryption and
     /// writing the temporary file. The caller still holds authority locks.
     pub fn save_between(&self, earliest: jiff::Timestamp, deadline: jiff::Timestamp) -> Result<(), HostError> {
+        self.save_guarded(earliest, deadline, || true)
+    }
+
+    pub fn save_guarded(
+        &self,
+        earliest: jiff::Timestamp,
+        deadline: jiff::Timestamp,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<(), HostError> {
         if !self.data.valid_for(self.key) {
             return Err(invalid());
         }
@@ -83,6 +92,8 @@ impl<'a, T: Journal> Transaction<'a, T> {
                 if now < earliest || now >= deadline
                     || self.lock.metadata()?.nlink() != 1
                     || !same_file_at(self.instance.as_fd(), Path::new(T::LOCK), &self.lock)?
+                    || !authorized()
+                    || jiff::Timestamp::now() >= deadline
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }

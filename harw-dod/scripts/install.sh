@@ -132,16 +132,21 @@ stop_legacy_filesystem_probe() {
 check_legacy_warden_upgrade() {
 	existing_warden=$libexecdir/harw-warden
 	[ -x "$existing_warden" ] || return 0
-	format=$("$existing_warden" native-network-format 2>/dev/null) || format=
-	[ "$format" != harw-nft-native-v1 ] || return 0
-	for warden_unit in harw-warden.socket harw-warden.service; do
+	# Pre-lock versions cannot cooperate with the maintenance lock. Require
+	# inactivity even when both binaries use the current network format.
+	# Never stop either service as an implicit side effect of an upgrade.
+	for warden_unit in harw-escalator.socket harw-escalator.service harw-warden.socket harw-warden.service; do
 		warden_state=$(systemctl show --property=ActiveState --value "$warden_unit") ||
-			fail "could not confirm $warden_unit is quiescent for the Warden network upgrade"
+			fail "could not confirm $warden_unit is quiescent for the Warden upgrade"
 		case "$warden_state" in
 			inactive|failed) ;;
-			*) fail "release old Warden isolations through the old backend and stop both Warden units before upgrading" ;;
+			*) fail "withdraw approval access, verify independent recovery and stop both endpoints before upgrading" ;;
 		esac
 	done
+	. "$(dirname "$0")/withdrawal.sh"
+	require_withdrawal "$sysconfdir"
+	format=$("$existing_warden" native-network-format 2>/dev/null) || format=
+	[ "$format" != harw-nft-native-v1 ] || return 0
 	"$binary_dir/harw-warden" check-legacy-network-upgrade ||
 		fail "legacy Warden network state cannot be migrated safely; use the installed Warden to release active isolation before upgrading"
 }
@@ -221,7 +226,15 @@ uninstall_package() {
 	# can be skipped, for example when uninstalling an older package.
 	if [ -z "$destdir" ]; then
 		command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required for host uninstallation'
+		. "$(dirname "$0")/withdrawal.sh"
+		require_withdrawal "$sysconfdir"
 		for unit in $dod_units; do
+			case "$unit" in
+				harw-warden.*|harw-escalator.*)
+					# A package with no installed state or active endpoints
+					# has no guarded independent units to stop.
+					[ "$warden_locked" -eq 1 ] || continue ;;
+			esac
 			if ! systemctl disable --now "$unit"; then
 				if [ ! -e "$unitdir/$unit" ] && [ ! -L "$unitdir/$unit" ] &&
 					unit_state=$(systemctl show -p LoadState -p ActiveState "$unit"); then

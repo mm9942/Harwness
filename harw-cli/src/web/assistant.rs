@@ -2,9 +2,11 @@
 //! has one active login. The HTTP server supplies the Unix principal and
 //! browser proof. Only authenticated SDK calls decide visibility and grants.
 
+mod context;
 mod conversation;
 mod endpoint;
 mod evidence;
+mod manage;
 mod notebook;
 mod pairing;
 mod work;
@@ -35,7 +37,7 @@ use pairing::recovery::Delivery;
 
 type Result<T> = std::result::Result<T, Failure>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Failure {
     Login,
     Expired,
@@ -131,6 +133,8 @@ struct Session {
     work: work::Work,
     questions: evidence::Questions,
     notebook: notebook::Notebook,
+    management: manage::Management,
+    unread_watch: manage::InboxWatch,
     monitor: Option<endpoint::Monitor>,
 }
 
@@ -149,7 +153,11 @@ impl Bridge {
         let code = access.code.as_deref().ok_or(Failure::Login)?;
         let binding =
             pairing::login(&self.home, &access.origin, code).map_err(|_| Failure::Login)?;
-        let expires = Instant::now() + Duration::from_secs(SESSION_SECONDS);
+        let lifetime = binding
+            .context
+            .as_ref()
+            .map_or(Ok(SESSION_SECONDS), |bound| bound.lifetime())?;
+        let expires = Instant::now() + Duration::from_secs(lifetime);
         let (source, enrollment) = discovery::web_source(&self.home, &binding.alias)
             .await
             .map_err(|_| Failure::Denied)?;
@@ -181,6 +189,8 @@ impl Bridge {
             work: Default::default(),
             questions: Default::default(),
             notebook: Default::default(),
+            management: Default::default(),
+            unread_watch: Default::default(),
             monitor: None,
         };
         session.verify(&self.home).await?;
@@ -238,18 +248,27 @@ impl Bridge {
         if !resume && request.selection != session.selected {
             return Err(Failure::Changed);
         }
-        if access.code.is_some()
-            != matches!(
+        let requires_code = matches!(
+            request.command,
+            Command::ApplySettings { .. }
+                | Command::StartCycle { .. }
+                | Command::ApplyLifecycle { .. }
+                | Command::Notebook {
+                    operation: harw_web::assistant::NotebookCommand::Delete { .. }
+                }
+                | Command::Endpoint {
+                    operation: harw_web::assistant::EndpointCommand::StartCapture { .. },
+                    ..
+                }
+        ) || matches!(&request.command, Command::Manage { operation } if operation.needs_device());
+        if access.code.is_some() != requires_code {
+            if matches!(
                 request.command,
-                Command::ApplySettings { .. }
-                    | Command::StartCycle { .. }
-                    | Command::ApplyLifecycle { .. }
-                    | Command::Endpoint {
-                        operation: harw_web::assistant::EndpointCommand::StartCapture { .. },
-                        ..
-                    }
-            )
-        {
+                Command::Manage { .. } | Command::Notebook { .. }
+            ) {
+                session.management = Default::default();
+                session.notebook = Default::default();
+            }
             return Err(Failure::Review);
         }
         let result = session.run(&self.home, access, request.command).await;
@@ -341,6 +360,8 @@ impl Session {
         self.chat = Default::default();
         self.work = Default::default();
         self.notebook = Default::default();
+        self.management = Default::default();
+        self.unread_watch = Default::default();
         self.questions = Default::default();
     }
 
@@ -410,6 +431,7 @@ impl Session {
             "state":"ok", "csrf":self.csrf,
             "expires_in":self.expires.saturating_duration_since(Instant::now()).as_secs(),
             "host":self.binding.alias, "selection":self.selected,
+            "context_only":self.binding.context.is_some(),
             "view":self.selection.presentation().map(|view| {
                 let mut value = presentation(view);
                 if let Some(permissions) = &self.permissions {
@@ -429,6 +451,7 @@ impl Session {
             "permissions_supported": self.permissions.is_some(),
             "pending":self.chat.pending(), "restored":self.chat.restored(), "exportable":self.chat.exportable(),
             "watching":self.work.watching(), "data":data,
+            "inbox_alert_ms":self.unread_watch.remaining_ms(),
         })
     }
 
@@ -438,14 +461,36 @@ impl Session {
         access: &BrowserAccess,
         command: Command,
     ) -> Result<Value> {
-        if !matches!(command, Command::Notebook { .. }) {
+        if let Some(binding) = &self.binding.context {
+            return match command {
+                Command::Resume {} => Ok(Value::Null),
+                Command::SessionContext {} => self.read_context(binding).await,
+                _ => Err(Failure::Denied),
+            };
+        }
+        if !matches!(command, Command::Manage { .. }) {
+            self.management = Default::default();
+        }
+        self.unread_watch.clear_alert();
+        if matches!(command, Command::Reconnect {} | Command::Resume {}) {
+            self.unread_watch = Default::default();
+        }
+        if !matches!(
+            &command,
+            Command::Notebook { .. }
+                | Command::Manage {
+                    operation: harw_web::assistant::ManagementCommand::Scheduling { note: Some(_) }
+                }
+        ) {
             self.notebook = Default::default();
         }
         if !matches!(command, Command::OriginalQuestion { .. }) {
             self.questions = Default::default();
         }
         match command {
-            Command::Login {} | Command::Logout {} => Err(Failure::Invalid),
+            Command::Login {} | Command::Logout {} | Command::SessionContext {} => {
+                Err(Failure::Invalid)
+            }
             Command::Resume {} if self.selected.is_none() => Ok(Value::Null),
             Command::CloseEndpoints {} => {
                 self.monitor = None;
@@ -551,6 +596,12 @@ impl Session {
                     return Err(Failure::Changed);
                 }
                 self.refresh_permissions().await?;
+                if matches!(
+                    command,
+                    Command::History { before: None } | Command::Refresh {}
+                ) {
+                    self.refresh_inbox_watch(home).await;
+                }
                 let view = self.selection.presentation().ok_or(Failure::Changed)?;
                 if matches!(command, Command::Refresh {} | Command::Resume {}) {
                     return Ok(Value::Null);
@@ -575,6 +626,7 @@ impl Session {
                     Command::Send { .. } => Capability::SendMessage,
                     Command::Persona {} => Capability::ReadPersonaRevision,
                     Command::Notebook { .. }
+                    | Command::Manage { .. }
                     | Command::Setup {}
                     | Command::AssignedIncidents {}
                     | Command::OriginalQuestion { .. } => Capability::Discover,
@@ -658,7 +710,8 @@ impl Session {
                             json!({"name":reply.display_name, "revision":reply.persona_revision.to_string()}),
                         )
                     }
-                    Command::Notebook { operation } => self.notebook(operation, home).await,
+                    Command::Notebook { operation } => self.notebook(operation, home, access).await,
+                    Command::Manage { operation } => self.manage(operation, home, access).await,
                     Command::Setup {} => self.setup_evidence().await,
                     Command::AssignedIncidents {} => self.incidents(None).await,
                     Command::OriginalQuestion { review } => self.incidents(Some(review)).await,

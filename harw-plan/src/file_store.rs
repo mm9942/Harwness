@@ -629,6 +629,99 @@ fn append_transaction(
 }
 
 impl FilePlanStore {
+    /// Examine the active plan and its catalogue metadata under one store lock.
+    /// The callback must stay bounded and must not re-enter this store.
+    ///
+    /// # Errors
+    /// Fails for a missing active plan or an unreadable or busy store.
+    pub fn with_current_snapshot<T>(
+        &self,
+        inspect: impl FnOnce(&Plan, PlanMeta) -> T,
+    ) -> PlanResult<T> {
+        let inner = self.read_inner()?;
+        let slot = inner.active_slot().ok_or(PlanError::PlanNotFound)?;
+        Ok(inspect(&slot.plan, slot.meta))
+    }
+
+    /// Check the full active snapshot, metadata and proposed next revision
+    /// under the writer lock, then check external authority immediately
+    /// before the durable commit. Neither callback may re-enter this store.
+    ///
+    /// # Errors
+    /// Returns guard errors without publishing a change. Other failures are
+    /// equivalent to those of [`PlanStore::apply_batch_checked`].
+    pub fn apply_current_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta, RevisionId) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        let mut inner = self.write_inner()?;
+        self.config.require_enabled().map_err(PlanError::Config)?;
+
+        let Some(position) = inner.active_position() else {
+            return Err(PlanError::PlanNotFound);
+        };
+        let root = inner.root.clone();
+        let Some(slot) = inner.plans.get_mut(position) else {
+            return Err(PlanError::PlanNotFound);
+        };
+        let current = check_batch_target(Some(&slot.plan), plan, expected_rev)?;
+        check_target(current, slot.meta, slot.next_revision)?;
+        if actions.is_empty() {
+            before_publish()?;
+            return Ok(PlanRevision {
+                revision: current.revision,
+                events: Vec::new(),
+            });
+        }
+
+        Self::require_complete_history(slot)?;
+        let count = u64::try_from(actions.len())
+            .map_err(|_| Self::invalid_history("Batch revision overflow"))?;
+        current
+            .revision
+            .value()
+            .checked_add(count)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Self::invalid_history("Batch revision overflow"))?;
+        let now = OffsetDateTime::now_utc();
+        let (candidate, events) = stage_actions(
+            current,
+            actions,
+            actor,
+            &self.config,
+            slot.next_revision,
+            now,
+        )
+        .map_err(|(index, source)| PlanError::BatchActionRejected {
+            index,
+            source: Box::new(source),
+        })?;
+
+        let published = self.publish_checked(&root, &candidate, &events, before_publish)?;
+        let revision = candidate.revision;
+        slot.next_revision = revision.next();
+        slot.plan = candidate;
+        if let Some(link) = published.seal {
+            slot.seal = Some(link);
+        }
+        slot.wal_offset = published.wal_offset;
+        slot.history.extend(events.iter().cloned());
+        slot.committed_revisions.push(slot.plan.revision);
+        info!(
+            plan_id = %plan,
+            revision = %revision,
+            count = events.len(),
+            actor = actor,
+            "Persistenter Batch atomar angewendet"
+        );
+        Ok(PlanRevision { revision, events })
+    }
+
     /// Run one bounded operation while the exact durable plan revision is
     /// held against mutation by this or another store instance. The operation
     /// must neither call back into this store nor wait on provider or network I/O.
@@ -692,10 +785,29 @@ impl FilePlanStore {
             std::env::current_dir()?.join(root)
         };
         Self::create_root_durably(&root)?;
+        Self::open_inner(root, config, true)
+    }
+
+    /// Open an existing store without provisioning the root or syncing its
+    /// parent. Accepts an absolute path anchored by a caller-held descriptor.
+    ///
+    /// # Errors
+    /// Fails for a missing store, disabled policy or invalid active snapshot.
+    pub fn open_existing(root: &Path, config: PlanToolConfig) -> PlanResult<Self> {
+        config.require_enabled().map_err(PlanError::Config)?;
+        if !root.is_absolute() || !root.is_dir() || !Self::index_path(root).is_file() {
+            return Err(PlanError::PlanNotFound);
+        }
+        Self::open_inner(root.to_path_buf(), config, false)
+    }
+
+    fn open_inner(root: PathBuf, config: PlanToolConfig, provision: bool) -> PlanResult<Self> {
         let _lock = Self::lock_root(&root)?;
         let loaded = Self::load(&root)?;
-        std::fs::File::open(&root)?.sync_all()?;
-        Self::sync_parent_directory(&root)?;
+        if provision {
+            std::fs::File::open(&root)?.sync_all()?;
+            Self::sync_parent_directory(&root)?;
+        }
         // Wie bisher wird der aktive Plan gegen die Konfiguration geprüft;
         // inaktive Pläne erst, wenn sie per Mutation wieder angefasst werden.
         if let Some(active) = &loaded.active
@@ -1698,66 +1810,14 @@ impl PlanStore for FilePlanStore {
         expected_rev: RevisionId,
         before_publish: &dyn Fn() -> PlanResult<()>,
     ) -> PlanResult<PlanRevision> {
-        let mut inner = self.write_inner()?;
-        self.config.require_enabled().map_err(PlanError::Config)?;
-
-        let Some(position) = inner.active_position() else {
-            return Err(PlanError::PlanNotFound);
-        };
-        let root = inner.root.clone();
-        let Some(slot) = inner.plans.get_mut(position) else {
-            return Err(PlanError::PlanNotFound);
-        };
-        let current = check_batch_target(Some(&slot.plan), plan, expected_rev)?;
-        if actions.is_empty() {
-            before_publish()?;
-            return Ok(PlanRevision {
-                revision: current.revision,
-                events: Vec::new(),
-            });
-        }
-
-        Self::require_complete_history(slot)?;
-        let count = u64::try_from(actions.len())
-            .map_err(|_| Self::invalid_history("Batch revision overflow"))?;
-        current
-            .revision
-            .value()
-            .checked_add(count)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Self::invalid_history("Batch revision overflow"))?;
-        let now = OffsetDateTime::now_utc();
-        let (candidate, events) = stage_actions(
-            current,
+        self.apply_current_checked(
+            plan,
             actions,
             actor,
-            &self.config,
-            slot.next_revision,
-            now,
+            expected_rev,
+            &|_, _, _| Ok(()),
+            before_publish,
         )
-        .map_err(|(index, source)| PlanError::BatchActionRejected {
-            index,
-            source: Box::new(source),
-        })?;
-
-        let published = self.publish_checked(&root, &candidate, &events, before_publish)?;
-        let revision = candidate.revision;
-        slot.next_revision = revision.next();
-        slot.plan = candidate;
-        if let Some(link) = published.seal {
-            slot.seal = Some(link);
-        }
-        slot.wal_offset = published.wal_offset;
-        slot.history.extend(events.iter().cloned());
-        slot.committed_revisions.push(slot.plan.revision);
-        info!(
-            plan_id = %plan,
-            revision = %revision,
-            count = events.len(),
-            actor = actor,
-            "Persistenter Batch atomar angewendet"
-        );
-        Ok(PlanRevision { revision, events })
     }
 
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {

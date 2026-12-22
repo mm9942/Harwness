@@ -214,19 +214,25 @@ async fn each_direction_binds_the_original_stream_operation_signer_and_current_e
     assert!(!sender.verifies_reply(&dialer, 175, &request, &proof));
     let lookup = |challenge| Request {
         route: Route::OwnerCoordination,
-        worker: Some(harw_protocol::internal_probe::runtime::WorkerOperation::Refresh {
-            nonce: ContentDigest::of(b"native process"),
-            challenge,
-        }),
+        worker: Some(
+            harw_protocol::internal_probe::runtime::WorkerOperation::Refresh {
+                nonce: ContentDigest::of(b"native process"),
+                challenge,
+            },
+        ),
         ..request
     };
     let first_query = lookup(ContentDigest::of(b"initial readiness"));
     let next_query = lookup(ContentDigest::of(b"provider admission"));
     let confirmation = receiver
-        .sign_reply(&inlet, 120, Reply {
-            request: first_query,
-            body: proof.payload.body.clone(),
-        })
+        .sign_reply(
+            &inlet,
+            120,
+            Reply {
+                request: first_query,
+                body: proof.payload.body.clone(),
+            },
+        )
         .ok_or("owner confirmation")?;
     assert!(sender.verifies_reply(&dialer, 120, &first_query, &confirmation));
     assert!(!sender.verifies_reply(&dialer, 120, &next_query, &confirmation));

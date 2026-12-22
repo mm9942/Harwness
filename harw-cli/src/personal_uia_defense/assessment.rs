@@ -3,13 +3,13 @@
 
 use harw_ops::dod_assignment::DodIncidentObservation;
 use harw_protocol::dod::{
-    AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment, QuestionTicket,
-    SensorState, TerminalDisposition,
+    AnswerReceipt, DefenseAuditState, FeedCursor, FindingBasis, LiveContainment,
+    MAX_CONTAINMENT_AGE_SECS, QuestionTicket, SensorState, TerminalDisposition,
 };
 use harw_session_host::HostError;
 use harw_types::{
     ContentDigest, ImpactSeverity,
-    dod_audit::{DefenseAuditRow, DefenseOutcome},
+    dod_audit::{DefenseAuditRow, DefenseOutcome, MAX_TIMED_HOLD_AGE_SECS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -101,10 +101,39 @@ pub(super) struct Evidence {
     pub(super) ticket: Option<QuestionTicket>,
 }
 
+/// Sampling a fresh finding does not renew the independent network readback
+/// or timer. Losing any dimension is never evidence of a release.
+pub(super) fn current_sample(sample: &LiveContainment, at: i64) -> Option<LiveContainment> {
+    let current = |stamp: i64, age: u64| stamp > 0 && stamp <= at && stamp.abs_diff(at) <= age;
+    if !current(sample.observed_unix, MAX_CONTAINMENT_AGE_SECS) {
+        return None;
+    }
+    let mut live = sample.clone();
+    if !live
+        .network_observed_unix
+        .is_some_and(|stamp| current(stamp, MAX_CONTAINMENT_AGE_SECS))
+    {
+        live.network_ingress = None;
+        live.network_egress = None;
+        live.network_generation = None;
+        live.network_observed_unix = None;
+    }
+    if !live
+        .warden_hold_checked_unix
+        .zip(live.warden_thaw_at_unix)
+        .is_some_and(|(stamp, deadline)| deadline > at && current(stamp, MAX_TIMED_HOLD_AGE_SECS))
+    {
+        live.warden_hold_checked_unix = None;
+        live.warden_thaw_at_unix = None;
+    }
+    Some(live)
+}
+
 impl Evidence {
     pub fn project(frame: &Frame, observed: DodIncidentObservation) -> Result<Self> {
         let snapshot = &frame.snapshot;
         let inbox = frame.inbox()?;
+        let at = now();
         let cursor = observed.incident.cursor;
         let position = FeedCursor {
             instance: cursor.instance,
@@ -157,7 +186,7 @@ impl Evidence {
             .find(|q| {
                 q.ticket.finding_id == row.id
                     && q.ticket.record_digest == record_hex
-                    && q.expires_unix > now()
+                    && q.expires_unix > at
                     && q.severity == row.severity
                     && row.sensor.as_ref() == Some(&q.sensor)
             })
@@ -178,8 +207,23 @@ impl Evidence {
             })
             .copied();
         let receipt_fresh = receipt.is_some()
-            && snapshot.defense_audit_state(std::time::Duration::from_secs(30))
+            && audit.is_some_and(|report| {
+                report.written_unix > 0
+                    && report.written_unix <= at
+                    && report.written_unix.abs_diff(at) <= MAX_CONTAINMENT_AGE_SECS
+            })
+            && snapshot
+                .defense_audit_state(std::time::Duration::from_secs(MAX_CONTAINMENT_AGE_SECS))
                 == DefenseAuditState::Verified;
+        let inventory_incomplete = snapshot.expected_sensors.as_ref().is_none_or(|names| {
+            names.len() != snapshot.sensors.len()
+                || names.iter().any(|name| {
+                    !snapshot
+                        .sensors
+                        .iter()
+                        .any(|sensor| sensor.id == *name && sensor.state == SensorState::Bound)
+                })
+        });
         let counters_uncertain = snapshot.probes.as_ref().is_none_or(|probes| {
             probes
                 .reported
@@ -198,10 +242,14 @@ impl Evidence {
             process: observed.process_digest,
             sensor_bound,
             gap: inbox.coverage_gap || inbox.question_gap || inbox.skipped_unattributed != 0,
-            live: row.containment.clone(),
+            live: row
+                .containment
+                .as_ref()
+                .and_then(|sample| current_sample(sample, at)),
             receipt,
             receipt_fresh,
             coverage_incomplete: counters_uncertain
+                || inventory_incomplete
                 || snapshot.sensors_truncated
                 || audit.is_none_or(|history| history.truncated),
             terminal,

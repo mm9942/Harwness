@@ -150,6 +150,7 @@ impl<C> PageParts<C> {
             assistant_initiated,
             linked_alert: false,
             recorded_at: recorded_at.map(|timestamp| timestamp.to_string()),
+            note_selector: None,
         })
     }
 
@@ -207,7 +208,49 @@ fn alert_index(messages: &[AssistantHistoryMessage], id: &ItemId) -> Result<usiz
     Ok(index)
 }
 
+/// Keep only the authenticated visible page. Never retain a submit
+/// proof, cursor or earlier pages for note suggestions.
+pub(super) struct VisibleNotes {
+    pub(super) page: harw_protocol::uia::AssistantHistoryPage,
+    selectors: Vec<Option<SessionId>>,
+}
+
+fn note_selectors(messages: &mut [MobilePersonalUiaMessage]) -> Vec<Option<SessionId>> {
+    messages
+        .iter_mut()
+        .map(|message| {
+            message.note_selector = None;
+            if message.truncated
+                || message.continuation.is_some()
+                || message.text.trim().is_empty()
+                || message.text.len() > harw_protocol::uia::ASSISTANT_NOTE_BYTES
+            {
+                return None;
+            }
+            let selector = SessionId::new();
+            message.note_selector = Some(selector.as_str().to_owned());
+            Some(selector)
+        })
+        .collect()
+}
+
+impl VisibleNotes {
+    pub(super) fn item(&self, selector: &str) -> Option<&str> {
+        let index = self
+            .selectors
+            .iter()
+            .position(|candidate| candidate.as_ref().is_some_and(|id| id.as_str() == selector))?;
+        self.page.messages.get(index).map(|row| row.id.as_str())
+    }
+}
+
 impl MobilePersonalUiaVisit {
+    pub(super) fn invalidate_note_page(&self) {
+        if let Ok(mut page) = self.visible_notes.lock() {
+            *page = None;
+        }
+    }
+
     fn publish_history(&self, lane: HistoryLane) -> Result<bool, MobileError> {
         let can_submit = lane.can_submit();
         let keep = lane.parts.retain(lane.before.is_some(), can_submit);
@@ -235,7 +278,8 @@ impl MobilePersonalUiaVisit {
         let revision = self.config_revision;
         let cycle = Arc::clone(&self.cycle);
         self.invalidate_inbox_page();
-        let ((history, lane, through), _slot) = self
+        self.invalidate_note_page();
+        let ((history, lane, through, notes), _slot) = self
             .reader
             .run_exclusive(
                 PersonalUiaLane::Conversation,
@@ -334,6 +378,13 @@ impl MobilePersonalUiaVisit {
                         .as_ref()
                         .map(|id| alert_index(&page.messages, id))
                         .transpose()?;
+                    let visible = harw_protocol::uia::AssistantHistoryPage {
+                        instance: reader.expected.clone(),
+                        config_revision: revision,
+                        messages: page.messages.clone(),
+                        next: None,
+                        submit_proof: None,
+                    };
                     let (mut messages, parts) = PageParts::observed(
                         interactive,
                         page.messages,
@@ -346,6 +397,11 @@ impl MobilePersonalUiaVisit {
                             .ok_or_else(unavailable)?
                             .linked_alert = true;
                     }
+                    let selectors = note_selectors(&mut messages);
+                    let notes = VisibleNotes {
+                        page: visible,
+                        selectors,
+                    };
                     let history = MobilePersonalUiaHistoryPage {
                         messages,
                         has_older: page.next.is_some(),
@@ -356,12 +412,15 @@ impl MobilePersonalUiaVisit {
                         parts,
                         submit_reviewed: can_submit,
                     };
-                    Ok((history, lane, through))
+                    Ok((history, lane, through, notes))
                 },
             )
             .await?;
         let can_submit = self.publish_history(lane)?;
         *self.inbox_page.lock().map_err(|_| unavailable())? = through.map(Arc::new);
+        publish(&self.visible_notes, Some(Arc::new(notes)), || {
+            self.reader.current()
+        })?;
         Ok(MobilePersonalUiaConversationPage {
             history,
             can_submit,
@@ -442,6 +501,33 @@ mod tests {
             text: "section".into(),
             truncated,
         }
+    }
+
+    #[test]
+    fn only_a_complete_item_on_the_exact_current_page_can_supply_a_note_selector()
+    -> Result<(), MobileError> {
+        let (mut rows, _) = PageParts::<u8>::project(
+            false,
+            vec![message("stable", false), message("partial", true)],
+            vec![None, Some(3)],
+        )?;
+        let first = note_selectors(&mut rows);
+        assert!(rows.get(1).is_some_and(|item| item.note_selector.is_none()));
+        let selector = rows
+            .first()
+            .and_then(|item| item.note_selector.clone())
+            .ok_or_else(unavailable)?;
+        assert_ne!(selector, "stable");
+        assert_eq!(
+            first
+                .first()
+                .and_then(Option::as_ref)
+                .map(SessionId::as_str),
+            Some(selector.as_str())
+        );
+        let second = note_selectors(&mut rows);
+        assert!(!second.iter().flatten().any(|id| id.as_str() == selector));
+        Ok(())
     }
 
     #[test]

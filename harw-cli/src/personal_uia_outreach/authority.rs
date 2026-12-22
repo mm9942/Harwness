@@ -154,6 +154,6 @@ pub(super) fn with_evidence<T>(
     )
 }
 
-fn catalog_digest(record: &PersonalUiaRecord) -> Result<ContentDigest, HostError> {
+pub(super) fn catalog_digest(record: &PersonalUiaRecord) -> Result<ContentDigest, HostError> {
     digest(&("harw.personal-uia.outreach-catalog/v1", record))
 }

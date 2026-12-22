@@ -32,7 +32,37 @@ pub use operator_routes::{AssistantOperatorRoute, AssistantRouteInput, Assistant
 mod permissions;
 pub use permissions::{AssistantPermissionsReply, AssistantPermissionsRequest};
 mod setup;
+mod learning;
+pub use learning::{
+    ASSISTANT_LEARNING_MAX_ROWS, AssistantLearningAction, AssistantLearningField,
+    AssistantLearningProposal, AssistantLearningReply, AssistantLearningRequest,
+    AssistantLearningResult, AssistantLearningScope, AssistantLearningValue,
+};
+mod memory;
+pub use memory::{
+    ASSISTANT_MEMORY_BYTES, ASSISTANT_MEMORY_PAGE, AssistantMemoryAccess, AssistantMemoryAction, AssistantMemoryReply,
+    AssistantMemoryRequest, AssistantMemoryResult, AssistantMemoryRight, AssistantMemoryRow,
+    AssistantMemorySource,
+};
+mod outreach;
+pub use outreach::{
+    ASSISTANT_OUTREACH_MAX_CONTACTS, ASSISTANT_OUTREACH_PAUSE_HOURS, ASSISTANT_OUTREACH_REVIEW_SECS,
+    AssistantOutreachAction, AssistantOutreachChange, AssistantOutreachContact, AssistantOutreachReply,
+    AssistantOutreachRequest, AssistantOutreachResult,
+};
+mod planning;
+pub use planning::{
+    ASSISTANT_PLANNING_PAGE, ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES,
+    AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction, AssistantPlanningChange,
+    AssistantPlanningReply, AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
+};
 mod workbench;
+mod scheduling;
+pub use scheduling::{
+    ASSISTANT_SCHEDULING_PAGE, ASSISTANT_SCHEDULING_REVIEW_SECS, ASSISTANT_REMINDER_BYTES,
+    AssistantScheduleChange, AssistantSchedulingAction, AssistantSchedulingReply,
+    AssistantSchedulingRequest, AssistantSchedulingResult,
+};
 pub use workbench::{
     ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,
     AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
@@ -52,6 +82,8 @@ pub use settings::{
     MAX_ASSISTANT_MODEL_CHOICES,
 };
 mod receipt_wire;
+mod note_suggestion;
+pub use note_suggestion::AssistantNoteSuggestion;
 mod submit_wire;
 mod work_reference;
 pub use activity_wire::{

@@ -49,7 +49,10 @@ rollback of every independent copy of the custodian.
 
 ## New or migrated installation
 
-A fresh Client provisions on first startup. The fixed Internal service needs
+A fresh Client provisions on first startup. To initialize a new fixed
+Client offline, use `harw admin onion-client-identity provision` with
+empty service storage and the intended AuthHub signing key. The command
+refuses an existing service or recovery material. The fixed Internal service needs
 a private TOML file with `service_id`, `node_id`, `directory` and `peers_file`.
 Run this command only for an empty Internal identity directory. It prints
 the new public locator. Distribute that locator through the existing private

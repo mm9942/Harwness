@@ -62,6 +62,29 @@ internal enum class OverviewTarget(val label: String) {
 
 private const val REFRESH_MS = 5_000L
 
+/** Keys and approvals for a row never outlive the host that listed it. */
+internal data class OverviewVisit(
+    val local: Boolean,
+    val owner: String,
+    val profile: SessionProfileVisit?,
+    val resetEpoch: Long,
+    val generation: Long,
+    val link: String,
+)
+
+internal fun WorkspaceState.overviewVisit(): OverviewVisit? {
+    if (!online || !canSetUp || forgetting || (!local && !profileReady)) return null
+    return OverviewVisit(
+        local, windowOwnerKey() ?: return null, profileVisit(), sessionResetEpoch,
+        generation ?: return null, overviewLink?.takeIf(String::isNotBlank) ?: return null,
+    )
+}
+
+internal fun OverviewAgent.sameRunningAgent(other: OverviewAgent): Boolean =
+    canStop && other.canStop && state in setOf("running", "waiting") && other.state == state &&
+        sessionId == other.sessionId && agentId == other.agentId && startedMs == other.startedMs &&
+        role == other.role && parent == other.parent && model == other.model
+
 // ---------------------------------------------------------------------------
 // Reine Funktionen (testbar)
 // ---------------------------------------------------------------------------
@@ -140,7 +163,7 @@ private fun targetState(target: OverviewTarget, cloudState: WorkspaceState, loca
 
 /** Warum die Ansicht nicht laden kann, sonst `null`. */
 private fun offlineReason(target: OverviewTarget, state: WorkspaceState): String? = when {
-    state.online -> null
+    state.overviewVisit() != null -> null
     target == OverviewTarget.Cloud && state.profile == null ->
         "Kein Cloud-Profil gekoppelt. Unter Einstellungen > Verbindung einrichten."
     target == OverviewTarget.Cloud -> "Nicht mit dem Gateway verbunden."
@@ -170,24 +193,25 @@ internal fun JobsOverviewScreen(
     local: HarwConnection,
     initialTarget: OverviewTarget,
     onBack: () -> Unit,
-    onOpenSession: (sessionId: String, local: Boolean) -> Unit,
+    onOpenSession: (sessionId: String, visit: OverviewVisit) -> Unit,
 ) {
     var target by rememberSaveable { mutableStateOf(initialTarget) }
     var filterIndex by rememberSaveable { mutableIntStateOf(0) }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableIntStateOf(0) }
     val connection = targetConnection(target, cloud, local)
     val state = targetState(target, cloudState, localState)
+    val visit = state.overviewVisit()
+    var selected by remember(visit) { mutableStateOf<String?>(null) }
     val filter = JOB_FILTERS[filterIndex.coerceIn(0, JOB_FILTERS.lastIndex)]
-    var jobs by remember(target) { mutableStateOf<OverviewJobs?>(null) }
-    var loadError by remember(target) { mutableStateOf<String?>(null) }
-    var actionError by remember(target) { mutableStateOf<String?>(null) }
+    var jobs by remember(visit) { mutableStateOf<OverviewJobs?>(null) }
+    var loadError by remember(visit) { mutableStateOf<String?>(null) }
+    var actionError by remember(visit) { mutableStateOf<String?>(null) }
     val offline = offlineReason(target, state)
 
-    LaunchedEffect(target, filterIndex, state.online, state.generation, refreshKey) {
-        if (!state.online) return@LaunchedEffect
+    LaunchedEffect(visit, filterIndex, refreshKey) {
+        if (visit == null) return@LaunchedEffect
         while (true) {
-            val result = connection.overviewCall { it.overviewJobs(filter.states, 200u) }
+            val result = connection.overviewCall(visit) { core, link -> core.overviewJobsOnLink(filter.states, 200u, link) }
             result.onSuccess {
                 jobs = it
                 loadError = null
@@ -207,11 +231,11 @@ internal fun JobsOverviewScreen(
         val picked = selected
         when {
             offline != null -> OfflineNotice(offline, target, state, local)
-            picked != null -> key(target, state.generation, picked) {
+            picked != null && visit != null -> key(visit, picked) {
                 JobDetailView(
                     connection = connection,
                     workId = picked,
-                    isLocal = target == OverviewTarget.Local,
+                    visit = visit,
                     onChanged = { refreshKey++ },
                     onOpenSession = onOpenSession,
                 )
@@ -294,15 +318,26 @@ private fun JobCard(job: OverviewJob, nowMs: Long, onClick: () -> Unit) {
     }
 }
 
-private data class PendingJobControl(val retry: Boolean, val attempts: UInt, val selection: String?)
+private class PendingJobControl(val retry: Boolean, detail: OverviewJobDetail) {
+    val selection = detail.controlObservation
+    private val job = detail.job
+
+    fun current(detail: OverviewJobDetail?): Boolean {
+        val next = detail?.job ?: return false
+        return selection == detail.controlObservation && next.workId == job.workId && next.sessionId == job.sessionId &&
+            next.kind == job.kind && next.state == job.state && next.attempts == job.attempts &&
+            next.submittedMs == job.submittedMs && next.startedMs == job.startedMs &&
+            next.finishedMs == job.finishedMs && (if (retry) next.canRetry else next.canCancel)
+    }
+}
 
 @Composable
 private fun JobDetailView(
     connection: HarwConnection,
     workId: String,
-    isLocal: Boolean,
+    visit: OverviewVisit,
     onChanged: () -> Unit,
-    onOpenSession: (String, Boolean) -> Unit,
+    onOpenSession: (String, OverviewVisit) -> Unit,
 ) {
     var detail by remember(workId) { mutableStateOf<OverviewJobDetail?>(null) }
     var error by remember(workId) { mutableStateOf<String?>(null) }
@@ -315,7 +350,7 @@ private fun JobDetailView(
 
     LaunchedEffect(workId, reload) {
         while (true) {
-            connection.overviewCall { it.overviewJob(workId) }
+            connection.overviewCall(visit) { core, link -> core.overviewJobOnLink(workId, link) }
                 .onSuccess {
                     if (it.observedGap) observedGap = true
                     detail = it
@@ -331,8 +366,8 @@ private fun JobDetailView(
         notice = null
         scope.launch {
             val msg = connection.overviewMsgId()
-            val result = connection.overviewCall {
-                it.overviewJobDecide(workId, msg, choice.retry, choice.selection)
+            val result = connection.overviewCall(visit) { core, link ->
+                core.overviewJobDecideOnLink(workId, msg, choice.retry, choice.selection, link)
             }
             busy = false
             result.onSuccess { run ->
@@ -346,10 +381,7 @@ private fun JobDetailView(
 
     confirm?.let { choice ->
         val retry = choice.retry
-        val changed = detail?.let {
-            it.controlObservation != choice.selection || it.job.attempts != choice.attempts ||
-                !(if (retry) it.job.canRetry else it.job.canCancel)
-        } != false
+        val changed = error != null || !choice.current(detail)
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text(if (retry) "Job erneut starten?" else "Job abbrechen?") },
@@ -363,6 +395,9 @@ private fun JobDetailView(
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Zurück") } },
             confirmButton = {
                 TextButton(enabled = !changed && !busy, onClick = {
+                    if (busy || confirm !== choice || error != null || !choice.current(detail) ||
+                        connection.state.value.overviewVisit() != visit
+                    ) return@TextButton
                     confirm = null
                     act(choice)
                 }) { Text(if (retry) "Erneut starten" else "Abbrechen") }
@@ -393,16 +428,16 @@ private fun JobDetailView(
         Text("Versuche: ${job.attempts}", style = MaterialTheme.typography.bodySmall)
         d.holder?.let { Text("Ausführend: $it", style = MaterialTheme.typography.bodySmall) }
         job.sessionId?.let { sid ->
-            OutlinedButton(onClick = { onOpenSession(sid, isLocal) }) { Text("Session öffnen") }
+            OutlinedButton(onClick = { onOpenSession(sid, visit) }) { Text("Session öffnen") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (job.canCancel) {
-                OutlinedButton(onClick = { confirm = PendingJobControl(false, job.attempts, d.controlObservation) }, enabled = !busy) {
+                OutlinedButton(onClick = { confirm = PendingJobControl(false, d) }, enabled = !busy) {
                     Text(if (busy) "Bitte warten …" else "Job abbrechen", color = MaterialTheme.colorScheme.error)
                 }
             }
             if (job.canRetry) {
-                OutlinedButton(onClick = { confirm = PendingJobControl(true, job.attempts, d.controlObservation) }, enabled = !busy) { Text("Erneut starten") }
+                OutlinedButton(onClick = { confirm = PendingJobControl(true, d) }, enabled = !busy) { Text("Erneut starten") }
             }
         }
         if (d.specSummary.isNotBlank()) {
@@ -451,26 +486,27 @@ internal fun AgentsOverviewScreen(
     local: HarwConnection,
     initialTarget: OverviewTarget,
     onBack: () -> Unit,
-    onOpenSession: (sessionId: String, local: Boolean) -> Unit,
+    onOpenSession: (sessionId: String, visit: OverviewVisit) -> Unit,
     onOpenUias: () -> Unit,
 ) {
     var target by rememberSaveable { mutableStateOf(initialTarget) }
     var refreshKey by remember { mutableIntStateOf(0) }
     val connection = targetConnection(target, cloud, local)
     val state = targetState(target, cloudState, localState)
-    var data by remember(target) { mutableStateOf<OverviewAgents?>(null) }
-    var loadError by remember(target) { mutableStateOf<String?>(null) }
-    var failure by remember(target) { mutableStateOf<String?>(null) }
-    var confirming by remember(target) { mutableStateOf<OverviewAgent?>(null) }
-    var pending by remember(target) { mutableStateOf<Set<String>>(emptySet()) }
+    val visit = state.overviewVisit()
+    var data by remember(visit) { mutableStateOf<OverviewAgents?>(null) }
+    var loadError by remember(visit) { mutableStateOf<String?>(null) }
+    var failure by remember(visit) { mutableStateOf<String?>(null) }
+    var confirming by remember(visit) { mutableStateOf<OverviewAgent?>(null) }
+    var pending by remember(visit) { mutableStateOf<Set<Pair<String, String>>>(emptySet()) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val offline = offlineReason(target, state)
 
-    LaunchedEffect(target, state.online, state.generation, refreshKey) {
-        if (!state.online) return@LaunchedEffect
+    LaunchedEffect(visit, refreshKey) {
+        if (visit == null) return@LaunchedEffect
         while (true) {
-            connection.overviewCall { it.overviewAgents() }
+            connection.overviewCall(visit) { core, link -> core.overviewAgentsOnLink(link) }
                 .onSuccess {
                     data = it
                     loadError = null
@@ -481,23 +517,28 @@ internal fun AgentsOverviewScreen(
         }
     }
 
-    confirming?.let { agent ->
+    confirming?.takeIf { visit != null }?.let { agent ->
+        val changed = loadError != null || data?.running?.singleOrNull(agent::sameRunningAgent) == null
         AlertDialog(
             onDismissRequest = { confirming = null },
             title = { Text("Agent stoppen?") },
-            text = { Text("Der Agent \"${agent.role}\" und seine Unteragenten werden beendet. Bereits getane Arbeit bleibt erhalten.") },
+            text = { if (changed) Text(androidx.compose.ui.res.stringResource(R.string.overview_agent_changed)) else Text("Der Agent \"${agent.role}\" und seine Unteragenten werden beendet. Bereits getane Arbeit bleibt erhalten.") },
             dismissButton = { TextButton(onClick = { confirming = null }) { Text("Abbrechen") } },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = !changed, onClick = {
+                    if (visit == null || connection.state.value.overviewVisit() != visit ||
+                        loadError != null || data?.running?.singleOrNull(agent::sameRunningAgent) == null
+                    ) return@TextButton
                     confirming = null
-                    pending = pending + agent.agentId
+                    val identifier = agent.sessionId to agent.agentId
+                    pending = pending + identifier
                     failure = null
                     scope.launch {
                         val msg = connection.overviewMsgId()
-                        val result = connection.overviewCall {
-                            it.overviewAgentStop(agent.sessionId, agent.agentId, msg)
+                        val result = connection.overviewCall(visit) { core, link ->
+                            core.overviewAgentStopOnLink(agent.sessionId, agent.agentId, msg, link)
                         }
-                        pending = pending - agent.agentId
+                        pending = pending - identifier
                         result.onSuccess { run -> failure = resultFailure(run) }
                             .onFailure { failure = it.message }
                         refreshKey++
@@ -535,13 +576,13 @@ internal fun AgentsOverviewScreen(
                 RunningAgentCard(
                     agent = agent,
                     nowMs = nowMs,
-                    stopping = agent.agentId in pending,
+                    stopping = (agent.sessionId to agent.agentId) in pending,
                     onStop = if (agent.canStop && (agent.state == "running" || agent.state == "waiting")) {
                         { confirming = agent }
                     } else {
                         null
                     },
-                    onOpenSession = { onOpenSession(agent.sessionId, target == OverviewTarget.Local) },
+                    onOpenSession = { if (visit != null) onOpenSession(agent.sessionId, visit) },
                 )
             }
             item { OverviewSection("Agentenbibliothek · ${agents.library.size}") }

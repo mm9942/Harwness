@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_document_add">Lokales Dokument auswählen</string>
+    <string name="personal_document_file">Dateireferenz</string>
+    <string name="personal_document_image">Bildreferenz (JPEG oder PNG)</string>
+    <string name="personal_document_text">UTF-8-Textdatei zitieren</string>
+    <string name="personal_document_privacy">Referenzen enthalten nur Größe und SHA-256, bis 8 MiB. Beim Zitieren wird der gesamte Text übernommen, bis 2.048 Byte. Beim Senden teilst du den Entwurf mit dieser Unterhaltung und ihrem Modell.</string>
+    <string name="personal_document_waiting">Dokument ausgewählt. Öffne diese Assistenz und ihre neuesten Nachrichten erneut, um den Entwurf innerhalb von fünf Minuten zu prüfen.</string>
+    <string name="personal_document_discard">Dokument verwerfen</string>
+    <string name="personal_document_review">Zur Prüfung in den Entwurf übernehmen</string>
+    <string name="personal_document_failed">Dokument konnte nicht vorbereitet werden. Prüfe Auswahl, Format und Größe.</string>
+</resources>

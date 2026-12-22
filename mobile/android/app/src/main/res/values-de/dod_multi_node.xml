@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_open">DoD-Knoten vergleichen</string>
+    <string name="dod_multi_required">Mit einem verwalteten Onion-Profil verbinden. Jeder ausgewählte Knoten benötigt eine eigene Registrierung.</string>
+    <string name="dod_multi_rule">Nur Lesen. Jeder Knoten prüft seine eigene Freigabe für denselben Eigentümer, Aussteller und Mandanten. Zum Antworten das zugehörige Profil einzeln öffnen.</string>
+    <string name="dod_multi_choose">Bis zu %1$d direkte Onion-Profile auswählen.</string>
+    <string name="dod_multi_assigned">Nur Zuweisungen</string>
+    <string name="dod_multi_assigned_hint">Ausschließlich zugewiesene Vorfälle abrufen. Der Gesamtstatus wird nicht abgefragt.</string>
+    <string name="dod_multi_summary">Sensorabdeckung, Anzahl gespeicherter Befunde, offene Fragen und zugewiesene Vorfälle abrufen.</string>
+    <string name="dod_multi_limit">Auswahlgrenze erreicht.</string>
+    <string name="dod_multi_alias">Knoten, Schlüssel oder Onion-Adresse bereits ausgewählt.</string>
+    <string name="dod_multi_read">Ausgewählte Knoten prüfen</string>
+    <string name="dod_multi_pin">Hinterlegter Schlüssel · SHA-256 · %1$s</string>
+    <string name="dod_multi_count">Aktuelle Ergebnisse · %1$d von %2$d Knoten</string>
+    <string name="dod_multi_offline">Offline oder nicht erreichbar</string>
+    <string name="dod_multi_denied">Zugriff verweigert oder entzogen</string>
+    <string name="dod_multi_busy">Ausgelastet. Später erneut versuchen.</string>
+    <string name="dod_multi_expired">Veraltet oder abgelaufen. Zur erneuten Prüfung aktualisieren.</string>
+    <string name="dod_multi_no_assignment">Keine sichtbare Zuweisung</string>
+    <string name="dod_multi_unverified">Quelle oder Zugriff konnte nicht geprüft werden.</string>
+    <string name="dod_multi_epoch">Koordinator-Epoche · %1$s</string>
+    <string name="dod_multi_sensors_unknown">Sensorstatus unbekannt</string>
+    <string name="dod_multi_inventory_unknown">Erwartete Sensoren unbekannt</string>
+    <string name="dod_multi_pending_unknown">Anzahl offener Fragen unbekannt</string>
+    <string name="dod_multi_pending">Offene Fragen · %1$s</string>
+    <string name="dod_multi_rule_id">Regel · %1$s</string>
+    <string name="dod_multi_skipped">Einige gespeicherte Quellen ließen sich nicht prüfen und sind nicht verfügbar.</string>
+    <string name="dod_multi_not_enrolled">Keine verwaltete Onion-Registrierung für diesen Knoten</string>
+</resources>

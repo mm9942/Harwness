@@ -342,11 +342,13 @@ impl Policy {
             (
                 Some(Permit::Reconcile { subject }),
                 Some(WorkerOperation::Refresh { nonce, challenge }),
-            ) => self.worker()
-                && *subject == NonZeroU32::MIN
-                && nonce.as_bytes() != &[0; 32]
-                && challenge.as_bytes() != &[0; 32]
-                && nonce != challenge,
+            ) => {
+                self.worker()
+                    && *subject == NonZeroU32::MIN
+                    && nonce.as_bytes() != &[0; 32]
+                    && challenge.as_bytes() != &[0; 32]
+                    && nonce != challenge
+            }
             (
                 Some(Permit::WorkerResult),
                 Some(WorkerOperation::Finish {
@@ -676,9 +678,27 @@ mod tests {
         let lookup = set.request(scope, 1, 0).ok_or("lookup")?;
         let refresh = |challenge| Some(WorkerOperation::Refresh { nonce, challenge });
         let fresh = refresh(ContentDigest::of(b"fresh challenge"));
-        assert!(set.admits(scope, &Request { worker: fresh, ..lookup }));
-        assert!(!set.admits(scope, &Request { worker: refresh(nonce), ..lookup }));
-        assert!(!set.admits(scope, &Request { worker: fresh, ..start }));
+        assert!(set.admits(
+            scope,
+            &Request {
+                worker: fresh,
+                ..lookup
+            }
+        ));
+        assert!(!set.admits(
+            scope,
+            &Request {
+                worker: refresh(nonce),
+                ..lookup
+            }
+        ));
+        assert!(!set.admits(
+            scope,
+            &Request {
+                worker: fresh,
+                ..start
+            }
+        ));
         assert!(set.admits(
             scope,
             &Request {
@@ -699,7 +719,13 @@ mod tests {
             tokens,
             completed: true,
         };
-        assert!(!set.admits(scope, &Request {worker: Some(finish(0)), ..handoff}));
+        assert!(!set.admits(
+            scope,
+            &Request {
+                worker: Some(finish(0)),
+                ..handoff
+            }
+        ));
         assert!(set.admits(
             scope,
             &Request {

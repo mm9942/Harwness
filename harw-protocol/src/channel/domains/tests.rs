@@ -74,6 +74,98 @@ fn separate_paths_and_handshakes_never_grant_a_session_or_another_domain() {
 }
 
 #[test]
+fn overview_is_closed_to_actions_and_rejects_mixed_or_partial_negotiation() {
+    use features::*;
+    let names = [DOD_READ_V1, DOD_OVERVIEW_V1].map(str::to_owned);
+    let mut ack = HelloAck {
+        wire_minor: DOMAIN_WIRE_MINOR,
+        host_epoch: 7,
+        granted: ClientCaps::OBSERVE,
+        features: names.to_vec(),
+    };
+    assert!(Dod.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
+    for channel in [Session, Files, Assistant, ClientChannel::DodAction] {
+        assert!(!channel.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
+        assert!(!channel.admits_on_visit(METHOD_DOD_OVERVIEW, false));
+        assert!(!channel.admits_on_visit(METHOD_DOD_OVERVIEW, true));
+    }
+    for method in [
+        METHOD_DOD_SNAPSHOT,
+        METHOD_DOD_ASK_ANSWER,
+        METHOD_DOD_ASK_RECEIPT,
+    ] {
+        assert!(!Dod.negotiated_domain_method(method, &ack));
+    }
+    for caps in [None, Some(ClientCaps::OPERATE), Some(ClientCaps::NONE)] {
+        assert!(!Dod.dod_overview_hello(DOMAIN_WIRE_MINOR, caps, &names));
+    }
+    for version in [0, DOMAIN_WIRE_MINOR - 1, DOMAIN_WIRE_MINOR + 1] {
+        assert!(!Dod.dod_overview_hello(version, Some(ack.granted), &names));
+    }
+    for extra in [
+        DOD_READ_V1,
+        DOD_WAKE_V1,
+        DOD_ASSIGNED_V1,
+        DOD_ANSWER_V1,
+        DOD_FEED_V1,
+        DOD_VERDICTS_V1,
+    ] {
+        ack.features.push(extra.into());
+        assert!(!Dod.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
+        ack.features.pop();
+    }
+    ack.features
+        .extend([DOD_INBOX_V1.to_owned(), DOD_ASSIGNED_V1.to_owned()]);
+    assert!(Dod.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
+    ack.host_epoch = 0;
+    assert!(!Dod.negotiated_domain_method(METHOD_DOD_OVERVIEW, &ack));
+}
+
+#[test]
+fn wake_is_an_exclusive_dod_visit_even_on_legacy_sessions() {
+    use features::*;
+    assert_eq!(METHOD_DOD_WAKE, "dod.wake");
+    assert_eq!(DOD_WAKE_V1, "dod_wake_v1");
+    assert!(is_dod_method(METHOD_DOD_WAKE));
+    let mut ack = HelloAck {
+        wire_minor: DOMAIN_WIRE_MINOR,
+        features: vec![DOD_WAKE_V1.into()],
+        host_epoch: 7,
+        granted: ClientCaps::OBSERVE,
+    };
+    assert!(Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+    for channel in [Session, Files, Assistant, ClientChannel::Endpoint, Terminal, OperatorCommand,
+        ClientChannel::Control].into_iter().chain(CLIENT_DOMAINS)
+    {
+        assert!(!channel.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+        assert!(!channel.admits_on_visit(METHOD_DOD_WAKE, false));
+        assert!(!channel.admits_on_visit(METHOD_DOD_WAKE, true));
+        assert!(!channel.dod_wake_hello(ack.wire_minor, Some(ack.granted), &ack.features));
+    }
+    for method in [METHOD_DOD_SNAPSHOT, METHOD_DOD_OVERVIEW, METHOD_DOD_ASK_ANSWER,
+        METHOD_DOD_ASK_RECEIPT, METHOD_SESSION_LIST, METHOD_SESSION_HELLO] {
+        assert!(!Dod.negotiated_domain_method(method, &ack));
+    }
+    for extra in [DOD_READ_V1, DOD_WAKE_V1, DOD_OVERVIEW_V1, DOD_INBOX_V1, DOD_ANSWER_V1,
+        DOD_ANSWER_RECEIPT_V1, CLOUD_FILES_V1, "unknown"] {
+        ack.features.push(extra.into());
+        assert!(!Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+        ack.features.pop();
+    }
+    for caps in [None, Some(ClientCaps::OPERATE), Some(ClientCaps::NONE)] {
+        assert!(!Dod.dod_wake_hello(DOMAIN_WIRE_MINOR, caps, &ack.features));
+    }
+    for minor in [0, DOMAIN_WIRE_MINOR - 1, DOMAIN_WIRE_MINOR + 1] {
+        assert!(!Dod.dod_wake_hello(minor, Some(ack.granted), &ack.features));
+    }
+    ack.host_epoch = 0;
+    assert!(!Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+    ack.host_epoch = 1;
+    ack.features = vec![DOD_READ_V1.into(), DOD_OVERVIEW_V1.into()];
+    assert!(!Dod.negotiated_domain_method(METHOD_DOD_WAKE, &ack));
+}
+
+#[test]
 fn feature_subsets_never_implicitly_authorize_a_sibling_method() {
     use features::*;
     let enabled = |channel: ClientChannel, method, granted, features: &[&str]| {

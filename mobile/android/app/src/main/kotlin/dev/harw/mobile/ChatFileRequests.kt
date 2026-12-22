@@ -31,7 +31,9 @@ internal data class ChatFileSaveTarget(
         val view = state.windows[slot.id] ?: return false
         val snapshot = view.snapshot ?: return false
         return !slot.newChat && window.sessionId == slot.id && window.projectKey == project &&
-            state.online && ChatFileOwner.of(state) == slot.owner && state.generation == ticket.generation &&
+            state.online && !state.stopping && ChatFileOwner.of(state) == slot.owner &&
+            state.generation == ticket.generation && snapshot.sessionId == slot.id &&
+            isDurableRewriteItemId(row.itemId) &&
             view.generation == ticket.generation && !view.answerReloadPending && snapshot.online &&
             snapshot.head?.generation == revision &&
             snapshot.transcript.singleOrNull { it.id == row.itemId }?.takeIf { it.kind == TranscriptKind.USER }

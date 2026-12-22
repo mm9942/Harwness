@@ -57,6 +57,34 @@ class ConnectionRouteTest {
     }
 
     @Test
+    fun aSavedVpnGatePreventsColdOrRetryFallbackToPreviouslyAuthorizedDirectIp() {
+        val saved = profile(vector)
+        for (prior in RoutePreference.entries) {
+            assertNull(selectedChatRoute(saved, prior, worker = false, protectedRoute = true, bound = false))
+            assertEquals(RoutePreference.ONION, selectedChatRoute(saved, prior, false, true, true))
+            assertEquals(RoutePreference.ONION, selectedChatRoute(saved, prior, true, false, true))
+            assertNull(selectedChatRoute(profile(null), prior, false, true, true))
+            assertEquals(prior, selectedChatRoute(saved, prior, false, false, true))
+        }
+    }
+
+    @Test
+    fun vpnReadyMustNotReopenAnOldProfileOrAStoppedChat() {
+        val a = SessionProfileVisit("A", 18)
+        val b = SessionProfileVisit("B", 18)
+        val next = a.copy(epoch = 19)
+        assertTrue(shouldStartVpnChat(a, a, false, false, a, false))
+        assertTrue(shouldStartVpnChat(a, a, false, true, null, false))
+        for (other in listOf(b, next, null)) {
+            assertFalse(shouldStartVpnChat(a, other, false, true, a, false))
+            assertFalse(shouldStartVpnChat(a, a, false, false, other, false))
+        }
+        assertFalse(shouldStartVpnChat(a, a, true, true, a, false))
+        assertFalse(shouldStartVpnChat(a, a, false, true, a, true))
+        assertFalse(shouldStartVpnChat(null, null, false, true, null, false))
+    }
+
+    @Test
     fun badgeTextNamesTheRoute() {
         assertEquals("Live · Onion", connectionBadgeText(ConnectionPhase.CONNECTED, false, ConnectionRoute.ONION))
         assertEquals("Live · direkt", connectionBadgeText(ConnectionPhase.CONNECTED, false, ConnectionRoute.DIRECT))

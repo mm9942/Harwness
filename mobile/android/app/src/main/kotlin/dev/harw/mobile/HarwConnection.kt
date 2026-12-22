@@ -89,6 +89,12 @@ internal class DefaultNetworkTracker<T : Any> {
         current = network
         return previous != null && previous != network
     }
+
+    fun lost(network: T): Boolean {
+        if (current != network) return false
+        current = null
+        return true
+    }
 }
 
 internal fun networkSignal(phase: ConnectionPhase, stopping: Boolean, forgetting: Boolean, hasProfile: Boolean): NetworkSignal {
@@ -231,6 +237,7 @@ internal data class WorkspaceState(
     val manage: ManageState = ManageState(),
     /** True for the on-device connection (Cloud und Lokal laufen als zwei getrennte Verbindungen gleichzeitig). */
     val local: Boolean = false,
+    val overviewLink: String? = null,
 ) {
     val online: Boolean get() = phase == ConnectionPhase.CONNECTED && !stopping
     val canSetUp: Boolean get() = !setupPending && !forgetRequired && cleanupError == null
@@ -276,6 +283,7 @@ internal data class WorkspaceState(
         creating = false,
         generation = null,
         dodLinkGeneration = null,
+        overviewLink = null,
         ownerStatusHubVerification = null,
         activeRoute = null,
         windows = emptyMap(),
@@ -319,6 +327,7 @@ internal data class WorkspaceState(
     fun connectionStatus(phase: ConnectionPhase, detail: String?, canCreate: Boolean, generation: Long?) =
         copy(
             phase = phase, detail = detail, canCreate = canCreate, generation = generation,
+            overviewLink = overviewLink.takeIf { phase == ConnectionPhase.CONNECTED && this.generation == generation },
             ownerStatusHubVerification = ownerStatusHubVerification?.takeIf {
                 phase == ConnectionPhase.CONNECTED && it.generation == generation
             },
@@ -494,7 +503,7 @@ internal sealed interface DraftResult {
 
 /** Process owner. Public commands and state transitions run on Main; storage and UniFFI calls run on IO. */
 /** Gemeinsame Sperre: Cloud- und Lokal-Verbindung lesen/erzeugen dieselbe Geraeteidentitaet. */
-private val SharedStorageLock = Mutex()
+internal val SharedStorageLock = Mutex()
 
 private const val ArchiveControllerLimit = 16
 
@@ -556,6 +565,35 @@ internal class HarwConnection(private val context: Context, private val localBac
         ) { core === native }
     }
 
+    // A direct overview is tied to a single active protected bearer.
+    // Network handover retires both the view and any in-flight results.
+    private var dodNetworkEpoch = 0L
+
+    internal fun dodOverviewAccess(): DodOverviewAccess? {
+        val active = state.value
+        val anchor = PinnedOnionAnchor.of(active) ?: return null
+        val link = active.overviewLink ?: return null
+        val native = core ?: return null
+        val network = dodNetworkEpoch
+        val catalog = active.profileCatalog
+        fun current(): Boolean {
+            val now = state.value
+            return native === core && network == dodNetworkEpoch && now.overviewLink == link && now.profileCatalog == catalog &&
+                now.profileReady && now.canSetUp && !now.workerProfile && PinnedOnionAnchor.of(now) == anchor &&
+                (!requiresProtectedChat(anchor.profile) || HarwVpnService.readyForChat(now.profileVisit()))
+        }
+        if (!current()) return null
+        return DodOverviewAccess(anchor, catalog, cloudFilePins, native, ::current) { target ->
+            withContext(Dispatchers.IO) {
+                val verified = storageLock.withLock {
+                    !store.hasPendingReset() && store.hasSavedIdentity() && store.readSessionProfiles() == catalog
+                }
+                check(verified)
+                onionRollover.mount(native, target)
+            }
+        }
+    }
+
     fun cloudFilesSources(): CloudFilesSources {
         val owner = state.value
         val profile = checkNotNull(owner.profile)
@@ -583,6 +621,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     val dodAnswers by lazy {
         DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
     }
+    val dodWake by lazy { DodPushRegistration(context, scope, state) { core } }
     private val coreLock = Mutex()
     private val ownerStatusRead = Mutex()
     private var core: MobileCore? = null
@@ -613,6 +652,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (localBackend) {
             change { it.copy(local = true, setupPending = false) }
         } else {
+            dodWake // Observe the selected enrollment, including reconnect after token rotation.
             loadSavedSetup()
             scope.launch {
                 state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
@@ -1253,6 +1293,19 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(setupError = "Start connection: ${error.displayMessage()}") }
     }
 
+    internal fun requiresProtectedChat(profile: ServerProfile): Boolean =
+        android.os.Build.VERSION.SDK_INT >= 29 &&
+            (HarwVpnService.ownsHub() || VpnSettingsStore(context).requiresProtectedChat(profile.routePreferenceKey()))
+
+    private fun chatRoute(source: WorkspaceState): RoutePreference? {
+        val profile = source.profile ?: return null
+        val protectedRoute = requiresProtectedChat(profile)
+        return selectedChatRoute(
+            profile, source.routePreference, source.workerProfile, protectedRoute,
+            !protectedRoute || HarwVpnService.readyForChat(source.profileVisit()),
+        )
+    }
+
     fun connect(force: Boolean = false, expected: SessionProfileVisit? = null): Boolean {
         val start = state.value
         if (expected != null && start.profileVisit() != expected) return false
@@ -1263,9 +1316,11 @@ internal class HarwConnection(private val context: Context, private val localBac
             return false
         }
         if (start.hasConnection && !force) return true
-        val route = if (HarwVpnService.ownsHub()) RoutePreference.ONION else start.routePreference
-        if (!routeChoiceEnabled(route, profile)) {
-            change { it.copy(setupError = context.getString(R.string.harw_route_unavailable)) }
+        val route = chatRoute(start)
+        if (route == null) {
+            val issue = if (requiresProtectedChat(profile)) R.string.chat_vpn_route_required
+                else R.string.harw_route_unavailable
+            change { it.copy(setupError = context.getString(issue)) }
             return false
         }
         val request = ++lifecycle
@@ -1304,9 +1359,14 @@ internal class HarwConnection(private val context: Context, private val localBac
                         if (managed) withContext(Dispatchers.Main.immediate) {
                             if (request == lifecycle) change { it.copy(routePreference = RoutePreference.ONION) }
                         }
-                        native.setProfileRoutePreference(
-                            profile, if (managed) RoutePreference.ONION else start.routePreference,
-                        )
+                        val admitted = withContext(Dispatchers.Main.immediate) {
+                            check(request == lifecycle && state.value.profileVisit() == start.profileVisit() &&
+                                state.value.profile == profile && chatRoute(start) == route) {
+                                context.getString(R.string.harw_route_profile_changed)
+                            }
+                            if (managed) RoutePreference.ONION else route
+                        }
+                        native.setProfileRoutePreference(profile, admitted)
                         native.connect(profile)
                         native.status()
                     }
@@ -1376,6 +1436,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         val current = state.value
         if (!current.canCreate || current.creating) return
         change { it.copy(creating = true, listError = null) }
@@ -1395,15 +1456,15 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val supported = native.projectsSupported()
                     val created = if (existing != null && supported) {
                         assigned = existing
-                        native.createInProject(existing, null)
+                        native.createInProjectOnLink(existing, null, visit.link)
                     } else {
-                        native.createSession(null)
+                        native.createSessionOnLink(null, visit.link)
                     }
                     if (existing != null && !supported) note = NoProjectsSupportText
                     try {
                         if (model != null) {
                             if (providers != null) providers.setChatModel(created.sessionId, model)
-                            else native.setSessionModel(created.sessionId, model)
+                            else native.setSessionModelOnLink(created.sessionId, model, visit.link)
                         }
                         if (uias != null) {
                             val selected = uiaId ?: assigned?.let { uias.projectDefaultUia(it)?.id }
@@ -1416,7 +1477,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     }
                     created
                 }
-                if (generation == gate.generation) {
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { s -> s.sessionId == session.sessionId }) }
                     // On failure keep the original unsent draft and its route. The new
                     // session may still inherit a different model or project UIA.
@@ -1427,9 +1488,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) notice("Neuer Chat: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) notice("Neuer Chat: ${error.displayMessage()}")
             } finally {
-                change { it.copy(creating = false) }
+                if (gate.generation == generation) change { it.copy(creating = false) }
             }
         }
     }
@@ -1447,7 +1508,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         val generation = gate.generation
         val native = core
         val current = state.value
-        if (generation == null || native == null || !current.canCreate) {
+        val visit = current.overviewVisit()
+        if (generation == null || native == null || visit == null || !current.canCreate) {
             result("Keine Verbindung oder keine Berechtigung zum Anlegen.")
             return
         }
@@ -1457,8 +1519,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
         commands.launch {
             try {
-                val session = withContext(Dispatchers.IO) { native.createInProject(slug, null) }
-                if (generation == gate.generation) {
+                val session = withContext(Dispatchers.IO) { native.createInProjectOnLink(slug, null, visit.link) }
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     opened(session.sessionId, slug)
                     refreshProjectsQuietly()
                     result(null)
@@ -1477,6 +1539,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         // A network restart can still be in IO after FAILED. Cancel its publication
         // before the first suspension and drain it between the two native closes.
         networkJob?.cancel()
+        dodWake.retire()
         change { it.copy(stopping = true) }
         setup(context.getString(R.string.harw_route_stop_failed)) {
             try {
@@ -1495,11 +1558,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun disconnect() {
+        val withdrawal = if (localBackend) null else dodWake.retire()
         if (!state.value.hasConnection) return
         ++lifecycle
         closeGate()
         change { it.copy(stopping = true, canCreate = false) }
         scope.launch {
+            // A missing relay or slow Onion circuit must not hold the user on
+            // the old connection. The native close also cancels the wake visit.
+            if (withdrawal != null) kotlinx.coroutines.withTimeoutOrNull(2_000L) { withdrawal.join() }
             val error = try {
                 val native = core
                 val revoked = withContext(Dispatchers.IO) {
@@ -1884,6 +1951,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         } catch (_: MobileException.Denied) {
+            if (current() && dodWake.status.value.grant != null) dodWake.retire()
             DodReadResult.Unsupported
         } catch (_: MobileException.Busy) {
             DodReadResult.Busy
@@ -2403,6 +2471,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun createInProject(projectKey: String, select: (String) -> Unit) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         if (!state.value.canCreate || state.value.creating) return
         if (!state.value.projectsSupported) {
             createSession(null, select)
@@ -2411,15 +2480,15 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(creating = true) }
         commands.launch {
             try {
-                val session = withContext(Dispatchers.IO) { native.createInProject(projectKey, null) }
-                if (generation == gate.generation) {
+                val session = withContext(Dispatchers.IO) { native.createInProjectOnLink(projectKey, null, visit.link) }
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     select(session.sessionId)
                     if (state.value.projectView?.projectKey == projectKey) refreshProjectSessions()
                     refreshProjectsQuietly()
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     val message = "Neue Session: ${error.displayMessage()}"
                     if (state.value.projectView?.projectKey == projectKey) {
                         projectViewError(message)
@@ -2428,35 +2497,35 @@ internal class HarwConnection(private val context: Context, private val localBac
                     }
                 }
             } finally {
-                change { it.copy(creating = false) }
+                if (gate.generation == generation) change { it.copy(creating = false) }
             }
         }
     }
 
     /** Takes over a profile session so it can be continued from the phone. */
     fun adoptSession(sessionId: String, done: (Boolean) -> Unit = {}) {
-        projectMutation("Session übernehmen", done) { native ->
-            native.adoptSession(sessionId)
+        projectMutation("Session übernehmen", done) { native, link ->
+            native.adoptSessionOnLink(sessionId, link)
             ProjectChange.None
         }
     }
 
     fun renameSession(sessionId: String, title: String) {
-        projectMutation("Umbenennen") { native ->
-            ProjectChange.Replace(native.renameSession(sessionId, title))
+        projectMutation("Umbenennen") { native, link ->
+            ProjectChange.Replace(native.renameSessionOnLink(sessionId, title, link))
         }
     }
 
     fun archiveSession(sessionId: String) {
-        projectMutation("Archivieren") { native ->
-            native.archiveSession(sessionId, true)
+        projectMutation("Archivieren") { native, link ->
+            native.archiveSessionOnLink(sessionId, true, link)
             ProjectChange.Remove(sessionId)
         }
     }
 
     fun assignProject(sessionId: String, projectKey: String) {
-        projectMutation("Projekt zuweisen") { native ->
-            native.setProject(sessionId, projectKey)
+        projectMutation("Projekt zuweisen") { native, link ->
+            native.setProjectOnLink(sessionId, projectKey, link)
             ProjectChange.Remove(sessionId)
         }
     }
@@ -3274,13 +3343,14 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun assignMany(sessionIds: List<String>, projectKey: String) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         commands.launch {
             try {
-                withContext(Dispatchers.IO) { sessionIds.forEach { native.setProject(it, projectKey) } }
+                withContext(Dispatchers.IO) { sessionIds.forEach { native.setProjectOnLink(it, projectKey, visit.link) } }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
             }
-            if (generation == gate.generation) {
+            if (generation == gate.generation && state.value.overviewVisit() == visit) {
                 refreshSessions()
                 refreshProjectsQuietly()
             }
@@ -3299,35 +3369,42 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun projectMutation(
         label: String,
         done: (Boolean) -> Unit = {},
-        block: suspend (MobileCore) -> ProjectChange,
+        block: suspend (MobileCore, String) -> ProjectChange,
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         commands.launch {
             try {
-                val outcome = withContext(Dispatchers.IO) { block(native) }
-                if (generation == gate.generation) {
+                val outcome = withContext(Dispatchers.IO) { block(native, visit.link) }
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     change { it.copy(projectView = it.projectView?.applyChange(outcome)) }
                     if (outcome is ProjectChange.Remove) refreshProjectsQuietly()
                 }
-                done(true)
+                done(state.value.overviewVisit() == visit)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 done(false)
-                if (generation == gate.generation) projectViewError("$label: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) projectViewError("$label: ${error.displayMessage()}")
             }
         }
     }
 
     /** Actions for `WorkspaceScreen` (A4); `onNew` selects the created session through `select`. */
-    fun projectActions(select: (String) -> Unit) = ProjectSessionsActions(
-        onNew = { createInProject(select) },
-        onRefresh = ::refreshProjectSessions,
-        onLoadMore = ::loadMoreProjectSessions,
-        onRename = ::renameSession,
-        onArchive = ::archiveSession,
-        onAssign = ::assignProject,
-    )
+    fun projectActions(visit: OverviewVisit?, key: String, select: (String) -> Unit): ProjectSessionsActions {
+        fun current(): Boolean {
+            val state = this.state.value
+            return visit != null && state.overviewVisit() == visit && state.projectView?.projectKey == key
+        }
+        return ProjectSessionsActions(
+            onNew = { if (current()) createInProject(key, select) },
+            onRefresh = { if (current()) refreshProjectSessions() },
+            onLoadMore = { if (current()) loadMoreProjectSessions() },
+            onRename = { id, title -> if (current()) renameSession(id, title) },
+            onArchive = { id -> if (current()) archiveSession(id) },
+            onAssign = { id, project -> if (current()) assignProject(id, project) },
+        )
+    }
 
     suspend fun manualCloudWorkTarget(expectedGeneration: Long): ManualCloudWorkTarget? {
         val native = core ?: return null
@@ -3431,24 +3508,25 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun createSession(title: String?, select: (String) -> Unit) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         val current = state.value
         if (!current.canCreate || current.creating) return
         change { it.copy(creating = true, listError = null) }
         commands.launch {
             try {
-                val session = withContext(Dispatchers.IO) { native.createSession(title) }
-                if (generation == gate.generation) {
+                val session = withContext(Dispatchers.IO) { native.createSessionOnLink(title, visit.link) }
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { existing -> existing.sessionId == session.sessionId }) }
                     select(session.sessionId)
                     refreshSessions()
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     change { it.copy(listError = "Create session: ${error.displayMessage()}") }
                 }
             } finally {
-                change { it.copy(creating = false) }
+                if (gate.generation == generation) change { it.copy(creating = false) }
             }
         }
     }
@@ -3635,31 +3713,32 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun forkSession(sourceId: String, beforeItem: String, projectKey: String?, select: (String) -> Unit, failed: (String) -> Unit) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val visit = state.value.overviewVisit() ?: return
         val current = state.value
         if (!current.canCreate || current.creating) return
         change { it.copy(creating = true, listError = null) }
         commands.launch {
             try {
                 val session = withContext(Dispatchers.IO) {
-                    val created = native.forkSession(sourceId, beforeItem, null)
+                    val created = native.forkSessionOnLink(sourceId, beforeItem, null, visit.link)
                     val key = projectKey?.takeIf { it.isNotEmpty() && it != NoProjectKey }
                     if (key != null) {
-                        try { native.setProject(created.sessionId, key) } catch (error: Exception) {
+                        try { native.setProjectOnLink(created.sessionId, key, visit.link) } catch (error: Exception) {
                             if (error is CancellationException) throw error
                         }
                     }
                     created
                 }
-                if (generation == gate.generation) {
+                if (generation == gate.generation && state.value.overviewVisit() == visit) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { existing -> existing.sessionId == session.sessionId }) }
                     select(session.sessionId)
                     refreshSessions()
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) failed("Fork: ${error.displayMessage()}")
+                if (generation == gate.generation && state.value.overviewVisit() == visit) failed("Fork: ${error.displayMessage()}")
             } finally {
-                change { it.copy(creating = false) }
+                if (gate.generation == generation) change { it.copy(creating = false) }
             }
         }
     }
@@ -4010,16 +4089,23 @@ internal class HarwConnection(private val context: Context, private val localBac
      * Globale Jobs-/Agenten-Uebersicht (Wire-Feature `overview`): fuehrt `call` auf einem IO-Thread gegen den
      * nativen Kern dieser Verbindung aus. Fehler kommen als `Result.failure` mit deutschem Text zurueck.
      */
-    suspend fun <T> overviewCall(call: (MobileCore) -> T): Result<T> {
-        val native = core ?: return Result.failure(IllegalStateException("Nicht verbunden."))
-        return withContext(Dispatchers.IO) {
+    suspend fun <T> overviewCall(visit: OverviewVisit, call: (MobileCore, String) -> T): Result<T> {
+        fun unavailable() = Result.failure<T>(
+            IllegalStateException(context.getString(R.string.harw_route_profile_changed)),
+        )
+        val native = core ?: return unavailable()
+        fun current() = core === native && gate.generation == visit.generation && state.value.overviewVisit() == visit
+        if (!current()) return unavailable()
+        val result: Result<T> = withContext(Dispatchers.IO) {
             try {
-                Result.success(call(native))
+                if (state.value.overviewVisit() != visit) return@withContext unavailable()
+                Result.success(call(native, visit.link))
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 Result.failure(IllegalStateException(error.displayMessage()))
             }
         }
+        return if (current()) result else unavailable()
     }
 
     /** Neue Idempotenz-Kennung fuer eine schreibende Uebersichts-Aktion. */
@@ -4189,11 +4275,23 @@ internal class HarwConnection(private val context: Context, private val localBac
         val callback = object : ConnectivityManager.NetworkCallback() {
             private val networks = DefaultNetworkTracker<Network>()
 
+            override fun onLost(network: Network) {
+                val owner = this
+                scope.launch {
+                    if (networkCallback !== owner || !networks.lost(network)) return@launch
+                    dodNetworkEpoch++
+                    core?.networkRouteChanged()
+                }
+            }
+
             override fun onAvailable(network: Network) {
                 val owner = this
                 scope.launch {
                     if (networkCallback !== owner) return@launch
-                    if (networks.changed(network)) core?.networkRouteChanged()
+                    if (networks.changed(network)) {
+                        dodNetworkEpoch++
+                        core?.networkRouteChanged()
+                    }
                     networkAvailable()
                 }
             }
@@ -4217,14 +4315,22 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     internal fun networkAvailable() {
         val s = state.value
-        if (!s.canSetUp || (!localBackend && (!s.profileReady || !routeChoiceEnabled(s.routePreference, s.profile)))) return
+        if (!s.canSetUp || (!localBackend && (!s.profileReady || readManualDisconnect(context)))) return
+        val route = if (localBackend) null else chatRoute(s) ?: return
+        val epoch = lifecycle
+        fun current(): Boolean {
+            val now = state.value
+            return epoch == lifecycle && now.canSetUp && !now.stopping &&
+                (localBackend || (now.profile == s.profile && now.profileVisit() == s.profileVisit() &&
+                    !readManualDisconnect(context) && chatRoute(now) == route))
+        }
         when (networkSignal(s.phase, s.stopping, s.forgetting, s.profile != null)) {
             NetworkSignal.None -> return
             NetworkSignal.Nudge -> {
                 if (networkJob?.isActive == true) return
                 networkJob = scope.launch {
                     val native = core ?: return@launch
-                    runCatching { withContext(Dispatchers.IO) { native.networkAvailable() } }
+                    if (current()) runCatching { withContext(Dispatchers.IO) { native.networkAvailable() } }
                 }
             }
             NetworkSignal.Restart -> {
@@ -4233,17 +4339,25 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val native = core ?: return@launch
                     val status = try {
                         withContext(Dispatchers.IO) {
-                            if (!localBackend && s.profile != null && onionRollover.mount(native, s.profile)) {
-                                native.setProfileRoutePreference(s.profile, RoutePreference.ONION)
+                            if (!localBackend && s.profile != null) {
+                                val managed = storageLock.withLock {
+                                    check(store.readSessionProfiles().active == s.profileCatalog.active)
+                                    onionRollover.mount(native, s.profile)
+                                }
+                                if (!withContext(Dispatchers.Main.immediate) { current() }) return@withContext null
+                                if (managed || route == RoutePreference.ONION) {
+                                    native.setProfileRoutePreference(s.profile, RoutePreference.ONION)
+                                }
                             }
                             native.networkAvailable()
                             native.status()
                         }
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
-                        if (error is MobileException.Revoked) invalidate()
+                        if (error is MobileException.Revoked && current()) invalidate()
                         return@launch
                     }
+                    if (status == null || !current()) return@launch
                     if (status.phase in setOf(
                             ConnectionPhase.CONNECTING, ConnectionPhase.CONNECTED, ConnectionPhase.RECONNECTING,
                         )
@@ -4343,7 +4457,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             it.connectionStatus(status.phase, status.detail, status.canCreate, gate.generation)
                 .routeStatus(status.route, status.tor)
                 .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs,
-                    dodLinkGeneration = status.dodLinkGeneration)
+                    dodLinkGeneration = status.dodLinkGeneration, overviewLink = status.overviewLink)
         }
     }
 
@@ -4351,6 +4465,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         unwatchNetwork()
         if (state.value.phase == ConnectionPhase.REVOKED) return
         if (!localBackend) {
+            dodWake.retire()
             HarwVpnService.withdrawChatRoute(state.value.profileVisit())
             CloudFileHandoff.withdrawAll(context)
         }
@@ -4363,6 +4478,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         unwatchNetwork()
         if (state.value.forgetting) return
         if (!localBackend) {
+            dodWake.retire()
             CloudFileHandoff.withdrawAll(context)
             FleetRoleSession.stop()
         }

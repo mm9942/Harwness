@@ -24,8 +24,12 @@ impl Freshness {
             inbox: view.current_inbox(),
             answerable: view.current_answer_available(selected),
             sample: sample.is_some(),
-            rules: sample.as_ref().is_some_and(|s| s.network_generation.is_some()),
-            timer: sample.as_ref().is_some_and(|s| s.warden_thaw_at_unix.is_some()),
+            rules: sample
+                .as_ref()
+                .is_some_and(|s| s.network_generation.is_some()),
+            timer: sample
+                .as_ref()
+                .is_some_and(|s| s.warden_thaw_at_unix.is_some()),
         }
     }
 }
@@ -65,13 +69,19 @@ impl HostedDod {
 
     pub(super) fn may_answer(&self) -> bool {
         self.tab == Tab::Inbox
-            && self.snapshot.as_ref().is_some_and(|view| view.current_answer_available(self.selected))
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|view| view.current_answer_available(self.selected))
     }
 }
 
 impl Tab {
     pub(super) fn scrollable(self) -> bool {
-        matches!(self, Self::Findings | Self::Sensors | Self::DefenseAudit | Self::Decisions)
+        matches!(
+            self,
+            Self::Findings | Self::Sensors | Self::DefenseAudit | Self::Decisions
+        )
     }
 }
 
@@ -81,7 +91,12 @@ pub(super) struct EvidenceScroll(Option<ReviewPage>);
 
 impl EvidenceScroll {
     pub(super) fn draw(&mut self, width: u16, height: u16, lines: usize) -> u16 {
-        let mut next = ReviewPage { top: 0, width, height, lines };
+        let mut next = ReviewPage {
+            top: 0,
+            width,
+            height,
+            lines,
+        };
         if let Some(prev) = self.0
             && (prev.width, prev.height) == (width, height)
         {
@@ -100,7 +115,8 @@ impl EvidenceScroll {
             KeyCode::PageUp => page.top.saturating_sub(stride),
             KeyCode::PageDown => page.top.saturating_add(stride),
             _ => page.top,
-        }.min(page.last_top());
+        }
+        .min(page.last_top());
     }
 }
 

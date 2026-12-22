@@ -316,6 +316,21 @@ const DISABLE_LOOP: &str = "for unit in $dod_units; do";
 /// The one `systemctl disable` call of `uninstall_package()`, per unit.
 const DISABLE_CALL: &str = "if ! systemctl disable --now \"$unit\"; then";
 
+const WITHDRAWAL_SOURCE: &str = r#". "$(dirname "$0")/withdrawal.sh""#;
+const WITHDRAWAL_CHECK: &str = r#"require_withdrawal "$sysconfdir""#;
+const GUARDED_DISABLE: [&str; 10] = [
+    HOST_GUARD,
+    HOST_SYSTEMCTL,
+    WITHDRAWAL_SOURCE,
+    WITHDRAWAL_CHECK,
+    DISABLE_LOOP,
+    r#"case "$unit" in"#,
+    "harw-warden.*|harw-escalator.*)",
+    r#"[ "$warden_locked" -eq 1 ] || continue ;;"#,
+    "esac",
+    DISABLE_CALL,
+];
+
 /// The head of the manifest-driven removal loop of `uninstall_package()`.
 const REMOVAL_LOOP: &str = "while IFS= read -r entry";
 
@@ -346,8 +361,8 @@ fn uninstall_disabled_units(script: &str) -> TestResult<Vec<&str>> {
         )));
     }
     let block = code
-        .windows(4)
-        .position(|window| *window == [HOST_GUARD, HOST_SYSTEMCTL, DISABLE_LOOP, DISABLE_CALL])
+        .windows(GUARDED_DISABLE.len())
+        .position(|window| *window == GUARDED_DISABLE)
         .ok_or_else(|| {
             TestError::Unexpected(format!(
                 "uninstall_package() must stop and disable units as `{HOST_GUARD}` / `{HOST_SYSTEMCTL}` / `{DISABLE_LOOP}` / `{DISABLE_CALL}`"
@@ -629,10 +644,22 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
         .collect();
     assert_eq!(uninstall_queries, [UNINSTALL_SHOW]);
     let warden_upgrade = shell_function(&script, "check_legacy_warden_upgrade")?;
-    assert_eq!(systemctl_calls(warden_upgrade.iter().copied()), [WARDEN_SHOW]);
+    assert_eq!(
+        systemctl_calls(warden_upgrade.iter().copied()),
+        [WARDEN_SHOW]
+    );
     assert!(warden_upgrade.iter().filter_map(|line| code_line(line)).any(|line| {
-        line == "for warden_unit in harw-warden.socket harw-warden.service; do"
+        line == "for warden_unit in harw-escalator.socket harw-escalator.service harw-warden.socket harw-warden.service; do"
     }));
+    let guard = warden_upgrade
+        .iter()
+        .filter_map(|line| code_line(line))
+        .collect::<Vec<_>>();
+    assert!(
+        guard
+            .windows(2)
+            .any(|pair| pair == [WITHDRAWAL_SOURCE, WITHDRAWAL_CHECK])
+    );
 
     let mut scoped_calls = Vec::new();
     for (verb, line) in systemctl_calls(script.lines()) {
@@ -647,7 +674,13 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
     }
     assert_eq!(
         scoped_calls,
-        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW, WARDEN_SHOW, UNINSTALL_SHOW],
+        [
+            LEGACY_SHOW,
+            LEGACY_STOP,
+            LEGACY_SHOW,
+            WARDEN_SHOW,
+            UNINSTALL_SHOW
+        ],
         "install.sh has an extra systemctl show or stop outside the reviewed helpers"
     );
     Ok(())
@@ -996,8 +1029,8 @@ fn test_systemctl_readers_find_invocations_only() -> TestResult {
 #[test]
 fn test_uninstall_disable_reader_accepts_only_the_guarded_per_unit_loop() -> TestResult {
     let stop = format!(
-        "{HOST_GUARD}\n{HOST_SYSTEMCTL}\n{DISABLE_LOOP}\n{DISABLE_CALL}\n\
-         fail 'unit stop failed'\nfi\ndone\nfi\n"
+        "{}\nfail 'unit stop failed'\nfi\ndone\nfi\n",
+        GUARDED_DISABLE.join("\n")
     );
     let remove = "\twhile IFS= read -r entry || [ -n \"$entry\" ]; do\n\
                   rm -f \"$entry\"\ndone < \"$manifest\"\n";
@@ -1008,6 +1041,7 @@ fn test_uninstall_disable_reader_accepts_only_the_guarded_per_unit_loop() -> Tes
     assert_eq!(uninstall_disabled_units(&good)?, ["a.target", "b.service"]);
 
     let unguarded = good.replace(HOST_GUARD, "");
+    let no_recovery_check = good.replace(WITHDRAWAL_CHECK, "");
     let own_list = good.replace(DISABLE_LOOP, "for unit in a.target b.service; do");
     let batch = good.replace(
         DISABLE_CALL,
@@ -1021,6 +1055,7 @@ fn test_uninstall_disable_reader_accepts_only_the_guarded_per_unit_loop() -> Tes
     let no_removal = good.replace("\twhile IFS= read -r entry", "\tuntil false");
     for (name, script) in [
         ("unguarded", unguarded.as_str()),
+        ("missing recovery check", no_recovery_check.as_str()),
         ("own list", own_list.as_str()),
         ("batch", batch.as_str()),
         ("twice", twice.as_str()),
@@ -1143,7 +1178,7 @@ mod staged {
 
     use super::{
         EXEC_KEYS, Manifest, ManifestEntry, NETLINK_PROBE, NETLINK_UNIT, TestError, TestResult,
-        ctx, packaged_program, read_repo_file, repo_root,
+        WITHDRAWAL_SOURCE, ctx, packaged_program, read_repo_file, repo_root,
     };
 
     /// `install.sh`'s `$prefix` default.
@@ -1184,6 +1219,12 @@ mod staged {
 set -eu
 printf '%s\n' "$*" >> "$HARW_TEST_SYSTEMCTL_LOG"
 case "$*" in
+    'show --property=ActiveState --value harw-escalator.socket')
+        printf '%s\n' "${HARW_TEST_ESCALATOR_STATE:-inactive}"
+        ;;
+    'show --property=ActiveState --value harw-escalator.service')
+        printf '%s\n' "${HARW_TEST_ESCALATOR_SERVICE_STATE:-inactive}"
+        ;;
     'show --property=ActiveState --value harw-warden.socket')
         printf '%s\n' "${HARW_TEST_WARDEN_STATE:-inactive}"
         ;;
@@ -1347,8 +1388,37 @@ esac
         ) -> TestResult<Command> {
             let script = fs::canonicalize(repo_root().join("harw-dod/scripts/install.sh"))
                 .map_err(ctx("resolve harw-dod/scripts/install.sh"))?;
+            // The production helper deliberately has no environment override
+            // for the privileged state paths. Redirect its fixed paths in a
+            // private copy only. Keep the original $0 for package assets.
+            let guard = read_repo_file("harw-dod/scripts/withdrawal.sh")?
+                .replace("/var/lib/harw-warden", "./maintenance/var/lib/harw-warden")
+                .replace("/run/harw", "./maintenance/run/harw")
+                .replace("/etc/harw-dod", "./maintenance/etc/harw-dod");
+            let body = read_repo_file("harw-dod/scripts/install.sh")?;
+            assert_eq!(body.matches(WITHDRAWAL_SOURCE).count(), 2);
+            let body = body.replace(WITHDRAWAL_SOURCE, ". ./maintenance/withdrawal.sh");
+            let private = self.root.join("maintenance/var/lib/harw-warden");
+            fs::create_dir_all(&private).map_err(ctx("fixture Warden directory"))?;
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+                .map_err(ctx("private fixture directory"))?;
+            fs::write(self.root.join("maintenance/withdrawal.sh"), guard)
+                .map_err(ctx("fixture maintenance helper"))?;
             let mut command = Command::new(find_tool("sh")?);
-            command.arg(script).arg(action);
+            command
+                .current_dir(&self.root)
+                .arg("-c")
+                .arg(body)
+                .arg(script)
+                .arg(action);
+            for name in [
+                "HARW_TEST_ESCALATOR_STATE",
+                "HARW_TEST_ESCALATOR_SERVICE_STATE",
+                "HARW_TEST_WARDEN_STATE",
+                "HARW_TEST_WARDEN_SERVICE_STATE",
+            ] {
+                command.env_remove(name);
+            }
             self.redirect_install(command, bin, log, paths)
         }
 
@@ -1744,6 +1814,8 @@ esac
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
             [
+                "show --property=ActiveState --value harw-escalator.socket",
+                "show --property=ActiveState --value harw-escalator.service",
                 "show --property=ActiveState --value harw-warden.socket",
                 "show --property=ActiveState --value harw-warden.service",
                 "show --property=ActiveState --value harw-probe-fs.service",
@@ -1756,19 +1828,20 @@ esac
         // unrelated legacy filesystem probe is already inactive.
         let warden = stage.path(&format!("{}/harw-warden", paths.libexecdir));
         let before = fs::read(&warden).map_err(ctx("read installed Warden fixture"))?;
-        for (socket, service, queries) in [
-            ("active", "inactive", 1),
-            ("activating", "inactive", 1),
-            ("inactive", "active", 2),
-            ("inactive", "deactivating", 2),
+        for (name, value, queries) in [
+            ("HARW_TEST_ESCALATOR_STATE", "active", 1),
+            ("HARW_TEST_ESCALATOR_SERVICE_STATE", "activating", 2),
+            ("HARW_TEST_WARDEN_STATE", "active", 3),
+            ("HARW_TEST_WARDEN_STATE", "activating", 3),
+            ("HARW_TEST_WARDEN_SERVICE_STATE", "active", 4),
+            ("HARW_TEST_WARDEN_SERVICE_STATE", "deactivating", 4),
         ] {
             fs::write(&log, "").map_err(ctx("clear the systemctl log"))?;
             let refused = stage
                 .host_command("install", &bin, &log, &paths)?
                 .env("HARW_TEST_PROBE_STATE", &state)
                 .env("HARW_TEST_STOP_BEHAVIOR", "stop")
-                .env("HARW_TEST_WARDEN_STATE", socket)
-                .env("HARW_TEST_WARDEN_SERVICE_STATE", service)
+                .env(name, value)
                 .output()
                 .map_err(ctx("run guarded Warden upgrade fixture"))?;
             assert!(!refused.status.success());
@@ -1780,7 +1853,9 @@ esac
             assert_eq!(calls.lines().count(), queries);
             assert!(calls.lines().all(|line| matches!(
                 line,
-                "show --property=ActiveState --value harw-warden.socket"
+                "show --property=ActiveState --value harw-escalator.socket"
+                    | "show --property=ActiveState --value harw-escalator.service"
+                    | "show --property=ActiveState --value harw-warden.socket"
                     | "show --property=ActiveState --value harw-warden.service"
             )));
         }
@@ -1834,6 +1909,19 @@ esac
             "a stop failure removed package files"
         );
         fs::write(&systemctl, FAKE_SYSTEMCTL).map_err(ctx("restore fake systemctl"))?;
+        let holds = stage
+            .root
+            .join("maintenance/var/lib/harw-warden/holds.v2.json");
+        fs::write(&holds, br#"{"version":2,"holds":[{}]}"#).map_err(ctx("pending fixture"))?;
+        fs::set_permissions(&holds, fs::Permissions::from_mode(0o600))
+            .map_err(ctx("pending fixture mode"))?;
+        assert!(stage.run_host_uninstall(&bin, &log, &paths).is_err());
+        assert!(
+            !log.exists(),
+            "a pending hold must prevent every systemctl mutation"
+        );
+        assert_eq!(stage.files()?, installed);
+        fs::write(&holds, br#"{"version":2,"holds":[]}"#).map_err(ctx("settled fixture"))?;
         stage.run_host_uninstall(&bin, &log, &paths)?;
 
         let logged = fs::read_to_string(&log).map_err(ctx("read the fake systemctl log"))?;

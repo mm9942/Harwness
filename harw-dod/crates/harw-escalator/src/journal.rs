@@ -106,6 +106,22 @@ impl Journal {
         }
     }
 
+    /// No approval can be in flight while the single journal owner is here.
+    /// Receipt queries cannot submit an action. A failed projection is retried
+    /// on the next bounded pass, without changing its last good timestamp.
+    pub(super) fn maintain_audit(
+        &self,
+        publisher: &mut harw_escalator_audit::AuditPublisher<'_>,
+        cursor: &mut Option<String>,
+        republish: bool,
+    ) -> io::Result<()> {
+        if publisher.reconcile_active(cursor)? || republish {
+            self.audit_pending.set(true);
+        }
+        self.publish_audit(publisher);
+        Ok(())
+    }
+
     pub(super) fn get(&self, key: JournalKey) -> io::Result<Option<Entry>> {
         let entry: Option<Entry> = self.read(&entry_name(key))?;
         if entry.as_ref().is_some_and(|entry| {

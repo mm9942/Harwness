@@ -82,6 +82,34 @@ impl DomainVisit {
         Ok(())
     }
 
+    /// Reopen a static auxiliary domain after an Android network change
+    /// while the same authenticated Session and its route owner remain live.
+    ///
+    /// # Errors
+    /// Refuses a retired epoch or any change to the original authority.
+    #[cfg(feature = "onion")]
+    pub fn retain_after_platform_change(
+        &self,
+        channel: ClientChannel,
+        manager: &ChannelManager<RemoteConnection>,
+        key: &ChannelKey,
+    ) -> Result<(), ConnectFailure> {
+        let mut leases = self.pinned.lock().map_err(|_| {
+            ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Cancelled)
+        })?;
+        match leases.entry(channel) {
+            std::collections::hash_map::Entry::Occupied(mut held) => {
+                held.get_mut().retain_pinned_network(manager, channel, key)
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let mut held = manager.lease_unique(key.clone());
+                held.retain_pinned_network(manager, channel, key)?;
+                slot.insert(held);
+                Ok(())
+            }
+        }
+    }
+
     #[cfg(feature = "onion")]
     pub(crate) fn retain_managed(
         &self,

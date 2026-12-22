@@ -28,6 +28,24 @@ pub use fleet::{
     HostedFleetSource, PreparedFleetAction,
 };
 
+/// Session features requested by the shared fullscreen client. Network
+/// transports negotiate these during dial and local ports in the driver.
+#[must_use]
+pub fn chat_features() -> Vec<String> {
+    use harw_protocol::session_wire::features;
+    [
+        features::HISTORY,
+        features::BACKGROUND_RESULTS_V1,
+        features::CHILD_FRAMES,
+        features::JOB_FRAMES,
+        features::MANAGE,
+        features::EXACT_TURN_INTERRUPT_V1,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 /// Redial only the authenticated source selected by the caller. A permanent
 /// identity or enrollment change is returned as `Denied` or `Revoked`.
 pub trait HostedConnector: Send + Sync {
@@ -78,7 +96,8 @@ pub trait HostedConnector: Send + Sync {
         Box::pin(async { Err("Fleet controls are unavailable for this source.".into()) })
     }
 
-    /// Open a new connection to the same pinned source and complete hello.
+    /// Open the pinned connection. The driver calls hello once. A transport
+    /// that already negotiated hello must return its cached result.
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>>;
 }
 

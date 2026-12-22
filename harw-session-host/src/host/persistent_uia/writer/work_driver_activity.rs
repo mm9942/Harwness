@@ -11,8 +11,11 @@ use harw_protocol::uia::{
 use harw_types::DeviceId;
 
 use super::super::{HostConnection, SessionHost, unavailable};
-use super::AssistantDeliveryGuard;
-use crate::{HostError, membership::VerifiedUserMembership, uia_grants::AssistantMembershipGate};
+use super::{AssistantDeliveryGuard, AssistantDeliveryScope};
+use crate::{
+    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+    uia_grants::AssistantMembershipGate,
+};
 
 /// The exact source membership verified against the durable work approval.
 /// Retain its live authority separately from the recipient's activity grant.
@@ -61,6 +64,7 @@ pub trait AssistantWorkDriverStatusProvider: Send + Sync {
     fn read_work_driver_status(
         &self,
         request: &AssistantWorkDriverStatusRequest,
+        record: &PersonalUiaRecord,
         viewer: &VerifiedUserMembership,
     ) -> Result<(AssistantWorkDriverStatusReply, AssistantWorkDriverOrigin), HostError>;
 }
@@ -116,17 +120,23 @@ impl HostConnection {
             .map_err(|_| HostError::Busy("Assistant activity read busy".into()))?;
         let selector = request.clone();
         let ((reply, origin), witness) = self
-            .read_activity_with_authority(admission, request.config_revision, permit, move |bound| {
-                let (reply, origin) =
-                    provider.read_work_driver_status(&selector, &bound.member)?;
-                if origin.member.tenant != bound.member.tenant
-                    || origin.member.user_id != bound.member.user_id
-                {
-                    return Err(HostError::NotFound);
-                }
-                origin.with_current(&connection.host.revoked_devices, || ())?;
-                Ok((reply, origin))
-            })
+            .read_status_with_authority(
+                admission,
+                request.config_revision,
+                AssistantDeliveryScope::Activity,
+                permit,
+                move |bound, record| {
+                    let (reply, origin) =
+                        provider.read_work_driver_status(&selector, record, &bound.member)?;
+                    if origin.member.tenant != bound.member.tenant
+                        || origin.member.user_id != bound.member.user_id
+                    {
+                        return Err(HostError::NotFound);
+                    }
+                    origin.with_current(&connection.host.revoked_devices, || ())?;
+                    Ok((reply, origin))
+                },
+            )
             .await?;
         reply
             .validate_for(&request)

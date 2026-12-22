@@ -80,6 +80,16 @@ pub const ASSISTANT_SETUP_FEATURE: &str = "assistant.setup.v1";
 /// A separate human notebook read or exact revision edit.
 pub const ASSISTANT_WORKBENCH_FEATURE: &str = "assistant.workbench.v1";
 pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;
+/// Single-request human review channels. The shared envelope limit grants
+/// no access. Each method requires its own negotiated feature and provider.
+pub const MAX_ASSISTANT_REVIEW_MESSAGE_BYTES: usize = MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES;
+pub const ASSISTANT_LEARNING_FEATURE: &str = "assistant.learning.v1";
+pub const ASSISTANT_MEMORY_FEATURE: &str = "assistant.memory.v1";
+pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
+pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";
+pub const ASSISTANT_SCHEDULING_FEATURE: &str = "assistant.scheduling.v1";
+mod review;
+pub use review::AssistantReview;
 /// Exactly one configuration read or owner-constrained comparison and update.
 pub const ASSISTANT_LIFECYCLE_FEATURE: &str = "assistant.lifecycle.v1";
 pub const ASSISTANT_SETTINGS_FEATURE: &str = "assistant.settings.v1";
@@ -116,6 +126,8 @@ impl ClientChannel {
             Self::Session => !matches!(
                 method,
                 crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | crate::methods::METHOD_DOD_OVERVIEW
+                    | crate::methods::METHOD_DOD_WAKE
                     | METHOD_ATTACHMENT_READ
                     | METHOD_JOB_EVENTS
                     | METHOD_JOB_TABLE
@@ -132,17 +144,24 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_PERMISSIONS
                     | crate::methods::METHOD_ASSISTANT_SETUP
                     | crate::methods::METHOD_ASSISTANT_WORKBENCH
+                    | crate::methods::METHOD_ASSISTANT_LEARNING
+                    | crate::methods::METHOD_ASSISTANT_MEMORY
+                    | crate::methods::METHOD_ASSISTANT_PLANNING
+                    | crate::methods::METHOD_ASSISTANT_OUTREACH
+                    | crate::methods::METHOD_ASSISTANT_SCHEDULING
                     | crate::methods::METHOD_ASSISTANT_SETTINGS
                     | crate::methods::METHOD_ASSISTANT_LIFECYCLE
                     | crate::endpoint::METHOD
+                    | crate::endpoint::context::METHOD
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
             Self::Dod => matches!(method,
-                crate::methods::METHOD_SESSION_HELLO | crate::methods::METHOD_DOD_SNAPSHOT),
+                crate::methods::METHOD_SESSION_HELLO | crate::methods::METHOD_DOD_SNAPSHOT
+                | crate::methods::METHOD_DOD_OVERVIEW | crate::methods::METHOD_DOD_WAKE),
             Self::Endpoint => matches!(method,
-                crate::methods::METHOD_SESSION_HELLO | crate::endpoint::METHOD),
+                crate::methods::METHOD_SESSION_HELLO | crate::endpoint::METHOD | crate::endpoint::context::METHOD),
             Self::Assistant => matches!(
                 method,
                 crate::methods::METHOD_SESSION_HELLO
@@ -159,6 +178,11 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_PERMISSIONS
                     | crate::methods::METHOD_ASSISTANT_SETUP
                     | crate::methods::METHOD_ASSISTANT_WORKBENCH
+                    | crate::methods::METHOD_ASSISTANT_LEARNING
+                    | crate::methods::METHOD_ASSISTANT_MEMORY
+                    | crate::methods::METHOD_ASSISTANT_PLANNING
+                    | crate::methods::METHOD_ASSISTANT_OUTREACH
+                    | crate::methods::METHOD_ASSISTANT_SCHEDULING
                     | crate::methods::METHOD_ASSISTANT_SETTINGS
                     | crate::methods::METHOD_ASSISTANT_LIFECYCLE
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
@@ -184,6 +208,8 @@ pub fn is_dod_method(method: &str) -> bool {
     matches!(
         method,
         crate::methods::METHOD_DOD_SNAPSHOT
+            | crate::methods::METHOD_DOD_OVERVIEW
+            | crate::methods::METHOD_DOD_WAKE
             | crate::methods::METHOD_DOD_ASK_ANSWER
             | crate::methods::METHOD_DOD_ASK_RECEIPT
     )
@@ -258,6 +284,7 @@ mod tests {
             METHOD_CLOUD_ASSISTANT_STATUS,
             METHOD_CLOUD_ASSISTANT_SUBMIT,
             METHOD_DOD_SNAPSHOT,
+            METHOD_DOD_OVERVIEW,
             METHOD_CLOUD_FILES,
         ] {
             assert!(!ClientChannel::Assistant.session_method_allowed(method));
@@ -300,6 +327,7 @@ mod tests {
         for (channel, permitted) in [
             (ClientChannel::Files, METHOD_CLOUD_FILES),
             (ClientChannel::Dod, METHOD_DOD_SNAPSHOT),
+            (ClientChannel::Dod, METHOD_DOD_OVERVIEW),
         ] {
             assert!(channel.session_method_allowed(METHOD_SESSION_HELLO));
             assert!(channel.session_method_allowed(permitted));
@@ -310,6 +338,8 @@ mod tests {
         }
         assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_ANSWER));
         assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_DOD_OVERVIEW));
+        assert!(!ClientChannel::DodAction.session_method_allowed(METHOD_DOD_OVERVIEW));
         assert!(!ClientChannel::Dod.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
         assert!(ClientChannel::DodAction.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
         assert!(!ClientChannel::Dod.session_method_allowed(METHOD_CLOUD_FILE_CHUNK));

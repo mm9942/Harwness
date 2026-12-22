@@ -21,10 +21,12 @@ use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
 mod custody;
+mod history;
 mod migration;
 mod retained;
 
 pub(super) use custody::Role as JournalRole;
+pub use history::{EndpointApproval, EndpointApprovalPin, EndpointApprovalReview};
 pub use migration::{ChildInfoJournal, ChildInfoJournalReview};
 
 const STATE: &str = "reservations-v1.json";
@@ -1422,10 +1424,11 @@ pub(super) fn separate_paths(journal: &Path, floor: &Path) -> Result<(PathBuf, P
             return Err(Error::NotAdmitted);
         }
         let parent = path.parent().ok_or(Error::Storage)?;
-        if parent.canonicalize().map_err(|_| Error::Storage)? != parent {
+        let exact = parent.canonicalize().map_err(|_| Error::Storage)?;
+        if exact != parent {
             return Err(Error::Storage);
         }
-        Ok(parent.join(path.file_name().ok_or(Error::Storage)?))
+        Ok(exact.join(path.file_name().ok_or(Error::Storage)?))
     }
     let journal = canonical_name(journal)?;
     let floor = canonical_name(floor)?;
@@ -1481,10 +1484,11 @@ pub(super) fn initialize_unpublished_pair(
 ) -> Result<(PrivateDirectory, PrivateDirectory), Error> {
     let (floor, floor_parent) = PrivateDirectory::open_or_create_unpublished(floor_path)?;
     let _floor = floor.lock()?;
-    let floor = if role == JournalRole::Recipient {
-        floor.protected(JournalRole::Receipts, scope, true)?
-    } else {
-        floor
+    let floor = match role {
+        JournalRole::Recipient => floor.protected(JournalRole::Receipts, scope, true)?,
+        JournalRole::Enrollment => floor.protected(JournalRole::EnrollmentFloor, scope, true)?,
+        JournalRole::Sender => floor,
+        _ => return Err(Error::NotAdmitted),
     };
     let intent = floor.read_optional(initializing, checkpoint.limit)?;
     let retained = floor.read_optional(checkpoint.name, checkpoint.limit)?;

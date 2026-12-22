@@ -2,10 +2,13 @@
 //! No ordinary coding session, private room or local model is opened here.
 
 mod activity;
+mod artifact;
+mod assigned;
 mod history;
 mod inbox;
 mod info;
 mod notebook;
+mod owner;
 mod setup;
 mod store;
 mod submit;
@@ -58,6 +61,23 @@ enum Operation {
     Select,
     /// Zeigt den bestätigten Namen, Status und die wirksamen Geräterechte.
     Status,
+    /// Liest nur die der gewählten UIA zugeordneten DoD-Hinweise mit eigener Operatorfreigabe.
+    Assigned,
+    /// Listet gesondert freigegebene Endpunkte oder liest einen bestätigten Status.
+    Endpoints {
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Prüft genau einen lokal freigegebenen Lernvorschlag.
+    Learning(owner::Learning),
+    /// Prüft und ändert freigegebene Erinnerungen dieser Instanz.
+    Memory(owner::Memory),
+    /// Liest oder bearbeitet einen gesondert freigegebenen Ziel- oder Planstand.
+    Planning(owner::Planning),
+    /// Prüft den Terminplan oder bestätigt eine Änderung nach Vorschau.
+    Scheduling(owner::Scheduling),
+    /// Prüft die Kontaktregeln der aktuellen Assistenz.
+    Outreach(owner::Outreach),
     /// Zeigt den gemeinsamen Lesestand mit der neuesten Seite.
     Inbox,
     /// Markiert den geprüften Verlauf auf den eigenen Geräten als gelesen.
@@ -75,6 +95,11 @@ enum Operation {
         /// Liest einen weiteren Textteil dieser Nachricht, beginnend bei 2.
         #[arg(long, requires = "item", value_parser=clap::value_parser!(u16).range(2..=1025))]
         part: Option<u16>,
+    },
+    /// Erstellt aus stdin ausschließlich einen lokalen Dokumententwurf zur Prüfung.
+    Draft {
+        #[arg(long, value_enum)]
+        kind: artifact::Input,
     },
     /// Sendet einmalig den Text von stdin nach Prüfung der neuesten Seite.
     Send {
@@ -98,6 +123,17 @@ enum Operation {
     Setup,
     /// Freigegebene Notizen und Termine des ausgewählten Geräts.
     Notebook(notebook::Arguments),
+    /// Genau eine vollständige Nachricht für eine neue private Notiz prüfen.
+    SuggestNote {
+        #[arg(long)]
+        item: String,
+        /// Prüfwert des sichtbaren Beitrags aus history.
+        #[arg(long)]
+        review: String,
+        /// Erst die unveränderte Vorschau ausdrücklich bestätigen.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Übernimmt genau die ausgewählte Option der geprüften Einstellung.
     Apply {
         #[arg(long, value_name = "NUMBER")]
@@ -146,6 +182,9 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
     let operation = args
         .operation
         .or_else(|| global.json.then_some(Operation::Status));
+    if let Some(Operation::Draft { kind }) = &operation {
+        return artifact::local(*kind, &printer);
+    }
     let home = crate::home::resolve_home(global.home.clone())?;
     let profile = harw_home::active_profile_name(&home);
     if global
@@ -533,7 +572,13 @@ impl Chat {
         self.refresh(None).await?;
         self.selected()?;
         match operation {
+            Operation::Draft { .. } => return Err(CHANGED.into()),
             Operation::Select | Operation::Status => self.info(),
+            Operation::SuggestNote {
+                item,
+                review,
+                confirm,
+            } => self.suggest_note(item, review, confirm).await,
             Operation::Inbox => self.inbox(None).await,
             Operation::MarkRead { review } => self.inbox(Some(&review)).await,
             Operation::History { before, item, part } => {
@@ -555,6 +600,22 @@ impl Chat {
             Operation::Resume { review } => self.lifecycle(Some((false, &review))).await,
             Operation::Watch { kind, reference } => self.watch(kind, &reference).await,
             Operation::Activity => self.activity().await,
+            Operation::Assigned => self.assigned().await,
+            Operation::Endpoints { review } => self.endpoints(review.as_deref()).await,
+            Operation::Learning(args) => self.learning(args.command(), None).await,
+            Operation::Memory(args) => self.memory_cli(args).await,
+            Operation::Planning(args) => {
+                let (action, review) = args.command()?;
+                self.planning(action, review.as_deref()).await
+            }
+            Operation::Scheduling(args) => {
+                let (action, review) = args.command()?;
+                self.scheduling(action, review.as_deref(), None).await
+            }
+            Operation::Outreach(args) => {
+                let (action, review) = args.command()?;
+                self.outreach(action, review.as_deref()).await
+            }
             Operation::Forget { .. } => self.forget(),
         }
     }
@@ -597,7 +658,12 @@ impl Chat {
         let (views, replies) = tokio::sync::mpsc::channel(1);
         let language = self.language;
         let mut terminal = tokio::task::spawn_blocking(move || {
-            harw_tui::hosted::personal::run(language, sender, replies)
+            harw_tui::hosted::personal::run_with_documents(
+                language,
+                sender,
+                replies,
+                artifact::selected,
+            )
         });
         let drive = async {
             let mut pending = commands.recv().await;
@@ -651,7 +717,7 @@ impl Chat {
                 if self.require(Capability::ReadConversation).is_ok() {
                     self.history(None, None, None).await?
                 } else {
-                    self.info()?
+                    self.access_menu()?
                 }
             }
             Command::Inbox => self.inbox(None).await?,
@@ -661,10 +727,30 @@ impl Chat {
             Command::Submit { text, review } => self.submit(&text, &review, None).await?,
             Command::Setup => self.setup().await?,
             Command::Notebook(request) => self.notebook(request).await?,
+            Command::SuggestNote {
+                item,
+                review,
+                confirm,
+            } => self.suggest_note(item, review, confirm).await?,
             Command::EditNote(_) => return Err(CHANGED.into()),
             Command::Settings => self.settings(None).await?,
             Command::Apply { index, review } => self.settings(Some((index, &review))).await?,
-            Command::Capabilities => self.info()?,
+            Command::Capabilities => self.access_menu()?,
+            Command::Assigned => self.assigned().await?,
+            Command::Endpoints { review } => self.endpoints(review.as_deref()).await?,
+            Command::Learning { action, deadline } => self.learning(action, deadline).await?,
+            Command::Memory { action, review } => self.memory(action, review.as_deref()).await?,
+            Command::Planning { action, review } => {
+                self.planning(action, review.as_deref()).await?
+            }
+            Command::Scheduling {
+                action,
+                review,
+                source,
+            } => self.scheduling(action, review.as_deref(), source).await?,
+            Command::Outreach { action, review } => {
+                self.outreach(action, review.as_deref()).await?
+            }
             Command::Persona => self.persona().await?,
             Command::Lifecycle => self.lifecycle(None).await?,
             Command::Transition { pause, review } => self.lifecycle(Some((pause, &review))).await?,

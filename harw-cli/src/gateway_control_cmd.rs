@@ -42,6 +42,7 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
         session: None,
         socket: args.socket,
         host: args.host,
+        in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
     })

@@ -17,6 +17,111 @@ fn model_name(choice: &AssistantModelChoice) -> String {
 }
 
 impl Chat {
+    pub(super) fn access_menu(&self) -> Result<Report, String> {
+        use harw_tui::hosted::personal::NotebookCommand;
+
+        let mut report = self.info()?;
+        let mut offer = |name: &str, action: Command| {
+            report.view.options.push(OptionRow {
+                label: name.to_owned(),
+                command: action,
+                confirmation: None,
+            });
+        };
+        if self.require(Capability::ReadConversation).is_ok() {
+            offer(
+                self.label("personal.conversation", "Conversation"),
+                Command::Latest,
+            );
+            offer(self.label("personal.inbox", "Inbox"), Command::Inbox);
+        }
+        let granted = |capability| {
+            self.permissions
+                .as_ref()
+                .is_some_and(|p| p.capabilities.contains(&capability))
+        };
+        if granted(Capability::Configure) {
+            offer(
+                self.label("personal.configure", "Choose an approved model"),
+                Command::Settings,
+            );
+        }
+        if granted(Capability::ReadPersonaRevision) {
+            offer(
+                self.label("personal.revision", "Read persona revision"),
+                Command::Persona,
+            );
+        }
+        if granted(Capability::ObserveActivity) && self.store.state().current()?.watch.is_some() {
+            offer(
+                self.label("personal.observe", "Check referenced job"),
+                Command::Activity,
+            );
+        }
+        if granted(Capability::ManageLifecycle) {
+            offer(
+                self.label("personal.operate", "Pause and resume"),
+                Command::Lifecycle,
+            );
+        }
+        // Each candidate invokes a separate, independently verified reader.
+        // Presence in this menu is not an edit or operator grant.
+        let separate = self.label("personal.deferred", "Separate check required");
+        if self.enrolled_owner_candidate() {
+            for (name, action) in [
+                (self.label("personal.setup", "Setup"), Command::Setup),
+                (
+                    self.label("personal.schedule_manage", "Manage schedules"),
+                    Command::scheduling(),
+                ),
+                (
+                    self.label("personal.outreach", "Contact preferences"),
+                    Command::outreach(),
+                ),
+                (
+                    self.label("personal.learning", "Preference review"),
+                    Command::learning(),
+                ),
+                (
+                    self.label("personal.memories", "Memories"),
+                    Command::memory(),
+                ),
+                (
+                    self.label("personal.planning", "Goals and plans"),
+                    Command::planning(),
+                ),
+                (
+                    self.label("personal.notebook", "Notebook"),
+                    Command::Notebook(NotebookCommand::first_page()),
+                ),
+                (
+                    self.label("personal.schedules", "Schedules"),
+                    Command::Notebook(NotebookCommand::Scheduled {
+                        offset: 0,
+                        review: None,
+                    }),
+                ),
+            ] {
+                offer(&format!("{name} · {separate}"), action);
+            }
+        }
+        offer(
+            &format!(
+                "Ctrl+G · {} · {separate}",
+                self.label("personal.nodes", "Endpoint status")
+            ),
+            Command::Endpoints { review: None },
+        );
+        offer(
+            &format!(
+                "Ctrl+D · {} · {separate}",
+                self.label("personal.assigned", "DoD guidance · Assigned to this UIA")
+            ),
+            Command::Assigned,
+        );
+        Ok(report)
+    }
+
     pub(super) fn info(&self) -> Result<Report, String> {
         let row = self.selected()?;
         let capabilities = self
@@ -107,7 +212,7 @@ impl Chat {
             ),
             (
                 Capability::ManageMemory,
-                self.label("personal.memory", "Manage memory"),
+                self.label("personal.memory", "General memory administration"),
             ),
             (
                 Capability::ManageDevices,

@@ -6,7 +6,20 @@ This matrix supplements [04 — Source closeout](04-source-closeout.md). The inh
 
 The initial integration baseline reviewed here is `3d5200d1995caf57f15e8cf0c68ab80dd451bf35`, tree `7dd9e899116d34d3c4767c78c95d3410035e7b8c`. The Android section also tracks the intermediate `9524952d` candidate and the separate working-tree V0 scope. DoD source anchors were checked at `0338a78e04f62c7a664e89dbddfad1776992de7a`, tree `52da5a1431d563ed9997b3acf44016e55ea7f972`. The two trees have the same Sentinel, Warden, DodWatch and Android DoD projection paths cited below. The selected source tips were #177 `6066f611e657aa2255490c3cec7cdcc481623427` and #179 `bd234d170a3c954be53828e905aa33d5faa4134f`. Named fixtures identify source coverage unless a recorded execution is listed.
 
+## Integration changes awaiting candidate verification
+
+The following links describe working-tree source. They supersede older statements about missing code only where indicated. Earlier execution records and line numbers below refer to their named revisions. No new build, VM, device or approval result is claimed here.
+
+| Area | Source to inspect | Evidence still needed |
+|---|---|---|
+| D1 and M4 | [Sentinel inventory](../../../harw-dod/crates/harw-sentinel/src/health_export.rs), [typed snapshot](../../../harw-protocol/src/dod.rs) and [Android health](../../../mobile/android/app/src/main/kotlin/dev/harw/mobile/DodHealthSummary.kt) distinguish an expected sensor, a reported row and its health. Current verified exports give a retained row count independently of page size. | Omit a configured sensor, degrade one, lose the inventory and age the report across a busy poll and a suspended app. Check missing, stale and unknown separately. The live filesystem collector remains disabled. |
+| D2 and U1 | [Process context](../../../harw-dod/crates/harw-dod-signals/src/event.rs) and [canonical evidence](../../../harw-dod-client/src/evidence.rs) preserve optional process birth, cgroup and boot observations. [Application events](../../../harw-session-host/src/application_audit.rs) have a bounded, tenant-scoped local feed. | Compare exec, TCP and exit on a synthetic process against independent kernel identity. Include a legacy record, replaced cgroup, wrong boot, reused PID, conflicting job claims, event loss, refusal and an unauthorized reader. Require no command, terminal, credential or tool contents. |
+| D3 and M1–M5 | [Installed Owner](../../../harw-runtime/src/dod_watch/owner.rs), [gateway selection](../../../harw-cli/src/runtime_gateway.rs) and [mobile tracker](../../../mobile/android/app/src/main/kotlin/dev/harw/mobile/DodAlertTracker.kt) separate durable positions, scoped answers and connected delivery. | Verify exclusive ownership, cursor and terminal gaps, no-model notices, exact ticket races, actor-only receipts, busy reads, revocation and reconnection on a real device. Record the selected gateway and service accounts. |
+| D4, AD-A–D and M8 | [Warden](../../../harw-dod/crates/harw-dod-warden/src/warden.rs), [Escalator maintenance](../../../harw-dod/crates/harw-escalator/src/service/maintenance.rs), [independent readback](../../../harw-runtime/src/dod_watch/containment.rs) and [optional isolated analysis](../../../harw-cli/src/personal_uia_defense/analysis.rs) have separate authority and freshness checks. | Follow [AC-18–23](vm-walkthrough.md). Verify unchanged controls on a refused shutdown, fresh timer and network observations aging separately, and independent review before each supported action. The packaged service lacks authority for live network enforcement. Kill and network requesters remain outside the installed Escalator. |
+
 ## Recorded executions
+
+These are historical results from the identified sources. They do not establish acceptance of the integration changes above.
 
 | Revision and tree | Verified scope | Acceptance still open |
 | --- | --- | --- |

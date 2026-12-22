@@ -231,6 +231,10 @@ impl AssistantPresentationConnection {
         &self.receipt_source
     }
 
+    pub(crate) fn authenticated_node(&self) -> &NodeId {
+        &self.node
+    }
+
     pub(crate) fn retire(&self) {
         self.connection.abort_transport();
     }
@@ -316,6 +320,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let required = match offered.features.as_slice() {
         [feature] if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE
             || feature == harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
+            || harw_protocol::channel::AssistantReview::from_feature(feature).is_some()
             || feature == harw_protocol::channel::ASSISTANT_LIFECYCLE_FEATURE => {
             crate::assistant_conversation::SUBMIT_CAPS
         }
@@ -325,6 +330,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
                 || feature == harw_protocol::endpoint::FEATURE
+                || feature == harw_protocol::endpoint::context::FEATURE
                 || feature == ASSISTANT_ACTIVITY_FEATURE
                 || feature == ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE
                 || feature == harw_protocol::channel::ASSISTANT_INBOX_FEATURE

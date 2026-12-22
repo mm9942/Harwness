@@ -263,11 +263,34 @@ pub(super) fn commit_learning(
     instance_path: &Path,
     record: &PersonalUiaRecord,
     expected: &Snapshot,
-    mut state: State,
+    state: State,
     fields: PersonalPersonaOverrides,
     receipt: ContentDigest,
 ) -> Result<Snapshot, HostError> {
-    publish(instance, instance_path, record, |ledger| {
+    commit_learning_guarded(
+        instance,
+        instance_path,
+        record,
+        expected,
+        state,
+        fields,
+        receipt,
+        &|| true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_learning_guarded(
+    instance: &File,
+    instance_path: &Path,
+    record: &PersonalUiaRecord,
+    expected: &Snapshot,
+    mut state: State,
+    fields: PersonalPersonaOverrides,
+    receipt: ContentDigest,
+    live: &dyn Fn() -> bool,
+) -> Result<Snapshot, HostError> {
+    publish_checked(instance, instance_path, record, live, |ledger| {
         if ledger.current() != *expected
             || ledger.learning.generation != state.generation
             || expected.fields.owner() != fields.owner()
@@ -294,6 +317,16 @@ fn publish(
     record: &PersonalUiaRecord,
     change: impl FnOnce(&mut Ledger) -> Result<(), HostError>,
 ) -> Result<Snapshot, HostError> {
+    publish_checked(instance, instance_path, record, &|| true, change)
+}
+
+fn publish_checked(
+    instance: &File,
+    instance_path: &Path,
+    record: &PersonalUiaRecord,
+    live: &dyn Fn() -> bool,
+    change: impl FnOnce(&mut Ledger) -> Result<(), HostError>,
+) -> Result<Snapshot, HostError> {
     let _lock = write_lock(instance)?;
     let reopened = open_private(instance_path)?;
     if (instance.metadata()?.dev(), instance.metadata()?.ino())
@@ -308,7 +341,23 @@ fn publish(
     let bytes = encode_ledger(&ledger)?;
     let next = Journal::alternate(head.journal);
     write_private(instance, &next.name(scope), &bytes)?;
-    write_head(instance, &Head::new(&ledger, Some(next), &bytes))?;
+    let head = Head::new(&ledger, Some(next), &bytes);
+    let sealed = serde_json::to_vec(&head).map_err(|_| unavailable())?;
+    match harw_fsutil::write_atomic_at_checked(
+        instance.as_fd(),
+        OsStr::new(&head_name(head.scope)),
+        &sealed,
+        AtomicWriteOptions::private(),
+        || {
+            live()
+                .then_some(())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+        },
+    )? {
+        AtomicWriteOutcome::Committed => {}
+        AtomicWriteOutcome::DurabilityUncertain(_) => return Err(unavailable()),
+    }
+
     Ok(ledger.current())
 }
 

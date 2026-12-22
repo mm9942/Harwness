@@ -1,7 +1,11 @@
 //! Explicit, independent Client Onion visits. A missing, unsupported or
 //! withdrawn source contributes no incident metadata, including correlations.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use harw_types::ContentDigest;
 use harwness_sdk::{AssignedIncident, DodAssignmentOverview, DodSnapshot};
@@ -81,7 +85,7 @@ pub(super) fn run(global: &GlobalArgs, hosts: &[String], printer: Printer) -> Re
 
 enum Sample {
     Unavailable,
-    Empty,
+    Empty(Instant),
     Current(Box<Page>),
 }
 
@@ -92,11 +96,11 @@ struct Page {
 
 impl Sample {
     fn capture(snapshot: DodSnapshot) -> Self {
-        if !snapshot.assignments_supported {
+        let Some(until) = snapshot.assignment_observation_deadline() else {
             return Self::Unavailable;
-        }
+        };
         if snapshot.assignments.is_empty() {
-            return Self::Empty;
+            return Self::Empty(until);
         }
         match evidence(snapshot.current_assignments(), snapshot.assignments.len()) {
             Some(evidence) => Self::Current(Box::new(Page { snapshot, evidence })),
@@ -106,7 +110,7 @@ impl Sample {
 
     fn confirms(self, newer: Self) -> Self {
         match (self, newer) {
-            (Self::Empty, _) => Self::Empty,
+            (Self::Empty(until), _) if until > Instant::now() => Self::Empty(until),
             (Self::Current(original), Self::Current(fresh))
                 if original.snapshot.source == fresh.snapshot.source
                     && fresh.snapshot.as_of_unix >= original.snapshot.as_of_unix
@@ -121,7 +125,7 @@ impl Sample {
     fn valid(&self, visit: &AssignmentVisit) -> bool {
         match self {
             Self::Unavailable => true,
-            Self::Empty => visit.current(),
+            Self::Empty(until) => *until > Instant::now() && visit.current(),
             Self::Current(page) => {
                 visit.current()
                     && evidence(
@@ -168,8 +172,9 @@ async fn batch(
             continue;
         }
         let visit = Arc::clone(visit);
+        let issuer = (visits.len() > 1).then(|| Arc::clone(&visits[0]));
         reads.spawn(async move {
-            let result = match timeout(budget, visit.read()).await {
+            let result = match timeout(budget, visit.read(issuer.as_deref())).await {
                 Ok(Ok(snapshot)) => Sample::capture(snapshot),
                 _ => Sample::Unavailable,
             };
@@ -185,7 +190,38 @@ async fn batch(
 }
 
 async fn collect(visits: &[Arc<AssignmentVisit>]) -> Vec<Sample> {
-    let initial = batch(visits, |_| true, CONNECT_BUDGET).await;
+    let mut admitted = vec![visits.len() == 1; visits.len()];
+    if visits.len() > 1 {
+        let mut bindings = JoinSet::new();
+        for (index, visit) in visits.iter().enumerate() {
+            let visit = Arc::clone(visit);
+            bindings.spawn(async move {
+                (
+                    index,
+                    matches!(timeout(CONNECT_BUDGET, visit.bind()).await, Ok(Ok(()))),
+                )
+            });
+        }
+        while let Some(bound) = bindings.join_next().await {
+            if let Ok((index, success)) = bound {
+                admitted[index] = success;
+            }
+        }
+        // Never substitute a responding peer for a missing issuer.
+        if !admitted[0] {
+            return visits.iter().map(|_| Sample::Unavailable).collect();
+        }
+    }
+    let initial = batch(
+        visits,
+        |i| admitted[i],
+        if visits.len() > 1 {
+            RECHECK_BUDGET
+        } else {
+            CONNECT_BUDGET
+        },
+    )
+    .await;
     // A cold circuit for another source may have outlived this source's
     // display window. Re-read only positive observations and verify them on
     // the same visit. Never repeat a denial or substitute an unscoped read.
@@ -216,11 +252,33 @@ async fn collect(visits: &[Arc<AssignmentVisit>]) -> Vec<Sample> {
             output[index] = page;
         }
     }
+    // The issuer may have returned no rows itself. Its withdrawal still
+    // invalidates every shared result, including a uniform empty response.
+    if visits.len() > 1
+        && output
+            .iter()
+            .any(|page| !matches!(page, Sample::Unavailable))
+        && !timeout(AUTH_BUDGET, visits[0].verify())
+            .await
+            .unwrap_or(false)
+    {
+        return visits.iter().map(|_| Sample::Unavailable).collect();
+    }
     output
 }
 
 fn project(visits: &[Arc<AssignmentVisit>], samples: &[Sample]) -> Option<Outcome> {
     if visits.len() != samples.len() || visits.is_empty() {
+        return None;
+    }
+    let active = || {
+        visits.len() == 1
+            || samples
+                .iter()
+                .all(|sample| matches!(sample, Sample::Unavailable))
+            || visits[0].current()
+    };
+    if !active() {
         return None;
     }
     let overview = DodAssignmentOverview::from_sources(samples.iter().filter_map(|sample| {
@@ -239,7 +297,7 @@ fn project(visits: &[Arc<AssignmentVisit>], samples: &[Sample]) -> Option<Outcom
         let alias = visit.alias();
         match sample {
             Sample::Unavailable => report.missing(alias),
-            Sample::Empty => report.empty(alias),
+            Sample::Empty(_) => report.empty(alias),
             Sample::Current(page) => {
                 let snapshot = &page.snapshot;
                 report.current(
@@ -253,9 +311,10 @@ fn project(visits: &[Arc<AssignmentVisit>], samples: &[Sample]) -> Option<Outcom
         }
     }
     let result = report.finish();
-    visits
+    (visits
         .iter()
         .zip(samples)
         .all(|(visit, sample)| sample.valid(visit))
-        .then_some(result)
+        && active())
+    .then_some(result)
 }

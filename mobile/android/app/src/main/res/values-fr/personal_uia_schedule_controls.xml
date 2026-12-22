@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_scheduling">Gérer les rappels et les tâches planifiées</string>
+    <string name="schedule_snooze_rule">Saisissez une heure ultérieure avant l’expiration dans %1$s. Utilisez AAAA-MM-JJ HH:mm et évitez les heures ambiguës lors du changement d’heure.</string>
+    <string name="schedule_when">Échéance</string>
+    <string name="schedule_expiry">Expiration</string>
+    <string name="schedule_grant_end">Fin de l’autorisation %1$s · heures de l’appareil</string>
+    <string name="schedule_new_hint">Rappel unique à partir de votre note en texte brut partagée, jusqu’à 4 096 octets UTF-8.</string>
+    <string name="schedule_pick_note">Choisir une note pour le rappel</string>
+    <string name="schedule_busy">En cours ou en attente de publication. Modification indisponible.</string>
+    <string name="schedule_pause">Suspendre la planification</string>
+    <string name="schedule_cancel">Annuler la planification</string>
+    <string name="schedule_snooze">Reporter le rappel</string>
+    <string name="schedule_notebook">Partage du carnet · version %1$s</string>
+    <string name="schedule_no_notes">Aucune note admissible sur cette page.</string>
+    <string name="schedule_use">Utiliser %1$s</string>
+    <string name="schedule_id">Nouvel identifiant de planification</string>
+    <string name="schedule_zone">Fuseau horaire · ex. Europe/Paris</string>
+    <string name="schedule_times_hint">Utilisez AAAA-MM-JJ HH:mm dans le fuseau choisi. L’expiration doit suivre le rappel, dans les 366 jours et avant la fin de l’autorisation le %1$s.</string>
+    <string name="schedule_time_rule">Saisissez un identifiant et deux dates futures. Choisissez UTC pour les heures ambiguës ou sautées.</string>
+    <string name="schedule_create">Créer le rappel %1$s ?</string>
+    <string name="schedule_message">Texte exact du rappel</string>
+    <string name="schedule_move">Reporter au %1$s ?</string>
+    <string name="schedule_pause_confirm">Suspendre cette planification ? La reprise nécessite un accès local.</string>
+    <string name="schedule_cancel_confirm">Annuler cette planification et ses futures exécutions ?</string>
+</resources>

@@ -523,6 +523,7 @@ impl Warden {
             .enforcement
             .lock()
             .map_err(|_| WardenError::StatePoisoned)?;
+        let _admission = self.state.begin_mutation()?;
         // The reconciler independently excludes both targets of a pending
         // replacement while the rest of the persisted state is reconciled.
         let _ = self.recover_hold_replacement(Timestamp::now());
@@ -561,6 +562,9 @@ impl Warden {
                 reason: "enforcement lock poisoned",
             });
             return WardenOutcome::Unavailable;
+        };
+        let Ok(_admission) = self.state.begin_mutation() else {
+            return self.deny(&request.action, Denial::Unavailable);
         };
         let now = clock();
         if self.recover_hold_replacement(now).is_err() {
@@ -746,6 +750,10 @@ impl Warden {
     pub fn expire_holds(&self, now: Timestamp) -> HoldSweep {
         let mut sweep = HoldSweep::default();
         let Ok(_guard) = self.enforcement.lock() else {
+            sweep.blocked = true;
+            return sweep;
+        };
+        let Ok(_admission) = self.state.begin_mutation() else {
             sweep.blocked = true;
             return sweep;
         };
@@ -3761,6 +3769,32 @@ mod tests {
     }
 
     // -- Holds (O3) ------------------------------------------------------------------------------
+
+    #[test]
+    fn test_maintenance_never_consumes_or_releases_a_pending_hold() -> TestResult {
+        use rustix::fs::{FlockOperation::NonBlockingLockExclusive, flock};
+
+        let fixture = Fixture::new()?;
+        let warden = fixture.warden()?;
+        let action = freeze()?;
+        let authorization = request(&action, EscalationStage::Escalated, Some(60), 1)?;
+        let maintenance = std::fs::File::open(fixture.dir.path()).map_err(ctx("state"))?;
+        flock(&maintenance, NonBlockingLockExclusive).map_err(ctx("lock state"))?;
+        assert_eq!(denied(&warden.handle(&authorization, at(1)?)), Some(Denial::Unavailable));
+        assert!(fixture.calls.calls().is_empty());
+        drop(maintenance);
+        assert!(matches!(warden.handle(&authorization, at(1)?), WardenOutcome::Executed(_)));
+        let maintenance = std::fs::File::open(fixture.dir.path()).map_err(ctx("pin state"))?;
+        flock(&maintenance, NonBlockingLockExclusive).map_err(ctx("maintenance"))?;
+        assert!(warden.reconcile_containments().is_err());
+        assert!(warden.expire_holds(at(61)?).blocked);
+        assert_eq!(warden.state().holds().snapshot().map_err(ctx("holds"))?.len(), 1);
+        assert_eq!(fixture.calls.calls(), vec![RecordedCall::Freeze(cgroup(JOB)?)]);
+        drop(maintenance);
+        assert_eq!(warden.expire_holds(at(62)?).thawed, 1);
+        assert_eq!(warden.expire_holds(at(63)?).thawed, 0);
+        Ok(())
+    }
 
     #[test]
     fn test_hold_expiry_thaws_but_never_lifts_isolation() -> TestResult {

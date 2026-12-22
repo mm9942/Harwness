@@ -32,6 +32,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private val personalUiaNoticesFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-notices-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val dodPolicyFile = AtomicFile(File(context.noBackupFilesDir, "dod-alert-policies-v1.aes"))
+    private val dodWakeFile = AtomicFile(File(context.noBackupFilesDir, "dod-wake-v1.aes"))
     private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
@@ -84,6 +85,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
 
     fun saveSessionProfiles(expected: SessionProfileCatalog, next: SessionProfileCatalog) {
         check(readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+        if (expected.active != next.active) clearDodWake()
         if (expected.rows.any { it !in next.rows }) {
             // Erase before committing removal. A disposable notice cache must
             // never keep a forgotten profile alive if the key becomes unusable.
@@ -188,6 +190,36 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     }
 
     fun clearDodAnswer() = dodAnswerFile.deleteChecked()
+
+    // Called with SharedStorageLock. Authenticate the active selector, complete
+    // pinned profile and wrapped enrollment even on a cold FCM process start.
+    // Reading a hint must never create a device identity or open a connection.
+    private fun dodWakeData(): ByteArray {
+        check(!hasPendingReset())
+        val active = checkNotNull(readSessionProfiles().active)
+        val wrapped = checkNotNull(identityFile.readIfPresent(::readBoundedStateBytes))
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update("$KeyAlias:dod-wake-v1".encodeToByteArray())
+        digest.update(SessionProfileCatalog(listOf(active), active.id).encode())
+        return digest.digest(wrapped)
+    }
+
+    fun readDodWake(): DodWakeConsent? {
+        if (!atomicFileExists(dodWakeFile.baseFile)) return null
+        val plain = readProtectedState(dodWakeFile, MaxDodWakeBytes, dodWakeData()) ?: return null
+        return try { DodWakeConsent.decode(plain) } finally { plain.fill(0) }
+    }
+
+    fun writeDodWake(consent: DodWakeConsent) {
+        val plain = consent.encode()
+        try { writeProtectedState(dodWakeFile, plain, MaxDodWakeBytes, dodWakeData()) }
+        finally { plain.fill(0) }
+    }
+
+    fun clearDodWake() {
+        cancelDodWake(context)
+        dodWakeFile.deleteChecked()
+    }
 
     private fun identityWrappingKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KeyStoreName).apply { load(null) }
@@ -333,6 +365,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
             runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
+            runCatching { clearDodWake() }.exceptionOrNull(),
             runCatching { clearPersonalUiaRecovery() }.exceptionOrNull(),
             runCatching { personalUiaNoticesFile.deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),

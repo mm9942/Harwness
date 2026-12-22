@@ -2,6 +2,8 @@
 //! profile or a concurrent policy writer removes guidance from this read.
 //! Mandatory notifications and ordinary DoD access are independent.
 
+mod overview;
+
 use harw_protocol::dod::{AssignedIncident, Snapshot};
 use harw_session_host::AssistantPresentationProvider;
 use harw_types::PermissionTier;

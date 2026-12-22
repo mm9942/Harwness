@@ -60,7 +60,7 @@ pub struct AssistantWorkbenchRequest {
     pub action: AssistantWorkbenchAction,
 }
 
-fn id_valid(id: &str) -> bool {
+pub(super) fn id_valid(id: &str) -> bool {
     (1..=80).contains(&id.len())
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -68,7 +68,7 @@ fn id_valid(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn text_valid(text: &str, max: usize, multiline: bool) -> bool {
+pub(super) fn text_valid(text: &str, max: usize, multiline: bool) -> bool {
     text.len() <= max && !text.chars().any(|ch| {
         (ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')))
             || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
@@ -175,7 +175,7 @@ pub struct AssistantScheduleRow {
 }
 
 impl AssistantScheduleRow {
-    fn valid(&self, checked_at: Timestamp, expires_at: Timestamp) -> bool {
+    pub(super) fn valid(&self, checked_at: Timestamp, expires_at: Timestamp) -> bool {
         id_valid(&self.id)
             && self.revision > 0
             && self.expires_at <= expires_at

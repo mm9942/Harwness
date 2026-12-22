@@ -93,6 +93,10 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
+#[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+pub use core::dod_link::wake::MobileDodWakeState;
+#[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
+pub use core::dod_overview::MobileDodOverview;
 #[cfg(feature = "onion")]
 pub use core::workspace::{
     MobileWorkspaceAgent, MobileWorkspaceError, MobileWorkspacePin, MobileWorkspaceRead,
@@ -106,6 +110,10 @@ pub use core::endpoint::{
 };
 pub use core::uia_model::MobileUiaModelAccess;
 pub use core::personal_uia::{
+    MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage, MobilePersonalUiaOwnerResult,
+    MobilePersonalUiaOwnerReview, MobileOutreachChange, MobileOutreachContact, MobileScheduleChange, MobileReviewedSchedule, MobileLearningProposal, MobileLearningScope, MobileLearningValue,
+    MobilePlanningItem, MobilePlanningSummary, MobileMemoryAccess, MobileMemorySource,
+    MobileMemoryRow, MobileMemoryRight,
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaWorkDriverObservation, MobilePersonalUiaModelChoice,
     MobilePersonalUiaSettings, MobilePersonalUiaSettingsReview, MobilePersonalUiaSettingsStatus,

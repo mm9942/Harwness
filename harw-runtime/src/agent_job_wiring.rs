@@ -60,6 +60,8 @@ pub struct RuntimeAgentJobSubmitter {
     job_store: Arc<JobStore>,
     runner: Arc<DurableJobRunner>,
     scope: JobScope,
+    #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+    remote_dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
 }
 
 impl RuntimeAgentJobSubmitter {
@@ -83,7 +85,18 @@ impl RuntimeAgentJobSubmitter {
             job_store,
             runner,
             scope: JobScope::new(tenant, workspace, actor),
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            remote_dispatch: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+    pub(crate) fn with_remote_dispatch(
+        mut self,
+        dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
+    ) -> Self {
+        self.remote_dispatch = dispatch;
+        self
     }
 
     /// Starts the process-local supervisor for durable agent work.
@@ -92,6 +105,12 @@ impl RuntimeAgentJobSubmitter {
     /// and rehydrates their child sessions. The WorkId fence is acquired by
     /// DurableJobRunner before any child recovery occurs.
     pub fn start_recovery_worker(self: &Arc<Self>) {
+        // A stored child snapshot never authorizes a fresh remote launch.
+        // The owner retains the original durable reservation and receipt.
+        #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+        if self.remote_dispatch.is_some() {
+            return;
+        }
         if let Err(error) = tokio::runtime::Handle::try_current() {
             tracing::debug!(%error, "agent_job.recovery_worker.no_tokio_runtime");
             return;
@@ -614,10 +633,21 @@ impl AgentJobSubmitter for RuntimeAgentJobSubmitter {
             };
             let trace = recovery.trace.clone();
 
+            let limits = (AGENT_JOB_MAX_ATTEMPTS, Budget::unbounded());
+            #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+            let limits = if let Some(dispatch) = self.remote_dispatch.as_ref() {
+                let Some(budget) = dispatch.admit(&recovery, &task) else {
+                    let _ = self.spawner.release_child(&child);
+                    return Err(Self::rejection("remote child is outside the current approval"));
+                };
+                (1, budget)
+            } else {
+                limits
+            };
             let work_id = WorkId::new();
             let now = Timestamp::now();
             let retry = RetryPolicy::try_new(
-                AGENT_JOB_MAX_ATTEMPTS,
+                limits.0,
                 SignedDuration::from_secs(1),
                 2.0,
                 SignedDuration::from_secs(10),
@@ -630,7 +660,7 @@ impl AgentJobSubmitter for RuntimeAgentJobSubmitter {
             let job = Job::new(
                 work_id.clone(),
                 JobKind::Custom(AGENT_JOB_KIND.to_owned()),
-                Budget::unbounded(),
+                limits.1,
                 retry,
                 now,
             );

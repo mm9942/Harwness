@@ -42,7 +42,7 @@ impl Chat {
         parts.join(" · ")
     }
 
-    fn schedule_row(&self, row: &AssistantScheduleRow) -> String {
+    pub(in super::super) fn schedule_row(&self, row: &AssistantScheduleRow) -> String {
         let kind = match row.kind {
             Kind::Reminder => self.label("personal.schedule_reminder", "Reminder"),
             Kind::Research => self.label("personal.schedule_research", "Research"),
@@ -203,6 +203,24 @@ impl Chat {
                 view.rows.push(text.clone());
                 let id = &note.id;
                 let expected = note.revision;
+                if !note.protected
+                    && !note.archived
+                    && note.author == AssistantNoteAuthor::Owner
+                    && text.len() <= harw_protocol::uia::ASSISTANT_REMINDER_BYTES
+                {
+                    view.options.push(option(
+                        self.label("personal.schedule_new", "Remind me about this note"),
+                        Command::Scheduling {
+                            action: harwness_sdk::AssistantSchedulingAction::Inspect { offset: 0 },
+                            review: None,
+                            source: Some(harw_tui::hosted::personal::ReminderSource {
+                                note: id.clone(),
+                                revision: expected,
+                                review: review.token(context, Scope::Note(id, expected))?,
+                            }),
+                        },
+                    ));
+                }
                 if note.protected {
                     view.rows.push(
                         self.label(
@@ -307,6 +325,10 @@ impl Chat {
                 ));
             }
             Outcome::Scheduled { rows, next_offset } => {
+                view.options.push(option(
+                    self.label("personal.schedule_manage", "Manage schedules"),
+                    Command::scheduling(),
+                ));
                 if rows.is_empty() {
                     view.rows.push(
                         self.label("personal.notes_empty", "No matching items")

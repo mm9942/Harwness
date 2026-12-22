@@ -301,6 +301,7 @@ impl CommandSource for CommandTarget {
 
 fn resolve_alias(alias: &str) -> Result<Target, String> {
     resolve_target(&AttachArgs {
+        in_process: false,
         rollover_preflight: false,
         rollover_recover: None,
         host: Some(alias.into()),

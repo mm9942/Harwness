@@ -18,6 +18,10 @@ use tokio::time::Instant;
 
 use super::*;
 
+#[path = "supervised_client.rs"]
+mod supervised;
+pub(crate) use supervised::SupervisedRoutes;
+
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) struct SignedRoutes {
@@ -213,9 +217,10 @@ impl SignedRoutes {
         // the authenticated candidate proof. Bound its age by the entire open,
         // keeping half the freshness window for CLI admission and the first RPCs.
         // The journal still checks the exact timestamp at stage and commit.
-        let mut initial = published.probe.staged().filter(|_| {
-            opening.elapsed() < Duration::from_millis(STAGE_FRESHNESS_MS / 2)
-        });
+        let mut initial = published
+            .probe
+            .staged()
+            .filter(|_| opening.elapsed() < Duration::from_millis(STAGE_FRESHNESS_MS / 2));
         loop {
             let (status, proof) = match initial.take() {
                 Some(proof) => (client.status().await?, Some(proof)),
@@ -270,7 +275,10 @@ impl SignedRoutes {
                 &published.successor,
                 &proof,
                 120_000,
-                || self.owner.hold_current_mutations(),
+                || {
+                    self.owner.hold_current_mutations();
+                    Ok(())
+                },
             )
             .await?;
         let expected =

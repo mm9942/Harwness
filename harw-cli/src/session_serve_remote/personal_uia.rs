@@ -139,6 +139,7 @@ pub(super) fn mount_services(
     let mut grants = HashMap::new();
     let mut transcripts = Vec::new();
     let mut transcript_paths_ready = true;
+    let mut missing_record = false;
     for (key, slot) in configured.entries() {
         // A profile's roster belongs to the exact local issuer. Federation
         // requires a separate trust composition.
@@ -154,6 +155,7 @@ pub(super) fn mount_services(
         // Never install a grant, history reader or writer for an absent slot.
         // The remaining instances still share the normal atomic writer check.
         let Some(record) = catalog.read(key)? else {
+            missing_record = true;
             tracing::warn!("Personal UIA catalog entry is absent, skipping this instance");
             continue;
         };
@@ -192,7 +194,9 @@ pub(super) fn mount_services(
     }
 
     if instances.is_empty() {
-        return Err(unavailable());
+        // A volume in transit can have only released or retired entries.
+        // Leave the gateway available for the next local Owner transition.
+        return if missing_record { Err(unavailable()) } else { Ok(None) };
     }
     let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants(grants));
     host.install_persistent_uia_admission(
@@ -229,6 +233,34 @@ pub(super) fn mount_services(
         .is_err()
     {
         tracing::warn!("Personal UIA setup evidence could not be mounted");
+    }
+    if history_available
+        && crate::personal_uia_memory::install_memory(
+            host, home, remote_dir, &remote, &profile_name,
+            instances.iter().map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+        ).is_err()
+    {
+        tracing::warn!("Personal UIA memory administration could not be mounted");
+    }
+
+    if history_available
+        && crate::personal_uia_persona::learning::remote::install(
+            host, home, remote_dir, &remote, &profile_name, &catalog,
+            instances.iter().map(|mount| {
+                (mount.instance.clone(), Arc::clone(&mount.instance_state), mount.directory.clone())
+            }),
+        ).is_err()
+    {
+        tracing::warn!("Personal UIA learning review could not be mounted");
+    }
+
+    if history_available
+        && crate::personal_uia_outreach::install(
+            host, home, remote_dir, &remote, &profile_name,
+            instances.iter().map(|mount| (mount.instance.clone(), Arc::clone(&mount.instance_state))),
+        ).is_err()
+    {
+        tracing::warn!("Personal UIA contact preferences could not be mounted");
     }
 
     if history_available
@@ -283,7 +315,7 @@ pub(super) fn mount_services(
         crate::personal_uia_memory::RecallDirectory::new(mounted.directory.clone(), Arc::clone(&mounted.instance_state)),
     )).collect();
     let events = history_available.then(|| events::EventMount::new(
-        home, remote_dir, &instances, Arc::clone(&catalog),
+        home, remote_dir, remote, &instances, Arc::clone(&catalog),
     ));
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
@@ -390,6 +422,15 @@ impl AssistantGrantAuthority for FleetGrants {
 }
 
 impl MountedInstance {
+    fn require_pinned_directory(&self) -> Result<(), HostError> {
+        let current = crate::personal_uia_provision::open_private(&self.directory)?.metadata()?;
+        let pinned = self.instance_state.metadata()?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(HostError::NotFound);
+        }
+        Ok(())
+    }
+
     fn recall_directory(&self) -> crate::personal_uia_memory::RecallDirectory {
         crate::personal_uia_memory::RecallDirectory::new(
             self.directory.clone(),

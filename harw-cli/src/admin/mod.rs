@@ -54,6 +54,8 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::ChildInfoJournal { options } => options.run(),
         AdminAction::OnionRotate { yes } => onion_rotate(&home, &config, yes),
         #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionLocatorAuthorities { options } => options.run().map_err(str::to_owned),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
         AdminAction::OnionRollover { options } => options.run().map_err(str::to_owned),
         AdminAction::OnionClientIdentity { agent_tools, operation } => {
             #[cfg(all(unix, feature = "onion"))]

@@ -16,7 +16,7 @@ use harw_types::{ApprovalActor, WorkId};
 use super::MountedInstance;
 
 struct JobStatus {
-    triggers: HashMap<AssistantInstanceRef, TriggerAdmissionStore>,
+    triggers: HashMap<AssistantInstanceRef, (MountedInstance, TriggerAdmissionStore)>,
     jobs: JobStore,
 }
 
@@ -30,7 +30,10 @@ pub(super) fn install(
         if triggers
             .insert(
                 mounted.instance.clone(),
-                TriggerAdmissionStore::new(&mounted.directory),
+                (
+                    mounted.clone(),
+                    TriggerAdmissionStore::new(&mounted.directory),
+                ),
             )
             .is_some()
         {
@@ -65,9 +68,10 @@ impl AssistantJobStatusProvider for JobStatus {
         {
             return Ok(None);
         }
-        let Some(triggers) = self.triggers.get(instance) else {
+        let Some((mount, triggers)) = self.triggers.get(instance) else {
             return Ok(None);
         };
+        mount.require_pinned_directory()?;
         let Some(schedule) = triggers.get(key).map_err(|_| unavailable())? else {
             return Ok(None);
         };
@@ -93,13 +97,22 @@ impl AssistantJobStatusProvider for JobStatus {
         } else {
             TriggerAdmissionStore::read_existing_job
         };
-        read(triggers, &schedule, &original.scope, &kind, work_id, &self.jobs)
-            .map_err(|_| unavailable())?
-            .map(|status| {
-                let result = crate::personal_uia_result::verified(&self.jobs, &status)?;
-                Ok((status, result))
-            })
-            .transpose()
+        let status = read(
+            triggers,
+            &schedule,
+            &original.scope,
+            &kind,
+            work_id,
+            &self.jobs,
+        )
+        .map_err(|_| unavailable())?
+        .map(|status| {
+            let result = crate::personal_uia_result::verified(&self.jobs, &status)?;
+            Ok((status, result))
+        })
+        .transpose();
+        mount.require_pinned_directory()?;
+        status
     }
 }
 

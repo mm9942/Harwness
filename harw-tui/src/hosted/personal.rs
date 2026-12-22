@@ -15,7 +15,13 @@ use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
+mod documents;
+pub use documents::{DocumentKind, DocumentReader};
 mod notebook;
+mod owner;
+mod timing;
+pub use owner::OwnerEditor;
+pub use timing::{ReminderSource, TimingEditor, clock_minutes};
 mod render;
 pub use notebook::{NoteEditor, NotebookCommand};
 
@@ -44,12 +50,42 @@ pub enum Command {
     Settings,
     Setup,
     Notebook(NotebookCommand),
+    SuggestNote {
+        item: String,
+        review: String,
+        confirm: Option<String>,
+    },
     EditNote(NoteEditor),
     Apply {
         index: usize,
         review: String,
     },
     Capabilities,
+    Assigned,
+    Endpoints {
+        review: Option<String>,
+    },
+    Learning {
+        action: harw_protocol::uia::AssistantLearningAction,
+        deadline: Option<Instant>,
+    },
+    Memory {
+        action: harw_protocol::uia::AssistantMemoryAction,
+        review: Option<String>,
+    },
+    Planning {
+        action: harw_protocol::uia::AssistantPlanningAction,
+        review: Option<String>,
+    },
+    Scheduling {
+        action: harw_protocol::uia::AssistantSchedulingAction,
+        review: Option<String>,
+        source: Option<ReminderSource>,
+    },
+    Outreach {
+        action: harw_protocol::uia::AssistantOutreachAction,
+        review: Option<String>,
+    },
     Persona,
     Lifecycle,
     Transition {
@@ -100,6 +136,9 @@ pub struct View {
     pub subtitle: String,
     pub rows: Vec<String>,
     pub options: Vec<OptionRow>,
+    /// Complete visible conversation items only. No notebook request occurs
+    /// until the user picks one and explicitly requests its preview.
+    pub note_choices: Vec<OptionRow>,
     pub status: String,
     pub older: bool,
     /// Exact local state a user can choose to remove.
@@ -112,6 +151,9 @@ pub struct View {
     pub activity: Option<tokio::sync::watch::Receiver<ActivityUpdate>>,
     /// Conservative deadline measured before the authenticated request.
     pub valid_until: Option<Instant>,
+    /// Retained independent operator visit. A stale or retired source
+    /// withdraws its entire advisory projection, including menu actions.
+    pub current_visit: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl View {
@@ -119,6 +161,10 @@ impl View {
     pub fn expired(&self) -> bool {
         self.valid_until
             .is_some_and(|until| Instant::now() >= until)
+            || self
+                .current_visit
+                .as_ref()
+                .is_some_and(|current| !current())
     }
 
     /// Human-readable equivalent for the CLI. Escape control characters in
@@ -139,20 +185,21 @@ impl View {
 }
 
 fn clean(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| match ch {
-            '\n' => '\n',
-            '\t' => ' ',
-            '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' => '�',
-            other if other.is_control() => '�',
-            other => other,
-        })
-        .collect()
+    value.chars().map(display_char).collect()
+}
+
+fn display_char(ch: char) -> char {
+    match ch {
+        '\n' => '\n',
+        '\t' => ' ',
+        '\u{061c}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}' => '�',
+        other if other.is_control() => '�',
+        other => other,
+    }
 }
 
 #[derive(Default)]
@@ -165,9 +212,13 @@ struct Screen {
     scroll: usize,
     maximum: usize,
     page_step: usize,
+    reviewed_end: bool,
     activity: Option<ActivityUpdate>,
     draft: Zeroizing<String>,
     editor: Option<NoteEditor>,
+    reader: Option<DocumentReader>,
+    picker: Option<documents::Picker>,
+    document: bool,
     cursor: usize,
     hint: String,
 }
@@ -179,6 +230,7 @@ impl Screen {
             .map_err(|_| tr("personal.disconnected", "The connection closed."))?;
         *self = Self {
             waiting: true,
+            reader: self.reader,
             ..Self::default()
         };
         Ok(())
@@ -199,6 +251,7 @@ impl Screen {
         *self = Self {
             view,
             scroll,
+            reader: self.reader,
             ..Self::default()
         };
     }
@@ -233,6 +286,10 @@ impl Screen {
     }
 
     fn insert(&mut self, value: &str) {
+        if let Some(picker) = &mut self.picker {
+            picker.insert(value);
+            return;
+        }
         if (self.view.submit_review.is_none() && self.editor.is_none())
             || self.confirmation.is_some()
         {
@@ -281,10 +338,15 @@ impl Screen {
         // The renderer must measure the actual prompt and viewport before
         // a confirmation key can authorize this action.
         self.maximum = usize::MAX;
+        self.reviewed_end = false;
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<Command> {
         if self.waiting || self.view.expired() || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if self.picker.is_some() {
+            self.document_key(key);
             return None;
         }
         let page_step = self.page_step.max(1);
@@ -303,7 +365,9 @@ impl Screen {
                     self.scroll = self.scroll.saturating_add(step).min(self.maximum);
                     return None;
                 }
-                KeyCode::Char('y' | 'Y') if self.scroll < self.maximum => return None,
+                KeyCode::Char('y' | 'Y') if !self.reviewed_end || self.scroll < self.maximum => {
+                    return None;
+                }
                 _ => {}
             }
             if key.kind == KeyEventKind::Press {
@@ -320,6 +384,27 @@ impl Screen {
         self.focus_changed = matches!(key.code, KeyCode::Up | KeyCode::Down);
         let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         match key.code {
+            KeyCode::Char('s')
+                if key.modifiers == KeyModifiers::CONTROL
+                    && key.kind == KeyEventKind::Press
+                    && self.editor.is_none()
+                    && self.draft.is_empty()
+                    && !self.view.note_choices.is_empty() =>
+            {
+                self.view.options = std::mem::take(&mut self.view.note_choices);
+                self.view.status = tr(
+                    "personal.suggestion_pick_hint",
+                    "↑↓ Choose a complete message · Enter Preview · F5 Return",
+                )
+                .into();
+                self.view.rows.clear();
+                self.view.submit_review = None;
+                self.view.older = false;
+                self.view.latest = false;
+                self.selected = 0;
+                self.scroll = 0;
+                self.hint.clear();
+            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page_step),
             KeyCode::PageDown => {
                 self.scroll = self.scroll.saturating_add(page_step).min(self.maximum)
@@ -335,6 +420,13 @@ impl Screen {
                 self.draft.replace_range(from..self.cursor, "");
                 self.cursor = from;
             }
+            KeyCode::Char('d')
+                if key.modifiers == KeyModifiers::CONTROL
+                    && (self.editor.is_some() || !self.draft.is_empty()) =>
+            {
+                let to = self.after();
+                self.draft.replace_range(self.cursor..to, "");
+            }
             KeyCode::Delete => {
                 let to = self.after();
                 self.draft.replace_range(self.cursor..to, "");
@@ -346,7 +438,21 @@ impl Screen {
             KeyCode::Enter if self.editor.is_some() && key.kind == KeyEventKind::Press => {
                 return self.review_note();
             }
+            KeyCode::Char('a')
+                if key.modifiers == KeyModifiers::CONTROL
+                    && key.kind == KeyEventKind::Press
+                    && self.reader.is_some()
+                    && self.view.submit_review.is_some()
+                    && self.editor.is_none() =>
+            {
+                self.picker = Some(documents::Picker::default());
+                self.hint.clear();
+            }
             KeyCode::Enter if !self.draft.trim().is_empty() && key.kind == KeyEventKind::Press => {
+                if self.document {
+                    self.review_document();
+                    return None;
+                }
                 return Some(Command::Submit {
                     review: self.view.submit_review.clone()?,
                     text: std::mem::take(&mut self.draft),
@@ -365,7 +471,28 @@ impl Screen {
             KeyCode::Char(ch) if plain => self.insert(ch.encode_utf8(&mut [0; 4])),
             code if key.kind == KeyEventKind::Press => {
                 let next = match code {
+                    KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::Assigned
+                    }
                     KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => Command::Setup,
+                    KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::learning()
+                    }
+                    KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::memory()
+                    }
+                    KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::planning()
+                    }
+                    KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::scheduling()
+                    }
+                    KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::outreach()
+                    }
+                    KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                        Command::Endpoints { review: None }
+                    }
                     KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => {
                         Command::Notebook(NotebookCommand::first_page())
                     }
@@ -427,12 +554,27 @@ pub fn run(
     sender: Sender<Command>,
     replies: Receiver<Result<View, String>>,
 ) -> Result<(), String> {
-    crate::i18n::with_language(language, || run_terminal(sender, replies))
+    crate::i18n::with_language(language, || run_terminal(sender, replies, None))
+}
+
+/// Enable explicit, local document selection. Only a manually approved draft
+/// uses the ordinary submit route. The document path never leaves this UI.
+///
+/// # Errors
+/// Returns terminal or channel failures without a local path.
+pub fn run_with_documents(
+    language: harw_config::UiLanguage,
+    sender: Sender<Command>,
+    replies: Receiver<Result<View, String>>,
+    reader: DocumentReader,
+) -> Result<(), String> {
+    crate::i18n::with_language(language, || run_terminal(sender, replies, Some(reader)))
 }
 
 fn run_terminal(
     sender: Sender<Command>,
     mut replies: Receiver<Result<View, String>>,
+    reader: Option<DocumentReader>,
 ) -> Result<(), String> {
     let terminal_error = tr(
         "personal.terminal",
@@ -443,7 +585,10 @@ fn run_terminal(
     }
     let mut guard = crate::setup::TerminalGuard::enter().map_err(|_| terminal_error)?;
     let terminal = guard.terminal();
-    let mut screen = Screen::default();
+    let mut screen = Screen {
+        reader,
+        ..Screen::default()
+    };
     screen.request(Command::Open, &sender)?;
     let mut loaded = Instant::now();
     let mut dirty = true;
@@ -470,7 +615,11 @@ fn run_terminal(
             dirty = true;
         }
         if !screen.waiting && loaded.elapsed() >= Duration::from_secs(60) {
-            if screen.view.latest && screen.draft.is_empty() && screen.confirmation.is_none() {
+            if screen.view.latest
+                && screen.draft.is_empty()
+                && screen.confirmation.is_none()
+                && screen.picker.is_none()
+            {
                 screen.request(Command::Latest, &sender)?;
                 dirty = true;
             } else if loaded.elapsed() >= Duration::from_secs(5 * 60) {

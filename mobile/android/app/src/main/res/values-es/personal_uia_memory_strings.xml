@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_view">Leer texto</string>
+    <string name="memory_edit">Escribir texto</string>
+    <string name="memory_forget">Olvidar entrada</string>
+    <string name="memory_select">Elegir fuentes</string>
+    <string name="memory_revoke">Retirar permisos</string>
+    <string name="memory_metadata">Metadatos</string>
+    <string name="memory_rights">Acciones permitidas · %1$s</string>
+    <string name="memory_body">Texto de la entrada</string>
+    <string name="memory_limit">Escribe un texto de hasta 3072 bytes UTF-8.</string>
+    <string name="memory_add">Nueva entrada en %1$s</string>
+    <string name="memory_id">ID de la entrada</string>
+    <string name="memory_id_rule">Usa entre 1 y 60 letras latinas minúsculas, cifras o guiones. Empieza por una letra o cifra.</string>
+    <string name="memory_create">¿Crear %1$s/%2$s?</string>
+    <string name="memory_text_hidden">El texto está oculto para este dispositivo.</string>
+    <string name="memory_search">Filtrar entradas</string>
+    <string name="memory_list">Cargar metadatos</string>
+    <string name="memory_profile">Perfil de fuentes · revisión %1$s</string>
+    <string name="memory_selection">Orden de lectura · %1$s\nDestino de escritura · %2$s</string>
+    <string name="memory_selection_hint">Elige hasta ocho fuentes en orden de lectura. Quita una fuente y vuelve a añadirla para moverla al final.</string>
+    <string name="memory_shared">Compartida</string>
+    <string name="memory_personal">Personal</string>
+    <string name="memory_online">En línea</string>
+    <string name="memory_offline">Sin conexión</string>
+    <string name="memory_add_read">Añadir al orden de lectura</string>
+    <string name="memory_remove_read">Quitar de la posición %1$s</string>
+    <string name="memory_clear_write">Quitar destino de escritura</string>
+    <string name="memory_set_write">Usar como destino de escritura</string>
+    <string name="memory_select_confirm">¿Sustituir el perfil de fuentes?</string>
+    <string name="memory_empty">No hay entradas coincidentes.</string>
+    <string name="memory_open">Cargar texto de la entrada</string>
+    <string name="memory_replace_hidden">¿Sustituir todo el texto oculto? No puedes ver el contenido anterior.</string>
+    <string name="memory_replace">¿Sustituir todo el texto?</string>
+    <string name="memory_read">Lectura</string>
+    <string name="memory_inference">Inferencia</string>
+    <string name="memory_outreach">Contacto proactivo</string>
+    <string name="memory_inactive">Inactivo</string>
+    <string name="memory_inactive_revision">Inactivo · revisión %1$s</string>
+    <string name="memory_withdraw">Retirar permiso de %1$s</string>
+    <string name="memory_forget_confirm">¿Olvidar esta entrada?</string>
+    <string name="memory_project">Proyecto · solo lectura</string>
+    <string name="memory_partial">Los resultados son parciales. No se pudo leer parte de los orígenes seleccionados.</string>
+</resources>

@@ -48,6 +48,10 @@ impl Identity {
     pub(super) fn slot(&self) -> Result<String, HostError> {
         Ok(digest(&("uia-space-profile/v1", self))?.to_string())
     }
+
+    pub(super) fn same_device(&self, other: &Self) -> bool {
+        self.device == other.device
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +111,8 @@ pub(super) struct State {
     pub spaces: BTreeMap<String, Space>,
     pub grants: BTreeMap<String, Grant>,
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clients: BTreeMap<String, clients::Enrollment>,
     pub receipts: BTreeMap<String, Receipt>,
     #[serde(default)]
     pub remote: remote::Federation,
@@ -227,6 +233,7 @@ impl State {
             spaces: BTreeMap::new(),
             grants: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            clients: BTreeMap::new(),
             receipts: BTreeMap::new(),
             remote: remote::Federation::default(),
             turns: BTreeMap::new(),
@@ -237,6 +244,11 @@ impl State {
     // value. Filling the normal quota must never lock out cleanup.
     pub(super) fn cleanup_slots(&self) -> usize {
         self.turns.len()
+            + self
+                .clients
+                .values()
+                .map(clients::Enrollment::cleanup_slots)
+                .sum::<usize>()
             + self.remote.slots()
             + self.grants.len()
             + self
@@ -262,6 +274,12 @@ impl State {
             && self.revision > 0
             && self.revision == self.receipts.len() as u64
             && self.receipts.len() <= MAX_RECEIPTS
+            && self.clients.len() <= clients::MAX_CLIENTS
+            && (namespace.mode == Mode::Hosted || self.clients.is_empty())
+            && self
+                .clients
+                .iter()
+                .all(|(key, client)| client.valid(self, key))
             && self.remote.valid(namespace.mode, self.revision)
             && self.turns.len() <= inference::MAX_TURNS
             && (namespace.mode != Mode::Hosted || self.turns.is_empty())

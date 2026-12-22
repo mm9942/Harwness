@@ -107,6 +107,8 @@ internal open class MainActivity : HarwLocaleActivity() {
     /** Welche Liste gezeigt wird; beide Verbindungen laufen unabhaengig davon weiter. */
     private var viewLocal by mutableStateOf(false)
     private var viewChosen by mutableStateOf(false)
+    private var restoringWindow by mutableStateOf(false)
+    private var restoringOwner: String? = null
     private val connection get() = when (window.alertTarget?.scope?.backend) {
         SessionHomeBackend.Local -> onDevice
         SessionHomeBackend.Cloud -> cloud
@@ -192,6 +194,11 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
     private val workspacePinPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         window.workspacePick.finish(cloud.state.value, WorkspaceDocument.PublicPin, uri)
+    }
+    // Keep this registration after the previously shipped launchers. Only the
+    // original unlocked conversation can request a local document preview.
+    private val personalDocumentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.personalDocument.finish(uri, cloud, packageName)
     }
 
     private fun pickPrivateLibraryPhoto(
@@ -302,12 +309,25 @@ internal open class MainActivity : HarwLocaleActivity() {
             it.action == OpenDodAction || it.action == OpenPersonalUiaAction ||
                 it.action == HarwConnectionService.OpenSessionAlertAction
         }
-        // A notification is never a source of window-model initial arguments.
+        // Exported launchers cannot seed SavedStateHandle with a session,
+        // terminal window, owner, project or restored approval.
+        val privateWindow = this is SessionWindowActivity && notification == null
         if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
+        else if (!privateWindow) {
+            val update = intent?.requestsUpdate() == true
+            setIntent(Intent(intent?.action).apply {
+                data = this@MainActivity.intent?.data
+                if (update) putExtra(ExtraOpenUpdate, true)
+            })
+        }
         super.onCreate(savedInstanceState)
         if (window.remoteTerminal != null) preparePrivateWindow()
-        viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
-        viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") == true
+        viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey)
+            ?: (privateWindow && intent.getBooleanExtra(SelectedLocalBackendKey, false))
+        viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") ?: privateWindow
+        restoringWindow = notification == null && (window.sessionId != null || window.projectKey != null)
+        restoringOwner = if (savedInstanceState != null) savedInstanceState.getString(WindowOwnerKey)
+            else if (privateWindow) intent.getStringExtra(WindowOwnerKey) else null
         refreshStartupPin()
         approvalAuthorization.restoreCredentialState(savedInstanceState?.getBoolean(AwaitingCredentialKey) == true)
         lifecycleScope.launch {
@@ -546,11 +566,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         val link = linkFromIntent(intent)
         intent.removeExtra(HarwConnectionService.ExtraOpenSession)
         if (link == null) return
-        val cloudSource = cloud.state.value
-        if (cloudSource.workerProfile && intent.getStringExtra(WindowProfileKey) != cloudSource.sessionSourceKey()) return
+        intent.data = null
+        val source = connection.state.value
+        val other = if (connection === cloud) onDevice.state.value else cloud.state.value
+        if (!link.visibleOn(source, other)) return
+        viewChosen = true
+        viewLocal = source.local
         window.dodRoute = null
         window.openLink(link)
-        intent.data = null
     }
 
     private fun handleDodLink(intent: Intent) {
@@ -610,6 +633,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(SelectedLocalBackendKey, viewLocal)
+        outState.putString(WindowOwnerKey, if (restoringWindow) restoringOwner else connection.state.value.windowOwnerKey())
         outState.putBoolean("home.backend.chosen", viewChosen)
         outState.putBoolean(AwaitingCredentialKey, approvalAuthorization.awaitingCredential)
         super.onSaveInstanceState(outState)
@@ -624,7 +648,22 @@ internal open class MainActivity : HarwLocaleActivity() {
         val localState by onDevice.state.collectAsState()
         // Capture the concrete backend for this composition and its disposal callbacks.
         val connection = this.connection
-        val state by connection.state.collectAsState()
+        // Read the selected backend's actual state immediately. A flow switch
+        // can otherwise expose the previous backend until the first collection.
+        val state = if (connection === onDevice) localState else cloudState
+        if (restoringWindow) {
+            LaunchedEffect(state.setupPending, state.windowOwnerKey(), window.alertTarget) {
+                if (!state.setupPending) {
+                    if (window.alertTarget == null && !windowCanRestore(restoringOwner, state)) {
+                        window.select(null)
+                        window.selectProject(null)
+                    }
+                    restoringWindow = false
+                    restoringOwner = null
+                }
+            }
+            return
+        }
         // A newly selected server can publish before this Activity's collector
         // discards the old bare session IDs. Never mount that interim window.
         val sourceCurrent = window.sourceEpochIsCurrent(cloudState.sessionResetEpoch)
@@ -647,6 +686,21 @@ internal open class MainActivity : HarwLocaleActivity() {
         val settingsRoute = settingsRouteName?.let { runCatching { SettingsRoute.valueOf(it) }.getOrNull() }
         fun openSettings(route: SettingsRoute?) {
             settingsRouteName = route?.name
+        }
+        fun openOverviewSession(id: String, visit: OverviewVisit) {
+            val current = if (visit.local) onDevice else cloud
+            if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                settingsRouteName !in listOf(SettingsRoute.Jobs.name, SettingsRoute.Agents.name) ||
+                current.state.value.overviewVisit() != visit
+            ) return
+            // A cloud-only window and a local row may have the same session ID.
+            window.select(null)
+            window.selectProject(null)
+            window.dodRoute = null
+            viewChosen = true
+            viewLocal = visit.local
+            openSettings(null)
+            window.select(id)
         }
         val alert = personalAlert
         LaunchedEffect(alert) {
@@ -681,6 +735,20 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (jobFile != null && jobFile.document != null && window.jobImport.request === jobFile) {
                 if (jobFile.currentJob(cloud)) openSettings(SettingsRoute.PersonalUia)
                 else window.jobImport.clear(jobFile)
+            }
+        }
+        val localDocument = window.personalDocument.ticket
+        LaunchedEffect(localDocument, localDocument?.uri) {
+            if (localDocument != null && window.personalDocument.ticket === localDocument &&
+                localDocument.uri != null && localDocument.current(cloud)
+            ) {
+                openSettings(SettingsRoute.PersonalUia)
+            }
+        }
+        LaunchedEffect(localDocument, personalSelections.selected, cloudState.generation) {
+            if (localDocument != null && window.personalDocument.ticket === localDocument) {
+                if (localDocument.current(cloud)) kotlinx.coroutines.delay(localDocument.remaining())
+                window.personalDocument.clear(localDocument)
             }
         }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
@@ -1006,7 +1074,13 @@ internal open class MainActivity : HarwLocaleActivity() {
             markFirstRunDone(this@MainActivity)
         }
         var notificationDenied by rememberSaveable { mutableStateOf(false) }
-        var newProjectOpen by rememberSaveable { mutableStateOf(false) }
+        val projectVisit = state.overviewVisit()
+        fun currentProject() = !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+            projectVisit != null && this@MainActivity.connection === connection &&
+            connection.state.value.overviewVisit() == projectVisit && settingsRouteName == null &&
+            window.dodRoute == null && window.projectKey == projectKey && window.sessionId == sessionId &&
+            window.newChat == null
+        var newProjectOpen by remember(connection, projectVisit) { mutableStateOf(false) }
         val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             if (it != null) cloud.importProfile(it)
         }
@@ -1049,9 +1123,14 @@ internal open class MainActivity : HarwLocaleActivity() {
                 },
             )
         }
+        var permissionVisit by remember { mutableStateOf<SessionProfileVisit?>(null) }
         val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             notificationDenied = !it
-            startConnection()
+            val visit = permissionVisit
+            permissionVisit = null
+            if (visit != null && visit == cloud.state.value.profileVisit() && !readManualDisconnect(this@MainActivity)) {
+                startConnection()
+            } else connectingFromSetup = false
         }
 
         val localOnlyHome = localOnlyHomeAvailable(firstRunDone, localState, cloudState)
@@ -1070,15 +1149,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                 openSettings(null)
             }
         }
-        LaunchedEffect(alertTarget, sessionId, cloudOnly, cloudState.sessions, localState.sessions) {
-            if (alertTarget != null) return@LaunchedEffect
-            if (cloudOnly != null) {
+        // Never infer a session's backend from whichever directory loaded first.
+        LaunchedEffect(alertTarget, cloudOnly) {
+            if (alertTarget == null && cloudOnly != null) {
                 viewChosen = true
                 viewLocal = false
-            } else if (sessionId != null) {
-                val inCloud = cloudState.sessions.any { it.sessionId == sessionId }
-                val inLocal = localState.sessions.any { it.sessionId == sessionId }
-                if (inLocal && !inCloud) viewLocal = true else if (inCloud && !inLocal) viewLocal = false
             }
         }
         LaunchedEffect(cloudState.online, connectingFromSetup) {
@@ -1182,6 +1257,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                     chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
                     jobImport = window.jobImport,
                     chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
+                    documentPicker = window.personalDocument,
+                    chooseDocument = { personalDocumentPicker.launch(it) },
                     workUnlocked = {
                         !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
                             (startupPin == null || startupAuthenticated)
@@ -1322,12 +1399,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     local = onDevice,
                     initialTarget = if (cloudState.profile == null) OverviewTarget.Local else OverviewTarget.Cloud,
                     onBack = { openSettings(SettingsRoute.Hub) },
-                    onOpenSession = { id, local ->
-                        viewChosen = true
-                        viewLocal = local
-                        openSettings(null)
-                        window.select(id)
-                    },
+                    onOpenSession = ::openOverviewSession,
                     onOpenUias = { openSettings(SettingsRoute.Uias) },
                 )
             }
@@ -1339,12 +1411,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     local = onDevice,
                     initialTarget = if (cloudState.profile == null) OverviewTarget.Local else OverviewTarget.Cloud,
                     onBack = { openSettings(SettingsRoute.Hub) },
-                    onOpenSession = { id, local ->
-                        viewChosen = true
-                        viewLocal = local
-                        openSettings(null)
-                        window.select(id)
-                    },
+                    onOpenSession = ::openOverviewSession,
                 )
             }
             settingsRoute == SettingsRoute.LocalModels -> {
@@ -1505,6 +1572,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         if (Build.VERSION.SDK_INT >= 33 && !notificationDenied &&
                             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                         ) {
+                            permissionVisit = cloud.state.value.profileVisit()
                             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
                             startConnection()
@@ -1594,7 +1662,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                             },
                         )
                     }) {
-                        val backendName = if (state.local) "local" else "cloud"
+                        val projectOwner = state.projectPreferenceScope()
+                        val backendName = projectOwner ?: "unavailable"
                         val showInternal = rememberShowSystemSessions(this@MainActivity)
                         var internalOpen by rememberSaveable(backendName, state.sessionResetEpoch) { mutableStateOf(false) }
                         LaunchedEffect(showInternal) { if (!showInternal) internalOpen = false }
@@ -1627,12 +1696,20 @@ internal open class MainActivity : HarwLocaleActivity() {
                             if (showInternal && internalOpen) {
                                 SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
                             } else {
-                                var projectNames by remember(backendName) { mutableStateOf(readProjectNames(this@MainActivity, backendName)) }
-                                var suggestion by remember(backendName) { mutableStateOf<ProjectSuggestion?>(null) }
-                                LaunchedEffect(connection, state.online, state.generation, state.projects) {
-                                    suggestion = if (!state.online) null else suggestProject(
-                                        connection.unassignedRows(), readDismissedSuggestions(this@MainActivity),
-                                    )
+                                var projectNames by remember(projectOwner) {
+                                    mutableStateOf(projectOwner?.let { readProjectNames(this@MainActivity, it) }.orEmpty())
+                                }
+                                var suggestion by remember(projectVisit) { mutableStateOf<ProjectSuggestion?>(null) }
+                                LaunchedEffect(connection, projectVisit, state.projects) {
+                                    suggestion = null
+                                    if (projectVisit != null && projectOwner != null) {
+                                        val rows = connection.unassignedRows()
+                                        if (connection.state.value.overviewVisit() == projectVisit) {
+                                            suggestion = suggestProject(
+                                                rows, readDismissedSuggestions(this@MainActivity, projectOwner),
+                                            )
+                                        }
+                                    }
                                 }
                                 SessionHomeScreen(
                                     state = state,
@@ -1641,26 +1718,32 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     onOpen = window::select,
                                     projectLinks = HomeProjectLinks(
                                         open = window::selectProject,
-                                        create = { newProjectOpen = true },
-                                        newSession = { key ->
+                                        create = { if (currentProject()) newProjectOpen = true },
+                                        newSession = create@{ key ->
+                                            if (!currentProject()) return@create
                                             connection.createInProject(key) { id ->
+                                                if (!currentProject()) return@createInProject
                                                 if (connection === onDevice) applyProjectAgent(this@MainActivity, key, id)
                                                 window.openLink(DeepLink(key, id))
                                             }
                                         },
                                         rename = { key, name ->
-                                            projectNames = writeProjectName(this@MainActivity, backendName, key, name)
+                                            if (projectOwner != null && this@MainActivity.connection === connection &&
+                                                connection.state.value.projectPreferenceScope() == projectOwner
+                                            ) projectNames = writeProjectName(this@MainActivity, projectOwner, key, name)
                                         },
                                         openInternal = if (showInternal) ({ internalOpen = true }) else null,
                                         suggestion = suggestion,
-                                        acceptSuggestion = { selected ->
+                                        acceptSuggestion = accept@{ selected ->
+                                            if (!currentProject() || projectOwner == null || selected !== suggestion) return@accept
                                             val key = slugify(selected.name)
                                             connection.assignMany(selected.sessionIds, key)
-                                            projectNames = writeProjectName(this@MainActivity, backendName, key, selected.name)
+                                            projectNames = writeProjectName(this@MainActivity, projectOwner, key, selected.name)
                                             suggestion = null
                                         },
-                                        dismissSuggestion = { selected ->
-                                            dismissSuggestion(this@MainActivity, selected.name)
+                                        dismissSuggestion = dismiss@{ selected ->
+                                            if (!currentProject() || projectOwner == null || selected !== suggestion) return@dismiss
+                                            dismissSuggestion(this@MainActivity, projectOwner, selected.name)
                                             suggestion = null
                                         },
                                     ),
@@ -1678,8 +1761,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
                 // E-10: eine globale Projektansicht; gehoert sie zu einem anderen Fenster, Rueckfall auf SessionDirectory.
                 val view = if (key == null) null else state.projectView?.takeIf { it.projectKey == key }
-                val actions = if (key == null) null else remember(key) {
-                    connection.projectActions { id -> window.openLink(DeepLink(key, id)) }
+                val actions = if (key == null) null else remember(connection, key, projectVisit, sessionId) {
+                    connection.projectActions(projectVisit, key) { id -> if (currentProject()) window.openLink(DeepLink(key, id)) }
                 }
                 HomeShortcutLayout(
                     shortcuts = shortcuts,
@@ -1697,8 +1780,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                 ) { modifier ->
                     WorkspaceScreen(
                         onSwitchBackend = { local ->
-                            if (window.alertTarget != null || (local && window.cloudOnlyProfile != null)) {
+                            if (state.local != local) {
                                 window.select(null)
+                                window.selectProject(null)
                             }
                             viewChosen = true
                             viewLocal = local
@@ -1721,11 +1805,14 @@ internal open class MainActivity : HarwLocaleActivity() {
             NewProjectDialog(
                 busy = state.creating,
                 onDismiss = { newProjectOpen = false },
-                onCreate = { name, done ->
+                onCreate = create@{ name, done ->
+                    if (!newProjectOpen || !currentProject()) return@create done(getString(R.string.harw_route_profile_changed))
                     connection.createProject(
                         name,
                         result = done,
-                        opened = { id, key -> window.openLink(DeepLink(key, id)) },
+                        opened = { id, key ->
+                            if (newProjectOpen && currentProject()) window.openLink(DeepLink(key, id))
+                        },
                     )
                 },
             )
@@ -1871,8 +1958,13 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun openWindow(sessionId: String) {
+        val source = connection.state.value
+        val owner = source.windowOwnerKey() ?: return
+        if (!windowCanRestore(owner, source) || source.sessions.count { it.sessionId == sessionId } != 1) return
         startActivity(
             Intent(this, SessionWindowActivity::class.java)
+                .putExtra(SelectedLocalBackendKey, source.local)
+                .putExtra(WindowOwnerKey, owner)
                 .putExtra(InitialSessionKey, sessionId)
                 .putExtra(WindowProfileKey, cloud.state.value.sessionSourceKey())
                 .putExtra(CloudOnlyProfileKey, window.cloudOnlyProfile)
@@ -1902,6 +1994,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val statusHubFile = StatusHubFilePick<Uri>()
     val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()
     val jobImport = PersonalUiaJobPicker()
+    val personalDocument = PersonalDocumentPicker()
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
@@ -2021,6 +2114,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val text: String, val images: List<DraftImage>,
     )
     override fun onCleared() {
+        personalDocument.ticket?.let(personalDocument::clear)
         retireOperatorCommands()
         closeCloudFiles()
         chatFileRequests.discardWhere { true }
@@ -2467,6 +2561,7 @@ private const val InitialSessionKey = "initial_session"
 private const val SelectedSessionKey = "selected_session"
 private const val SelectedProjectKey = "selected_project"
 private const val WindowProfileKey = "window_profile"
+private const val WindowOwnerKey = "window_owner_v2"
 private const val CloudOnlyProfileKey = "selected_cloud_session_profile"
 private const val SelectedLocalBackendKey = "selected_local_backend"
 private const val AwaitingCredentialKey = "awaiting_approval_credential"
@@ -2522,11 +2617,30 @@ internal fun parseAlertTarget(
     return SessionAlertTarget(SessionHomeId(SessionHomeScope(backend, profile), id), kind)
 }
 
+/** Old workspace links have no owner. They can navigate only within an
+ * already current directory, never choose a backend or a Worker route. */
+internal fun DeepLink.visibleOn(source: WorkspaceState, other: WorkspaceState): Boolean {
+    if (source.workerProfile || source.local == other.local || !source.online || !source.canSetUp) return false
+    val current = sessionAlertDirectory(source) ?: return false
+    if (sessionId != null && (!current.authorizes(SessionHomeId(current.scope, sessionId)) ||
+        other.sessions.any { it.sessionId == sessionId })
+    ) return false
+    if (projectKey != null && (!source.projectsLoaded || source.projectSummariesGeneration != source.generation ||
+        source.projects.count { it.projectKey == projectKey } != 1)
+    ) return false
+    return sessionId != null || projectKey != null
+}
+
 internal fun linkFromIntent(intent: Intent?): DeepLink? {
     if (intent == null) return null
     val uri = intent.data
     if (uri != null) {
         return try {
+            if (intent.action != Intent.ACTION_VIEW || uri.encodedAuthority != "open" ||
+                !uri.path.isNullOrEmpty() || uri.fragment != null ||
+                !uri.queryParameterNames.all { it in setOf("project", "session") } ||
+                uri.queryParameterNames.any { uri.getQueryParameters(it).size != 1 }
+            ) return null
             parseDeepLink(uri.scheme, uri.host, uri.getQueryParameter("project"), uri.getQueryParameter("session"))
         } catch (_: Exception) {
             null

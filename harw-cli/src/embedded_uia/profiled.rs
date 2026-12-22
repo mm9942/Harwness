@@ -113,7 +113,7 @@ pub(super) fn run(
         {
             let path = PathBuf::from(path);
             deployment.retain(&path, expected).map_err(|_| REFUSED)?;
-            crate::gateway::prepare_remote_child(path, expected)?;
+            crate::gateway::prepare_remote_child(path, expected, &remote)?;
         }
         _ => return Err(REFUSED.into()),
     }

@@ -22,7 +22,8 @@ use harw_job_exec::{
 };
 use harw_job_linux::{RlimitResource, RlimitSet, RlimitValue, SandboxPolicy};
 
-const TRAMPOLINE: &str = env!("CARGO_BIN_EXE_harw-job-exec");
+#[path = "trampoline/runner.rs"]
+mod runner;
 
 /// Test failure (the crate-private `TestError` is not reachable from an
 /// integration test).
@@ -52,7 +53,7 @@ fn fail<T>(message: String) -> TestResult<T> {
 fn scratch() -> TestResult<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix("harw-job-exec-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .tempdir_in(runner::paths()?.scratch)
         .map_err(ctx("scratch dir"))
 }
 
@@ -73,8 +74,8 @@ impl Run {
 
 fn run(plan: &ExecPlanV1, env: &[(&str, &Path)]) -> TestResult<Run> {
     let dir = scratch()?;
-    let mut launch =
-        TrampolineCommand::new(Path::new(TRAMPOLINE), plan, dir.path()).map_err(ctx("prepare"))?;
+    let mut launch = TrampolineCommand::new(&runner::paths()?.program, plan, dir.path())
+        .map_err(ctx("prepare"))?;
     for (key, value) in env {
         launch.command_mut().env(key, value);
     }
@@ -249,6 +250,43 @@ fn test_read_only_analysis_denies_workspace_writes_when_landlock_enforces() -> T
     Ok(())
 }
 
+/// Unlike the portability test above, this guest fixture requires full
+/// Landlock enforcement and observes an actual read and denied write.
+#[test]
+#[ignore = "requires an explicitly relocated disposable guest with Landlock ABI 5 or newer"]
+fn test_real_guest_read_only_analysis_enforces_landlock() -> TestResult {
+    runner::require_guest()?;
+    let workspace = scratch()?;
+    let input = workspace.path().join("allowed");
+    let forbidden = workspace.path().join("forbidden");
+    std::fs::write(&input, b"synthetic-read\n").map_err(ctx("seed canary"))?;
+    // Establish that the same UID can create this file outside the sandbox.
+    std::fs::write(&forbidden, b"baseline").map_err(ctx("writable baseline"))?;
+    std::fs::remove_file(&forbidden).map_err(ctx("reset canary"))?;
+    let policy =
+        SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, workspace.path())
+            .hard_requirement();
+    let plan = sh(r#"IFS= read -r value < "$WORKDIR/allowed" || exit 3
+printf '%s\n' "$value"
+printf 'denied' > "$WORKDIR/forbidden""#)
+    .with_sandbox(policy, SandboxRequirement::BestEffort);
+    let run = run(&plan, &[("WORKDIR", workspace.path())])?;
+    let Some(report) = &run.report else {
+        return fail(format!(
+            "missing guest enforcement report: {}",
+            run.stderr()
+        ));
+    };
+    assert_eq!(report.filesystem, EnforcementState::Enforced);
+    assert_eq!(report.no_new_privs, EnforcementState::Enforced);
+    assert_eq!(report.capabilities, EnforcementState::Enforced);
+    assert_eq!(run.output.stdout, b"synthetic-read\n");
+    assert!(!run.output.status.success());
+    assert!(matches!(std::fs::symlink_metadata(&forbidden),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+    Ok(())
+}
+
 #[test]
 fn test_hard_filesystem_policy_protects_report_for_best_effort_job() -> TestResult {
     for requirement in [SandboxRequirement::None, SandboxRequirement::BestEffort] {
@@ -262,7 +300,7 @@ fn test_hard_filesystem_policy_protects_report_for_best_effort_job() -> TestResu
         policy.network = harw_job_linux::NetworkPolicy::Allow;
         let plan = sh(r#"printf ran > "$MARKER"; printf forged > "$REPORT""#)
             .with_sandbox(policy, requirement);
-        let mut launch = TrampolineCommand::new(Path::new(TRAMPOLINE), &plan, plans.path())
+        let mut launch = TrampolineCommand::new(&runner::paths()?.program, &plan, plans.path())
             .map_err(ctx("prepare protected report"))?;
         let report_path = launch.report_path().to_path_buf();
         let output = launch
@@ -523,7 +561,7 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> TestResult {
 }
 
 fn raw_trampoline(args: &[&Path]) -> TestResult<Output> {
-    let mut command = Command::new(TRAMPOLINE);
+    let mut command = Command::new(runner::paths()?.program);
     for (index, arg) in args.iter().enumerate() {
         command
             .arg(if index == 0 { "--plan" } else { "--report" })

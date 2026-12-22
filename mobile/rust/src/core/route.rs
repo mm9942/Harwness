@@ -775,6 +775,11 @@ impl Dialer {
                     .map(RemotePort::new)
             }
             ConnectionRoute::Onion => {
+                // Capture the VPN owner independently of changes to Android's
+                // default network. A replaced owner requires a fresh Session.
+                #[cfg(all(feature = "onion", unix, feature = "android-vpn"))]
+                let anchor_owner = crate::android_vpn_jni::hub_route(profile)
+                    .map_err(|error| RemoteError::Connect(error.into()))?.lifetime;
                 let stream = self
                     .dial_onion(profile)
                     .await
@@ -795,17 +800,23 @@ impl Dialer {
                     let dialer = self.clone();
                     let profile = profile.clone();
                     let local = local.clone();
-                    let network = dialer.inner.channels.network_generation();
                     connection.with_pinned_domains(move |channel, scope, options, deadline, cancel| {
                         let dialer = dialer.clone();
                         let profile = profile.clone();
                         let local = local.clone();
+                        let network = dialer.inner.channels.network_generation();
+                        #[cfg(all(unix, feature = "android-vpn"))]
+                        let owner = anchor_owner.clone();
                         async move {
                             let (key, route) = dialer.optional_route(channel, &profile, &profile, &local, scope.purpose(), &options)?;
+                            #[cfg(all(unix, feature = "android-vpn"))]
+                            if owner.is_cancelled() {
+                                return Err(route_retired());
+                            }
                             if network != dialer.inner.channels.network_generation() {
                                 return Err(route_retired());
                             }
-                            scope.retain(channel, &dialer.inner.channels, &key)?;
+                            scope.retain_after_platform_change(channel, &dialer.inner.channels, &key)?;
                             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
                             dialer.acquire_optional(key, route, channel, &profile, &local, options, budget, &cancel).await
                         }

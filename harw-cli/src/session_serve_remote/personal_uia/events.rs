@@ -3,6 +3,7 @@
 //! Timers are hints: a delayed tick must never create a second occurrence.
 
 use std::{
+    fs::File,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -26,6 +27,7 @@ const INTERVAL: Duration = Duration::from_secs(20);
 pub(in crate::session_serve_remote) struct EventMount {
     home: PathBuf,
     remote: PathBuf,
+    remote_state: Arc<File>,
     instances: Vec<MountedInstance>,
     catalog: Arc<PersonalUiaCatalog>,
 }
@@ -45,12 +47,14 @@ impl EventMount {
     pub(super) fn new(
         home: &Path,
         remote: &Path,
+        remote_state: File,
         instances: &[MountedInstance],
         catalog: Arc<PersonalUiaCatalog>,
     ) -> Self {
         Self {
             home: home.into(),
             remote: remote.into(),
+            remote_state: Arc::new(remote_state),
             instances: instances.into(),
             catalog,
         }
@@ -79,7 +83,10 @@ impl EventMount {
 
     // Reopening an active profile after an edit must not cause an old timer
     // to start work in a different home, store, or host epoch.
-    pub(super) fn active(&self, host: &SessionHost) -> Result<Vec<AssistantInstanceRef>, HostError> {
+    pub(in crate::session_serve_remote) fn active(
+        &self,
+        host: &SessionHost,
+    ) -> Result<Vec<AssistantInstanceRef>, HostError> {
         let name = harw_home::active_profile_name(&self.home);
         if super::super::remote_state_dir_for_profile(&self.home, &name)
             .map_err(|_| HostError::Revoked)?
@@ -88,6 +95,11 @@ impl EventMount {
             return Err(HostError::Revoked);
         }
         let remote = open_private(&self.remote)?;
+        let current = remote.metadata()?;
+        let pinned = self.remote_state.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(HostError::Revoked);
+        }
         let roster = load_profile(&remote)?;
         let root = open_private(&self.remote.join(STORE))?;
         let directory = open_dir_at(root.as_fd(), Path::new("catalog"))?;

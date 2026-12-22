@@ -64,6 +64,14 @@ Capture the displayed `head` and a fresh UUID when the user submits a draft. Reu
 
 Call `interrupt` only when `canInterrupt` is true, using the displayed `runningTurnId`. The host must support exact turn interruption.
 
+## Chat history, files and request details
+
+A background result must identify the attached session and enclosing turn. Its item ID suppresses duplicate deliveries across live updates and replay. A bounded list of recently evicted notice IDs protects the visible tail. Switching sessions resets the list. The plain-text export includes visible notices under a localized label and reports omitted image and file counts. It excludes tool details, hidden reasoning, provisional echoes, media references and file metadata.
+
+The user message retains its literal text. Only `files` identifies the original attachments. Earlier transcripts without this field decode to an empty list. Model-only `file_context` stays out of the visible transcript and export. To save a file, capture `chatFileScope` on the current session and pass the exact item ID, ordinal and `MobileChatFile` to `saveChatFile`. The bridge verifies the row on each bounded read and again before publishing the digest-verified private copy. Android checks the window and grant before offering that copy to the chosen document provider. Closing the attachment, changing the profile or losing the original row invalidates the request.
+
+`turnContext.round.diagnostics` reports byte counts and provider usage for the attached root turn. Its optional `inspector` adds per-section token estimates, omission counts, context allowance and opaque identifiers. Use observed usage only when present and add cache reads and writes to prompt tokens only for providers with `cacheSeparate`. The signed decimal `residualTokens` is measured prompt tokens minus the estimate. A missing measurement remains unknown.
+
 ## Chat approvals and questions
 
 `SessionSnapshot.approvalVisit` identifies one live attachment. Reopening a detached chat or reconnecting creates a new visit even if the request ID and transcript head are unchanged. The host replays pending requests independently of the transcript cursor. Reopening one chat leaves other attachments running.
@@ -87,6 +95,20 @@ On the active Onion profile, `discoverPersonalUias` lists up to 64 server instan
 Discovery alone grants no chat access. Use `visit.history(false)` to read or `visit.conversation(false)` to request the latest page for writing. Enable sending only when `page.canSubmit` and `visit.canSubmit()` are both true. Call `visit.retire()` when leaving the foreground visit.
 
 The optional recorded time belongs to the original message and follows all its parts. Keep the UTC value intact when formatting it for display. Older peers leave it absent. Inbox, setup, permissions, model choices, lifecycle and the owner-shared notebook each negotiate separate capabilities. A verified choice in one channel grants no authority in another. Notebook changes consume a single reviewed selection, grant and sharing revision. Only a selected, editable note supplies its revision for an update or deletion.
+
+### Foreground owner controls
+
+Start a separate `visit.ownerReview(command, null)` with `Learning`, `Memory`, `Planning`, `Scheduling` or `Outreach`. Each uses an independently negotiated feature and the verified device grant. Returned handles accept only the corresponding follow-up action for one reviewed page on the same visit. Close every handle, including discarded results. The native bridge pins revisions, row identities, scope and preview tokens. A change to a task uses the revision of its containing plan. A memory withdrawal uses the selected grant revision. Read-only project facts and device metadata access never imply permission to change a fact.
+
+Display the proposed change and require a separate confirmation. Subtract elapsed time since the request started from `validForMillis`. Clear unsaved private text and review state on lock, backgrounding, expiry or selection change. Refresh explicitly after a conflict or unconfirmed write. Showing a watched inbox requires a matching fresh grant and leaves messages unread. A reminder preview checks both notebook and scheduling authority and shows the exact approved message.
+
+A complete message may have a local `noteSelector`. Pass it to `Suggest` only after a human selects the visible row. The subsequent `SaveSuggestion` consumes the exact reviewed message on the exact page and uses a stable, create-only notebook ID. The selector expires when the page is replaced, the composer is used or the visit ends.
+
+### Read-only DoD comparison
+
+While a pinned Onion session is active, explicitly choose up to three independent direct profiles and a read mode. Call `readDodOverview(profile, assignedOnly)` separately for each. The native visits authenticate the same owner, issuer and tenant with distinct per-source grants. Preserve denied, offline, busy and expired rows without counting them as current. The assignments-only request never falls back to a general read. Never copy a receipt, question selector or answer right to another source.
+
+Use `dodOverviewCurrent(leaseId)` and the remaining monotonic lifetime before display. Close each visit with `closeDodOverview(leaseId)` on retirement. Changes to the device, profile catalog, pin, network or foreground visit invalidate the view. A decision requires returning to the separately authenticated original profile.
 
 ## Connection routes
 
@@ -217,7 +239,8 @@ Details are fixed literals and never contain server bytes or token material. `DE
 | `MobileSession` | `sessionId: String`, `title: String?`, `state: MobileSessionState`, `attached: UInt`, `updatedAt: String`, `model: String?` |
 | `SessionCursor` | `generation: UInt`, `durable: ULong`, `live: UInt` |
 | `SessionSnapshot` | `sessionId: String`, `head: SessionCursor?`, `online: Boolean`, `canSubmit: Boolean`, `canApprove: Boolean`, `approvalVisit: String?`, `canInterrupt: Boolean`, `runningTurnId: String?`, `lastTurnInterrupted: Boolean`, `turnContext: MobileTurnContext?`, `transcript: List<TranscriptEntry>`, `liveText: String?`, `liveReasoning: String?`, `approvals: List<MobileApproval>`, `lastFailure: String?`, `lastSyncMillis: Long?`, `detail: String?`, `agents: List<MobileAgent>`, `jobs: List<MobileJob>`, `reasoning: List<ReasoningLine>`, `finished: List<FinishedCategory>` |
-| `TranscriptEntry` | `id: String`, `kind: TranscriptKind`, `text: String`, `toolState: MobileToolState?` |
+| `TranscriptEntry` | `id: String`, `kind: TranscriptKind`, `text: String`, `toolState: MobileToolState?`, `images: List<String>`, `userPresentation: UserTranscriptPresentation?`, `files: List<MobileChatFile>` |
+| `MobileChatFile` | `name: String`, `mime: String`, `sizeBytes: ULong`, `sha256: String`, `fileId: String` |
 | `MobileApproval` | `id: String`, `summary: String`, `risk: ApprovalRisk`, `requestedAt: String`, `timeoutAt: String`, `decisions: List<ApprovalDecision>`, `isQuestion: Boolean`, `questions: List<MobileApprovalQuestion>`, `details: String?` |
 | `MobileApprovalQuestion` | `question: String`, `header: String?`, `options: List<MobileApprovalQuestionOption>`, `multiSelect: Boolean` |
 | `MobileApprovalQuestionOption` | `label: String`, `description: String?` |
@@ -243,7 +266,7 @@ Details are fixed literals and never contain server bytes or token material. `DE
 | --- | --- |
 | `ConnectionPhase` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `FAILED`, `REVOKED` |
 | `MobileSessionState` | `IDLE`, `RUNNING`, `WAITING_FOR_APPROVAL`, `WAITING_FOR_CHILD`, `QUEUED`, `INTERRUPTED`, `FAILED`, `CLOSED` |
-| `TranscriptKind` | `USER`, `ASSISTANT`, `TOOL`, `ERROR` |
+| `TranscriptKind` | `USER`, `ASSISTANT`, `TOOL`, `ERROR`, `REASONING`, `NOTICE` |
 | `MobileToolState` | `RUNNING`, `DONE`, `FAILED` |
 | `ApprovalRisk` | `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
 | `ApprovalDecision` | `APPROVED`, `REJECTED`, `APPROVED_ONCE` |
@@ -274,3 +297,18 @@ The profile may carry an optional `onion` field, `<56 base32 chars>.onion:<port>
 QR codes encode profiles without `onion` as `HARW:PROFILE:1:` followed by the existing payload. Profiles with `onion` use `HARW:PROFILE:2:` followed by base45 of the bytes `[labelLen, nodeLen, endpointLen, onionLen]`, then the label (UTF-8, 1 to 128 bytes), the node ID (printable ASCII, 1 to 128), the endpoint (printable ASCII, 1 to 63), the onion locator (printable ASCII, 62 to 68), and the 1,952 raw public-key bytes. Kotlin decodes both versions to the same JSON, where v2 adds `onion`. The maximum base45 text length is 3600 characters.
 
 The only private value at this boundary is the opaque `IdentityMaterial.privateKey` byte array. Encrypt it with Android Keystore before storing it. Use decrypted bytes to construct the core and zero the Kotlin arrays after storage or construction. Persist the label alongside the wrapped identity to reproduce its enrollment. Provider credentials remain on the server.
+
+### Android host selections
+
+An authenticated host publishes an ephemeral `ConnectionStatus.overview_link`
+for this exact connection, including the on-device host. Android supplies
+it to the `*_on_link` methods when listing or acting on jobs and agents or
+creating and updating projects. A reconnect between the platform state
+check and dispatch cannot substitute another native host. A job decision
+also needs the previously displayed control observation when required.
+Selections and confirmations stay in memory and disappear on a host change.
+
+Local project aliases retain their existing key. Cloud aliases and dismissed
+project suggestions use the enrolled phone and session source. Older aliases
+saved under a single unscoped cloud preference have no provable owner and are
+left unused.

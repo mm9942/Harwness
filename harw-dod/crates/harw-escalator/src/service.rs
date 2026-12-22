@@ -32,6 +32,7 @@ use crate::wire::{
 };
 
 mod polkit;
+mod maintenance;
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
 const ENABLED: &str = "/etc/harw-dod/escalator.enable";
@@ -192,17 +193,39 @@ pub fn run() -> Result<()> {
         settle_hold(&journal, key, &entry, &policy);
     }
     journal.publish_audit(&mut audit);
-    for incoming in socket.incoming() {
-        let stream = incoming?;
+    // Keep approval consumption and receipt reconciliation on this sole
+    // owner thread. A queued review can never interleave with a status read.
+    socket.set_nonblocking(true)?;
+    let mut schedule = maintenance::Schedule::new(Instant::now());
+    let mut cursor = None;
+    loop {
+        if let Some(republish) = schedule.due(Instant::now()) {
+            journal.maintain_audit(&mut audit, &mut cursor, republish)?;
+            schedule.completed(Instant::now(), republish);
+        }
+        if !schedule.ready(&socket)? {
+            continue;
+        }
+        let stream = match socket.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock
+                | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        stream.set_nonblocking(false)?;
         if wire::bind_timeouts(&stream).is_err() {
             continue;
         }
-        if let Ok(Outcome::Unresolved) = serve(&stream, effective, &key, &journal) {
-            eprintln!("harw-escalator: outcome unresolved in its private ledger");
+        match serve(&stream, effective, &key, &journal) {
+            Ok(Outcome::Unresolved) => {
+                eprintln!("harw-escalator: outcome unresolved in its private ledger");
+                schedule.expedite(Instant::now());
+            }
+            Ok(Outcome::ObservedFrozen | Outcome::RecordedExecution) => schedule.expedite(Instant::now()),
+            _ => {}
         }
         journal.publish_audit(&mut audit);
     }
-    Ok(())
 }
 
 fn journal_directory() -> io::Result<File> {

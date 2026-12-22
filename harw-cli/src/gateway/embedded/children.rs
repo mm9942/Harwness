@@ -7,7 +7,10 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,8 +28,9 @@ use harw_core::{
     },
 };
 use harw_job_runtime::{Budget, JobKind, JobOutcome, JobState, RetryPolicy};
+use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_protocol::internal_probe::runtime::Permit;
-use harw_runtime::{ChildBackendHandle, RuntimeSpec};
+use harw_runtime::{ChildBackendHandle, RuntimeSpec, deployment::network::RemoteChildDispatch};
 use harw_session_host::driver::ExecutionAdmission;
 use harw_session_store::{CancelRequest, ClaimRequest, CompleteRequest, JobStore};
 use harw_types::{
@@ -85,6 +89,10 @@ impl Policy {
         let invalid = |name: &str| {
             name.is_empty() || name.len() > 256 || name.trim() != name || name.contains('\0')
         };
+        // execute_child uses the same ceiling as every supervised prompt.
+        // Reject an impossible reservation before creating either job.
+        let limits = harw_mcp_server::supervisor::McpJobBudgetLimits::server_default();
+        let wall = SignedDuration::from_secs(i64::from(self.wall_seconds.get()));
         if self.version != 1
             || self.caller == self.worker
             || self.caller_key == self.worker_key
@@ -94,15 +102,13 @@ impl Policy {
             || invalid(agent)
             || empty(artifact)
             || empty(task)
-            || self.wall_seconds.get() > 1800
+            || wall > limits.max_wall()
+            || max_tokens.get() > limits.max_tokens()
             || self.wall_seconds.get() <= max_seconds.get()
         {
             return None;
         }
-        Some((
-            max_tokens.get(),
-            SignedDuration::from_secs(i64::from(self.wall_seconds.get())),
-        ))
+        Some((max_tokens.get(), wall))
     }
 
     fn accepts(&self, spec: &ChildRunSpec) -> Option<(u64, SignedDuration)> {
@@ -156,33 +162,87 @@ fn directory(path: &Path) -> Option<Directory> {
     (path.is_absolute() && metadata.mode() & 0o077 == 0).then_some((metadata.dev(), metadata.ino()))
 }
 
-fn roots(root: &Path) -> Option<[Directory; 3]> {
-    let owner = directory(root)?;
-    let jobs = directory(&root.join("jobs"))?;
-    let workspace = directory(&root.join("workspace"))?;
-    (owner != jobs && owner != workspace && jobs != workspace).then_some([owner, jobs, workspace])
+fn roots(root: &Path) -> Option<[Directory; 5]> {
+    let paths = [
+        directory(root)?,
+        directory(&root.join("jobs"))?,
+        directory(&root.join("workspace"))?,
+        directory(&root.join("dispatch"))?,
+        directory(&root.join("dispatch/jobs"))?,
+    ];
+    paths
+        .iter()
+        .enumerate()
+        .all(|(i, entry)| !paths[..i].contains(entry))
+        .then_some(paths)
+}
+
+fn member(remote: &Path, policy: &Policy) -> Option<DeviceRecord> {
+    let rows = DeviceRegistry::new(remote).scan_bounded(1024 * 1024).ok()?;
+    if !rows.rejected.is_empty() {
+        return None;
+    }
+    let mut matched = rows
+        .records
+        .into_iter()
+        .filter(|row| row.node_id == policy.caller || row.device == policy.device);
+    let row = matched.next()?;
+    (matched.next().is_none()
+        && !row.revoked
+        && row.node_id == policy.caller
+        && row.device == policy.device
+        && row.tenant == policy.tenant
+        && row.tier >= PermissionTier::Operator)
+        .then_some(row)
 }
 
 struct Selection {
     policy: Policy,
     path: PathBuf,
     digest: ContentDigest,
-    roots: [Directory; 3],
+    roots: [Directory; 5],
+    enrollment: DeviceRecord,
+    remote: PathBuf,
+    withdrawn: AtomicBool,
     deadline: Instant,
 }
 
 impl Selection {
     fn current(&self) -> bool {
-        profiled::gateway_mounted()
+        if self.withdrawn.load(Ordering::Acquire) {
+            return false;
+        }
+        let current = profiled::gateway_mounted()
             && Instant::now() < self.deadline
             && roots(&self.policy.job_root) == Some(self.roots)
+            && member(&self.remote, &self.policy).as_ref() == Some(&self.enrollment)
             && u64::try_from(Timestamp::now().as_millisecond())
-                .is_ok_and(|now| now < self.policy.valid_until_ms.get())
+                .is_ok_and(|now| now < self.policy.valid_until_ms.get());
+        if !current {
+            self.withdrawn.store(true, Ordering::Release);
+        }
+        !self.withdrawn.load(Ordering::Acquire)
     }
 }
 
+/// Recheck membership on every signed refresh, including during the
+/// interval before the ordinary revocation watcher next runs.
+pub(crate) fn worker_current(root: &SessionId, permit: &Permit, lineage: &WorkerLineage) -> bool {
+    let Some(selection) = SELECTION.get() else {
+        return profiled::gateway_profile().is_none();
+    };
+    let policy = &selection.policy;
+    root == &policy.root
+        && lineage.parent == policy.root
+        && lineage.root == policy.root
+        && lineage.runtime == policy.worker
+        && lineage.transport == policy.worker_key
+        && permit == &policy.permit
+        && selection.current()
+}
+
 /// Called after the deployment has retained the owner-only file and exact digest.
-pub(crate) fn prepare(path: PathBuf, digest: ContentDigest) -> Result<(), String> {
+pub(crate) fn prepare(path: PathBuf, digest: ContentDigest, remote: &Path) -> Result<(), String> {
     let parent = File::from(
         harw_fsutil::open_dir_nofollow(path.parent().ok_or(REFUSED)?).map_err(|_| REFUSED)?,
     );
@@ -218,8 +278,12 @@ pub(crate) fn prepare(path: PathBuf, digest: ContentDigest) -> Result<(), String
         .checked_add(Duration::try_from(expiry.duration_since(now)).map_err(|_| REFUSED)?)
         .ok_or(REFUSED)?;
     let roots = roots(&policy.job_root).ok_or(REFUSED)?;
+    let enrollment = member(remote, &policy).ok_or(REFUSED)?;
     SELECTION
         .set(Arc::new(Selection {
+            remote: remote.to_owned(),
+            enrollment,
+            withdrawn: AtomicBool::new(false),
             policy,
             path,
             digest,
@@ -234,13 +298,13 @@ pub(crate) fn attach(
     root: &SessionId,
     admission: Option<&ExecutionAdmission>,
     ceiling: PermissionTier,
-) -> Result<RuntimeSpec, String> {
+) -> Result<(RuntimeSpec, Option<RemoteChildDispatch>), String> {
     let Some(selection) = SELECTION.get() else {
-        return Ok(spec);
+        return Ok((spec, None));
     };
     let policy = &selection.policy;
     if root != &policy.root {
-        return Ok(spec);
+        return Ok((spec, None));
     }
     let creator = admission.ok_or(REFUSED)?;
     if ceiling < PermissionTier::Operator
@@ -260,7 +324,15 @@ pub(crate) fn attach(
         selection: selection.clone(),
         actor: AdmissionContext::new(policy.tenant.clone(), creator.approval_actor().clone()),
     })));
-    Ok(spec)
+    let control = selection.clone();
+    let dispatch = RemoteChildDispatch::open(
+        &selection.path,
+        selection.digest,
+        creator.approval_actor().clone(),
+        Arc::new(move || control.current()),
+    )
+    .map_err(|_| REFUSED)?;
+    Ok((spec, Some(dispatch)))
 }
 
 struct Fixed {
@@ -567,7 +639,13 @@ mod tests {
     fn fixture() -> TestResult<(tempfile::TempDir, RemoteChildBackend, ChildRunSpec)> {
         let home = tempfile::tempdir().map_err(ctx("private owner"))?;
         let root = home.path().to_path_buf();
-        for path in [root.clone(), root.join("jobs"), root.join("workspace")] {
+        for path in [
+            root.clone(),
+            root.join("jobs"),
+            root.join("workspace"),
+            root.join("dispatch"),
+            root.join("dispatch/jobs"),
+        ] {
             fs::create_dir_all(&path).map_err(ctx("owner roots"))?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
                 .map_err(ctx("private roots"))?;
@@ -623,7 +701,22 @@ mod tests {
                 id: "device:mobile".into(),
             },
         );
+        let enrollment = DeviceRecord {
+            node_id: policy.caller.clone(),
+            device: policy.device.clone(),
+            tenant: policy.tenant.clone(),
+            tier: PermissionTier::Operator,
+            revoked: false,
+            label: "fixture".into(),
+            approve_optin: false,
+        };
+        DeviceRegistry::new(&root)
+            .enroll(&enrollment)
+            .map_err(ctx("creator enrollment"))?;
         let mut selection = Selection {
+            enrollment,
+            remote: root.clone(),
+            withdrawn: AtomicBool::new(false),
             policy,
             path,
             digest: ContentDigest::of(b"private grant"),
@@ -645,6 +738,36 @@ mod tests {
             },
             spec,
         ))
+    }
+
+    #[test]
+    fn operator_revocation_latches_before_another_refresh_or_boot() -> TestResult {
+        let (home, backend, _) = fixture()?;
+        assert!(backend.selection.current());
+        let paths = home.path().join("node-devices.conf");
+        let authorized = fs::read(&paths).map_err(ctx("enrollment"))?;
+        fs::write(&paths, b"phone|mobile|tenant|observer|active|fixture\n")
+            .map_err(ctx("downgrade"))?;
+        assert!(!backend.selection.current());
+        fs::write(&paths, authorized).map_err(ctx("reenroll"))?;
+        assert!(!backend.selection.current());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_policy_above_the_effective_job_worker_ceiling() -> TestResult {
+        let (_home, mut backend, _) = fixture()?;
+        let policy = &mut some_or(Arc::get_mut(&mut backend.selection), "unique policy")?.policy;
+        let limits = harw_mcp_server::supervisor::McpJobBudgetLimits::server_default();
+        let original = policy.wall_seconds;
+        policy.wall_seconds = some_or(NonZeroU32::new(601), "wall")?;
+        assert!(policy.bounds().is_none());
+        policy.wall_seconds = original;
+        if let Permit::StartWorker { max_tokens, .. } = &mut policy.permit {
+            *max_tokens = some_or(NonZeroU64::new(limits.max_tokens() + 1), "tokens")?;
+        }
+        assert!(policy.bounds().is_none());
+        Ok(())
     }
 
     #[test]

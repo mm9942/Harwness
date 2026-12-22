@@ -204,15 +204,15 @@ impl Chat {
             let mut reference = original
                 .import_work_driver(document)
                 .map_err(|_| REFERENCE)?;
-            let status = if changed {
+            let status = super::optional(if changed {
                 self.reauthorize(&mut original).await?;
                 self.client
                     .resume_work_driver(&original, &mut reference)
                     .await
             } else {
                 self.client.read_work_driver(&original, &reference).await
-            }
-            .map_err(|_| UNAVAILABLE)?;
+            })?
+            .ok_or(UNAVAILABLE)?;
             let mut request = AssistantWorkDriverStatusRequest::decode_document(document)
                 .map_err(|_| REFERENCE)?;
             request.instance = current.instance.clone();
@@ -227,13 +227,13 @@ impl Chat {
             Observation::Driver(reply)
         } else {
             let mut reference = original.import_activity(document).map_err(|_| REFERENCE)?;
-            let status = if changed {
+            let status = super::optional(if changed {
                 self.reauthorize(&mut original).await?;
                 self.client.resume_activity(&original, &mut reference).await
             } else {
                 self.client.read_activity(&original, &reference).await
-            }
-            .map_err(|_| UNAVAILABLE)?;
+            })?
+            .ok_or(UNAVAILABLE)?;
             let mut request: AssistantJobStatusRequest =
                 serde_json::from_slice(document).map_err(|_| REFERENCE)?;
             request.instance = current.instance.clone();

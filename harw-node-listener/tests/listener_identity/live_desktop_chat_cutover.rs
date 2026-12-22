@@ -36,7 +36,7 @@ use harw_session_remote::{
 use harw_session_store::{RecordKind, TranscriptRecord};
 use harw_session_ws::codec::{CloseReason, peer_close_error};
 use harw_types::{ItemId, ThreadRef};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,6 +103,20 @@ impl IdentityMapper for MemberMapper {
 }
 
 impl UserMembershipResolver for MemberMapper {
+    fn binding_is_current(&self,binding:&VerifiedUserMembership)->Result<bool,harw_session_host::HostError>{
+        Ok(binding==&self.member)
+    }
+
+    fn with_endpoint_members(
+        &self, members: &[VerifiedUserMembership],
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        if members != std::slice::from_ref(&self.member) {
+            return Err(harw_protocol::PortError::Revoked);
+        }
+        write()
+    }
+
     fn resolve_current(
         &self,
         identity: &ClientIdentity,
@@ -156,10 +170,12 @@ fn sign(authority: &PqdsaKeyPair, transcript: &[u8]) -> TestResult<Vec<u8>> {
     Ok(signature)
 }
 
-fn spec(base: &Path, tag: &str, generation: LocatorGeneration) -> TestResult<OnionServiceSpec> {
+fn spec(base: &Path, tag: &str, generation: LocatorGeneration, budget: usize) -> TestResult<OnionServiceSpec> {
     let mut config = OnionServerConfig::new(base.join(tag).join("state"), base.join(tag).join("cache"));
     config.nickname = tag.into();
-    config.limits = AcceptLimits { max_circuits: 4, max_streams: 4, ..AcceptLimits::default() };
+    config.limits = AcceptLimits {
+        max_circuits: budget, max_streams: budget, max_streams_per_circuit: 4, ..AcceptLimits::default()
+    };
     for path in [&config.state_dir, &config.cache_dir] {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     }
@@ -282,7 +298,8 @@ async fn run_cutover(
     with_channels: bool,
     #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
 ) -> TestResult {
-    let base = tempfile::tempdir()?;
+    let base = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
     let tier = if with_channels { PermissionTier::Owner } else { PermissionTier::Operator };
     let mut device = record("node-a", "dev-1", tier);
     device.approve_optin = with_approval;
@@ -322,7 +339,8 @@ async fn run_cutover(
     });
     host.install_user_memberships(mapper.clone())?;
     let channels = with_channels.then(|| {
-        channels::Installed::mount(&host, base.path(), &gateway.id, &member)
+        channels::Installed::mount(&host, base.path(), &gateway.id, &member,
+            node_key_fingerprint(&gateway.identity.public_key).ok_or("publisher pin")?)
     }).transpose()?;
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&desktop.identity)?;
@@ -351,15 +369,11 @@ async fn run_cutover(
     };
     let _activated = listener.activate_accepted()?;
     let successor_generation = LocatorGeneration::new(2)?;
-    let mut previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST)?;
-    let mut successor_spec = spec(base.path(), "chat-successor", successor_generation)?;
     // Two Chat streams, SessionQuery, the monitor, the signed probe and
     // independent application channels can all overlap in this variant.
     let per_publisher = if with_channels { 16 } else { 6 };
-    for service in [&mut previous_spec, &mut successor_spec] {
-        service.config.limits.max_circuits = per_publisher;
-        service.config.limits.max_streams = per_publisher;
-    }
+    let previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST, per_publisher)?;
+    let successor_spec = spec(base.path(), "chat-successor", successor_generation, per_publisher)?;
     let genesis = previous_spec.config.expected_locator.clone().ok_or("primary locator")?;
     let prior = RouteVersion { generation: 1, locator: genesis.to_string() };
     let scope = RouteScope {

@@ -22,7 +22,7 @@
     <string name="dod_status_questions">Rückfragen · %1$s · In der Warteschlange · %2$s</string>
     <string name="dod_status_installed">Installation erkannt</string>
     <string name="dod_status_not_installed">Keine Installation erkannt</string>
-    <string name="dod_status_warden">Warden · %1$s</string>
+    <string name="dod_status_warden">Warden-Aktivierung · %1$s. Die Wirkung für jedes Ziel separat prüfen.</string>
     <string name="dod_status_health_export">Statusexport · %1$s</string>
     <string name="dod_status_findings_export">Befundexport · %1$s</string>
     <string name="dod_status_ipc_unknown">IPC-Zähler der Sonden unbekannt</string>

@@ -16,7 +16,11 @@ use tokio::sync::Mutex;
 use crate::{ConnectionProfile, NodeContext, RolloverError};
 
 mod types;
+mod overview;
+mod wake;
+pub use overview::DodOverviewSource;
 pub use types::*;
+pub use wake::DodWakeState;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -73,6 +77,7 @@ pub struct DodClient {
     visit: DodSourceIdentity,
     stop: ConnectCancellation,
     active: Mutex<()>,
+    wake_active: Mutex<()>,
 }
 
 impl DodClient {
@@ -120,6 +125,7 @@ impl DodClient {
             visit: DodSourceIdentity(harw_types::SessionId::new()),
             stop: ConnectCancellation::new(),
             active: Mutex::new(()),
+            wake_active: Mutex::new(()),
         }
     }
 
@@ -140,6 +146,7 @@ impl DodClient {
         self.stop.cancel();
         if let Carrier::Managed(owner) = &self.carrier {
             owner.retire_visit(ClientChannel::Dod, self.purpose(), &dod_options());
+            owner.retire_visit(ClientChannel::Dod, self.purpose(), &overview::options());
             owner.retire_visit(ClientChannel::DodAction, self.purpose(), &action_options());
         }
     }
@@ -185,8 +192,7 @@ impl DodClient {
             paged,
         );
         snapshot.assignments_supported = supports(features::DOD_ASSIGNED_V1);
-        snapshot.assignment_start = started;
-        snapshot.retirement = self.stop.clone();
+        snapshot.bind_observation(started, self.stop.clone());
         Ok(snapshot)
     }
 
@@ -208,8 +214,7 @@ impl DodClient {
             .await?;
         let mut snapshot = DodSnapshot::from_wire(reply, &self.visit, None, None, false);
         snapshot.assignments_supported = true;
-        snapshot.assignment_start = started;
-        snapshot.retirement = self.stop.clone();
+        snapshot.bind_observation(started, self.stop.clone());
         Ok(snapshot)
     }
 
@@ -225,7 +230,8 @@ impl DodClient {
     ) -> Result<DodAnswerIntent, DodError> {
         if self.stop.is_cancelled()
             || question.visit != self.visit
-            || question.received.elapsed() > MAX_VIEW_AGE
+            || question.received.elapsed() >= question.lifetime
+            || question.retirement.is_cancelled()
         {
             return Err(DodError::Stale);
         }
@@ -239,6 +245,7 @@ impl DodClient {
         Ok(DodAnswerIntent {
             visit: self.visit.clone(),
             received: question.received,
+            lifetime: question.lifetime,
             page: question.after.clone(),
             recovery: DodRecovery {
                 node: self.node_id().to_owned(),
@@ -268,7 +275,7 @@ impl DodClient {
     {
         if intent.visit != self.visit
             || intent.recovery.caller.as_deref() != Some(self.caller.as_str())
-            || intent.received.elapsed() > MAX_VIEW_AGE
+            || intent.received.elapsed() >= intent.lifetime
         {
             return Err(DodError::Stale);
         }
@@ -281,6 +288,7 @@ impl DodClient {
         }
         // Refresh the exact row and actor on the same socket that will
         // carry the answer. A different page epoch or revoked grant refuses it.
+        let started = Instant::now();
         let fresh = self
             .rpc(
                 &port,
@@ -292,7 +300,9 @@ impl DodClient {
             )
             .await?;
         let saved = intent.recovery;
-        if !eligible(&fresh, &saved, paged) || intent.received.elapsed() > MAX_VIEW_AGE {
+        let current = || intent.received.elapsed() < intent.lifetime
+            && eligible_at(&fresh, &saved, paged, started.elapsed());
+        if !current() {
             return Err(DodError::Stale);
         }
         let persist = async {
@@ -304,12 +314,15 @@ impl DodClient {
             if self.stop.is_cancelled() {
                 return Err(DodError::Retired);
             }
-            if intent.received.elapsed() > MAX_VIEW_AGE {
+            if !current() {
                 return Err(DodError::Stale);
             }
             Ok(())
         };
         persist_then_dispatch(persist, async {
+            if !current() || self.stop.is_cancelled() {
+                return Err(DodError::Stale);
+            }
             let response = self
                 .rpc(&port, port.dod_answer(saved.request.clone()))
                 .await;
@@ -422,12 +435,17 @@ impl DodClient {
     }
 
     async fn connect(&self, channel: ClientChannel) -> Result<DodSocket, DodError> {
+        let options = match channel {
+            ClientChannel::Dod => dod_options(),
+            ClientChannel::DodAction => action_options(),
+            _ => return Err(DodError::Denied),
+        };
+        self.connect_with_options(channel, options).await
+    }
+
+    async fn connect_with_options(&self, channel: ClientChannel, options: ConnectOptions)
+        -> Result<DodSocket, DodError> {
         let acquire = async {
-            let options = match channel {
-                ClientChannel::Dod => dod_options(),
-                ClientChannel::DodAction => action_options(),
-                _ => return Err(DodError::Denied),
-            };
             match &self.carrier {
                 Carrier::Context(context) => {
                     let connector = context
@@ -602,8 +620,30 @@ fn answer_outcome(
     }
 }
 
+/// Budget all clocks from the beginning of the read. An older inbox,
+/// near-expired publication or earlier ticket deadline shortens the visit.
+fn question_lifetime(as_of: i64, inbox_at: i64, published: Option<i64>, expires: i64) -> Duration {
+    let latest = as_of.max(inbox_at);
+    let Some(written) = published.filter(|at| *at > 0 && *at <= as_of) else {
+        return Duration::ZERO;
+    };
+    if as_of <= 0 || inbox_at <= 0 || expires <= latest {
+        return Duration::ZERO;
+    }
+    let seconds = MAX_VIEW_AGE.as_secs().saturating_sub(as_of.abs_diff(inbox_at))
+        .min(harw_types::dod_health::MAX_HEALTH_AGE_SECS.saturating_sub(latest.abs_diff(written)))
+        .min(latest.abs_diff(expires));
+    Duration::from_secs(seconds)
+}
+
+#[cfg(test)]
 fn eligible(view: &wire::Snapshot, saved: &DodRecovery, paged: bool) -> bool {
+    eligible_at(view, saved, paged, Duration::ZERO)
+}
+
+fn eligible_at(view: &wire::Snapshot, saved: &DodRecovery, paged: bool, elapsed: Duration) -> bool {
     view.source == wire::ExportSource::System
+        && view.installed && view.health == wire::ReadState::Readable
         && view.health_stale == Some(false)
         && view.inbox.as_ref().is_some_and(|inbox| {
             inbox.source_current
@@ -617,7 +657,12 @@ fn eligible(view: &wire::Snapshot, saved: &DodRecovery, paged: bool) -> bool {
                 && inbox.owner_epoch == saved.request.ticket.owner_epoch
                 && inbox.questions.iter().any(|row| {
                     row.ticket == saved.request.ticket
-                        && row.expires_unix > inbox.as_of_unix.max(view.as_of_unix)
+                        && elapsed < question_lifetime(
+                            view.as_of_unix,
+                            inbox.as_of_unix,
+                            view.health_written_unix,
+                            row.expires_unix,
+                        )
                 })
         })
 }
@@ -688,7 +733,7 @@ impl std::error::Error for DodError {}
 
 #[cfg(test)]
 mod tests {
-    mod assignments;
+    pub(super) mod assignments;
     mod observations;
 
     use serde_json::json;

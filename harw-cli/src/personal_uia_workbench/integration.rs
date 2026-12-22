@@ -27,10 +27,27 @@ fn invoke(owner: &OwnerFixture, target: &Target, tail: &[&str], body: &[u8]) -> 
 
 #[path = "interaction.rs"]
 mod interaction;
-#[path = "setup_route.rs"]
-mod setup_route;
 #[path = "remote_notebook.rs"]
 mod remote_notebook;
+#[path = "remote_planning.rs"]
+mod remote_planning;
+#[path = "remote_scheduling.rs"]
+mod remote_scheduling;
+#[path = "setup_route.rs"]
+mod setup_route;
+
+fn confirm(owner: &OwnerFixture, target: &Target, arguments: &[&str]) -> TestResult<Value> {
+    let preview = invoke(owner, target, arguments, b"")?;
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("missing local review")?;
+    invoke(
+        owner,
+        target,
+        &[arguments, &["--confirm", token]].concat(),
+        b"",
+    )
+}
 
 fn enroll(root: &Path) -> TestResult<(OwnerFixture, Target, Target, Timestamp, NonZeroU64)> {
     let owner = owner_fixture(root)?;

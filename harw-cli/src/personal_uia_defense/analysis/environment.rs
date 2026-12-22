@@ -2,6 +2,9 @@
 //! layers select the delegated cgroup and trampoline. Neither CWD nor PATH
 //! participates. A missing backend is terminal for this request.
 
+#[cfg(test)]
+mod tests;
+
 use harw_fsutil::{
     OpenMode, ensure_private_regular, mkdir_at, open_beneath, open_dir_nofollow, open_nofollow,
     read_dir_names, same_file_at, unlink_at,
@@ -22,6 +25,7 @@ use std::{
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use super::{
@@ -46,6 +50,47 @@ pub(super) struct Environment {
     pub platform: Platform,
     backend: LinuxSandboxBackend,
     cgroup: PathBuf,
+    files: PlatformFiles,
+}
+
+struct Tool {
+    path: PathBuf,
+    file: File,
+    changed: (i64, i64),
+    allow_installed_user: bool,
+}
+
+pub(super) struct PlatformFiles {
+    cgroup: PathBuf,
+    root: File,
+    tools: [Tool; 3],
+}
+
+impl PlatformFiles {
+    pub(super) fn verify(&self) -> Result<()> {
+        if !unprivileged()
+            || self.cgroup.canonicalize()? != self.cgroup
+            || !same_identity(&self.root, &File::from(open_dir_nofollow(&self.cgroup)?))?
+        {
+            return Err(unavailable());
+        }
+        for tool in &self.tools {
+            let current = open_tool(&tool.path, tool.allow_installed_user)?;
+            let observed = current.metadata()?;
+            if !same_identity(&tool.file, &current)?
+                || (observed.ctime(), observed.ctime_nsec()) != tool.changed
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn same_identity(first: &File, second: &File) -> std::io::Result<bool> {
+    let a = first.metadata()?;
+    let b = second.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 fn unavailable() -> HostError {
@@ -54,7 +99,7 @@ fn unavailable() -> HostError {
     )
 }
 
-fn tool(path: &Path, allow_installed_user: bool) -> Result<ContentDigest> {
+fn open_tool(path: &Path, allow_installed_user: bool) -> Result<File> {
     let uid = rustix::process::geteuid().as_raw();
     let trusted = |owner: u32| owner == 0 || (allow_installed_user && owner == uid);
     if !path.is_absolute() || path.canonicalize()? != path {
@@ -77,6 +122,12 @@ fn tool(path: &Path, allow_installed_user: bool) -> Result<ContentDigest> {
     {
         return Err(unavailable());
     }
+    Ok(file)
+}
+
+fn tool(path: &Path, allow_installed_user: bool) -> Result<(ContentDigest, Tool)> {
+    let file = open_tool(path, allow_installed_user)?;
+    let meta = file.metadata()?;
     let mut hasher = blake3::Hasher::new();
     let read = std::io::copy(&mut (&file).take(MAX_TOOL_BYTES + 1), &mut hasher)?;
     let checked = file.metadata()?;
@@ -86,12 +137,24 @@ fn tool(path: &Path, allow_installed_user: bool) -> Result<ContentDigest> {
     {
         return Err(unavailable());
     }
-    digest(&(path, meta.dev(), meta.ino(), hasher.finalize().as_bytes()))
+    Ok((
+        digest(&(path, meta.dev(), meta.ino(), hasher.finalize().as_bytes()))?,
+        Tool {
+            path: path.to_owned(),
+            file,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            allow_installed_user,
+        },
+    ))
 }
 
 fn unprivileged() -> bool {
     use rustix::process::{getegid, geteuid, getgid, getuid};
-    if getuid().as_raw() == 0 || getuid() != geteuid() || getgid() != getegid() {
+    if getuid().as_raw() == 0
+        || getgid().as_raw() == 0
+        || getuid() != geteuid()
+        || getgid() != getegid()
+    {
         return false;
     }
     let Ok(file) = File::open("/proc/self/status") else {
@@ -99,12 +162,14 @@ fn unprivileged() -> bool {
     };
     let mut status = String::new();
     file.take(64 * 1024).read_to_string(&mut status).is_ok()
-        && ["CapEff:", "CapPrm:", "CapAmb:"].iter().all(|prefix| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(*prefix))
-                .is_some_and(|bits| u64::from_str_radix(bits.trim(), 16) == Ok(0))
-        })
+        && ["CapInh:", "CapEff:", "CapPrm:", "CapAmb:"]
+            .iter()
+            .all(|prefix| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(*prefix))
+                    .is_some_and(|bits| u64::from_str_radix(bits.trim(), 16) == Ok(0))
+            })
 }
 
 impl Environment {
@@ -122,7 +187,8 @@ impl Environment {
         if cgroup_path_below_mount(&cgroup).is_none() || cgroup.canonicalize()? != cgroup {
             return Err(unavailable());
         }
-        let pinned = File::from(open_dir_nofollow(&cgroup)?).metadata()?;
+        let root = File::from(open_dir_nofollow(&cgroup)?);
+        let pinned = root.metadata()?;
         let host = HostReport::probe_with_cgroup_root(Some(&cgroup));
         let kind = BackendKind::BwrapTrampoline;
         if !host.cgroup_v2_delegated
@@ -153,15 +219,23 @@ impl Environment {
         else {
             return Err(unavailable());
         };
+        let (parser, parser_file) = tool(Path::new(PARSER), false).map_err(|_| unavailable())?;
+        let (bwrap, bwrap_file) = tool(bwrap.executable(), false).map_err(|_| unavailable())?;
+        let (trampoline, exec_file) = tool(trampoline, true).map_err(|_| unavailable())?;
         let platform = Platform {
-            parser: tool(Path::new(PARSER), false).map_err(|_| unavailable())?,
-            bwrap: tool(bwrap.executable(), false).map_err(|_| unavailable())?,
-            trampoline: tool(trampoline, true).map_err(|_| unavailable())?,
+            parser,
+            bwrap,
+            trampoline,
             cgroup: digest(&(&cgroup, pinned.dev(), pinned.ino()))?,
             landlock_abi: host.landlock.usable_abi().ok_or_else(unavailable)?,
         };
         Ok(Self {
             platform,
+            files: PlatformFiles {
+                cgroup: cgroup.clone(),
+                root,
+                tools: [parser_file, bwrap_file, exec_file],
+            },
             cgroup,
             backend: selection.backend,
         })
@@ -172,6 +246,7 @@ impl Environment {
         session: &Session<'_>,
         directory: &Path,
         plan: ContentDigest,
+        gate: Arc<OnceLock<super::launch::Release>>,
     ) -> Result<AnalysisRunner> {
         let LinuxSandboxBackend::BwrapTrampoline {
             bwrap, trampoline, ..
@@ -195,13 +270,18 @@ impl Environment {
             trampoline,
             plan_dir: plans,
         };
-        let executor = LinuxExecutor::new(LinuxExecutorOptions {
+        let linux = LinuxExecutor::new(LinuxExecutorOptions {
             sandbox,
             cgroup_root: Some(self.cgroup),
             ..LinuxExecutorOptions::default()
         })
         .map_err(|_| unavailable())?;
-        let runner = RunnerId::new("dod-analysis").map_err(|_| failure())?;
+        let executor = super::launch::Executor {
+            linux,
+            gate,
+            platform: self.files,
+        };
+        let runner = RunnerId::new(super::RUNNER).map_err(|_| failure())?;
         let mut config = CoordinatorConfig::new(runner, workspace);
         config.scope = scope(session, plan)?;
         config.retry.max_attempts = 1;
@@ -230,6 +310,9 @@ pub(super) fn name(plan: ContentDigest) -> String {
 /// plans, device credentials and the rest of the profile stay outside it.
 pub(super) struct Artifact {
     pub directory: PathBuf,
+    root: File,
+    plans: File,
+    jobs: File,
     workspace: File,
     original: File,
 }
@@ -262,13 +345,17 @@ impl Artifact {
         if !same_file_at(remote.as_fd(), Path::new(&root), &dir)? {
             return Err(HostError::Revoked);
         }
-        private_child(&dir, "jobs")?;
-        private_child(&dir, "plans")?;
-        let workspace = private_child(&dir, "input")?;
         let bytes = serde_json::to_vec(input).map_err(|_| failure())?;
+        Self::prepare(directory, dir, &bytes)
+    }
+
+    fn prepare(directory: PathBuf, root: File, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(failure());
         }
+        let jobs = private_child(&root, "jobs")?;
+        let plans = private_child(&root, "plans")?;
+        let workspace = private_child(&root, "input")?;
         let original = open_beneath(
             workspace.as_fd(),
             Path::new(INPUT),
@@ -276,18 +363,41 @@ impl Artifact {
         )?;
         let artifact = Self {
             directory,
+            root,
+            jobs,
+            plans,
             workspace,
             original,
         };
-        (&artifact.original).write_all(&bytes)?;
+        (&artifact.original).write_all(bytes)?;
         artifact.original.sync_all()?;
         artifact.workspace.sync_all()?;
-        artifact.verify(input)?;
+        artifact.verify_bytes(bytes)?;
         Ok(artifact)
     }
 
     pub fn verify(&self, input: &Input) -> Result<()> {
-        let workspace = open_private(&self.directory.join("input"))?;
+        self.verify_bytes(&serde_json::to_vec(input).map_err(|_| failure())?)
+    }
+
+    fn verify_bytes(&self, expected: &[u8]) -> Result<()> {
+        if self.directory.canonicalize()? != self.directory
+            || !same_identity(&self.root, &open_private(&self.directory)?)?
+        {
+            return Err(HostError::Revoked);
+        }
+        for (name, original) in [
+            ("input", &self.workspace),
+            ("plans", &self.plans),
+            ("jobs", &self.jobs),
+        ] {
+            if !same_file_at(self.root.as_fd(), Path::new(name), original)?
+                || !same_identity(original, &open_private(&self.directory.join(name))?)?
+            {
+                return Err(HostError::Revoked);
+            }
+        }
+        let workspace = &self.workspace;
         let name = Path::new(INPUT);
         if read_dir_names(workspace.as_fd())? != [std::ffi::OsString::from(INPUT)]
             || !same_file_at(workspace.as_fd(), name, &self.original)?
@@ -298,11 +408,16 @@ impl Artifact {
         ensure_private_regular(&file)?;
         let metadata = file.metadata()?;
         let mut observed = Vec::new();
-        file.take((MAX_INPUT_BYTES + 1) as u64)
+        (&file)
+            .take((MAX_INPUT_BYTES + 1) as u64)
             .read_to_end(&mut observed)?;
+        let after = file.metadata()?;
         if metadata.nlink() != 1
             || metadata.mode() & 0o7777 != 0o400
-            || observed != serde_json::to_vec(input).map_err(|_| failure())?
+            || (metadata.ctime(), metadata.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+            || !same_identity(&file, &self.original)?
+            || !same_file_at(workspace.as_fd(), name, &file)?
+            || observed != expected
         {
             return Err(HostError::Revoked);
         }

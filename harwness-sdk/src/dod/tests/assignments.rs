@@ -1,6 +1,14 @@
 use super::*;
 
 fn assigned(source: &str) -> Result<DodSnapshot, Box<dyn std::error::Error>> {
+    let raw = evidence(source)?;
+    let visit = DodSourceIdentity(harw_types::SessionId::new());
+    let mut snapshot = DodSnapshot::from_wire(raw.into_assignment_view()?, &visit, None, None, false);
+    snapshot.assignments_supported = true;
+    Ok(snapshot)
+}
+
+pub(in crate::dod) fn evidence(source: &str) -> Result<wire::Snapshot, Box<dyn std::error::Error>> {
     let saved = recovery()?;
     let mut raw = inbox(&saved)?;
     let ticket = saved.request.ticket;
@@ -36,22 +44,19 @@ fn assigned(source: &str) -> Result<DodSnapshot, Box<dyn std::error::Error>> {
         advice: AssignmentAdvice::AwaitingOwner,
         ticket: Some(ticket),
     });
-    let visit = DodSourceIdentity(harw_types::SessionId::new());
-    let mut snapshot =
-        DodSnapshot::from_wire(raw.into_assignment_view()?, &visit, None, None, false);
-    snapshot.assignments_supported = true;
-    Ok(snapshot)
+    Ok(raw)
 }
 
 #[test]
-fn correlation_needs_distinct_active_visits_and_cannot_answer() -> TestResult {
+fn unrelated_single_host_visits_cannot_be_joined_even_with_distinct_incidents() -> TestResult {
     let one = assigned("ab")?;
     let two = assigned("cd")?;
     let replay = assigned("ab")?;
     assert!(DodAssignmentOverview::from_sources([&one, &replay]).is_err());
-    let overview = DodAssignmentOverview::from_sources([&one, &two])?;
-    assert_eq!(overview.sources_for_rule("unexpected.exec"), 2);
-    assert_eq!(overview.incidents().count(), 2);
+    assert!(DodAssignmentOverview::from_sources([&one, &two]).is_err());
+    let overview = DodAssignmentOverview::from_sources([&one])?;
+    assert_eq!(overview.sources_for_rule("unexpected.exec"), 1);
+    assert_eq!(overview.incidents().count(), 1);
     for (_, question) in overview.incidents() {
         assert!(question.ok_or("ticket absent")?.recipient.is_none());
     }
@@ -59,7 +64,7 @@ fn correlation_needs_distinct_active_visits_and_cannot_answer() -> TestResult {
     assert!(two.assigned_question(row).is_none());
     one.retirement.cancel();
     assert!(one.assigned_question(row).is_none());
-    assert_eq!(overview.sources_for_rule("unexpected.exec"), 1);
+    assert_eq!(overview.sources_for_rule("unexpected.exec"), 0);
     two.retirement.cancel();
     assert_eq!(overview.incidents().count(), 0);
     Ok(())

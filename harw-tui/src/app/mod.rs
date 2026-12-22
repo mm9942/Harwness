@@ -289,7 +289,7 @@ use crate::input_history::InputHistoryStore;
 use crate::kanban_board::KanbanBoard;
 use crate::local_commands::{self, LocalCommandContext, LocalIntercept, PanelToggle};
 use crate::matrix_view::MatrixView;
-use crate::mention::{MentionLimits, expand_file_mentions, scan_mention_candidates};
+use crate::mention::{MentionLimits, expand_authorized_mentions, scan_mention_candidates};
 use crate::mention_popup::{
     MentionCandidate, MentionPopup, MentionPopupAction, current_mention_query,
 };
@@ -1609,12 +1609,23 @@ fn subcommand_query_is_empty(text: &str) -> bool {
 /// # Rückgabe
 /// Original text, separate file snapshot data, and optional user notice.
 /// Without a project root, no file data is read.
-fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, String, Option<String>) {
+fn expand_mentions_for_turn(
+    project_root: &str,
+    text: &str,
+    access: Option<&harw_core::attachments::WorkspaceFileAccess>,
+) -> (String, String, Option<String>) {
     if project_root.is_empty() {
         return (text.to_owned(), String::new(), None);
     }
+    let Some(access) = access else {
+        let attempted = text.split_whitespace().filter_map(|word| word.strip_prefix('@'))
+            .any(|token| token.contains(['/', '.']) || token.starts_with("full:"));
+        return (text.to_owned(), String::new(), attempted.then(|| {
+            "Datei nicht angehängt. Der Sitzung fehlt der Lesezugriff auf das Projekt.".to_owned()
+        }));
+    };
     let root = std::path::Path::new(project_root);
-    let expanded = expand_file_mentions(text, root, MentionLimits::default());
+    let expanded = expand_authorized_mentions(text, root, MentionLimits::default(), access);
     if expanded.attached.is_empty() && expanded.rejected.is_empty() {
         return (expanded.text, expanded.file_context, None);
     }
@@ -3616,7 +3627,8 @@ pub(crate) async fn run_loop(
         };
 
         let (turn_text, file_context, attachment_note) = if !automatic && text.contains('@') {
-            expand_mentions_for_turn(&app.project_root, &text)
+            let access = harw_core::attachments::WorkspaceFileAccess::current(gateway.session_mut());
+            expand_mentions_for_turn(&app.project_root, &text, access.as_ref())
         } else {
             (text.clone(), String::new(), None)
         };

@@ -22,6 +22,7 @@ use tokio::sync::Semaphore;
 use super::{HostConnection, HostError, HostedState, Need};
 
 mod access;
+mod submitted;
 mod verified_read;
 use access::Upload;
 
@@ -214,18 +215,7 @@ fn begin_bound(
     private_dir(root)?;
     let guard = private_rw(&root.join("lock"))?;
     guard.lock()?;
-    let descriptor = match upload.binding {
-        Some(binding) => serde_json::to_vec(&(binding, &params)),
-        None => serde_json::to_vec(&params),
-    }
-    .map_err(|e| HostError::Storage(e.to_string()))?;
-    let domain = if upload.binding.is_some() {
-        "harw session file id v2"
-    } else {
-        "harw session file id v1"
-    };
-    let id = blake3::derive_key(domain, &descriptor);
-    let id = blake3::Hash::from_bytes(id).to_hex().to_string();
+    let id = submitted::id(&params, upload.binding)?;
     let entry = match session_entry(root, &params.session_id, &id) {
         Ok(entry) => entry,
         Err(HostError::NotFound) => {
@@ -348,6 +338,10 @@ fn verify(
             break;
         }
         hasher.update(&buf[carry..carry + n]);
+        if text && buf[carry..carry + n].contains(&0) {
+            text = false;
+            carry = 0;
+        }
         if text {
             prefix.extend_from_slice(&buf[carry..carry + n.min(EXCERPT_BYTES - prefix.len())]);
             let end = carry + n;
@@ -433,6 +427,7 @@ pub(super) fn retain_files(
         if !entry.ready || &entry.file != file || entry.binding != binding {
             return Err(HostError::NotFound);
         }
+        submitted::check(root, &entry)?;
         if !entry.submitted {
             entry.submitted = true;
             save(root, &entry)?;
@@ -559,10 +554,12 @@ impl HostConnection {
             if !entry.ready {
                 return Err(protocol("submitted file is incomplete"));
             }
+            submitted::check(&root, &entry)?;
             let mut info = serde_json::json!({"name":entry.file.name, "mime":entry.file.mime,
                 "size_bytes":entry.file.size_bytes, "sha256":entry.file.sha256});
             if let Some(text) = entry.excerpt {
                 info["truncated"] = (text.len() as u64 != entry.file.size_bytes).into();
+                info["excerpt_digest"] = ContentDigest::of(text.as_bytes()).to_string().into();
                 info["utf8_text"] = text.into();
             }
             context.push(info);
@@ -852,6 +849,7 @@ mod tests {
                 false,
             ),
             ("no-extension", Vec::new(), false),
+            ("binary.txt", b"prefix\0hidden".to_vec(), false),
         ] {
             let req = request(name, &bytes);
             let upload = begin(root, req.clone())?;

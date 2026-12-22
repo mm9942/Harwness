@@ -54,7 +54,7 @@ impl Fixture<'_> {
         Ok(store.grant(&member, previous, expiry, caps)?)
     }
 
-    async fn select(
+    pub(super) async fn select(
         &self,
         client: &AssistantPresentationClient,
         name: &str,
@@ -126,6 +126,7 @@ impl Fixture<'_> {
         mut self,
         ingress: &mut Option<RemoteIngress>,
         restart: impl AsyncFnOnce() -> TestResult<RemoteIngress>,
+        scenario: FixtureScenario,
     ) -> TestResult {
         use persona::{PERSONA_NAME, REVISION_ONE_NAME};
 
@@ -175,6 +176,16 @@ impl Fixture<'_> {
             )?;
             let a = cycle_admission::phone_client(self.root, &profile, self.phone, "first")?;
             let b = cycle_admission::phone_client(self.root, &profile, self.peer, "second")?;
+            if matches!(scenario,FixtureScenario::LearningClients) {
+                phase="owner learning";
+                return Box::pin(learning_clients::exercise(&self,&a,&b,phone_grant,peer_grant)).await;
+            }
+            if matches!(scenario,FixtureScenario::MemoryClients) {
+                phase = "device memory";
+                return Box::pin(memory_clients::exercise(
+                    &self, &a, &b, phone_grant, peer_grant,
+                )).await;
+            }
             phase = "Discover only";
             let discover_only = self.select(&b, PERSONA_NAME).await?;
             denied(&b, &discover_only).await?;

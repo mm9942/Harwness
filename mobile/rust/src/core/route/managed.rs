@@ -720,7 +720,7 @@ impl Dialer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn acquire_managed(
+    pub(in crate::core) async fn acquire_managed(
         &self,
         anchor: &ValidatedProfile,
         managed: &ProfileRollover,

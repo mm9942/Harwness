@@ -11,6 +11,7 @@ units=$(CDPATH= cd -- "$(dirname "$0")/../../deploy/systemd" && pwd)
 [ -x "$root/scripts/check-config.sh" ]
 [ -x "$root/scripts/doctor.sh" ]
 [ -x "$root/scripts/service.sh" ]
+[ -r "$root/scripts/withdrawal.sh" ]
 [ -f "$packaging/manifest" ]
 [ ! -e "$packaging/systemd" ] || { printf '%s\n' 'harw-dod/packaging/systemd must not exist; deploy/ is the only unit source.' >&2; exit 1; }
 

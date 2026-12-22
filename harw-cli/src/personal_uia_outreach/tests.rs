@@ -13,7 +13,7 @@ use crate::personal_uia_provision::open_private;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn timing(now: Timestamp) -> TestResult<Timing> {
+pub(super) fn timing(now: Timestamp) -> TestResult<Timing> {
     Ok(Timing {
         zone: "Europe/Berlin".to_owned(),
         quiet_from: "22:00".parse()?,
@@ -25,7 +25,7 @@ fn timing(now: Timestamp) -> TestResult<Timing> {
     })
 }
 
-fn approved(fact: &str, now: Timestamp) -> TestResult<Authorization> {
+pub(super) fn approved(fact: &str, now: Timestamp) -> TestResult<Authorization> {
     let expires_at = timing(now)?.expires_at;
     Ok(Authorization {
         topic: Topic {

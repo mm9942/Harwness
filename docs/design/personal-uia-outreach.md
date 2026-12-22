@@ -47,6 +47,22 @@ Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --inst
 
 Die Zustellung erfolgt beim Abruf. Das Gateway versendet keine Push-Nachricht. Der persönliche Chat enthält genau einen normalen Assistentenbeitrag mit stabiler ID. Berechtigte Geräte sehen denselben Beitrag. Im Terminal ist die Initiative der UIA gekennzeichnet. Die Inbox kann mit `--after "$CURSOR" --limit 8` fortgesetzt werden. Für die Inbox sind Lese- und Senderecht nötig. Bereits an das Modell übermittelte Daten lassen sich durch eine Pause oder Sperre nicht zurückholen. Bereits veröffentlichte Chatbeiträge und schon abgerufene Kopien bleiben bestehen. Erinnerungen folgen den eigenen Regeln der Werkbank und funktionieren auch bei ausgeschaltetem Kontakt.
 
+## Fernsteuerung und Beobachtung
+
+Die Freigabe gilt für ein einzelnes registriertes Owner-Gerät mit Freigabe- und Steuerungsrecht. Das Gerät braucht bereits die Rechte zum Finden, Lesen und Senden an der gewählten Instanz. Standardmäßig gibt es keine Fernsteuerung. Die folgenden Befehle laufen lokal auf dem Koordinator. Für jede Änderung die Vorschau prüfen und den gewählten Befehl mit `--confirm "$CONFIRMATION"` bestätigen.
+
+```sh
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access read
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access restrict --allow-watch
+harw uia outreach --device "$DEVICE" --instance "$INSTANCE" share --access off
+```
+
+`read` gibt den Schalter, die Pause, die Ruhezeiten, Zeitzonen und Ablaufzeiten offener Anlässe frei. Jedes Gerät sieht eigene zufällig abgeleitete Kennungen. Thema, Gedächtnisquelle und Nachrichteninhalt bleiben außerhalb der Ansicht. `restrict` erlaubt zusätzlich, eine vorhandene Ruhezeit zu verlängern, einen Anlass zurückzuziehen, bis zu 24 Stunden zu pausieren oder Gespräche abzuschalten. Eine Zeitänderung während eines Entwurfs verwirft dessen Ergebnis. Nur der lokale Owner kann Gespräche wieder aktivieren oder weitere Quellen zulassen.
+
+Mit `--allow-watch` kann das Gerät im Vordergrund die Zahl ungelesener Beiträge des ausgewählten persönlichen Chats einblenden. Die Anzeige benötigt eine aktuelle Freigabe und einen separaten berechtigten Abruf des Posteingangs derselben Instanz. Die Wahl gilt nur auf diesem Gerät und lässt sich wieder ausschalten. Sie setzt keine Lesemarkierung und startet weder einen Hintergrunddienst noch einen Modellaufruf. Eine neue Gerätefreigabe setzt die Wahl zurück.
+
+Auf dem Client zeigt `harw uia chat --host "$HOST" --instance "$INSTANCE" outreach inspect` den Stand. Eine Änderung benötigt die aktuelle Revision, eine Vorschau und eine ausdrückliche Bestätigung innerhalb von höchstens 90 Sekunden. Nach einem Konflikt, Verbindungsabbruch oder abgelaufenen Bestätigungscode zuerst den aktuellen Stand erneut abrufen. Eine neue Koordinatorepoche oder geänderte Geräteberechtigung macht die Freigabe ungültig. `share --access off` entzieht die Fernsteuerung. Der eigenständige Befehl `off` schaltet die Gespräche ab.
+
 ## Grenzen und Wiederanlauf
 
 Pro Instanz darf höchstens eine unbeantwortete Gesprächseröffnung bestehen. Erst eine echte Nachricht des Nutzers beendet diese Sperre. Ein Lesezeichen oder eine Empfangsbestätigung zählt nicht als Antwort. Ein neuer Chatbeitrag während der Modellanfrage verwirft den Entwurf. Die letzten fünf Minuten nach einer Aktivität bleiben frei. Das Modell erhält nur die aktuelle freigegebene Persona und den ausgewählten Fakt als Daten. Der vorherige Chatinhalt wird für diese Anfrage nicht übertragen.

@@ -148,8 +148,9 @@ internal fun WorkspaceScreen(
                 if (split) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (sessionId != null) {
                     val alertScope = window.alertTarget?.scope
-                    val conversationKey = if (alertScope == null) sessionId
-                    else "alert:${alertScope.backend.name}:${alertScope.profileId}:$sessionId"
+                    val conversationKey = if (alertScope == null) {
+                        "chat:${state.windowOwnerKey()}:${state.sessionResetEpoch}:$sessionId"
+                    } else "alert:${alertScope.backend.name}:${alertScope.profileId}:$sessionId"
                     conversationState.SaveableStateProvider(conversationKey) {
                         SessionConversation(
                             state = state,
@@ -526,9 +527,9 @@ private fun ProjectSessionList(
     modifier: Modifier = Modifier,
 ) {
     val canWrite = online && view.share?.tier?.let { it != MobileTier.OBSERVER } != false
-    var menuFor by remember { mutableStateOf<String?>(null) }
-    var renaming by remember { mutableStateOf<MobileSessionRow?>(null) }
-    var assigning by remember { mutableStateOf<MobileSessionRow?>(null) }
+    var menuFor by remember(actions) { mutableStateOf<String?>(null) }
+    var renaming by remember(actions) { mutableStateOf<MobileSessionRow?>(null) }
+    var assigning by remember(actions) { mutableStateOf<MobileSessionRow?>(null) }
     renaming?.let { row ->
         RenameDialog(
             initial = row.title.orEmpty(),

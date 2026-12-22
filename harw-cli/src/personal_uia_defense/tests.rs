@@ -91,6 +91,45 @@ fn explicit_human_grammar_carries_no_answer_or_privileged_actions() -> TestResul
 }
 
 #[test]
+fn readback_expiry_preserves_only_independently_current_controls() -> TestResult {
+    let mut observation = dod::LiveContainment {
+        target_digest: "ab".repeat(32),
+        observed_unix: 60,
+        freeze_requested: Some(true),
+        kernel_frozen: Some(true),
+        warden_marker_present: Some(true),
+        warden_hold_checked_unix: Some(51),
+        warden_thaw_at_unix: Some(80),
+        network_observed_unix: Some(30),
+        network_generation: Some(3),
+        network_ingress: Some(true),
+        network_egress: Some(false),
+    };
+    let project = |sample: &dod::LiveContainment, at: i64| {
+        assessment::current_sample(sample, at).ok_or("missing current observation")
+    };
+    let current = project(&observation, 61)?;
+    assert_eq!(current.warden_thaw_at_unix, Some(80));
+    assert_eq!(current.network_ingress, None);
+    assert_eq!(current.network_egress, None);
+    assert_eq!(current.network_generation, None);
+    assert_eq!(current.network_observed_unix, None);
+    observation.network_observed_unix = Some(60);
+    let current = project(&observation, 62)?;
+    assert_eq!(current.warden_hold_checked_unix, None);
+    assert_eq!(current.warden_thaw_at_unix, None);
+    assert_eq!(current.warden_marker_present, Some(true));
+    assert_eq!(current.kernel_frozen, Some(true));
+    assert_eq!(current.network_egress, Some(false));
+    observation.warden_hold_checked_unix = Some(60);
+    observation.warden_thaw_at_unix = Some(62);
+    assert_eq!(project(&observation, 62)?.warden_thaw_at_unix, None);
+    assert!(assessment::current_sample(&observation, 59).is_none());
+    assert!(assessment::current_sample(&observation, 91).is_none());
+    Ok(())
+}
+
+#[test]
 fn assignment_and_grant_never_implicitly_enable_other_duties() -> TestResult {
     let principal = principal()?;
     let read = Action::Observe(occurrence());

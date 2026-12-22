@@ -53,6 +53,12 @@ pub(super) fn record_times(
 }
 
 impl Visit {
+    pub(super) fn complete_item(&self) -> bool {
+        self.parts.as_slice() == [1]
+            && matches!(self.page.continuations.as_slice(), [None])
+            && self.page.messages.len() == 1
+    }
+
     pub(super) fn latest(&self) -> &[Message] {
         &self.page.messages
     }
@@ -381,8 +387,43 @@ impl Chat {
                     confirmation: None,
                 });
             }
+            let note_review = if part == 1 && !has_more && !message.truncated {
+                self.note_pick(message).ok()
+            } else {
+                None
+            };
+            if let Some(token) = &note_review {
+                let excerpt = message
+                    .text
+                    .chars()
+                    .take(72)
+                    .collect::<String>()
+                    .replace(['\n', '\t'], " ");
+                view.note_choices.push(OptionRow {
+                    label: format!("{} · {label} · {excerpt}", index + 1),
+                    command: Command::SuggestNote {
+                        item: message.id.as_str().to_owned(),
+                        review: token.clone(),
+                        confirm: None,
+                    },
+                    confirmation: None,
+                });
+                if messages.len() == 1 {
+                    details.push(format!(
+                        "Notiz prüfen · suggest-note --item {} --review {token}",
+                        message.id.as_str()
+                    ));
+                } else {
+                    details.push(format!(
+                        "Nachricht {} · Notizvorschau über history --item {}",
+                        index + 1,
+                        message.id.as_str()
+                    ));
+                }
+            }
             data.push(json!({
                 "id": message.id.as_str(), "origin": role, "text": message.text, "part": part,
+                "note_review":note_review,
                 "truncated": message.truncated, "has_more": has_more, "recorded_at": recorded_at,
             }));
         }
@@ -396,6 +437,14 @@ impl Chat {
             } else {
                 self.label("personal.back", "F5 Latest messages").into()
             };
+        }
+        if !view.note_choices.is_empty() && view.status.is_empty() {
+            view.status = self
+                .label(
+                    "personal.suggestion_pick",
+                    "Ctrl+S Choose one message for a note",
+                )
+                .into();
         }
         if let Some(id) = next {
             details.push(format!("Ältere Beiträge mit --before {id}"));

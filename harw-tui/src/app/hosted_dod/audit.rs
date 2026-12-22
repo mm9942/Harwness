@@ -23,9 +23,11 @@ impl<'a> History<'a> {
     fn new(as_of: i64, state: DodDefenseAuditState, audit: Option<&'a DefenseAudit>) -> Self {
         let (status, published, audit) = match (state, audit) {
             (DodDefenseAuditState::Missing, None) => ("unavailable", None, None),
-            (DodDefenseAuditState::Stale, Some(history)) if history.validate_at(as_of) => {
-                ("out of date · refresh the source", Some(history.written_unix), None)
-            }
+            (DodDefenseAuditState::Stale, Some(history)) if history.validate_at(as_of) => (
+                "out of date · refresh the source",
+                Some(history.written_unix),
+                None,
+            ),
             (DodDefenseAuditState::Verified, Some(history)) if history.validate_at(as_of) => (
                 "verified history at snapshot",
                 Some(history.written_unix),
@@ -65,7 +67,8 @@ impl<'a> History<'a> {
     pub(super) fn body(&self, selected: usize) -> String {
         let mut lines = vec![
             format!("Snapshot {} · {}", self.as_of, self.status),
-            "Current containment and Warden holds are unknown. Check live evidence in Findings.".into(),
+            "Current containment and Warden holds are unknown. Check live evidence in Findings."
+                .into(),
         ];
         if let Some(time) = self.published {
             lines.push(format!("Journal published {time}"));
