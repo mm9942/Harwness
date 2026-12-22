@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use harwness_sdk::TurnStatus;
 use harwness_sdk::prelude::*;
-use harwness_sdk::{MAX_IMAGES_PER_MESSAGE, TurnStatus};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -136,7 +136,7 @@ async fn an_image_alone_is_a_message_but_nothing_at_all_is_not() -> TestResult {
 }
 
 #[tokio::test]
-async fn bad_images_and_too_many_images_are_refused_before_any_turn() -> TestResult {
+async fn bad_images_are_refused_before_any_turn() -> TestResult {
     let fixture = fixture()?;
     let harwness = builder(&fixture).build()?;
     let mut session = harwness.session()?;
@@ -145,12 +145,6 @@ async fn bad_images_and_too_many_images_are_refused_before_any_turn() -> TestRes
         .send_with_images("look", vec![Image::from_bytes(b"just text".to_vec())])
         .await;
     assert!(matches!(not_an_image, Err(SdkError::InvalidInput { .. })));
-
-    let many = (0..=MAX_IMAGES_PER_MESSAGE)
-        .map(|_| Image::from_bytes(png_with_tail()))
-        .collect();
-    let too_many = session.send_with_images("look", many).await;
-    assert!(matches!(too_many, Err(SdkError::InvalidInput { .. })));
 
     // Nichts davon hat das Home mit einem Medienspeicher belegt.
     let mut files = Vec::new();

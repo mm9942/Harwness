@@ -817,11 +817,134 @@ async fn a_notice_names_no_project_and_an_unconfirmed_change_is_not_made() -> Te
     ] {
         let sent = send(source.clone(), Change::Create(params.clone())).await;
         assert_eq!(sent.may_have_changed(), changed);
-        let notice = sent.notice(UiLanguage::English);
+        let notice = sent.notice(UiLanguage::English, false);
         assert!(notice.contains(expected), "{notice}");
         for private in [LABEL, KEY, "request-1", "0c0c"] {
             assert!(!notice.contains(private), "{notice}");
         }
     }
     Ok(())
+}
+
+/// Projects on this machine; the chat runs in the project [`KEY`].
+fn here() -> Option<LocalPlace> {
+    Some(LocalPlace {
+        current: Some(KEY.to_owned()),
+        parent: Some("/home/someone/projects".to_owned()),
+    })
+}
+
+/// A local text names neither a server nor the journal of a connection.
+fn assert_local(text: &str) {
+    for hosted in ["server", "/receipts", "/review", "connection"] {
+        assert!(!text.contains(hosted), "{hosted}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn projects_on_this_machine_have_texts_of_their_own() -> TestResult {
+    let (hosted, _) = ProjectDialog::list(UiLanguage::English);
+    assert!(draw(&hosted).contains("Reading from the server"));
+    let (local, _) = ProjectDialog::list(UiLanguage::English);
+    let screen = draw(&local.at(here()));
+    assert!(screen.contains("Reading on this computer"), "{screen}");
+    assert_local(&screen);
+
+    // The folder of a new project is part of the preview.
+    let mut dialog = ProjectDialog::new_project(UiLanguage::English, LABEL).at(here());
+    pick(&mut dialog, Pick::Continue)?;
+    let screen = draw(&dialog);
+    assert!(screen.contains("/home/someone/projects"), "{screen}");
+    let change = to_send(pick(&mut dialog, Pick::Send)?)?;
+    let screen = draw(&dialog);
+    assert!(screen.contains("The change is being made"), "{screen}");
+    assert_local(&screen);
+
+    let source = Arc::new(Script {
+        created: Mutex::new(
+            [ProjectCreateResult::ConfirmationRequired {
+                challenge: challenge(60)?,
+            }]
+            .into(),
+        ),
+        ..Script::default()
+    });
+    assert!(dialog.expires_at().is_none());
+    run(&mut dialog, &source, Step::Send(change)).await;
+    assert!(dialog.expires_at().is_some());
+    let screen = draw(&dialog);
+    assert!(screen.contains("once more"), "{screen}");
+    assert_local(&screen);
+
+    // Work that ends without an answer is uncertain, but has no receipt here.
+    to_send(pick(&mut dialog, Pick::Send)?)?;
+    dialog.lost();
+    assert!(matches!(
+        dialog.stage,
+        Stage::Result {
+            outcome: Outcome::Unknown,
+            receipt_open: false,
+            ..
+        }
+    ));
+    let screen = draw(&dialog);
+    assert!(screen.contains("not certain"), "{screen}");
+    assert_local(&screen);
+
+    // Without a known folder nothing is said about one.
+    let mut dialog =
+        ProjectDialog::new_project(UiLanguage::English, LABEL).at(Some(LocalPlace::default()));
+    pick(&mut dialog, Pick::Continue)?;
+    assert!(!draw(&dialog).contains("new folder"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_project_of_the_running_chat_tells_about_the_restart() -> TestResult {
+    let source = script(Vec::new(), Vec::new());
+    let dialog = opened(&source, isolated(false, false)?).await?;
+    assert!(!draw(&dialog).contains("Restart it"));
+    let mut dialog = dialog.at(here());
+    assert!(draw(&dialog).contains("Restart it"));
+    pick(&mut dialog, Pick::Settings)?;
+    pick(&mut dialog, Pick::ReadGeneral)?;
+    pick(&mut dialog, Pick::Continue)?;
+    assert!(draw(&dialog).contains("Restart it"));
+    Ok(())
+}
+
+#[test]
+fn hosted_and_local_results_keep_their_own_words() {
+    let language = UiLanguage::English;
+    let hosted = lost_notice(language, false);
+    assert!(
+        hosted.contains("may have taken effect") && hosted.contains("/receipts"),
+        "{hosted}"
+    );
+    assert_local(&lost_notice(language, true));
+    let params = ProjectMemoryUpdateParams {
+        target: target(&ordinary()),
+        project_id: None,
+        expected_revision: 0,
+        read_general: None,
+        include_unknown_origin: None,
+        read_projects: None,
+        released: None,
+        sources: Some(Vec::new()),
+        confirmation: None,
+    };
+    for reason in [
+        NotDone::NoConnection,
+        NotDone::OpenReceipt,
+        NotDone::Enrolment,
+        NotDone::Denied,
+        NotDone::Missing,
+        NotDone::Busy,
+        NotDone::Invalid,
+    ] {
+        let sent = Sent::not_done(Change::Update(params.clone()), reason);
+        assert_local(&sent.notice(language, true));
+    }
+    let busy = Sent::not_done(Change::Update(params), NotDone::Busy);
+    assert!(busy.notice(language, false).contains("the server is busy"));
 }

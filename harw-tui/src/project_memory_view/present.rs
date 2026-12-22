@@ -26,6 +26,11 @@ impl ProjectDialog {
     pub(super) fn present(&self) -> (ChoiceDialog, Vec<Pick>) {
         let language = self.language;
         let page = match &self.stage {
+            Stage::Loading(_) if self.is_local() => self.waiting(say(
+                language,
+                "project_memory.local_loading",
+                "Reading on this computer…",
+            )),
             Stage::Loading(_) => self.waiting(say(
                 language,
                 "project_memory.loading",
@@ -40,11 +45,19 @@ impl ProjectDialog {
             Stage::Delete => self.delete_page(),
             Stage::Preview => self.preview_page(),
             Stage::Sending => {
-                let mut page = self.waiting(say(
-                    language,
-                    "project_memory.sending",
-                    "The change was sent. Waiting for the server.",
-                ));
+                let mut page = self.waiting(if self.is_local() {
+                    say(
+                        language,
+                        "project_memory.local_sending",
+                        "The change is being made. Please wait.",
+                    )
+                } else {
+                    say(
+                        language,
+                        "project_memory.sending",
+                        "The change was sent. Waiting for the server.",
+                    )
+                });
                 page.details.push(say(
                     language,
                     "project_memory.sending_leave",
@@ -64,6 +77,34 @@ impl ProjectDialog {
             .with_details(page.details)
             .with_footer_hint(page.footer);
         (dialog, picks)
+    }
+
+    /// The projects lie on this machine: no server, connection or receipt.
+    fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// The folder that will hold a new project, where it is known.
+    fn parent_line(&self) -> Option<String> {
+        let parent = self.local.as_ref()?.parent.as_deref()?;
+        Some(tr_args_for(
+            self.language,
+            "project_memory.local_parent",
+            "The project gets a new folder in {folder}",
+            &[("folder", &sanitize_inline(parent))],
+        ))
+    }
+
+    /// What a change of the project means for the chat that runs in it.
+    fn restart_line(&self, project_key: &str) -> Option<String> {
+        let current = self.local.as_ref()?.current.as_deref()?;
+        (current == project_key).then(|| {
+            say(
+                self.language,
+                "project_memory.local_restart",
+                "This chat works in this project. Restart it after a change: new rights apply only then, and a withdrawn right stops it.",
+            )
+        })
     }
 
     fn page(&self, prompt: String, details: Vec<String>, options: Vec<(Pick, String)>) -> Page {
@@ -118,7 +159,7 @@ impl ProjectDialog {
 
     fn unread(&self, fault: ReadFault) -> Page {
         self.page(
-            fault_text(self.language, fault),
+            fault_text(self.language, fault, self.is_local()),
             Vec::new(),
             vec![self.again_option(), self.close()],
         )
@@ -131,6 +172,11 @@ impl ProjectDialog {
         options.extend(self.list.rows.iter().enumerate().map(|(index, row)| {
             let memory = match &row.memory {
                 Some(badge) => state_text(language, badge.state),
+                None if self.is_local() => say(
+                    language,
+                    "project_memory.local_unstated",
+                    "Open it to see its memory",
+                ),
                 None => say(
                     language,
                     "project_memory.state_none",
@@ -153,6 +199,12 @@ impl ProjectDialog {
                 "project_memory.list_full",
                 "Only the first {count} projects are shown.",
                 &[("count", &MAX_ROWS.to_string())],
+            )
+        } else if self.list.rows.is_empty() && self.is_local() {
+            say(
+                language,
+                "project_memory.local_empty",
+                "No projects were found on this computer.",
             )
         } else if self.list.rows.is_empty() {
             say(
@@ -265,6 +317,7 @@ impl ProjectDialog {
                 options.push(self.again_option());
             }
         }
+        lines.extend(self.restart_line(&view.project_key));
         self.page(project_line(language, &view.label), lines, options)
     }
 
@@ -341,6 +394,7 @@ impl ProjectDialog {
                 "What is learned in the project goes into the normal memory. This cannot be changed later.",
             ));
         }
+        details.extend(self.parent_line());
         details.push(say(
             language,
             "project_memory.assistants",
@@ -531,12 +585,21 @@ impl ProjectDialog {
         )];
         details.extend(self.effect.iter().cloned());
         let confirm = say(language, "project_memory.option_confirm", "Confirm now");
-        self.page(
+        let question = if self.is_local() {
+            say(
+                language,
+                "project_memory.local_confirm",
+                "Please confirm this change once more. Nothing has been changed yet.",
+            )
+        } else {
             say(
                 language,
                 "project_memory.ask_confirm",
                 "The server asks you to confirm. Nothing has been changed yet.",
-            ),
+            )
+        };
+        self.page(
+            question,
             details,
             vec![self.back_option(), (Pick::Send, confirm)],
         )
@@ -549,15 +612,22 @@ impl ProjectDialog {
         let options = match outcome {
             Outcome::Created { label, .. } => {
                 details.push(project_line(language, label));
+                // The running chat stays in its own project.
+                let first_chat = if self.is_local() {
+                    say(
+                        language,
+                        "project_memory.local_first_chat",
+                        "Show the command for the first chat",
+                    )
+                } else {
+                    say(
+                        language,
+                        "project_memory.option_first_chat",
+                        "Open the first chat",
+                    )
+                };
                 vec![
-                    (
-                        Pick::OpenChat,
-                        say(
-                            language,
-                            "project_memory.option_first_chat",
-                            "Open the first chat",
-                        ),
-                    ),
+                    (Pick::OpenChat, first_chat),
                     (
                         Pick::Close,
                         say(language, "project_memory.option_later", "Later"),
@@ -585,7 +655,8 @@ impl ProjectDialog {
         if receipt_open && !matches!(outcome, Outcome::Unknown) {
             details.push(receipt_text(language));
         }
-        self.page(outcome_text(language, outcome), details, options)
+        let text = outcome_text(language, outcome, self.is_local());
+        self.page(text, details, options)
     }
 
     /// What a change does, line by line.
@@ -602,6 +673,7 @@ impl ProjectDialog {
                     ),
                     memory_text(language, params.memory),
                 ];
+                lines.extend(self.parent_line());
                 if params.memory == ProjectMemoryChoice::Isolated {
                     lines.extend([
                         switch_line(language, Switch::General, params.read_general),
@@ -697,14 +769,16 @@ impl ProjectDialog {
         if params.released == Some(true) {
             lines.push(services_text(language));
         }
+        lines.extend(self.restart_line(&params.target.project_key));
         lines
     }
 }
 
 impl Sent {
     /// One line for the chat when the dialog is no longer there. Without
-    /// names, because the chat may belong to another project.
-    pub(crate) fn notice(self, language: UiLanguage) -> String {
+    /// names, because the chat may belong to another project. `local`: the
+    /// projects lie on this machine.
+    pub(crate) fn notice(self, language: UiLanguage, local: bool) -> String {
         match self.end().1 {
             Ended::Confirm(_) => say(
                 language,
@@ -712,7 +786,7 @@ impl Sent {
                 "The project change was not made: it needed a confirmation and the dialog was closed. Open /project to try again.",
             ),
             Ended::Outcome(outcome, receipt_open) => {
-                let mut text = notice_text(language, &outcome);
+                let mut text = notice_text(language, &outcome, local);
                 if receipt_open && !matches!(outcome, Outcome::Unknown) {
                     text.push(' ');
                     text.push_str(&receipt_text(language));
@@ -724,16 +798,16 @@ impl Sent {
 }
 
 /// The notice for a change whose work ended without an answer.
-pub(crate) fn lost_notice(language: UiLanguage) -> String {
-    notice_text(language, &Outcome::Unknown)
+pub(crate) fn lost_notice(language: UiLanguage, local: bool) -> String {
+    notice_text(language, &Outcome::Unknown, local)
 }
 
-fn notice_text(language: UiLanguage, outcome: &Outcome) -> String {
+fn notice_text(language: UiLanguage, outcome: &Outcome, local: bool) -> String {
     tr_args_for(
         language,
         "project_memory.notice",
         "Project change: {result}",
-        &[("result", &outcome_text(language, outcome))],
+        &[("result", &outcome_text(language, outcome, local))],
     )
 }
 
@@ -923,7 +997,12 @@ fn receipt_text(language: UiLanguage) -> String {
 }
 
 fn note_text(language: UiLanguage, note: Note) -> String {
-    let (key, english) = match note {
+    let (key, english) = note_line(note);
+    say(language, key, english)
+}
+
+fn note_line(note: Note) -> (&'static str, &'static str) {
+    match note {
         Note::NameInvalid => (
             "project_memory.note_name",
             "Please enter a valid name of at most 80 characters.",
@@ -941,12 +1020,22 @@ fn note_text(language: UiLanguage, note: Note) -> String {
             "project_memory.note_expired",
             "The time to confirm is over and nothing was changed. You can send the change again.",
         ),
-    };
-    say(language, key, english)
+    }
 }
 
-fn fault_text(language: UiLanguage, fault: ReadFault) -> String {
+/// Without a server a project is either not there or could not be read.
+const LOCAL_MISSING: (&str, &str) = (
+    "project_memory.local_missing",
+    "This project is not known on this computer. Nothing was changed.",
+);
+
+fn fault_text(language: UiLanguage, fault: ReadFault, local: bool) -> String {
     let (key, english) = match fault {
+        ReadFault::Missing if local => LOCAL_MISSING,
+        _ if local => (
+            "project_memory.local_failed",
+            "The projects could not be read. Please read again.",
+        ),
         ReadFault::Denied => (
             "project_memory.fault_denied",
             "The server does not allow this connection to read projects.",
@@ -971,11 +1060,11 @@ fn fault_text(language: UiLanguage, fault: ReadFault) -> String {
     say(language, key, english)
 }
 
-fn outcome_text(language: UiLanguage, outcome: &Outcome) -> String {
+fn outcome_text(language: UiLanguage, outcome: &Outcome, local: bool) -> String {
     let (key, english) = match outcome {
         Outcome::Created { .. } => ("project_memory.result_created", "The project was created."),
         Outcome::Applied => ("project_memory.result_applied", "The change was made."),
-        Outcome::Refused { reason, .. } => refusal_text(*reason),
+        Outcome::Refused { reason, .. } => refusal_text(*reason, local),
         Outcome::Conflict => (
             "project_memory.result_conflict",
             "The project was changed elsewhere. Your change was not made; please read again.",
@@ -984,7 +1073,11 @@ fn outcome_text(language: UiLanguage, outcome: &Outcome) -> String {
             "project_memory.result_unavailable",
             "Not available. Nothing was changed.",
         ),
-        Outcome::NotDone(reason) => not_done_text(*reason),
+        Outcome::NotDone(reason) => not_done_text(*reason, local),
+        Outcome::Unknown if local => (
+            "project_memory.local_unknown",
+            "It is not certain whether the change took effect. It is not repeated. Check it by reading the project again.",
+        ),
         Outcome::Unknown => (
             "project_memory.result_unknown",
             "The answer is missing. The change may have taken effect and is not sent again. Check it by reading, then see /receipts and /review <receipt>.",
@@ -993,8 +1086,18 @@ fn outcome_text(language: UiLanguage, outcome: &Outcome) -> String {
     say(language, key, english)
 }
 
-fn refusal_text(reason: ProjectCreateRefusal) -> (&'static str, &'static str) {
+fn refusal_text(reason: ProjectCreateRefusal, local: bool) -> (&'static str, &'static str) {
     match reason {
+        ProjectCreateRefusal::RequestMismatch
+        | ProjectCreateRefusal::Unavailable
+        | ProjectCreateRefusal::Unknown
+            if local =>
+        {
+            (
+                "project_memory.local_refused",
+                "Not created: projects cannot be checked or created here right now.",
+            )
+        }
         ProjectCreateRefusal::KnownProject => (
             "project_memory.refused_project",
             "Not created: Harwness already knows this folder.",
@@ -1034,8 +1137,14 @@ fn refusal_text(reason: ProjectCreateRefusal) -> (&'static str, &'static str) {
     }
 }
 
-fn not_done_text(reason: NotDone) -> (&'static str, &'static str) {
+fn not_done_text(reason: NotDone, local: bool) -> (&'static str, &'static str) {
     match reason {
+        NotDone::Missing if local => LOCAL_MISSING,
+        NotDone::Invalid if local => note_line(Note::Invalid),
+        _ if local => (
+            "project_memory.local_busy",
+            "Nothing was changed: the project is used by a chat, perhaps this one, or it cannot be changed right now.",
+        ),
         NotDone::NoConnection => (
             "project_memory.not_done_connection",
             "Nothing was changed: there is no connection to the server.",

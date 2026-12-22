@@ -2749,6 +2749,8 @@ mod renewal_tests {
         share: Option<Result<ShareMode, PortError>>,
         renames: Mutex<Vec<RenameParams>>,
         creates: Mutex<Vec<CreateParams>>,
+        /// New chats in a named project.
+        created_in: Mutex<Vec<CreateInParams>>,
         loses_create: bool,
         /// The durable transcript, oldest first.
         transcript: Mutex<Vec<FrameEnvelope>>,
@@ -2781,6 +2783,7 @@ mod renewal_tests {
             share: Some(Ok(ShareMode::Continue)),
             renames: Mutex::default(),
             creates: Mutex::default(),
+            created_in: Mutex::default(),
             loses_create: false,
             transcript: Mutex::default(),
             largest_page: u32::MAX,
@@ -3041,6 +3044,18 @@ mod renewal_tests {
                 if self.loses_create {
                     return Err(PortError::Transport("reply lost".into()));
                 }
+                Ok(SessionSummary {
+                    session_id: SessionId::from_str(FORK),
+                    ..row()
+                })
+            })
+        }
+        fn create_in(&self, params: CreateInParams) -> PortFuture<'_, SessionSummary> {
+            Box::pin(async move {
+                self.created_in
+                    .lock()
+                    .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
+                    .push(params);
                 Ok(SessionSummary {
                     session_id: SessionId::from_str(FORK),
                     ..row()
@@ -4202,6 +4217,59 @@ mod renewal_tests {
 
     fn creates(port: &Port) -> TestResult<Vec<CreateParams>> {
         Ok(port.creates.lock().map_err(ctx("creates"))?.clone())
+    }
+
+    /// The number of attachments to the new chat.
+    fn opened_new_chat(events: &[DriverEvent]) -> usize {
+        let new = SessionId::from_str(FORK);
+        let opened = events.iter().filter(|event| {
+            matches!(event, DriverEvent::Attached(attached) if attached.reference.session.id == new)
+        });
+        opened.count()
+    }
+
+    #[tokio::test]
+    async fn a_chat_of_a_project_is_created_once_and_only_with_the_right() -> TestResult {
+        let created = |port: &Port| -> TestResult<Vec<CreateInParams>> {
+            Ok(port.created_in.lock().map_err(ctx("created_in"))?.clone())
+        };
+        let port = port(EPOCH, false);
+        let mut rig = rig(&port).await?;
+        rig.ops
+            .on_action(Action::ProjectChat("garden-key".into(), None))
+            .await;
+        assert_eq!(
+            created(&port)?,
+            [CreateInParams {
+                project_key: "garden-key".into(),
+                title: None,
+            }]
+        );
+        assert!(creates(&port)?.is_empty());
+        assert_eq!(opened_new_chat(&rig.drain()), 1);
+
+        // An existing chat of the project is only opened.
+        let port = self::port(EPOCH, false);
+        let mut rig = self::rig(&port).await?;
+        let known = SessionId::from_str(FORK);
+        rig.ops
+            .on_action(Action::ProjectChat("garden-key".into(), Some(known)))
+            .await;
+        assert!(created(&port)?.is_empty());
+        assert_eq!(opened_new_chat(&rig.drain()), 1);
+
+        let port = Arc::new(Port {
+            granted: ClientCaps::OBSERVE,
+            ..bare(EPOCH, false)
+        });
+        let mut rig = self::rig(&port).await?;
+        rig.ops
+            .on_action(Action::ProjectChat("garden-key".into(), None))
+            .await;
+        assert_eq!(opened_new_chat(&rig.drain()), 0);
+        assert_eq!(rig.receipts.load(Ordering::SeqCst), 0);
+        assert!(created(&port)?.is_empty() && creates(&port)?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

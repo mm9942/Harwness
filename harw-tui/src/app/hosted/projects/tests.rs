@@ -10,9 +10,12 @@ use harw_protocol::session_wire::{
     SetModeParams, SetModelParams, SubmitParams, SubmitResult,
 };
 use harw_protocol::{FrameEnvelope, FrameSource};
+use ratatui::buffer::Buffer;
 
+use super::panel::Panel;
 use super::*;
 use crate::hosted::HostedMutation;
+use crate::overlay_view::OverlayView;
 use crate::test_support::{TestError, TestResult, ctx};
 
 const LABEL: &str = "Garden";
@@ -241,7 +244,7 @@ fn view(source: Arc<Journal>, host: Arc<Host>) -> (View, ChatApp) {
 
 /// Puts the dialog on a frame, so that later keys count.
 fn draw(view: &View, app: &ChatApp) -> TestResult {
-    let panel = view.projects.panel.as_ref();
+    let panel = view.projects.board.panel.as_ref();
     let panel = panel.ok_or(TestError::Missing("dialog"))?;
     panel.render(AREA, &mut Buffer::empty(AREA), app.theme);
     view.projects_drawn();
@@ -269,7 +272,7 @@ fn act(view: &mut View, app: &mut ChatApp, driver: &Driver, code: KeyCode) -> Te
 /// Opens the form for a new project and sends it.
 fn send_new(view: &mut View, app: &mut ChatApp, driver: &Driver) -> TestResult {
     view.project_command(app, "new Garden");
-    assert!(view.projects.visible());
+    assert!(view.projects.board.visible());
     // Both kinds of memory, then "Continue".
     for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
         act(view, app, driver, code)?;
@@ -278,7 +281,7 @@ fn send_new(view: &mut View, app: &mut ChatApp, driver: &Driver) -> TestResult {
     for code in [KeyCode::Down, KeyCode::Enter] {
         act(view, app, driver, code)?;
     }
-    assert!(view.projects.change.is_some());
+    assert!(view.projects.board.change.is_some());
     Ok(())
 }
 
@@ -286,7 +289,7 @@ fn send_new(view: &mut View, app: &mut ChatApp, driver: &Driver) -> TestResult {
 async fn settle(view: &mut View, app: &mut ChatApp) -> TestResult {
     for _ in 0..200 {
         view.projects_tick(app);
-        if view.projects.change.is_none() {
+        if view.projects.board.change.is_none() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -410,13 +413,13 @@ async fn without_the_feature_nothing_is_offered_or_read() {
     assert!(view.projects.offered());
     assert!(view.projects.help(UiLanguage::English).is_some());
     view.project_command(&mut app, "delete everything");
-    assert!(!view.projects.visible());
+    assert!(!view.projects.board.visible());
     assert!(system(&app).concat().starts_with("Usage: /project"));
 
     view.project_command(&mut app, "new");
-    assert!(view.projects.visible());
+    assert!(view.projects.board.visible());
     view.projects.mount(&mut app, None);
-    assert!(!view.projects.offered() && !view.projects.visible());
+    assert!(!view.projects.offered() && !view.projects.board.visible());
     assert!(app.session_ui.overlay.is_none());
     assert!(view.projects.help(UiLanguage::English).is_none());
     assert_eq!(view.projects.title(UiLanguage::English), "");
@@ -438,13 +441,13 @@ async fn the_first_chat_opens_after_the_project_was_created() -> TestResult {
     view.visit = driver.initial_visit.clone();
     send_new(&mut view, &mut app, &driver)?;
     settle(&mut view, &mut app).await?;
-    assert!(view.projects.visible());
+    assert!(view.projects.board.visible());
     assert_eq!(host.calls(), 1);
     assert_eq!(journal.open.load(Ordering::SeqCst), 0);
     // "Open the first chat" is the first option. It hands the key of the host
     // to the driver unchanged and leaves the session to it.
     draw(&view, &app)?;
-    let panel = view.projects.panel.as_ref();
+    let panel = view.projects.board.panel.as_ref();
     let panel = panel.ok_or(TestError::Missing("dialog"))?;
     let step = panel.0.borrow_mut().input(&press(KeyCode::Enter), later());
     let Step::OpenChat { key, session } = step else {
@@ -456,7 +459,7 @@ async fn the_first_chat_opens_after_the_project_was_created() -> TestResult {
     ));
     // Once the action is queued the dialog closes.
     act(&mut view, &mut app, &driver, KeyCode::Enter)?;
-    assert!(!view.projects.visible() && app.session_ui.overlay.is_none());
+    assert!(!view.projects.board.visible() && app.session_ui.overlay.is_none());
     assert!(system(&app).is_empty());
     Ok(())
 }
@@ -471,13 +474,13 @@ async fn a_running_change_survives_the_dialog_and_the_worker_and_is_told_once() 
     send_new(&mut old, &mut app, &driver)?;
     // What an arriving approval does to the overlay.
     app.session_ui.overlay = None;
-    assert!(!old.projects.visible());
+    assert!(!old.projects.board.visible());
 
     let mut next = View::new("other".into(), Visit::new());
     next.projects = std::mem::take(&mut old.projects).in_flight();
-    assert!(!next.projects.offered() && next.projects.panel.is_none());
+    assert!(!next.projects.offered() && next.projects.board.panel.is_none());
     next.project_command(&mut app, "");
-    assert!(!next.projects.visible());
+    assert!(!next.projects.board.visible());
     settle(&mut next, &mut app).await?;
     next.projects_tick(&mut app);
     let told = system(&app);
@@ -505,10 +508,10 @@ async fn a_displaced_question_of_the_host_is_dropped_without_an_answer() -> Test
     let (mut view, mut app) = view(Arc::default(), host.clone());
     send_new(&mut view, &mut app, &driver)?;
     settle(&mut view, &mut app).await?;
-    assert!(view.projects.visible());
+    assert!(view.projects.board.visible());
     app.session_ui.overlay = None;
     view.projects_tick(&mut app);
-    assert!(view.projects.panel.is_none() && view.projects.change.is_none());
+    assert!(view.projects.board.panel.is_none() && view.projects.board.change.is_none());
     assert_eq!(host.calls(), 1);
     Ok(())
 }

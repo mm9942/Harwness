@@ -10,6 +10,9 @@
 //!
 //! None of these types print keys, names, IDs or confirmations: they have no
 //! `Debug`, and nothing here is logged.
+//!
+//! The projects come from a host behind a connection or, for a chat that was
+//! started in the terminal, from this machine. Only the texts differ.
 
 mod present;
 #[cfg(test)]
@@ -49,11 +52,12 @@ const MAX_ROWS: usize = 500;
 /// Limit of the host for a project name.
 const MAX_NAME_BYTES: usize = 256;
 
-pub(crate) type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// The answer of a [`ProjectSource`] that is still being worked out.
+pub type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Why something could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadFault {
+pub enum ReadFault {
     Denied,
     Missing,
     Busy,
@@ -63,7 +67,7 @@ pub(crate) enum ReadFault {
 
 /// Why a change was certainly not made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NotDone {
+pub enum NotDone {
     NoConnection,
     /// Another change is running, or its outcome was not reviewed yet.
     OpenReceipt,
@@ -76,15 +80,36 @@ pub(crate) enum NotDone {
 }
 
 /// What the host answered to a change.
-pub(crate) struct Answer<T> {
-    pub(crate) value: T,
+pub struct Answer<T> {
+    pub value: T,
     /// The local receipt of the change still waits for a review.
-    pub(crate) receipt_open: bool,
+    pub receipt_open: bool,
+}
+
+/// What a source on this machine knows about its own place.
+#[derive(Clone, Default)]
+pub struct LocalPlace {
+    /// Key of the project the running chat works in.
+    pub current: Option<String>,
+    /// Folder in which a new project gets its own folder, for display.
+    pub parent: Option<String>,
 }
 
 /// Where projects are read and changed. An uncertain outcome is always
-/// `Unknown` with an open receipt and never an error.
-pub(crate) trait ProjectSource: Send + Sync {
+/// `Unknown` and never an error. [`Answer::receipt_open`] is true only when a
+/// receipt of the journal really waits; a source on this machine has none.
+pub trait ProjectSource: Send + Sync {
+    /// `None` for a source behind a connection.
+    fn local(&self) -> Option<LocalPlace> {
+        None
+    }
+
+    /// The exact command that starts a chat in this project. Only a local
+    /// source has one; the running chat never changes its project.
+    fn start_command(&self, _key: String) -> SourceFuture<'_, Option<String>> {
+        Box::pin(std::future::ready(None))
+    }
+
     fn projects(
         &self,
         cursor: Option<String>,
@@ -590,6 +615,8 @@ enum Pick {
 
 pub(crate) struct ProjectDialog {
     language: UiLanguage,
+    /// Set for projects on this machine; they have texts of their own.
+    local: Option<LocalPlace>,
     stage: Stage,
     note: Option<Note>,
     list: List,
@@ -640,6 +667,7 @@ impl ProjectDialog {
     fn new(language: UiLanguage, stage: Stage) -> Self {
         let mut dialog = Self {
             language,
+            local: None,
             stage,
             note: None,
             list: List::default(),
@@ -658,6 +686,13 @@ impl ProjectDialog {
         };
         dialog.rebuild(0);
         dialog
+    }
+
+    /// Uses the place of a source on this machine for the texts.
+    pub(crate) fn at(mut self, local: Option<LocalPlace>) -> Self {
+        self.local = local;
+        self.refresh(None);
+        self
     }
 
     // -- the step on the screen ------------------------------------------
@@ -720,6 +755,14 @@ impl ProjectDialog {
         self.shown.set(None);
     }
 
+    /// Until when the question on the screen can be confirmed.
+    pub(crate) fn expires_at(&self) -> Option<jiff::Timestamp> {
+        match &self.stage {
+            Stage::Confirm(challenge) => Some(challenge.expires_at),
+            _ => None,
+        }
+    }
+
     /// Leaves a confirmation whose time is over. Nothing is sent.
     pub(crate) fn tick(&mut self, now: jiff::Timestamp) -> bool {
         let over = matches!(&self.stage, Stage::Confirm(challenge) if challenge.expires_at <= now);
@@ -773,7 +816,9 @@ impl ProjectDialog {
     /// The work of the sent change ended without an answer.
     pub(crate) fn lost(&mut self) {
         if matches!(self.stage, Stage::Sending) {
-            self.finish(Outcome::Unknown, true);
+            // Only a change behind a connection has a receipt.
+            let open = self.local.is_none();
+            self.finish(Outcome::Unknown, open);
         }
     }
 

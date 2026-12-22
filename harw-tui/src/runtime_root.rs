@@ -660,6 +660,7 @@ pub struct TuiClientSources {
     work_driver_activity_filter: Option<WorkDriverActivityFilter>,
     pub(crate) assistant: Option<Arc<dyn crate::hosted::personal::AssistantConnector>>,
     pub(crate) access: Option<Arc<dyn crate::AccessSource>>,
+    pub(crate) projects: Option<Arc<dyn crate::ProjectSource>>,
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -697,6 +698,14 @@ impl TuiClientSources {
     #[must_use]
     pub fn with_access_requests(mut self, source: Arc<dyn crate::AccessSource>) -> Self {
         self.access = Some(source);
+        self
+    }
+
+    /// Installs the projects on this machine for `/project`. Never offered in
+    /// a run with a fixed agent.
+    #[must_use]
+    pub fn with_projects(mut self, source: Arc<dyn crate::ProjectSource>) -> Self {
+        self.projects = Some(source);
         self
     }
 
@@ -745,6 +754,12 @@ pub fn run_tui_with_sources(
 ) -> Result<(), TuiError> {
     let mut work_driver_start = crate::app::WorkDriverStart::new(sources.work_driver.clone());
     let mut access_prompt = crate::app::AccessPrompt::new(sources.access.clone());
+    let mut local_projects = crate::app::LocalProjects::new(
+        sources
+            .projects
+            .clone()
+            .filter(|_| options.fixed_agent.is_none()),
+    );
     let work_driver_activity_filter = sources.work_driver_activity_filter.clone().or_else(|| {
         // A launcher without a custom visibility filter must still bind
         // exactly one ordinary local workspace. It can never inherit a
@@ -1008,6 +1023,7 @@ pub fn run_tui_with_sources(
                     &mut host_permit_prompts,
                     &mut work_driver_start,
                     &mut access_prompt,
+                    &mut local_projects,
                 ) => step,
             };
             match step? {
@@ -1099,6 +1115,7 @@ pub fn run_tui_with_sources(
                             });
                             // The open question belongs to the screen that ends here.
                             access_prompt.step_aside(&mut app);
+                            local_projects.step_aside(&mut app);
                             let assistant = std::mem::take(&mut app.assistant);
                             app = next_runtime.app;
                             app.assistant = assistant;

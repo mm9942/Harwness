@@ -356,12 +356,12 @@ impl Session {
     /// (`image_input = false` in seiner Modelldatei), lehnt der Provider die
     /// Nachricht ab, bevor etwas gesendet wird. Nur Bilder älterer Nachrichten
     /// ersetzt er durch einen Hinweis mit den Maßen. Der Text darf leer sein,
-    /// wenn mindestens ein Bild da ist.
+    /// wenn mindestens ein Bild da ist. Eine eigene Obergrenze für die Anzahl
+    /// gibt es nicht; es gilt die des Anbieters, der sie als Fehler meldet.
     ///
     /// # Fehler
-    /// - [`SdkError::InvalidInput`] bei leerem Text ohne Bild, mehr als
-    ///   [`crate::MAX_IMAGES_PER_MESSAGE`] Bildern oder einem Bild, das nicht
-    ///   PNG/JPEG/GIF/WebP, zu groß oder beschädigt ist.
+    /// - [`SdkError::InvalidInput`] bei leerem Text ohne Bild oder einem Bild, das
+    ///   nicht PNG/JPEG/GIF/WebP, zu groß oder beschädigt ist.
     /// - sonst wie [`Self::send`].
     pub async fn send_with_images(
         &mut self,

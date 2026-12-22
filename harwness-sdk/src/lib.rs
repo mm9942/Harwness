@@ -398,7 +398,7 @@ pub use harw_protocol::uia::{
 pub use harw_types::{NodeId, ThreadId};
 pub use harwness::Harwness;
 pub use ids::SessionId;
-pub use media::{Image, MAX_IMAGES_PER_MESSAGE};
+pub use media::Image;
 pub use session::{
     CancelHandle, MAX_RESUMES_PER_TURN, Message, Role, Session, TurnReport, TurnStatus,
 };

@@ -196,6 +196,9 @@ pub(crate) use work_driver_start::StartState as WorkDriverStart;
 // Requests for device access as a question at the start and while idle.
 pub(crate) mod access_prompt;
 pub(crate) use access_prompt::AccessPrompt;
+// Projects and their memory in a chat that was started on this machine.
+pub(crate) mod local_projects;
+pub(crate) use local_projects::LocalProjects;
 // PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen —
 // Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts für Finished / Failed.
 pub(crate) mod activity_glue;
@@ -2769,6 +2772,7 @@ pub(crate) async fn run_loop(
     host_permit_prompts: &mut HostPermitPromptReceiver,
     work_driver_start: &mut WorkDriverStart,
     access_prompt: &mut AccessPrompt,
+    local_projects: &mut LocalProjects,
 ) -> Result<TuiRunOutcome, TuiError> {
     // Seitenkanäle der Turn-Ereignisverarbeitung: Werkzeugnamen-Korrelation und
     // die eine Verlaufszelle je Kind-Session.
@@ -2793,6 +2797,7 @@ pub(crate) async fn run_loop(
     app.assistant.set_waker(frame_req.clone());
     // A finished check or answer about device access wakes the loop.
     access_prompt.set_waker(frame_req.clone());
+    local_projects.set_waker(frame_req.clone());
     // PL-97 D5: ein fertiger DoD-Markenabruf weckt die Schleife.
     app.monitoring.dod_mark_waker = Some(frame_req.clone());
     // Hochformat: Zellproportion für die quadratischen Mission-Fenster.
@@ -2901,9 +2906,14 @@ pub(crate) async fn run_loop(
         }
         let automatic = !work_driver_start.is_open()
             && submitted.is_none()
+            // An open form would lose its text; the turn follows once it closes.
+            && !local_projects.is_open()
             && background_agents::take_auto_turn(app);
         if automatic {
             submitted = Some(String::new());
+        }
+        if local_projects.poll(app) {
+            frame_req.schedule_frame();
         }
         // A message, a command or another approval always goes first.
         let access_may_ask = submitted.is_none()
@@ -2967,6 +2977,12 @@ pub(crate) async fn run_loop(
                         }
                         continue;
                     }
+                    if let Some(redraw) = local_projects.event(app, &tev, captured_at) {
+                        if redraw {
+                            frame_req.schedule_frame();
+                        }
+                        continue;
+                    }
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
                     if let Some(arm) = app.session_ui.pending_quit
@@ -3008,6 +3024,7 @@ pub(crate) async fn run_loop(
                             remote_workspace::poll(app);
                             draw_viewport(guard, app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
                             access_prompt.did_draw();
+                            local_projects.did_draw();
                         }
                         TuiEvent::Key(key) => {
                             if handle_key(app, key, harw_tx) {
@@ -3046,6 +3063,7 @@ pub(crate) async fn run_loop(
                         TuiEvent::Resize(_, _) => {
                             app.viewport.full_redraw.set(true);
                             access_prompt.resized();
+                            local_projects.resized();
                             app.refresh_cell_aspect();
                             frame_req.schedule_frame();
                         }
@@ -3084,6 +3102,11 @@ pub(crate) async fn run_loop(
                         }
                         HarwEvent::Command(raw) => {
                             if route_assistant_command(app, &raw) {
+                                frame_req.schedule_frame();
+                                continue;
+                            }
+                            if local_projects.command(app, &raw) {
+                                access_prompt.step_aside(app);
                                 frame_req.schedule_frame();
                                 continue;
                             }
@@ -3494,6 +3517,7 @@ pub(crate) async fn run_loop(
         };
         // The question comes back once this turn is over.
         access_prompt.step_aside(app);
+        local_projects.step_aside(app);
 
         let (turn_text, file_context, attachment_note) = if !automatic && text.contains('@') {
             let access =

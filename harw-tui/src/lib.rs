@@ -140,6 +140,9 @@ pub use input::{Invocation, classify_input};
 pub use model_picker::{
     ModelPickerOutcome, ModelPickerProvider, run_model_picker, run_model_picker_for,
 };
+pub use project_memory_view::{
+    Answer, LocalPlace, NotDone, ProjectSource, ReadFault, SourceFuture,
+};
 pub use registry::{
     CapabilitySet, CommandAction, CommandRegistry, DispatchContext, InvocationSurface,
     ShellCapability,

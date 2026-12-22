@@ -6,6 +6,8 @@
 //! Only a definite answer clears its receipt. Keys, names, IDs and
 //! confirmations reach neither a log nor a notice.
 
+pub(in crate::app) mod panel;
+
 use std::sync::PoisonError;
 
 use harw_config::UiLanguage;
@@ -16,17 +18,13 @@ use harw_protocol::project_memory::{
 };
 use harw_protocol::session_wire::{NO_PROJECT_KEY, PageParams, ProjectsParams, ProjectsResult};
 use harw_protocol::{PortError, PortFuture, SessionPort};
-use ratatui::buffer::Buffer;
-use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
 
 use super::*;
-use crate::overlay_view::{OverlayOutcome, OverlayView};
 use crate::project_memory_view::{
-    self as memory_view, Answer, Loaded, NotDone, ProjectDialog, ProjectSource, Read, ReadFault,
-    Sent, SourceFuture, Step,
+    Answer, NotDone, ProjectDialog, ProjectSource, ReadFault, Sent, SourceFuture, Step,
 };
 use crate::status_line::MemoryMark;
+use panel::{Board, Job, Polled, Request};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(12);
 /// Projects or chats of one page.
@@ -277,78 +275,6 @@ impl ProjectSource for ProjectPort {
     }
 }
 
-/// One background task and its answer.
-struct Job<T> {
-    /// Set for a read, which may be dropped halfway.
-    stop: Option<AbortHandle>,
-    answer: oneshot::Receiver<T>,
-}
-
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        if let Some(stop) = &self.stop {
-            stop.abort();
-        }
-    }
-}
-
-enum Polled<T> {
-    Pending,
-    Done(T),
-    /// The work ended without an answer.
-    Lost,
-}
-
-impl<T: Send + 'static> Job<T> {
-    fn read(work: impl Future<Output = T> + Send + 'static) -> Self {
-        Self::spawn(true, work)
-    }
-
-    /// Work that runs to its end even when nobody waits for it any more.
-    fn change(work: impl Future<Output = T> + Send + 'static) -> Self {
-        Self::spawn(false, work)
-    }
-
-    fn spawn(stoppable: bool, work: impl Future<Output = T> + Send + 'static) -> Self {
-        let (done, answer) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let _ = done.send(work.await);
-        });
-        Self {
-            stop: stoppable.then(|| task.abort_handle()),
-            answer,
-        }
-    }
-
-    fn poll(&mut self) -> Polled<T> {
-        match self.answer.try_recv() {
-            Ok(value) => Polled::Done(value),
-            Err(oneshot::error::TryRecvError::Empty) => Polled::Pending,
-            Err(oneshot::error::TryRecvError::Closed) => Polled::Lost,
-        }
-    }
-}
-
-/// The dialog on the screen. The overlay holds a second reference to it.
-pub(super) struct Panel(RefCell<ProjectDialog>);
-
-impl std::fmt::Debug for Panel {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("ProjectMemory")
-    }
-}
-
-impl OverlayView for Rc<Panel> {
-    fn render(&self, area: Rect, buf: &mut Buffer, theme: style::Theme) {
-        self.0.borrow().render(area, buf, theme);
-    }
-
-    /// The loop takes the keys before any shared routing.
-    fn on_key(&mut self, _: KeyEvent) -> OverlayOutcome {
-        OverlayOutcome::Stay
-    }
-}
-
 /// What the host states about the selected chat.
 struct ChatMemory {
     key: Option<String>,
@@ -368,9 +294,7 @@ struct Chat {
 pub(super) struct Projects {
     /// `None` while the connection does not offer the feature.
     port: Option<Arc<ProjectPort>>,
-    panel: Option<Rc<Panel>>,
-    reading: Option<(Read, Job<Loaded>)>,
-    change: Option<Job<Sent>>,
+    board: Board,
     chat: Chat,
 }
 
@@ -381,8 +305,8 @@ impl Projects {
         self.port = port;
         if self.port.is_none() {
             self.chat = Chat::default();
-            if self.change.is_none() {
-                self.close(app);
+            if self.board.change.is_none() {
+                self.board.close(app);
             }
         }
     }
@@ -416,68 +340,17 @@ impl Projects {
     /// so that its end is still reported.
     pub(super) fn in_flight(self) -> Self {
         Self {
-            change: self.change,
+            board: Board {
+                change: self.board.change,
+                ..Board::default()
+            },
             ..Self::default()
         }
     }
 
-    /// Only the overlay holds a second reference to the dialog.
-    fn visible(&self) -> bool {
-        self.panel
-            .as_ref()
-            .is_some_and(|panel| Rc::strong_count(panel) > 1)
-    }
-
-    /// Closes the dialog. A change that was sent goes on.
-    fn close(&mut self, app: &mut ChatApp) {
-        if self.visible() {
-            app.session_ui.overlay = None;
-            app.viewport.full_redraw.set(true);
-        }
-        self.panel = None;
-        self.reading = None;
-    }
-
-    fn open(&mut self, app: &mut ChatApp, dialog: ProjectDialog, read: Option<Read>) {
-        self.close(app);
-        let panel = Rc::new(Panel(RefCell::new(dialog)));
-        app.open_overlay_view(Box::new(Rc::clone(&panel)));
-        app.viewport.full_redraw.set(true);
-        self.panel = Some(panel);
-        if let Some(read) = read {
-            self.read(read);
-        }
-    }
-
-    fn read(&mut self, read: Read) {
-        match self.port.clone() {
-            Some(port) => {
-                let job = Job::read(memory_view::read(port, read.clone()));
-                self.reading = Some((read, job));
-            }
-            None => {
-                self.reading = None;
-                if let Some(panel) = &self.panel {
-                    let failed = Loaded::failed(read, ReadFault::NoConnection);
-                    panel.0.borrow_mut().loaded(failed);
-                }
-            }
-        }
-    }
-
-    fn poll_reading(&mut self) -> bool {
-        let Some((read, job)) = &mut self.reading else {
-            return false;
-        };
-        let loaded = match job.poll() {
-            Polled::Pending => return false,
-            Polled::Done(loaded) => loaded,
-            Polled::Lost => Loaded::failed(read.clone(), ReadFault::Failed),
-        };
-        self.reading = None;
-        self.panel
-            .as_ref()
-            .is_some_and(|panel| panel.0.borrow_mut().loaded(loaded))
+    /// The connection as the source of the dialog.
+    fn source(&self) -> Option<Arc<dyn ProjectSource>> {
+        self.port.clone().map(|port| port as Arc<dyn ProjectSource>)
     }
 
     /// Reads the statement about the selected chat once per attachment and
@@ -500,7 +373,7 @@ impl Projects {
         if chat.outdated {
             chat.outdated = false;
             let session = target.session.id.clone();
-            chat.reading = Some(Job::read(async move { port.chat(session).await }));
+            chat.reading = Some(Job::read(None, async move { port.chat(session).await }));
         }
         if let Some(job) = &mut chat.reading {
             chat.memory = match job.poll() {
@@ -509,30 +382,6 @@ impl Projects {
                 Polled::Lost => None,
             };
             chat.reading = None;
-        }
-    }
-}
-
-/// `/project` as typed.
-#[derive(Debug, PartialEq, Eq)]
-enum Request<'a> {
-    List,
-    New(&'a str),
-    Memory,
-}
-
-impl<'a> Request<'a> {
-    /// `None` for a line that is none of these.
-    fn parse(argument: &'a str) -> Option<Self> {
-        let argument = argument.trim();
-        let (word, rest) = argument
-            .split_once(char::is_whitespace)
-            .map_or((argument, ""), |(word, rest)| (word, rest.trim()));
-        match (word, rest) {
-            ("", _) => Some(Self::List),
-            ("new", name) => Some(Self::New(name)),
-            ("memory", "") => Some(Self::Memory),
-            _ => None,
         }
     }
 }
@@ -565,7 +414,7 @@ impl View {
             Self::notice(app, wait);
             return;
         }
-        if self.projects.change.is_some() {
+        if self.projects.board.change.is_some() {
             let running = tr_for(
                 language,
                 "project_memory.still_running",
@@ -587,7 +436,11 @@ impl View {
                 (dialog, Some(read))
             }
         };
-        self.projects.open(app, dialog, read);
+        self.projects.board.open(app, dialog);
+        if let Some(read) = read {
+            let source = self.projects.source();
+            self.projects.board.read(source, read);
+        }
     }
 
     /// Takes every key, paste and mouse event while the dialog is visible.
@@ -599,42 +452,32 @@ impl View {
         input_time: Option<Instant>,
         driver: &Driver,
     ) -> Option<bool> {
-        if !self.projects.visible() || matches!(event, TuiEvent::Resize(..) | TuiEvent::Draw) {
+        if !self.projects.board.visible() || matches!(event, TuiEvent::Resize(..) | TuiEvent::Draw)
+        {
             return None;
         }
         let Some(at) = input_time.filter(|_| self.accepts_input(input_time)) else {
             return Some(false);
         };
-        let step = self
-            .projects
-            .panel
-            .as_ref()?
-            .0
-            .borrow_mut()
-            .input(event, at);
-        match step {
+        match self.projects.board.input(event, at)? {
             Step::Ignored => return Some(false),
             Step::Redraw => {}
             Step::Close => {
                 app.session_ui.pending_quit = None;
-                self.projects.close(app);
+                self.projects.board.close(app);
             }
-            Step::Read(read) => self.projects.read(read),
-            Step::Send(change) => match self.projects.port.clone() {
-                Some(port) => {
-                    self.projects.change = Some(Job::change(memory_view::send(port, change)));
-                }
-                None => {
-                    let sent = Sent::not_done(change, NotDone::NoConnection);
-                    if let Some(panel) = &self.projects.panel {
-                        panel.0.borrow_mut().sent(sent);
-                    }
-                }
-            },
+            Step::Read(read) => {
+                let source = self.projects.source();
+                self.projects.board.read(source, read);
+            }
+            Step::Send(change) => {
+                let source = self.projects.source();
+                self.projects.board.send(source, change);
+            }
             Step::OpenChat { key, session } => {
                 // An action that was not queued leaves the dialog open.
                 if self.send(app, driver, first_chat(key, session)) {
-                    self.projects.close(app);
+                    self.projects.board.close(app);
                 }
             }
         }
@@ -644,12 +487,12 @@ impl View {
     pub(super) fn projects_tick(&mut self, app: &mut ChatApp) -> bool {
         // An approval or another attachment took the place of the dialog. Its
         // drafts were not sent, so nothing has to be said.
-        if self.projects.panel.is_some() && !self.projects.visible() {
-            self.projects.close(app);
+        if self.projects.board.panel.is_some() && !self.projects.board.visible() {
+            self.projects.board.close(app);
         }
-        let mut redraw = self.projects.poll_reading();
+        let mut redraw = self.projects.board.poll_reading();
         redraw |= self.poll_project_change(app);
-        if let Some(panel) = &self.projects.panel {
+        if let Some(panel) = &self.projects.board.panel {
             redraw |= panel.0.borrow_mut().tick(jiff::Timestamp::now());
         }
         let before = self.projects.title(app.language);
@@ -664,36 +507,26 @@ impl View {
     /// Reports the end of a change once: in the dialog that waits for it, or
     /// as a notice.
     fn poll_project_change(&mut self, app: &mut ChatApp) -> bool {
-        let sent = match self.projects.change.as_mut().map(Job::poll) {
-            None | Some(Polled::Pending) => return false,
-            Some(Polled::Done(sent)) => Some(sent),
-            Some(Polled::Lost) => None,
+        let Some(ended) = self.projects.board.poll_change() else {
+            return false;
         };
-        self.projects.change = None;
-        if sent.as_ref().is_none_or(Sent::may_have_changed) {
+        if ended.as_ref().is_none_or(Sent::may_have_changed) {
             self.projects.chat.outdated = true;
         }
-        match (&self.projects.panel, sent) {
-            (Some(panel), Some(sent)) => panel.0.borrow_mut().sent(sent),
-            (Some(panel), None) => panel.0.borrow_mut().lost(),
-            (None, Some(sent)) => Self::notice(app, &sent.notice(app.language)),
-            (None, None) => Self::notice(app, &memory_view::lost_notice(app.language)),
+        if let Some(notice) = self.projects.board.finish(ended, app.language, false) {
+            Self::notice(app, &notice);
         }
         true
     }
 
     /// The dialog was on the last frame, or it has to be read again.
     pub(super) fn projects_drawn(&self) {
-        if let Some(panel) = &self.projects.panel {
-            panel.0.borrow().did_draw(self.projects.visible());
-        }
+        self.projects.board.did_draw();
     }
 
     /// The size changed, so the dialog counts as unread.
     pub(super) fn projects_resized(&self) {
-        if let Some(panel) = &self.projects.panel {
-            panel.0.borrow().resized();
-        }
+        self.projects.board.resized();
     }
 }
 

@@ -211,6 +211,14 @@ pub(crate) fn local_command_specs() -> Vec<CommandSpec> {
             ),
             "/assistant [close]",
         ))
+        .chain(local_spec(
+            "project",
+            CommandDomain::Misc,
+            PermissionTier::Operator,
+            BusyAvailability::DeferredUntilTurnEnd,
+            tr("project_memory.local_summary", "Projects and their memory"),
+            "/project [new [name]|memory]",
+        ))
         .collect()
 }
 
@@ -237,6 +245,7 @@ mod tests {
         "image",
         // Nur in dieser TUI, nicht in `command_meta::LOCAL_COMMANDS`:
         "assistant",
+        "project",
     ];
 
     /// Befehle, deren Operation fehlen darf. `matrix` behält nur seine
