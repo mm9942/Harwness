@@ -73,7 +73,7 @@
     <string name="uia_defense_duty_diagnose">Look for the cause</string>
     <string name="uia_defense_duty_diagnose_detail">Examines a finding more closely.</string>
     <string name="uia_defense_duty_chat_evidence">Discuss evidence in the chat</string>
-    <string name="uia_defense_duty_chat_evidence_detail">May mention released evidence in the conversation.</string>
+    <string name="uia_defense_duty_chat_evidence_detail">May mention released evidence in the conversation. If the chosen model is also the chat model, it receives ids, times, sensor, service, container and port of the findings.</string>
     <string name="uia_defense_duty_custody">Keep the evidence record</string>
     <string name="uia_defense_duty_custody_detail">Records who has seen which evidence.</string>
     <string name="uia_defense_observe_only">Observe only</string>

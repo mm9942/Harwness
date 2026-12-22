@@ -596,14 +596,22 @@ impl PersonalUiaCatalog {
         name: &Path,
         max: usize,
     ) -> Result<Option<T>, HostError> {
-        let fd = self.directory.as_fd();
-        let file = match open_beneath(fd, name, OpenMode::read_only()) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let open = || match open_beneath(self.directory.as_fd(), name, OpenMode::read_only()) {
+            Ok(file) => file.metadata().map(|meta| Some((file, meta.nlink()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let mut opened = open()?;
+        // Some readers hold no lock. A file replaced right after it was opened
+        // has no link left, and one more try finds its successor.
+        if matches!(opened, Some((_, 0))) {
+            opened = open()?;
+        }
+        let Some((file, links)) = opened else {
+            return Ok(None);
         };
         ensure_private_regular(&file)?;
-        if file.metadata()?.nlink() != 1 {
+        if links != 1 {
             return Err(HostError::Storage(
                 "personal UIA record has multiple links".into(),
             ));

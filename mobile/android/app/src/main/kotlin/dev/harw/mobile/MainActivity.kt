@@ -532,7 +532,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     onBack = { window.closeRemoteTerminal(terminalPresentation) },
                                 )
                             } else if (commands == null) {
-                                CompositionLocalProvider(LocalDeviceMemoryProtection provides ::preparePrivateWindow) {
+                                CompositionLocalProvider(
+                                    LocalDeviceMemoryProtection provides ::preparePrivateWindow,
+                                    LocalAssistantSetupQuestion provides window.setupQuestion,
+                                ) {
                                     Workspace()
                                 }
                                 DodDestinationOverlay()
@@ -800,6 +803,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         var startVisit by rememberSaveable { mutableStateOf(AssistantStartVisit.None) }
         // True while the user is choosing the assistant for the start.
         var assistantSetup by rememberSaveable { mutableStateOf(false) }
+        // True while a page is open that System setup led to. Back then returns there.
+        var fromSystemSetup by rememberSaveable { mutableStateOf(false) }
         fun openSettings(route: SettingsRoute?) {
             if (route != SettingsRoute.PersonalUia) {
                 cancelLocalUiaOpen()
@@ -808,6 +813,11 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (route != SettingsRoute.Connection && route != SettingsRoute.AssistantCloud &&
                 route != SettingsRoute.AssistantLocal && route != SettingsRoute.Uias
             ) assistantSetup = false
+            if (route == null || route == SettingsRoute.Hub || route == SettingsRoute.SystemSetup ||
+                route == SettingsRoute.PersonalUia
+            ) fromSystemSetup = false
+            // An unused question must not reach a chat that is opened later.
+            window.setupQuestion.clear()
             window.assistantStart = null
             settingsRouteName = route?.name
         }
@@ -1255,6 +1265,15 @@ internal open class MainActivity : HarwLocaleActivity() {
             firstRunDone = true
             markFirstRunDone(this@MainActivity)
         }
+        // Only a shown first start is returned to. The local host can come online meanwhile and open Home.
+        var firstRunShown by rememberSaveable { mutableStateOf(false) }
+        fun firstRunOpen() = firstRunShown && !firstRunDone && cloud.state.value.profile == null
+        fun leaveSystemSetup() = openSettings(if (firstRunOpen()) null else SettingsRoute.Hub)
+        fun leaveSetupTarget() = openSettings(when {
+            fromSystemSetup -> SettingsRoute.SystemSetup
+            firstRunOpen() -> null
+            else -> SettingsRoute.Hub
+        })
         // A late connection result must not close the newly opened page.
         fun openPersonalUiaPage(from: PersonalUiaEntryPoint) {
             connectingFromSetup = false
@@ -1270,8 +1289,13 @@ internal open class MainActivity : HarwLocaleActivity() {
             startVisit = visit
             openSettings(SettingsRoute.PersonalUia)
         }
+        fun setUpWithAssistant(local: Boolean) {
+            openAssistant(local)
+            // Opening a page drops the previous question, so the new one comes last.
+            window.setupQuestion.offer(getString(R.string.system_setup_question), local)
+        }
         fun leaveAssistantSettings(local: Boolean) {
-            if (assistantSetup) openAssistant(local) else openSettings(SettingsRoute.Hub)
+            if (assistantSetup) openAssistant(local) else leaveSetupTarget()
         }
         val start = window.assistantStart
         val landingSource = cloudState.assistantLandingSource()
@@ -1394,6 +1418,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         // Ohne Cloud-Profil beginnt die Ansicht bei Lokal; die Zuordnung einer geoeffneten Session folgt ihrem Besitzer.
         LaunchedEffect(cloudState.setupPending, cloudState.profile == null) {
             if (!cloudState.setupPending && cloudState.profile == null && !viewChosen) viewLocal = true
+            // A paired phone never sees the first start again, even after its profile is removed.
+            if (!cloudState.setupPending && cloudState.profile != null && !firstRunDone) finishFirstRun()
         }
         LaunchedEffect(alertTarget) {
             if (alertTarget != null && alert == null) {
@@ -1453,6 +1479,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                 BackStep.CloseSettings -> when {
                     assistantSetup && settingsRoute == SettingsRoute.AssistantLocal -> leaveAssistantSettings(local = true)
                     assistantSetup && settingsRoute == SettingsRoute.AssistantCloud -> leaveAssistantSettings(local = false)
+                    settingsRoute == SettingsRoute.SystemSetup -> leaveSystemSetup()
+                    settingsRoute != null && settingsParent(settingsRoute) == SettingsRoute.Hub -> leaveSetupTarget()
                     else -> openSettings(settingsRoute?.let(::settingsParent))
                 }
                 BackStep.CloseSession -> window.select(null)
@@ -1686,7 +1714,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
             settingsRoute == SettingsRoute.PinBiometrics -> {
                 PinBiometricsSettings(app, this, devProfile,
-                    onBack = { openSettings(SettingsRoute.Hub) },
+                    onBack = ::leaveSetupTarget,
                     onSetupVault = {
                         devProfile?.let { profile ->
                             preparePrivateWindow()
@@ -1721,7 +1749,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     cloudConnection = manageConnection,
                     cloudSessionId = if (manageConnection === connection) sessionId else null,
                     providerStore = providerStore,
-                    onBack = { openSettings(SettingsRoute.Hub) },
+                    onBack = ::leaveSetupTarget,
                     onOpenConnection = { openSettings(SettingsRoute.Connection) },
                     onOpenLocalModels = { openSettings(SettingsRoute.LocalModels) },
                 )
@@ -1771,7 +1799,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
             settingsRoute == SettingsRoute.LocalModels -> {
                 val modelManager = remember { ModelManager(ModelStore(applicationContext)) }
-                ModelsScreen(modelManager, onBack = { openSettings(SettingsRoute.Hub) })
+                ModelsScreen(modelManager, onBack = ::leaveSetupTarget)
             }
             settingsRoute == SettingsRoute.Files -> {
                 FilesScreen(onBack = { openSettings(SettingsRoute.Hub) })
@@ -1789,6 +1817,20 @@ internal open class MainActivity : HarwLocaleActivity() {
                     sessionId = null,
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onOpenModels = { openSettings(SettingsRoute.Models) },
+                )
+            }
+            settingsRoute == SettingsRoute.SystemSetup -> {
+                SystemSetupScreen(
+                    cloudState = cloudState,
+                    cloudVerified = personalUiaSource(cloudState)?.let { source ->
+                        personalSelections.entries.any { it.nameFor(source) != null }
+                    } == true,
+                    onBack = ::leaveSystemSetup,
+                    onOpen = {
+                        openSettings(it)
+                        fromSystemSetup = true
+                    },
+                    onSetUpWithAssistant = ::setUpWithAssistant,
                 )
             }
             newChatSourceCurrent && window.newChat != null && settingsRoute != SettingsRoute.Connection -> {
@@ -1859,12 +1901,34 @@ internal open class MainActivity : HarwLocaleActivity() {
                     },
                 )
             }
-            showSetup && settingsRoute == null && cloudState.profile == null && !firstRunDone -> {
-                FirstRunScreen(
-                    onConnect = { finishFirstRun(); openSettings(SettingsRoute.Connection) },
-                    onAssistant = { finishFirstRun(); assistantSetup = true; openSettings(SettingsRoute.Connection) },
-                    onProviders = { finishFirstRun(); openSettings(SettingsRoute.Providers) },
-                    onLocalModels = { finishFirstRun(); openSettings(SettingsRoute.LocalModels) },
+            // A shown first start stays until it is finished, also when the local host comes online meanwhile.
+            (showSetup || (firstRunShown && sessionId == null && projectKey == null)) &&
+                settingsRoute == null && cloudState.profile == null && !firstRunDone -> {
+                val setup = rememberDeviceSetup()
+                val ready = setup.requiredReady
+                LaunchedEffect(setup, cloudState.setupPending) {
+                    if (cloudState.setupPending || setup == DeviceSetupReading.Loading) return@LaunchedEffect
+                    if (ready) {
+                        // An existing user goes on to Home. In the middle of the first start its last page stays.
+                        markFirstRunDone(this@MainActivity)
+                        if (!firstRunShown) firstRunDone = true
+                    } else {
+                        firstRunShown = true
+                    }
+                }
+                if (cloudState.setupPending || (!firstRunShown && (ready || setup == DeviceSetupReading.Loading))) {
+                    Surface(Modifier.fillMaxSize()) {}
+                } else FirstRunScreen(
+                    ready = ready,
+                    onContinue = { openSettings(SettingsRoute.SystemSetup) },
+                    onSetUpWithAssistant = if (BuildConfig.LOCAL_UIA && ready) ({
+                        finishFirstRun()
+                        setUpWithAssistant(true)
+                    }) else null,
+                    onConnect = { openSettings(SettingsRoute.Connection) },
+                    onAssistant = { assistantSetup = true; openSettings(SettingsRoute.Connection) },
+                    onProviders = { openSettings(SettingsRoute.Providers) },
+                    onLocalModels = { openSettings(SettingsRoute.LocalModels) },
                     onSkip = { finishFirstRun() },
                 )
             }
@@ -1885,8 +1949,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     wakeControls = { DodWakeControls(cloud) },
                     notificationDenied = notificationDenied,
                     canGoBack = settingsRoute == SettingsRoute.Connection &&
-                        (localOnlyHome || localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
-                    onBack = { openSettings(SettingsRoute.Hub) },
+                        (localOnlyHome || localState.online || cloudState.online || cloudState.sessions.isNotEmpty() ||
+                            sessionId != null || fromSystemSetup || firstRunOpen()),
+                    onBack = ::leaveSetupTarget,
                     onImport = {
                         profilePicker.launch(serverProfileImportMimeTypes())
                     },
@@ -2355,6 +2420,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val jobImport = PersonalUiaJobPicker()
     val personalDocument = PersonalDocumentPicker()
     val localUiaOpening = LocalUiaOpening()
+    val setupQuestion = AssistantSetupQuestion()
     /** The normal start that has not been decided yet. Never saved: a restored window does not land. */
     var assistantStart by mutableStateOf<AssistantStartIntent?>(null)
     /** An accepted link has set its target. Workspace then closes the page that would cover it. */

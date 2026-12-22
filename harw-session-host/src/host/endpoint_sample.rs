@@ -13,7 +13,7 @@ use harw_protocol::{
     },
     session_wire::JobsListParams,
 };
-use harw_types::{AuthStrength, IngressSurface, PrincipalKind, SessionId, TrustZone};
+use harw_types::{AuthStrength, IngressSurface, PrincipalKind, SessionId, TrustZone, TurnId};
 
 use super::SessionHost;
 use crate::{membership::VerifiedUserMembership, record::CreatorExecutionBinding};
@@ -33,6 +33,8 @@ pub struct EndpointSessionSample {
     /// Workers and jobs stay unknown here, see
     /// [`SessionHost::endpoint_session_work`].
     pub detail: SessionInspect,
+    /// The active turn. Only the keyed alias of a capture may leave this process.
+    pub turn: Option<TurnId>,
 }
 
 /// Read for this very answer.
@@ -170,6 +172,7 @@ impl SessionHost {
                 milestones,
                 milestone_position,
                 detail: state.endpoint_detail(attached, Instant::now()),
+                turn: state.ring.active_turn().cloned(),
             }
         })
     }

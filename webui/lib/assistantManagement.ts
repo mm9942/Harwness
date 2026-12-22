@@ -83,8 +83,12 @@ type Goal = Item & { revision: string; statement: string; status: keyof typeof g
 type Task = Item & { objective: string; status: keyof typeof taskStates };
 type Plan = { id: string; revision: string; statement: string; total: number; completed: number };
 export type Memory = Lease & { status: "memory"; partial: boolean; can_select: boolean; access: Access; sources: Source[]; revision: string };
-export type Facts = Lease & { status: "facts"; partial: boolean; access: Access; rows: Fact[]; more: string | null };
-export type OpenFact = Lease & { status: "fact"; access: Access; row: Fact; text: string };
+// `recall_ms` comes from the bridge: how long the approved entries of this
+// page can wait for a message. An older bridge omits it. `recall_until` is
+// the same moment on the clock of this page and never comes from the bridge.
+type Recall = { recall_ms?: number; recall_until?: number };
+export type Facts = Lease & Recall & { status: "facts"; partial: boolean; access: Access; rows: Fact[]; more: string | null };
+export type OpenFact = Lease & Recall & { status: "fact"; access: Access; row: Fact; text: string };
 export type Planning = Lease & { status: "planning"; goal: Goal | null; plan: Plan | null;
   tasks: Task[]; more: string | null; offset: number };
 export type Learning = Lease & { status: "learning"; rows: Proposal[]; revision: string };
@@ -106,6 +110,42 @@ function revision(value: unknown, zero = false) {
 export function memoryKey(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,59}$/.test(value);
 }
+
+/** One entry for the next message. Only its handle is sent. The bridge reads
+ * the entry again and refuses every difference. */
+export type RecallFact = Pick<Fact, "handle" | "space" | "fact" | "revision" | "updated" | "read_revision" | "inference_revision">
+  & { until: number };
+/** Whether both show the same version. A deleted and newly created entry can
+ * have the same revision, so the times and grants count too. */
+export function sameRecallFact(a: Omit<RecallFact, "handle" | "until">, b: Omit<RecallFact, "handle" | "until">) {
+  return a.space === b.space && a.fact === b.fact && a.revision === b.revision && a.updated === b.updated
+    && a.read_revision === b.read_revision && a.inference_revision === b.inference_revision;
+}
+export const maxRecallFacts = 8;
+const recallDirective = "/recall-spaces ";
+
+/** Bytes that the bridge puts in front of a message with these entries. */
+export function recallPrefixBytes(facts: readonly { space: string; fact: string }[]) {
+  if (!facts.length) return 0;
+  return facts.reduce((sum, row) => sum + row.space.length + 1 + row.fact.length, recallDirective.length)
+    + facts.length;
+}
+/** Splits a stored message of the owner into its entries and its text, with
+ * the grammar of the host. For display only. */
+export function recallPrefix(message: string): { facts: { space: string; fact: string }[]; text: string } | undefined {
+  const match = /^\/recall-spaces(?:\+persona)?\s+(\S+)\s([\s\S]*)$/u.exec(message);
+  const [, selector, text] = match ?? [];
+  if (!selector || !text?.trim()) return undefined;
+  const names = selector.split(",");
+  if (names.length > maxRecallFacts) return undefined;
+  const facts: { space: string; fact: string }[] = [];
+  for (const name of names) {
+    const [space, fact, ...rest] = name.split(":");
+    if (rest.length || !memoryKey(space) || !memoryKey(fact)) return undefined;
+    if (!facts.some(row => row.space === space && row.fact === fact)) facts.push({ space, fact });
+  }
+  return { facts, text };
+}
 export function safeText(value: unknown, max: number, multiline = false): value is string {
   return typeof value === "string" && !!value.trim() && new TextEncoder().encode(value).length <= max
     && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u206f]/u.test(value)
@@ -119,6 +159,10 @@ function flags(...args: unknown[]) {
 }
 function lease(value: number) {
   return Number.isInteger(value) && value > 0 && value <= 90_000;
+}
+function recall(page: Recall) {
+  return page.recall_until === undefined && (page.recall_ms === undefined
+    || Number.isInteger(page.recall_ms) && page.recall_ms > 0 && page.recall_ms <= 86_400_000);
 }
 function access(value: Access) {
   return !!value && flags(value.view, value.save, value.select, value.forget, value.revoke)
@@ -335,14 +379,14 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
         || new Set(view.sources.map(source => source.space)).size !== view.sources.length) throw Error();
       break;
     case "facts":
-      if (!(command.op === "search" || command.op === "more") || !flags(view.partial) || !bounded(view.rows, 16)
+      if (!(command.op === "search" || command.op === "more") || !flags(view.partial) || !bounded(view.rows, 16) || !recall(view)
         || view.rows.some(row => !fact(row) || "text" in row || row.can_save && !view.access.save || row.project && !view.access.view)
         || (view.more && view.rows.length !== 16)
         || new Set(view.rows.map(row => row.space + "/" + row.fact)).size !== view.rows.length) throw Error();
       break;
     case "fact": {
       if (command.op !== "fact" || previous?.status !== "facts" || !view.access.view
-        || !fact(view.row) || !safeText(view.text, 3072, true)) throw Error();
+        || !fact(view.row) || !safeText(view.text, 3072, true) || !recall(view)) throw Error();
       const prior = previous.rows.find(row => row.handle === command.handle);
       if (!prior || prior.fact !== view.row.fact || prior.space !== view.row.space || prior.revision !== view.row.revision
         || prior.project !== view.row.project || prior.updated !== view.row.updated || prior.can_save !== view.row.can_save
@@ -393,6 +437,9 @@ export function readManagement(data: unknown, command: ManagementCommand, previo
       break;
     }
     default: throw Error();
+  }
+  if ((view.status === "facts" || view.status === "fact") && view.recall_ms !== undefined) {
+    return { ...view, recall_until: performance.now() + view.recall_ms };
   }
   return view;
 }

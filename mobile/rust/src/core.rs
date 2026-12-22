@@ -48,6 +48,7 @@ pub(crate) mod chat_files;
 pub(crate) mod cloud_assistant;
 pub(crate) mod cloud_files;
 pub(crate) mod cloud_library;
+pub(crate) mod device_access;
 pub(crate) mod dod_link;
 #[cfg(all(unix, feature = "onion", feature = "android-vpn"))]
 pub(crate) mod dod_overview;
@@ -177,6 +178,8 @@ struct Shared {
     notifier: Notifier,
     /// Platform shell and file access for the on-device agent's device tools.
     device: Mutex<DeviceHandles>,
+    /// Decisions about device requests whose answer is still open or was lost.
+    device_decisions: device_access::Decisions,
     /// Upload progress by client message ID, only while its images upload.
     image_uploads: Mutex<HashMap<String, prompt_images::PromptImageProgress>>,
     session_board_active: std::sync::OnceLock<Arc<Semaphore>>,
@@ -2638,6 +2641,9 @@ fn session_options(label: &str) -> ConnectOptions {
     options
         .features
         .push(features::CLOUD_ASSISTANT_CANCEL_V1.to_owned());
+    options
+        .features
+        .push(harw_protocol::device_access::FEATURE.to_owned());
     options
 }
 

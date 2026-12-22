@@ -76,6 +76,7 @@ enum GrantCapability {
     #[default]
     Terminal,
     OperatorCommand,
+    OperatorExpression,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -248,6 +249,11 @@ impl TerminalGrantTable {
 
     pub(crate) fn from_command_file(path: PathBuf, scope: ExecutionScope) -> io::Result<Self> {
         Self::from_capability_file(path, GrantCapability::OperatorCommand, scope)
+    }
+
+    /// Grants for shell expressions. An argv command grant file never loads here.
+    pub(crate) fn from_expression_file(path: PathBuf, scope: ExecutionScope) -> io::Result<Self> {
+        Self::from_capability_file(path, GrantCapability::OperatorExpression, scope)
     }
 
     fn from_capability_file(

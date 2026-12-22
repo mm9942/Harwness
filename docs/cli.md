@@ -17,7 +17,7 @@ Working
   exec PROMPT…                                  One-shot request, no UI
   analyze [CRATE] [--workspace] [--order bottom-up|top-down]
           [--dry-run] [--max-parallel N]        Workspace dependency analysis
-  session list [--all | --device ALIAS] | show ID | resume ID    Saved sessions
+  session list [--all | --host ALIAS] | show ID | resume ID    Saved sessions
 
 Configuration
   config                                        Interactive menu (alias: settings)
@@ -488,6 +488,14 @@ Team contributions are not covered yet. Work larger than a limit does not start.
 `status` shows today's use, `held` reservations and `waiting` jobs.
 `uncertain: true` marks a reservation whose process is gone. It stays charged
 until the job record settles it. Damaged budget state blocks new background work.
+
+### Compare the answers of several assistants
+
+`harw uia team --device D compare show|assign|critique` gives one task to several
+assistants and shows their answers side by side. Every recipient needs its own
+grant. The budgets of all recipients together must fit the team limit. A
+critique of the answers starts only after `grant` and `publish` and a separate
+request.
 
 ### Share a plan between personal assistants
 

@@ -2,10 +2,13 @@
 //! explicit, bounded directives. Work evaluation uses a separate owner action.
 mod access;
 pub(crate) use access::review_access;
+mod catalog;
 mod conversation;
 pub(crate) use conversation::{may_remember, require_remembered};
+mod episodes;
 mod event;
 mod ingest;
+mod lessons;
 mod model;
 pub(crate) mod remote;
 mod state;
@@ -246,6 +249,11 @@ enum Action {
         memory: ConversationMemory,
         #[arg(long)]
         confirm: Option<String>,
+    },
+    /// Show, add, accept or remove short notes about the assistant and its owner.
+    Note {
+        #[command(subcommand)]
+        action: catalog::NoteAction,
     },
 }
 
@@ -490,10 +498,11 @@ impl Context<'_> {
             language: language(self.home),
         };
         let changed = match remember {
-            Some(remember) => conversation.changes(&self.state, remember)?,
+            Some(remember) => conversation.changes(&self.state, remember)? || next != self.state,
             None => next != self.state,
         };
-        let discards = self.state.pending.len() - next.pending.len();
+        let discards = self.state.pending.len() - next.pending.len() + self.state.proposals()
+            - next.proposals();
         let mut apply = || -> Result<Value, HostError> {
             let state = match confirmation.as_deref() {
                 Some(used) if used != token.to_string() => return Err(HostError::Revoked),
@@ -583,11 +592,14 @@ pub(crate) fn run(
     args: &LearningArgs,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Value, String> {
-    let source = if let Action::Observe { source, .. } = &args.action {
-        Some(crate::personal_uia_cycle::read_source(source)?)
-    } else {
-        None
+    let source = match &args.action {
+        Action::Observe { source, .. } => Some(source),
+        Action::Note { action } => action.source(),
+        _ => None,
     };
+    let source = source
+        .map(|path| crate::personal_uia_cycle::read_source(path))
+        .transpose()?;
     let mut job = None;
     let report = target.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
         let (snapshot, state) = store::load_learning(directory, record)?;
@@ -615,6 +627,7 @@ pub(crate) fn run(
             Action::Evaluate { slot, trigger, work, outcome, model, reject, confirm } => ctx.observe(
                 event::Input::Work { slot:*slot, trigger, work, outcome:*outcome }, *reject, *model, confirm.as_deref(), &mut job),
             Action::Review { event, reject, confirm } => ctx.review_queued(*event, *reject, confirm.as_deref()),
+            Action::Note { action } => ctx.note(action, source.as_ref()),
             other => ctx.edit_policy(other),
         }
     }).map_err(|error| error.to_string())?;

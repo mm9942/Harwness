@@ -1,8 +1,9 @@
 //! Device authority for remote scheduling is separate from sharing notes.
 //! Replacing the underlying share revokes controls and the schedules it
 //! authorized. The base grant only covers one-shot reminders. Recurring
-//! reminders and unattended research each need their own enrollment on top of
-//! it. Both are off by default and neither implies the other.
+//! reminders, unattended research and read-only watches each need their own
+//! enrollment on top of it. All three are off by default and none implies
+//! another.
 use harw_ops::workbench::agenda::{Action, Binding, Entry, Status};
 use harw_session_host::HostError;
 use harw_types::WorkId;
@@ -29,6 +30,8 @@ enum Enrollment {
     AutomationReminders,
     /// Unbeaufsichtigte Abrufe genau geprüfter öffentlicher HTTPS-Seiten.
     AutomationResearch,
+    /// Lesende Beobachtungen von Sitzungen, Projekten, Aufträgen und Zielen anlegen und entfernen.
+    Watches,
 }
 
 impl Enrollment {
@@ -36,11 +39,12 @@ impl Enrollment {
         match self {
             Self::AutomationReminders => grant.automation_reminders,
             Self::AutomationResearch => grant.automation_research,
+            Self::Watches => grant.watches,
         }
     }
 
     /// Schedules that end with this right. One-shot reminders stay under the
-    /// base grant.
+    /// base grant, and a watch is no schedule.
     fn ends(self, row: &Entry) -> bool {
         match (self, &row.plan.action) {
             (Self::AutomationReminders, Action::Reminder) => row.plan.recurrence.is_some(),
@@ -78,6 +82,8 @@ pub(super) struct Grant {
     pub(super) automation_reminders: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) automation_research: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) watches: bool,
 }
 
 impl Drop for Grant {
@@ -135,11 +141,19 @@ pub(super) fn withdraw(
             }
         }
     }
+    end_watches(&mut session.state, binding);
     session
         .state
         .scheduling
         .retain(|row| &row.binding != binding);
     Ok(())
+}
+
+/// Ends what this device created remotely. Watches of the local command stay.
+fn end_watches(state: &mut State, binding: &Binding) {
+    state
+        .watches
+        .retain(|watch| !watch.granted || &watch.binding != binding);
 }
 
 pub(super) fn manage(
@@ -199,6 +213,7 @@ pub(super) fn manage(
             "state":"preview","device":binding.device,"access":next,
             "confirmation":token,"expires_at":owner.grant.expires_at,
             "revokes_previous_pending_reminders":prior.is_some(),
+            "ends_watches_created_through_this_device":prior.is_some_and(|grant| grant.watches),
             "allowed":if next==Access::On {
                 vec!["plain_owner_note_one_shot_to_same_device","snooze_reminder_later","pause","cancel"]
             } else {Vec::<&str>::new()},
@@ -219,6 +234,7 @@ pub(super) fn manage(
             key,
             automation_reminders: false,
             automation_research: false,
+            watches: false,
         });
         key.zeroize();
     }
@@ -258,7 +274,8 @@ fn enroll(
     let answer = |state: &str, grant: &Grant| {
         json!({
             "state":state,"automation_reminders":grant.automation_reminders,
-            "automation_research":grant.automation_research,"sharing_revision":grant.revision,
+            "automation_research":grant.automation_research,"watches":grant.watches,
+            "sharing_revision":grant.revision,
             "expires_at":owner.grant.expires_at,
         })
     };
@@ -284,6 +301,18 @@ fn enroll(
             .cloned()
             .collect::<Vec<_>>()
     };
+    let ended_watches = session
+        .state
+        .watches
+        .iter()
+        .filter(|watch| {
+            enrollment == Enrollment::Watches
+                && next == Access::Off
+                && watch.granted
+                && &watch.binding == binding
+        })
+        .map(|watch| watch.id.clone())
+        .collect::<Vec<_>>();
     let revision = NonZeroU64::new(session.next_revision()?).ok_or(HostError::Revoked)?;
     let token = digest(&(
         "harw.personal-uia.scheduling.enrollment/v1",
@@ -308,23 +337,30 @@ fn enroll(
                 "unattended_get_of_the_exact_reviewed_https_page",
                 "edit_or_resume_research",
             ],
+            (Access::On, Enrollment::Watches) => {
+                vec!["create_and_remove_read_only_watches_reported_to_the_own_inbox"]
+            }
         };
         let off_revokes = match enrollment {
             Enrollment::AutomationReminders => {
                 "recurring_reminders_approved_through_this_device_grant"
             }
             Enrollment::AutomationResearch => "research_approved_through_this_device_grant",
+            Enrollment::Watches => "watches_created_through_this_device_grant",
         };
         return Ok(json!({
             "state":"preview","device":binding.device,"enrollment":enrollment,"access":next,
             "confirmation":token,"expires_at":owner.grant.expires_at,
             "allowed":allowed,
             "independent_of":match enrollment {
-                Enrollment::AutomationReminders => Enrollment::AutomationResearch,
-                Enrollment::AutomationResearch => Enrollment::AutomationReminders,
+                Enrollment::AutomationReminders => json!(Enrollment::AutomationResearch),
+                Enrollment::AutomationResearch => json!(Enrollment::AutomationReminders),
+                Enrollment::Watches => {
+                    json!([Enrollment::AutomationReminders, Enrollment::AutomationResearch])
+                }
             },
             "switching_off_revokes":off_revokes,
-            "revokes_now":ended,
+            "revokes_now":ended.iter().chain(&ended_watches).collect::<Vec<_>>(),
             "each_change_requires_device_review":true,
             "model_access":false,"allow_other_recipients":false,
         }));
@@ -338,6 +374,9 @@ fn enroll(
         if row.status.active() || row.wake().is_some() || row.reservation.is_some() {
             scheduler::invalidate(owner, row, Status::Revoked)?;
         }
+    }
+    if !ended_watches.is_empty() {
+        end_watches(&mut session.state, binding);
     }
     let grant = session
         .state
@@ -354,6 +393,7 @@ fn enroll(
     match enrollment {
         Enrollment::AutomationReminders => grant.automation_reminders = next == Access::On,
         Enrollment::AutomationResearch => grant.automation_research = next == Access::On,
+        Enrollment::Watches => grant.watches = next == Access::On,
     }
     let applied = answer("applied", grant);
     session.save_guarded(owner.grant.expires_at, None, || {
@@ -364,7 +404,7 @@ fn enroll(
 
 #[cfg(test)]
 mod tests {
-    use super::super::store::Sharing;
+    use super::super::{store::Sharing, watches::sample};
     use super::*;
     use harw_knowledge::workbench::assistant::{
         AssistantScope, Author, NoteChange, NoteContent, Notebook,
@@ -394,6 +434,7 @@ mod tests {
             key: [7; 32],
             automation_reminders: false,
             automation_research: false,
+            watches: false,
         })
     }
 
@@ -401,13 +442,18 @@ mod tests {
     fn a_grant_without_enrollments_keeps_its_stored_bytes() -> TestResult {
         let stored = serde_json::to_string(&grant()?)?;
         assert!(!stored.contains("automation"));
+        assert!(!stored.contains("watches"));
         let loaded: Grant = serde_json::from_str(&stored)?;
-        assert!(!loaded.automation_reminders && !loaded.automation_research);
+        assert!(!loaded.automation_reminders && !loaded.automation_research && !loaded.watches);
         assert_eq!(serde_json::to_string(&loaded)?, stored);
         let mut enrolled = grant()?;
         enrolled.automation_research = true;
         let loaded: Grant = serde_json::from_str(&serde_json::to_string(&enrolled)?)?;
-        assert!(!loaded.automation_reminders && loaded.automation_research);
+        assert!(!loaded.automation_reminders && loaded.automation_research && !loaded.watches);
+        let mut watching = grant()?;
+        watching.watches = true;
+        let loaded: Grant = serde_json::from_str(&serde_json::to_string(&watching)?)?;
+        assert!(!loaded.automation_reminders && !loaded.automation_research && loaded.watches);
         Ok(())
     }
 
@@ -474,15 +520,44 @@ mod tests {
             planning: Vec::new(),
             scheduling: vec![listed],
             diagnosis: Default::default(),
+            watches: Vec::new(),
         };
         assert!(!valid(&state, 3));
         let grant = state.scheduling.first_mut().ok_or("grant")?;
         grant.automation_reminders = true;
+        grant.watches = true;
         assert!(!valid(&state, 3));
         let grant = state.scheduling.first_mut().ok_or("grant")?;
         grant.automation_research = true;
         assert!(valid(&state, 3));
         assert!(!valid(&state, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn switching_off_ends_only_what_this_device_created() -> TestResult {
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let own = sample("local")?;
+        let mut remote = sample("remote")?;
+        remote.granted = true;
+        let mut other = sample("other")?;
+        other.granted = true;
+        other.binding.device = DeviceId::try_from_str("tablet")?;
+        let binding = own.binding.clone();
+        let mut state = State {
+            notes: Notebook::new(scope),
+            setup_proposal: None,
+            agenda: Agenda::default(),
+            enrolled: vec![binding.clone(), other.binding.clone()],
+            sharing: Vec::new(),
+            planning: Vec::new(),
+            scheduling: Vec::new(),
+            diagnosis: Default::default(),
+            watches: vec![own, remote, other],
+        };
+        end_watches(&mut state, &binding);
+        let left = state.watches.iter().map(|watch| watch.id.as_str());
+        assert_eq!(left.collect::<Vec<_>>(), ["local", "other"]);
         Ok(())
     }
 }

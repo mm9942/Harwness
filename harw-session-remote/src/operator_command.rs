@@ -5,14 +5,17 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::UpgradedIo;
 use harw_protocol::fleet_process::ProcessOffer;
-use harw_protocol::operator_command::{Client, MAX_CONTROL_BYTES, MAX_PROFILES, Server, decode};
+use harw_protocol::operator_command::{
+    Client, Hello, MAX_CONTROL_BYTES, MAX_PROFILES, Server, decode,
+};
 use harw_session_ws::{Message, WebSocketStream};
 use harw_types::NodeId;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
 pub use harw_protocol::operator_command::{
-    Channel, CommandSpec, CommandState, CommandStatus, OutputBlock, ProfileInfo, Receipt, Refusal,
+    Channel, CommandSpec, CommandState, CommandStatus, ExpressionProfile, ExpressionSpec,
+    OutputBlock, ProfileInfo, Receipt, Refusal,
 };
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -63,14 +66,9 @@ impl Intent {
             argv,
         };
         let digest = spec.digest().map_err(|_| CommandError::Invalid)?;
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).map_err(|_| CommandError::Random)?;
         Ok(Self {
             spec,
-            receipt: Receipt {
-                request_id: hex::encode(id),
-                digest,
-            },
+            receipt: fresh_receipt(digest)?,
             attempted: false,
         })
     }
@@ -78,6 +76,48 @@ impl Intent {
     pub fn receipt(&self) -> &Receipt {
         &self.receipt
     }
+}
+
+/// One reviewed shell expression. Like `Intent` it consumes its only
+/// submission attempt before sending. Its Debug never shows the text.
+#[derive(Debug)]
+pub struct ExpressionIntent {
+    spec: ExpressionSpec,
+    receipt: Receipt,
+    attempted: bool,
+}
+
+impl ExpressionIntent {
+    /// Bind the exact text and folder to the profile that the human reviewed.
+    pub fn new(
+        node: NodeId,
+        profile: &ExpressionProfile,
+        cwd: String,
+        expression: String,
+    ) -> Result<Self, CommandError> {
+        let spec = profile
+            .spec(node, cwd, expression)
+            .map_err(|_| CommandError::Invalid)?;
+        let digest = spec.digest().map_err(|_| CommandError::Invalid)?;
+        Ok(Self {
+            spec,
+            receipt: fresh_receipt(digest)?,
+            attempted: false,
+        })
+    }
+
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+}
+
+fn fresh_receipt(digest: [u8; 32]) -> Result<Receipt, CommandError> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| CommandError::Random)?;
+    Ok(Receipt {
+        request_id: hex::encode(id),
+        digest,
+    })
 }
 
 #[derive(Debug)]
@@ -97,6 +137,7 @@ pub struct Connection<S = UpgradedIo> {
     socket: WebSocketStream<S>,
     node: NodeId,
     profiles: Vec<ProfileInfo>,
+    expressions: Vec<ExpressionProfile>,
     used: bool,
     process: Option<ProcessOffer>,
     tracking: Option<Tracking>,
@@ -139,6 +180,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             socket,
             node,
             profiles: Vec::new(),
+            expressions: Vec::new(),
             used: false,
             process: None,
             tracking: None,
@@ -146,21 +188,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             #[cfg(feature = "onion")]
             _rollover: None,
         };
-        conn.send(Client::Hello).await?;
-        match conn.control().await? {
-            Server::Ready { profiles }
-                if profiles.len() <= MAX_PROFILES
-                    && profiles.iter().enumerate().all(|(i, profile)| {
-                        profile.is_valid()
-                            && !profiles[..i].iter().any(|other| other.id == profile.id)
-                    }) =>
-            {
-                conn.profiles = profiles;
-                Ok(conn)
-            }
-            Server::Error { code } => Err(CommandError::Refused(code)),
-            _ => Err(CommandError::Protocol),
+        // An older service reads this as its plain hello and answers `Ready`.
+        let hello = serde_json::to_string(&Hello::with_shell_expressions())
+            .map_err(|_| CommandError::Protocol)?;
+        conn.send_text(hello).await?;
+        let (profiles, expressions) = match conn.control().await? {
+            Server::Ready { profiles } => (profiles, Vec::new()),
+            Server::ExpressionReadyV1 {
+                profiles,
+                expressions,
+            } => (profiles, expressions),
+            Server::Error { code } => return Err(CommandError::Refused(code)),
+            _ => return Err(CommandError::Protocol),
+        };
+        // Fixed and expression profiles share one ID space.
+        let fixed = profiles.iter().map(|row| (&row.id, row.is_valid()));
+        let shell = expressions.iter().map(|row| (&row.id, row.is_valid()));
+        let rows: Vec<_> = fixed.chain(shell).collect();
+        if rows.len() > MAX_PROFILES
+            || !rows
+                .iter()
+                .enumerate()
+                .all(|(i, (id, valid))| *valid && !rows[..i].iter().any(|(other, _)| other == id))
+        {
+            return Err(CommandError::Protocol);
         }
+        conn.profiles = profiles;
+        conn.expressions = expressions;
+        Ok(conn)
     }
 
     pub fn node(&self) -> &NodeId {
@@ -194,6 +249,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             &[]
         } else {
             &self.profiles
+        }
+    }
+
+    /// Shell expression profiles, only where the operator enabled them.
+    pub fn expression_profiles(&self) -> &[ExpressionProfile] {
+        if self.route_retired() {
+            &[]
+        } else {
+            &self.expressions
         }
     }
 
@@ -234,6 +298,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             connection: self,
             intent,
         })
+    }
+
+    /// Submit one reviewed shell expression. The same rules as for `submit`
+    /// apply: one attempt, and after loss only its receipt.
+    pub async fn submit_expression(
+        &mut self,
+        intent: &mut ExpressionIntent,
+    ) -> Result<CommandStatus, CommandError> {
+        if self.used
+            || intent.attempted
+            || intent.spec.node != self.node
+            || !self
+                .expressions
+                .iter()
+                .any(|profile| profile.matches(&intent.spec))
+        {
+            return Err(CommandError::Invalid);
+        }
+        self.used = true;
+        intent.attempted = true;
+        self.send(Client::SubmitExpressionV1 {
+            spec: intent.spec.clone(),
+            receipt: intent.receipt.clone(),
+        })
+        .await
+        .map_err(|_| CommandError::OutcomeUnknown)?;
+        self.read_submitted(
+            &intent.receipt,
+            &intent.spec.profile,
+            &intent.spec.cwd,
+            CONTROL_TIMEOUT,
+        )
+        .await
     }
 
     /// Ask this exact authenticated channel for a fixed-profile fleet offer.
@@ -461,10 +558,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn send(&mut self, request: Client) -> Result<(), CommandError> {
+        let json = serde_json::to_string(&request).map_err(|_| CommandError::Protocol)?;
+        self.send_text(json).await
+    }
+
+    async fn send_text(&mut self, json: String) -> Result<(), CommandError> {
         if self.route_retired() {
             return Err(CommandError::Transport);
         }
-        let json = serde_json::to_string(&request).map_err(|_| CommandError::Protocol)?;
         if json.len() > MAX_CONTROL_BYTES {
             return Err(CommandError::Invalid);
         }

@@ -182,6 +182,7 @@
     <string name="uia_teams_compare_single">There is no other answer to this task yet.</string>
     <string name="uia_teams_compare_limited">There are more answers than one comparison shows.</string>
     <string name="uia_teams_compare_omitted">This result is too long for the comparison. Open it on its own to read it.</string>
+    <string name="uia_teams_compare_unavailable">The answers could not be compared. This work may have no task to compare or may no longer exist, or the server could not be reached.</string>
     <string name="uia_teams_mark_disagreement">Disagreement</string>
     <string name="uia_teams_mark_unresolved">Unresolved</string>
     <string name="uia_teams_mark_missing">without a result</string>

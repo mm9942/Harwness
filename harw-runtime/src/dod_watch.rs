@@ -19,7 +19,7 @@ pub use defense_audit::checked_defense_audit;
 pub use handoff::{DodHandoff, HandoffState, handoff_owner};
 pub use incident::{
     IncidentError, IncidentFacts, IncidentOwner, ObservedGrouping, OwnedIncident,
-    append_assessment, append_candidate, hand_over, read_incident, record_incident,
+    append_assessment, append_candidate, hand_over, read_incident, record_incident, read_incidents,
 };
 pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
 pub use progress::{DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason};

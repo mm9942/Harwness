@@ -865,7 +865,9 @@ private fun PersonalUiaSendEffect(
             if (!ready || !connection.personalUiaReceiptCurrent(source, pending.receipt)) {
                 // A queued message stays in its list.
                 if (item == null) {
-                    state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, pending.text)
+                    state.conversation.retainedDraft = PersonalUiaRetainedDraft(
+                        pending.receipt.selection, pending.access.memoryPicks.typed(pending.text),
+                    )
                 }
                 state.selection.receiptNotice = if (ready) R.string.personal_uia_submit_not_started
                     else R.string.personal_uia_unsent_recovery
@@ -895,7 +897,8 @@ private fun PersonalUiaSendEffect(
             if (pending.stop.settle()) {
                 if (pending.receipt.handle.isRecoverable()) connection.discardPersonalUiaReceipt(pending.receipt)
                 else connection.forgetPersonalUiaReceipt(pending.receipt)
-                if (item != null) followUps.stopped(item) else followUps.stoppedMessage(pending.text)
+                if (item != null) followUps.stopped(item)
+                else followUps.stoppedMessage(pending.access.memoryPicks.typed(pending.text))
                 if (current()) {
                     readLatest()
                     state.conversation.submitStatus = PersonalUiaSubmitState.Stopped
@@ -906,6 +909,9 @@ private fun PersonalUiaSendEffect(
                 // Native preparation may take the send lane before a local failure
                 // such as Busy. An unsent receipt must not block a fresh attempt.
                 connection.forgetPersonalUiaReceipt(pending.receipt)
+                pending.access.memoryPicks.refuse(pending.text)?.let { typed ->
+                    state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, typed)
+                }
                 if (item != null) followUps.refused(item, R.string.assistant_follow_up_refused)
                 if (current()) state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
                 return@LaunchedEffect
@@ -930,6 +936,7 @@ private fun PersonalUiaSendEffect(
             if (submitted && item != null) followUps.unclear(item)
             if (current()) state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
         } finally {
+            if (submitted) pending.access.memoryPicks.settle(pending.text)
             discardUnstarted(connection, pending)
             if (!submitted) {
                 connection.forgetPersonalUiaReceipt(pending.receipt)
@@ -1477,6 +1484,12 @@ private fun PersonalUiaWritingArea(
     )
     val conversation = state.conversation
     val followUps = conversation.followUps
+    // The question from System setup only fills an empty field. It is taken once and never sent by itself.
+    val setupQuestion = LocalAssistantSetupQuestion.current
+    if (permit != null && writing == PersonalUiaWriting.Ready) LaunchedEffect(permit) {
+        val text = setupQuestion?.take(local = false)
+        if (text != null && permit.draft.isEmpty() && !permit.used && !permit.invalidated) permit.draft = text
+    }
     if (writing == PersonalUiaWriting.Hidden && followUps.items.isEmpty() && followUps.stoppedText == null) return
     // Keeps an unsent draft for the new page.
     fun reopen() = requestPersonalUiaHistory(
@@ -1550,6 +1563,7 @@ private fun PersonalUiaWritingArea(
                         lifecycle.currentState == Lifecycle.State.RESUMED && selected.canSubmitNow()
                 },
                 onSubmit = { submitPersonalUiaMessage(connection, source, lifecycle, state, selected, onProtectHistory, text = it) },
+                picks = selected.memoryPicks,
             )
         }
     }
@@ -1730,7 +1744,7 @@ private fun PersonalUiaHistory(
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
-                Text(message.text, style = MaterialTheme.typography.bodyMedium)
+                PersonalUiaMessageText(message.role, message.text)
                 if (!shown.expired && message.noteSelector() != null) {
                     TextButton(enabled = enabled && canSuggest, onClick = { onSuggest(message) }) {
                         Text(stringResource(R.string.owner_note_from_turn))

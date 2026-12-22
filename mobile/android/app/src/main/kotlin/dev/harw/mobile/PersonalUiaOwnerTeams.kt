@@ -478,7 +478,12 @@ internal fun PersonalUiaOwnerTeams(
                 }
                 // The entries stay if the host was only not reachable.
                 else -> {
-                    window.notice = if (status == Status.UNSUPPORTED) R.string.uia_teams_not_offered else managementNotice(status, null)
+                    window.notice = when {
+                        status == Status.UNSUPPORTED -> R.string.uia_teams_not_offered
+                        // Work without a comparable task is refused in the same way.
+                        status == Status.UNAVAILABLE && command is Command.Compare -> R.string.uia_teams_compare_unavailable
+                        else -> managementNotice(status, null)
+                    }
                     if (reply.review == null) {
                         val text = window.notice
                         window.clear()

@@ -6,22 +6,25 @@
 use harw_core::turn_loop::TurnControl;
 use harw_protocol::{
     dod::incident::{
-        CandidateEntry, CandidateOperation, DiagnosticCheck, EvidenceRef, FindingOccurrence,
-        IncidentRecord,
+        CandidateEntry, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
+        FindingOccurrence, IncidentRecord, MAX_CANDIDATE_EVIDENCE,
     },
     uia::{AssistantDefenseProcessor, AssistantInstanceRef, CoordinatorRef},
 };
+use harw_runtime::personal_recall::processor_route_for_config;
 use std::{
+    cell::OnceCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     num::NonZeroU64,
+    path::Path,
 };
 
 use harw_session_host::{membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord};
 
 use super::{
-    assessment, remote,
+    assessment, processor, remote,
     state::{self, Principal},
     *,
 };
@@ -67,6 +70,23 @@ pub(crate) struct Reader<'a> {
     pub epoch: NonZeroU64,
     pub name: &'a str,
     pub until: i64,
+}
+
+/// The details for the rows of one visit. They are optional help, so none of
+/// them can remove its row.
+pub(crate) struct AssignedDetails {
+    /// The reader may see operator answers.
+    answers: bool,
+    /// Read at most once, because the store belongs to the owner and not to
+    /// one assistant. None inside when it is not readable.
+    records: OnceCell<Option<Vec<IncidentRecord>>>,
+    rows: Vec<dod::AssignedIncidentDetail>,
+}
+
+impl AssignedDetails {
+    pub(crate) fn into_rows(self) -> Vec<dod::AssignedIncidentDetail> {
+        self.rows
+    }
 }
 
 /// How one verified finding may be used, and until when.
@@ -359,11 +379,55 @@ impl AssignedSource {
         Ok(Evidence::project(&self.frame, observation).ok())
     }
 
+    /// An empty collection for one visit. `answers` tells whether its reader
+    /// may see operator answers.
+    pub(crate) fn details(answers: bool) -> AssignedDetails {
+        AssignedDetails {
+            answers,
+            records: OnceCell::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Reads the stored recommendation and never writes, proposes or hands
+    /// over anything.
+    fn detail(
+        &self,
+        directory: &File,
+        state: &State,
+        principal: &Principal,
+        rule: &str,
+        evidence: &Evidence,
+        details: &AssignedDetails,
+    ) -> Result<dod::AssignedIncidentDetail> {
+        let assignment = state.current(principal)?;
+        let context = DetailContext {
+            assignment,
+            grant: assignment.grant.as_ref().ok_or(HostError::Revoked)?,
+            preferences: &state.preferences,
+            rule,
+            evidence,
+            answers: details.answers,
+            at: now(),
+        };
+        let as_of = self.frame.snapshot.as_of_unix;
+        context.detail(as_of, evidence.contradicting(&self.frame)?, || {
+            let read = || {
+                let name = principal.slot().ok()?;
+                let rule = assignment.principal.rule.clone();
+                let locked = Locked::at(directory, principal.clone(), state.clone(), name, rule);
+                assessment::recorded(&locked).ok()
+            };
+            details.records.get_or_init(read).as_deref()
+        })
+    }
+
     pub(crate) fn project(
         &self,
         directory: &File,
         reader: Reader<'_>,
         output: &mut Vec<dod::AssignedIncident>,
+        mut details: Option<&mut AssignedDetails>,
     ) -> Result<()> {
         // The gateway's bounded page supplies candidate coordinates only.
         // Never interpret a summary, path, argv or externally provided rule.
@@ -419,6 +483,14 @@ impl AssignedSource {
                 guidance(self.frame.inbox()?, grant, &evidence, until);
             let assistant = &principal.assistant;
             let source = source_digest(&principal, reader.epoch, &self.installation)?;
+            if grant.orient
+                && let Some(details) = details.as_deref_mut()
+                && let Ok(detail) = self.detail(
+                    directory, &pin.state, &principal, &row.rule, &evidence, details,
+                )
+            {
+                details.rows.push(detail);
+            }
             output.push(dod::AssignedIncident {
                 finding_id: evidence.finding,
                 record_digest: evidence.record.to_string(),
@@ -442,6 +514,34 @@ impl AssignedSource {
     /// Said only next to something released, never as the reason of a refusal.
     pub(crate) const CHAT_PARTIAL: &'static str = "Further assignments exist whose findings are \
         not released for the model of this chat.";
+
+    /// Whether the owner chose exactly the model route of this chat, still
+    /// with the confirmed revision. `bound` is the route of its composer. It
+    /// must be the approved one too, because a chat also loads project layers
+    /// of the configuration, which can redirect a provider of the same name.
+    pub(crate) fn released(
+        home: &Path,
+        profile: &str,
+        record: &PersonalUiaRecord,
+        bound: &str,
+        chosen: &AssistantDefenseProcessor,
+    ) -> bool {
+        let Some(route) = &record.model_route else {
+            return false;
+        };
+        if chosen.route != route.provider.as_str() || chosen.model != route.model.as_str() {
+            return false;
+        }
+        processor::approved(home, profile, chosen).is_some_and(|config| {
+            processor_route_for_config(
+                &config,
+                &route.provider,
+                &route.model,
+                record.config_revision,
+            )
+            .is_ok_and(|approved| approved == bound)
+        })
+    }
 
     /// The live assignments of this assistant and device with the chat duty.
     /// None also when there are none, so that nothing hints at another one.
@@ -689,9 +789,9 @@ fn chat_text(parts: &[ChatPart<'_>], page: &ChatPage, references: &[String]) -> 
             |total| format!("{total}, including those not shown to you"),
         );
         format!(
-            "{left_out} further entries were left out to keep the limit.{learned}{selected} The source \
-             page is {state}. Total of retained reports: {total}. Older history is not part of \
-             this view.{notes}"
+            "{left_out} further entries were left out to keep the limit.{learned}{selected} \
+             The source page is {state}. Total of retained reports: {total}. Older history is \
+             not part of this view.{notes}"
         )
     };
     let room = TurnControl::MAX_PERSONAL_DATA_BYTES
@@ -1058,6 +1158,227 @@ fn candidate_view(record: &IncidentRecord, entry: &CandidateEntry, own: &str, at
     })
 }
 
+/// Everything besides the incident store that one detail depends on.
+struct DetailContext<'a> {
+    assignment: &'a Assignment,
+    grant: &'a Grant,
+    preferences: &'a super::preferences::Preferences,
+    /// The rule of the finding, not the leading one of the assignment.
+    rule: &'a str,
+    evidence: &'a Evidence,
+    answers: bool,
+    at: i64,
+}
+
+impl DetailContext<'_> {
+    /// `records` is only asked under the duty to recommend. None from it means
+    /// that the store is not readable.
+    fn detail<'r>(
+        &self,
+        as_of: i64,
+        contradicting: Vec<EvidenceRef>,
+        records: impl FnOnce() -> Option<&'r [IncidentRecord]>,
+    ) -> Result<dod::AssignedIncidentDetail> {
+        use dod::AssignedCandidateState::{NoneStored, NotGranted, Stored, Unreadable};
+        let evidence = self.evidence;
+        let mut entry = None;
+        let candidate = if !self.grant.recommend {
+            NotGranted
+        } else if let Some(records) = records() {
+            match self.stored(records) {
+                Some((record, found)) => {
+                    entry = Some(&found.candidate);
+                    Stored(Box::new(self.candidate(record, found)))
+                }
+                None => NoneStored,
+            }
+        } else {
+            Unreadable
+        };
+        let (for_it, against_it) = entry.map_or((&[][..], &[][..]), |candidate| {
+            (&candidate.evidence[..], &candidate.counterevidence[..])
+        });
+        Ok(dod::AssignedIncidentDetail {
+            incident: evidence.position.clone(),
+            observed_unix: as_of,
+            candidate,
+            evidence: dod::AssignedEvidence {
+                supporting: self.references(evidence.supporting(as_of)?, for_it),
+                contradicting: self.references(contradicting, against_it),
+                answers_withheld: !self.answers,
+            },
+            prior: self.prior(),
+            coverage: evidence.uncertainty(),
+        })
+    }
+
+    /// The newest proposal of this assistant for exactly this occurrence.
+    fn stored<'r>(
+        &self,
+        records: &'r [IncidentRecord],
+    ) -> Option<(&'r IncidentRecord, &'r CandidateEntry)> {
+        let evidence = self.evidence;
+        let own = self.assignment.principal.assistant.key.instance_id.as_str();
+        records
+            .iter()
+            .filter(|record| {
+                record
+                    .occurrence(&evidence.position, evidence.record)
+                    .is_some()
+            })
+            .flat_map(|record| record.candidates.iter().map(move |entry| (record, entry)))
+            .filter(|(_, entry)| {
+                let candidate = &entry.candidate;
+                candidate.position == evidence.position
+                    && candidate.record_digest == evidence.record
+                    && candidate.assistant == own
+            })
+            .max_by_key(|(_, entry)| (entry.candidate.created_unix, entry.appended_revision))
+    }
+
+    fn candidate(&self, record: &IncidentRecord, entry: &CandidateEntry) -> dod::AssignedCandidate {
+        let candidate = &entry.candidate;
+        let (progress, stale) = match &candidate.operation {
+            // Only an answer moves a question on. A reader without that right
+            // learns no more than whether the question is still open.
+            CandidateOperation::HumanQuestion { ticket } if !self.answers => {
+                if self.evidence.ticket.as_ref() == Some(ticket) {
+                    (dod::CandidateProgress::Open, record.stale(entry, self.at))
+                } else {
+                    (dod::CandidateProgress::Uncertain, true)
+                }
+            }
+            _ => (
+                record.phase(entry, self.at).into(),
+                record.stale(entry, self.at),
+            ),
+        };
+        dod::AssignedCandidate {
+            operation: (&candidate.operation).into(),
+            consequence: candidate.terms.consequence,
+            reversibility: candidate.terms.reversibility,
+            approval: candidate.terms.approval,
+            uncertainty: candidate.uncertainty.clone(),
+            created_unix: candidate.created_unix,
+            deadline_unix: candidate.deadline_unix,
+            progress,
+            stale,
+        }
+    }
+
+    /// The current references first, then those which only the proposal names.
+    fn references(
+        &self,
+        current: Vec<EvidenceRef>,
+        stored: &[EvidenceRef],
+    ) -> Vec<dod::AssignedReference> {
+        // Even the existence and time of an answer are withheld.
+        let shown =
+            |item: &EvidenceRef| self.answers || item.source != EvidenceSource::OperatorAnswer;
+        let earlier: Vec<_> = stored
+            .iter()
+            .filter(|item| shown(item) && !current.iter().any(|held| held.same(item)))
+            .take(MAX_CANDIDATE_EVIDENCE)
+            .map(|item| dod::AssignedReference {
+                reference: item.clone(),
+                stale: true,
+            })
+            .collect();
+        current
+            .into_iter()
+            .filter(shown)
+            .take(MAX_CANDIDATE_EVIDENCE)
+            .map(|reference| dod::AssignedReference {
+                reference,
+                stale: false,
+            })
+            .chain(earlier)
+            .collect()
+    }
+
+    /// Past decisions in the same context. They never change the proposal and
+    /// name no answer for the current question.
+    fn prior(&self) -> dod::AssignedPrior {
+        use dod::AssignedPrior::{Compared, NotComparable, NotGranted};
+        let (a, evidence, at) = (self.assignment, self.evidence, self.at);
+        if !(self.grant.learn && self.grant.recommend) {
+            return NotGranted;
+        }
+        if evidence.gap
+            || !evidence.sensor_bound
+            || evidence.coverage_incomplete
+            || evidence.unresolved()
+            || evidence.basis != Some(dod::FindingBasis::Observed)
+        {
+            return NotComparable;
+        }
+        // Also without a known target or a current sample of it.
+        let Ok(context) = evidence.context() else {
+            return NotComparable;
+        };
+        let usable: Vec<_> = a
+            .decisions
+            .iter()
+            .filter(|d| {
+                d.expires_unix > at && d.usage != DodDecisionUse::Ignore && d.actor.is_some()
+            })
+            .collect();
+        // Nothing here proves who reads. Decisions of several people are
+        // therefore not "yours", as for the preferences.
+        if usable.windows(2).any(|pair| pair[0].actor != pair[1].actor) {
+            return NotComparable;
+        }
+        // Learning exists only for the leading rule.
+        if self.rule != a.principal.rule {
+            return Compared {
+                decisions: Vec::new(),
+                omitted: 0,
+                preferences: Vec::new(),
+            };
+        }
+        let record = evidence.record.to_string();
+        let mut comparable: Vec<_> = usable
+            .into_iter()
+            .filter(|d| {
+                let ticket = &d.receipt.request.ticket;
+                d.context == context
+                    && d.position.instance == evidence.position.instance
+                    && d.position.sequence < evidence.position.sequence
+                    && ticket.finding_id != evidence.finding
+                    && ticket.record_digest != record
+                    && d.receipt.accepted_unix <= evidence.observed_unix
+                    && !self.preferences.is_one_off(d, at)
+            })
+            .map(|d| dod::PriorDecision {
+                answer: d.receipt.request.answer,
+                decided_unix: d.receipt.accepted_unix,
+                pinned: d.usage == DodDecisionUse::Pin,
+            })
+            .collect();
+        comparable.sort_by_key(|d| (!d.pinned, Reverse(d.decided_unix)));
+        let omitted = comparable.len().saturating_sub(dod::MAX_PRIOR_DECISIONS);
+        comparable.truncate(dod::MAX_PRIOR_DECISIONS);
+        Compared {
+            decisions: comparable,
+            omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
+            preferences: self.reviewed_preferences(),
+        }
+    }
+
+    /// Only how the owner wants a case explained, never a past choice.
+    fn reviewed_preferences(&self) -> Vec<dod::ReviewedPreference> {
+        let reviewed = self.preferences.reviewed(self.assignment, self.at);
+        reviewed
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|field| serde_json::from_value(field.get("presentation")?.clone()).ok())
+            .take(dod::MAX_PRIOR_PREFERENCES)
+            .collect()
+    }
+}
+
 fn guidance(
     inbox: &dod::InboxPage,
     grant: &Grant,
@@ -1151,7 +1472,7 @@ mod tests {
         AssistantDefenseProcessor {
             route: "provider".into(),
             model: "model".into(),
-            destination: "https://models.example/v1".into(),
+            destination: "https://models.example".into(),
             revision: NonZeroU64::MIN,
         }
     }
@@ -1237,11 +1558,79 @@ mod tests {
         let mut model = processor();
         model.model = "another".into();
         let mut endpoint = processor();
-        endpoint.destination = "https://elsewhere.example/v1".into();
+        endpoint.destination = "https://elsewhere.example".into();
         for chosen in [None, Some(model), Some(endpoint)] {
             let scope = scope(Duty::ChatEvidence, chosen, own, &member)?.ok_or("scope")?;
             assert!(!scope.released() && scope.unreleased());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_processor_is_released_only_for_the_route_it_was_confirmed_for() -> TestResult {
+        use harw_session_host::uia_catalog::PersonalUiaModelRoute;
+        use harw_types::{ModelId, ProviderId};
+        const PROFILE: &str = "default";
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        for name in ["providers", "models"] {
+            std::fs::create_dir(home.join(name))?;
+        }
+        std::fs::write(
+            home.join("models/small.toml"),
+            "id = \"small\"\nprovider = \"near\"\n",
+        )?;
+        let configure = |url: &str| {
+            std::fs::write(
+                home.join("providers/near.toml"),
+                format!("name = \"near\"\napi = \"openai-chat\"\nbase_url = {url:?}\n"),
+            )
+        };
+        let route = |model: &str| PersonalUiaModelRoute {
+            provider: ProviderId::from("near"),
+            model: ModelId::from(model),
+        };
+        let mut record = fixture::record()?;
+        record.model_route = Some(route("small"));
+        // The composer binds itself to the current endpoint in the same way.
+        let composed = |chosen: &AssistantDefenseProcessor| -> TestResult<String> {
+            let config = processor::approved(home, PROFILE, chosen).ok_or("config")?;
+            let route = route("small");
+            Ok(processor_route_for_config(
+                &config,
+                &route.provider,
+                &route.model,
+                NonZeroU64::MIN,
+            )?)
+        };
+        let released = |record: &PersonalUiaRecord,
+                        bound: &str,
+                        chosen: &AssistantDefenseProcessor| {
+            AssignedSource::released(home, PROFILE, record, bound, chosen)
+        };
+
+        configure("http://127.0.0.1:39101/v1")?;
+        let old = processor::chosen(home, PROFILE, "near/small")?;
+        let bound = composed(&old)?;
+        // The stored destination never has the path of the endpoint.
+        assert_eq!(old.destination, "http://127.0.0.1:39101");
+        assert!(released(&record, &bound, &old));
+
+        // Only the path differs from here on.
+        configure("http://127.0.0.1:39101/v2")?;
+        let new = processor::chosen(home, PROFILE, "near/small")?;
+        let moved = composed(&new)?;
+        assert_eq!(new.destination, old.destination);
+        assert!(released(&record, &moved, &new));
+        assert!(!released(&record, &bound, &old) && !released(&record, &moved, &old));
+        // The chat itself still uses another endpoint than the approved one.
+        assert!(!released(&record, &bound, &new));
+
+        record.model_route = Some(route("other"));
+        assert!(!released(&record, &moved, &new));
+        record.model_route = None;
+        assert!(!released(&record, &moved, &new));
         Ok(())
     }
 

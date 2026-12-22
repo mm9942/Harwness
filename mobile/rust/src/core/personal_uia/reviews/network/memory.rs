@@ -1,8 +1,8 @@
 use super::super::{
-    MobileMemoryAccess as Access, MobileMemoryRight as Right, MobileMemoryRow as Row,
-    MobileMemorySource as Source, MobileSharedMemoryGrant, MobileSharedMemoryPurpose as SharedUse,
-    MobileSharedMemoryRecipient, MobileSharedMemoryRecord, MobileSharedMemoryRight as SharedRight,
-    MobileMemoryPickStatus as PickStatus, MobileSharedMemorySpace,
+    MobileMemoryAccess as Access, MobileMemoryPickStatus as PickStatus, MobileMemoryRight as Right,
+    MobileMemoryRow as Row, MobileMemorySource as Source, MobileSharedMemoryGrant,
+    MobileSharedMemoryPurpose as SharedUse, MobileSharedMemoryRecipient, MobileSharedMemoryRecord,
+    MobileSharedMemoryRight as SharedRight, MobileSharedMemorySpace,
     MobileSharedMemoryState as SharedState, Pick,
 };
 use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
@@ -287,9 +287,9 @@ impl Authority {
         now: Instant,
     ) -> Result<Pick, PickStatus> {
         let (grant, sharing, rows) = self.memory_rows(now).ok_or(PickStatus::RefreshRequired)?;
-        let row = rows
-            .get(index as usize)
-            .ok_or(PickStatus::RefreshRequired)?;
+        let Some(row) = rows.get(index as usize) else {
+            return Err(PickStatus::RefreshRequired);
+        };
         if row.project || !row.inference {
             return Err(PickStatus::NotApproved);
         }

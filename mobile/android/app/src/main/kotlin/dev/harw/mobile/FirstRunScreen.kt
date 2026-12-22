@@ -40,9 +40,15 @@ internal fun markFirstRunDone(context: Context) {
     }
 }
 
-/** Erststart-Einrichtung (Kit: GuidedOnboarding): Weg zu Rechner, eigenem Provider oder lokalem Modell. */
+/**
+ * Erststart-Einrichtung (Kit: GuidedOnboarding): Weg zu Rechner, eigenem Provider oder lokalem Modell.
+ * [ready] = die nötigen Prüfungen sind bestanden; [onSetUpWithAssistant] gibt es erst dann.
+ */
 @Composable
 internal fun FirstRunScreen(
+    ready: Boolean,
+    onContinue: () -> Unit,
+    onSetUpWithAssistant: (() -> Unit)?,
     onConnect: () -> Unit,
     onAssistant: () -> Unit,
     onProviders: () -> Unit,
@@ -61,6 +67,22 @@ internal fun FirstRunScreen(
                 style = MaterialTheme.typography.headlineSmall,
             )
             Text(stringResource(R.string.onboarding_intro), style = MaterialTheme.typography.bodyMedium)
+            if (onSetUpWithAssistant != null) FirstRunOption(
+                title = stringResource(R.string.system_setup_uia_title),
+                detail = stringResource(R.string.system_setup_uia_detail),
+            ) {
+                Button(onClick = onSetUpWithAssistant, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.system_setup_uia_open), textAlign = TextAlign.Center)
+                }
+            }
+            FirstRunOption(
+                title = stringResource(R.string.system_setup_continue_title),
+                detail = stringResource(R.string.system_setup_continue_detail),
+            ) {
+                OutlinedButton(onClick = onContinue, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.system_setup_continue), textAlign = TextAlign.Center)
+                }
+            }
             FirstRunOption(
                 title = stringResource(R.string.onboarding_connect_title),
                 detail = stringResource(R.string.onboarding_connect_detail, appName),
@@ -94,7 +116,10 @@ internal fun FirstRunScreen(
                 }
             }
             TextButton(onClick = onSkip) {
-                Text(stringResource(R.string.onboarding_skip_action), textAlign = TextAlign.Center)
+                Text(
+                    stringResource(if (ready) R.string.system_setup_finish else R.string.onboarding_skip_action),
+                    textAlign = TextAlign.Center,
+                )
             }
         }
     }

@@ -10,7 +10,7 @@ use crate::i18n::{tr, tr_args};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use harw_protocol::uia::MAX_ASSISTANT_SUBMIT_TEXT_BYTES;
+use harw_protocol::uia::{AssistantMemoryRow, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{
     Receiver, Sender,
@@ -37,6 +37,38 @@ use slots::{
 /// Pause between two history reads after live replies.
 const RELOAD_PAUSE: Duration = Duration::from_secs(2);
 
+/// Directive in front of a message with facts. The driver writes it. Here it
+/// only counts in the byte limit.
+const RECALL_DIRECTIVE: &str = "/recall-spaces ";
+/// Most facts one message can name.
+const MAX_FACTS: usize = 8;
+
+/// One remembered fact exactly as it was shown. It grants nothing. The driver
+/// reads the fact again and refuses every difference.
+#[derive(Clone)]
+pub struct FactPick {
+    pub row: AssistantMemoryRow,
+    /// Digest of server, assistant, configuration and grant of the shown view.
+    pub context: String,
+    pub sharing: std::num::NonZeroU64,
+    pub until: Instant,
+}
+
+impl FactPick {
+    fn names(&self, row: &AssistantMemoryRow) -> bool {
+        self.row.space == row.space && self.row.fact == row.fact
+    }
+}
+
+/// Every copy wipes its private names, wherever it is given up.
+impl Drop for FactPick {
+    fn drop(&mut self) {
+        self.row.space.zeroize();
+        self.row.fact.zeroize();
+        self.context.zeroize();
+    }
+}
+
 /// Typed inputs only. The driver validates every request against the live
 /// selection and the exact reviewed snapshot or offer. No transport authority
 /// is carried by a menu item.
@@ -57,6 +89,16 @@ pub enum Command {
     Continue(usize),
     Submit {
         text: Zeroizing<String>,
+        review: String,
+    },
+    /// Attaches one shown fact to the next message or removes it. Handled
+    /// here, never sent.
+    PickFact(FactPick),
+    /// One message with facts. The driver reads each fact again before it
+    /// sends.
+    SubmitWithFacts {
+        text: Zeroizing<String>,
+        facts: Vec<FactPick>,
         review: String,
     },
     Settings,
@@ -202,6 +244,8 @@ pub struct View {
     pub removal_review: Option<String>,
     /// Present only on the latest page of a currently writable conversation.
     pub submit_review: Option<String>,
+    /// Nothing was sent because a picked fact changed. Keeps the typed text.
+    pub recall_refused: bool,
     /// Allows background refresh of this page while the composer is empty.
     pub latest: bool,
     /// Optional, independent live status for the selected private job.
@@ -277,6 +321,16 @@ fn display_char(ch: char) -> char {
     }
 }
 
+/// Text of a message with facts until the driver has decided about it.
+#[derive(Default)]
+struct Parked {
+    text: Zeroizing<String>,
+    /// The text contains a document and needs its review again.
+    document: bool,
+    /// The only assistant whose composer may get the text back.
+    assistant: Option<Zeroizing<String>>,
+}
+
 #[derive(Default)]
 struct Screen {
     view: View,
@@ -303,6 +357,11 @@ struct Screen {
     document: bool,
     cursor: usize,
     hint: String,
+    /// Facts for the next message of this assistant.
+    facts: Vec<FactPick>,
+    parked: Parked,
+    /// The request on its way is a message with facts.
+    asked: bool,
 }
 
 impl Screen {
@@ -316,11 +375,21 @@ impl Screen {
                 | Command::Select { .. }
                 | Command::WithdrawSelection { .. }
         );
+        let sent = match &command {
+            Command::SubmitWithFacts { text, .. } => Some(Parked {
+                text: text.clone(),
+                document: self.document,
+                assistant: self.assistant.clone().map(Zeroizing::new),
+            }),
+            _ => None,
+        };
         match sender.try_send(command) {
             Ok(()) => {}
             // A stop or withdraw is still on its way to the driver.
             Err(TrySendError::Full(command)) => {
-                if let Command::Submit { text, .. } = command {
+                if let Command::Submit { text, .. } | Command::SubmitWithFacts { text, .. } =
+                    command
+                {
                     self.cursor = text.len();
                     self.draft = text;
                 }
@@ -335,10 +404,25 @@ impl Screen {
         if leaves {
             self.assistant.zeroize();
         }
+        // Facts belong to one message and to one assistant.
+        let asked = sent.is_some();
+        let facts = if leaves || asked {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.facts)
+        };
+        let parked = match sent {
+            Some(parked) => parked,
+            None if leaves => Parked::default(),
+            None => std::mem::take(&mut self.parked),
+        };
         *self = Self {
             waiting: true,
             reader: self.reader,
             assistant: self.assistant.take(),
+            facts,
+            parked,
+            asked,
             ..Self::default()
         };
         Ok(())
@@ -389,13 +473,34 @@ impl Screen {
             .assistant
             .as_deref()
             .map(|name| clean(name).replace('\n', " "));
-        // A draft typed during a send stays with this conversation only.
-        let keep = self.sending()
-            && view.submit_review.is_some()
+        let same = !failed && assistant.is_some() && assistant == self.assistant;
+        let facts = if same {
+            std::mem::take(&mut self.facts)
+        } else {
+            Vec::new()
+        };
+        // Once a send began, its text is never offered again.
+        let own = !failed
             && assistant.is_some()
-            && assistant == self.assistant;
-        let (draft, cursor) = if keep {
+            && self.parked.assistant.as_deref() == assistant.as_ref();
+        let mut parked = if own && (!self.asked || view.recall_refused) {
+            std::mem::take(&mut self.parked)
+        } else {
+            Parked::default()
+        };
+        // A draft typed during a send stays with this conversation only.
+        let keep = self.sending() && view.submit_review.is_some() && same;
+        let mut document = false;
+        let mut hint = String::new();
+        let (draft, cursor) = if keep && !self.draft.is_empty() {
             (std::mem::take(&mut self.draft), self.cursor)
+        } else if view.submit_review.is_some() && !parked.text.is_empty() {
+            let unsent = std::mem::take(&mut parked);
+            document = unsent.document;
+            // The facts are gone. Another Enter would send without them.
+            hint = recall_gone().into();
+            let cursor = unsent.text.len();
+            (unsent.text, cursor)
         } else {
             Default::default()
         };
@@ -407,10 +512,31 @@ impl Screen {
             failed,
             scroll,
             draft,
+            document,
             cursor,
+            hint,
             reader: self.reader,
+            facts,
+            parked,
             ..Self::default()
         };
+    }
+
+    /// Closes a view that ran out here. Text that was certainly not sent
+    /// waits for the next view, unless its source withdrew the view.
+    fn expire(&mut self) {
+        let withdrawn = self
+            .view
+            .current_visit
+            .as_ref()
+            .is_some_and(|current| !current());
+        let parked = std::mem::take(&mut self.parked);
+        self.show(Err(
+            tr("personal.expired", "View expired. Open it again.").into()
+        ));
+        if !withdrawn {
+            self.parked = parked;
+        }
     }
 
     fn read_activity(&mut self) -> bool {
@@ -526,17 +652,13 @@ impl Screen {
         let limit = self
             .editor
             .as_ref()
-            .map_or(MAX_ASSISTANT_SUBMIT_TEXT_BYTES, NoteEditor::limit);
+            .map_or_else(|| self.text_limit(), NoteEditor::limit);
         if value.len() > limit.saturating_sub(self.draft.len())
             || value
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
         {
-            self.hint = tr_args(
-                "personal.limit",
-                "Up to {max} bytes · No control characters",
-                &[("max", &limit.to_string())],
-            );
+            self.hint = limited(limit);
             return;
         }
         let value = Zeroizing::new(value.replace("\r\n", "\n").replace('\r', "\n"));
@@ -560,7 +682,140 @@ impl Screen {
                 .map_or(0, str::len)
     }
 
+    /// Attaches the fact, removes it again or takes the version just shown.
+    fn pick(&mut self, pick: FactPick) {
+        if pick.row.project || !pick.row.inference {
+            self.hint = tr("personal.recall_denied", "Not approved for the assistant").into();
+            return;
+        }
+        if Instant::now() >= pick.until {
+            self.hint = recall_gone().into();
+            return;
+        }
+        // Facts of an earlier approval never travel with a current one.
+        if self
+            .facts
+            .iter()
+            .any(|other| other.context != pick.context || other.sharing != pick.sharing)
+        {
+            self.facts.clear();
+        }
+        if let Some(index) = self.facts.iter().position(|other| other.names(&pick.row)) {
+            if self.facts[index].row == pick.row {
+                self.facts.remove(index);
+            } else {
+                self.facts[index] = pick;
+            }
+        } else if self.facts.len() >= MAX_FACTS {
+            self.hint = tr_args(
+                "personal.recall_full",
+                "Up to {max} memories per message",
+                &[("max", &MAX_FACTS.to_string())],
+            );
+            return;
+        } else {
+            self.facts.push(pick);
+        }
+        self.hint.clear();
+    }
+
+    /// Bytes that the names of the attached facts take from the message.
+    fn prefix_bytes(&self) -> usize {
+        if self.facts.is_empty() {
+            return 0;
+        }
+        let names: usize = self
+            .facts
+            .iter()
+            .map(|pick| pick.row.space.len() + 1 + pick.row.fact.len())
+            .sum();
+        RECALL_DIRECTIVE.len() + names + (self.facts.len() - 1) + 1
+    }
+
+    fn text_limit(&self) -> usize {
+        MAX_ASSISTANT_SUBMIT_TEXT_BYTES.saturating_sub(self.prefix_bytes())
+    }
+
+    /// The message together with the attached facts, or a hint why not.
+    fn with_facts(&mut self, text: &str, review: &str) -> Option<Command> {
+        if text.trim_start().starts_with('/') {
+            self.hint = tr(
+                "personal.recall_command",
+                "Remove the attached memories before you send a command that starts with /.",
+            )
+            .into();
+            return None;
+        }
+        let limit = self.text_limit();
+        if text.len() > limit {
+            self.hint = limited(limit);
+            return None;
+        }
+        Some(Command::SubmitWithFacts {
+            text: Zeroizing::new(text.to_owned()),
+            facts: self.facts.clone(),
+            review: review.to_owned(),
+        })
+    }
+
+    /// Title and one numbered line for each attached fact.
+    fn fact_names(&self) -> Vec<String> {
+        let title = tr("personal.recall_attached", "Memories for the next message");
+        let rows = self.facts.iter().enumerate().map(|(index, pick)| {
+            let row = &pick.row;
+            clean(&format!(
+                "[{}] {} / {} · v{}",
+                index + 1,
+                row.space,
+                row.fact,
+                row.revision
+            ))
+        });
+        std::iter::once(title.to_owned()).chain(rows).collect()
+    }
+
+    /// The attached facts above the composer. Empty while nothing is attached.
+    pub(super) fn fact_lines(&self) -> Vec<String> {
+        if self.waiting || self.facts.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = self.fact_names();
+        lines.push(tr("personal.recall_keys", "Alt+1–8 Remove a memory").into());
+        lines
+    }
+
+    /// Removes every fact once one approval ended. A partial set would be
+    /// another message than the one on display.
+    fn expire_facts(&mut self) -> bool {
+        let now = Instant::now();
+        // The next view would remove the hint.
+        if self.waiting || self.facts.iter().all(|pick| now < pick.until) {
+            return false;
+        }
+        self.facts.clear();
+        if matches!(
+            &self.confirmation,
+            Some((_, Command::SubmitWithFacts { .. }))
+        ) {
+            self.confirmation = None;
+        }
+        self.hint = recall_gone().into();
+        true
+    }
+
     fn confirm(&mut self, prompt: String, command: Command) {
+        // Every prepared message passes here. The owner confirms its text
+        // together with the attached facts.
+        let (prompt, command) = match command {
+            Command::Submit { text, review } if !self.facts.is_empty() => {
+                let Some(command) = self.with_facts(&text, &review) else {
+                    return;
+                };
+                let facts = self.fact_names().join("\n");
+                (format!("{prompt}\n\n{facts}"), command)
+            }
+            command => (prompt, command),
+        };
         self.confirmation = Some((prompt, command));
         self.scroll = 0;
         // The renderer must measure the actual prompt and viewport before
@@ -699,8 +954,16 @@ impl Screen {
                     self.review_document();
                     return None;
                 }
+                let review = self.view.submit_review.clone()?;
+                if !self.facts.is_empty() {
+                    let text = self.draft.clone();
+                    let command = self.with_facts(&text, &review)?;
+                    self.draft = Zeroizing::default();
+                    self.cursor = 0;
+                    return Some(command);
+                }
                 return Some(Command::Submit {
-                    review: self.view.submit_review.clone()?,
+                    review,
                     text: std::mem::take(&mut self.draft),
                 });
             }
@@ -708,10 +971,24 @@ impl Screen {
                 let option = self.view.options.get(self.selected)?;
                 if let Command::EditNote(editor) = &option.command {
                     self.edit_note(editor.clone());
+                } else if let Command::PickFact(pick) = &option.command {
+                    self.pick(pick.clone());
                 } else if let Some(question) = &option.confirmation {
                     self.confirm(question.clone(), option.command.clone());
                 } else {
                     return Some(option.command.clone());
+                }
+            }
+            KeyCode::Char(digit @ '1'..='8')
+                if key.modifiers == KeyModifiers::ALT
+                    && key.kind == KeyEventKind::Press
+                    && self.editor.is_none()
+                    && !self.facts.is_empty() =>
+            {
+                let index = digit as usize - '1' as usize;
+                if index < self.facts.len() {
+                    self.facts.remove(index);
+                    self.hint.clear();
                 }
             }
             KeyCode::Char(ch) if plain => self.insert(ch.encode_utf8(&mut [0; 4])),
@@ -787,6 +1064,21 @@ impl Screen {
         }
         None
     }
+}
+
+fn limited(limit: usize) -> String {
+    tr_args(
+        "personal.limit",
+        "Up to {max} bytes · No control characters",
+        &[("max", &limit.to_string())],
+    )
+}
+
+fn recall_gone() -> &'static str {
+    tr(
+        "personal.recall_gone",
+        "A chosen memory is no longer available. Nothing was sent.",
+    )
 }
 
 fn busy() -> &'static str {
@@ -993,12 +1285,11 @@ impl PersonalPane {
         // Never keep a stale private transcript or a pending confirmation
         // visible indefinitely. The next send still rechecks the exact page.
         if screen.view.expired() {
-            screen.show(Err(
-                tr("personal.expired", "View expired. Open it again.").into()
-            ));
+            screen.expire();
             self.loaded = Instant::now();
             dirty = true;
         }
+        dirty |= screen.expire_facts();
         // Decided here, so that a draft or an open prompt is never replaced.
         if screen.wants_history()
             && self.sender.capacity() > 0
@@ -1019,9 +1310,7 @@ impl PersonalPane {
                 screen.request(Command::Latest, &self.sender)?;
                 dirty = true;
             } else if self.loaded.elapsed() >= Duration::from_secs(5 * 60) {
-                screen.show(Err(
-                    tr("personal.expired", "View expired. Open it again.").into()
-                ));
+                screen.expire();
                 self.loaded = Instant::now();
                 dirty = true;
             }
@@ -1037,17 +1326,15 @@ impl PersonalPane {
         let screen = &mut self.screen;
         match event {
             PaneEvent::Key(_) if !self.usable => return Ok(false),
-            PaneEvent::Key(key) => {
-                match screen.key(key) {
-                    Some(
-                        command @ Command::Domain(Domain::Live(
-                            LiveAction::Stop { .. } | LiveAction::Withdraw,
-                        )),
-                    ) => screen.control(command, &self.sender)?,
-                    Some(command) => screen.request(command, &self.sender)?,
-                    None => {}
-                }
-            }
+            PaneEvent::Key(key) => match screen.key(key) {
+                Some(
+                    command @ Command::Domain(Domain::Live(
+                        LiveAction::Stop { .. } | LiveAction::Withdraw,
+                    )),
+                ) => screen.control(command, &self.sender)?,
+                Some(command) => screen.request(command, &self.sender)?,
+                None => {}
+            },
             PaneEvent::Paste(value) => {
                 let value = Zeroizing::new(value);
                 if screen.waiting {
@@ -1267,8 +1554,14 @@ mod pane_tests {
             .map_err(|_| TestError::Missing("sending view"))?;
         assert_eq!(pane.tick(), Ok(true));
         let text = drawn(&mut pane, area)?;
-        assert!(text.contains(" a reply") && text.contains("not saved yet"), "{text}");
-        assert!(text.contains("Running jobs continue") && !text.contains('\x1b'), "{text}");
+        assert!(
+            text.contains(" a reply") && text.contains("not saved yet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Running jobs continue") && !text.contains('\x1b'),
+            "{text}"
+        );
         // The composer collects the next draft, Enter sends nothing.
         assert_eq!(pane.handle_event(PaneEvent::Paste("next".into())), Ok(true));
         assert_eq!(pane.handle_event(press(KeyCode::Enter)), Ok(true));
@@ -1343,10 +1636,7 @@ mod pane_tests {
                 ..writing("text")
             });
             assert_eq!(pane.tick(), Ok(true));
-            assert_eq!(
-                matches!(commands.try_recv(), Ok(Command::Latest)),
-                !draft
-            );
+            assert_eq!(matches!(commands.try_recv(), Ok(Command::Latest)), !draft);
             assert_eq!(pane.screen.draft.is_empty(), !draft);
         }
         Ok(())
@@ -1369,6 +1659,343 @@ mod pane_tests {
         assert_eq!(pane.tick(), Ok(true));
         assert!(pane.screen.live.is_none() && pane.screen.view.rows.is_empty());
         assert!(!drawn(&mut pane, area)?.contains("private words"));
+        Ok(())
+    }
+
+    fn fact(name: &str) -> FactPick {
+        FactPick {
+            row: AssistantMemoryRow {
+                space: "house".into(),
+                fact: name.into(),
+                project: false,
+                revision: 3,
+                updated: jiff::Timestamp::UNIX_EPOCH,
+                can_save: true,
+                read_revision: 5,
+                inference_revision: Some(6),
+                outreach_revision: None,
+                inference: true,
+                outreach: false,
+            },
+            context: "context".into(),
+            sharing: std::num::NonZeroU64::MIN,
+            until: Instant::now() + Duration::from_secs(600),
+        }
+    }
+
+    fn memories(picks: Vec<FactPick>) -> View {
+        View {
+            options: picks
+                .into_iter()
+                .map(|pick| OptionRow {
+                    label: "Use".into(),
+                    command: Command::PickFact(pick),
+                    confirmation: None,
+                })
+                .collect(),
+            submit_review: None,
+            latest: false,
+            ..chat("")
+        }
+    }
+
+    fn tap(screen: &mut Screen, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+        screen.key(KeyEvent::new(code, modifiers))
+    }
+
+    fn enter(screen: &mut Screen) -> Option<Command> {
+        tap(screen, KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    fn names(screen: &Screen) -> Vec<&str> {
+        let rows = screen.facts.iter();
+        rows.map(|pick| pick.row.fact.as_str()).collect()
+    }
+
+    /// The newest page after these facts were picked in the memory view.
+    fn composing(picks: Vec<FactPick>) -> Screen {
+        let mut screen = Screen::default();
+        screen.show(Ok(chat("")));
+        for pick in picks {
+            screen.pick(pick);
+        }
+        screen.show(Ok(chat("")));
+        screen
+    }
+
+    fn changed(name: &str, change: impl FnOnce(&mut FactPick)) -> FactPick {
+        let mut pick = fact(name);
+        change(&mut pick);
+        pick
+    }
+
+    #[test]
+    fn a_picked_fact_stays_until_the_assistant_changes() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        let mut screen = Screen::default();
+        screen.show(Ok(memories(vec![fact("food")])));
+        // Picking stays in the view and sends nothing.
+        assert!(enter(&mut screen).is_none());
+        assert_eq!(names(&screen), ["food"]);
+        assert!(screen.view.options.len() == 1 && !screen.waiting);
+        screen.request(Command::Latest, &sender)?;
+        assert!(matches!(commands.try_recv(), Ok(Command::Latest)));
+        assert!(screen.fact_lines().is_empty());
+        screen.show(Ok(chat("")));
+        let lines = screen.fact_lines();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "[1] house / food · v3");
+        screen.request(Command::Directory, &sender)?;
+        assert!(screen.facts.is_empty());
+        for next in [
+            Ok(View {
+                assistant: Some("Someone else".into()),
+                ..chat("")
+            }),
+            Ok(View {
+                assistant: None,
+                ..chat("")
+            }),
+            Err("Access lost".to_owned()),
+        ] {
+            let mut screen = composing(vec![fact("food")]);
+            assert_eq!(names(&screen), ["food"]);
+            screen.show(next);
+            assert!(screen.facts.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_owner_adds_removes_or_replaces_a_fact() {
+        let mut screen = composing(vec![fact("food"), fact("tools")]);
+        // The same row again removes it, a newer version replaces it.
+        screen.pick(fact("food"));
+        assert_eq!(names(&screen), ["tools"]);
+        screen.pick(changed("tools", |pick| pick.row.revision = 4));
+        assert_eq!(names(&screen), ["tools"]);
+        assert_eq!(screen.facts[0].row.revision, 4);
+        for refused in [
+            changed("project", |pick| pick.row.project = true),
+            changed("private", |pick| pick.row.inference = false),
+            changed("late", |pick| pick.until = Instant::now()),
+        ] {
+            screen.hint.clear();
+            screen.pick(refused);
+            assert_eq!(names(&screen), ["tools"]);
+            assert!(!screen.hint.is_empty());
+        }
+        // Facts of an earlier approval leave together.
+        screen.pick(changed("food", |pick| pick.context = "newer".into()));
+        assert_eq!(names(&screen), ["food"]);
+        for index in 0..9 {
+            screen.pick(changed(&format!("fact-{index}"), |pick| {
+                pick.context = "newer".into();
+            }));
+        }
+        assert_eq!(screen.facts.len(), MAX_FACTS);
+        assert!(screen.hint.contains('8'));
+        assert!(tap(&mut screen, KeyCode::Char('1'), KeyModifiers::ALT).is_none());
+        assert_eq!(names(&screen)[0], "fact-0");
+        assert!(tap(&mut screen, KeyCode::Char('8'), KeyModifiers::ALT).is_none());
+        assert_eq!(screen.facts.len(), 7);
+        // Without Alt the digit is text.
+        assert!(tap(&mut screen, KeyCode::Char('1'), KeyModifiers::NONE).is_none());
+        assert_eq!((screen.facts.len(), screen.draft.as_str()), (7, "1"));
+    }
+
+    #[test]
+    fn an_expired_fact_removes_the_whole_selection() -> TestResult {
+        let (mut pane, (_commands, views)) = opened()?;
+        views
+            .try_send(Ok(chat("")))
+            .map_err(|_| TestError::Missing("view"))?;
+        assert_eq!(pane.tick(), Ok(true));
+        pane.screen.pick(fact("food"));
+        pane.screen.pick(fact("tools"));
+        assert_eq!(pane.tick(), Ok(false));
+        pane.screen.insert("Question");
+        pane.screen.facts[1].until = Instant::now();
+        assert_eq!(pane.tick(), Ok(true));
+        assert!(pane.screen.facts.is_empty() && !pane.screen.hint.is_empty());
+        assert_eq!(pane.screen.draft.as_str(), "Question");
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_with_facts_is_sent_once_with_the_shown_rows() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        for refused in [true, false] {
+            let mut screen = composing(vec![fact("food"), fact("tools")]);
+            screen.insert("Question");
+            let command = enter(&mut screen).ok_or("no message")?;
+            assert!(enter(&mut screen).is_none());
+            screen.request(command, &sender)?;
+            assert!(screen.facts.is_empty() && screen.draft.is_empty());
+            let (text, facts) = match commands.try_recv() {
+                Ok(Command::SubmitWithFacts {
+                    text,
+                    facts,
+                    review,
+                }) if review == "page" => (text, facts),
+                _ => return Err("other command".into()),
+            };
+            assert_eq!(text.as_str(), "Question");
+            assert_eq!(facts.len(), 2);
+            assert!(facts[0].row == fact("food").row && facts[1].row == fact("tools").row);
+            assert!(commands.try_recv().is_err());
+            // A refusal first shows the memory view without a composer.
+            screen.show(Ok(View {
+                recall_refused: refused,
+                ..memories(Vec::new())
+            }));
+            assert!(screen.draft.is_empty());
+            screen.request(Command::Latest, &sender)?;
+            assert!(matches!(commands.try_recv(), Ok(Command::Latest)));
+            screen.show(Ok(chat("")));
+            assert_eq!(screen.draft.as_str(), if refused { "Question" } else { "" });
+            assert_eq!(screen.cursor, screen.draft.len());
+            assert_eq!(screen.hint.is_empty(), !refused);
+            assert!(screen.facts.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_text_outlives_a_view_that_only_ran_out() -> TestResult {
+        for (current, next, kept) in [
+            (true, "Mara", "Question"),
+            (true, "Someone else", ""),
+            (false, "Mara", ""),
+        ] {
+            let (mut pane, (mut commands, views)) = opened()?;
+            assert!(matches!(commands.try_recv(), Ok(Command::Open)));
+            let named = |view: View| View {
+                assistant: Some("Mara".into()),
+                ..view
+            };
+            pane.screen.show(Ok(named(chat(""))));
+            pane.screen.pick(fact("food"));
+            pane.screen.insert("Question");
+            let command = enter(&mut pane.screen).ok_or(TestError::Missing("message"))?;
+            pane.screen
+                .request(command, &pane.sender)
+                .map_err(|_| TestError::Missing("send"))?;
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::SubmitWithFacts { .. })
+            ));
+            views
+                .try_send(Ok(View {
+                    recall_refused: true,
+                    valid_until: Some(Instant::now()),
+                    current_visit: Some(Box::new(move || current)),
+                    ..named(memories(Vec::new()))
+                }))
+                .map_err(|_| TestError::Missing("refused view"))?;
+            assert_eq!(pane.tick(), Ok(true));
+            assert!(pane.screen.failed && pane.screen.draft.is_empty());
+            pane.screen
+                .request(Command::Latest, &pane.sender)
+                .map_err(|_| TestError::Missing("reload"))?;
+            assert!(matches!(commands.try_recv(), Ok(Command::Latest)));
+            views
+                .try_send(Ok(View {
+                    assistant: Some(next.into()),
+                    ..chat("")
+                }))
+                .map_err(|_| TestError::Missing("next view"))?;
+            assert_eq!(pane.tick(), Ok(true));
+            assert_eq!(pane.screen.draft.as_str(), kept);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_channel_gives_back_the_text_and_keeps_the_facts() -> Result<(), String> {
+        let (sender, mut commands) = mpsc::channel(1);
+        sender
+            .try_send(Command::Latest)
+            .map_err(|_| "fill channel")?;
+        let mut screen = composing(vec![fact("food")]);
+        screen.insert("Question");
+        let command = enter(&mut screen).ok_or("no message")?;
+        screen.request(command, &sender)?;
+        assert_eq!(screen.draft.as_str(), "Question");
+        assert_eq!(names(&screen), ["food"]);
+        assert!(!screen.waiting && !screen.asked && screen.parked.text.is_empty());
+        assert!(matches!(commands.try_recv(), Ok(Command::Latest)));
+        assert!(commands.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_or_a_long_text_keeps_the_draft_and_sends_nothing() {
+        let mut screen = composing(vec![fact("food")]);
+        screen.insert(" /persona Question");
+        assert!(enter(&mut screen).is_none());
+        assert_eq!(screen.draft.as_str(), " /persona Question");
+        assert_eq!(names(&screen), ["food"]);
+        assert!(!screen.hint.is_empty());
+        let limit = MAX_ASSISTANT_SUBMIT_TEXT_BYTES - "/recall-spaces house:food ".len();
+        let mut screen = composing(vec![fact("food")]);
+        screen.insert(&"a".repeat(limit + 1));
+        assert!(screen.draft.is_empty() && screen.hint.contains(&limit.to_string()));
+        screen.insert(&"a".repeat(limit));
+        assert!(matches!(
+            enter(&mut screen),
+            Some(Command::SubmitWithFacts { text, .. }) if text.len() == limit
+        ));
+        // A fact added afterwards can make the text too long.
+        let mut screen = composing(Vec::new());
+        screen.insert(&"a".repeat(limit + 1));
+        screen.pick(fact("food"));
+        assert!(enter(&mut screen).is_none());
+        assert_eq!(screen.draft.len(), limit + 1);
+        assert!(tap(&mut screen, KeyCode::Char('1'), KeyModifiers::ALT).is_none());
+        assert!(matches!(
+            enter(&mut screen),
+            Some(Command::Submit { text, review }) if text.len() == limit + 1 && review == "page"
+        ));
+    }
+
+    #[test]
+    fn a_prepared_message_is_confirmed_together_with_its_facts() -> Result<(), String> {
+        let (sender, _commands) = mpsc::channel(1);
+        let mut screen = composing(vec![fact("food")]);
+        screen.insert("Question with a file");
+        screen.document = true;
+        assert!(enter(&mut screen).is_none());
+        let prompt = screen.confirmation.as_ref().map(|(prompt, _)| prompt);
+        assert!(prompt.is_some_and(|prompt| {
+            prompt.contains("Question with a file") && prompt.contains("house / food · v3")
+        }));
+        (screen.reviewed_end, screen.maximum) = (true, 0);
+        let command = tap(&mut screen, KeyCode::Char('y'), KeyModifiers::NONE);
+        let command = command.ok_or("no message")?;
+        assert!(matches!(
+            &command,
+            Command::SubmitWithFacts { text, facts, review }
+                if text.as_str() == "Question with a file" && facts.len() == 1 && review == "page"
+        ));
+        // A refused document needs its review again.
+        screen.request(command, &sender)?;
+        screen.show(Ok(View {
+            recall_refused: true,
+            ..chat("")
+        }));
+        assert_eq!(screen.draft.as_str(), "Question with a file");
+        assert!(enter(&mut screen).is_none() && screen.confirmation.is_some());
+        // The text of a prepared answer is refused as a whole.
+        let mut screen = composing(vec![fact("food")]);
+        screen.confirm(
+            "/persona Question".into(),
+            Command::Submit {
+                text: Zeroizing::new("/persona Question".into()),
+                review: "page".into(),
+            },
+        );
+        assert!(screen.confirmation.is_none() && !screen.hint.is_empty());
         Ok(())
     }
 

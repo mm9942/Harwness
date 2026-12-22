@@ -8,13 +8,13 @@ use harw_protocol::dod::{
     TriageAnswer,
     incident::{
         CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceRef, EvidenceSource,
-        FindingOccurrence, HypothesisKind, IncidentHypothesis, MAX_CANDIDATE_EVIDENCE,
-        SecurityActionCandidate, Uncertainty, containment_state,
+        FindingOccurrence, HypothesisKind, IncidentHypothesis, IncidentRecord,
+        MAX_CANDIDATE_EVIDENCE, SecurityActionCandidate, Uncertainty, containment_state,
     },
 };
 use harw_runtime::dod_watch::{
     IncidentError, IncidentFacts, IncidentOwner, OwnedIncident, append_candidate, hand_over,
-    read_incident, record_incident,
+    read_incident, read_incidents, record_incident,
 };
 use harw_session_host::HostError;
 use harw_types::{
@@ -350,9 +350,11 @@ impl Evidence {
             }
             Proposal::VerifyEvidence => verify,
             Proposal::ReviewOriginalQuestion => {
-                self.ticket.clone().map_or(verify, |ticket| {
-                    CandidateOperation::HumanQuestion { ticket }
-                })
+                self.ticket
+                    .clone()
+                    .map_or(verify, |ticket| CandidateOperation::HumanQuestion {
+                        ticket,
+                    })
             }
             Proposal::ReviewProtectionWithOperator => {
                 let Some(live) = self.live.as_ref().filter(|_| self.target.is_some()) else {
@@ -578,6 +580,11 @@ fn observe_incident<'a>(
     record_incident(owner, facts).map_err(incident_error)
 }
 
+/// Every stored record of this owner. Reads only.
+pub(super) fn recorded(locked: &Locked<'_>) -> Result<Vec<IncidentRecord>> {
+    read_incidents(&incident_owner(locked)?).map_err(incident_error)
+}
+
 /// One stored record with its derived phases. Reads only.
 pub(super) fn show_incident(locked: &Locked<'_>, id: &str) -> Result<Value> {
     let bad = || denied("Vorfall benötigt seine exakte ID.");
@@ -792,8 +799,8 @@ pub(super) fn present(
                 .expires_unix
                 .min(created_unix.saturating_add(PROPOSAL_SECS)),
         };
-        let candidate = SecurityActionCandidate::propose(incident.record(), draft)
-            .ok_or(HostError::Revoked)?;
+        let candidate =
+            SecurityActionCandidate::propose(incident.record(), draft).ok_or(HostError::Revoked)?;
         let revision = incident.record().revision;
         let id = append_candidate(&mut incident, revision, candidate).map_err(incident_error)?;
         let revision = incident.record().revision;

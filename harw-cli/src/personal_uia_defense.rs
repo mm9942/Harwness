@@ -568,7 +568,8 @@ fn status(session: &Session<'_>, locked: &Locked<'_>, frame: Option<&Frame>) -> 
         "principal": a.principal, "source":a.source,
         "expires_unix": shown_end(a.expires_unix), "until_revoked": a.permanent(),
         "grant":grant.map(grant_view), "destination":processor::destination(a.processor()),
-        "processing":a.processor().map(|chosen| processor::described(home, profile, chosen)),
+        "processing":a.processor()
+            .map(|chosen| processor::described(home, profile, chosen, grant)),
         "available_processors":processor::offered(home, profile, stored),
         "defense_authority":false,
         "learning": grant.filter(|g| g.learn).and_then(|_|frame)
@@ -781,10 +782,12 @@ fn change(
     }
     // Part of the confirmation, so that a changed route needs a new preview.
     if matches!(purpose, "assign" | "grant_read")
-        && let Some(chosen) = next.assignment.as_ref().and_then(Assignment::processor)
+        && let Some(assignment) = &next.assignment
+        && let Some(chosen) = assignment.processor()
     {
         let profile = session.target.profile_name();
-        view["processing"] = processor::described(&session.home, profile, chosen);
+        let grant = assignment.grant.as_ref();
+        view["processing"] = processor::described(&session.home, profile, chosen, grant);
     }
     commit(&locked, next, purpose, review, view)
 }

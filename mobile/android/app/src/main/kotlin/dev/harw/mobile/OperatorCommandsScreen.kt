@@ -715,14 +715,21 @@ private fun visibleOperatorExpression(text: String): String = buildString {
     var index = 0
     while (index < text.length) {
         val codePoint = text.codePointAt(index)
-        val hidden = codePoint != '\n'.code && (Character.isISOControl(codePoint) ||
-            Character.getType(codePoint) == Character.FORMAT.toInt() ||
-            codePoint in 0x2028..0x2029 || codePoint in 0xe0000..0xe007f)
-        if (hidden) append("\\u{").append(codePoint.toString(16)).append('}')
-        else appendCodePoint(codePoint)
+        if (codePoint != '\n'.code && isHiddenExpressionCharacter(codePoint)) {
+            append("\\u{").append(codePoint.toString(16)).append('}')
+        } else appendCodePoint(codePoint)
         index += Character.charCount(codePoint)
     }
 }
+
+/** Besides controls and format characters, every code point that Unicode lets a display ignore. */
+private fun isHiddenExpressionCharacter(codePoint: Int): Boolean =
+    Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT.toInt() ||
+        when (codePoint) {
+            0x034f, in 0x115f..0x1160, in 0x17b4..0x17b5, in 0x180b..0x180f, in 0x2028..0x2029, 0x2065,
+            0x3164, in 0xfe00..0xfe0f, 0xffa0, in 0xfff0..0xfffb, in 0xe0000..0xe0fff -> true
+            else -> false
+        }
 
 @Composable
 private fun ProfileDetails(profile: MobileCommandProfile) {

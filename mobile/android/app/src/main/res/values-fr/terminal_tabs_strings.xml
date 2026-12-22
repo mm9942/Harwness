@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_tab_new">Nouvelle session</string>
+    <string name="terminal_tab_opening">Ouverture de la session…</string>
+    <string name="terminal_tab_choose_host">Choisissez un hôte</string>
+    <string name="terminal_tab_menu">Menu de la session</string>
+    <string name="terminal_tab_duplicate">Dupliquer</string>
+    <string name="terminal_tab_folder">Dossier de départ : %1$s</string>
+    <string name="terminal_tab_folder_unknown">Dossier de départ inconnu. Une copie démarre dans le dossier habituel du profil.</string>
+    <string name="terminal_tab_limit_host">L’hôte n’accepte pas d’autre session de terminal pour le moment. Fermez-y une session, puis réessayez.</string>
+    <string name="terminal_tab_host_missing">Cet hôte n’est plus disponible pour les terminaux.</string>
+    <string name="terminal_tab_no_profile">Cet hôte ne propose aucun profil de terminal.</string>
+    <string name="terminal_tab_ending">Fermeture de la session…</string>
+    <string name="terminal_tab_end_unconfirmed">La fermeture n’est pas confirmée. La session est peut-être encore active.</string>
+    <string name="terminal_tab_not_ended">La session n’a pas été fermée.</string>
+    <string name="terminal_tab_retry">Réessayer</string>
+    <string name="terminal_tab_close_view">Fermer seulement la vue</string>
+</resources>

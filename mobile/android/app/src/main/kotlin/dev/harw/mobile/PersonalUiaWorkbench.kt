@@ -97,7 +97,7 @@ internal fun validFullNote(content: MobilePersonalUiaNoteContent) = validNoteTit
 
 /** Previews of a full note change nothing. Only the reviewed change is a write. */
 internal fun Command.writesNote() = this is Command.Create || this is Command.Save || this is Command.Delete ||
-    this is Command.ApplyChange
+    this is Command.ApplyChange || this is Command.SaveRun
 
 private class WorkbenchReview(val reply: Response, val started: Long) {
     fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
@@ -186,7 +186,8 @@ internal fun PersonalUiaWorkbench(
         if (!current() || !idle() || active !== window || window.running != null ||
             window.page !== expected
         ) return
-        val first = command is Command.Notes || command is Command.FullNotes || command is Command.Scheduled
+        val first = command is Command.Notes || command is Command.FullNotes || command is Command.Scheduled ||
+            command is Command.Runs
         val review = expected?.reply?.review.takeUnless { first }
         if (!first && (expected == null || review == null || expected.remaining() == 0L)) return
         if (command.writesNote() && expected?.reply?.writable != true) return

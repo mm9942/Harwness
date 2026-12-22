@@ -72,7 +72,7 @@
     <string name="uia_defense_duty_diagnose">Buscar la causa</string>
     <string name="uia_defense_duty_diagnose_detail">Examina un hallazgo con más detalle.</string>
     <string name="uia_defense_duty_chat_evidence">Comentar las pruebas en el chat</string>
-    <string name="uia_defense_duty_chat_evidence_detail">Puede mencionar pruebas autorizadas en la conversación.</string>
+    <string name="uia_defense_duty_chat_evidence_detail">Puede mencionar pruebas autorizadas en la conversación. Si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto de los hallazgos.</string>
     <string name="uia_defense_duty_custody">Llevar el registro de pruebas</string>
     <string name="uia_defense_duty_custody_detail">Anota quién ha visto cada prueba.</string>
     <string name="uia_defense_observe_only">Solo observar</string>

@@ -93,6 +93,7 @@ impl Gateway {
             node: owner.node.clone(),
             profiles: BTreeMap::from([(profile.info.id.clone(), profile)]),
             grants,
+            expressions: None,
             journal,
             journal_unavailable: AtomicBool::new(false),
             table: Mutex::new(Table::default()),
@@ -148,6 +149,7 @@ impl Gateway {
             owner: self.owner.clone(),
             revision: 1,
             recovery: None,
+            mode: Mode::Argv,
             status: CommandStatus {
                 receipt,
                 profile: "maintenance".into(),

@@ -65,6 +65,8 @@ mod assistant_live;
 #[cfg(feature = "onion")]
 mod assistant_presentation;
 #[cfg(feature = "onion")]
+mod assistant_recall;
+#[cfg(feature = "onion")]
 mod assistant_submit_receipt;
 mod builder;
 #[cfg(feature = "cloud-files")]
@@ -108,8 +110,9 @@ mod rollover_error;
 #[cfg(feature = "operator-command")]
 pub use operator_command::{
     OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection, OperatorCommandError,
-    OperatorCommandEvent, OperatorCommandIntent, OperatorCommandOutput, OperatorCommandProfile,
-    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, operator_command_text,
+    OperatorCommandEvent, OperatorCommandExpressionProfile, OperatorCommandIntent,
+    OperatorCommandOutput, OperatorCommandProfile, OperatorCommandReceipt, OperatorCommandState,
+    OperatorCommandStatus, operator_command_text,
 };
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -159,7 +162,12 @@ pub use assistant_live::{
 #[cfg(feature = "onion")]
 pub use assistant_presentation::{
     AssistantCooperationView, AssistantPresentationClient, DodReader, EndpointListing,
-    EndpointVisit,
+    EndpointVisit, ResultComparison,
+};
+#[cfg(feature = "onion")]
+pub use assistant_recall::{
+    AssistantRecallError, AssistantRecallPrefix, AssistantRecallSelection,
+    MAX_ASSISTANT_RECALL_FACTS,
 };
 #[cfg(feature = "onion")]
 pub use assistant_submit_receipt::{

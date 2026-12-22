@@ -12,7 +12,8 @@
 //! [`crate::policy::DodTaintPolicy`], die den Modus kennt.
 //!
 //! # Verantwortung
-//! Dieses Modul hält nur das Vokabular und den Zustand:
+//! Dieses Modul hält Vokabular und Zustand des Taints und, davon unabhängig,
+//! zwei Vermerke desselben Turns zu befristeten Rechten:
 //! - die **eine** Quelle der Wahrheit für Auslöser ([`is_dod_tool`]) und
 //!   betroffene Werkzeuge ([`is_taint_gated`], [`JOB_READ_ONLY_TOOLS`],
 //!   [`TAINT_GATED_HOST_TOOLS`]);
@@ -23,7 +24,12 @@
 //!   Aufruf zu einem getainteten Turn gehört;
 //! - den Grundtext für die Rückfrage ([`TAINT_REASON`], [`ask_reason`],
 //!   [`pending_ask_reason`]) und für die Ablehnung, wo niemand antworten
-//!   kann ([`unanswerable_reason`]).
+//!   kann ([`unanswerable_reason`]);
+//! - den Fragetext zu einem befristeten Recht (`agent.grant`), den der
+//!   Spawner vor der Rückfrage geschrieben hat; [`pending_ask_reason`] zeigt
+//!   ihn an;
+//! - die Ids der Ausgänge erbetener Rechte, die dem Turn schon mitgeteilt
+//!   sind.
 //!
 //! # Zuschreibung der Rückfrage
 //! Den Grund „nach DoD-Abfrage in diesem Turn" zeigt eine Oberfläche nur,
@@ -32,7 +38,7 @@
 //! [`crate::policy::DodTaintPolicy`] (oder ihr modusblinder Fallback)
 //! `AskUser` lieferte ([`DodTaint::note_ask`]). Fragt unter Full Access ein
 //! anderer Handler, oder fragt `job.stop` im Modus `ask` ohne Taint, gibt
-//! [`pending_ask_reason`] `None`.
+//! [`pending_ask_reason`] keinen Taint-Grund.
 //!
 //! # Lebensdauer des Taints
 //! - **Gesetzt**, wenn ein `dod.*`-Aufruf abgefertigt wurde — auch wenn er
@@ -54,7 +60,7 @@
 //! # Nebenläufigkeit
 //! [`DodTaint`] teilt seinen Zustand über `Arc<Mutex<_>>`; Klone sehen
 //! denselben Stand. Ein vergifteter Lock wird aufgelöst — der Zustand sind
-//! zwei Listen von Ids, die auch nach einer Panik gültig bleiben
+//! kurze Listen, die auch nach einer Panik gültig bleiben
 //! (fail-closed: ein einmal gesetzter Taint geht dabei nicht verloren). Der
 //! Prüfkontext ist ein Tokio-Task-Local und gilt genau für das Future, das
 //! [`with_review_taint`] umschließt.
@@ -81,7 +87,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use harw_tools::ToolCall;
-use harw_types::{ToolCallId, TurnId};
+use harw_types::{ItemId, ToolCallId, TurnId};
 
 use crate::session::AgentSession;
 
@@ -135,6 +141,10 @@ const MAX_TRACKED_TURNS: usize = 16;
 /// Einträge entsteht nur bei einem über viele Turns wiederverwendeten
 /// Steuerblock. Verdrängt wird der älteste Eintrag.
 const MAX_TRACKED_ASKS: usize = 16;
+
+/// Wie viele mitgeteilte Ausgänge ein [`DodTaint`] höchstens behält;
+/// verdrängt wird der älteste.
+const MAX_TRACKED_OUTCOMES: usize = 64;
 
 tokio::task_local! {
     // Ob der gerade geprüfte Werkzeugaufruf zu einem getainteten Turn
@@ -254,10 +264,18 @@ struct TaintState {
     // Rückfragen, die der Taint verursacht hat, als (Turn, Call), älteste
     // zuerst; höchstens `MAX_TRACKED_ASKS`.
     asks: Vec<(TurnId, ToolCallId)>,
+    // Fragetexte zu befristeten Rechten, unabhängig vom Taint, älteste
+    // zuerst; höchstens `MAX_TRACKED_ASKS`.
+    questions: Vec<(TurnId, ToolCallId, String)>,
+    // Schon mitgeteilte Ausgänge erbetener Rechte, unabhängig vom Taint,
+    // älteste zuerst; höchstens `MAX_TRACKED_OUTCOMES`.
+    told: Vec<(TurnId, ItemId)>,
 }
 
 /// Der DoD-Taint eines Turns: welche Turns ein `dod.*`-Werkzeug abgefertigt
 /// haben und bei welchen Aufrufen der Taint eine Rückfrage verursacht hat.
+/// Dazu, unabhängig vom Taint, die Vermerke zu befristeten Rechten (siehe
+/// Moduldoku).
 ///
 /// # Beschreibung
 /// Liegt im [`crate::turn_loop::TurnControl`] eines Turns; Klone teilen den
@@ -273,12 +291,14 @@ pub struct DodTaint {
 }
 
 impl std::fmt::Debug for DodTaint {
-    /// Zeigt nur Anzahlen, keine Ids.
+    /// Zeigt nur Anzahlen, keine Ids und keinen Fragetext.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state();
         f.debug_struct("DodTaint")
             .field("tainted_turns", &state.turns.len())
             .field("taint_asks", &state.asks.len())
+            .field("questions", &state.questions.len())
+            .field("told_outcomes", &state.told.len())
             .finish()
     }
 }
@@ -293,7 +313,8 @@ impl DodTaint {
         Self::default()
     }
 
-    // Ein vergifteter Lock hält nur Ids: der letzte Stand bleibt gültig.
+    // Ein vergifteter Lock hält nur einfache Listen: der letzte Stand bleibt
+    // gültig.
     fn state(&self) -> MutexGuard<'_, TaintState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -392,6 +413,59 @@ impl DodTaint {
             .iter()
             .any(|(asked_turn, asked_call)| asked_turn == turn && asked_call == call)
     }
+
+    /// Hinterlegt den Fragetext zu `call` in `turn`, unabhängig vom Taint.
+    /// Derselbe Aufruf ersetzt seinen Text.
+    pub(crate) fn note_question(&self, turn: &TurnId, call: &ToolCallId, question: String) {
+        let mut state = self.state();
+        if let Some((_, _, text)) = state
+            .questions
+            .iter_mut()
+            .find(|(asked_turn, asked_call, _)| asked_turn == turn && asked_call == call)
+        {
+            *text = question;
+            return;
+        }
+        state.questions.push((turn.clone(), call.clone(), question));
+        let excess = state.questions.len().saturating_sub(MAX_TRACKED_ASKS);
+        if excess > 0 {
+            state.questions.drain(..excess);
+        }
+    }
+
+    /// Der hinterlegte Fragetext zu `call` in `turn`.
+    pub(crate) fn question_in(&self, turn: &TurnId, call: &ToolCallId) -> Option<String> {
+        self.state()
+            .questions
+            .iter()
+            .find(|(asked_turn, asked_call, _)| asked_turn == turn && asked_call == call)
+            .map(|(_, _, text)| text.clone())
+    }
+
+    /// Hält fest, dass der Ausgang `id` dem Turn mitgeteilt ist.
+    pub(crate) fn note_told(&self, turn: &TurnId, id: &ItemId) {
+        let mut state = self.state();
+        if state
+            .told
+            .iter()
+            .any(|(told_turn, told)| told_turn == turn && told == id)
+        {
+            return;
+        }
+        state.told.push((turn.clone(), id.clone()));
+        let excess = state.told.len().saturating_sub(MAX_TRACKED_OUTCOMES);
+        if excess > 0 {
+            state.told.drain(..excess);
+        }
+    }
+
+    /// Ob der Ausgang `id` dem Turn schon mitgeteilt ist.
+    pub(crate) fn was_told(&self, turn: &TurnId, id: &ItemId) -> bool {
+        self.state()
+            .told
+            .iter()
+            .any(|(told_turn, told)| told_turn == turn && told == id)
+    }
 }
 
 /// Führt `review` mit dem Taint-Stand des geprüften Aufrufs im Prüfkontext
@@ -483,30 +557,76 @@ pub(crate) fn note_session_ask(session: &AgentSession, call: &ToolCallId) -> boo
     }
 }
 
-/// Der Taint-Grund der offenen Rückfrage von `session`, falls es einen gibt.
+/// Hinterlegt den Fragetext zu `call` im laufenden Turn von `session` (siehe
+/// [`DodTaint::note_question`]).
+///
+/// # Returns
+/// `false` ohne laufenden Turn oder ohne hinterlegten Steuerblock: die Frage
+/// ließe sich dann nicht anzeigen.
+pub(crate) fn note_session_question(
+    session: &AgentSession,
+    call: &ToolCallId,
+    question: String,
+) -> bool {
+    match (session.active_turn_control(), session.current_turn()) {
+        (Some(control), Some(turn)) => {
+            control.dod_taint().note_question(turn, call, question);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Hält fest, dass der Ausgang `id` im laufenden Turn von `session`
+/// mitgeteilt ist (siehe [`DodTaint::note_told`]).
+pub(crate) fn note_session_told(session: &AgentSession, id: &ItemId) {
+    if let (Some(control), Some(turn)) = (session.active_turn_control(), session.current_turn()) {
+        control.dod_taint().note_told(turn, id);
+    }
+}
+
+/// Ob der Ausgang `id` im laufenden Turn von `session` schon mitgeteilt ist;
+/// `false` ohne laufenden Turn oder ohne hinterlegten Steuerblock.
+pub(crate) fn session_was_told(session: &AgentSession, id: &ItemId) -> bool {
+    match (session.active_turn_control(), session.current_turn()) {
+        (Some(control), Some(turn)) => control.dod_taint().was_told(turn, id),
+        _ => false,
+    }
+}
+
+/// Der Grund der offenen Rückfrage von `session`, falls der Turn einen kennt.
 ///
 /// # Beschreibung
-/// Für Oberflächen (TUI-Freigabedialog, Kanäle): liefert den Text aus
-/// [`ask_reason`], wenn die Sitzung auf eine Freigabe wartet, die der Taint
-/// verursacht hat ([`DodTaint::note_ask`]). Hat ein anderer Handler gefragt
-/// (etwa unter Full Access, wo die Taint-Regel nicht gilt), bleibt es bei
-/// `None` — die Oberfläche zeigt dann ihren eigenen Grund.
+/// Für Oberflächen (TUI-Freigabedialog, Kanäle). Zwei Gründe sind möglich:
+/// - der Taint-Grund ([`ask_reason`]), wenn der Taint die Rückfrage verursacht
+///   hat ([`DodTaint::note_ask`]). Hat ein anderer Handler gefragt (etwa unter
+///   Full Access, wo die Taint-Regel nicht gilt), fehlt er;
+/// - der Fragetext zu einem befristeten Recht (`agent.grant`), den der Spawner
+///   vor der Rückfrage geschrieben hat.
+///
+/// Treffen beide zu, steht der Fragetext vorn und der Taint-Grund in der Zeile
+/// darunter. Bei `None` zeigt die Oberfläche ihren eigenen Grund.
 ///
 /// # Arguments
 /// - `session` (`&AgentSession`): die pausierte Sitzung.
 ///
 /// # Returns
 /// `Some(grund)` oder `None` (keine offene Rückfrage, kein laufender Turn
-/// oder eine Rückfrage, die der Taint nicht verursacht hat).
+/// oder eine Rückfrage ohne einen dieser Gründe).
 #[must_use]
 pub fn pending_ask_reason(session: &AgentSession) -> Option<String> {
     let pending = session.pending_approval()?;
     let control = session.active_turn_control()?;
     let turn = session.current_turn()?;
-    control
-        .dod_taint()
+    let taint = control.dod_taint();
+    let dod = taint
         .asked_in(turn, &pending.call.id)
-        .then(|| ask_reason(pending.call.name.as_str()))
+        .then(|| ask_reason(pending.call.name.as_str()));
+    let question = taint.question_in(turn, &pending.call.id);
+    match (question, dod) {
+        (Some(question), Some(dod)) => Some(format!("{question}\n{dod}")),
+        (question, dod) => question.or(dod),
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +778,53 @@ mod tests {
         assert!(taint.asked_in(&turn, newest));
         assert!(!taint.asked_in(&turn, oldest));
         assert_eq!(taint.state().asks.len(), MAX_TRACKED_ASKS);
+        Ok(())
+    }
+
+    /// Ein Fragetext gilt genau für sein Paar aus Turn und Call, auch ohne
+    /// Taint; derselbe Aufruf ersetzt ihn, der älteste fällt heraus.
+    #[test]
+    fn questions_are_kept_per_call_replaced_and_bounded() -> TestResult {
+        let taint = DodTaint::new();
+        let turn = TurnId::new();
+        let first = ToolCallId::new();
+        taint.note_question(&turn, &first, "geheimer Text".to_owned());
+        taint.note_question(&turn, &first, "neuer Text".to_owned());
+        assert_eq!(
+            taint.question_in(&turn, &first).as_deref(),
+            Some("neuer Text")
+        );
+        assert_eq!(taint.question_in(&TurnId::new(), &first), None);
+        assert_eq!(taint.question_in(&turn, &ToolCallId::new()), None);
+        assert!(!taint.is_tainted_in(&turn), "eine Frage taintet nicht");
+        assert!(!format!("{taint:?}").contains("Text"), "{taint:?}");
+
+        for _ in 0..MAX_TRACKED_ASKS {
+            taint.note_question(&turn, &ToolCallId::new(), "x".to_owned());
+        }
+        assert_eq!(taint.state().questions.len(), MAX_TRACKED_ASKS);
+        assert_eq!(taint.question_in(&turn, &first), None);
+        Ok(())
+    }
+
+    /// Mitgeteilte Ausgänge gelten je Turn, zählen einmal und bleiben begrenzt.
+    #[test]
+    fn told_outcomes_are_kept_per_turn_and_bounded() -> TestResult {
+        let taint = DodTaint::new();
+        let turn = TurnId::new();
+        let first = ItemId::new();
+        assert!(!taint.was_told(&turn, &first));
+        taint.note_told(&turn, &first);
+        taint.note_told(&turn, &first);
+        assert!(taint.was_told(&turn, &first));
+        assert!(!taint.was_told(&TurnId::new(), &first), "anderer Turn");
+        assert_eq!(taint.state().told.len(), 1);
+
+        for _ in 0..MAX_TRACKED_OUTCOMES {
+            taint.note_told(&turn, &ItemId::new());
+        }
+        assert_eq!(taint.state().told.len(), MAX_TRACKED_OUTCOMES);
+        assert!(!taint.was_told(&turn, &first));
         Ok(())
     }
 

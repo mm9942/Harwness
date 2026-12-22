@@ -1,11 +1,18 @@
 //! Profil-Index: TUI-Sessions des Profil-Stores fuer das Teilen (Plan §3.2, §3.4).
 //!
 //! Dieses Modul enthaelt nur den Trait und die Typen; die Implementierung liegt in
-//! `harw-cli/src/profile_index.rs`. Alle Index-Methoden sind lesend.
+//! `harw-cli/src/profile_index.rs`. Alle Index-Methoden sind lesend, bis auf das Binden
+//! einer neuen Session an ihren Projektanteil. Aenderungen am Projektgedaechtnis laufen
+//! nur ueber [`ProjectMemoryAuthority`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use harw_protocol::project_memory::{
+    ProjectCreateParams, ProjectCreateResult, ProjectMemoryBadge, ProjectMemoryChange,
+    ProjectMemoryDeleteParams, ProjectMemoryRelinkParams, ProjectMemorySourcesResult,
+    ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView,
+};
 pub use harw_protocol::session_wire::ShareMode;
 use harw_protocol::session_wire::{
     HolderInfo, HolderKind as WireHolderKind, LastOrigin as WireLastOrigin, PageParams,
@@ -224,9 +231,83 @@ pub struct ResolvedProject {
     pub label: String,
 }
 
-/// Nur-Lese-Index ueber `<profile>/sessions`. Implementiert in `harw-cli/src/profile_index.rs`.
-/// Alle Methoden sind synchron, fehlertolerant (eine schlechte Datei ueberspringt nur sich selbst)
-/// und schreiben nie.
+/// Wird direkt vor jedem dauerhaften Schritt aufgerufen. Ein Fehler beendet die Aenderung.
+pub type Admitted<'a> = &'a dyn Fn() -> Result<(), HostError>;
+
+/// Ergebnis einer Aenderung am Projektgedaechtnis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectMemoryOutcome<T> {
+    Done(T),
+    /// Es wurde nichts veraendert; der Besitzer muss die Aenderung erst bestaetigen.
+    ConfirmFirst,
+}
+
+/// Projekte mit eigenem Gedaechtnis: anlegen, ansehen, aendern, loeschen. Alle Methoden
+/// blockieren. Der Host hat den Besitzer bereits zugelassen und die Anfrage geprueft.
+///
+/// `confirmed` heisst: der Besitzer hat genau diese Anfrage bestaetigt. Ohne Bestaetigung
+/// antwortet eine Aenderung, die eine braucht, vor dem ersten Schreiben mit
+/// [`ProjectMemoryOutcome::ConfirmFirst`]. Ist nach dem ersten Schreiben etwas ungewiss,
+/// lautet die Antwort `Unknown`, nie "nichts geaendert". Fehlertexte enthalten weder
+/// Pfade noch Eingaben.
+pub trait ProjectMemoryAuthority: Send + Sync {
+    /// # Errors
+    /// `HostError`, solange noch nichts geschrieben wurde.
+    fn create(
+        &self,
+        params: &ProjectCreateParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError>;
+    /// # Errors
+    /// `HostError::NotFound` fuer einen unbekannten Projektschluessel.
+    fn view(&self, target: &ProjectMemoryTarget) -> Result<ProjectMemoryView, HostError>;
+    /// Freigegebene Projekte, die `target` als Quelle waehlen kann.
+    ///
+    /// # Errors
+    /// `HostError::NotFound` fuer einen unbekannten Projektschluessel.
+    fn sources(
+        &self,
+        target: &ProjectMemoryTarget,
+    ) -> Result<ProjectMemorySourcesResult, HostError>;
+    /// # Errors
+    /// `HostError`, solange noch nichts geschrieben wurde.
+    fn update(
+        &self,
+        params: &ProjectMemoryUpdateParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError>;
+    /// Entscheidung ueber einen gesperrten Ordner; immer mit Bestaetigung.
+    ///
+    /// # Errors
+    /// `HostError`, solange noch nichts geschrieben wurde.
+    fn relink(
+        &self,
+        params: &ProjectMemoryRelinkParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError>;
+    /// Loescht das Projektgedaechtnis; immer mit Bestaetigung.
+    ///
+    /// # Errors
+    /// `HostError`, solange noch nichts geschrieben wurde.
+    fn delete(
+        &self,
+        params: &ProjectMemoryDeleteParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError>;
+}
+
+/// Index ueber `<profile>/sessions`. Implementiert in `harw-cli/src/profile_index.rs`.
+/// Alle Methoden sind synchron und fehlertolerant (eine schlechte Datei ueberspringt nur sich
+/// selbst); ausser `bind_new_session` und `bind_fork` schreiben sie nie.
+///
+/// `projects`, `page`, `row`, `newest`, `resolve_project` und `resolve_existing_project` liefern
+/// nur gewoehnliche Projekte und Sessions. Projekte mit eigenem Gedaechtnis erscheinen
+/// ausschliesslich ueber die Methoden mit `isolated` im Namen; der Host ruft diese nur fuer
+/// Verbindungen auf, die `project_memory_v1` ausgehandelt haben.
 pub trait ProfileIndex: Send + Sync {
     /// Transcript-Wurzel (= `profile_sessions_root`).
     fn sessions_root(&self) -> &Path;
@@ -285,6 +366,73 @@ pub trait ProfileIndex: Send + Sync {
     /// # Errors
     /// `HostError` bei Speicherfehlern.
     fn workdir(&self, id: &SessionId) -> Result<Option<PathBuf>, HostError>;
+    /// Verwaltung der Projekte mit eigenem Gedaechtnis; `None` = dieser Index kennt keine.
+    fn project_memory(&self) -> Option<&dyn ProjectMemoryAuthority> {
+        None
+    }
+    /// Wie [`Self::projects`], dazu Projekte mit eigenem Gedaechtnis.
+    ///
+    /// # Errors
+    /// Wie [`Self::projects`].
+    fn projects_with_isolated(&self, params: &ProjectsParams) -> Result<ProjectPage, HostError> {
+        self.projects(params)
+    }
+    /// Wie [`Self::page`], dazu Sessions der eigenen Projektanteile.
+    ///
+    /// # Errors
+    /// Wie [`Self::page`].
+    fn page_with_isolated(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
+        self.page(params)
+    }
+    /// Wie [`Self::row`], dazu Sessions der eigenen Projektanteile.
+    ///
+    /// # Errors
+    /// Wie [`Self::row`].
+    fn row_with_isolated(&self, id: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+        self.row(id)
+    }
+    /// Schluessel eines nutzbaren Projekts mit eigenem Gedaechtnis -> geprueft Root.
+    /// Legt nie etwas an.
+    ///
+    /// # Errors
+    /// `HostError` bei Speicherfehlern.
+    fn resolve_isolated_project(
+        &self,
+        _project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
+        Ok(None)
+    }
+    /// `Some` nur fuer eine Session, die an einen aktiven Projektanteil dieses Hosts
+    /// gebunden ist.
+    ///
+    /// # Errors
+    /// `HostError` bei Speicherfehlern.
+    fn session_badge(&self, _id: &SessionId) -> Result<Option<ProjectMemoryBadge>, HostError> {
+        Ok(None)
+    }
+    /// Bindet eine neue Session an den Projektanteil von `project`, bevor irgendetwas unter
+    /// ihrer ID geschrieben wird. Ein gewoehnliches Projekt braucht keine Bindung.
+    ///
+    /// # Errors
+    /// `HostError::Denied`, wenn das Projekt gerade nicht nutzbar ist.
+    fn bind_new_session(
+        &self,
+        _id: &SessionId,
+        _project: &ResolvedProject,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Bindet eine Kopie an denselben Projektanteil wie ihre Quelle, bevor irgendetwas unter
+    /// ihrer ID geschrieben wird. Ohne eigene Umsetzung wird eine gebundene Quelle abgelehnt.
+    ///
+    /// # Errors
+    /// `HostError::Denied`, wenn die Quelle gebunden und ihr Anteil nicht nutzbar ist.
+    fn bind_fork(&self, source: &SessionId, _new: &SessionId) -> Result<(), HostError> {
+        match harw_session_store::session_part(self.sessions_root(), source) {
+            Ok(None) => Ok(()),
+            _ => Err(HostError::Denied(DENIED_PROJECT_MEMORY.into())),
+        }
+    }
 }
 
 /// Einstellungen des Teilens (aus `[session_listener]`).
@@ -397,6 +545,8 @@ pub fn wire_holder_kind(kind: HolderKind) -> WireHolderKind {
 
 /// Text fuer DENIED im Lese-Modus.
 pub const DENIED_READ_ONLY: &str = "Gateway teilt nur lesend";
+/// Text fuer DENIED bei einem Projektgedaechtnis, das gerade nicht nutzbar ist.
+pub const DENIED_PROJECT_MEMORY: &str = "project memory is not available for this chat";
 /// Text fuer DENIED ohne Teilen.
 pub const DENIED_NOT_SHARED: &str = "Dieses Gateway teilt keine TUI-Sessions";
 
@@ -491,5 +641,50 @@ mod tests {
             "Session ist gerade belegt"
         );
         assert_eq!(busy_reason(None), "Session ist gerade belegt");
+    }
+
+    /// An index that relies on every default of the trait.
+    struct PlainIndex(PathBuf);
+
+    impl ProfileIndex for PlainIndex {
+        fn sessions_root(&self) -> &Path {
+            &self.0
+        }
+        fn projects(&self, _: &ProjectsParams) -> Result<ProjectPage, HostError> {
+            Err(HostError::NotFound)
+        }
+        fn page(&self, _: &PageParams) -> Result<ProfilePage, HostError> {
+            Err(HostError::NotFound)
+        }
+        fn row(&self, _: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+            Ok(None)
+        }
+        fn newest(&self, _: usize) -> Result<Vec<ProfileRow>, HostError> {
+            Ok(Vec::new())
+        }
+        fn resolve_project(&self, _: &str) -> Result<Option<ResolvedProject>, HostError> {
+            Ok(None)
+        }
+        fn workdir(&self, _: &SessionId) -> Result<Option<PathBuf>, HostError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn default_fork_binding_refuses_a_bound_or_unreadable_source() {
+        let state = tempfile::tempdir().expect("state directory");
+        let index = PlainIndex(state.path().to_path_buf());
+        let (ordinary, bound) = (SessionId::new(), SessionId::new());
+        let new = SessionId::new();
+        assert!(index.bind_fork(&ordinary, &new).is_ok());
+
+        let part = harw_session_store::PartId::parse(&"a".repeat(64)).expect("part id");
+        harw_session_store::bind_session(state.path(), &bound, &part).expect("bind session");
+        assert!(matches!(
+            index.bind_fork(&bound, &new),
+            Err(HostError::Denied(text)) if text == DENIED_PROJECT_MEMORY
+        ));
+        assert!(index.project_memory().is_none());
+        assert!(matches!(index.session_badge(&bound), Ok(None)));
     }
 }

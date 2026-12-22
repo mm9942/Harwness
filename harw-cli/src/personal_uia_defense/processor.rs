@@ -40,8 +40,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Charge, DodAssistantArgs, Evidence, Frame, Result, Session, State, Target, denied, digest, now,
-    with_locked,
+    Charge, DodAssistantArgs, Duty, Evidence, Frame, Grant, Result, Session, State, Target, denied,
+    digest, now, with_locked,
 };
 
 /// Most rows a device accepts in one reply.
@@ -71,6 +71,20 @@ const FIELDS: [&str; 16] = [
     "evidence",
     "counterevidence",
     "uncertainty",
+];
+/// What the chat duty adds for this processor if it is also the chat model.
+const CHAT_FIELDS: [&str; 11] = [
+    "finding_and_incident_ids",
+    "rule_and_severity",
+    "times",
+    "basis_and_coverage",
+    "containment",
+    "origin_sensor_service_container_port_protocol",
+    "occurrence_and_report_counts",
+    "with_orient:triage_receipt_open_question_hypotheses",
+    "with_recommend:stored_recommendations_with_evidence_digest_prefixes",
+    "with_learn:learned_preferences",
+    "to_the_chat_model_if_it_is_this_route",
 ];
 
 fn trusted(home: &Path, profile: &str) -> Option<ResolvedConfig> {
@@ -197,9 +211,18 @@ pub(super) fn disclosure(processor: &Processor) -> Value {
 }
 
 /// The same with the current state of the route. A changed one is not available.
-pub(super) fn described(home: &Path, profile: &str, processor: &Processor) -> Value {
+/// A grant with the chat duty also names what the chat would send.
+pub(super) fn described(
+    home: &Path,
+    profile: &str,
+    processor: &Processor,
+    grant: Option<&Grant>,
+) -> Value {
     let mut view = disclosure(processor);
     view["available"] = json!(approved(home, profile, processor).is_some());
+    if grant.is_some_and(|grant| grant.has(Duty::ChatEvidence)) {
+        view["chat_fields"] = json!(CHAT_FIELDS);
+    }
     view
 }
 
@@ -735,7 +758,7 @@ mod tests {
             let new = chosen(home, PROFILE, "near/small")?;
             assert_ne!(new.revision, old.revision, "{url}");
             assert!(approved(home, PROFILE, &old).is_none(), "{url}");
-            assert_eq!(described(home, PROFILE, &old)["available"], false);
+            assert_eq!(described(home, PROFILE, &old, None)["available"], false);
         }
         provider(
             home,
@@ -752,6 +775,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_grant_with_the_chat_duty_names_the_chat_fields() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        near(home)?;
+        let processor = chosen(home, PROFILE, "near/small")?;
+        let shown = |grant: Option<&Grant>| described(home, PROFILE, &processor, grant);
+        let grant = |duties: &[Duty]| Grant::of(NonZeroU64::MIN, 100, duties);
+        let other = shown(Some(&grant(&[Duty::Orient, Duty::Learn, Duty::Notify])));
+        assert!(other.get("chat_fields").is_none());
+        assert_eq!(other, shown(None));
+        let chat = shown(Some(&grant(&[Duty::ChatEvidence])));
+        assert_eq!(chat["chat_fields"], json!(CHAT_FIELDS));
+        assert_eq!(chat["fields"], json!(FIELDS));
+        Ok(())
+    }
+
+    #[test]
     fn a_reply_offers_eight_routes_and_keeps_the_stored_one_first() -> TestResult {
         let temp = tempfile::tempdir()?;
         let home = temp.path();
@@ -761,7 +801,11 @@ mod tests {
         let stored = chosen(home, PROFILE, "far/z")?;
         let mut changed = stored.clone();
         changed.revision = NonZeroU64::MIN;
-        let rows = offered(home, PROFILE, &[changed.clone(), stored.clone(), stored.clone()]);
+        let rows = offered(
+            home,
+            PROFILE,
+            &[changed.clone(), stored.clone(), stored.clone()],
+        );
         assert_eq!(rows.len(), OFFERED);
         assert_eq!(rows.first(), Some(&stored));
         assert!(!rows.contains(&changed));

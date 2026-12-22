@@ -67,6 +67,8 @@ use std::path::{Path, PathBuf};
 
 /// Approved assistant reminders and bounded read-only source checks.
 pub mod agenda;
+/// Persistent read-only watches which report each event exactly once.
+pub mod watch;
 
 use harw_knowledge::workbench::{
     self, HypothesisStatus, PinState, Retention, Workbench, WorkbenchScope,

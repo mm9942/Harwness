@@ -41,4 +41,17 @@
     <string name="memory_forget_confirm">Oublier cette entrée ?</string>
     <string name="memory_project">Projet · lecture seule</string>
     <string name="memory_partial">Résultats incomplets. Certaines sources sélectionnées sont inaccessibles.</string>
+    <string name="memory_pick_add">Utiliser dans le prochain message</string>
+    <string name="memory_pick_remove">Retirer du prochain message</string>
+    <string name="memory_pick_not_approved">Non approuvée pour l’assistant.</string>
+    <string name="memory_pick_full">Huit entrées sont jointes. Retirez-en une d’abord.</string>
+    <string name="memory_pick_changed">Cette liste n’est plus à jour. Rechargez les entrées.</string>
+    <string name="memory_pick_note">Seul votre prochain message utilise les entrées choisies. Le fournisseur du modèle de l’assistant reçoit leur texte. Un choix reste valable jusqu’à 90 secondes après le chargement.</string>
+    <string name="memory_pick_entry">%1$s/%2$s · version %3$s</string>
+    <string name="memory_pick_stale">%1$s · à choisir de nouveau</string>
+    <string name="memory_pick_detach">Retirer %1$s</string>
+    <string name="memory_pick_again">Une entrée a changé ou sa vérification a expiré. Choisissez-la de nouveau sous « Mémoire et sources » ou retirez-la.</string>
+    <string name="memory_pick_refused">Aucune réponse n’a été confirmée. Une entrée choisie n’est peut-être plus disponible. Consultez les derniers messages avant un nouvel envoi.</string>
+    <string name="memory_pick_command">Un message avec des entrées jointes ne peut pas commencer par « / ».</string>
+    <string name="memory_pick_sources">Mémoire utilisée · %1$s</string>
 </resources>

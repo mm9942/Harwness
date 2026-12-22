@@ -37,10 +37,8 @@ use harw_types::{ContentDigest, NodeId, SessionId};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::{
-    super::{Deployment, Entry, Pin, directory, now_ms},
-    pins,
-};
+use super::super::{Deployment, Entry, Pin, directory, now_ms};
+use super::pins;
 
 /// Raw ML-DSA-87 public key of the locator authority.
 const LOCATOR_AUTHORITY_BYTES: usize = 2592;

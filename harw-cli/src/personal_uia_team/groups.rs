@@ -2481,9 +2481,8 @@ impl Visit<'_> {
                                     // Only now, so that the answer still shows
                                     // the first revision of new work.
                                     let accepted = work.prepared.iter().take(written);
-                                    for request in accepted
-                                        .map(|part| &part.request)
-                                        .chain(&work.stored)
+                                    for request in
+                                        accepted.map(|part| &part.request).chain(&work.stored)
                                     {
                                         self.start_worker(&owner, request);
                                     }
@@ -2893,7 +2892,10 @@ pub(super) mod tests {
     }
 
     /// A request for the review of `review_grant`, with both artifacts.
-    pub(in crate::personal_uia_team) fn ask(grant: &PeerReadGrant, changes: Value) -> TestResult<Change> {
+    pub(in crate::personal_uia_team) fn ask(
+        grant: &PeerReadGrant,
+        changes: Value,
+    ) -> TestResult<Change> {
         let mut spec = json!({
             "brief": "Compare both routes", "criteria": ["Times fit"],
             "artifacts": [ContentDigest::of(b"map"), ContentDigest::of(b"route")],
@@ -3450,7 +3452,10 @@ pub(super) mod tests {
         // One accepted part is kept, and only the other one is requested.
         let requests = change.requests();
         let row = requested_row(&two, &requests[0], ContributionStatus::Pending)?;
-        assert_eq!(parts(&book, listed(vec![row.clone()])?, &change)?, Ok((1, 1)));
+        assert_eq!(
+            parts(&book, listed(vec![row.clone()])?, &change)?,
+            Ok((1, 1))
+        );
         let mut last = requested_row(&three, &requests[1], ContributionStatus::Admitted)?;
         assert_eq!(
             parts(&book, listed(vec![row.clone(), last.clone()])?, &change)?,

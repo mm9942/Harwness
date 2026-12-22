@@ -5,7 +5,7 @@ use harw_protocol::fleet_process::{
     PreparedProcess, ProcessEffect, ProcessFuture, ProcessOffer, ProcessPlacement,
 };
 use harw_protocol::fleet_turn::FleetWorkerPeer;
-use harw_protocol::operator_command::{CommandState, OutputBlock};
+use harw_protocol::operator_command::{CommandState, ExpressionSpec, OutputBlock};
 use harw_types::{DeviceId, NodeId, TenantId};
 use tokio::io::DuplexStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -222,6 +222,64 @@ async fn fleet_commit_executes_the_actual_fixed_c1_owner() -> TestResult {
     let lookup = service
         .admit(enrolled(), Arc::new(|| true))
         .map_err(|error| format!("fixture lookup admission: {error:?}"))?;
+
+    // This fixture has no expression catalog. Every hello gets the plain list,
+    // and an expression is refused whether or not the hello asked for one.
+    let spec = ExpressionSpec {
+        node: worker.clone(),
+        profile: PROFILE.into(),
+        cwd: exact.cwd.clone(),
+        profile_fingerprint: [1; 32],
+        expression: "id".into(),
+    };
+    let receipt = Receipt {
+        request_id: REQUEST.into(),
+        digest: spec
+            .digest()
+            .map_err(|error| format!("fixture expression: {error:?}"))?,
+    };
+    for hello in [Hello::default(), Hello::with_shell_expressions()] {
+        let access = service
+            .admit(enrolled(), Arc::new(|| true))
+            .map_err(|error| format!("fixture command admission: {error:?}"))?
+            .with_shell_expressions();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (_live, closed) = watch::channel(false);
+        let task = tokio::spawn(serve(
+            server,
+            access,
+            closed,
+            Arc::new(|| true),
+            None,
+            false,
+            ApplicationAudit::default(),
+        ));
+        client
+            .send(Message::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+        assert!(matches!(
+            control(&mut client).await?,
+            Server::Ready { profiles } if profiles.contains(&exact)
+        ));
+        request(
+            &mut client,
+            Client::SubmitExpressionV1 {
+                spec: spec.clone(),
+                receipt: receipt.clone(),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            control(&mut client).await?,
+            Server::Error {
+                code: Refusal::Denied
+            }
+        ));
+        assert_eq!(lookup.status(&receipt), Err(Refusal::NotFound));
+        timeout(Duration::from_secs(2), task).await??;
+    }
 
     for (phase, correct) in [false, true, true].into_iter().enumerate() {
         let scope = FleetIngress {

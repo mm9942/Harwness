@@ -592,12 +592,16 @@ async fn run_expression(
 }
 
 /// The expression for review. Besides the characters that the output view
-/// escapes, this makes the remaining invisible ones visible.
+/// escapes, this makes the remaining invisible ones visible: every code point
+/// that Unicode lets a display ignore, and the annotation marks.
 fn visible_expression(expression: &str) -> String {
     let mut shown = String::new();
     for character in operator_command_text(expression.as_bytes()).chars() {
         if matches!(character,
-            '\u{ad}' | '\u{180e}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+            '\u{ad}' | '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' |
+            '\u{180b}'..='\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' |
+            '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' |
+            '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
         {
             shown.extend(character.escape_unicode());
         } else {
@@ -868,6 +872,22 @@ mod tests {
             visible_expression("a\u{202e}b\u{e0041}c\u{ad}"),
             "a\\u{202e}b\\u{e0041}c\\u{ad}"
         );
+        for hidden in [
+            '\u{34f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert_eq!(
+                visible_expression(&format!("a{hidden}b")),
+                format!("a{}b", hidden.escape_unicode())
+            );
+        }
     }
 
     #[test]

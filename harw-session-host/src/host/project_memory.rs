@@ -1,0 +1,1146 @@
+//! Admission of projects with their own memory. The index owns the projects;
+//! this module decides who may ask, whether the owner confirmed exactly this
+//! change, and whether a change may be written at this very moment.
+//!
+//! A connection without the feature never learns that such a project or one of
+//! its chats exists: every gate here answers as if there were none.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use harw_protocol::methods::{
+    METHOD_PROJECT_CREATE, METHOD_PROJECT_MEMORY_DELETE, METHOD_PROJECT_MEMORY_RELINK,
+    METHOD_PROJECT_MEMORY_UPDATE,
+};
+use harw_protocol::project_memory::{
+    PROJECT_MEMORY_WIRE_MINOR, PartId, ProjectConfirmation, ProjectCreateParams,
+    ProjectCreateResult, ProjectMemoryBadge, ProjectMemoryChallenge, ProjectMemoryChange,
+    ProjectMemoryDeleteParams, ProjectMemoryRelinkParams, ProjectMemorySourcesResult,
+    ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView,
+};
+use harw_protocol::session_wire::{PageParams, ProjectsParams};
+use harw_protocol::{ClientCaps, HostedState, PortError};
+use harw_session_store::session_part;
+use harw_types::{PermissionTier, PrincipalKind, SessionId};
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::{HostConnection, HostError, HostInner, ProfileRow, ProfileShare, ShareMode, SlotState};
+use crate::index::{
+    Admitted, ProfilePage, ProjectMemoryAuthority, ProjectMemoryOutcome, ProjectPage,
+    ResolvedProject,
+};
+
+/// Open confirmations per connection; the oldest gives way.
+const MAX_CHALLENGES: usize = 8;
+const CHALLENGE_LIFETIME: Duration = Duration::from_secs(120);
+const DIGEST_DOMAIN: &[u8] = b"harw project memory confirmation v1\0";
+
+const DENIED_FEATURE: &str = "project memory not negotiated";
+const DENIED_MOVE: &str =
+    "a chat cannot move into or out of a project with its own memory; start a new chat there";
+const BUSY_REQUEST: &str = "another project memory request is running";
+const BUSY_CHAT: &str = "a chat of this project is still running";
+
+/// Feature state of one connection.
+pub(super) struct Visit {
+    granted: AtomicBool,
+    /// One request at a time.
+    permit: Arc<Semaphore>,
+    challenges: Mutex<Vec<Challenge>>,
+}
+
+impl Default for Visit {
+    fn default() -> Self {
+        Self {
+            granted: AtomicBool::new(false),
+            permit: Arc::new(Semaphore::new(1)),
+            challenges: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// One change the owner was asked to confirm.
+struct Challenge {
+    token: ProjectConfirmation,
+    digest: [u8; 32],
+    expires: Instant,
+}
+
+impl Visit {
+    fn issue(&self, digest: [u8; 32], now: Instant) -> Result<ProjectMemoryChallenge, HostError> {
+        let failed = || HostError::Storage("project confirmation could not be issued".into());
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| failed())?;
+        let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = ProjectConfirmation::try_from(token).map_err(|_| failed())?;
+        let expires_at = jiff::Timestamp::now()
+            .checked_add(CHALLENGE_LIFETIME)
+            .map_err(|_| failed())?;
+        let mut open = self.challenges.lock().map_err(|_| failed())?;
+        open.retain(|entry| entry.expires > now);
+        if open.len() >= MAX_CHALLENGES {
+            open.remove(0);
+        }
+        open.push(Challenge {
+            token: token.clone(),
+            digest,
+            expires: now + CHALLENGE_LIFETIME,
+        });
+        Ok(ProjectMemoryChallenge {
+            confirmation: token,
+            expires_at,
+        })
+    }
+
+    /// Whether `token` confirms exactly this request. It is spent either way.
+    fn redeem(&self, token: &ProjectConfirmation, digest: &[u8; 32], now: Instant) -> bool {
+        let Ok(mut open) = self.challenges.lock() else {
+            return false;
+        };
+        open.retain(|entry| entry.expires > now);
+        match open.iter().position(|entry| entry.token == *token) {
+            Some(at) => open.remove(at).digest == *digest,
+            None => false,
+        }
+    }
+}
+
+/// Binds a confirmation to one method and one request without its token.
+fn request_digest(method: &str, params: &impl Serialize) -> Result<[u8; 32], HostError> {
+    let request = serde_json::to_vec(params)
+        .map_err(|_| HostError::Protocol("invalid project memory request".into()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(DIGEST_DOMAIN);
+    hasher.update(method.as_bytes());
+    hasher.update([0]);
+    hasher.update(&request);
+    Ok(hasher.finalize().into())
+}
+
+/// What a change came to. `Unknown`: it may have taken effect.
+enum Settled<T> {
+    Done(T),
+    Confirm(ProjectMemoryChallenge),
+    Unknown,
+}
+
+/// The authority's method for one kind of change.
+type Run<P, T> = fn(
+    &dyn ProjectMemoryAuthority,
+    &P,
+    bool,
+    Admitted<'_>,
+) -> Result<ProjectMemoryOutcome<T>, HostError>;
+
+/// The changed project in a result, if there is one.
+type Changed<T> = fn(&T) -> Option<&ProjectMemoryView>;
+
+fn host_error() -> PortError {
+    PortError::Transport("host error".into())
+}
+
+fn changed_view(change: &ProjectMemoryChange) -> Option<&ProjectMemoryView> {
+    match change {
+        ProjectMemoryChange::Applied { memory } => Some(memory),
+        _ => None,
+    }
+}
+
+/// A turn runs, waits or is parked here, or the host holds the chat for one.
+fn occupied(state: &SlotState) -> bool {
+    state.cancel.is_some()
+        || state.parked
+        || state.arbiter.is_running()
+        || state.arbiter.depth() > 0
+        || state.lease.is_some()
+        || matches!(
+            state.record.state,
+            HostedState::Running
+                | HostedState::Queued { .. }
+                | HostedState::WaitingForApproval
+                | HostedState::WaitingForChild
+        )
+}
+
+impl HostInner {
+    /// Idle chats of a changed project rebuild their context with the next
+    /// turn. A running one checks the project again before its next step.
+    fn refresh_project_chats(&self, share: &ProfileShare, memory: &ProjectMemoryView) {
+        let root = share.index.sessions_root();
+        for slot in self.all_slots() {
+            let affected = match session_part(root, &slot.id) {
+                Ok(Some(part)) => memory
+                    .part_id
+                    .as_ref()
+                    .is_some_and(|changed| changed.as_str() == part.as_str()),
+                Ok(None) => share.index.row(&slot.id).ok().flatten().is_some_and(|row| {
+                    row.project_key.as_deref() == Some(memory.project_key.as_str())
+                }),
+                Err(_) => false,
+            };
+            if !affected {
+                continue;
+            }
+            let Ok(mut state) = slot.lock() else { continue };
+            if occupied(&state) {
+                continue;
+            }
+            if self.forget_driver_state(&slot.id).is_err() {
+                tracing::warn!("session host: chat context of a changed project was not dropped");
+            }
+            state.driver_head = None;
+        }
+    }
+
+    /// # Errors
+    /// [`HostError::Busy`] while a loaded chat of `part` is not idle.
+    fn check_project_chats_idle(
+        &self,
+        share: &ProfileShare,
+        part: &PartId,
+    ) -> Result<(), HostError> {
+        let root = share.index.sessions_root();
+        for slot in self.all_slots() {
+            let belongs = match session_part(root, &slot.id) {
+                Ok(bound) => bound.is_some_and(|bound| bound.as_str() == part.as_str()),
+                // It may be one of them.
+                Err(_) => true,
+            };
+            if belongs && occupied(&*slot.lock()?) {
+                return Err(HostError::Busy(BUSY_CHAT.into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HostConnection {
+    /// Whether hello may grant the feature. Takes the caps as a parameter
+    /// because hello holds the `granted` lock while it filters the features.
+    pub(super) fn project_memory_available(&self, caps: ClientCaps, wire_minor: u32) -> bool {
+        let identity = &self.identity;
+        let managed_status = self
+            .direct_owner_status
+            .as_ref()
+            .is_some_and(|binding| binding.managed_stamp().is_some());
+        wire_minor >= PROJECT_MEMORY_WIRE_MINOR
+            && caps.observe
+            && caps.steer
+            && self.ordinary_presence
+            && self.client_domain.is_none()
+            && !managed_status
+            && identity.principal.kind() == PrincipalKind::Human
+            && identity.principal.tier() == PermissionTier::Owner
+            && identity.agent.is_none()
+            && self
+                .host
+                .share_for(identity.tenant.as_ref())
+                .is_some_and(|share| {
+                    share.settings.mode == ShareMode::Continue
+                        && share.index.project_memory().is_some()
+                })
+    }
+
+    /// Records the outcome of hello. Losing the feature ends open confirmations.
+    pub(super) fn set_project_memory(&self, granted: bool) {
+        self.project_memory
+            .granted
+            .store(granted, Ordering::Release);
+        if !granted && let Ok(mut open) = self.project_memory.challenges.lock() {
+            open.clear();
+        }
+    }
+
+    pub(super) fn project_memory_granted(&self) -> bool {
+        self.project_memory.granted.load(Ordering::Acquire)
+    }
+
+    fn admit_project_memory(&self) -> Result<(), HostError> {
+        let caps = self.granted()?;
+        if !self.project_memory_granted()
+            || !self.project_memory_available(caps, PROJECT_MEMORY_WIRE_MINOR)
+        {
+            return Err(HostError::Denied(DENIED_FEATURE.into()));
+        }
+        Ok(())
+    }
+
+    fn project_memory_share(&self) -> Result<&ProfileShare, HostError> {
+        self.host
+            .share_for(self.identity.tenant.as_ref())
+            .ok_or(HostError::NotFound)
+    }
+
+    fn project_memory_permit(&self) -> Result<OwnedSemaphorePermit, HostError> {
+        Arc::clone(&self.project_memory.permit)
+            .try_acquire_owned()
+            .map_err(|_| HostError::Busy(BUSY_REQUEST.into()))
+    }
+
+    // -----------------------------------------------------------------------
+    // The six requests
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn run_project_create(
+        &self,
+        mut params: ProjectCreateParams,
+    ) -> Result<ProjectCreateResult, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        let confirmation = params.confirmation.take();
+        let asked = params.clone();
+        let (settled, started) = self
+            .change_project_memory(
+                METHOD_PROJECT_CREATE,
+                params,
+                confirmation,
+                |authority, params, confirmed, admitted| {
+                    authority.create(params, confirmed, admitted)
+                },
+                |_| None,
+            )
+            .await?;
+        let result = match settled {
+            Settled::Done(result) => result,
+            Settled::Confirm(challenge) => ProjectCreateResult::ConfirmationRequired { challenge },
+            Settled::Unknown => ProjectCreateResult::Unknown,
+        };
+        match result.validate_for(&asked) {
+            Ok(()) => Ok(result),
+            Err(_) if started => Ok(ProjectCreateResult::Unknown),
+            Err(_) => Err(host_error()),
+        }
+    }
+
+    pub(super) async fn run_project_memory(
+        &self,
+        params: ProjectMemoryTarget,
+    ) -> Result<ProjectMemoryView, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        let asked = params.clone();
+        let view = self
+            .read_project_memory(move |authority| authority.view(&params))
+            .await?;
+        view.validate_for(&asked).map_err(|_| host_error())?;
+        Ok(view)
+    }
+
+    pub(super) async fn run_project_memory_sources(
+        &self,
+        params: ProjectMemoryTarget,
+    ) -> Result<ProjectMemorySourcesResult, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        let sources = self
+            .read_project_memory(move |authority| authority.sources(&params))
+            .await?;
+        sources.validate().map_err(|_| host_error())?;
+        Ok(sources)
+    }
+
+    pub(super) async fn run_project_memory_update(
+        &self,
+        mut params: ProjectMemoryUpdateParams,
+    ) -> Result<ProjectMemoryChange, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        let confirmation = params.confirmation.take();
+        let target = params.target.clone();
+        let expected = params.expected_revision;
+        let settled = self
+            .change_project_memory(
+                METHOD_PROJECT_MEMORY_UPDATE,
+                params,
+                confirmation,
+                |authority, params, confirmed, admitted| {
+                    authority.update(params, confirmed, admitted)
+                },
+                changed_view,
+            )
+            .await?;
+        finish_change(settled, &target, Some(expected))
+    }
+
+    pub(super) async fn run_project_memory_relink(
+        &self,
+        mut params: ProjectMemoryRelinkParams,
+    ) -> Result<ProjectMemoryChange, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        let confirmation = params.confirmation.take();
+        let target = ProjectMemoryTarget {
+            project_key: params.project_key.clone(),
+            instance_id: None,
+        };
+        let settled = self
+            .change_project_memory(
+                METHOD_PROJECT_MEMORY_RELINK,
+                params,
+                confirmation,
+                |authority, params, confirmed, admitted| {
+                    authority.relink(params, confirmed, admitted)
+                },
+                changed_view,
+            )
+            .await?;
+        finish_change(settled, &target, None)
+    }
+
+    pub(super) async fn run_project_memory_delete(
+        &self,
+        mut params: ProjectMemoryDeleteParams,
+    ) -> Result<ProjectMemoryChange, PortError> {
+        self.admit_project_memory()?;
+        params.validate()?;
+        if params.confirmation.is_some() {
+            // Before the confirmation is spent, so the owner can repeat it.
+            self.host
+                .check_project_chats_idle(self.project_memory_share()?, &params.part_id)?;
+        }
+        let confirmation = params.confirmation.take();
+        let target = params.target.clone();
+        let expected = params.expected_revision;
+        let settled = self
+            .change_project_memory(
+                METHOD_PROJECT_MEMORY_DELETE,
+                params,
+                confirmation,
+                |authority, params, confirmed, admitted| {
+                    authority.delete(params, confirmed, admitted)
+                },
+                changed_view,
+            )
+            .await?;
+        finish_change(settled, &target, Some(expected))
+    }
+
+    async fn read_project_memory<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&dyn ProjectMemoryAuthority) -> Result<T, HostError> + Send + 'static,
+    ) -> Result<T, HostError> {
+        let permit = self.project_memory_permit()?;
+        let host = Arc::clone(&self.host);
+        let tenant = self.identity.tenant.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // A cancelled caller does not free the slot of a running call.
+            let _permit = permit;
+            let share = host.share_for(tenant.as_ref()).ok_or(HostError::NotFound)?;
+            let authority = share.index.project_memory().ok_or(HostError::NotFound)?;
+            read(authority)
+        })
+        .await
+        .map_err(|_| HostError::Driver("project memory worker stopped".into()))?;
+        self.granted()?;
+        result
+    }
+
+    /// Runs one change once. The flag tells whether a write was admitted, so
+    /// that a later failure cannot claim that nothing changed.
+    async fn change_project_memory<P, T>(
+        &self,
+        method: &'static str,
+        params: P,
+        confirmation: Option<ProjectConfirmation>,
+        run: Run<P, T>,
+        changed: Changed<T>,
+    ) -> Result<(Settled<T>, bool), HostError>
+    where
+        P: Serialize + Send + 'static,
+        T: Send + 'static,
+    {
+        let digest = request_digest(method, &params)?;
+        let permit = self.project_memory_permit()?;
+        let confirmed = confirmation
+            .is_some_and(|token| self.project_memory.redeem(&token, &digest, Instant::now()));
+        let host = Arc::clone(&self.host);
+        let identity = self.identity.clone();
+        let admission = self.transport_admission.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let write_admitted = Arc::clone(&started);
+        let outcome = tokio::task::spawn_blocking(move || {
+            // A cancelled caller does not free the slot of a running call.
+            let _permit = permit;
+            let share = host
+                .share_for(identity.tenant.as_ref())
+                .ok_or(HostError::NotFound)?;
+            let authority = share.index.project_memory().ok_or(HostError::NotFound)?;
+            let admitted = || {
+                // Never consult the transport while holding the decision guard.
+                if admission.as_ref().is_some_and(|current| !current()) {
+                    return Err(HostError::Busy("listener is draining".into()));
+                }
+                // The guard is host-wide, so it covers only this check.
+                if host.with_current_human(&identity, || ()).is_none() {
+                    return Err(if host.is_draining() && !host.is_revoked(&identity) {
+                        HostError::Busy("gateway is draining".into())
+                    } else {
+                        HostError::Revoked
+                    });
+                }
+                write_admitted.store(true, Ordering::Release);
+                Ok(())
+            };
+            let outcome = run(authority, &params, confirmed, &admitted)?;
+            if let ProjectMemoryOutcome::Done(result) = &outcome
+                && let Some(memory) = changed(result)
+            {
+                host.refresh_project_chats(share, memory);
+            }
+            Ok::<_, HostError>(outcome)
+        })
+        .await;
+        let started = started.load(Ordering::Acquire);
+        // From here on a refusal must not hide a change that may exist.
+        if let Err(error) = self.granted() {
+            return if started {
+                Ok((Settled::Unknown, started))
+            } else {
+                Err(error)
+            };
+        }
+        let settled = match outcome {
+            Ok(Ok(ProjectMemoryOutcome::Done(result))) => Settled::Done(result),
+            Ok(Ok(ProjectMemoryOutcome::ConfirmFirst)) if !started => {
+                Settled::Confirm(self.project_memory.issue(digest, Instant::now())?)
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) if !started => {
+                return Err(HostError::Driver("project memory worker stopped".into()));
+            }
+            Ok(Ok(ProjectMemoryOutcome::ConfirmFirst)) | Err(_) => Settled::Unknown,
+        };
+        Ok((settled, started))
+    }
+
+    // -----------------------------------------------------------------------
+    // Gates of the ordinary session methods
+    // -----------------------------------------------------------------------
+
+    /// A chat of an isolated project is `NotFound` unless this connection
+    /// negotiated the feature and the chat belongs to an active part.
+    pub(super) fn check_session_memory(&self, id: &SessionId) -> Result<(), HostError> {
+        // Also while sharing is off: the chats are still bound.
+        let Some(share) = self.host.profile.as_ref() else {
+            return Ok(());
+        };
+        match session_part(share.index.sessions_root(), id) {
+            Ok(None) => Ok(()),
+            Ok(Some(_))
+                if self.project_memory_granted() && share.index.session_badge(id)?.is_some() =>
+            {
+                Ok(())
+            }
+            _ => Err(HostError::NotFound),
+        }
+    }
+
+    pub(super) fn shared_projects(
+        &self,
+        share: &ProfileShare,
+        params: &ProjectsParams,
+    ) -> Result<ProjectPage, HostError> {
+        if self.project_memory_granted() {
+            share.index.projects_with_isolated(params)
+        } else {
+            share.index.projects(params)
+        }
+    }
+
+    pub(super) fn shared_page(
+        &self,
+        share: &ProfileShare,
+        params: &PageParams,
+    ) -> Result<ProfilePage, HostError> {
+        if self.project_memory_granted() {
+            share.index.page_with_isolated(params)
+        } else {
+            share.index.page(params)
+        }
+    }
+
+    pub(super) fn shared_row(
+        &self,
+        share: &ProfileShare,
+        id: &SessionId,
+    ) -> Result<Option<ProfileRow>, HostError> {
+        if self.project_memory_granted() {
+            share.index.row_with_isolated(id)
+        } else {
+            share.index.row(id)
+        }
+    }
+
+    /// The project a new chat starts in. An isolated one is looked up first, so
+    /// its key never reaches the lookup that may create a folder.
+    pub(super) fn target_project(
+        &self,
+        share: &ProfileShare,
+        project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
+        if self.project_memory_granted()
+            && let Some(project) = share.index.resolve_isolated_project(project_key)?
+        {
+            return Ok(Some(project));
+        }
+        share.index.resolve_project(project_key)
+    }
+
+    /// An existing chat never changes its memory. `target` is `None` when the
+    /// chat leaves its project.
+    pub(super) fn check_project_move(
+        &self,
+        share: &ProfileShare,
+        id: &SessionId,
+        target: Option<&ResolvedProject>,
+    ) -> Result<(), HostError> {
+        let bound = !matches!(session_part(share.index.sessions_root(), id), Ok(None));
+        let isolated = match target {
+            Some(project) => share
+                .index
+                .resolve_isolated_project(&project.project_key)?
+                .is_some(),
+            None => false,
+        };
+        if bound || isolated {
+            return Err(HostError::Denied(DENIED_MOVE.into()));
+        }
+        Ok(())
+    }
+
+    /// The memory statement for a chat row. Absent = no statement.
+    pub(super) fn row_badge(
+        &self,
+        share: &ProfileShare,
+        id: &SessionId,
+    ) -> Option<ProjectMemoryBadge> {
+        if !self.project_memory_granted() {
+            return None;
+        }
+        share.index.session_badge(id).ok().flatten()
+    }
+}
+
+/// The wire result of update, relink and delete.
+fn finish_change(
+    (settled, started): (Settled<ProjectMemoryChange>, bool),
+    target: &ProjectMemoryTarget,
+    expected: Option<u64>,
+) -> Result<ProjectMemoryChange, PortError> {
+    let change = match settled {
+        Settled::Done(change) => change,
+        Settled::Confirm(challenge) => ProjectMemoryChange::ConfirmationRequired { challenge },
+        Settled::Unknown => ProjectMemoryChange::Unknown,
+    };
+    match change.validate_for(target, expected) {
+        Ok(()) => Ok(change),
+        Err(_) if started => Ok(ProjectMemoryChange::Unknown),
+        Err(_) => Err(host_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    use harw_protocol::SessionPort as _;
+    use harw_protocol::project_memory::{
+        ProjectId, ProjectMemoryChoice, ProjectMemorySettings, ProjectMemoryState,
+    };
+    use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};
+    use harw_types::TenantId;
+
+    use super::*;
+    use crate::approvals::MemoryApprovals;
+    use crate::driver::{
+        CancelSignal, DriverFuture, EventSink, ExecutionAdmission, Setting, TurnDriver, TurnInput,
+        TurnOutcome,
+    };
+    use crate::host::{HostConfig, SessionHost};
+    use crate::identity::ClientIdentity;
+    use crate::identity::test_identity::{scoped, uia};
+    use crate::index::{ProfileIndex, ShareSettings};
+    use crate::replay::MemoryTranscripts;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    const KEY: &str = "garden-0123456789ab";
+
+    /// No test here creates a session or runs a turn.
+    struct QuietDriver;
+
+    impl TurnDriver for QuietDriver {
+        fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn run_turn(
+            &self,
+            _: TurnInput,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async { Ok(TurnOutcome::Completed) })
+        }
+
+        fn resume_after_approval(
+            &self,
+            _: &SessionId,
+            _: CancelSignal,
+            _: Arc<dyn EventSink>,
+        ) -> DriverFuture<'_, TurnOutcome> {
+            Box::pin(async { Ok(TurnOutcome::Completed) })
+        }
+
+        fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
+    /// Requires a confirmation for every change and counts the admitted writes.
+    #[derive(Default)]
+    struct Scripted {
+        root: PathBuf,
+        writes: AtomicUsize,
+        /// Answers with the revision of the request, which no change may do.
+        stale: AtomicBool,
+    }
+
+    fn view(revision: u64) -> Result<ProjectMemoryView, HostError> {
+        let invalid = |_| HostError::Protocol("fixture".into());
+        Ok(ProjectMemoryView {
+            project_key: KEY.into(),
+            label: "Garden".into(),
+            instance_id: None,
+            project_id: Some(ProjectId::parse(&"1".repeat(32)).map_err(invalid)?),
+            part_id: Some(PartId::parse(&"2".repeat(64)).map_err(invalid)?),
+            revision,
+            state: ProjectMemoryState::Isolated,
+            settings: Some(ProjectMemorySettings {
+                read_general: true,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: false,
+            }),
+            selected: Vec::new(),
+            unknown_origin_entries: None,
+        })
+    }
+
+    impl Scripted {
+        fn change<P>(
+            &self,
+            _: &P,
+            confirmed: bool,
+            admitted: Admitted<'_>,
+        ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+            if !confirmed {
+                return Ok(ProjectMemoryOutcome::ConfirmFirst);
+            }
+            admitted()?;
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let revision = if self.stale.load(Ordering::SeqCst) { 1 } else { 2 };
+            Ok(ProjectMemoryOutcome::Done(ProjectMemoryChange::Applied {
+                memory: Box::new(view(revision)?),
+            }))
+        }
+    }
+
+    impl ProjectMemoryAuthority for Scripted {
+        fn create(
+            &self,
+            _: &ProjectCreateParams,
+            confirmed: bool,
+            admitted: Admitted<'_>,
+        ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
+            if !confirmed {
+                return Ok(ProjectMemoryOutcome::ConfirmFirst);
+            }
+            admitted()?;
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(ProjectMemoryOutcome::Done(ProjectCreateResult::Created {
+                memory: Box::new(view(1)?),
+                session_id: None,
+            }))
+        }
+        fn view(&self, _: &ProjectMemoryTarget) -> Result<ProjectMemoryView, HostError> {
+            view(1)
+        }
+        fn sources(
+            &self,
+            _: &ProjectMemoryTarget,
+        ) -> Result<ProjectMemorySourcesResult, HostError> {
+            Ok(ProjectMemorySourcesResult {
+                sources: Vec::new(),
+            })
+        }
+        fn update(
+            &self,
+            params: &ProjectMemoryUpdateParams,
+            confirmed: bool,
+            admitted: Admitted<'_>,
+        ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+            self.change(params, confirmed, admitted)
+        }
+        fn relink(
+            &self,
+            params: &ProjectMemoryRelinkParams,
+            confirmed: bool,
+            admitted: Admitted<'_>,
+        ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+            self.change(params, confirmed, admitted)
+        }
+        fn delete(
+            &self,
+            params: &ProjectMemoryDeleteParams,
+            confirmed: bool,
+            admitted: Admitted<'_>,
+        ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+            self.change(params, confirmed, admitted)
+        }
+    }
+
+    impl ProfileIndex for Scripted {
+        fn sessions_root(&self) -> &Path {
+            &self.root
+        }
+        fn projects(&self, _: &ProjectsParams) -> Result<ProjectPage, HostError> {
+            Ok(ProjectPage {
+                projects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn page(&self, _: &PageParams) -> Result<ProfilePage, HostError> {
+            Ok(ProfilePage {
+                rows: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn row(&self, _: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+            Ok(None)
+        }
+        fn newest(&self, _: usize) -> Result<Vec<ProfileRow>, HostError> {
+            Ok(Vec::new())
+        }
+        fn resolve_project(&self, _: &str) -> Result<Option<ResolvedProject>, HostError> {
+            Ok(None)
+        }
+        fn workdir(&self, _: &SessionId) -> Result<Option<PathBuf>, HostError> {
+            Ok(None)
+        }
+        fn project_memory(&self) -> Option<&dyn ProjectMemoryAuthority> {
+            Some(self)
+        }
+        fn resolve_isolated_project(
+            &self,
+            project_key: &str,
+        ) -> Result<Option<ResolvedProject>, HostError> {
+            Ok((project_key == KEY).then(|| ResolvedProject {
+                project_key: KEY.into(),
+                project_root: self.root.clone(),
+                label: "Garden".into(),
+            }))
+        }
+        fn session_badge(&self, _: &SessionId) -> Result<Option<ProjectMemoryBadge>, HostError> {
+            Ok(Some(ProjectMemoryBadge {
+                state: ProjectMemoryState::Isolated,
+                project_id: None,
+                part_id: None,
+                settings: None,
+                learned_in: None,
+            }))
+        }
+    }
+
+    struct Fixture {
+        _state: tempfile::TempDir,
+        _profile: tempfile::TempDir,
+        host: SessionHost,
+        index: Arc<Scripted>,
+        tenant: TenantId,
+    }
+
+    fn fixture(mode: ShareMode) -> TestResult<Fixture> {
+        let state = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let tenant = TenantId::try_from_str("tenant-a")?;
+        let index = Arc::new(Scripted {
+            root: profile.path().to_path_buf(),
+            ..Scripted::default()
+        });
+        let host = SessionHost::open_with_profile(
+            HostConfig::new(state.path().to_path_buf()),
+            Arc::new(QuietDriver),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
+            crate::tool_host::ToolHost::disabled(),
+            ProfileShare {
+                settings: ShareSettings {
+                    mode,
+                    tenant: tenant.clone(),
+                    legacy_rows: 10,
+                    listener_tier: PermissionTier::Owner,
+                },
+                index: Arc::clone(&index) as Arc<dyn ProfileIndex>,
+            },
+        )?;
+        Ok(Fixture {
+            _state: state,
+            _profile: profile,
+            host,
+            index,
+            tenant,
+        })
+    }
+
+    impl Fixture {
+        fn owner(&self) -> ClientIdentity {
+            scoped(1, PermissionTier::Owner, &self.tenant)
+        }
+
+        async fn connect(&self, identity: ClientIdentity) -> TestResult<HostConnection> {
+            let connection = self.host.connect(identity)?;
+            connection
+                .hello(HelloParams {
+                    client_label: "project memory test".into(),
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: Vec::new(),
+                    requested_caps: None,
+                })
+                .await?;
+            Ok(connection)
+        }
+
+        /// An owner connection after a hello that granted the feature.
+        async fn granted(&self) -> TestResult<HostConnection> {
+            let connection = self.connect(self.owner()).await?;
+            let caps = connection.granted()?;
+            assert!(connection.project_memory_available(caps, PROJECT_MEMORY_WIRE_MINOR));
+            connection.set_project_memory(true);
+            Ok(connection)
+        }
+
+        fn writes(&self) -> usize {
+            self.index.writes.load(Ordering::SeqCst)
+        }
+    }
+
+    fn update(read_general: bool) -> TestResult<ProjectMemoryUpdateParams> {
+        Ok(ProjectMemoryUpdateParams {
+            target: ProjectMemoryTarget {
+                project_key: KEY.into(),
+                instance_id: None,
+            },
+            project_id: Some(ProjectId::parse(&"1".repeat(32))?),
+            expected_revision: 1,
+            read_general: Some(read_general),
+            include_unknown_origin: None,
+            read_projects: None,
+            released: None,
+            sources: None,
+            confirmation: None,
+        })
+    }
+
+    async fn challenge(
+        connection: &HostConnection,
+        params: ProjectMemoryUpdateParams,
+    ) -> TestResult<ProjectConfirmation> {
+        match connection.run_project_memory_update(params).await? {
+            ProjectMemoryChange::ConfirmationRequired { challenge } => Ok(challenge.confirmation),
+            _ => Err("expected a confirmation request".into()),
+        }
+    }
+
+    #[test]
+    fn a_challenge_is_bound_single_use_bounded_and_expires() -> TestResult {
+        let visit = Visit::default();
+        let now = Instant::now();
+        let (one, other) = ([1_u8; 32], [2_u8; 32]);
+
+        let token = visit.issue(one, now)?.confirmation;
+        assert!(!visit.redeem(&token, &other, now), "another request");
+        assert!(!visit.redeem(&token, &one, now), "already spent");
+
+        let token = visit.issue(one, now)?.confirmation;
+        assert!(visit.redeem(&token, &one, now));
+        assert!(!visit.redeem(&token, &one, now));
+
+        let token = visit.issue(one, now)?.confirmation;
+        assert!(!visit.redeem(&token, &one, now + CHALLENGE_LIFETIME));
+
+        let oldest = visit.issue(one, now)?.confirmation;
+        for _ in 0..MAX_CHALLENGES {
+            visit.issue(one, now)?;
+        }
+        assert!(!visit.redeem(&oldest, &one, now));
+        let open = visit.challenges.lock().map_err(|_| "poisoned")?.len();
+        assert_eq!(open, MAX_CHALLENGES);
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmation_covers_the_method_and_every_field() -> TestResult {
+        let digest = request_digest(METHOD_PROJECT_MEMORY_UPDATE, &update(true)?)?;
+        assert_eq!(
+            digest,
+            request_digest(METHOD_PROJECT_MEMORY_UPDATE, &update(true)?)?
+        );
+        assert_ne!(
+            digest,
+            request_digest(METHOD_PROJECT_MEMORY_UPDATE, &update(false)?)?
+        );
+        assert_ne!(
+            digest,
+            request_digest(METHOD_PROJECT_MEMORY_DELETE, &update(true)?)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_owner_with_observe_and_steer_on_a_shared_profile_may_ask() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.connect(fx.owner()).await?;
+        let caps = owner.granted()?;
+        let minor = PROJECT_MEMORY_WIRE_MINOR;
+        assert!(owner.project_memory_available(caps, minor));
+        assert!(!owner.project_memory_available(caps, minor - 1));
+        assert!(!owner.project_memory_available(ClientCaps::OBSERVE, minor));
+        // Available is not granted.
+        assert!(matches!(
+            owner.run_project_memory_update(update(true)?).await,
+            Err(PortError::Denied(_))
+        ));
+
+        let maintainer = scoped(2, PermissionTier::Maintainer, &fx.tenant);
+        let maintainer = fx.connect(maintainer).await?;
+        maintainer.set_project_memory(true);
+        assert!(!maintainer.project_memory_available(ClientCaps::ALL, minor));
+        assert!(matches!(
+            maintainer.run_project_memory_update(update(true)?).await,
+            Err(PortError::Denied(_))
+        ));
+
+        let mut agent = fx.owner();
+        agent.agent = uia(3, &[]).agent;
+        let mut agent_connection = fx.connect(fx.owner()).await?;
+        agent_connection.identity = agent;
+        assert!(!agent_connection.project_memory_available(ClientCaps::ALL, minor));
+
+        let read_only = fixture(ShareMode::Read)?;
+        let connection = read_only.connect(read_only.owner()).await?;
+        assert!(!connection.project_memory_available(ClientCaps::ALL, minor));
+        assert_eq!(fx.writes() + read_only.writes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_runs_once_after_its_own_confirmation() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let connection = fx.granted().await?;
+        let token = challenge(&connection, update(true)?).await?;
+        assert_eq!(fx.writes(), 0);
+
+        // The token of one request does not confirm another one.
+        let mut other = update(false)?;
+        other.confirmation = Some(token);
+        challenge(&connection, other).await?;
+        assert_eq!(fx.writes(), 0);
+
+        let mut confirmed = update(true)?;
+        confirmed.confirmation = Some(challenge(&connection, update(true)?).await?);
+        let change = connection
+            .run_project_memory_update(confirmed.clone())
+            .await?;
+        assert!(matches!(change, ProjectMemoryChange::Applied { .. }));
+        assert_eq!(fx.writes(), 1);
+        challenge(&connection, confirmed.clone()).await?;
+
+        // Another connection, or a new hello without the feature, starts over.
+        let token = challenge(&connection, update(true)?).await?;
+        confirmed.confirmation = Some(token);
+        challenge(&fx.granted().await?, confirmed.clone()).await?;
+        connection.set_project_memory(false);
+        connection.set_project_memory(true);
+        challenge(&connection, confirmed).await?;
+        assert_eq!(fx.writes(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_impossible_answer_after_a_write_is_uncertain() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let connection = fx.granted().await?;
+        fx.index.stale.store(true, Ordering::SeqCst);
+        let mut params = update(true)?;
+        params.confirmation = Some(challenge(&connection, update(true)?).await?);
+        let change = connection.run_project_memory_update(params).await?;
+        assert!(matches!(change, ProjectMemoryChange::Unknown));
+
+        // The scripted project reads general memory, which was not asked for.
+        let mut create = ProjectCreateParams {
+            request_id: "r-1".into(),
+            name: "Garden".into(),
+            memory: ProjectMemoryChoice::Isolated,
+            read_general: false,
+            read_projects: false,
+            released: false,
+            instance_id: None,
+            confirmation: None,
+        };
+        let ProjectCreateResult::ConfirmationRequired { challenge } =
+            connection.run_project_create(create.clone()).await?
+        else {
+            return Err("expected a confirmation request".into());
+        };
+        create.confirmation = Some(challenge.confirmation);
+        let result = connection.run_project_create(create).await?;
+        assert!(matches!(result, ProjectCreateResult::Unknown));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chats_of_an_isolated_project_stay_hidden_and_never_move() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let (ordinary, bound) = (SessionId::new(), SessionId::new());
+        let part = harw_session_store::PartId::parse(&"2".repeat(64))?;
+        harw_session_store::bind_session(&fx.index.root, &bound, &part)?;
+        let share = fx.host.inner.profile.as_ref().ok_or("missing share")?;
+
+        let hidden = fx.connect(fx.owner()).await?;
+        hidden.check_session_memory(&ordinary)?;
+        assert_eq!(
+            hidden.check_session_memory(&bound),
+            Err(HostError::NotFound)
+        );
+        assert!(hidden.target_project(share, KEY)?.is_none());
+        assert!(hidden.row_badge(share, &bound).is_none());
+
+        let visible = fx.granted().await?;
+        visible.check_session_memory(&bound)?;
+        let project = visible
+            .target_project(share, KEY)?
+            .ok_or("missing isolated project")?;
+        assert!(visible.row_badge(share, &bound).is_some());
+        for (id, target) in [(&bound, None), (&ordinary, Some(&project))] {
+            assert!(matches!(
+                visible.check_project_move(share, id, target),
+                Err(HostError::Denied(_))
+            ));
+        }
+        visible.check_project_move(share, &ordinary, None)?;
+        Ok(())
+    }
+}

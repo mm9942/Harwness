@@ -5,7 +5,9 @@
 use super::PersonalUiaReader;
 use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
 #[cfg(feature = "onion")]
-use harw_protocol::uia::{AssistantMemoryRow, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
+use harw_protocol::uia::AssistantMemoryRow;
+#[cfg(feature = "onion")]
+use harwness_sdk::{AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS};
 use std::sync::Arc;
 #[cfg(feature = "onion")]
 use std::{
@@ -740,10 +742,6 @@ impl MobilePersonalUiaVisit {
     }
 }
 
-/// Most entries that one message can name. The host refuses more.
-#[cfg(feature = "onion")]
-const MAX_MEMORY_PICKS: usize = 8;
-
 /// One entry the owner attached to the next message. Display only.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileMemoryPick {
@@ -812,7 +810,7 @@ fn attach(held: &mut Vec<Pick>, pick: Pick) -> MobileMemoryPickStatus {
     }
     if let Some(same) = held.iter_mut().find(|other| other.names(&pick.row)) {
         *same = pick;
-    } else if held.len() >= MAX_MEMORY_PICKS {
+    } else if held.len() >= MAX_ASSISTANT_RECALL_FACTS {
         // Entries to choose again count too. Only the owner removes them.
         return MobileMemoryPickStatus::Full;
     } else {
@@ -823,35 +821,25 @@ fn attach(held: &mut Vec<Pick>, pick: Pick) -> MobileMemoryPickStatus {
 
 /// A page is only a search result. An entry it does not list stays as it is.
 #[cfg(feature = "onion")]
-fn compare(
-    held: &mut [Pick],
-    grant: NonZeroU64,
-    sharing: NonZeroU64,
-    rows: &[AssistantMemoryRow],
-) {
+fn compare(held: &mut [Pick], grant: NonZeroU64, sharing: NonZeroU64, rows: &[AssistantMemoryRow]) {
     for pick in held {
-        let changed = rows.iter().any(|row| {
-            pick.names(row)
-                && (!row.inference
-                    || row.revision != pick.row.revision
-                    || row.inference_revision != pick.row.inference_revision)
-        });
+        let changed = rows
+            .iter()
+            .any(|row| pick.names(row) && !AssistantRecallSelection::unchanged(&pick.row, row));
         pick.stale |= changed || !pick.policy(grant, sharing);
     }
 }
 
-/// The complete message or none. No entry is dropped to make it fit.
+/// The complete message or none. The SDK refuses an empty selection, a text
+/// with its own directive and a message over the submit limit. No entry is
+/// dropped to make it fit.
 #[cfg(feature = "onion")]
 fn recall_message(held: &[Pick], text: &str) -> Option<String> {
-    if held.is_empty() || text.trim_start().starts_with('/') {
-        return None;
-    }
-    let mut selection = harwness_sdk::AssistantRecallSelection::default();
+    let mut selection = AssistantRecallSelection::default();
     for pick in held {
         selection.add(&pick.row).ok()?;
     }
-    let message = selection.compose(text).ok()?;
-    (message.len() <= MAX_ASSISTANT_SUBMIT_TEXT_BYTES).then(|| message.to_string())
+    selection.compose(text).ok()
 }
 
 #[cfg(feature = "onion")]
@@ -910,8 +898,10 @@ impl MobileMemoryPicks {
     /// The owner sees every entry again and has to choose it once more.
     pub fn expire(&self) {
         #[cfg(feature = "onion")]
-        for pick in self.held().iter_mut() {
-            pick.stale = true;
+        {
+            for pick in self.held().iter_mut() {
+                pick.stale = true;
+            }
         }
     }
 
@@ -942,11 +932,7 @@ impl MobileMemoryPicks {
 impl MobilePersonalUiaOwnerReview {
     /// Attach one row of this page. The page stays usable, and nothing is
     /// sent or renewed.
-    pub fn pick_memory(
-        &self,
-        picks: Arc<MobileMemoryPicks>,
-        index: u32,
-    ) -> MobileMemoryPickStatus {
+    pub fn pick_memory(&self, picks: Arc<MobileMemoryPicks>, index: u32) -> MobileMemoryPickStatus {
         #[cfg(feature = "onion")]
         {
             if !self.reader.ptr_eq(&picks.reader) || !picks.visit_current() {
@@ -995,12 +981,21 @@ impl MobilePersonalUiaOwnerReview {
 }
 
 /// Split a visible message of the owner into its entries and text. None if
-/// it does not name any entry.
+/// it does not name any entry, or also asked for the persona: that message
+/// stays visible as it is.
 #[uniffi::export]
 pub fn personal_memory_message(text: String) -> Option<MobileMemoryMessage> {
     #[cfg(feature = "onion")]
     {
-        PARSE
+        let message = AssistantRecallSelection::parse_prefix(&text)?;
+        (!message.persona).then(|| MobileMemoryMessage {
+            entries: message
+                .facts
+                .iter()
+                .map(|(space, fact)| format!("{space}/{fact}"))
+                .collect(),
+            text: message.text.to_owned(),
+        })
     }
     #[cfg(not(feature = "onion"))]
     {
@@ -1012,6 +1007,7 @@ pub fn personal_memory_message(text: String) -> Option<MobileMemoryMessage> {
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
+    use harw_protocol::uia::MAX_ASSISTANT_SUBMIT_TEXT_BYTES;
     use std::time::Duration;
 
     const POLICY: NonZeroU64 = NonZeroU64::MIN;
@@ -1085,7 +1081,13 @@ mod tests {
         assert!(shown.is_some_and(
             |shown| shown.entries == ["house/food", "garden/tools"] && shown.text == "Question"
         ));
-        assert!(personal_memory_message("Question".into()).is_none());
+        for text in [
+            "Question",
+            "/recall-spaces house:food",
+            "/recall-spaces+persona house:food Question",
+        ] {
+            assert!(personal_memory_message(text.into()).is_none());
+        }
         for text in ["/persona Question", " \n/recall food Question", " "] {
             assert!(recall_message(&held, text).is_none());
         }
@@ -1107,7 +1109,7 @@ mod tests {
     fn a_ninth_entry_is_refused_and_choosing_again_renews_in_place() {
         let until = soon();
         let mut held = Vec::new();
-        for index in 0..MAX_MEMORY_PICKS {
+        for index in 0..MAX_ASSISTANT_RECALL_FACTS {
             let next = pick(row("house", &format!("fact-{index}")), until);
             assert_eq!(attach(&mut held, next), MobileMemoryPickStatus::Added);
         }
@@ -1125,7 +1127,7 @@ mod tests {
             attach(&mut held, pick(newer, until)),
             MobileMemoryPickStatus::Added
         );
-        assert_eq!(held.len(), MAX_MEMORY_PICKS);
+        assert_eq!(held.len(), MAX_ASSISTANT_RECALL_FACTS);
         assert!(held[2].current(Instant::now()));
         assert_eq!(held[2].row.revision, 5);
     }
@@ -1168,6 +1170,11 @@ mod tests {
         let mut renewed = row("house", "food");
         renewed.inference_revision = Some(9);
         assert!(stale(&[renewed]));
+        // Forgotten and created again under the same name.
+        let mut replaced = row("house", "food");
+        replaced.read_revision = 9;
+        replaced.inference_revision = Some(10);
+        assert!(stale(&[replaced]));
         let mut withdrawn = row("house", "food");
         withdrawn.inference = false;
         withdrawn.inference_revision = None;

@@ -59,11 +59,33 @@ Each of these can be repeated, up to 16 entries each. The rule in `--rule` count
 | `--quiet-zone`, `--quiet-from`, `--quiet-until`, only together | none | IANA time zone and `HH:MM` |
 | `--retain-secs`, shorter retention of learned hints | none | |
 
-Runs and tokens count for the whole assignment. They do not renew with time, a new assignment starts new counters. With `--retain-secs`, a grant with `--learn` needs its own `--expires-at` within that time. Mandatory High and Critical alerts ignore all of these limits.
+Runs and tokens count for the whole assignment. They do not renew with time, a new assignment starts new counters. A run that asks the chosen model reserves up to 4096 tokens in full before the call and keeps them after a failure. It also counts against `--max-runs` and `--cadence-secs`. With `--retain-secs`, a grant with `--learn` needs its own `--expires-at` within that time. Mandatory High and Critical alerts ignore all of these limits.
 
-Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. They only record your permission today. No function uses them yet.
+Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. Of these, `--notify`, `--correlate`, `--diagnose` and `--custody` only record your permission today.
+
+`--chat-evidence` lets the assistant explain assigned findings in its chat, but only if the assignment names exactly the chat model and its current endpoint as `--processor`. Otherwise the chat only says that its model is not released. The `grant` preview and `show` list the additional fields as `chat_fields`. In the chat, the assistant only reads and explains.
 
 Analysis, learning and preferences work only for the leading rule, which is the rule given in `--rule` when the assignment was created. Nothing in this section can isolate, stop, release, answer or sign anything.
+
+## Choose a separate model for security assessments
+
+An assignment can name a model that assesses findings, independent of the chat model. Without `--processor`, everything stays local and no model is asked. `--max-tokens` must be above 0.
+
+```sh
+harw dod assistant "${scope[@]}" assign --processor PROVIDER/MODEL --max-tokens 4096
+```
+
+The previews of `assign` and `grant` and the output of `show` name the route, the model, the destination and the sent fields. `show` also lists the models you can choose under `available_processors`.
+
+- `observe` shows the exact values under `processing` and sends nothing.
+- Only `orient` sends them, in one call without tools, with at most 4096 tokens and 12 seconds. The answer is stored with the incident as unconfirmed.
+- A destination outside this computer must also be allowed in the egress list of the installed Sentinel profile.
+- A changed route, a missing right or a used-up budget leads to the local answer, never to a replacement model.
+- `sent` is null if it is unknown whether a request left this computer.
+
+To return to local handling, use a new `assign` without `--processor`. Like every `assign`, it ends the grants.
+
+After a model answer is stored, an older version of Harw cannot read the incident records of this owner. It reports the store as unreadable and leaves it unchanged.
 
 ## Share the assignments with an owner device
 
@@ -74,7 +96,9 @@ harw dod assistant --owner-device "$DEVICE" --instance "$ASSISTANT" share --acce
 harw dod assistant --owner-device "$DEVICE" --instance "$ASSISTANT" share --access read --confirm "$SHARE_CONFIRM"
 ```
 
-Choose `read`, `manage` or `off`. For `read` and `manage` the device must be an Owner device with the right to approve and hold a current grant to send messages to this assistant. If that grant lasts until revoked, the access also survives a restart of Harw. If the grant has an end, the access is tied to the current start of Harw as well. A changed grant, assistant record or enrollment ends it, and you then confirm it again. `off` always works, also for an assistant that is not active. No client uses this access yet.
+Choose `read`, `manage` or `off`. For `read` and `manage` the device must be an Owner device with the right to approve and hold a current grant to send messages to this assistant. If that grant lasts until revoked, the access also survives a restart of Harw. If the grant has an end, the access is tied to the current start of Harw as well. A changed grant, assistant record or enrollment ends it, and you then confirm it again. `off` always works, also for an assistant that is not active.
+
+A device with `manage` also sees the available models for security assessments and can choose one with its own confirmation.
 
 ## Inspect one occurrence
 
@@ -149,4 +173,4 @@ harw dod assistant "${scope[@]}" preferences disable --field decision-pattern
 
 A pin prevents changes until unpinned. Clearing removes the field’s observations and prevents reusing those receipts for that field. Disabling also withdraws the field permission. Removing or ignoring an original decision invalidates derived observations. Forgetting it keeps only a replay-prevention digest in the optional learning store. Original operator audit records and any older external backups retain their own lifecycle.
 
-A separate `--recommend` grant can show matching history under `preference_context`. The current incident is excluded from that comparison. Two or more independent, consistent earlier choices can be labeled a tentative pattern. Conflicting choices, a changed context or missing evidence cannot suggest a choice. The operator’s proposal, original question, independent authorization path and mandatory warnings are unchanged. No decision or preference is shared with a model, Personal UIA chat, notebook or remote device by this operation.
+A separate `--recommend` grant can show matching history under `preference_context`. The current incident is excluded from that comparison. Two or more independent, consistent earlier choices can be labeled a tentative pattern. Conflicting choices, a changed context or missing evidence cannot suggest a choice. The operator’s proposal, original question, independent authorization path and mandatory warnings are unchanged. This operation itself shares no decision or preference with a model, Personal UIA chat, notebook or remote device. With `--learn` and `--chat-evidence` granted and the chat model chosen as `--processor`, a summary of reviewed preferences can reach the chat model.

@@ -98,6 +98,9 @@ pub(crate) enum Want<'a> {
     /// A check or an opening. It belongs to no project or work session.
     Observe,
     Work(PolicyScope<'a>),
+    /// A reply to the owner. It is no background work, so neither the mode,
+    /// the lists, a pause nor the limit for parallel work applies.
+    Converse,
 }
 
 /// Why nothing was reserved.
@@ -233,16 +236,18 @@ impl Ledger {
         }
     }
 
-    /// An entry whose seat is free belongs to a process which is gone.
-    fn close_abandoned(&mut self, dir: &File) -> Result<(), HostError> {
+    /// Charge every entry of a process which is gone. The answer is whether
+    /// there was one, which the caller must save.
+    fn close_abandoned(&mut self, dir: &File) -> Result<bool, HostError> {
+        let before = self.open.len();
         for row in std::mem::take(&mut self.open) {
-            if storage::try_exclusive(&storage::open_lock(dir, &seat_name(row.seat))?)? {
+            if abandoned(dir, &row)? {
                 self.charge(&row, [None; COUNT]);
             } else {
                 self.open.push(row);
             }
         }
-        Ok(())
+        Ok(self.open.len() < before)
     }
 
     fn advance(&mut self) -> Result<(), HostError> {
@@ -253,6 +258,11 @@ impl Ledger {
 
 fn seat_name(seat: u8) -> String {
     format!(".assistant-policy-seat-{seat}")
+}
+
+/// An entry whose seat is free belongs to a process which is gone.
+fn abandoned(dir: &File, row: &Entry) -> Result<bool, HostError> {
+    storage::try_exclusive(&storage::open_lock(dir, &seat_name(row.seat))?)
 }
 
 fn limit(budget: &AssistantPolicyBudget, resource: Resource) -> Option<u64> {
@@ -268,7 +278,7 @@ fn limit(budget: &AssistantPolicyBudget, resource: Resource) -> Option<u64> {
 }
 
 /// Rounded up, like the owner pool.
-fn price_of(tokens: u64, per_mtok: u64) -> u64 {
+pub(crate) fn price_of(tokens: u64, per_mtok: u64) -> u64 {
     let cost = u128::from(tokens)
         .saturating_mul(u128::from(per_mtok))
         .div_ceil(TOKENS_PER_PRICE);
@@ -315,6 +325,7 @@ fn admits(policy: &PersonalUiaPolicy, want: Want<'_>) -> Result<(), Refusal> {
     let need = match want {
         Want::Observe => AssistantBackgroundMode::Observe,
         Want::Work(_) => AssistantBackgroundMode::ApprovedWork,
+        Want::Converse => return Ok(()),
     };
     let resumed = PersonalUiaPolicy {
         paused: false,
@@ -341,6 +352,7 @@ fn judge(
     ledger: &Ledger,
     price: Option<u64>,
     demand: &Demand,
+    want: Want<'_>,
 ) -> Result<Amounts, Refusal> {
     let mut worst = None;
     let mut reserved = [0; COUNT];
@@ -375,7 +387,11 @@ fn judge(
         }
     }
     let running = ledger.open.len();
-    let concurrent = budget.concurrent.map_or(MAX_ACTIVE, usize::from);
+    let concurrent = match want {
+        Want::Converse => None,
+        Want::Observe | Want::Work(_) => budget.concurrent,
+    };
+    let concurrent = concurrent.map_or(MAX_ACTIVE, usize::from);
     if concurrent == 0 {
         worst = Some(Refusal::NeverFits.worse(worst));
     } else if running >= concurrent.min(MAX_ACTIVE) {
@@ -401,10 +417,10 @@ struct Configured<'a> {
 pub(crate) struct Budget<'a>(Option<Configured<'a>>);
 
 /// Limits and use for a view, never permission to start.
-pub(super) struct Standing {
-    pub(super) rows: Vec<AssistantPolicyUsage>,
-    pub(super) zone: String,
-    pub(super) resets_at: Timestamp,
+pub(crate) struct Standing {
+    pub(crate) rows: Vec<AssistantPolicyUsage>,
+    pub(crate) zone: String,
+    pub(crate) resets_at: Timestamp,
 }
 
 impl Budget<'static> {
@@ -469,7 +485,7 @@ impl<'a> Budget<'a> {
         let (_, zone) = zone(terms.as_ref(), policy.zone.as_deref());
         let ledger = own.ledger(&zone).map_err(|_| Refusal::Unreadable)?;
         let price = terms.and_then(|terms| terms.price);
-        judge(&policy.settings.budget, &ledger, price, demand).map(|_| ())
+        judge(&policy.settings.budget, &ledger, price, demand, want).map(|_| ())
     }
 
     /// Ask once and save the reservation before the answer. `id` stays the
@@ -508,15 +524,14 @@ impl<'a> Budget<'a> {
         }
         let terms = own.terms()?;
         let (_, zone) = zone(terms.as_ref(), policy.zone.as_deref());
-        let mut ledger = own.ledger(&zone)?;
-        ledger.close_abandoned(&own.dir)?;
+        let mut ledger = own.reclaimed(&writer, &zone)?;
         if ledger.open.iter().any(|row| row.id == id) {
             // Another process runs this start.
             return Ok(Decision::Waiting(Refusal::Busy));
         }
         let price = terms.and_then(|terms| terms.price);
         let (reserved, unmeasured) =
-            match judge(&policy.settings.budget, &ledger, price, demand) {
+            match judge(&policy.settings.budget, &ledger, price, demand, want) {
                 Ok(amounts) => amounts,
                 Err(refusal) => return Ok(Decision::Waiting(refusal)),
             };
@@ -544,8 +559,43 @@ impl<'a> Budget<'a> {
         }))
     }
 
+    /// Charge what processes which are gone still hold. A start which waits
+    /// for [`Self::check`] needs this, because it never reaches a reservation.
+    /// A ledger in use is left to the next round.
+    pub(crate) fn reclaim(&self) -> Result<(), HostError> {
+        let Some(own) = &self.0 else {
+            return Ok(());
+        };
+        let key = &own.record.instance;
+        // Look without the lock first, so a wait never delays a settlement.
+        let open = match own.stored() {
+            Ok(Some(_)) => {
+                storage::read::<Ledger>(&own.dir, key)?.map_or_else(Vec::new, |ledger| ledger.open)
+            }
+            _ => return Ok(()),
+        };
+        let mut gone = false;
+        for row in &open {
+            gone |= abandoned(&own.dir, row)?;
+        }
+        if !gone {
+            return Ok(());
+        }
+        let writer = match Writer::begin::<Ledger>(&own.dir, key) {
+            Ok(writer) => writer,
+            Err(HostError::Busy(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let Ok(Some(policy)) = own.stored() else {
+            return Ok(());
+        };
+        let terms = own.terms()?;
+        let (_, zone) = zone(terms.as_ref(), policy.zone.as_deref());
+        own.reclaimed(&writer, &zone).map(|_| ())
+    }
+
     /// `None` for a store which was never configured.
-    pub(super) fn standing(&self, now: Timestamp) -> Result<Option<Standing>, HostError> {
+    pub(crate) fn standing(&self, now: Timestamp) -> Result<Option<Standing>, HostError> {
         let Some(own) = &self.0 else {
             return Ok(None);
         };
@@ -604,6 +654,18 @@ impl Configured<'_> {
         let mut ledger = storage::read::<Ledger>(&self.dir, &self.record.instance)?
             .unwrap_or_else(|| Ledger::new(today));
         ledger.roll(today);
+        Ok(ledger)
+    }
+
+    /// The ledger of today without entries of processes which are gone. This
+    /// is saved at once, because a refused start saves nothing else and the
+    /// same entry would be charged again on every later day.
+    fn reclaimed(&self, writer: &Writer<'_>, zone: &TimeZone) -> Result<Ledger, HostError> {
+        let mut ledger = self.ledger(zone)?;
+        if ledger.close_abandoned(&self.dir)? {
+            ledger.advance()?;
+            writer.save(&ledger, || true)?;
+        }
         Ok(ledger)
     }
 }
@@ -738,7 +800,8 @@ impl Reservation {
             writer.save(&ledger, || true)
         };
         if let Err(error) = close() {
-            // The next reservation finds the free seat and charges all of it.
+            // The next reservation, or a start which waits for one, finds the
+            // free seat and charges all of it.
             tracing::warn!(%error, "could not settle an assistant policy budget");
         }
     }
@@ -786,7 +849,8 @@ mod tests {
     #[test]
     fn a_known_and_an_unknown_maximum_fit_only_into_what_is_left() {
         let judge = |budget: &AssistantPolicyBudget, ledger: &Ledger, demand: &Demand| {
-            judge(budget, ledger, None, demand).map(|(reserved, _)| reserved[TOKENS])
+            judge(budget, ledger, None, demand, Want::Observe)
+                .map(|(reserved, _)| reserved[TOKENS])
         };
         assert_eq!(judge(&limited(10), &ledger(4), &known(6)), Ok(6));
         assert_eq!(
@@ -821,7 +885,8 @@ mod tests {
             ..AssistantPolicyBudget::default()
         };
         let cost = |price, tokens| {
-            judge(&budget, &ledger(0), price, &known(tokens)).map(|(reserved, _)| reserved[COST])
+            judge(&budget, &ledger(0), price, &known(tokens), Want::Observe)
+                .map(|(reserved, _)| reserved[COST])
         };
         assert_eq!(cost(None, 10), Err(Refusal::PriceUnknown));
         // Rounded up: 3 tokens at 0.5 micro dollars each.
@@ -939,6 +1004,80 @@ mod tests {
         ));
         assert_eq!(read()?.ok_or("lost")?.spent[TOKENS], 70);
         drop(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dead_entry_is_charged_once_even_if_the_next_start_is_refused() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        store_policy(&remote, &record, |policy| {
+            policy.settings.budget.tokens = Some(100);
+            policy.zone = Some("UTC".into());
+        })?;
+        let budget = Budget::open(&remote, &record.instance)?;
+        let dir = open_private(&remote.join(STORE))?;
+        let key = &record.instance;
+        let read = || storage::read::<Ledger>(&dir, key);
+        let whole = Demand {
+            tokens: Bound::Unknown,
+            ..Demand::default()
+        };
+        drop(granted(budget.reserve("one", &whole, Want::Observe)?)?);
+        assert!(matches!(
+            budget.reserve("two", &whole, Want::Observe)?,
+            Decision::Waiting(Refusal::Spent)
+        ));
+        let mut book = read()?.ok_or("no ledger")?;
+        assert_eq!((book.open.len(), book.spent[TOKENS]), (0, 100));
+
+        // The next day starts empty.
+        book.day = book.day.yesterday()?;
+        Writer::begin::<Ledger>(&dir, key)?.save(&book, || true)?;
+        granted(budget.reserve("two", &whole, Want::Observe)?)?.release();
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_start_reclaims_only_what_a_dead_process_holds() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        let budget = Budget::open(&remote, &record.instance)?;
+        budget.reclaim()?;
+        let dir = open_private(&remote.join(STORE))?;
+        let read = || storage::read::<Ledger>(&dir, &record.instance);
+        assert!(read()?.is_none());
+        store_policy(&remote, &record, |policy| {
+            policy.settings.budget.concurrent = Some(1);
+        })?;
+        let running = granted(budget.reserve("one", &known(5), Want::Observe)?)?;
+        let saved = read()?.ok_or("no ledger")?.revision;
+        budget.reclaim()?;
+        assert_eq!(read()?.ok_or("no ledger")?.revision, saved);
+        assert_eq!(budget.check(&known(5), Want::Observe), Err(Refusal::Busy));
+
+        drop(running);
+        assert_eq!(budget.check(&known(5), Want::Observe), Err(Refusal::Busy));
+        budget.reclaim()?;
+        assert_eq!(budget.check(&known(5), Want::Observe), Ok(()));
+        assert_eq!(read()?.ok_or("no ledger")?.spent[TOKENS], 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_only_knows_the_daily_limits() -> TestResult {
+        let (_root, remote, record) = instance()?;
+        store_policy(&remote, &record, |policy| {
+            policy.paused = true;
+            policy.settings.background = AssistantBackgroundMode::Off;
+            policy.settings.projects = Some(Vec::new());
+            policy.settings.budget.concurrent = Some(0);
+            policy.settings.budget.tokens = Some(10);
+        })?;
+        let budget = Budget::open(&remote, &record.instance)?;
+        granted(budget.reserve("chat", &known(10), Want::Converse)?)?.settle(Usage {
+            tokens: Some(10),
+            ..Usage::default()
+        });
+        assert_eq!(budget.check(&known(1), Want::Converse), Err(Refusal::Spent));
         Ok(())
     }
 

@@ -1,0 +1,1070 @@
+package dev.harw.mobile
+
+import android.os.SystemClock
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.MobileLearnedField as Field
+import uniffi.harw_mobile_ffi.MobileLearnedPreference as Preference
+import uniffi.harw_mobile_ffi.MobileLearningActivityReason as Reason
+import uniffi.harw_mobile_ffi.MobileLearningActivityRow as ActivityRow
+import uniffi.harw_mobile_ffi.MobileLearningActivityState as Progress
+import uniffi.harw_mobile_ffi.MobileLearningChange as Change
+import uniffi.harw_mobile_ffi.MobileLearningCommand as Command
+import uniffi.harw_mobile_ffi.MobileLearningEvidence as Evidence
+import uniffi.harw_mobile_ffi.MobileLearningFieldRow as FieldRow
+import uniffi.harw_mobile_ffi.MobileLearningMode as Mode
+import uniffi.harw_mobile_ffi.MobileLearningPage
+import uniffi.harw_mobile_ffi.MobileLearningPolicy as Policy
+import uniffi.harw_mobile_ffi.MobileLearningRefusal as Refusal
+import uniffi.harw_mobile_ffi.MobileLearningResult as Result
+import uniffi.harw_mobile_ffi.MobileLearningReview
+import uniffi.harw_mobile_ffi.MobileLearningRow as Row
+import uniffi.harw_mobile_ffi.MobileLearningSource as Source
+import uniffi.harw_mobile_ffi.MobilePersonaLearnedValue as LearnedValue
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
+import uniffi.harw_mobile_ffi.MobileSensitivity as Sensitivity
+
+internal val personalUiaLearningSlot = PersonalUiaSlot(management = { PersonalUiaLearningPane(it) })
+
+// Offered steps to a narrower permission. The server decides again.
+private val LearningChecks = listOf(1, 2, 4, 8, 16, 32)
+private val LearningIntervals = listOf(3_600, 21_600, 86_400)
+private val LearningEnds = listOf(3_600, 86_400, 604_800, 2_592_000)
+
+private val StyleValues =
+    listOf(LearnedValue.CONCISE, LearnedValue.DETAILED, LearnedValue.CONVERSATIONAL, LearnedValue.FORMAL)
+private val InterestValues =
+    listOf(LearnedValue.MUSIC, LearnedValue.SCIENCE, LearnedValue.LITERATURE, LearnedValue.ART)
+
+/** One answer with the time before its request. It owns the review of the next step. */
+private class LearningPage(val reply: MobileLearningPage, private val started: Long) {
+    val view get() = reply.result as? Result.View
+    /** The change possibly reached the server. Its retry never expires. */
+    val sent get() = reply.status == Status.UNCONFIRMED
+
+    fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
+    fun live() = remaining() > 0L
+    fun close() { reply.review?.close() }
+}
+
+/** What the one dialog shows. A later layer lies above the earlier ones. */
+private enum class LearningPlace { OVERVIEW, DETAIL, ACTIVITY, APPLIED, ATTEMPT, REVIEW }
+
+private class LearningWindow {
+    var view by mutableStateOf<LearningPage?>(null)
+    /** Position of the opened row on exactly this view. */
+    var detail by mutableStateOf<Int?>(null)
+    /** The pages read so far. The last one is shown, and going back removes it. */
+    var activity by mutableStateOf<List<LearningPage>>(emptyList())
+    var applied by mutableStateOf<LearningPage?>(null)
+    /** A confirmed change without an answer. */
+    var attempt by mutableStateOf<LearningPage?>(null)
+    var review by mutableStateOf<LearningPage?>(null)
+    var running by mutableStateOf<Job?>(null)
+    /** Set while a write must not be left alone: what to say if it is interrupted. */
+    var interrupted by mutableStateOf<Int?>(null)
+    var notice by mutableStateOf<Int?>(null)
+    /** The confirmed change excludes this conversation. */
+    var excluding = false
+
+    val place get() = when {
+        review != null -> LearningPlace.REVIEW
+        attempt != null -> LearningPlace.ATTEMPT
+        applied != null -> LearningPlace.APPLIED
+        activity.isNotEmpty() -> LearningPlace.ACTIVITY
+        detail != null -> LearningPlace.DETAIL
+        else -> LearningPlace.OVERVIEW
+    }
+
+    fun say(text: Int) { notice = text }
+
+    fun dropView() {
+        detail = null
+        view?.close()
+        view = null
+    }
+
+    fun dropActivity() {
+        activity.forEach { it.close() }
+        activity = emptyList()
+    }
+
+    fun dropApplied() {
+        applied?.close()
+        applied = null
+    }
+
+    fun dropAttempt() {
+        attempt?.close()
+        attempt = null
+    }
+
+    fun dropReview() {
+        review?.close()
+        review = null
+    }
+
+    /** Back to the overview. */
+    fun restart() {
+        dropReview()
+        dropAttempt()
+        dropApplied()
+        dropActivity()
+        detail = null
+    }
+
+    /** The outcome of a change is open and cannot be looked up here. */
+    fun unknown() {
+        dropView()
+        dropActivity()
+        say(R.string.uia_learning_control_uncertain_reload)
+    }
+
+    /** Drops every value whose time has ended. Returns the wait until the next look. */
+    fun expire(): Long {
+        val shown = place
+        if (view?.live() == false) {
+            dropView()
+            if (running == null && (shown == LearningPlace.OVERVIEW || shown == LearningPlace.DETAIL)) {
+                say(R.string.uia_learning_control_expired)
+            }
+        }
+        if (activity.lastOrNull()?.live() == false) {
+            dropActivity()
+            if (running == null && shown == LearningPlace.ACTIVITY) say(R.string.uia_learning_control_expired)
+        }
+        if (review?.live() == false) {
+            dropReview()
+            say(R.string.uia_learning_control_review_expired)
+        }
+        if (attempt?.let { !it.sent && !it.live() } == true) {
+            dropAttempt()
+            say(R.string.uia_learning_control_review_expired)
+        }
+        return listOfNotNull(view, activity.lastOrNull(), review, attempt?.takeUnless { it.sent })
+            .minOfOrNull { it.remaining() }?.coerceIn(1L, 1_000L) ?: 1_000L
+    }
+
+    fun clear() {
+        running?.cancel()
+        running = null
+        dropView()
+        restart()
+    }
+}
+
+/** All steps of one visit. Nothing is saved, repeated or refreshed on its own. */
+private class LearningControl(
+    private val access: PersonalUiaAccess,
+    private val entry: PersonalUiaEntry,
+    private val jobs: CoroutineScope,
+    private val latest: State<PersonalUiaSlotProps>,
+) {
+    var window by mutableStateOf<LearningWindow?>(null)
+        private set
+    private val props get() = latest.value
+
+    private fun ready(window: LearningWindow) =
+        this.window === window && window.running == null && props.current() && props.idle()
+
+    fun open(): LearningWindow? {
+        if (window != null || !props.current() || !props.idle()) return null
+        props.onProtect()
+        return LearningWindow().also { window = it }
+    }
+
+    fun close() {
+        val closed = window ?: return
+        window = null
+        closed.clear()
+    }
+
+    fun pause() {
+        val window = window ?: return
+        val notice = window.interrupted
+            ?: if (window.attempt?.sent == true) R.string.uia_management_unconfirmed else null
+        close()
+        if (notice != null) props.onRetire(notice)
+    }
+
+    /** Always exactly one step back. A running change cannot be left. */
+    fun back(window: LearningWindow) {
+        if (this.window !== window || window.interrupted != null) return
+        val running = window.running
+        if (running != null) {
+            window.running = null
+            running.cancel()
+            if (window.place == LearningPlace.OVERVIEW && window.view == null) close()
+            return
+        }
+        window.notice = null
+        when (window.place) {
+            LearningPlace.REVIEW -> window.dropReview()
+            LearningPlace.ATTEMPT -> {
+                val sent = window.attempt?.sent == true
+                window.dropAttempt()
+                if (sent) window.unknown()
+            }
+            LearningPlace.APPLIED -> {
+                window.dropApplied()
+                load(window)
+            }
+            LearningPlace.ACTIVITY -> {
+                window.activity.lastOrNull()?.close()
+                window.activity = window.activity.dropLast(1)
+            }
+            LearningPlace.DETAIL -> window.detail = null
+            LearningPlace.OVERVIEW -> close()
+        }
+    }
+
+    private fun start(window: LearningWindow, interrupted: Int? = null, work: suspend () -> Unit) {
+        if (!ready(window)) return
+        window.notice = null
+        window.interrupted = interrupted
+        val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
+            val self = coroutineContext.job
+            try {
+                work()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (this@LearningControl.window === window) {
+                    if (window.interrupted != null) window.unknown()
+                    else window.say(R.string.uia_management_unavailable)
+                }
+            } finally {
+                // Going back can already have started another job.
+                if (window.running == null || window.running === self) {
+                    window.running = null
+                    window.interrupted = null
+                }
+            }
+        }
+        if (job.isActive) window.running = job
+    }
+
+    /** One read or preview. Null means that nothing was verified. */
+    private suspend fun ask(window: LearningWindow, command: Command, review: MobileLearningReview?): LearningPage? {
+        if (!props.current() || !props.idle()) return null
+        val started = SystemClock.elapsedRealtime()
+        val reply = access.learningControl(entry, command, review) ?: return null
+        if (this.window !== window || !props.current() || !currentCoroutineContext().isActive) {
+            reply.review?.close()
+            throw CancellationException("Closed")
+        }
+        return LearningPage(reply, started)
+    }
+
+    private suspend fun read(window: LearningWindow) {
+        window.dropView()
+        val page = ask(window, Command.Load, null)
+        if (page == null) {
+            window.say(R.string.uia_management_unavailable)
+            return
+        }
+        var kept = false
+        try {
+            when (val status = page.reply.status) {
+                Status.READY -> when {
+                    page.view == null -> window.say(R.string.uia_management_unavailable)
+                    !page.live() -> window.say(R.string.uia_learning_control_expired)
+                    else -> {
+                        window.view = page
+                        kept = true
+                    }
+                }
+                Status.REVOKED, Status.REFRESH_REQUIRED -> {
+                    close()
+                    props.onRetire(managementNotice(status, null))
+                }
+                else -> missing(window, status)
+            }
+        } finally {
+            if (!kept) page.close()
+        }
+    }
+
+    private fun missing(window: LearningWindow, status: Status) = window.say(when (status) {
+        Status.REFRESH_REQUIRED -> {
+            window.dropView()
+            window.dropActivity()
+            R.string.uia_learning_control_expired
+        }
+        Status.DENIED -> R.string.uia_learning_control_denied
+        Status.UNSUPPORTED -> R.string.uia_learning_control_unsupported
+        else -> managementNotice(status, null)
+    })
+
+    /** Every answer without a page to show. */
+    private suspend fun answered(window: LearningWindow, result: Result?, excluding: Boolean) {
+        when (result) {
+            Result.Unchanged -> window.say(
+                if (excluding) R.string.uia_learning_control_nothing_left else R.string.uia_persona_editor_unchanged,
+            )
+            is Result.Refused -> window.say(result.reason.learningLabel())
+            Result.Changed -> {
+                window.restart()
+                read(window)
+                if (window.view != null) window.say(R.string.uia_learning_control_conflict)
+            }
+            // The new view says that this device can only read.
+            Result.Protected -> {
+                window.restart()
+                read(window)
+            }
+            is Result.View, is Result.Activity, is Result.Review, is Result.Applied, null ->
+                window.say(R.string.uia_management_unavailable)
+        }
+    }
+
+    fun load(window: LearningWindow) = start(window) { read(window) }
+
+    /** Asks the server what exactly this change would do. It changes nothing. */
+    fun preview(window: LearningWindow, command: Command) = start(window) {
+        val from = window.view?.takeIf { it.live() }
+        if (from == null) {
+            missing(window, Status.REFRESH_REQUIRED)
+            return@start
+        }
+        val page = ask(window, command, from.reply.review)
+        if (page == null) {
+            window.say(R.string.uia_management_unavailable)
+            return@start
+        }
+        var kept = false
+        try {
+            val result = page.reply.result
+            when {
+                page.reply.status != Status.READY -> missing(window, page.reply.status)
+                result !is Result.Review -> answered(window, result, command == Command.Remember(false))
+                !page.live() -> window.say(R.string.uia_learning_control_review_expired)
+                else -> {
+                    window.review = page
+                    kept = true
+                }
+            }
+        } finally {
+            if (!kept) page.close()
+        }
+    }
+
+    fun activity(window: LearningWindow, older: Boolean) = start(window) {
+        val from = (if (older) window.activity.lastOrNull() else window.view) ?: return@start
+        val page = ask(window, if (older) Command.More else Command.Activity, from.reply.review)
+        if (page == null) {
+            window.say(R.string.uia_management_unavailable)
+            return@start
+        }
+        var kept = false
+        try {
+            when {
+                page.reply.status != Status.READY -> missing(window, page.reply.status)
+                page.reply.result !is Result.Activity -> answered(window, page.reply.result, false)
+                !page.live() -> missing(window, Status.REFRESH_REQUIRED)
+                else -> {
+                    window.activity += page
+                    kept = true
+                }
+            }
+        } finally {
+            if (!kept) page.close()
+        }
+    }
+
+    /** Sends the reviewed change once. [again] repeats the identical request,
+     * which the server never applies twice. */
+    fun send(window: LearningWindow, again: Boolean) {
+        if (!ready(window) || !props.canChange()) return
+        val page = (if (again) window.attempt else window.review) ?: return
+        if (!page.live() && !page.sent) return
+        if (!again) {
+            val review = page.reply.result as? Result.Review ?: return
+            window.excluding = review.change == Change.Remember(false)
+        }
+        start(window, R.string.uia_management_unconfirmed) {
+            // The page is used up now and closed after the call has returned.
+            if (again) window.attempt = null else window.review = null
+            var next: LearningPage? = null
+            try {
+                val started = SystemClock.elapsedRealtime()
+                val command = if (again) Command.Retry else Command.Confirm
+                next = access.learningControl(entry, command, page.reply.review)?.let { LearningPage(it, started) }
+                currentCoroutineContext().ensureActive()
+                if (this.window === window && settle(window, next)) next = null
+            } finally {
+                page.close()
+                next?.close()
+            }
+        }
+    }
+
+    /** True if the window keeps the page. */
+    private suspend fun settle(window: LearningWindow, page: LearningPage?): Boolean {
+        // The answer is here. What follows is only a read.
+        window.interrupted = null
+        if (page == null) {
+            window.unknown()
+            return false
+        }
+        val result = page.reply.result
+        when (val status = page.reply.status) {
+            Status.READY -> when (result) {
+                is Result.Applied -> {
+                    window.restart()
+                    window.dropView()
+                    window.applied = page
+                    return true
+                }
+                Result.Unchanged, is Result.Refused, Result.Changed, Result.Protected ->
+                    answered(window, result, window.excluding)
+                is Result.View, is Result.Activity, is Result.Review, null -> window.unknown()
+            }
+            Status.UNCONFIRMED -> {
+                if (page.reply.review == null) window.unknown()
+                else {
+                    window.attempt = page
+                    return true
+                }
+            }
+            // The connection failed, so nothing was sent.
+            Status.UNAVAILABLE -> {
+                if (page.reply.review == null) window.say(R.string.uia_persona_editor_not_sent)
+                else {
+                    window.attempt = page
+                    return true
+                }
+            }
+            Status.REFRESH_REQUIRED -> window.say(R.string.uia_learning_control_review_expired)
+            Status.DENIED, Status.UNSUPPORTED -> missing(window, status)
+            Status.REVOKED, Status.BUSY, Status.APPLIED -> window.unknown()
+        }
+        return false
+    }
+}
+
+/** Every change is previewed first and then confirmed once. A new permission
+ * to learn is given only on the server, so the app just shows its command. */
+@Composable
+private fun PersonalUiaLearningPane(props: PersonalUiaSlotProps) {
+    val access = props.access
+    val entry = props.entry
+    val latest = rememberUpdatedState(props)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val jobs = rememberCoroutineScope()
+    val control = remember(access, entry.slot, entry.reference) { LearningControl(access, entry, jobs, latest) }
+    DisposableEffect(control, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) control.pause()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            control.close()
+        }
+    }
+    OutlinedButton(enabled = props.idle() && control.window == null, onClick = {
+        control.open()?.let { control.load(it) }
+    }) { Text(stringResource(R.string.uia_learning_control_title)) }
+    val window = control.window ?: return
+    if (!props.current()) return
+    LearningDialog(props, control, window)
+}
+
+@Composable
+private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl, window: LearningWindow) {
+    LaunchedEffect(window) {
+        while (true) delay(window.expire())
+    }
+    val place = window.place
+    val running = window.running != null
+    val enabled = !running && props.idle()
+    val scroll = remember(window, place) { ScrollState(0) }
+    AlertDialog(
+        onDismissRequest = { control.back(window) },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
+        title = {
+            Text(stringResource(when (place) {
+                LearningPlace.REVIEW -> R.string.uia_persona_editor_review_title
+                LearningPlace.ACTIVITY -> R.string.uia_learning_control_activity
+                LearningPlace.OVERVIEW, LearningPlace.DETAIL, LearningPlace.APPLIED, LearningPlace.ATTEMPT ->
+                    R.string.uia_learning_control_title
+            }))
+        },
+        text = {
+            Column(Modifier.verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(props.name, style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.personal_uia_settings_coordinator, props.coordinator))
+                if (running) {
+                    val saving = window.interrupted != null
+                    Text(stringResource(if (saving) R.string.uia_persona_editor_saving else R.string.uia_management_check))
+                    return@Column
+                }
+                window.notice?.let { Text(stringResource(it)) }
+                when (place) {
+                    LearningPlace.REVIEW -> {
+                        (window.review?.reply?.result as? Result.Review)?.let { LearningReviewed(it) }
+                        if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
+                    }
+                    LearningPlace.ATTEMPT -> {
+                        val sent = window.attempt?.sent == true
+                        Text(stringResource(
+                            if (sent) R.string.uia_learning_control_uncertain else R.string.uia_persona_editor_not_sent,
+                        ))
+                        if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
+                    }
+                    LearningPlace.APPLIED ->
+                        (window.applied?.reply?.result as? Result.Applied)?.let { LearningApplied(it) }
+                    LearningPlace.ACTIVITY -> LearningActivity(window, enabled) { control.activity(window, older = true) }
+                    LearningPlace.DETAIL -> LearningDetail(window, enabled) { control.preview(window, it) }
+                    LearningPlace.OVERVIEW -> LearningOverview(control, window, enabled)
+                }
+            }
+        },
+        confirmButton = {
+            when (place) {
+                LearningPlace.REVIEW -> TextButton(
+                    enabled = enabled && props.canChange(), onClick = { control.send(window, again = false) },
+                ) {
+                    val narrows = (window.review?.reply?.result as? Result.Review)?.narrows == true
+                    Text(stringResource(
+                        if (narrows) R.string.uia_learning_control_apply else R.string.uia_learning_control_apply_exact,
+                    ))
+                }
+                LearningPlace.ATTEMPT -> TextButton(
+                    enabled = enabled && props.canChange(), onClick = { control.send(window, again = true) },
+                ) { Text(stringResource(R.string.uia_persona_editor_retry)) }
+                LearningPlace.OVERVIEW, LearningPlace.DETAIL, LearningPlace.ACTIVITY, LearningPlace.APPLIED -> Unit
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = window.interrupted == null, onClick = { control.back(window) }) {
+                Text(stringResource(
+                    if (place == LearningPlace.OVERVIEW) R.string.review_close else R.string.uia_persona_editor_back,
+                ))
+            }
+        },
+    )
+}
+
+@Composable
+private fun LearningOverview(control: LearningControl, window: LearningWindow, enabled: Boolean) {
+    val view = window.view?.takeIf { it.live() }?.view
+    if (view != null) {
+        val change: (Command) -> Unit = { control.preview(window, it) }
+        LearningConversation(view, enabled, change)
+        HorizontalDivider()
+        LearningSwitch(view, enabled, change)
+        if (!view.writable) Text(stringResource(R.string.uia_learning_control_read_only))
+        // A value whose field the server did not describe is still shown.
+        (view.fields.map { it.field } + view.rows.map { it.field }).distinct().forEach { field ->
+            HorizontalDivider()
+            LearningField(field, view, enabled, change) {
+                window.notice = null
+                window.detail = it
+            }
+        }
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_learning_control_grant_hint), style = MaterialTheme.typography.bodySmall)
+        SelectionContainer {
+            Text(
+                stringResource(R.string.uia_learning_control_command),
+                style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+            )
+        }
+        OutlinedButton(enabled = enabled, onClick = { control.activity(window, older = false) }) {
+            Text(stringResource(R.string.uia_learning_control_activity))
+        }
+    } else if (window.notice == null) {
+        Text(stringResource(R.string.uia_learning_control_expired))
+    }
+    OutlinedButton(enabled = enabled, onClick = { control.load(window) }) {
+        Text(stringResource(R.string.uia_persona_editor_reload))
+    }
+}
+
+/** An unknown choice is never shown as included. */
+@Composable
+private fun LearningConversation(view: Result.View, enabled: Boolean, onChange: (Command) -> Unit) {
+    val remembered = view.remembered
+    Text(stringResource(R.string.uia_learning_control_conversation), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(when (remembered) {
+        true -> R.string.uia_learning_control_conversation_included
+        false -> R.string.uia_learning_control_conversation_excluded
+        null -> R.string.uia_learning_control_conversation_unknown
+    }))
+    Text(
+        stringResource(
+            if (remembered == false) R.string.uia_learning_control_excluded_hint
+            else R.string.uia_learning_control_exclude_hint,
+        ),
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (!view.writable) return
+    if (remembered == false) {
+        LearningAction(R.string.uia_learning_control_include, enabled) { onChange(Command.Remember(true)) }
+        LearningAction(R.string.uia_learning_control_check_deletion, enabled) { onChange(Command.Remember(false)) }
+    } else {
+        LearningAction(R.string.uia_learning_control_exclude, enabled) { onChange(Command.Remember(false)) }
+    }
+}
+
+@Composable
+private fun LearningSwitch(view: Result.View, enabled: Boolean, onChange: (Command) -> Unit) {
+    Text(stringResource(
+        if (view.paused) R.string.uia_learning_control_paused else R.string.uia_learning_control_active,
+    ))
+    if (view.pending.toInt() == 0) Text(stringResource(R.string.uia_learning_control_pending_none))
+    else {
+        Text(stringResource(R.string.uia_learning_control_pending, view.pending.toString()))
+        Text(stringResource(R.string.uia_learning_control_pending_where, stringResource(R.string.owner_learning)))
+    }
+    if (!view.writable) return
+    if (view.paused) LearningAction(R.string.uia_learning_control_resume, enabled) { onChange(Command.Resume) }
+    else LearningAction(R.string.uia_learning_control_pause, enabled) { onChange(Command.Pause) }
+}
+
+@Composable
+private fun LearningAction(label: Int, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(enabled = enabled, onClick = onClick) { Text(stringResource(label)) }
+}
+
+@Composable
+private fun LearningField(
+    field: Field, view: Result.View, enabled: Boolean, onChange: (Command) -> Unit, onOpen: (Int) -> Unit,
+) {
+    Text(stringResource(field.learningLabel()), style = MaterialTheme.typography.titleMedium)
+    val row = view.fields.firstOrNull { it.field == field }
+    if (row != null) {
+        LearningFieldFacts(row)
+        if (view.writable) {
+            if (row.pinned) LearningAction(R.string.uia_learning_control_unpin, enabled) { onChange(Command.Unpin(field)) }
+            else LearningAction(R.string.uia_learning_control_pin, enabled) { onChange(Command.Pin(field)) }
+        }
+    }
+    view.rows.forEachIndexed { index, slot ->
+        if (slot.field == field) LearningSlot(slot, enabled) { onOpen(index) }
+    }
+}
+
+@Composable
+private fun LearningFieldFacts(row: FieldRow) {
+    Text(
+        stringResource(R.string.uia_learning_control_ceiling, stringResource(row.ceiling.learningLabel())),
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (row.ownerSet) Text(stringResource(R.string.uia_learning_control_owner_set))
+    if (row.pinned) Text(stringResource(R.string.uia_learning_control_pinned))
+}
+
+/** A slot without anything to tell takes a single line. */
+@Composable
+private fun LearningSlot(row: Row, enabled: Boolean, onOpen: () -> Unit) {
+    val scope = stringResource(scopeLabel(row.scope))
+    val learned = row.learned
+    if (row.mode == Mode.MANUAL && row.policy == null && learned == null && row.lastCheck == null && !row.incomplete) {
+        Text("$scope · ${stringResource(R.string.uia_learning_control_quiet)}")
+        return
+    }
+    Text(scope, style = MaterialTheme.typography.titleSmall)
+    LearningMode(row)
+    LearningValue(learned)
+    TextButton(enabled = enabled, onClick = onOpen) { Text(stringResource(R.string.uia_learning_control_open)) }
+}
+
+@Composable
+private fun LearningMode(row: Row) {
+    val mode = stringResource(row.mode?.learningLabel() ?: R.string.uia_learning_control_mode_unknown)
+    Text(stringResource(R.string.uia_learning_control_mode, mode))
+    if (row.policy?.expired == true) Text(stringResource(R.string.uia_learning_control_policy_expired))
+}
+
+@Composable
+private fun LearningValue(learned: Preference?) {
+    Text(
+        if (learned == null) stringResource(R.string.uia_learning_control_learned_none)
+        else stringResource(R.string.uia_learning_control_learned, stringResource(learned.value.learningLabel())),
+    )
+}
+
+@Composable
+private fun LearningDetail(window: LearningWindow, enabled: Boolean, onChange: (Command) -> Unit) {
+    val index = window.detail ?: return
+    val view = window.view?.takeIf { it.live() }?.view ?: return
+    val row = view.rows.getOrNull(index) ?: return
+    val position = index.toUInt()
+    Text(
+        "${stringResource(row.field.learningLabel())} · ${stringResource(scopeLabel(row.scope))}",
+        style = MaterialTheme.typography.titleSmall,
+    )
+    LearningMode(row)
+    row.policy?.let { LearningPolicy(it) }
+    val checked = row.lastCheck
+    Text(
+        if (checked == null) stringResource(R.string.uia_learning_control_last_check_none)
+        else stringResource(R.string.uia_learning_control_last_check, personalUiaTimestamp(checked)),
+    )
+    if (row.incomplete) Text(stringResource(R.string.uia_learning_control_incomplete))
+    HorizontalDivider()
+    val learned = row.learned
+    LearningValue(learned)
+    if (learned != null) {
+        LearningFacts(learned)
+        if (row.correctable) {
+            Text(stringResource(R.string.uia_learning_control_correct), style = MaterialTheme.typography.titleSmall)
+            row.field.learningChoices().filter { it != learned.value }.forEach { value ->
+                LearningAction(value.learningLabel(), enabled) { onChange(Command.Correct(position, value)) }
+            }
+        } else {
+            Text(stringResource(R.string.uia_learning_control_not_correctable), style = MaterialTheme.typography.bodySmall)
+        }
+        if (view.writable) {
+            LearningAction(R.string.uia_learning_control_forget, enabled) { onChange(Command.Forget(position)) }
+        }
+    }
+    if (view.writable && row.mode != null && row.mode != Mode.MANUAL) {
+        LearningAction(R.string.uia_learning_control_manual, enabled) { onChange(Command.Manual(position)) }
+    }
+    val policy = row.policy
+    if (row.limitable && policy != null) LearningLimits(position, policy, view.checkedAt, enabled, onChange)
+}
+
+/** What the current permission allows. */
+@Composable
+private fun LearningPolicy(policy: Policy) {
+    policy.sources.forEach {
+        Text(stringResource(R.string.uia_learning_control_source, stringResource(it.learningLabel())))
+    }
+    Text(stringResource(R.string.uia_learning_control_interval, learningDuration(policy.intervalSeconds.toLong())))
+    Text(stringResource(R.string.uia_learning_control_remaining, policy.remaining.toString()))
+    Text(
+        if (personalUiaGrantPermanent(policy.expiresAt)) stringResource(R.string.uia_grant_permanent)
+        else learningEnd(policy.expiresAt),
+    )
+    Text(stringResource(
+        if (policy.allowModel) R.string.uia_learning_control_model_yes else R.string.uia_learning_control_model_no,
+    ))
+    Text(stringResource(
+        if (policy.allowRemoteReview) R.string.uia_learning_control_remote_yes
+        else R.string.uia_learning_control_remote_no,
+    ))
+}
+
+/** Where the value comes from. Nothing unknown gets a friendlier name. */
+@Composable
+private fun LearningFacts(learned: Preference) {
+    Text(stringResource(
+        if (learned.explicit) R.string.uia_learning_control_explicit else R.string.uia_learning_control_derived,
+    ))
+    Text(learningEvidence(learned.evidence))
+    Text(stringResource(
+        R.string.uia_learning_control_sensitivity, stringResource(learned.sensitivity.learningLabel()),
+    ))
+    val end = learned.validUntil
+    Text(
+        if (end == null) stringResource(R.string.uia_learning_control_value_open)
+        else stringResource(R.string.uia_learning_control_value_until, personalUiaTimestamp(end)),
+    )
+}
+
+/** Each choice changes one limit and leads to its review. */
+@Composable
+private fun LearningLimits(
+    index: UInt, policy: Policy, checkedAt: String, enabled: Boolean, onChange: (Command) -> Unit,
+) {
+    val checks = LearningChecks.filter { it < policy.remaining.toInt() }
+    val intervals = LearningIntervals.filter { it.toUInt() > policy.intervalSeconds }
+    val ends = LearningEnds.filter { learningEndsBefore(checkedAt, it, policy.expiresAt) }
+    if (checks.isEmpty() && intervals.isEmpty() && ends.isEmpty()) return
+    HorizontalDivider()
+    Text(stringResource(R.string.uia_learning_control_limits), style = MaterialTheme.typography.titleSmall)
+    checks.forEach { count ->
+        OutlinedButton(enabled = enabled, onClick = {
+            onChange(Command.Limit(index, count.toUShort(), null, null))
+        }) { Text(stringResource(R.string.uia_learning_control_remaining, count.toString())) }
+    }
+    intervals.forEach { seconds ->
+        OutlinedButton(enabled = enabled, onClick = {
+            onChange(Command.Limit(index, null, seconds.toUInt(), null))
+        }) { Text(stringResource(R.string.uia_learning_control_interval, learningDuration(seconds.toLong()))) }
+    }
+    ends.forEach { seconds ->
+        OutlinedButton(enabled = enabled, onClick = {
+            onChange(Command.Limit(index, null, null, seconds.toUInt()))
+        }) { Text(stringResource(R.string.uia_learning_control_ends_in, learningDuration(seconds.toLong()))) }
+    }
+}
+
+/** False for anything unreadable, so that no wider end is ever offered. */
+private fun learningEndsBefore(checkedAt: String, seconds: Int, expiresAt: String): Boolean = runCatching {
+    Instant.parse(checkedAt).plusSeconds(seconds.toLong()).isBefore(Instant.parse(expiresAt))
+}.getOrDefault(false)
+
+/** The whole effect, before anything can be confirmed. */
+@Composable
+private fun LearningReviewed(review: Result.Review) {
+    val change = review.change
+    Text(learningSubject(change), style = MaterialTheme.typography.titleSmall)
+    when (change) {
+        is Change.Limit -> {
+            Text(stringResource(R.string.uia_learning_control_effect_limit))
+            if (change.remaining != change.remainingBefore) LearningChanged(
+                stringResource(R.string.uia_learning_control_remaining, change.remainingBefore.toString()),
+                stringResource(R.string.uia_learning_control_remaining, change.remaining.toString()),
+            )
+            if (change.intervalSeconds != change.intervalBefore) LearningChanged(
+                stringResource(R.string.uia_learning_control_interval, learningDuration(change.intervalBefore.toLong())),
+                stringResource(R.string.uia_learning_control_interval, learningDuration(change.intervalSeconds.toLong())),
+            )
+            if (change.expiresAt != change.expiresBefore) {
+                LearningChanged(learningEnd(change.expiresBefore), learningEnd(change.expiresAt))
+            }
+        }
+        is Change.Manual -> {
+            change.value?.let {
+                Text(stringResource(R.string.uia_learning_control_learned, stringResource(it.learningLabel())))
+            }
+            Text(stringResource(R.string.uia_learning_control_effect_manual))
+        }
+        Change.Pause -> Text(stringResource(R.string.uia_learning_control_effect_pause))
+        Change.Resume -> Text(stringResource(R.string.uia_learning_control_effect_resume))
+        is Change.Pin -> Text(stringResource(R.string.uia_learning_control_effect_pin))
+        is Change.Unpin -> Text(stringResource(R.string.uia_learning_control_effect_unpin))
+        is Change.Correct -> {
+            LearningChanged(
+                stringResource(change.before.learningLabel()), stringResource(change.after.learningLabel()),
+            )
+            Text(stringResource(R.string.uia_learning_control_effect_correct))
+        }
+        is Change.Forget -> {
+            Text(stringResource(R.string.uia_learning_control_learned, stringResource(change.value.learningLabel())))
+            Text(stringResource(R.string.uia_learning_control_effect_forget))
+        }
+        is Change.Remember ->
+            if (change.remember) Text(stringResource(R.string.uia_learning_control_effect_include))
+            else Text(stringResource(R.string.uia_learning_control_effect_exclude, review.discards.toString()))
+    }
+    // The text about the exclusion already names this number.
+    if (review.discards.toInt() > 0 && change != Change.Remember(false)) {
+        Text(stringResource(R.string.uia_learning_control_discards, review.discards.toString()))
+    }
+    if (review.valuesRemoved.toInt() > 0) {
+        Text(stringResource(R.string.uia_learning_control_values_removed, review.valuesRemoved.toString()))
+    }
+}
+
+@Composable
+private fun LearningChanged(before: String, after: String) {
+    Text(stringResource(R.string.uia_persona_editor_before, before))
+    Text(stringResource(R.string.uia_persona_editor_after, after))
+}
+
+@Composable
+private fun learningSubject(change: Change): String = when (change) {
+    is Change.Limit -> learningSubject(R.string.uia_learning_control_limits, change.field, scopeLabel(change.scope))
+    is Change.Manual -> learningSubject(R.string.uia_learning_control_manual, change.field, scopeLabel(change.scope))
+    Change.Pause -> stringResource(R.string.uia_learning_control_pause)
+    Change.Resume -> stringResource(R.string.uia_learning_control_resume)
+    is Change.Pin -> learningSubject(R.string.uia_learning_control_pin, change.field, null)
+    is Change.Unpin -> learningSubject(R.string.uia_learning_control_unpin, change.field, null)
+    is Change.Correct -> learningSubject(R.string.uia_learning_control_correct, change.field, scopeLabel(change.scope))
+    is Change.Forget -> learningSubject(R.string.uia_learning_control_forget, change.field, scopeLabel(change.scope))
+    is Change.Remember -> stringResource(
+        if (change.remember) R.string.uia_learning_control_include else R.string.uia_learning_control_exclude,
+    )
+}
+
+@Composable
+private fun learningSubject(action: Int, field: Field, scope: Int?): String = listOfNotNull(
+    stringResource(action), stringResource(field.learningLabel()), scope?.let { stringResource(it) },
+).joinToString(" · ")
+
+@Composable
+private fun LearningApplied(result: Result.Applied) {
+    Text(stringResource(
+        if (result.replayed) R.string.uia_learning_control_applied_before else R.string.uia_learning_control_applied,
+    ))
+    LearningReceipt(result.receipt)
+}
+
+@Composable
+private fun LearningReceipt(receipt: String) {
+    Text(
+        stringResource(R.string.uia_persona_editor_receipt, receipt),
+        style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+    )
+}
+
+@Composable
+private fun LearningActivity(window: LearningWindow, enabled: Boolean, onOlder: () -> Unit) {
+    val page = window.activity.lastOrNull()?.takeIf { it.live() }?.reply?.result as? Result.Activity ?: return
+    if (page.rows.isEmpty()) Text(stringResource(R.string.uia_learning_control_activity_empty))
+    page.rows.forEach { row ->
+        HorizontalDivider()
+        LearningCheck(row)
+    }
+    if (page.more) OutlinedButton(enabled = enabled, onClick = onOlder) {
+        Text(stringResource(R.string.uia_learning_control_activity_older))
+    }
+}
+
+@Composable
+private fun LearningCheck(row: ActivityRow) {
+    val state = stringResource(row.state.learningLabel())
+    val reason = row.reason?.let { stringResource(it.learningLabel()) }
+    Text(if (reason == null) state else "$state · $reason", style = MaterialTheme.typography.titleSmall)
+    Text("${stringResource(row.field.learningLabel())} · ${stringResource(scopeLabel(row.scope))}")
+    val time = row.checkedAt
+    Text(
+        if (time == null) stringResource(R.string.uia_persona_editor_time_unknown) else personalUiaTimestamp(time),
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Text(learningEvidence(row.evidence), style = MaterialTheme.typography.bodySmall)
+    // Only a completed check moves the version.
+    if (row.state == Progress.COMPLETED) {
+        Text(stringResource(R.string.uia_learning_control_versions, row.before.toString(), row.after.toString()))
+    }
+    row.receipt?.let { LearningReceipt(it) }
+}
+
+/** The kind and time of the evidence only, never its text. */
+@Composable
+private fun learningEvidence(evidence: Evidence?): String {
+    if (evidence == null) return stringResource(R.string.uia_learning_control_evidence_none)
+    val time = evidence.observedAt
+    return stringResource(
+        R.string.uia_learning_control_evidence, stringResource(evidence.source.learningLabel()),
+        if (time == null) stringResource(R.string.uia_persona_editor_time_unknown) else personalUiaTimestamp(time),
+    )
+}
+
+@Composable
+private fun learningEnd(expiresAt: String): String = stringResource(
+    R.string.uia_learning_control_end,
+    if (personalUiaGrantPermanent(expiresAt)) stringResource(R.string.uia_learning_control_end_open)
+    else personalUiaTimestamp(expiresAt),
+)
+
+/** A unit that divides the time exactly. */
+@Composable
+private fun learningDuration(seconds: Long): String = when {
+    seconds > 86_400 && seconds % 86_400 == 0L ->
+        stringResource(R.string.uia_learning_control_days, (seconds / 86_400).toString())
+    seconds >= 3_600 && seconds % 3_600 == 0L ->
+        stringResource(R.string.uia_learning_control_hours, (seconds / 3_600).toString())
+    seconds >= 60 && seconds % 60 == 0L ->
+        stringResource(R.string.uia_learning_control_minutes, (seconds / 60).toString())
+    else -> stringResource(R.string.uia_learning_control_seconds, seconds.toString())
+}
+
+/** A device can never correct what comes from verified work. */
+private fun Field.learningChoices(): List<LearnedValue> = when (this) {
+    Field.COMMUNICATION_STYLE -> StyleValues
+    Field.INTERESTS -> InterestValues
+    Field.SELF_DESCRIPTION, Field.WORKING_STYLE -> emptyList()
+}
+
+private fun Field.learningLabel(): Int = when (this) {
+    Field.COMMUNICATION_STYLE -> R.string.uia_persona_style
+    Field.INTERESTS -> R.string.uia_persona_interests
+    Field.SELF_DESCRIPTION -> R.string.uia_persona_editor_self_description
+    Field.WORKING_STYLE -> R.string.uia_persona_editor_working_style
+}
+
+private fun Mode.learningLabel(): Int = when (this) {
+    Mode.MANUAL -> R.string.uia_learning_control_mode_manual
+    Mode.PROPOSE -> R.string.uia_learning_control_mode_propose
+    Mode.AUTOMATIC -> R.string.uia_learning_control_mode_automatic
+}
+
+private fun Source.learningLabel(): Int = when (this) {
+    Source.OWNER_MESSAGES -> R.string.uia_learning_control_source_messages
+    Source.VERIFIED_WORK -> R.string.uia_learning_control_source_work
+}
+
+private fun Sensitivity.learningLabel(): Int = when (this) {
+    Sensitivity.UNSPECIFIED -> R.string.uia_learning_control_sensitivity_unknown
+    Sensitivity.NORMAL -> R.string.uia_learning_control_sensitivity_normal
+    Sensitivity.SENSITIVE -> R.string.uia_learning_control_sensitivity_sensitive
+}
+
+private fun Progress.learningLabel(): Int = when (this) {
+    Progress.RUNNING -> R.string.uia_learning_control_state_running
+    Progress.COMPLETED -> R.string.uia_learning_control_state_completed
+    Progress.NO_CHANGE -> R.string.uia_learning_control_state_no_change
+    Progress.BLOCKED -> R.string.uia_learning_control_state_blocked
+    Progress.FAILED -> R.string.uia_learning_control_state_failed
+}
+
+private fun Reason.learningLabel(): Int = when (this) {
+    Reason.REJECTED -> R.string.uia_learning_control_reason_rejected
+    Reason.INCONCLUSIVE -> R.string.uia_learning_control_reason_inconclusive
+    Reason.MODEL_DECLINED -> R.string.uia_learning_control_reason_declined
+    Reason.MODEL_UNAVAILABLE -> R.string.uia_learning_control_reason_unavailable
+    Reason.BUDGET_USED -> R.string.uia_learning_control_reason_budget
+    Reason.EXPIRED -> R.string.uia_learning_control_reason_expired
+    Reason.PINNED -> R.string.uia_learning_control_reason_pinned
+    Reason.NOT_REMEMBERED -> R.string.uia_learning_control_reason_excluded
+}
+
+private fun Refusal.learningLabel(): Int = when (this) {
+    Refusal.NOT_PERMITTED -> R.string.uia_learning_control_refused_permission
+    Refusal.OWNER_SET -> R.string.uia_learning_control_refused_owner
+    Refusal.PINNED -> R.string.uia_learning_control_refused_pinned
+    Refusal.PAUSED -> R.string.uia_learning_control_refused_paused
+    Refusal.OUTSIDE_TIME -> R.string.uia_learning_control_refused_time
+    Refusal.NOT_SUPPORTED -> R.string.uia_persona_editor_refused_unsupported
+}
+
+private fun LearnedValue.learningLabel(): Int = when (this) {
+    LearnedValue.CONCISE -> R.string.owner_value_concise
+    LearnedValue.DETAILED -> R.string.owner_value_detailed
+    LearnedValue.CONVERSATIONAL -> R.string.owner_value_conversational
+    LearnedValue.FORMAL -> R.string.owner_value_formal
+    LearnedValue.MUSIC -> R.string.owner_value_music
+    LearnedValue.SCIENCE -> R.string.owner_value_science
+    LearnedValue.LITERATURE -> R.string.owner_value_literature
+    LearnedValue.ART -> R.string.owner_value_art
+    LearnedValue.VERIFIED_CHECKPOINT -> R.string.uia_persona_editor_learned_checkpoint
+    LearnedValue.EVIDENCE_FIRST -> R.string.uia_persona_editor_learned_evidence
+    LearnedValue.ATTEMPT_AWARE -> R.string.uia_persona_editor_learned_attempt
+}

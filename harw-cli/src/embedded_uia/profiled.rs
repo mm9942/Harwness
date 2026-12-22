@@ -7,6 +7,8 @@ use std::{
 };
 
 use harw_agent_artifact::TransportProfile;
+#[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+use harw_protocol::onion_rollover::RouteVersion;
 use harw_runtime::deployment::network::{Deployment, Entry};
 use harw_types::ContentDigest;
 
@@ -57,9 +59,11 @@ pub(super) fn run(
         (Entry::Client { alias, peers, .. }, Some(Command::Attach(args)))
             if args.host.as_ref() == Some(alias)
                 && args.socket.is_none()
-                && !args.rollover_preflight
-                && args.rollover_recover.is_none()
-                && !args.rollover_fetch =>
+                && rollover_admitted(
+                    args.rollover_preflight
+                        || args.rollover_recover.is_some()
+                        || args.rollover_fetch,
+                ) =>
         {
             (*peers, None)
         }
@@ -137,6 +141,12 @@ pub(super) fn run(
     }
 }
 
+/// One explicit rollover visit of the deployed alias. Only a build with the
+/// hosted attachment can follow a signed address change.
+fn rollover_admitted(requested: bool) -> bool {
+    !requested || cfg!(feature = "onion")
+}
+
 pub(crate) fn current() -> bool {
     ACTIVE.get().is_none_or(|active| {
         active.deployment.current()
@@ -189,11 +199,31 @@ pub(crate) fn gateway_profile() -> Option<TransportProfile> {
     matches!(active.deployment.entry(), Entry::Gateway { .. }).then(|| active.deployment.profile())
 }
 
+/// Whether the publisher starts from exactly the deployed address. A managed
+/// publisher names the root of its opened journal. Its present address may be
+/// newer and is never compared here.
+#[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+fn pinned_origin(
+    generation: u64,
+    locator: &str,
+    fixed: Option<(u64, Option<&str>)>,
+    managed: Option<&RouteVersion>,
+) -> bool {
+    match (fixed, managed) {
+        (Some((actual, expected)), None) => actual == generation && expected == Some(locator),
+        (None, Some(genesis)) => genesis.generation == generation && genesis.locator == locator,
+        _ => false,
+    }
+}
+
+/// `managed` is the genesis of the opened Client journal. Exactly one of the
+/// two publishers must exist.
 #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
 pub(crate) fn gateway_pins(
     identity: &harw_node_transport::NodeIdentity,
     peers_text: &str,
-    pin: Option<&crate::onion_identity::client::Prepared>,
+    fixed: Option<&crate::onion_identity::client::Prepared>,
+    managed: Option<&RouteVersion>,
 ) -> Result<(), String> {
     let Some(active) = ACTIVE.get() else {
         return Ok(());
@@ -209,17 +239,15 @@ pub(crate) fn gateway_pins(
     else {
         return Err(REFUSED.into());
     };
-    let pin = pin.ok_or(REFUSED)?;
+    let expected = fixed
+        .and_then(|pin| pin.config.expected_locator.as_ref())
+        .map(ToString::to_string);
+    let fixed = fixed.map(|pin| (pin.generation.get(), expected.as_deref()));
     if !current()
         || &identity.node_id != node
         || harw_node_transport::node_key_fingerprint(&identity.public_key) != Some(*key.as_bytes())
         || ContentDigest::of(peers_text.as_bytes()) != *peers
-        || pin.generation.get() != generation.get()
-        || pin
-            .config
-            .expected_locator
-            .as_ref()
-            .is_none_or(|actual| actual.to_string() != *locator)
+        || !pinned_origin(generation.get(), locator, fixed, managed)
     {
         return Err(REFUSED.into());
     }
@@ -253,4 +281,49 @@ pub(crate) fn gateway_mounted() -> bool {
             harw_runtime::deployment::admit_embedded_agent_transport(Some(agent), gateway_profile())
                 .is_ok()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_rollover_flags_need_the_hosted_attachment() {
+        assert!(rollover_admitted(false));
+        assert_eq!(rollover_admitted(true), cfg!(feature = "onion"));
+    }
+
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    #[test]
+    fn exactly_one_publisher_starts_at_the_deployed_address() {
+        let genesis = |generation, locator: &str| RouteVersion {
+            generation,
+            locator: locator.into(),
+        };
+        let root = genesis(2, "deployed");
+        assert!(pinned_origin(
+            2,
+            "deployed",
+            Some((2, Some("deployed"))),
+            None
+        ));
+        assert!(pinned_origin(2, "deployed", None, Some(&root)));
+        assert!(!pinned_origin(2, "deployed", None, None));
+        assert!(!pinned_origin(
+            2,
+            "deployed",
+            Some((2, Some("deployed"))),
+            Some(&root)
+        ));
+        for wrong in [
+            genesis(1, "deployed"),
+            genesis(3, "deployed"),
+            genesis(2, "other"),
+        ] {
+            assert!(!pinned_origin(2, "deployed", None, Some(&wrong)));
+        }
+        for wrong in [(1, Some("deployed")), (2, Some("other")), (2, None)] {
+            assert!(!pinned_origin(2, "deployed", Some(wrong), None));
+        }
+    }
 }

@@ -114,6 +114,7 @@ fn has_feature(hello: &HelloAck, feature: &str) -> bool {
 pub(super) const DOD_FEATURES: &[&str] = &[
     features::DOD_READ_V1,
     features::DOD_VERDICTS_V1,
+    features::DOD_HISTORY_V1,
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
     features::DOD_ASSIGNED_V1,
@@ -299,4 +300,22 @@ fn report_bearer_revocation(link: &Link, port: &RemotePort) -> Result<(), Mobile
         return Err(MobileError::Revoked);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The action visit is a closed list and would lose its whole hello.
+    #[test]
+    fn history_is_offered_once_and_only_on_the_read_visit() {
+        let offered = |names: &[&str]| {
+            names
+                .iter()
+                .filter(|name| **name == features::DOD_HISTORY_V1)
+                .count()
+        };
+        assert_eq!(offered(DOD_FEATURES), 1);
+        assert_eq!(offered(ClientChannel::DodAction.domain_features()), 0);
+    }
 }

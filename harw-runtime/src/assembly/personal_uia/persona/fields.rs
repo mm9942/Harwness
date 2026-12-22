@@ -25,7 +25,8 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    PreferenceField, PreferenceScope, PreferenceValue, ScopedPreference, denied, preference,
+    PreferenceField, PreferenceScope, PreferenceValue, ScopedPreference, catalog::ClaimSubject,
+    denied, preference,
 };
 use crate::{RuntimeError, RuntimeResult};
 
@@ -451,6 +452,25 @@ impl PersonalPersonaProjection {
                         EvolutionMode::AllowlistedAutomatic => true,
                     }
             })
+    }
+
+    /// Whether the definition allows notes that a review admits. There is no
+    /// automatic mode for free text, so this is the only ceiling. An absent
+    /// declaration allows review.
+    pub fn permits_notes(&self, subject: ClaimSubject) -> bool {
+        if let Some(learning) = &self.policy.learning {
+            let allowed = match subject {
+                ClaimSubject::User | ClaimSubject::Interaction => learning.learn_preferences,
+                ClaimSubject::Assistant => learning.propose_personality_updates,
+            };
+            if learning.enabled == Some(false) || allowed == Some(false) {
+                return false;
+            }
+        }
+        self.policy
+            .evolution
+            .as_ref()
+            .is_none_or(|evolution| evolution.mode != EvolutionMode::Off)
     }
 
     /// Whether the definition itself declares a value. A seed does not count.
@@ -1124,6 +1144,54 @@ mod tests {
             ReflectionPurpose::Interaction,
             mode,
         )
+    }
+
+    #[test]
+    fn notes_need_every_ceiling_that_covers_their_subject() {
+        use ClaimSubject::{Assistant, Interaction, User};
+        let allowed = |base: &PersonalPersonaProjection| {
+            [Assistant, User, Interaction].map(|subject| base.permits_notes(subject))
+        };
+        let mut base = empty();
+        assert_eq!(allowed(&base), [true; 3]);
+        for (learning, expected) in [
+            (
+                PersonaLearning {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                [false; 3],
+            ),
+            (
+                PersonaLearning {
+                    learn_preferences: Some(false),
+                    ..Default::default()
+                },
+                [true, false, false],
+            ),
+            (
+                PersonaLearning {
+                    propose_personality_updates: Some(false),
+                    ..Default::default()
+                },
+                [false, true, true],
+            ),
+        ] {
+            base.policy.learning = Some(learning);
+            assert_eq!(allowed(&base), expected);
+        }
+        base.policy.learning = None;
+        for (mode, expected) in [
+            (EvolutionMode::Off, [false; 3]),
+            (EvolutionMode::Proposals, [true; 3]),
+            (EvolutionMode::AllowlistedAutomatic, [true; 3]),
+        ] {
+            base.policy.evolution = Some(PersonaEvolution {
+                mode,
+                automatic_fields: Vec::new(),
+            });
+            assert_eq!(allowed(&base), expected, "{mode:?}");
+        }
     }
 
     fn automatic_evolution() -> PersonaEvolution {

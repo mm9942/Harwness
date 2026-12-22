@@ -143,7 +143,7 @@ enum Advance {
 /// Reservations of one check in the shared pool and in its own policy.
 struct Charge {
     pool: Option<Box<Permit>>,
-    policy: Option<Reservation>,
+    policy: Option<Box<Reservation>>,
     web_requests: u64,
     started: Instant,
 }
@@ -395,7 +395,7 @@ fn begin_current(
         }
         match own_budget(owner, occurrence, wall, web_requests) {
             Ok(Decision::Unmetered) => {}
-            Ok(Decision::Granted(reservation)) => charge.policy = Some(reservation),
+            Ok(Decision::Granted(reservation)) => charge.policy = Some(Box::new(reservation)),
             Ok(Decision::Waiting(reason)) => {
                 tracing::debug!(%reason, "scheduled check stays due");
                 charge.release();
@@ -778,6 +778,8 @@ fn expired_check(row: &Entry, before: Timestamp, now: Timestamp) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use harw_knowledge::workbench::assistant::{AssistantScope, NoteRef};
+    use harw_ops::workbench::agenda::{Observation, Plan};
     use harw_protocol::uia::AssistantPolicyStatus;
     use harw_session_host::uia_catalog::PersonalUiaPolicy;
 
@@ -805,6 +807,146 @@ mod tests {
             stored: None,
         };
         assert!(!holds_reminder(&unreadable, long));
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn research(source_turn: Option<ContentDigest>) -> Action {
+        Action::Research {
+            url: "https://docs.example.org/page".into(),
+            term: "Garden".into(),
+            source_turn,
+            interval_seconds: 3600,
+            max_runs: 1,
+            notify_changes: true,
+        }
+    }
+
+    fn setup() -> Action {
+        Action::SetupHealth {
+            receipt: ContentDigest::of(b"receipt"),
+            interval_seconds: 3600,
+            max_runs: 1,
+            notify_changes: true,
+        }
+    }
+
+    /// Ended at `expires_at`, with one published result.
+    fn ended(action: Action, expires_at: Timestamp, completed_at: Timestamp) -> TestResult<Entry> {
+        let id = WorkId::try_from_str("check")?;
+        Ok(Entry {
+            plan: Plan {
+                id: id.clone(),
+                source: NoteRef {
+                    id: id.clone(),
+                    revision: 1,
+                    receipt: ContentDigest::of(b"note"),
+                },
+                action,
+                due_at: completed_at,
+                timezone: "UTC".into(),
+                expires_at,
+                recurrence: None,
+                quiet_hours: None,
+            },
+            binding: Binding {
+                device: DeviceId::try_from_str("phone")?,
+                enrollment: 1,
+                grant_revision: std::num::NonZeroU64::MIN,
+                digest: ContentDigest::of(b"binding"),
+            },
+            approval: ContentDigest::of(b"approval"),
+            approved_at: completed_at,
+            revision: 1,
+            status: Status::Finished,
+            next_due: None,
+            reservation: None,
+            runs: vec![Run {
+                work_id: id,
+                reservation: harw_ops::workbench::agenda::Reservation {
+                    due_at: completed_at,
+                    reserved_at: completed_at,
+                    revision: 1,
+                },
+                completed_at,
+                observation: Observation::Reminder,
+                compared_with: None,
+                delta: None,
+                inbox: Notification::Published,
+                occurrence: None,
+                notice_at: None,
+            }],
+            anchor: None,
+            detached: None,
+        })
+    }
+
+    #[test]
+    fn a_check_follows_the_mode_the_switch_and_its_labels() -> TestResult {
+        let policy = |change: fn(&mut PersonalUiaPolicy)| {
+            let mut policy = PersonalUiaPolicy {
+                revision: 1,
+                ..PersonalUiaPolicy::default()
+            };
+            change(&mut policy);
+            EffectivePolicy {
+                status: AssistantPolicyStatus::Stored,
+                stored: Some(policy),
+            }
+        };
+        let notes = Notebook::new(AssistantScope::from_catalog_digest(ContentDigest::of(
+            b"scope",
+        )));
+        let now = Timestamp::now();
+        let recurring = ended(research(None), now, now)?;
+        let requested = ended(research(Some(ContentDigest::of(b"turn"))), now, now)?;
+        let health = ended(setup(), now, now)?;
+        let allowed = |policy: &EffectivePolicy| {
+            [&recurring, &requested, &health].map(|row| allows_check(policy, row, &notes))
+        };
+        assert_eq!(allowed(&policy(|_| {})), [true; 3]);
+        assert_eq!(allowed(&policy(|policy| policy.paused = true)), [false; 3]);
+        let off = policy(|policy| policy.settings.background = AssistantBackgroundMode::Off);
+        assert_eq!(allowed(&off), [false; 3]);
+        let suggest = policy(|policy| {
+            policy.settings.research = harw_protocol::uia::AssistantResearchMode::SuggestOnly;
+        });
+        assert_eq!(allowed(&suggest), [false, true, true]);
+        // The note is gone, but the term still names the topic.
+        let garden = policy(|policy| policy.settings.topics = Some(vec!["garden".into()]));
+        assert_eq!(allowed(&garden), [true; 3]);
+        let elsewhere = policy(|policy| {
+            policy.settings.sources = Some(vec!["example.org".into()]);
+        });
+        assert_eq!(allowed(&elsewhere), [false, false, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_removes_only_settled_checks_over_age() -> TestResult {
+        let now = Timestamp::now();
+        let ago = |hours| now.checked_sub(SignedDuration::from_hours(hours));
+        let (old, before) = (ago(24 * 40)?, ago(24 * 30)?);
+        let expired = |row: &Entry| expired_check(row, before, now);
+        let done = ended(research(None), old, old)?;
+        assert!(expired(&done));
+        assert!(expired(&ended(setup(), old, old)?));
+        assert!(!expired(&ended(setup(), Timestamp::MAX, old)?));
+        assert!(!expired(&ended(Action::Reminder, old, old)?));
+        assert!(!expired(&ended(research(None), old, ago(24)?)?));
+        // A command from the last two days could still be repeated.
+        assert!(!expired_check(&ended(research(None), old, ago(24)?)?, now, now));
+
+        let mut active = done.clone();
+        active.status = Status::Paused;
+        assert!(!expired(&active));
+        let mut unpublished = done.clone();
+        unpublished.runs[0].inbox = Notification::Pending;
+        assert!(!expired(&unpublished));
+        let mut uncertain = done;
+        uncertain.reservation = Some(uncertain.runs[0].reservation);
+        assert!(!expired(&uncertain));
+        Ok(())
     }
 
     #[test]

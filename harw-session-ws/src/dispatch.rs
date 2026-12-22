@@ -124,6 +124,7 @@ mod endpoint;
 mod inbox;
 mod permissions;
 mod persona_revision;
+mod project_memory;
 mod review;
 mod settings;
 mod setup;
@@ -1955,6 +1956,14 @@ async fn dispatch_with_background_results(
                 ),
             }
         }
+        harw_protocol::methods::METHOD_PROJECT_CREATE
+        | harw_protocol::methods::METHOD_PROJECT_MEMORY_GET
+        | harw_protocol::methods::METHOD_PROJECT_MEMORY_UPDATE
+        | harw_protocol::methods::METHOD_PROJECT_MEMORY_SOURCES
+        | harw_protocol::methods::METHOD_PROJECT_MEMORY_RELINK
+        | harw_protocol::methods::METHOD_PROJECT_MEMORY_DELETE => {
+            project_memory::dispatch(port, &method, id, params).await
+        }
         METHOD_SESSION_LIST => {
             if is_empty_params(&params) {
                 encode(
@@ -2915,6 +2924,73 @@ mod tests {
         ) -> PortFuture<'_, harw_protocol::cloud_files_v2::SealedFileFrame> {
             self.answer("cloud_files_frame", frame)
         }
+        fn project_create(
+            &self,
+            _params: harw_protocol::project_memory::ProjectCreateParams,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectCreateResult> {
+            self.answer(
+                "project_create",
+                harw_protocol::project_memory::ProjectCreateResult::Unknown,
+            )
+        }
+        fn project_memory(
+            &self,
+            params: harw_protocol::project_memory::ProjectMemoryTarget,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryView> {
+            self.answer(
+                "project_memory",
+                harw_protocol::project_memory::ProjectMemoryView {
+                    project_key: params.project_key,
+                    label: "Garden".into(),
+                    instance_id: None,
+                    project_id: None,
+                    part_id: None,
+                    revision: 0,
+                    state: harw_protocol::project_memory::ProjectMemoryState::Ordinary,
+                    settings: None,
+                    selected: Vec::new(),
+                    unknown_origin_entries: None,
+                },
+            )
+        }
+        fn project_memory_update(
+            &self,
+            _params: harw_protocol::project_memory::ProjectMemoryUpdateParams,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+            self.answer(
+                "project_memory_update",
+                harw_protocol::project_memory::ProjectMemoryChange::Unavailable,
+            )
+        }
+        fn project_memory_sources(
+            &self,
+            _params: harw_protocol::project_memory::ProjectMemoryTarget,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemorySourcesResult> {
+            self.answer(
+                "project_memory_sources",
+                harw_protocol::project_memory::ProjectMemorySourcesResult {
+                    sources: Vec::new(),
+                },
+            )
+        }
+        fn project_memory_relink(
+            &self,
+            _params: harw_protocol::project_memory::ProjectMemoryRelinkParams,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+            self.answer(
+                "project_memory_relink",
+                harw_protocol::project_memory::ProjectMemoryChange::Unavailable,
+            )
+        }
+        fn project_memory_delete(
+            &self,
+            _params: harw_protocol::project_memory::ProjectMemoryDeleteParams,
+        ) -> PortFuture<'_, harw_protocol::project_memory::ProjectMemoryChange> {
+            self.answer(
+                "project_memory_delete",
+                harw_protocol::project_memory::ProjectMemoryChange::Unavailable,
+            )
+        }
     }
 
     fn status() -> GatewayStatus {
@@ -3050,6 +3126,91 @@ mod tests {
         assert!(is_hello(METHOD_SESSION_HELLO));
         assert!(!is_hello(METHOD_SESSION_LIST));
         assert!(!is_hello("session.hello "));
+    }
+
+    #[tokio::test]
+    async fn project_memory_methods_are_exact_and_never_echo_a_rejected_request() -> TestResult {
+        use harw_protocol::methods::{
+            METHOD_PROJECT_CREATE, METHOD_PROJECT_MEMORY_DELETE, METHOD_PROJECT_MEMORY_GET,
+            METHOD_PROJECT_MEMORY_RELINK, METHOD_PROJECT_MEMORY_SOURCES,
+            METHOD_PROJECT_MEMORY_UPDATE,
+        };
+
+        let target = json!({"project_key": "garden-0123456789ab"});
+        let project = "1".repeat(32);
+        // Method, port method, valid params, a field and a value that make them invalid.
+        let cases = [
+            (
+                METHOD_PROJECT_CREATE,
+                "project_create",
+                json!({"request_id": "r-1", "name": "Garden", "memory": "isolated"}),
+                ("name", json!("secret\nname")),
+            ),
+            (
+                METHOD_PROJECT_MEMORY_GET,
+                "project_memory",
+                target.clone(),
+                ("project_key", json!("secret\nname")),
+            ),
+            (
+                METHOD_PROJECT_MEMORY_SOURCES,
+                "project_memory_sources",
+                target.clone(),
+                ("project_key", json!("secret\nname")),
+            ),
+            (
+                METHOD_PROJECT_MEMORY_UPDATE,
+                "project_memory_update",
+                json!({
+                    "target": target,
+                    "project_id": project,
+                    "expected_revision": 1,
+                    "read_general": true,
+                }),
+                ("project_id", json!("secret name")),
+            ),
+            (
+                METHOD_PROJECT_MEMORY_RELINK,
+                "project_memory_relink",
+                json!({
+                    "project_key": "garden-0123456789ab",
+                    "project_id": project,
+                    "expected_revision": 1,
+                    "decision": "moved",
+                }),
+                ("decision", json!("secret name")),
+            ),
+            (
+                METHOD_PROJECT_MEMORY_DELETE,
+                "project_memory_delete",
+                json!({
+                    "target": target,
+                    "project_id": project,
+                    "part_id": "2".repeat(64),
+                    "expected_revision": 1,
+                    "name": "Garden",
+                }),
+                ("name", json!("secret\nname")),
+            ),
+        ];
+        for (method, called, valid, (field, value)) in cases {
+            let port = FakePort::new(false)?;
+            let reply = plain(dispatch(&port, request(method, valid.clone())).await)?;
+            assert_eq!(error_code(&reply), None, "{method}");
+            assert_eq!(port.calls(), [called], "{method}");
+
+            let port = FakePort::new(false)?;
+            for (field, value) in [(field, value), ("surprise", json!("secret name"))] {
+                let mut wrong = valid.clone();
+                wrong[field] = value;
+                let reply = plain(dispatch(&port, request(method, wrong)).await)?;
+                assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
+                let text = reply.error.map(|error| error.message).unwrap_or_default();
+                assert_eq!(text, "invalid project memory request", "{method}");
+            }
+            assert!(port.calls().is_empty(), "{method}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

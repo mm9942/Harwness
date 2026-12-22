@@ -132,6 +132,8 @@ async fn open_local_home(
         baseline_persona: crate::uia::effective_session_persona(&home, None)?,
         resolver,
         current: tokio::sync::Mutex::new(current),
+        agent_roots: std::sync::OnceLock::new(),
+        agents_seen: std::sync::Mutex::default(),
     });
     // The device tools follow the profile switch (off by default for the on-device model).
     let (shell, files) = device;
@@ -141,20 +143,24 @@ async fn open_local_home(
             shell, files,
         )));
     }
-    // A phone model has a small context window: the on-device GGUF is
-    // text-only ("nur Text, keine Werkzeuge"), a cloud route sees a lean set.
     #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     remember_uia_runtime(&model);
-    let surface = if home.active_local_model()?.is_some() {
-        harw_local_host::ToolSurface::default()
-    } else {
-        harw_local_host::ToolSurface {
-            allow: LEAN_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
-        }
+    // A phone model has a small context window, so every chat sees a lean set.
+    // The host decides this once for all chats, whatever model each one uses;
+    // the lean on-device GGUF drops the tool list itself.
+    let surface = harw_local_host::ToolSurface {
+        allow: LEAN_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
     };
     let host_provider: Arc<dyn harw_core::ModelProvider> = model.clone();
-    let mut backend =
-        open_local_with_tools(home, host_provider, features, contributors, Some(surface)).await?;
+    let mut backend = open_local_with_tools(
+        home,
+        host_provider,
+        features,
+        contributors,
+        Some(surface),
+        Some(Arc::clone(&model)),
+    )
+    .await?;
     backend.hybrid_model = Some(model);
     Ok(backend)
 }
@@ -196,13 +202,37 @@ fn matches_uia_home(home: &crate::home::AppHome, files: &std::path::Path) -> boo
 /// the app home with the one it was built for and rebuilds on a change.
 /// A chat's own model wins, then the model of its UIA, both from the profile's
 /// assignments; the request's model IDs are cleared only after choosing the
-/// concrete route.
+/// concrete route. A child agent always uses the model of its chat.
 #[cfg(feature = "local-host")]
 pub(crate) struct SwitchingModel {
     home: crate::home::AppHome,
     baseline_persona: Option<String>,
     resolver: crate::secrets::KeystoreSecretResolver,
     current: tokio::sync::Mutex<ProviderCache>,
+    /// Finds the chat a child agent works for; set once the host is open.
+    /// It holds nothing of the host alive.
+    agent_roots: std::sync::OnceLock<harw_local_host::AgentRootLookup>,
+    /// Ids once seen as child agents, so one whose chat is gone is never taken
+    /// for a chat of its own.
+    agents_seen: std::sync::Mutex<std::collections::HashSet<harw_types::SessionId>>,
+}
+
+/// Refusal of agents in a chat whose model runs on the device.
+#[cfg(feature = "local-host")]
+pub(crate) const ON_DEVICE_AGENTS: &str = "the on-device model cannot run agents";
+
+#[cfg(feature = "local-host")]
+const AGENT_WITHOUT_CHAT: &str = "the chat of this agent is no longer available";
+
+/// What one request uses, read once before it is sent.
+#[cfg(feature = "local-host")]
+struct TurnChoice {
+    /// The chat that decides; for a child agent the one it works for.
+    chat: Option<harw_types::SessionId>,
+    /// A child agent asks.
+    agent: bool,
+    setup: crate::uia::ChatTurnSetup,
+    selection: Option<(String, String)>,
 }
 
 #[cfg(feature = "local-host")]
@@ -1042,6 +1072,93 @@ impl SwitchingModel {
         }
     }
 
+    /// The chat whose model a session uses, and whether a child agent asks.
+    /// `agent`: what the request says about itself, `None` if it says nothing.
+    fn chat_of(
+        &self,
+        session: &harw_types::SessionId,
+        agent: Option<bool>,
+    ) -> Result<(harw_types::SessionId, bool), harw_core::ModelError> {
+        let root = self.agent_roots.get().and_then(|find| find(session));
+        let mut seen = self
+            .agents_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match root {
+            Some(root) => {
+                seen.insert(session.clone());
+                Ok((root, true))
+            }
+            // The lookup also finds nothing for a child whose chat is gone.
+            // The default model would send its history to another provider.
+            None if agent.unwrap_or_else(|| seen.contains(session)) => {
+                seen.insert(session.clone());
+                Err(harw_core::ModelError::RequestFailed(
+                    AGENT_WITHOUT_CHAT.to_owned(),
+                ))
+            }
+            None => Ok((session.clone(), false)),
+        }
+    }
+
+    /// Identity, effort and route of one request. A child agent takes the
+    /// model and effort of its chat, never the persona.
+    fn turn_choice(
+        &self,
+        session: Option<&harw_types::SessionId>,
+        agent: Option<bool>,
+    ) -> Result<TurnChoice, harw_core::ModelError> {
+        let failed = |e: MobileError| harw_core::ModelError::RequestFailed(e.to_string());
+        let (chat, agent) = match session {
+            Some(session) => {
+                let (chat, agent) = self.chat_of(session, agent)?;
+                (Some(chat), agent)
+            }
+            None => (None, false),
+        };
+        // One read: a switch during the turn cannot combine the identity
+        // of one UIA with the provider of another.
+        let setup = match &chat {
+            Some(root) if agent => {
+                let (model, effort) =
+                    crate::uia::chat_model_setup(&self.home, Some(root.as_str()), None)
+                        .map_err(failed)?;
+                crate::uia::ChatTurnSetup {
+                    persona: None,
+                    model,
+                    effort,
+                }
+            }
+            Some(chat) => crate::uia::chat_turn_setup(&self.home, chat.as_str()).map_err(failed)?,
+            None => crate::uia::ChatTurnSetup::default(),
+        };
+        let selection = resolve_chat_route(&self.home, setup.model.as_deref()).map_err(failed)?;
+        // It gets no tools: its text would only look like the result of a job.
+        if agent
+            && selection
+                .as_ref()
+                .is_some_and(|(route, _)| route == crate::home::LOCAL_ROUTE_ID)
+        {
+            return Err(harw_core::ModelError::RequestFailed(
+                ON_DEVICE_AGENTS.to_owned(),
+            ));
+        }
+        Ok(TurnChoice {
+            chat,
+            agent,
+            setup,
+            selection,
+        })
+    }
+
+    /// Whether the next answer of a chat comes from the on-device model, which
+    /// gets no tools.
+    pub(crate) fn chat_runs_on_device(&self, session_id: &str) -> Result<bool, MobileError> {
+        let (model, _) = crate::uia::chat_model_setup(&self.home, Some(session_id), None)?;
+        let selection = resolve_chat_route(&self.home, model.as_deref())?;
+        Ok(selection.is_some_and(|(route, _)| route == crate::home::LOCAL_ROUTE_ID))
+    }
+
     async fn provider(&self) -> Result<Arc<dyn harw_core::ModelProvider>, harw_core::ModelError> {
         let selection = self
             .home
@@ -1102,14 +1219,17 @@ impl harw_core::ModelProvider for SwitchingModel {
             // Everything else stays: it goes to the chat's own route or fails.
             let summary = harw_core::is_compaction_call();
             let session = harw_core::current_session_id();
-            // One read: a switch during the turn cannot combine the identity
-            // of one UIA with the provider of another.
-            let setup = session
+            // A summary says nothing about itself; see `chat_of`.
+            let agent = request
+                .identity
                 .as_ref()
-                .map(|id| crate::uia::chat_turn_setup(&self.home, id.as_str()))
-                .transpose()
-                .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?
-                .unwrap_or_default();
+                .map(|who| who.agent != who.session);
+            let TurnChoice {
+                chat,
+                agent,
+                setup,
+                selection,
+            } = self.turn_choice(session.as_ref(), agent)?;
             let persona = setup.persona.as_deref().filter(|_| !summary);
             if let Some(chosen) = persona {
                 request.system_prompt = with_session_persona(
@@ -1118,15 +1238,15 @@ impl harw_core::ModelProvider for SwitchingModel {
                     self.baseline_persona.as_deref(),
                 );
             }
-            let selection = resolve_chat_route(&self.home, setup.model.as_deref())
-                .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
             let selected = selection.clone();
             let current = self.cached_provider_for(selection).await?;
             request.model_id = None;
             request.provider_id = None;
             request.reasoning_effort = request.reasoning_effort.or(setup.effort);
-            // After the core has stored the history: the texts reach only this request.
-            let memory = match session.as_ref().filter(|_| !summary) {
+            // After the core has stored the history: the texts reach only this
+            // request. They were picked for the user's message, never for a
+            // child agent.
+            let memory = match chat.as_ref().filter(|_| !summary && !agent) {
                 Some(id) => crate::device_memory::turn::inject(
                     &self.home,
                     id.as_str(),
@@ -1147,7 +1267,7 @@ impl harw_core::ModelProvider for SwitchingModel {
                     let compact = persona.and_then(crate::uia::compact_chat_persona);
                     // Keep the cache locked until the local inference worker
                     // finishes; another chat may not remap the active GGUF.
-                    let direct_vision = session
+                    let direct_vision = chat
                         .as_ref()
                         .map(|id| crate::uia::chat_direct_vision(&self.home, id.as_str()))
                         .transpose()
@@ -1178,8 +1298,9 @@ impl harw_core::ModelProvider for SwitchingModel {
         &self,
         session: &harw_types::SessionId,
     ) -> Option<harw_core::ActiveModelLimits> {
+        let (chat, _) = self.chat_of(session, None).ok()?;
         let (model, _) =
-            crate::uia::chat_model_setup(&self.home, Some(session.as_str()), None).ok()?;
+            crate::uia::chat_model_setup(&self.home, Some(chat.as_str()), None).ok()?;
         // An invalid choice has no limits here; the request itself reports it.
         let (route, model_id) = resolve_chat_route(&self.home, model.as_deref()).ok()??;
         if route != crate::home::LOCAL_ROUTE_ID {
@@ -1262,8 +1383,9 @@ impl harw_core::ModelProvider for NoModel {
     }
 }
 
-/// Tools a cloud route on the phone keeps visible: the phone UIA's set and the
-/// device tools (the latter only exist when device tools are mounted).
+/// Tools a cloud route on the phone keeps visible: the phone UIA's set, reading
+/// and answering child agents, and the device tools (the latter only exist when
+/// device tools are mounted). The delegation tools are always offered.
 #[cfg(feature = "local-host")]
 const LEAN_TOOLS: &[&str] = &[
     "fs.read",
@@ -1276,6 +1398,8 @@ const LEAN_TOOLS: &[&str] = &[
     "plan.current",
     "skills.search",
     "skills.load",
+    "agent.result",
+    "agent.message",
     "device_roots",
     "device_list",
     "device_read",
@@ -1435,12 +1559,13 @@ pub(crate) async fn open_local_with_model(
         features,
         Vec::new(),
         Some(harw_local_host::ToolSurface::default()),
+        None,
     )
     .await
 }
 
 /// Starts the host over `model` with extra tool contributors, connects as its
-/// owner and says hello.
+/// owner and says hello. `switching` learns which chat a child agent works for.
 #[cfg(feature = "local-host")]
 async fn open_local_with_tools(
     home: crate::home::AppHome,
@@ -1448,6 +1573,7 @@ async fn open_local_with_tools(
     features: Vec<String>,
     contributors: Vec<Arc<dyn harw_local_host::ext::AssemblyContributor>>,
     surface: Option<harw_local_host::ToolSurface>,
+    switching: Option<Arc<SwitchingModel>>,
 ) -> Result<Backend, MobileError> {
     use harw_protocol::{
         SessionPort,
@@ -1470,6 +1596,9 @@ async fn open_local_with_tools(
     .map_err(|e| MobileError::Internal {
         detail: e.to_string(),
     })?;
+    if let Some(model) = &switching {
+        let _ = model.agent_roots.set(host.agent_root_lookup());
+    }
     let connection = match host.connect_owner() {
         Ok(connection) => connection,
         Err(e) => {
@@ -1720,6 +1849,26 @@ mod tests {
         Ok(())
     }
 
+    /// Puts a complete but unloadable GGUF into the model store; returns its selection.
+    fn store_fixture_gguf(home: &AppHome, dir: &std::path::Path) -> TestResult<String> {
+        let models = dir.join("gguf");
+        std::fs::create_dir_all(&models)?;
+        std::fs::write(models.join("x.gguf"), b"GGUF")?;
+        std::fs::write(
+            models.join("x.gguf.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "id": "own-x",
+                "origin": "imported",
+                "file_name": "x.gguf",
+                "size_bytes": 4,
+                "sha256": "00",
+            }))?,
+        )?;
+        home.set_local_models_dir(models.to_str().ok_or("non-utf8 temp path")?)?;
+        Ok(format!("{}/own-x", crate::home::LOCAL_ROUTE_ID))
+    }
+
     #[tokio::test]
     async fn limits_follow_the_chats_own_model_and_never_wait() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -1744,6 +1893,8 @@ mod tests {
             baseline_persona: None,
             resolver: store.resolver().clone(),
             current: tokio::sync::Mutex::new(unloaded_chat_provider()),
+            agent_roots: std::sync::OnceLock::new(),
+            agents_seen: std::sync::Mutex::default(),
         };
         let window = |id: &str| {
             harw_core::ModelProvider::active_model_limits(
@@ -1760,22 +1911,7 @@ mod tests {
             assert_eq!(window("sess-own"), Some(96_000));
         }
 
-        let models = dir.path().join("gguf");
-        std::fs::create_dir_all(&models)?;
-        std::fs::write(models.join("x.gguf"), b"GGUF")?;
-        std::fs::write(
-            models.join("x.gguf.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": 1,
-                "id": "own-x",
-                "origin": "imported",
-                "file_name": "x.gguf",
-                "size_bytes": 4,
-                "sha256": "00",
-            }))?,
-        )?;
-        home.set_local_models_dir(models.to_str().ok_or("non-utf8 temp path")?)?;
-        let local = format!("{}/own-x", crate::home::LOCAL_ROUTE_ID);
+        let local = store_fixture_gguf(&home, dir.path())?;
         store.set_chat_model("sess-device".into(), Some(local))?;
         let configured = Some(u64::from(local_gguf_config().n_ctx));
         assert_eq!(window("sess-device"), configured);
@@ -1788,6 +1924,122 @@ mod tests {
         store.set_route_models("xai".into(), vec!["grok-4.6".into()])?;
         assert_eq!(window("sess-own"), None);
         assert_eq!(window("sess-other"), Some(64_000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_child_agent_uses_the_model_of_its_chat_or_fails() -> TestResult {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, PoisonError};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let store = ProviderStore::from_parts(home.clone(), MemoryKeystore::new());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-4.6".into(), "grok-previous".into()],
+        )?;
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        for (id, window) in [("grok-4.6", 64_000), ("grok-previous", 96_000)] {
+            std::fs::write(
+                home.home().join("models").join(format!("xai--{id}.toml")),
+                format!("id = '{id}'\nprovider = 'xai'\ncontext_window = {window}\n"),
+            )?;
+        }
+        store.set_chat_model("sess-own".into(), Some("xai/grok-previous".into()))?;
+        let local = store_fixture_gguf(&home, dir.path())?;
+        store.set_chat_model("sess-device".into(), Some(local))?;
+
+        let id = |text: &str| harw_types::SessionId::from_str(text);
+        let roots = Arc::new(Mutex::new(HashMap::from([
+            (id("sess-child"), id("sess-own")),
+            (id("sess-device-child"), id("sess-device")),
+        ])));
+        let table = Arc::clone(&roots);
+        let find: harw_local_host::AgentRootLookup =
+            Arc::new(move |agent: &harw_types::SessionId| {
+                let table = table.lock().unwrap_or_else(PoisonError::into_inner);
+                table.get(agent).cloned()
+            });
+        let model = SwitchingModel {
+            home: home.clone(),
+            baseline_persona: None,
+            resolver: store.resolver().clone(),
+            current: tokio::sync::Mutex::new(unloaded_chat_provider()),
+            agent_roots: std::sync::OnceLock::from(find),
+            agents_seen: Mutex::default(),
+        };
+        let window = |text: &str| {
+            harw_core::ModelProvider::active_model_limits(&model, &id(text))
+                .map(|limits| limits.window_tokens)
+        };
+        let refusal = |text: &str, agent: Option<bool>| {
+            model
+                .turn_choice(Some(&id(text)), agent)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        };
+        let route = |model: &str| Some(("xai".to_owned(), model.to_owned()));
+
+        let choice = model.turn_choice(Some(&id("sess-child")), Some(true))?;
+        assert_eq!(choice.chat, Some(id("sess-own")));
+        assert!(choice.agent && choice.setup.persona.is_none());
+        assert_eq!(choice.selection, route("grok-previous"));
+        assert_eq!(window("sess-child"), Some(96_000));
+        assert!(refusal("sess-device-child", Some(true)).contains(ON_DEVICE_AGENTS));
+
+        for (chat, selected) in [("sess-own", "grok-previous"), ("sess-other", "grok-4.6")] {
+            for agent in [None, Some(false)] {
+                let choice = model.turn_choice(Some(&id(chat)), agent)?;
+                assert_eq!(choice.chat, Some(id(chat)));
+                assert!(!choice.agent);
+                assert_eq!(choice.selection, route(selected));
+            }
+        }
+        assert!(model.chat_runs_on_device("sess-device")?);
+        assert!(!model.chat_runs_on_device("sess-own")?);
+
+        // Without its chat a child never falls back to the default model.
+        assert!(refusal("sess-unknown", Some(true)).contains(AGENT_WITHOUT_CHAT));
+        roots.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        assert!(refusal("sess-child", None).contains(AGENT_WITHOUT_CHAT));
+        assert_eq!(window("sess-child"), None);
+        assert_eq!(window("sess-other"), Some(64_000));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_network_chat_keeps_the_lean_tools_with_an_on_device_default() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
+        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        store.set_chat_model(session.as_str().into(), Some("xai/grok-4.6".into()))?;
+
+        let request = capture_fixture_turn(port, &listener, &session, "Which tools").await?;
+        // The wire renames the dots.
+        let plain = |name: &str| name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .ok_or("no tool list")?
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .map(plain)
+            .collect();
+        for wanted in ["fs.read", "agent.result"] {
+            assert!(names.contains(&plain(wanted)), "{wanted}: {names:?}");
+        }
+        // A lean on-device provider sends no tool list, whatever the host offers.
+        assert!(local_gguf_config().lean);
         Ok(())
     }
 
@@ -1905,7 +2157,11 @@ mod tests {
                 shown.destination.clone(),
             )
         };
-        let used = || memory.turn_use(session.as_str().into()).map(|used| used.state);
+        let used = || {
+            memory
+                .turn_use(session.as_str().into())
+                .map(|used| used.state)
+        };
         select(&question)?;
 
         let request = capture_fixture_turn(port, &listener, &session, &question).await?;

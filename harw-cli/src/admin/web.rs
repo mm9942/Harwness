@@ -17,6 +17,13 @@
 //!   Gesamtlebensdauer, CSRF-Token an allen POSTs, Origin- und Host-Prüfung.
 //! - Strenge Header: CSP mit Nonce, `no-store`, `nosniff`, `DENY`, kein Referrer.
 //! - Es gibt keine Dateiauslieferung und kein Verzeichnislisting.
+//!
+//! # Entscheidungen
+//! Mit Onion-Gateway beantwortet die Seite dieselbe Anfrageliste wie Handy und
+//! Terminal (`access`): Sie zeichnet eine geprüfte Entscheidung auf, das
+//! Gateway wendet sie an. Ohne Onion gibt es diese Liste nicht; dann trägt die
+//! Freigabe Pin und Registry selbst ein. Die Seite startet das Gateway nie neu,
+//! sie zeigt nur den Hinweis dafür.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -28,6 +35,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use harw_config::{AdminSection, InfrastructureSection, ResolvedConfig};
 use harw_infra_client::KeyRef;
+use harw_node_listener::DeviceRegistry;
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
 use harw_types::PermissionTier;
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Full, Limited};
@@ -40,8 +49,18 @@ use zeroize::Zeroizing;
 
 use super::account::{self, Account, MAX_PASSWORD_BYTES, now_unix};
 use super::audit;
-use super::enroll::{self, ApprovalStart, EnrollState, Pending, ServerIdentity};
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+use super::enroll::ApprovalStart;
+use super::enroll::{self, EnrollState, Pending, ServerIdentity};
 use super::{host_of, public_base, totp};
+use crate::session_listener::PEERS_FILE;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod access;
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+mod tests;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod texts;
 
 const SESSION_COOKIE: &str = "__Host-hs";
 const LOGIN_COOKIE: &str = "__Host-hl";
@@ -132,13 +151,15 @@ struct App {
     account: Mutex<Account>,
     totp_secret: Option<Zeroizing<Vec<u8>>>,
     server: ServerIdentity,
-    gateway_addr: Option<SocketAddr>,
     sessions: Mutex<HashMap<String, Session>>,
     login_tokens: Mutex<HashMap<String, Instant>>,
     enroll: Mutex<EnrollState>,
     limiter: Mutex<Limiter>,
     argon_gate: tokio::sync::Semaphore,
-    restart_lock: tokio::sync::Mutex<()>,
+    /// One call to the request list at a time, so that the short worker lock of
+    /// one call never looks like a running gateway to another one.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    owner_calls: Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,6 +199,21 @@ fn esc(text: &str) -> String {
     out
 }
 
+/// A name chosen by a device or an assistant, for HTML. Characters that would
+/// control the output or reorder the text around them are left out.
+fn esc_name(name: &str) -> String {
+    let visible: String = name.chars().filter(|c| !unsafe_in_name(*c)).collect();
+    esc(&visible)
+}
+
+fn unsafe_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+        )
+}
+
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -203,7 +239,8 @@ fn percent_decode(text: &str) -> String {
 
 fn parse_form(raw: &str) -> HashMap<String, String> {
     raw.split('&')
-        .take(16)
+        // One request can show 13 permissions next to its other fields.
+        .take(32)
         .filter_map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             (!k.is_empty()).then(|| (percent_decode(k), percent_decode(v)))
@@ -269,21 +306,38 @@ impl Reply {
         reply
     }
 
-    fn html(status: StatusCode, title: &str, body: &str, refresh: Option<&str>) -> Self {
+    fn html(
+        status: StatusCode,
+        title: &str,
+        body: &str,
+        refresh: Option<(u32, &str)>,
+    ) -> Self {
+        Self::html_in("de", status, title, body, refresh)
+    }
+
+    /// `refresh` is a delay in seconds and the address to load then.
+    fn html_in(
+        lang: &str,
+        status: StatusCode,
+        title: &str,
+        body: &str,
+        refresh: Option<(u32, &str)>,
+    ) -> Self {
         let nonce = random_token();
         let meta = refresh
-            .map(|url| {
+            .map(|(delay, url)| {
                 format!(
-                    "<meta http-equiv=\"refresh\" content=\"0;url={}\">",
+                    "<meta http-equiv=\"refresh\" content=\"{delay};url={}\">",
                     esc(url)
                 )
             })
             .unwrap_or_default();
         let html = format!(
-            "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
+            "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta name=\"robots\" content=\"noindex,nofollow\">{meta}<title>{}</title>\
 <style nonce=\"{nonce}\">{STYLE}</style></head><body><main>{body}</main></body></html>",
+            esc(lang),
             esc(title)
         );
         Self {
@@ -336,6 +390,17 @@ input,select,button{font:inherit;padding:.6rem;margin:.2rem 0;border-radius:.4re
 button,a.btn{background:#2f7dd1;border:0;color:#fff;cursor:pointer;display:inline-block;padding:.7rem 1rem;border-radius:.4rem;text-decoration:none;width:auto}\
 button.warn{background:#b3402f}.err{color:#ff9d8f}.ok{color:#8fe0a0}.muted{color:#8b98a6;font-size:.85rem}\
 form.inline{display:inline}label{display:block;margin-top:.6rem}input[type=checkbox]{width:auto;margin-right:.5rem}";
+
+/// A request of a signed-in admin. Content type, origin and size are checked.
+struct AuthedRequest<'a> {
+    ip: &'a str,
+    method: &'a Method,
+    path: &'a str,
+    query: &'a HashMap<String, String>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+}
 
 fn fmt_age(secs: u64) -> String {
     format!("{}:{:02} min", secs / 60, secs % 60)
@@ -460,38 +525,27 @@ impl App {
             "<h1>{}</h1><p>{}</p><p><a class=\"btn\" href=\"/\">Zurück</a></p>{}",
             esc(title),
             esc(text),
-            logout_form(csrf)
+            logout_form(csrf, "Abmelden")
         );
         Reply::html(status, title, &body, None)
     }
 
-    fn dashboard(&self, csrf: &str) -> Reply {
-        let pending = lock(&self.enroll).list();
+    /// `requests` are the open decisions and `hint` the note about a gateway
+    /// restart, both as finished HTML.
+    fn dashboard(&self, csrf: &str, requests: &str, hint: &str) -> Reply {
         let mut body = String::from("<h1>Gerät hinzufügen</h1>");
         body.push_str("<p>Öffne in der Harw-App auf dem Handy <b>„Mit Admin-Konto einrichten“</b>. Die Anfrage erscheint hier; vergleiche den Prüfcode mit dem in der App.</p>");
-        body.push_str("<h2>Ausstehende Anfragen</h2>");
-        if pending.is_empty() {
-            body.push_str("<p class=\"muted\">Keine offenen Anfragen.</p>");
-        } else {
-            body.push_str("<table><tr><th>Gerät</th><th>Prüfcode</th><th>Von</th><th>Läuft ab</th><th></th></tr>");
-            for p in &pending {
-                body.push_str(&format!(
-                    "<tr><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td><td>{}</td>\
-<td><a class=\"btn\" href=\"/enroll?req={}\">Prüfen</a></td></tr>",
-                    esc(&p.label),
-                    esc(&p.node_id),
-                    esc(&p.fingerprint()),
-                    esc(&p.ip),
-                    fmt_age(p.remaining_secs()),
-                    esc(&p.id)
-                ));
-            }
-            body.push_str("</table>");
-        }
+        body.push_str(requests);
         body.push_str("<h2>Geräte</h2>");
-        match crate::device_cmd::list(&self.remote_dir) {
-            Err(_) => body.push_str("<p class=\"err\">Die Geräte-Registry ist nicht lesbar.</p>"),
-            Ok(report) => {
+        // Which roles have ended. Read first: without it no device is shown as
+        // active.
+        let listed = DeviceRegistry::new(&self.remote_dir)
+            .scan()
+            .ok()
+            .zip(crate::device_cmd::list(&self.remote_dir).ok());
+        match listed {
+            None => body.push_str("<p class=\"err\">Die Geräte-Registry ist nicht lesbar.</p>"),
+            Some((scan, report)) => {
                 let devices = report.json()["devices"]
                     .as_array()
                     .cloned()
@@ -502,8 +556,17 @@ impl App {
                     body.push_str("<table><tr><th>Gerät</th><th>Tier</th><th>Status</th><th>Prüfcode</th><th></th></tr>");
                     for d in &devices {
                         let device = d["device"].as_str().unwrap_or("");
-                        let active = d["status"].as_str() == Some("active");
-                        let action = if active {
+                        let node = d["node_id"].as_str().unwrap_or("");
+                        let ended = scan
+                            .expired
+                            .iter()
+                            .any(|r| r.node_id.as_str() == node && r.device.as_str() == device);
+                        let status = match d["status"].as_str().unwrap_or("") {
+                            "active" if ended => "ended",
+                            status => status,
+                        };
+                        // Also an ended role can be renewed until it is revoked.
+                        let action = if status != "revoked" {
                             format!(
                                 "<form class=\"inline\" method=\"post\" action=\"/revoke\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"device\" value=\"{}\">\
@@ -516,10 +579,10 @@ impl App {
                         };
                         body.push_str(&format!(
                             "<tr><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
-                            esc(d["label"].as_str().unwrap_or("")),
+                            esc_name(d["label"].as_str().unwrap_or("")),
                             esc(device),
                             esc(d["tier"].as_str().unwrap_or("")),
-                            esc(d["status"].as_str().unwrap_or("")),
+                            esc(status),
                             esc(d["fingerprint"].as_str().unwrap_or("-")),
                         ));
                     }
@@ -534,20 +597,41 @@ impl App {
                 ts,
                 esc(&event),
                 esc(&ip),
-                esc(&detail)
+                esc_name(&detail)
             ));
         }
         body.push_str("</table>");
-        if !self.admin.restart_gateway {
-            body.push_str(&format!(
-                "<p class=\"muted\">Nach einer Freigabe muss das Gateway einmal neu gestartet werden: <code>systemctl --user restart {}</code></p>",
-                esc(&self.admin.gateway_unit)
-            ));
-        }
-        body.push_str(&logout_form(csrf));
+        body.push_str(hint);
+        body.push_str(&logout_form(csrf, "Abmelden"));
         Reply::html(StatusCode::OK, "Gerät hinzufügen", &body, None)
     }
 
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    fn pending_section(&self) -> String {
+        let pending = lock(&self.enroll).list();
+        let mut body = String::from("<h2>Ausstehende Anfragen</h2>");
+        if pending.is_empty() {
+            body.push_str("<p class=\"muted\">Keine offenen Anfragen.</p>");
+            return body;
+        }
+        body.push_str("<table><tr><th>Gerät</th><th>Prüfcode</th><th>Von</th><th>Läuft ab</th><th></th></tr>");
+        for p in &pending {
+            body.push_str(&format!(
+                "<tr><td>{}<br><span class=\"muted\">{}</span></td><td>{}</td><td>{}</td><td>{}</td>\
+<td><a class=\"btn\" href=\"/enroll?req={}\">Prüfen</a></td></tr>",
+                esc_name(&p.label),
+                esc(&p.node_id),
+                esc(&p.fingerprint()),
+                esc(&p.ip),
+                fmt_age(p.remaining_secs()),
+                esc(&p.id)
+            ));
+        }
+        body.push_str("</table>");
+        body
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
     fn enroll_page(&self, p: &Pending, csrf: &str) -> Reply {
         let body = format!(
             "<h1>Gerät prüfen</h1><table>\
@@ -565,7 +649,7 @@ impl App {
 <form method=\"post\" action=\"/reject\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <input type=\"hidden\" name=\"req\" value=\"{id}\"><button class=\"warn\" type=\"submit\">Ablehnen</button></form>\
 <p><a href=\"/\">Zurück</a></p>",
-            label = esc(&p.label),
+            label = esc_name(&p.label),
             node = esc(&p.node_id),
             fp = esc(&p.fingerprint()),
             ip = esc(&p.ip),
@@ -584,6 +668,10 @@ impl App {
         let query = parse_form(parts.uri.query().unwrap_or(""));
         let method = parts.method.clone();
         if path.len() > 200 {
+            return Reply::not_found();
+        }
+        // The request list belongs to the Onion gateway.
+        if path.starts_with("/access") && !cfg!(all(target_os = "linux", feature = "onion")) {
             return Reply::not_found();
         }
         let is_api = path.starts_with("/api/");
@@ -622,9 +710,12 @@ impl App {
                 let form = parse_form(&String::from_utf8_lossy(&form));
                 self.login(ip, &parts.headers, &form).await
             }
-            ("GET", "/")
-            | ("GET", "/enroll")
-            | ("POST", "/approve" | "/reject" | "/revoke" | "/logout") => {
+            ("GET", "/" | "/enroll" | "/access")
+            | (
+                "POST",
+                "/approve" | "/reject" | "/revoke" | "/logout" | "/access/review"
+                | "/access/decide" | "/access/refuse",
+            ) => {
                 let Some((key, csrf)) = self.session(&parts.headers) else {
                     return if method == Method::GET {
                         match query.get("req").filter(|r| valid_req(r)) {
@@ -637,23 +728,54 @@ impl App {
                         Reply::redirect("/login")
                     };
                 };
-                if method == Method::GET {
-                    return self.get_authed(&path, &query, &csrf);
-                }
-                let form = parse_form(&String::from_utf8_lossy(&form));
-                if !Self::csrf_ok(&csrf, &form) {
-                    self.audit("csrf_rejected", ip, serde_json::json!({ "path": path }));
-                    return Reply::plain(StatusCode::FORBIDDEN, "Nicht erlaubt.");
-                }
-                self.post_authed(ip, &path, &form, &key, &csrf).await
+                let request = AuthedRequest {
+                    ip,
+                    method: &method,
+                    path: &path,
+                    query: &query,
+                    #[cfg(all(target_os = "linux", feature = "onion"))]
+                    headers: &parts.headers,
+                    body: &form,
+                };
+                self.authed(request, &key, &csrf).await
             }
             _ => Reply::not_found(),
         }
     }
 
-    fn get_authed(&self, path: &str, query: &HashMap<String, String>, csrf: &str) -> Reply {
-        if path == "/enroll" {
-            let found = query
+    /// Everything after the session check. Nothing is done before the CSRF
+    /// token of a form is confirmed.
+    async fn authed(
+        self: &Arc<Self>,
+        request: AuthedRequest<'_>,
+        session_key: &str,
+        csrf: &str,
+    ) -> Reply {
+        if request.method == Method::GET {
+            return self.get_authed(&request, csrf).await;
+        }
+        let form = parse_form(&String::from_utf8_lossy(request.body));
+        if !Self::csrf_ok(csrf, &form) {
+            self.audit(
+                "csrf_rejected",
+                request.ip,
+                serde_json::json!({ "path": request.path }),
+            );
+            return Reply::plain(StatusCode::FORBIDDEN, "Nicht erlaubt.");
+        }
+        self.post_authed(&request, form, session_key, csrf).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    async fn get_authed(self: &Arc<Self>, request: &AuthedRequest<'_>, csrf: &str) -> Reply {
+        access::answer(self, request, HashMap::new(), csrf).await
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    async fn get_authed(self: &Arc<Self>, request: &AuthedRequest<'_>, csrf: &str) -> Reply {
+        if request.path == "/enroll" {
+            let found = request
+                .query
                 .get("req")
                 .filter(|r| valid_req(r))
                 .and_then(|r| lock(&self.enroll).get(r));
@@ -668,38 +790,26 @@ impl App {
                 ),
             };
         }
-        self.dashboard(csrf)
+        let hint = format!(
+            "<p class=\"muted\">Nach einer Freigabe muss das Gateway einmal neu gestartet werden: <code>systemctl --user restart {}</code></p>",
+            esc(&self.admin.gateway_unit)
+        );
+        self.dashboard(csrf, &self.pending_section(), &hint)
     }
 
     async fn post_authed(
         self: &Arc<Self>,
-        ip: &str,
-        path: &str,
-        form: &HashMap<String, String>,
+        request: &AuthedRequest<'_>,
+        form: HashMap<String, String>,
         session_key: &str,
         csrf: &str,
     ) -> Reply {
-        match path {
+        let ip = request.ip;
+        match request.path {
             "/logout" => {
                 lock(&self.sessions).remove(session_key);
                 self.audit("logout", ip, serde_json::json!({}));
                 Reply::redirect("/login").with_cookie(Self::session_cookie("", 0))
-            }
-            "/reject" => {
-                let id = form.get("req").map(String::as_str).unwrap_or("");
-                match self.take_enrollment(id, ip, csrf) {
-                    Ok(Some(pending)) => self.audit(
-                        "enroll_rejected",
-                        ip,
-                        serde_json::json!({
-                            "device": pending.node_id,
-                            "fingerprint": pending.fingerprint(),
-                        }),
-                    ),
-                    Ok(None) => {}
-                    Err(reply) => return reply,
-                }
-                Reply::redirect("/")
             }
             "/revoke" => {
                 let device = form.get("device").map(String::as_str).unwrap_or("");
@@ -735,8 +845,36 @@ impl App {
                     }
                 }
             }
-            _ => self.approve(ip, form, csrf).await,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            _ => access::answer(self, request, form, csrf).await,
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            "/reject" => {
+                let id = form.get("req").map(String::as_str).unwrap_or("");
+                match self.reject_enrollment(id, ip, csrf) {
+                    Ok(()) => Reply::redirect("/"),
+                    Err(reply) => reply,
+                }
+            }
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            "/approve" => self.approve(ip, &form, csrf),
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            _ => Reply::not_found(),
         }
+    }
+
+    /// Drop a waiting enrollment that was refused.
+    fn reject_enrollment(&self, id: &str, ip: &str, csrf: &str) -> Result<(), Reply> {
+        if let Some(pending) = self.take_enrollment(id, ip, csrf)? {
+            self.audit(
+                "enroll_rejected",
+                ip,
+                serde_json::json!({
+                    "device": pending.node_id,
+                    "fingerprint": pending.fingerprint(),
+                }),
+            );
+        }
+        Ok(())
     }
 
     fn take_enrollment(&self, id: &str, ip: &str, csrf: &str) -> Result<Option<Pending>, Reply> {
@@ -767,6 +905,32 @@ impl App {
         )
     }
 
+    /// Whether this device is enrolled with exactly this key and its role is in
+    /// effect. Everything that cannot be read or is ambiguous counts as no.
+    fn enrolled_exactly(&self, pending: &Pending) -> bool {
+        self.exact_enrollment(pending).unwrap_or(false)
+    }
+
+    fn exact_enrollment(&self, pending: &Pending) -> Result<bool, String> {
+        let scan = enroll::approval_scan(&DeviceRegistry::new(&self.remote_dir))?;
+        let mut rows = scan.known().filter(|row| {
+            row.node_id.as_str() == pending.node_id || row.device.as_str() == pending.node_id
+        });
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return Ok(false);
+        };
+        // An ended role is known, but no longer in `records`.
+        if row.node_id.as_str() != pending.node_id
+            || row.revoked
+            || row.tenant.as_str() != self.admin.tenant
+            || !scan.records.contains(row)
+        {
+            return Ok(false);
+        }
+        let pins = enroll::approval_peers_text(&self.remote_dir.join(PEERS_FILE))?;
+        enroll::require_exact_pin(&pins, pending)
+    }
+
     fn verify_approval_current(&self, pending: &Pending) -> bool {
         match enroll::verify_approval(&self.remote_dir, &self.admin.tenant, pending) {
             Ok(confirmed) => confirmed,
@@ -777,7 +941,8 @@ impl App {
         }
     }
 
-    /// Authenticated readback: never writes the pins/registry or restarts the gateway.
+    /// Authenticated readback of a decision that this page or the setup command
+    /// journaled: never writes the pins or the registry.
     fn approval_receipt(&self, pending: &Pending, csrf: &str) -> Reply {
         let mut state = lock(&self.enroll);
         let Some(pending) = state
@@ -794,17 +959,14 @@ impl App {
         }
         self.enrolled_page(
             &pending,
-            "Die Freigabe ist eingetragen. Hier wurde das Gateway nicht noch einmal neu gestartet. Falls die Verbindung nicht klappt, prüfe den Gateway-Dienst.",
+            "Die Freigabe ist eingetragen. Das Gateway wird nie automatisch neu gestartet. Falls die Verbindung nicht klappt, prüfe den Gateway-Dienst.",
             false,
         )
     }
 
-    async fn approve(
-        self: &Arc<Self>,
-        ip: &str,
-        form: &HashMap<String, String>,
-        csrf: &str,
-    ) -> Reply {
+    /// Without the request list the page writes pin and registry itself.
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    fn approve(&self, ip: &str, form: &HashMap<String, String>, csrf: &str) -> Reply {
         let id = form.get("req").map(String::as_str).unwrap_or("");
         let tier = match form.get("tier").map(String::as_str) {
             Some("observer") => PermissionTier::Observer,
@@ -818,7 +980,6 @@ impl App {
         }
         let pending = {
             // Serialize the admin's local pin/registry writes with journaling.
-            // This synchronous guard never crosses the gateway restart await.
             let mut state = lock(&self.enroll);
             if let Some(request) = state.get(id)
                 && request.approval.is_none()
@@ -901,21 +1062,10 @@ impl App {
                 "requested_from": pending.ip,
             }),
         );
-        let restart_note = if self.admin.restart_gateway {
-            match self.restart_gateway(ip).await {
-                Ok(()) => "Das Gateway wurde neu gestartet, damit der Schlüssel des Geräts gilt."
-                    .to_owned(),
-                Err(error) => format!(
-                    "Das Gateway konnte nicht automatisch neu gestartet werden ({error}). Bitte manuell: systemctl --user restart {}",
-                    self.admin.gateway_unit
-                ),
-            }
-        } else {
-            format!(
-                "Das Gateway muss einmal neu gestartet werden, damit der Schlüssel gilt: systemctl --user restart {}",
-                self.admin.gateway_unit
-            )
-        };
+        let restart_note = format!(
+            "Das Gateway muss einmal neu gestartet werden, damit der Schlüssel gilt: systemctl --user restart {}",
+            self.admin.gateway_unit
+        );
         if !self.verify_approval_current(&pending) {
             return self.approval_pending_check(csrf);
         }
@@ -945,7 +1095,7 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             "<h1>Gerät freigegeben</h1><p class=\"ok\">{} ist eingetragen.</p><p>{}</p>\
 <p><a class=\"btn\" href=\"{}\">Harw-App öffnen</a></p>\
 <p class=\"muted\">Öffnet sich die App nicht automatisch, tippe auf den Knopf.</p><p><a href=\"/\">Zur Übersicht</a></p>",
-            esc(&pending.label),
+            esc_name(&pending.label),
             esc(restart_note),
             esc(&link)
         );
@@ -953,39 +1103,8 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
             StatusCode::OK,
             "Gerät freigegeben",
             &body,
-            auto_open.then_some(link.as_str()),
+            auto_open.then_some((0, link.as_str())),
         )
-    }
-
-    /// `systemctl --user restart <unit>` (feste Argumente, keine Shell), danach
-    /// bis zu 30 s warten, bis das Gateway wieder lauscht.
-    async fn restart_gateway(&self, ip: &str) -> Result<(), String> {
-        let _guard = self.restart_lock.lock().await;
-        let unit = self.admin.gateway_unit.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            harw_install::service_systemd::SystemdServiceManager::new()
-                .restart_bounded(&unit)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|_| "interner Fehler".to_owned())
-        .and_then(|r| r);
-        self.audit(
-            "gateway_restart",
-            ip,
-            serde_json::json!({ "unit": self.admin.gateway_unit, "ok": outcome.is_ok() }),
-        );
-        outcome?;
-        if let Some(addr) = self.gateway_addr {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline {
-                if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-        Ok(())
     }
 
     fn api_nonce(&self, ip: &str) -> Reply {
@@ -1054,14 +1173,25 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
                         "fingerprint": &submission.fingerprint,
                     }),
                 );
-                Reply::json(
-                    StatusCode::OK,
-                    &serde_json::json!({
-                        "req": submission.id,
-                        "fingerprint": submission.fingerprint,
-                        "expires_in": submission.expires_in,
-                    }),
-                )
+                let mut answer = serde_json::json!({
+                    "req": submission.id,
+                    "fingerprint": submission.fingerprint,
+                    "expires_in": submission.expires_in,
+                });
+                // The signature proves the key, so only the device itself
+                // learns that it is enrolled. Every other state looks the same.
+                let pending = lock(&self.enroll).get(&submission.id);
+                if pending.is_some_and(|pending| self.enrolled_exactly(&pending))
+                    && let Ok(link) = self.server.deep_link(
+                        &submission.id,
+                        &self.remote_dir,
+                        &self.admin.tenant,
+                    )
+                {
+                    answer["approved"] = serde_json::json!(true);
+                    answer["link"] = serde_json::json!(link);
+                }
+                Reply::json(StatusCode::OK, &answer)
             }
             Err(enroll::SubmitError::Refused) => {
                 self.audit("enroll_refused", ip, serde_json::json!({}));
@@ -1202,11 +1332,12 @@ Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Pro
     }
 }
 
-fn logout_form(csrf: &str) -> String {
+fn logout_form(csrf: &str, label: &str) -> String {
     format!(
         "<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-<button class=\"warn\" type=\"submit\">Abmelden</button></form>",
-        esc(csrf)
+<button class=\"warn\" type=\"submit\">{}</button></form>",
+        esc(csrf),
+        esc(label)
     )
 }
 
@@ -1337,7 +1468,6 @@ pub(super) async fn server_identity(
 pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(), String> {
     let (ready, account) = checked(home, config)?;
     let admin = config.harness.admin.clone();
-    let listener_cfg = &config.harness.session_listener;
     let addr = ready.addr;
     let base = ready.base.clone();
     // Das TOTP-Geheimnis vor der Runtime auflösen (der Secret-Store ist synchron).
@@ -1386,13 +1516,13 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
             account: Mutex::new(account),
             totp_secret,
             server,
-            gateway_addr: listener_cfg.listen.parse().ok(),
             sessions: Mutex::new(HashMap::new()),
             login_tokens: Mutex::new(HashMap::new()),
             enroll: Mutex::new(enroll),
             limiter: Mutex::new(Limiter::default()),
             argon_gate: tokio::sync::Semaphore::new(2),
-            restart_lock: tokio::sync::Mutex::new(()),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            owner_calls: Mutex::new(()),
         });
         let listener = TcpListener::bind(addr)
             .await

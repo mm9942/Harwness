@@ -140,6 +140,7 @@ struct Session {
     questions: evidence::Questions,
     notebook: notebook::Notebook,
     management: manage::Management,
+    recall: manage::Recall,
     unread_watch: manage::InboxWatch,
     defense: slots::DefenseState,
     teams: slots::TeamsState,
@@ -202,6 +203,7 @@ impl Bridge {
             questions: Default::default(),
             notebook: Default::default(),
             management: Default::default(),
+            recall: Default::default(),
             unread_watch: Default::default(),
             defense: Default::default(),
             teams: Default::default(),
@@ -402,6 +404,7 @@ impl Session {
         self.work = Default::default();
         self.notebook = Default::default();
         self.management = Default::default();
+        self.recall = Default::default();
         self.unread_watch = Default::default();
         self.defense = Default::default();
         self.teams = Default::default();
@@ -724,8 +727,21 @@ impl Session {
                         text,
                         head,
                         recover,
+                        facts,
                     } => {
                         self.work.withdraw_reviews();
+                        let composed = if facts.is_empty() {
+                            None
+                        } else if self.chat.pending() {
+                            return Err(Failure::Unknown);
+                        } else if let Some(text) = self.recall_text(&text, &facts, home).await? {
+                            Some(text)
+                        } else {
+                            return Ok(json!({"delivery":"facts_changed"}));
+                        };
+                        let text = composed
+                            .as_ref()
+                            .map_or(text.as_str(), |text| text.as_str());
                         let delivery = if recover {
                             Some(
                                 Delivery::selected(home, self)
@@ -736,19 +752,12 @@ impl Session {
                             None
                         };
                         self.chat
-                            .send(
-                                &self.client,
-                                &self.selection,
-                                &text,
-                                &head,
-                                delivery,
-                                || {
-                                    self.source.verify().is_ok()
-                                        && self.expires > Instant::now()
-                                        && self.grant_until.is_none_or(|t| t > Instant::now())
-                                        && self.binding.current(home)
-                                },
-                            )
+                            .send(&self.client, &self.selection, text, &head, delivery, || {
+                                self.source.verify().is_ok()
+                                    && self.expires > Instant::now()
+                                    && self.grant_until.is_none_or(|t| t > Instant::now())
+                                    && self.binding.current(home)
+                            })
                             .await
                     }
                     Command::Receipt { .. } => {

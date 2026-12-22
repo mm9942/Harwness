@@ -41,4 +41,17 @@
     <string name="memory_forget_confirm">Forget this entry?</string>
     <string name="memory_project">Project · read only</string>
     <string name="memory_partial">Results are incomplete. Some selected sources could not be read.</string>
+    <string name="memory_pick_add">Use in next message</string>
+    <string name="memory_pick_remove">Remove from next message</string>
+    <string name="memory_pick_not_approved">Not approved for the assistant.</string>
+    <string name="memory_pick_full">Eight entries are attached. Remove one first.</string>
+    <string name="memory_pick_changed">This list is no longer current. Load the entries again.</string>
+    <string name="memory_pick_note">Only your next message uses the chosen entries. The assistant’s model provider receives their text. A choice is valid for up to 90 seconds after loading.</string>
+    <string name="memory_pick_entry">%1$s/%2$s · revision %3$s</string>
+    <string name="memory_pick_stale">%1$s · choose again</string>
+    <string name="memory_pick_detach">Remove %1$s</string>
+    <string name="memory_pick_again">An entry changed or its review ended. Choose it again under “Memory and sources” or remove it.</string>
+    <string name="memory_pick_refused">No reply was confirmed. A chosen memory may no longer be available. Check the newest messages before you send again.</string>
+    <string name="memory_pick_command">A message with attached entries cannot start with “/”.</string>
+    <string name="memory_pick_sources">Memory used · %1$s</string>
 </resources>

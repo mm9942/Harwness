@@ -594,9 +594,26 @@ impl OnionConnector {
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
+        self.connect_files_lane(profile, 0, options, cancellation)
+            .await
+    }
+
+    /// Opens a pinned Files connection on the circuit group of one lane. Lanes
+    /// only separate circuits: each connection is authenticated and negotiated
+    /// on its own, and a refused lane says nothing about the others.
+    ///
+    /// # Errors
+    /// An unknown lane, or any failure of [`Self::connect_files`].
+    pub async fn connect_files_lane(
+        &self,
+        profile: &ConnectionProfile,
+        lane: u8,
+        options: ConnectOptions,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RemoteConnection, ConnectFailure> {
         self.connect_profile_onion(
             profile,
-            OnionPurpose::Files,
+            OnionPurpose::Files(lane),
             LocatorGeneration::FIRST,
             options,
             cancellation,
@@ -1035,7 +1052,7 @@ impl OnionConnector {
             ));
         }
         let purpose = match channel {
-            ClientChannel::Files => OnionPurpose::Files,
+            ClientChannel::Files => OnionPurpose::Files(0),
             ClientChannel::Dod => OnionPurpose::Dod,
             ClientChannel::Session => OnionPurpose::Session,
             domain if domain.domain_route().is_some() => OnionPurpose::Domain(domain),
@@ -1268,9 +1285,9 @@ impl OnionConnector {
                         .dial_dod_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Dod),
-                    OnionPurpose::Files => self
+                    OnionPurpose::Files(lane) => self
                         .client
-                        .dial_files_retaining_client(locator, bootstrap, dial)
+                        .dial_files_lane_retaining_client(locator, lane, bootstrap, dial)
                         .await
                         .map(OnionDial::Files),
                     OnionPurpose::Assistant => self
@@ -1605,7 +1622,8 @@ async fn finish_operator_command(
 #[derive(Clone, Copy)]
 enum OnionPurpose {
     Session,
-    Files,
+    /// The local Files circuit lane. It is never sent to the peer.
+    Files(u8),
     Dod,
     Assistant,
     Domain(ClientChannel),
@@ -2860,6 +2878,34 @@ mod tests {
         assert_eq!(error.stage(), ConnectStage::NodeHandshake);
         assert_eq!(error.kind(), ConnectFailureKind::InsufficientTransport);
         assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn files_lanes_with_separate_visit_numbers_never_share_a_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::channel_manager::{ChannelKey, ClientChannelScope};
+        use std::num::NonZeroU64;
+
+        let options = ConnectOptions::new("Harw Cloud Files");
+        let key = |visit: u64| -> Result<ChannelKey, Box<dyn std::error::Error>> {
+            Ok(ChannelKey::client(
+                [1; 32],
+                NodeId::try_from_str("peer")?,
+                [2; 32],
+                "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?,
+                ClientChannel::Files,
+                ClientChannelScope {
+                    profile_revision: NonZeroU64::MIN,
+                    locator_generation: LocatorGeneration::FIRST,
+                    network_generation: NonZeroU64::MIN,
+                    purpose: &visit.to_be_bytes(),
+                },
+                &options,
+            )?)
+        };
+        assert_eq!(key(1)?, key(1)?);
+        assert_ne!(key(1)?, key(2)?);
+        Ok(())
     }
 
     #[cfg(feature = "terminal")]

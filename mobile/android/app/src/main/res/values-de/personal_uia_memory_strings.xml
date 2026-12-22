@@ -41,4 +41,17 @@
     <string name="memory_forget_confirm">Diesen Eintrag vergessen?</string>
     <string name="memory_project">Projekt · nur Lesen</string>
     <string name="memory_partial">Die Ergebnisse sind unvollständig. Einige ausgewählte Quellen konnten nicht gelesen werden.</string>
+    <string name="memory_pick_add">In nächster Nachricht verwenden</string>
+    <string name="memory_pick_remove">Aus nächster Nachricht entfernen</string>
+    <string name="memory_pick_not_approved">Nicht für den Assistenten freigegeben.</string>
+    <string name="memory_pick_full">Acht Einträge sind angehängt. Entferne zuerst einen.</string>
+    <string name="memory_pick_changed">Diese Liste ist nicht mehr aktuell. Lade die Einträge neu.</string>
+    <string name="memory_pick_note">Nur deine nächste Nachricht verwendet die gewählten Einträge. Der Modellanbieter des Assistenten erhält ihren Text. Eine Auswahl gilt nach dem Laden bis zu 90 Sekunden.</string>
+    <string name="memory_pick_entry">%1$s/%2$s · Version %3$s</string>
+    <string name="memory_pick_stale">%1$s · neu auswählen</string>
+    <string name="memory_pick_detach">%1$s entfernen</string>
+    <string name="memory_pick_again">Ein Eintrag wurde geändert oder seine Prüfung ist abgelaufen. Wähle ihn unter „Gedächtnis und Quellen“ neu aus oder entferne ihn.</string>
+    <string name="memory_pick_refused">Es wurde keine Antwort bestätigt. Ein gewählter Eintrag ist vielleicht nicht mehr verfügbar. Prüfe die neuesten Nachrichten, bevor du erneut sendest.</string>
+    <string name="memory_pick_command">Eine Nachricht mit angehängten Einträgen darf nicht mit „/“ beginnen.</string>
+    <string name="memory_pick_sources">Verwendete Einträge · %1$s</string>
 </resources>

@@ -24,6 +24,10 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const KEY_UIA: &str = "active_uia_definition";
 const KEY_PROVIDER: &str = "default_provider";
 const KEY_MODEL: &str = "default_model";
+/// Switches child agents off; older app versions wrote it into every profile.
+const KEY_SINGLE_AGENT: &str = "single_agent_mode";
+/// File in the state dir: the key above was removed once, a later value is the user's.
+const DELEGATION_MARKER: &str = "delegation-enabled-v1";
 /// Selected provider id of the on-device model (not a route file).
 pub(crate) const LOCAL_ROUTE_ID: &str = "local-gguf";
 /// File in the state dir that holds the models directory of the on-device model.
@@ -72,6 +76,8 @@ impl AppHome {
         };
         let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         app.scaffold()?;
+        // Never blocks opening the app: without the marker the next start tries again.
+        let _ = app.enable_delegation_once();
         crate::uia::upgrade_personas(app.profile_dir());
         Ok(app)
     }
@@ -82,9 +88,7 @@ impl AppHome {
 
         let config = self.config_path();
         if !config.exists() {
-            let body = format!(
-                "{CONFIG_HEADER}{KEY_UIA} = \"{PHONE_UIA_ID}\"\nsingle_agent_mode = true\n"
-            );
+            let body = format!("{CONFIG_HEADER}{KEY_UIA} = \"{PHONE_UIA_ID}\"\n");
             write_private_atomic(&config, body.as_bytes())?;
         }
 
@@ -112,6 +116,23 @@ impl AppHome {
         create_private_dir(self.state_dir())?;
         create_private_dir(&self.providers_dir())?;
         Ok(())
+    }
+
+    /// Lets the chats of an existing profile start child agents: removes the
+    /// `single_agent_mode = true` of older app versions, once. The caller
+    /// holds [`CONFIG_WRITES`].
+    fn enable_delegation_once(&self) -> Result<(), MobileError> {
+        let marker = self.state_dir().join(DELEGATION_MARKER);
+        // An unreadable marker is an error, or a later user setting could be lost.
+        if marker.try_exists().map_err(|e| io_error(&marker, &e))? {
+            return Ok(());
+        }
+        let mut table = self.read_config()?;
+        if table.get(KEY_SINGLE_AGENT).and_then(toml::Value::as_bool) == Some(true) {
+            table.remove(KEY_SINGLE_AGENT);
+            self.write_config(&table)?;
+        }
+        write_private_atomic(&marker, b"")
     }
 
     pub(crate) fn files_dir(&self) -> &Path {
@@ -416,12 +437,7 @@ mod tests {
             table.get(KEY_UIA).and_then(toml::Value::as_str),
             Some(PHONE_UIA_ID)
         );
-        assert_eq!(
-            table
-                .get("single_agent_mode")
-                .and_then(toml::Value::as_bool),
-            Some(true)
-        );
+        assert!(!table.contains_key(KEY_SINGLE_AGENT));
         Ok(())
     }
 
@@ -458,6 +474,54 @@ mod tests {
             table.get(KEY_UIA).and_then(toml::Value::as_str),
             Some(PHONE_UIA_ID)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_is_enabled_once_and_a_later_choice_survives() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home_dir = dir.path().join("harw-home");
+        let profile =
+            harw_home::profile_dir(&home_dir, &harw_home::active_profile_name(&home_dir))?;
+        fs::create_dir_all(&profile)?;
+        fs::write(
+            profile.join(CONFIG_FILE),
+            "single_agent_mode = true\ncustom_key = \"keep\"\n",
+        )?;
+        let home = AppHome::open(dir.path())?;
+        let mut table = profile_table(&home)?;
+        assert!(!table.contains_key(KEY_SINGLE_AGENT));
+        assert_eq!(
+            table.get("custom_key").and_then(toml::Value::as_str),
+            Some("keep")
+        );
+        assert!(home.state_dir().join(DELEGATION_MARKER).is_file());
+
+        table.insert(KEY_SINGLE_AGENT.into(), toml::Value::Boolean(true));
+        home.write_config(&table)?;
+        let home = AppHome::open(dir.path())?;
+        assert_eq!(
+            profile_table(&home)?
+                .get(KEY_SINGLE_AGENT)
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_delegation_marker_never_blocks_opening() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("harw-home/state/local-host");
+        // A directory in place of the temporary file makes the write fail.
+        let blocker = state.join(format!("{DELEGATION_MARKER}.tmp"));
+        fs::create_dir_all(&blocker)?;
+        AppHome::open(dir.path())?;
+        assert!(!state.join(DELEGATION_MARKER).exists());
+
+        fs::remove_dir(&blocker)?;
+        AppHome::open(dir.path())?;
+        assert!(state.join(DELEGATION_MARKER).is_file());
         Ok(())
     }
 
@@ -552,7 +616,11 @@ mod tests {
         let core = factory.build(
             &harw_types::SessionId::new(),
             None,
-            SessionWiring { event_tx, turn_tx },
+            SessionWiring {
+                event_tx,
+                turn_tx,
+                agent: None,
+            },
         )?;
         let actor = core
             .session

@@ -8,7 +8,6 @@ use harw_protocol::{
     dod::{AssignedIncident, ExportSource, ReadState, Snapshot, SnapshotRequest},
     uia::AssistantDefenseProcessor,
 };
-use harw_provider_http::ExactRequestAdmission;
 use harw_runtime::{dod_watch::DodOwnerHandle, personal_recall::processor_route_for_config};
 use harw_session_host::{
     AssistantAdmission, AssistantPresentationProvider, dod_read::DodReadOptions,
@@ -340,7 +339,7 @@ impl ChatRead {
     /// lock, because the reply is stored under sender admission. The device
     /// check is therefore an additional one: the host itself checks the
     /// membership again. The last argument tells whether a processor chosen
-    /// for an assignment is exactly the model and endpoint of this chat.
+    /// for an assignment is still exactly the model and endpoint of this chat.
     fn current<T>(
         &self,
         effect: impl FnOnce(
@@ -371,16 +370,10 @@ impl ChatRead {
         if bound != self.route {
             return Err(HostError::Revoked);
         }
-        let provider = config
-            .providers
-            .get(route.provider.as_str())
-            .ok_or(HostError::Revoked)?;
-        let endpoint = ExactRequestAdmission::effective_endpoint(provider)
-            .map_err(|_| HostError::Revoked)?;
+        let home = &self.processor.spec().home;
+        let profile = harw_home::active_profile_name(home);
         let released = |chosen: &AssistantDefenseProcessor| {
-            chosen.route == route.provider.as_str()
-                && chosen.model == route.model.as_str()
-                && chosen.destination == endpoint
+            AssignedSource::released(home, &profile, &self.record, &self.route, chosen)
         };
         effect(
             &directory,

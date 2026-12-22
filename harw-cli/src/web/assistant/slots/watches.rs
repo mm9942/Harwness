@@ -370,7 +370,7 @@ mod tests {
 
     fn parse(value: Value) -> Result<(Option<NonZeroU64>, Call)> {
         let clock = "2026-05-01T10:00:00.987654321Z"
-            .parse()
+            .parse::<Timestamp>()
             .map_err(|_| Failure::Invalid)?;
         serde_json::from_value::<Operation>(value)
             .map_err(|_| Failure::Invalid)?

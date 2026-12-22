@@ -79,7 +79,7 @@ pub fn duty(language: UiLanguage, duty: AssistantDefenseDuty) -> &'static str {
         Duty::Diagnose => ("uia_defense.duty_diagnose", "Look for the cause"),
         Duty::ChatEvidence => (
             "uia_defense.duty_chat_evidence",
-            "Discuss evidence in the chat",
+            "Discuss evidence in the chat (if the chosen model is also the chat model, it receives ids, times, sensor, service, container and port)",
         ),
         Duty::Custody => ("uia_defense.duty_custody", "Keep the evidence record"),
     };
@@ -93,10 +93,9 @@ pub fn human(language: UiLanguage, action: AssistantHumanAction) -> &'static str
         AssistantHumanAction::AnswerTickets => {
             ("uia_defense.human_answer", "Answer decision requests")
         }
-        AssistantHumanAction::Enforce => (
-            "uia_defense.human_enforce",
-            "Carry out protective measures",
-        ),
+        AssistantHumanAction::Enforce => {
+            ("uia_defense.human_enforce", "Carry out protective measures")
+        }
         AssistantHumanAction::Sign => ("uia_defense.human_sign", "Sign decisions"),
     };
     tr_for(language, key, english)

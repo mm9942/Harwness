@@ -1,18 +1,21 @@
-//! `harw project` — Projekt-Freigabe (Trust) für ein Verzeichnis verwalten.
+//! `harw project` — Projekte anlegen, Freigabe (Trust) und Projekt-Gedächtnis
+//! verwalten.
 //!
 //! Spiegelt `<home>/trusted-projects.toml` (siehe [`harw_home::trust`]) auf
-//! die drei Aktionen aus [`crate::cli::ProjectAction`]: `trust`, `untrust`,
-//! `status`. Der Root-Space wird wie überall in `harw-cli` über
-//! [`crate::home::resolve_home`] aufgelöst (`--home` vor `HARW_HOME`); das
-//! Projekt-Verzeichnis ist das gegebene `DIR` oder, ohne Angabe, das
-//! aktuelle Arbeitsverzeichnis. Kanonisierung und Digest-Vergleich
-//! übernimmt vollständig `harw_home::trust` — dieses Modul formatiert nur
-//! die Nutzerausgabe.
+//! die Aktionen `trust`, `untrust` und `status` aus
+//! [`crate::cli::ProjectAction`]; `new` und `memory` übernimmt
+//! [`memory_cmd`] auf der Projekt-Registry. Der Root-Space wird wie überall in
+//! `harw-cli` über [`crate::home::resolve_home`] aufgelöst (`--home` vor
+//! `HARW_HOME`); das Projekt-Verzeichnis ist das gegebene `DIR` oder, ohne
+//! Angabe, das aktuelle Arbeitsverzeichnis. Kanonisierung und Digest-Vergleich
+//! übernimmt vollständig `harw_home::trust` — dieses Modul formatiert dafür
+//! nur die Nutzerausgabe.
 //!
 //! # Nebenläufigkeit
 //! Zustandslos; jeder Aufruf lädt/schreibt den Trust-Store einmal über
 //! `harw_home::trust`. Keine eigene Synchronisation gegen konkurrente
-//! `harw project`-Prozesse.
+//! `harw project`-Prozesse. Änderungen am Projekt-Gedächtnis sichert die
+//! Registry selbst über Sperre und Revision.
 //!
 //! # Fehler
 //! Alle Fehler werden als `String` mit Kontext (Pfad, Ursache) zurückgegeben
@@ -34,6 +37,8 @@ use harw_home::{ProjectId, ProjectRegistry, RegistryState, TrustRecord, TrustSta
 
 use crate::cli::ProjectAction;
 
+mod memory_cmd;
+
 const NOT_REVIEWABLE: &str = "Projekt nicht registriert, in Bearbeitung oder Ordner geändert. Mit harw project status prüfen.";
 
 /// Führt `harw project <action>` aus und druckt das Ergebnis auf `stdout`.
@@ -41,11 +46,12 @@ const NOT_REVIEWABLE: &str = "Projekt nicht registriert, in Bearbeitung oder Ord
 /// # Arguments
 /// - `home_override` (`Option<PathBuf>`): expliziter `--home`-Wert; siehe
 ///   [`crate::home::resolve_home`].
-/// - `action` ([`ProjectAction`]): `Trust`, `Untrust` oder `Status`.
+/// - `action` ([`ProjectAction`]): die auszuführende Aktion.
 ///
 /// # Errors
 /// `String` mit Kontext, wenn die Home-Auflösung, das Lesen/Schreiben des
-/// Trust-Stores oder die Digest-Berechnung scheitert.
+/// Trust-Stores, die Digest-Berechnung oder eine Aktion am Projekt-Gedächtnis
+/// scheitert, abgelehnt oder nicht bestätigt wird.
 pub(crate) fn run(home_override: Option<PathBuf>, action: ProjectAction) -> Result<(), String> {
     let home = crate::home::resolve_home(home_override)?;
     let output = execute(&home, action)?;
@@ -57,19 +63,22 @@ pub(crate) fn run(home_override: Option<PathBuf>, action: ProjectAction) -> Resu
 ///
 /// # Arguments
 /// - `home` (`&Path`): bereits aufgelöster Root-Space.
-/// - `action` ([`ProjectAction`]): auszuführende Trust-Aktion.
+/// - `action` ([`ProjectAction`]): auszuführende Aktion.
 ///
 /// # Returns
 /// Die für den Nutzer bestimmte Ergebniszeile:
 /// - Trust: `trusted: <root> (digest <digest>)`
 /// - Untrust: `removed: <root>` bzw. `not trusted: <root>`
 /// - Status: `Trusted: <root>` / `Untrusted: <root>` / `Changed: <root>`
+/// - New und Memory: deutscher Text aus [`memory_cmd`]; nötige Rückfragen
+///   gehen an das Terminal
 ///
 /// # Errors
 /// - Kanonisierungsfehler des Projekt-Roots (z. B. Verzeichnis existiert
 ///   nicht) als `String`.
 /// - Jeder [`harw_home::HomeError`] aus `trust_project`/`untrust_project`/
 ///   `project_trust_status`, in Kontext gesetzt.
+/// - Ablehnungen und Fehler aus [`memory_cmd`].
 fn execute(home: &Path, action: ProjectAction) -> Result<String, String> {
     match action {
         ProjectAction::Trust { path } => {
@@ -106,6 +115,28 @@ fn execute(home: &Path, action: ProjectAction) -> Result<String, String> {
             };
             let display_root = display_root(&root);
             Ok(format!("{label}: {}", display_root.display()))
+        }
+        ProjectAction::New {
+            path,
+            name,
+            own_memory,
+            read_general,
+            read_projects,
+            release,
+        } => memory_cmd::create(
+            home,
+            memory_cmd::NewProject {
+                path,
+                name,
+                own_memory,
+                read_general,
+                read_projects,
+                release,
+            },
+            &mut memory_cmd::ask_owner,
+        ),
+        ProjectAction::Memory { action } => {
+            memory_cmd::run(home, action, &mut memory_cmd::ask_owner)
         }
     }
 }

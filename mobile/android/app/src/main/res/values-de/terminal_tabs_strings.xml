@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_tab_new">Neue Sitzung</string>
+    <string name="terminal_tab_opening">Sitzung wird geöffnet…</string>
+    <string name="terminal_tab_choose_host">Host wählen</string>
+    <string name="terminal_tab_menu">Sitzungsmenü</string>
+    <string name="terminal_tab_duplicate">Duplizieren</string>
+    <string name="terminal_tab_folder">Startordner: %1$s</string>
+    <string name="terminal_tab_folder_unknown">Startordner unbekannt. Ein Duplikat startet im normalen Ordner des Profils.</string>
+    <string name="terminal_tab_limit_host">Der Host nimmt gerade keine weitere Terminalsitzung an. Beende dort eine Sitzung und versuche es erneut.</string>
+    <string name="terminal_tab_host_missing">Dieser Host ist für Terminals nicht mehr verfügbar.</string>
+    <string name="terminal_tab_no_profile">Dieser Host bietet kein Terminalprofil an.</string>
+    <string name="terminal_tab_ending">Sitzung wird beendet…</string>
+    <string name="terminal_tab_end_unconfirmed">Das Ende ist nicht bestätigt. Die Sitzung läuft möglicherweise noch.</string>
+    <string name="terminal_tab_not_ended">Die Sitzung wurde nicht beendet.</string>
+    <string name="terminal_tab_retry">Erneut versuchen</string>
+    <string name="terminal_tab_close_view">Nur Ansicht schließen</string>
+</resources>

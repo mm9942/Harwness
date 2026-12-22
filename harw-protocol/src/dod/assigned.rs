@@ -4,6 +4,14 @@
 use super::{ExportSource, QuestionTicket, ReadState, Snapshot, digest_hex, label, uuid_v4};
 use serde::{Deserialize, Serialize};
 
+mod detail;
+pub(super) use detail::readable;
+pub use detail::{
+    AssignedCandidate, AssignedCandidateState, AssignedEvidence, AssignedIncidentDetail,
+    AssignedOperation, AssignedPrior, AssignedReference, CandidateProgress, MAX_DETAIL_EVIDENCE,
+    MAX_PRIOR_DECISIONS, MAX_PRIOR_PREFERENCES, PriorDecision, ReviewedPreference,
+};
+
 pub const MAX_ASSIGNED_INCIDENTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -38,7 +46,7 @@ pub struct AssignedIncident {
 }
 
 pub(super) fn valid(snapshot: &Snapshot) -> bool {
-    valid_rows(snapshot, false)
+    valid_rows(snapshot, false) && detail::valid(snapshot)
 }
 
 pub(super) fn valid_rows(snapshot: &Snapshot, overview: bool) -> bool {
@@ -150,6 +158,16 @@ impl super::SnapshotRequest {
             ..Self::default()
         }
     }
+
+    /// The same read with a detail for each row. Only for a host which
+    /// negotiated it, because an older one refuses the unknown field.
+    #[must_use]
+    pub fn assigned_details() -> Self {
+        Self {
+            include_assigned_details: true,
+            ..Self::assigned()
+        }
+    }
 }
 
 impl Snapshot {
@@ -161,6 +179,7 @@ impl Snapshot {
         // before they can appear in the multi-source reader.
         Self {
             assignments: Vec::new(),
+            assigned_details: Vec::new(),
             as_of_unix: 0,
             source: ExportSource::Unknown,
             installed: false,
@@ -282,6 +301,20 @@ impl Snapshot {
             terminal_committed: None,
             terminal: Vec::new(),
         });
+        view.validate()?;
+        Ok(view)
+    }
+
+    /// The same response together with the details of the kept rows.
+    ///
+    /// # Errors
+    /// Rejects inconsistent or unbound evidence.
+    pub fn into_assignment_detail_view(mut self) -> Result<Self, crate::PortError> {
+        self.validate()?;
+        let mut details = std::mem::take(&mut self.assigned_details);
+        let mut view = self.into_assignment_view()?;
+        details.retain(|detail| view.assignments.iter().any(|row| detail.describes(row)));
+        view.assigned_details = details;
         view.validate()?;
         Ok(view)
     }

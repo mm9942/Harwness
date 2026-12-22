@@ -46,7 +46,8 @@ internal fun PersonalUiaPartDialog(
                         stringResource(R.string.personal_uia_history_section, section.number),
                         style = MaterialTheme.typography.labelLarge,
                     )
-                    Text(section.message.text, style = MaterialTheme.typography.bodyMedium)
+                    if (section.number == 1) PersonalUiaMessageText(row.role, section.message.text)
+                    else Text(section.message.text, style = MaterialTheme.typography.bodyMedium)
                     if (section.message.hasNextPart()) {
                         OutlinedButton(onClick = onMore) {
                             Text(stringResource(R.string.personal_uia_history_read_more))

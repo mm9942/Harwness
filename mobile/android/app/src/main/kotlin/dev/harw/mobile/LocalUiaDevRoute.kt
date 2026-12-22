@@ -979,6 +979,12 @@ internal fun LocalUiaDevScreen(
             submittedDraft.value = null
         }
     }
+    // The question from System setup only fills an empty field. It is taken once and never sent by itself.
+    val setupQuestion = LocalAssistantSetupQuestion.current
+    if (unlock != null) LaunchedEffect(work) {
+        val text = setupQuestion?.take(local = true)
+        if (text != null && work.privateDraft.value.isEmpty()) work.privateDraft.value = text
+    }
     var photoAgain by remember(work) { mutableStateOf(false) }
     val stalePhoto = imageDraft.value?.takeIf { uia != null && lease != null && it.lease !== lease }
     if (stalePhoto != null) LaunchedEffect(stalePhoto, lease) {

@@ -16,9 +16,9 @@ use harw_protocol::uia::{
     ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, ASSISTANT_TASK_RECIPIENTS,
     AssistantBlockedReason, AssistantCheckOutcome, AssistantContributionKind,
     AssistantContributionSpec, AssistantContributionState, AssistantCooperationAction,
-    AssistantCooperationGrant, AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-    AssistantGroupMember, AssistantGroupRole, AssistantInstanceId, AssistantTask,
-    AssistantTaskRecipient,
+    AssistantCooperationGrant, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
+    AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
+    AssistantTask, AssistantTaskRecipient,
 };
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
@@ -922,9 +922,7 @@ const fn field_text(field: Field) -> (&'static str, &'static str) {
         Field::Goal => ("uia_teams.field_goal", "Goal"),
         Field::Plan => ("uia_teams.field_plan", "Plan as goal"),
         Field::Tokens | Field::TokensOf(_) => ("uia_teams.field_tokens", "Token limit"),
-        Field::Time | Field::TimeOf(_) => {
-            ("uia_teams.field_time", "Working time limit in seconds")
-        }
+        Field::Time | Field::TimeOf(_) => ("uia_teams.field_time", "Working time limit in seconds"),
         Field::Brief => ("uia_teams.field_brief", "Task"),
         Field::Criteria => ("uia_teams.field_criteria", "Criteria"),
         Field::Dependencies => (

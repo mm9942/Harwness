@@ -319,8 +319,7 @@ impl OperatorCommandService {
         let mut counts = LauncherInspection {
             profiles: profiles.len(),
             ready_profiles: ready_count(&profiles),
-            granted_profiles: grants
-                .map(|grants| granted_count(&profiles, &grants, &config.node)),
+            granted_profiles: grants.map(|grants| granted_count(&profiles, &grants, &config.node)),
         };
         if let Some((grant_file, profiles)) = expressions {
             let grants = TerminalGrantTable::from_expression_file(grant_file, scope).ok();

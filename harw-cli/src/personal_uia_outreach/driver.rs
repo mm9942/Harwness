@@ -10,7 +10,10 @@ use std::{
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -39,9 +42,11 @@ use crate::{
 
 use super::{
     authority::{self, Evidence},
-    owner,
     inbox::{ReadState, Reminder, Reminders},
-    policy::{AllowedTopic, Authorization, CONVERSATION_GAP, Outbox, State, Suppression, Topic},
+    owner,
+    policy::{
+        AllowedTopic, Authorization, CONVERSATION_GAP, Opening, Outbox, State, Suppression, Topic,
+    },
     storage::{self, Transaction},
 };
 
@@ -85,7 +90,7 @@ pub(crate) fn tick(
                 let policy = personal_uia_policy::current(&catalog, &record);
                 (
                     advance(home, host, remote_dir, instance, &dir, &policy),
-                    maintain(host, instance, &dir, &catalog, &record),
+                    maintain(host, instance, &dir, &catalog, &record, &policy),
                 )
             }
             Err(error) => (Err(error), Ok(())),
@@ -108,7 +113,12 @@ fn maintain(
     dir: &File,
     catalog: &PersonalUiaCatalog,
     record: &PersonalUiaRecord,
+    policy: &EffectivePolicy,
 ) -> Result<(), HostError> {
+    // Without a policy this takes no lock.
+    if policy.stored.is_none() {
+        return Ok(());
+    }
     host.with_live_catalog_epoch(instance.coordinator.epoch, || {
         catalog.with_exact_records(&[record], || {
             personal_uia_policy::maintain(dir, catalog, record)
@@ -177,6 +187,8 @@ fn advance(
         directory: (pinned.dev(), pinned.ino()),
         occurrence,
         authorized,
+        held_back: AtomicBool::new(false),
+        admitted: AtomicBool::new(false),
     });
     if publishing {
         return attempt.reconcile();
@@ -217,7 +229,15 @@ fn advance(
             };
         }
     };
-    let outcome = match runtime.block_on(attempt.compose(&prepared)) {
+    let composed = runtime.block_on(attempt.compose(&prepared));
+    if composed.is_err() && attempt.held_back_unsent() {
+        // Nothing was used, and the policy never costs the owner an opening.
+        if let Some(reservation) = reservation {
+            reservation.release();
+        }
+        return requeue(host, instance, dir, occurrence);
+    }
+    let outcome = match composed {
         Ok(Some(text)) => attempt.publish(&prepared.horizon, &text),
         Ok(None) => suppress(host, instance, dir, occurrence, Suppression::NoOpening),
         Err(error) => Err(error),
@@ -381,6 +401,33 @@ fn suppress(
     Ok(())
 }
 
+/// Only for an attempt of which no request was sent.
+fn requeue(
+    host: &SessionHost,
+    instance: &AssistantInstanceRef,
+    dir: &File,
+    occurrence: ContentDigest,
+) -> Result<(), HostError> {
+    let epoch = instance.coordinator.epoch;
+    let mut store = Transaction::<Outbox>::begin(dir, &instance.key)?;
+    let index = store.data.index(occurrence)?;
+    if give_back(&mut store.data.events[index], epoch) {
+        host.with_live_catalog_epoch(epoch, || store.save())
+            .ok_or(HostError::Revoked)??;
+    }
+    Ok(())
+}
+
+/// The owner may have withdrawn the opening in the meantime. That stays.
+fn give_back(row: &mut Opening, epoch: NonZeroU64) -> bool {
+    let composing = row.state == State::Composing { epoch };
+    if composing {
+        row.state = State::Queued;
+        row.attempted_at = None;
+    }
+    composing
+}
+
 /// One open target together with the exact instance mounted here.
 struct Mount<'a> {
     home: &'a Path,
@@ -455,6 +502,10 @@ struct Attempt {
     directory: (u64, u64),
     occurrence: ContentDigest,
     authorized: Authorization,
+    /// The policy refused a request of this attempt.
+    held_back: AtomicBool,
+    /// A request was admitted, so it may have been sent.
+    admitted: AtomicBool,
 }
 
 struct Prepared {
@@ -526,13 +577,17 @@ impl Attempt {
     }
 
     /// The owner may pause or narrow the policy while the model is called.
-    fn allowed(&self) -> bool {
+    fn allowed(&self) -> Result<bool, HostError> {
         self.target
             .with_current_work_directory_at_live_epoch(|_, catalog, record, _| {
                 let policy = personal_uia_policy::current(catalog, record);
                 Ok(allows(&policy, &self.authorized.topic))
             })
-            .unwrap_or(false)
+    }
+
+    /// The provider sends nothing before [`Self::still_current`] agrees.
+    fn held_back_unsent(&self) -> bool {
+        self.held_back.load(Ordering::Acquire) && !self.admitted.load(Ordering::Acquire)
     }
 
     fn guarded<T>(
@@ -628,10 +683,15 @@ impl Attempt {
     }
 
     fn still_current(&self, expected: &AssistantInteractionHorizon) -> bool {
-        if !self.allowed() {
-            return false;
+        match self.allowed() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.held_back.store(true, Ordering::Release);
+                return false;
+            }
+            Err(_) => return false,
         }
-        self.guarded(self.composing(), |_, store, index| {
+        let checked = self.guarded(self.composing(), |_, store, index| {
             let current = self
                 .host
                 .inspect_persistent_uia_interaction(&self.check())?;
@@ -643,8 +703,11 @@ impl Attempt {
                 return Err(HostError::Revoked);
             }
             Ok(())
-        })
-        .is_ok()
+        });
+        if checked.is_ok() {
+            self.admitted.store(true, Ordering::Release);
+        }
+        checked.is_ok()
     }
 
     async fn compose(self: &Arc<Self>, prepared: &Prepared) -> Result<Option<String>, HostError> {
@@ -685,6 +748,9 @@ impl Attempt {
     }
 
     fn publish(&self, expected: &AssistantInteractionHorizon, text: &str) -> Result<(), HostError> {
+        if !self.allowed()? {
+            return Err(HostError::Revoked);
+        }
         self.guarded(self.composing(), |_, store, index| {
             // The policy decides again after the model call, directly before
             // the durable intent. An answer or another opening ends it here.
@@ -785,16 +851,75 @@ fn over_age(row: &Reminder, before: Timestamp, now: Timestamp) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::uia::AssistantPolicyStatus;
+    use harw_session_host::uia_catalog::PersonalUiaPolicy;
     use harw_types::WorkId;
     use jiff::SignedDuration;
 
     use super::super::{
         inbox::Body,
-        tests::{fixture, private_directory},
+        tests::{approved, fixture, private_directory, timing},
     };
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn an_opening_needs_a_running_policy_and_a_listed_fact_or_space() {
+        let topic = Topic {
+            space: "home".into(),
+            fact: "Garden".into(),
+        };
+        let policy = |change: fn(&mut PersonalUiaPolicy)| {
+            let mut policy = PersonalUiaPolicy {
+                revision: 1,
+                ..PersonalUiaPolicy::default()
+            };
+            change(&mut policy);
+            EffectivePolicy {
+                status: AssistantPolicyStatus::Stored,
+                stored: Some(policy),
+            }
+        };
+        assert!(allows(&policy(|_| {}), &topic));
+        for (list, allowed) in [("garden", true), ("home", true), ("travel", false)] {
+            let mut listed = policy(|_| {});
+            if let Some(policy) = &mut listed.stored {
+                policy.settings.topics = Some(vec![list.into()]);
+            }
+            assert_eq!(allows(&listed, &topic), allowed, "{list}");
+        }
+        assert!(!allows(&policy(|policy| policy.paused = true), &topic));
+        let off = policy(|policy| policy.settings.background = AssistantBackgroundMode::Off);
+        assert!(!allows(&off, &topic));
+        let unreadable = EffectivePolicy {
+            status: AssistantPolicyStatus::Unreadable,
+            stored: None,
+        };
+        assert!(!allows(&unreadable, &topic));
+    }
+
+    #[test]
+    fn an_opening_held_back_before_its_request_waits_again() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let (record, _) = fixture()?;
+        let now = Timestamp::now();
+        let epoch = NonZeroU64::MIN;
+        let mut store = Transaction::<Outbox>::begin(&dir, &record.instance)?;
+        store.data.issue(approved("sketch", now)?, timing(now)?, now)?;
+        let row = &mut store.data.events[0];
+        row.state = State::Composing { epoch };
+        row.attempted_at = Some(now);
+        assert!(!give_back(row, NonZeroU64::MAX));
+        assert!(give_back(row, epoch));
+        assert!(row.state == State::Queued && row.attempted_at.is_none());
+        store.save()?;
+        // A withdrawn one stays withdrawn.
+        let row = &mut store.data.events[0];
+        row.suppress(Suppression::Withdrawn);
+        assert!(!give_back(row, epoch));
+        Ok(())
+    }
 
     #[test]
     fn notices_over_age_become_tombstones_except_unread_required_ones() -> TestResult {

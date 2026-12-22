@@ -151,18 +151,26 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        self.dial_inner(
-            locator,
-            IsolationScope::FILES,
-            bootstrap_timeout,
-            true,
-            Some(dial_timeout),
-        )
-        .await
-        .map(|io| crate::DialedOnionStream {
-            io,
-            locator: locator.clone(),
-        })
+        self.dial_files_lane(locator, 0, bootstrap_timeout, dial_timeout)
+            .await
+    }
+
+    /// Dials the selected v3 service on the circuit group of one Files lane.
+    /// An unknown lane fails before bootstrap.
+    pub async fn dial_files_lane(
+        &self,
+        locator: &OnionLocator,
+        lane: u8,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        let scope = IsolationScope::files_lane(lane)?;
+        self.dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout))
+            .await
+            .map(|io| crate::DialedOnionStream {
+                io,
+                locator: locator.clone(),
+            })
     }
 
     /// Dials a Session-purpose stream which retains this client until the
@@ -186,7 +194,20 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        self.dial_files(locator, bootstrap_timeout, dial_timeout)
+        self.dial_files_lane_retaining_client(locator, 0, bootstrap_timeout, dial_timeout)
+            .await
+    }
+
+    /// Dials one Files lane and retains this client like
+    /// [`Self::dial_files_retaining_client`].
+    pub async fn dial_files_lane_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        lane: u8,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_files_lane(locator, lane, bootstrap_timeout, dial_timeout)
             .await
             .map(|stream| crate::DialedOnionStream {
                 io: self.retain_stream(stream.into_io()),

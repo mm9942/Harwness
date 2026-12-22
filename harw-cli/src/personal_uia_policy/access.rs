@@ -326,7 +326,7 @@ fn enrol(
         revision,
         access,
     ))?;
-    let Some(writer) = writer.filter(|_| confirm.is_some()) else {
+    let Some(writer) = writer else {
         return Ok((false, revision, review));
     };
     confirmed(confirm, review)?;
@@ -428,6 +428,21 @@ pub(super) mod tests {
         Ok((folder, directory))
     }
 
+    fn at<'a>(
+        source: &'a Source,
+        record: &'a PersonalUiaRecord,
+        member: &'a VerifiedUserMembership,
+        expires_at: Timestamp,
+    ) -> Visit<'a> {
+        Visit {
+            source,
+            record,
+            member,
+            revision: NonZeroU64::MIN,
+            expires_at,
+        }
+    }
+
     #[test]
     fn only_a_release_until_revoked_survives_a_new_start() -> TestResult {
         let (_root, _, record) = instance()?;
@@ -438,33 +453,28 @@ pub(super) mod tests {
             (UNTIL_REVOKED, true),
             (Timestamp::from_second(4_000_000_000)?, false),
         ] {
-            let at = |source| Visit {
-                source,
-                record: &record,
-                member: &member,
-                revision: NonZeroU64::MIN,
-                expires_at,
-            };
-            let shares = released(&at(&confirmed), Access::Read)?;
+            let visit = at(&confirmed, &record, &member, expires_at);
+            let shares = released(&visit, Access::Read)?;
             assert!(shares.valid());
             for (epoch, found) in [(4, false), (5, true), (9, lasts)] {
                 let mut later = confirmed.clone();
                 later.instance.coordinator.epoch = NonZeroU64::new(epoch).ok_or("epoch")?;
-                assert_eq!(at(&later).share(&shares, None).is_ok(), found, "{epoch}");
+                let later = at(&later, &record, &member, expires_at);
+                assert_eq!(later.share(&shares, None).is_ok(), found, "{epoch}");
             }
             // Another sharing revision, device or grant never matches.
             let other = NonZeroU64::new(2);
-            assert!(at(&confirmed).share(&shares, other).is_err());
+            assert!(visit.share(&shares, other).is_err());
             let mut foreign = member.clone();
             foreign.issued_revision = 2;
             let moved = Visit {
                 member: &foreign,
-                ..at(&confirmed)
+                ..visit
             };
             assert!(moved.share(&shares, None).is_err());
             let regranted = Visit {
                 revision: NonZeroU64::new(2).ok_or("revision")?,
-                ..at(&confirmed)
+                ..visit
             };
             assert!(regranted.share(&shares, None).is_err());
         }

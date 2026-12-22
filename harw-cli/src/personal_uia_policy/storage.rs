@@ -4,8 +4,8 @@
 
 use std::{
     ffi::OsStr,
-    fs::{File, TryLockError},
-    io::Read as _,
+    fs::{File, Metadata, TryLockError},
+    io::{self, Read as _},
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::Path,
     time::Duration,
@@ -97,7 +97,7 @@ impl<'a> Writer<'a> {
                     || !same_file_at(self.instance.as_fd(), Path::new(T::LOCK), &self.lock)?
                     || !authorized()
                 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
                 Ok(())
             },
@@ -132,10 +132,9 @@ pub(super) fn read<T: Journal>(
         Some(EntryType::File) => {}
         Some(_) => return Err(unavailable()),
     }
-    let file = open_beneath(instance.as_fd(), path, OpenMode::read_only())?;
-    ensure_private_regular(&file)?;
-    let meta = file.metadata()?;
-    if meta.nlink() != 1 || meta.len() > MAX_CIPHERTEXT {
+    let (file, meta) =
+        open_current(|| open_beneath(instance.as_fd(), path, OpenMode::read_only()))?;
+    if meta.len() > MAX_CIPHERTEXT {
         return Err(unavailable());
     }
     let mut sealed = Vec::new();
@@ -149,6 +148,24 @@ pub(super) fn read<T: Journal>(
     }
     let data: T = serde_json::from_slice(&clear).map_err(|_| unavailable())?;
     data.valid().then_some(Some(data)).ok_or_else(unavailable)
+}
+
+/// A reader holds no lock, so a writer may replace the file right after it was
+/// opened. Such a file has no link left, and one more try finds its successor.
+fn open_current(
+    mut open: impl FnMut() -> io::Result<File>,
+) -> Result<(File, Metadata), HostError> {
+    let mut file = open()?;
+    let mut meta = file.metadata()?;
+    if meta.nlink() == 0 {
+        file = open()?;
+        meta = file.metadata()?;
+    }
+    ensure_private_regular(&file)?;
+    if meta.nlink() != 1 {
+        return Err(unavailable());
+    }
+    Ok((file, meta))
 }
 
 fn require_private(instance: &File) -> Result<(), HostError> {
@@ -191,4 +208,67 @@ pub(super) fn same_lock(instance: &File, name: &str, lock: &File) -> Result<(), 
         return Err(unavailable());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::OpenOptionsExt as _,
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_file_replaced_after_the_open_is_opened_once_more()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("file");
+        let create = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+        };
+        let replaced = || {
+            let file = create()?;
+            fs::remove_file(&path)?;
+            Ok::<_, io::Error>(file)
+        };
+
+        let mut tries = 0;
+        let (file, meta) = open_current(|| {
+            tries += 1;
+            if tries == 1 { replaced() } else { create() }
+        })?;
+        assert_eq!((tries, meta.nlink()), (2, 1));
+        assert!(same_file_at(
+            File::open(folder.path())?.as_fd(),
+            Path::new("file"),
+            &file
+        )?);
+        fs::remove_file(&path)?;
+
+        let mut tries = 0;
+        let twice = open_current(|| {
+            tries += 1;
+            replaced()
+        });
+        assert!(twice.is_err());
+        assert_eq!(tries, 2);
+
+        // A second link is never a replacement.
+        create()?;
+        fs::hard_link(&path, folder.path().join("other"))?;
+        let mut tries = 0;
+        let linked = open_current(|| {
+            tries += 1;
+            File::open(&path)
+        });
+        assert!(linked.is_err());
+        assert_eq!(tries, 1);
+        Ok(())
+    }
 }

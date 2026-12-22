@@ -1574,6 +1574,18 @@ pub(crate) async fn start_remote_ingress(
             .with_session_cwd(workdir_resolver(shared.index.clone())),
         None => factory,
     };
+    // Child jobs go to the ledger that the overview reads. The private writer
+    // has no approved directory for them, so delegation stays refused there.
+    let factory = if config.private_remote_writer {
+        factory
+    } else {
+        let profile_dir = harw_home::profile_dir(
+            &config.home,
+            &harw_home::active_profile_name(&config.home),
+        )
+        .map_err(|error| format!("remote session jobs: profile directory: {error}"))?;
+        factory.with_agent_job_store(Arc::new(harw_session_store::JobStore::new(&profile_dir)))
+    };
     let driver_config = CoreDriverConfig::new(sessions_root);
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let (driver, child_info_core) = {

@@ -56,6 +56,7 @@ pub(super) struct Submission {
     pub(super) record: PersonalUiaRecord,
     pub(super) recall_directory: RecallDirectory,
     pub(super) processor: Arc<ProcessorRoutePolicy>,
+    pub(super) dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     follow: Option<super::follow::RouteGuard>,
 }
 
@@ -104,6 +105,7 @@ impl Submission {
         record: &PersonalUiaRecord,
         recall_directory: RecallDirectory,
         follow: Option<super::follow::RouteGuard>,
+        dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     ) -> Result<Option<Self>, String> {
         if !record.is_active() || record.profile_policy.is_some() != follow.is_some() {
             return Err("Personal UIA profile binding is unavailable".into());
@@ -146,6 +148,7 @@ impl Submission {
             record: record.clone(),
             recall_directory,
             processor,
+            dod_watch,
             follow,
         }))
     }

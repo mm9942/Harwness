@@ -34,12 +34,15 @@ use harw_tui::hosted::HostedConnector as _;
 use harw_web::assistant::{
     ManagedChange as Change, ManagementCommand as Op, MemoryRight, SharedPurpose, SharedRight,
 };
+use harwness_sdk::{AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 use super::*;
 
 const BUDGET: Duration = Duration::from_secs(90);
+/// Facts of the last pages that one message can still use.
+const MAX_OFFERED: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Management(Option<Visit>);
@@ -66,6 +69,20 @@ struct Visit {
     write_space: Option<String>,
     next: Option<(String, Read)>,
     preview: Option<Proposal>,
+}
+
+/// Approved facts of the pages the browser has seen, for one message. Kept
+/// apart from the management visit, which every other command ends. The
+/// browser names a fact only by the handle of its page.
+#[derive(Default)]
+pub(super) struct Recall(Vec<Offered>);
+
+struct Offered {
+    handle: String,
+    grant: NonZeroU64,
+    share: NonZeroU64,
+    until: Instant,
+    row: Fact,
 }
 
 enum Target {
@@ -437,7 +454,8 @@ impl Session {
         }
         visit.share = share;
         visit.writable = writable;
-        let mut until = lease.min(grant_deadline(start, checked, expires)?);
+        let granted = grant_deadline(start, checked, expires)?;
+        let mut until = lease.min(granted);
         if let Some(note) = &visit.reminder {
             until = until.min(note.until);
         }
@@ -495,8 +513,104 @@ impl Session {
         let mut data = visit.project(requested.ok_or(Failure::Page)?, answer)?;
         data["valid_ms"] = json!(visit.until.saturating_duration_since(start).as_millis());
         data["writable"] = json!(writable);
+        // A chosen fact waits for its message longer than this page is open.
+        let recall = granted
+            .min(self.expires)
+            .min(self.grant_until.ok_or(Failure::Changed)?);
+        if self.recall.offer(&visit, recall) {
+            let left = recall.saturating_duration_since(Instant::now()).as_millis();
+            if left > 0 {
+                data["recall_ms"] = json!(left);
+            }
+        }
         self.management.0 = Some(visit);
         Ok(data)
+    }
+
+    /// The complete message with the chosen facts, or `None` if one of them is
+    /// not exactly the shown one any more. Nothing is sent here. Every handle
+    /// is used up, whatever the outcome.
+    pub(super) async fn recall_text(
+        &mut self,
+        text: &str,
+        facts: &[String],
+        home: &Path,
+    ) -> Result<Option<Zeroizing<String>>> {
+        let offered = std::mem::take(&mut self.recall);
+        let grant = self.permissions.as_ref().map(|grant| grant.grant_revision);
+        let Some(picked) = offered.picked(facts, grant)? else {
+            return Ok(None);
+        };
+        let mut selection = AssistantRecallSelection::default();
+        for item in &picked {
+            selection.add(&item.row).map_err(|_| Failure::Invalid)?;
+        }
+        let message = selection.compose(text).map(Zeroizing::new);
+        let message = message.map_err(|_| Failure::Invalid)?;
+        let Some(rows) = self.recall_rows(&picked, home).await else {
+            // A withdrawn grant must not look like a changed fact.
+            self.refresh_permissions().await?;
+            return Ok(None);
+        };
+        Ok(picked
+            .iter()
+            .all(|item| item.current(&rows))
+            .then_some(message))
+    }
+
+    /// Metadata of the chosen facts as the host lists them now. `None` after
+    /// a failed read.
+    async fn recall_rows(&self, picked: &[&Offered], home: &Path) -> Option<Vec<Fact>> {
+        let until = picked.iter().map(|item| item.until).min()?;
+        let current = || {
+            self.source.verify().is_ok()
+                && self.binding.current(home)
+                && self.grant_until.is_some_and(|until| until > Instant::now())
+                && self.expires > Instant::now()
+                && until > Instant::now()
+        };
+        let mut found: Vec<Fact> = Vec::new();
+        for item in picked {
+            let mut offset = 0;
+            // One page often lists several of them.
+            while !item.current(&found) {
+                if !current() {
+                    return None;
+                }
+                let start = Instant::now();
+                let action = Memory::Search {
+                    query: item.row.fact.clone(),
+                    offset,
+                };
+                let (reply, _) = self
+                    .client
+                    .memory_if_current(
+                        &self.selection,
+                        item.grant,
+                        Some(item.share),
+                        action,
+                        &current,
+                    )
+                    .await
+                    .ok()?;
+                if reply.grant_revision != item.grant || reply.sharing_revision != item.share {
+                    return None;
+                }
+                grant_deadline(start, reply.checked_at, reply.expires_at).ok()?;
+                let Facts::Records { rows, next_offset } = reply.result else {
+                    return None;
+                };
+                found.extend(
+                    rows.into_iter()
+                        .filter(|row| picked.iter().any(|item| item.shows(row))),
+                );
+                match next_offset {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
+            }
+        }
+        current().then_some(found)
     }
 
     fn preview_change(
@@ -532,6 +646,76 @@ impl Session {
             "valid_ms":visit.until.saturating_duration_since(start).as_millis()});
         visit.preview = Some(preview);
         Ok(data)
+    }
+}
+
+impl Offered {
+    fn shows(&self, row: &Fact) -> bool {
+        AssistantRecallSelection::unchanged(&self.row, row)
+    }
+
+    fn current(&self, rows: &[Fact]) -> bool {
+        rows.iter().any(|row| self.shows(row))
+    }
+}
+
+impl Recall {
+    /// Keeps the approved facts of this page. Returns whether it had any.
+    fn offer(&mut self, visit: &Visit, until: Instant) -> bool {
+        let Some(share) = visit.share else {
+            return false;
+        };
+        let rows: Vec<_> = visit
+            .handles
+            .iter()
+            .filter_map(|(handle, target)| match target {
+                Target::Row(row) | Target::Record(row) if row.inference && !row.project => {
+                    Some(Offered {
+                        handle: handle.clone(),
+                        grant: visit.grant,
+                        share,
+                        until,
+                        row: row.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if rows.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.0
+            .retain(|item| item.grant == visit.grant && item.share == share && item.until > now);
+        self.0.extend(rows);
+        let surplus = self.0.len().saturating_sub(MAX_OFFERED);
+        self.0.drain(..surplus);
+        true
+    }
+
+    /// The facts behind these handles. `None` if one of them is unknown, has
+    /// ended or belongs to another grant or sharing revision.
+    fn picked(
+        &self,
+        handles: &[String],
+        grant: Option<NonZeroU64>,
+    ) -> Result<Option<Vec<&Offered>>> {
+        if handles.is_empty()
+            || handles.len() > MAX_ASSISTANT_RECALL_FACTS
+            || (1..handles.len()).any(|index| handles[..index].contains(&handles[index]))
+        {
+            return Err(Failure::Invalid);
+        }
+        let now = Instant::now();
+        let picked: Option<Vec<_>> = handles
+            .iter()
+            .map(|handle| {
+                self.0.iter().find(|item| {
+                    item.handle == *handle && Some(item.grant) == grant && item.until > now
+                })
+            })
+            .collect();
+        Ok(picked.filter(|items| items.iter().all(|item| item.share == items[0].share)))
     }
 }
 
@@ -641,4 +825,118 @@ impl Call {
 fn digest(value: &impl serde::Serialize) -> Result<blake3::Hash> {
     let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| Failure::Invalid)?);
     Ok(blake3::hash(&bytes))
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+
+    fn row(name: &str) -> Fact {
+        Fact {
+            space: "house".into(),
+            fact: name.into(),
+            project: false,
+            revision: 3,
+            updated: Timestamp::UNIX_EPOCH,
+            can_save: true,
+            read_revision: 5,
+            inference_revision: Some(6),
+            outreach_revision: None,
+            inference: true,
+            outreach: false,
+        }
+    }
+
+    fn page(share: u64, rows: Vec<Fact>) -> Visit {
+        let mut visit = Visit::new(NonZeroU64::MIN, Instant::now() + BUDGET);
+        visit.share = NonZeroU64::new(share);
+        visit.handles = rows
+            .into_iter()
+            .map(|row| (format!("{share}-{}", row.fact), Target::Row(row)))
+            .collect();
+        visit
+    }
+
+    fn found(recall: &Recall, handles: &[&str]) -> Result<Option<usize>> {
+        let handles: Vec<_> = handles.iter().map(|handle| (*handle).to_owned()).collect();
+        let picked = recall.picked(&handles, Some(NonZeroU64::MIN))?;
+        Ok(picked.map(|items| items.len()))
+    }
+
+    #[test]
+    fn only_approved_private_facts_are_offered() -> Result<()> {
+        let mut recall = Recall::default();
+        let until = Instant::now() + BUDGET;
+        let mut project = row("project");
+        (project.project, project.inference) = (true, false);
+        let mut private = row("private");
+        (private.inference, private.inference_revision) = (false, None);
+        assert!(!recall.offer(&page(1, vec![project, private]), until));
+        assert!(!recall.offer(&page(0, vec![row("food")]), until));
+        assert!(recall.offer(&page(1, vec![row("food"), row("tools")]), until));
+        assert_eq!(found(&recall, &["1-tools", "1-food"])?, Some(2));
+        for unknown in ["1-project", "1-private", "house:food"] {
+            assert_eq!(found(&recall, &["1-food", unknown])?, None);
+        }
+        // Another grant ends the offer.
+        let handles = ["1-food".to_owned()];
+        assert!(recall.picked(&handles, None)?.is_none());
+        let other = Some(NonZeroU64::MIN.saturating_add(1));
+        assert!(recall.picked(&handles, other)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_sharing_revision_and_the_end_of_a_page_withdraw_its_facts() -> Result<()> {
+        let mut recall = Recall::default();
+        let until = Instant::now() + BUDGET;
+        recall.offer(&page(1, vec![row("food")]), until);
+        recall.offer(&page(2, vec![row("tools")]), until);
+        assert_eq!(found(&recall, &["1-food"])?, None);
+        assert_eq!(found(&recall, &["2-tools"])?, Some(1));
+        recall.offer(&page(2, vec![row("late")]), Instant::now());
+        assert_eq!(found(&recall, &["2-late"])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_names_each_of_at_most_eight_facts_once() -> Result<()> {
+        let mut recall = Recall::default();
+        let until = Instant::now() + BUDGET;
+        for start in (0..320).step_by(16) {
+            let rows = (start..start + 16).map(|index| row(&format!("f{index}")));
+            recall.offer(&page(1, rows.collect()), until);
+        }
+        assert_eq!(recall.0.len(), MAX_OFFERED);
+        assert_eq!(found(&recall, &["1-f63"])?, None);
+        assert_eq!(found(&recall, &["1-f64"])?, Some(1));
+        let names: Vec<_> = (100..109).map(|index| format!("1-f{index}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        assert_eq!(found(&recall, &names[..8])?, Some(8));
+        assert!(matches!(found(&recall, &names), Err(Failure::Invalid)));
+        assert!(matches!(found(&recall, &[]), Err(Failure::Invalid)));
+        assert!(matches!(
+            found(&recall, &["1-f64", "1-f64"]),
+            Err(Failure::Invalid)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_or_missing_row_is_not_the_offered_one() {
+        let mut recall = Recall::default();
+        let until = Instant::now() + BUDGET;
+        recall.offer(&page(1, vec![row("food")]), until);
+        let item = &recall.0[0];
+        assert!(item.current(&[row("foods"), row("food")]));
+        assert!(!item.current(&[]));
+        let mut newer = row("food");
+        newer.revision = 4;
+        let mut withdrawn = row("food");
+        (withdrawn.inference, withdrawn.inference_revision) = (false, None);
+        // Deleted and created again with the same revision number.
+        let mut again = row("food");
+        (again.updated, again.read_revision) = (Timestamp::MAX, 8);
+        assert!(!item.current(&[newer, withdrawn, again]));
+    }
 }

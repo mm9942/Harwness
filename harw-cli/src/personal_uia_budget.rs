@@ -643,6 +643,10 @@ pub(crate) fn admit_in(
         // Asking first keeps a held back job from taking a turn in the pool.
         if let Err(refusal) = policy.check(&demand, want) {
             policy_waits(refusal)?;
+            // The entry of a crashed worker would hold the job back for good.
+            if refusal != Refusal::Paused {
+                policy.reclaim().map_err(|error| error.to_string())?;
+            }
             std::thread::sleep(POLL.min(remaining_wall(job)));
             continue;
         }
@@ -1356,6 +1360,30 @@ mod tests {
             session: Some(&record.canonical_session),
         };
         preflight_in(&remote, key, &next, own)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_reclaims_the_assistant_budget_of_a_crashed_worker() -> TestResult {
+        let (_root, remote, record) = policy_fixture::instance()?;
+        let jobs = JobStore::new(&remote);
+        let key = &record.instance;
+        policy_fixture::store_policy(&remote, &record, |policy| {
+            policy.settings.budget.concurrent = Some(1);
+        })?;
+        let lost = admitted(&jobs, "lost", Timestamp::now())?;
+        drop(admit(&remote, key, &jobs, &lost, || Ok(()))?.ok_or("no reservation")?);
+
+        let next = admitted(&jobs, "next", Timestamp::now())?;
+        let mut rounds = 0;
+        let permit = admit(&remote, key, &jobs, &next, || {
+            rounds += 1;
+            if rounds > 5 {
+                return Err("still held back".into());
+            }
+            Ok(())
+        })?;
+        permit.ok_or("no reservation")?.release();
         Ok(())
     }
 

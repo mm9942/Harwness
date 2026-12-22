@@ -10,7 +10,7 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_nofollow};
-use harw_session_store::{TranscriptStore, lease, meta};
+use harw_session_store::{SessionStoreError, TranscriptStore, lease, meta, session_part};
 use harw_types::{SessionId, ThreadRef};
 
 use super::{HostConfig, HostError, ProfileShare, RecordStore, SessionHost, ToolHost, TurnDriver};
@@ -24,6 +24,8 @@ impl SessionHost {
     /// # Errors
     /// Rejects overlapping stores before repairing a tail or changing the
     /// owner epoch. Does not enumerate or repair unrelated profile sessions.
+    /// A hosted session whose project route cannot be verified is left alone:
+    /// it stays unusable, but does not keep the others from starting.
     pub fn open_with_journals(
         config: HostConfig,
         driver: Arc<dyn TurnDriver>,
@@ -44,11 +46,21 @@ impl SessionHost {
             .transpose()?;
         let transcripts = DurableTranscripts::open(sessions_root)?;
         let approvals = DurableApprovals::open(sessions_root)?;
-        let sessions: Vec<_> = RecordStore::new(&config.state_dir)
-            .list()?
-            .into_iter()
-            .map(|record| record.session_id)
-            .collect();
+        let mut sessions = Vec::new();
+        let mut skipped = 0_usize;
+        for record in RecordStore::new(&config.state_dir).list()? {
+            if route_is_verifiable(sessions_root, &record.session_id)? {
+                sessions.push(record.session_id);
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                "session host: hosted sessions without a verifiable project route"
+            );
+        }
         if let Some(binding) = &binding {
             binding.confirm()?;
             for session in &sessions {
@@ -67,6 +79,17 @@ impl SessionHost {
             profile,
             binding,
         )
+    }
+}
+
+/// `false` = the session's project route is damaged. Other failures stay errors.
+fn route_is_verifiable(sessions_root: &Path, session: &SessionId) -> Result<bool, HostError> {
+    match session_part(sessions_root, session) {
+        Ok(_) => Ok(true),
+        Err(SessionStoreError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -179,6 +202,10 @@ impl SeparateJournal {
             &profile.sessions.path,
             &profile.remote.path.join("sessions"),
         ] {
+            // A session of an isolated project is a profile session too.
+            if !matches!(session_part(ordinary, id), Ok(None)) {
+                return Err(HostError::Revoked);
+            }
             absent(&TranscriptStore::new(ordinary).transcript_path(id)?)?;
             absent(&meta::meta_path(ordinary, id))?;
             absent(&lease::lease_path(ordinary, id)?)?;

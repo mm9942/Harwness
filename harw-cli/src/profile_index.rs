@@ -1,4 +1,5 @@
-//! Profil-Index für das Teilen (Plan §3.2 Schritt 3/4). Nur lesen.
+//! Profil-Index für das Teilen (Plan §3.2 Schritt 3/4) und Verwaltung der Projekte
+//! mit eigenem Gedächtnis (Plan 24).
 //!
 //! # Description
 //! `FsProfileIndex` implementiert [`ProfileIndex`] über dem Transcript-Verzeichnis des
@@ -12,31 +13,71 @@
 //! Transcript und vorhandener Sidecar müssen reguläre Dateien sein und unter Unix
 //! genau einen Verzeichniseintrag besitzen. Verwaiste Metas und Quarantänedateien
 //! werden nie aufgezählt. Leere Sessions und Einträge vor `since` bleiben unsichtbar.
-//! Der Index schreibt nie.
+//! Der Index selbst schreibt nie.
+//!
+//! # Projekte mit eigenem Gedächtnis
+//! Ihre Sessions liegen in einem Teil des Speichers, den die normale Aufzählung nie
+//! betritt. Sichtbar werden sie nur über die Methoden mit `isolated` im Namen und nur,
+//! wenn [`FsProfileIndex::with_project_memory`] das Home kennt. Ohne diese Angabe gibt es
+//! solche Projekte hier nicht, und ein Ordner mit ihrer Marke wird nie geöffnet.
+//! Geschrieben wird allein in [`ProjectMemoryAuthority`], beim Binden einer neuen Session
+//! und in [`FsProfileIndex::resume_project_memory`].
 
 // Wird erst von der Verdrahtung (S4a) benutzt.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::btree_map::Entry as GroupEntry;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use harw_home::project_registry::{
+    CreateIsolated, IsolationRefusal, KnownRelation, NestedChoice, PartState, PendingOperation,
+    PendingWork, PolicyChange, RelinkWork, SessionInventory, SessionLocation, abort_create,
+    activate_create, begin_create, begin_delete, begin_relink, confirm_part_teardown,
+    confirm_relink_sessions, deselect_source, finish_delete, finish_relink, pending_operations,
+    pending_relink, prepare_create, register_ordinary, released_sources, resolve_nested,
+    select_source, update_policy,
+};
+use harw_home::{
+    LockReason, MemoryRequest, OperationId, ProjectId, ProjectMemoryContext, ProjectMemoryError,
+    ProjectMemoryResult, ProjectMemoryState as MemoryState, ProjectRecord, ProjectRegistry,
+    RegistryState, SessionBinding, UiaPrincipal, project_key,
+};
+use harw_memory::{ProjectPartError, ProjectPartStore};
+use harw_protocol::project_memory as wire;
+use harw_protocol::project_memory::{
+    ProjectCreateRefusal, ProjectCreateResult, ProjectFolderDecision, ProjectMemoryBadge,
+    ProjectMemoryChange, ProjectMemoryName, ProjectMemorySettings, ProjectMemoryState,
+    ProjectMemoryView,
+};
 use harw_protocol::session_wire::{PageParams, ProjectSummary, ProjectsParams};
 use harw_session_host::HostError;
 use harw_session_host::index::{
-    ProfileIndex, ProfilePage, ProfileRow, ProfileSessionSelection, ProjectPage, ResolvedProject,
-    ThreadOrigin, decode_cursor, encode_cursor,
+    Admitted, DENIED_PROJECT_MEMORY, ProfileIndex, ProfilePage, ProfileRow,
+    ProfileSessionSelection, ProjectMemoryAuthority, ProjectMemoryOutcome, ProjectPage,
+    ResolvedProject, ThreadOrigin, decode_cursor, encode_cursor,
 };
-use harw_session_store::{TranscriptStore, meta};
+use harw_session_store::{
+    PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta, session_part,
+};
 use harw_types::SessionId;
 use jiff::Timestamp;
 
 const JSONL_SUFFIX: &str = ".jsonl";
+const META_SUFFIX: &str = ".meta.json";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
 const PARALLEL_COLD_SCAN_MIN_SESSIONS: usize = 1024;
+/// Höchstens so viele Einträge eines Ordners werden nach gesperrten Projekten durchsucht.
+const MAX_FOLDER_ENTRIES: usize = 1024;
+/// Gemerkte Anfragen für normale Projekte; die älteste weicht.
+const MAX_CREATE_REQUESTS: usize = 64;
+/// Längster Ordnername eines vom Client angelegten Projekts.
+const MAX_SLUG: usize = 40;
 
 /// Optionen aus `SharePlan` (session_listener.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -136,6 +177,8 @@ pub(crate) struct FsProfileIndex {
     sessions_root: PathBuf,
     options: IndexOptions,
     cache: Mutex<Cache>,
+    /// `None`: dieser Index kennt keine Projekte mit eigenem Gedächtnis.
+    memory: Option<ProjectScope>,
 }
 
 impl FsProfileIndex {
@@ -161,11 +204,29 @@ impl FsProfileIndex {
             sessions_root,
             options,
             cache: Mutex::new(Cache::default()),
+            memory: None,
         };
         if restrict_all {
             return index.with_deny_all_roots();
         }
         index
+    }
+
+    /// Macht die Projekte mit eigenem Gedächtnis aus `home` verfügbar, im Namen des
+    /// aktiven Profils wie `runtime_entry::profile_memory_context`. `other_session_roots`
+    /// sind Session-Speicher außerhalb der Profile; sie zählen bei der Frage, ob ein Ordner
+    /// schon benutzt wurde.
+    #[must_use]
+    pub(crate) fn with_project_memory(
+        mut self,
+        home: &Path,
+        other_session_roots: Vec<PathBuf>,
+    ) -> Self {
+        self.memory = ProjectScope::open(home, other_session_roots);
+        if self.memory.is_none() {
+            tracing::warn!("profile index: project memory is not available");
+        }
+        self
     }
 
     // Ein leerer Pfad markiert eine gesperrte Wurzel in `within_share_roots`.
@@ -614,11 +675,12 @@ impl FsProfileIndex {
         if canonical.parent() != Some(parent.as_path())
             || !canonical.is_dir()
             || !self.within_share_roots(&canonical)
+            || !self.ordinary_folder(&canonical)
         {
             return None;
         }
         Some(ResolvedProject {
-            project_key: harw_home::project::project_key(&canonical),
+            project_key: project_key(&canonical),
             label: slug.to_owned(),
             project_root: canonical,
         })
@@ -648,166 +710,16 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn projects(&self, params: &ProjectsParams) -> Result<ProjectPage, HostError> {
-        let entries = self.scan()?;
-        struct Group {
-            label: String,
-            root: Option<PathBuf>,
-            count: u32,
-            last: Timestamp,
-            newest_root_at: Option<Timestamp>,
-        }
-        let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-        for (_, entry) in &entries {
-            let Some(row) = entry.row.as_ref().filter(|_| entry.visible) else {
-                continue;
-            };
-            if row.archived || row.is_system() {
-                continue;
-            }
-            let key = row.project_key.clone().unwrap_or_default();
-            let group = groups.entry(key.clone()).or_insert_with(|| Group {
-                label: if key.is_empty() {
-                    NO_PROJECT_LABEL.to_owned()
-                } else {
-                    label_for(None, &key)
-                },
-                root: None,
-                count: 0,
-                last: row.updated_at,
-                newest_root_at: None,
-            });
-            group.count = group.count.saturating_add(1);
-            group.last = group.last.max(row.updated_at);
-            if let Some(root) = &entry.project_root
-                && !key.is_empty()
-                && group.newest_root_at.is_none_or(|at| row.updated_at >= at)
-            {
-                group.root = Some(root.clone());
-                group.newest_root_at = Some(row.updated_at);
-                group.label = label_for(Some(root), &key);
-            }
-        }
-
-        let mut label_counts: HashMap<&str, usize> = HashMap::new();
-        for group in groups.values() {
-            *label_counts.entry(group.label.as_str()).or_default() += 1;
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut summaries: Vec<ProjectSummary> = groups
-            .iter()
-            .map(|(key, group)| {
-                let collides = label_counts.get(group.label.as_str()).copied().unwrap_or(0) > 1;
-                ProjectSummary {
-                    project_key: key.clone(),
-                    label: group.label.clone(),
-                    path_hint: if collides {
-                        group
-                            .root
-                            .as_deref()
-                            .and_then(|root| path_hint(root, home.as_deref()))
-                    } else {
-                        None
-                    },
-                    session_count: group.count,
-                    last_activity: group.last,
-                    active_count: 0,
-                    memory: None,
-                }
-            })
-            .collect();
-
-        let query = params.query.as_deref().map(str::trim).unwrap_or_default();
-        if !query.is_empty() {
-            let needle = query.to_lowercase();
-            summaries.retain(|summary| {
-                summary.label.to_lowercase().contains(&needle)
-                    || summary
-                        .path_hint
-                        .as_deref()
-                        .is_some_and(|hint| hint.to_lowercase().contains(&needle))
-            });
-        }
-        summaries.sort_by(|a, b| {
-            b.last_activity
-                .as_millisecond()
-                .cmp(&a.last_activity.as_millisecond())
-                .then_with(|| a.project_key.cmp(&b.project_key))
-        });
-        if let Some(cursor) = params.cursor.as_deref() {
-            let (at, key) = decode_cursor(cursor)
-                .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
-            let cur_ms = at.as_millisecond();
-            summaries.retain(|summary| {
-                let ms = summary.last_activity.as_millisecond();
-                ms < cur_ms || (ms == cur_ms && summary.project_key > key)
-            });
-        }
-        let limit = clamp_limit(params.limit);
-        let has_more = summaries.len() > limit;
-        summaries.truncate(limit);
-        let next_cursor = if has_more {
-            summaries
-                .last()
-                .map(|last| encode_cursor(last.last_activity, &last.project_key))
-        } else {
-            None
-        };
-        Ok(ProjectPage {
-            projects: summaries,
-            next_cursor,
-        })
+        project_page(self.ordinary_groups()?, params)
     }
 
     fn page(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
         let selection = ProfileSessionSelection::from_page(params)?;
-        let cursor = params
-            .cursor
-            .as_deref()
-            .map(|cursor| {
-                decode_cursor(cursor)
-                    .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))
-            })
-            .transpose()?;
-        let needle = params
-            .query
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
+        let filter = PageFilter::new(params)?;
         let limit = clamp_limit(params.limit);
         // Verify one extra visible row before issuing a continuation cursor.
-        let mut rows = self.list_rows(selection, limit + 1, |row| {
-            if row.archived && !params.include_archived {
-                return false;
-            }
-            if let Some(wanted) = params.project_key.as_deref()
-                && row.project_key.as_deref().unwrap_or_default() != wanted
-            {
-                return false;
-            }
-            if let Some((at, key)) = &cursor {
-                let ms = row.updated_at.as_millisecond();
-                let cur_ms = at.as_millisecond();
-                if ms > cur_ms || (ms == cur_ms && row.session_id.as_str() >= key.as_str()) {
-                    return false;
-                }
-            }
-            needle.is_empty()
-                || row.title.to_lowercase().contains(&needle)
-                || row
-                    .first_message
-                    .as_deref()
-                    .is_some_and(|text| text.to_lowercase().contains(&needle))
-        })?;
-        let has_more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = if has_more {
-            rows.last()
-                .map(|last| encode_cursor(last.updated_at, last.session_id.as_str()))
-        } else {
-            None
-        };
-        Ok(ProfilePage { rows, next_cursor })
+        let rows = self.list_rows(selection, limit + 1, |row| filter.accepts(row))?;
+        Ok(cut_page(rows, limit))
     }
 
     fn row(&self, id: &SessionId) -> Result<Option<ProfileRow>, HostError> {
@@ -840,7 +752,12 @@ impl ProfileIndex for FsProfileIndex {
             .filter(|(row, _)| row.project_key.as_deref() == Some(project_key))
             .max_by_key(|(row, _)| row.updated_at.as_millisecond());
         let Some((_, entry)) = newest else {
-            return Ok(self.create_new_project(project_key));
+            // Ein echter Schlüssel ist nie der Name eines neuen Ordners.
+            return Ok(match self.registered_project(project_key) {
+                Registered::No => self.create_new_project(project_key),
+                Registered::Ordinary(project) => Some(project),
+                Registered::Refused => None,
+            });
         };
         let Some(root) = entry.project_root.as_deref() else {
             return Ok(None);
@@ -848,7 +765,10 @@ impl ProfileIndex for FsProfileIndex {
         let Ok(canonical) = std::fs::canonicalize(root) else {
             return Ok(None);
         };
-        if !canonical.is_dir() || !self.within_share_roots(&canonical) {
+        if !canonical.is_dir()
+            || !self.within_share_roots(&canonical)
+            || !self.ordinary_folder(&canonical)
+        {
             return Ok(None);
         }
         Ok(Some(ResolvedProject {
@@ -899,16 +819,23 @@ impl ProfileIndex for FsProfileIndex {
             }
             selected_root = Some(canonical);
         }
-        Ok(selected_root.map(|root| ResolvedProject {
-            project_key: project_key.to_owned(),
-            label: label_for(Some(&root), project_key),
-            project_root: root,
-        }))
+        Ok(selected_root
+            .filter(|root| self.ordinary_folder(root))
+            .map(|root| ResolvedProject {
+                project_key: project_key.to_owned(),
+                label: label_for(Some(&root), project_key),
+                project_root: root,
+            }))
     }
 
     fn workdir(&self, id: &SessionId) -> Result<Option<PathBuf>, HostError> {
         if !is_plain_component(id.as_str()) || !self.directory_available()? {
             return Ok(None);
+        }
+        match session_part(&self.sessions_root, id) {
+            Ok(None) => {}
+            Ok(Some(part)) => return Ok(self.part_workdir(id, &part)),
+            Err(_) => return Ok(None),
         }
         // create_in writes the project sidecar before the first transcript exists.
         let Some(inputs @ (_, Some(_))) = self.inputs(id) else {
@@ -931,7 +858,7 @@ impl ProfileIndex for FsProfileIndex {
         if canonical != dir || !canonical.is_dir() {
             return Ok(None);
         }
-        if !self.within_share_roots(&canonical) {
+        if !self.within_share_roots(&canonical) || !self.ordinary_folder(&canonical) {
             return Ok(None);
         }
         let mut known: HashSet<PathBuf> = HashSet::new();
@@ -953,6 +880,2068 @@ impl ProfileIndex for FsProfileIndex {
             Ok(None)
         }
     }
+
+    fn project_memory(&self) -> Option<&dyn ProjectMemoryAuthority> {
+        self.memory
+            .as_ref()
+            .map(|_| self as &dyn ProjectMemoryAuthority)
+    }
+
+    fn projects_with_isolated(&self, params: &ProjectsParams) -> Result<ProjectPage, HostError> {
+        let mut groups = self.ordinary_groups()?;
+        self.add_isolated_groups(&mut groups);
+        project_page(groups, params)
+    }
+
+    fn page_with_isolated(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
+        let selection = ProfileSessionSelection::from_page(params)?;
+        if selection == ProfileSessionSelection::SystemOnly {
+            return self.page(params);
+        }
+        let filter = PageFilter::new(params)?;
+        let limit = clamp_limit(params.limit);
+        let mut rows = self.list_rows(selection, limit + 1, |row| filter.accepts(row))?;
+        for project in self.isolated_projects() {
+            let isolated = self.part_rows(&project).unwrap_or_default();
+            rows.extend(isolated.into_iter().filter(|row| filter.accepts(row)));
+        }
+        Ok(cut_page(
+            newest_rows(rows.iter().collect(), limit + 1),
+            limit,
+        ))
+    }
+
+    fn row_with_isolated(&self, id: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+        if !is_plain_component(id.as_str()) {
+            return Ok(None);
+        }
+        match session_part(&self.sessions_root, id) {
+            Ok(None) => self.row(id),
+            Ok(Some(part)) => Ok(self
+                .own_project(&part)
+                .and_then(|project| self.part_row(&project, id))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn resolve_isolated_project(
+        &self,
+        project_key: &str,
+    ) -> Result<Option<ResolvedProject>, HostError> {
+        Ok(self
+            .isolated_projects()
+            .into_iter()
+            .find(|project| {
+                project.badge.state == ProjectMemoryState::Isolated
+                    && project.record.project_key() == project_key
+            })
+            .map(|project| ResolvedProject {
+                project_key: project_key.to_owned(),
+                label: wire_label(&project.record.name, project_key),
+                project_root: project.record.canonical_root,
+            }))
+    }
+
+    fn session_badge(&self, id: &SessionId) -> Result<Option<ProjectMemoryBadge>, HostError> {
+        Ok(match session_part(&self.sessions_root, id) {
+            Ok(Some(part)) => self.own_project(&part).map(|project| project.badge),
+            _ => None,
+        })
+    }
+
+    fn bind_new_session(&self, id: &SessionId, project: &ResolvedProject) -> Result<(), HostError> {
+        let folder = &project.project_root;
+        if self.ordinary_folder(folder) {
+            return Ok(());
+        }
+        let bound = self
+            .memory
+            .as_ref()
+            .is_some_and(|scope| scope.bind(folder, None, &self.sessions_root, id));
+        bound.then_some(()).ok_or_else(denied)
+    }
+
+    fn bind_fork(&self, source: &SessionId, new: &SessionId) -> Result<(), HostError> {
+        let part = match session_part(&self.sessions_root, source) {
+            Ok(None) => return Ok(()),
+            Ok(Some(part)) => part,
+            Err(_) => return Err(denied()),
+        };
+        let folder = self.part_workdir(source, &part).ok_or_else(denied)?;
+        let bound = self
+            .memory
+            .as_ref()
+            .is_some_and(|scope| scope.bind(&folder, Some(&part), &self.sessions_root, new));
+        bound.then_some(()).ok_or_else(denied)
+    }
+}
+
+/// Was dieser Index über Projekte mit eigenem Gedächtnis wissen muss.
+struct ProjectScope {
+    home: PathBuf,
+    profile: String,
+    /// Der Host handelt für das Profil selbst, nie für eine UIA.
+    principal: UiaPrincipal,
+    part_base: PathBuf,
+    other_session_roots: Vec<PathBuf>,
+    /// Lässt immer nur eine Änderung zu.
+    changes: Mutex<CreateRequests>,
+}
+
+/// Beantwortete Anfragen für normale Projekte; isolierte stehen in der Registry.
+#[derive(Default)]
+struct CreateRequests(VecDeque<CreateRequest>);
+
+struct CreateRequest {
+    id: String,
+    name: String,
+    project: ProjectId,
+}
+
+impl CreateRequests {
+    fn get(&self, id: &str) -> Option<&CreateRequest> {
+        self.0.iter().find(|request| request.id == id)
+    }
+
+    fn remember(&mut self, request: CreateRequest) {
+        if self.0.len() >= MAX_CREATE_REQUESTS {
+            self.0.pop_front();
+        }
+        self.0.push_back(request);
+    }
+}
+
+impl ProjectScope {
+    fn open(home: &Path, other_session_roots: Vec<PathBuf>) -> Option<Self> {
+        let home = std::path::absolute(home).ok()?;
+        let profile = harw_home::active_profile_name(&home);
+        Some(Self {
+            principal: UiaPrincipal::profile_root(profile.as_str()).ok()?,
+            part_base: harw_home::profile_dir(&home, &profile).ok()?,
+            home,
+            profile,
+            other_session_roots,
+            changes: Mutex::default(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CreateRequests> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn request(&self, folder: &Path) -> Option<MemoryRequest> {
+        Some(MemoryRequest {
+            home: self.home.clone(),
+            principal: self.principal.clone(),
+            part_base: self.part_base.clone(),
+            cwd: folder.to_path_buf(),
+            project: harw_home::discover_project(folder, &[]).ok()?,
+            session: SessionBinding::New,
+        })
+    }
+
+    /// Das Gedächtnis einer neuen Session in `folder`. Auch ein gesperrter Ordner ist ein
+    /// Ergebnis; `None` heißt nicht bestimmbar, nie gewöhnlich.
+    fn context(&self, folder: &Path) -> Option<ProjectMemoryContext> {
+        harw_home::resolve_project_memory(&self.request(folder)?).ok()
+    }
+
+    fn is_ordinary(&self, folder: &Path) -> bool {
+        self.context(folder)
+            .is_some_and(|context| context.state() != MemoryState::Isolated && context.allows_turn())
+    }
+
+    fn records(&self) -> ProjectMemoryResult<Vec<ProjectRecord>> {
+        Ok(match ProjectRegistry::load(&self.home)? {
+            RegistryState::Missing => Vec::new(),
+            RegistryState::Present(registry) => registry.records().to_vec(),
+        })
+    }
+
+    fn part_store(&self) -> ProjectPartStore {
+        ProjectPartStore::new(harw_home::project_parts_dir(&self.part_base))
+    }
+
+    /// Nur ein nachgeprüfter Ordner gilt als nutzbar.
+    fn state_of(&self, record: &ProjectRecord) -> ProjectMemoryState {
+        let folder = &record.canonical_root;
+        if !record.is_isolated() {
+            return if self.is_ordinary(folder) {
+                ProjectMemoryState::Ordinary
+            } else {
+                ProjectMemoryState::Unavailable
+            };
+        }
+        if record.pending.is_some() {
+            return ProjectMemoryState::Locked;
+        }
+        match record.effective_policy(&self.principal).part_state {
+            PartState::Active => {}
+            PartState::Deleting => return ProjectMemoryState::Deleting,
+            PartState::Deleted => return ProjectMemoryState::Deleted,
+        }
+        let part = record.part_id(&self.principal);
+        let usable = self.context(folder).is_some_and(|context| {
+            context.state() == MemoryState::Isolated
+                && context.project() == Some(&record.id)
+                && context.part() == Some(&part)
+        });
+        if usable {
+            ProjectMemoryState::Isolated
+        } else {
+            ProjectMemoryState::Locked
+        }
+    }
+
+    /// Nur für ein isoliertes Projekt.
+    fn badge(&self, record: &ProjectRecord) -> ProjectMemoryBadge {
+        let state = self.state_of(record);
+        ProjectMemoryBadge {
+            state,
+            project_id: wire_project(&record.id),
+            part_id: wire::PartId::parse(record.part_id(&self.principal).as_str()).ok(),
+            settings: self.settings(record, state),
+            learned_in: None,
+        }
+    }
+
+    /// Schalter nur dort, wo der Host sie bestätigen kann.
+    fn settings(
+        &self,
+        record: &ProjectRecord,
+        state: ProjectMemoryState,
+    ) -> Option<ProjectMemorySettings> {
+        (state == ProjectMemoryState::Isolated).then(|| {
+            let policy = record.effective_policy(&self.principal);
+            ProjectMemorySettings {
+                read_general: policy.read_general,
+                include_unknown_origin: policy.include_unknown_origin,
+                read_projects: policy.read_projects,
+                released: policy.released,
+            }
+        })
+    }
+
+    /// Bindet `id` an den Teil des isolierten Projekts in `folder`. `false`, wenn der
+    /// Ordner gerade kein solches Projekt ist, sein Teil nicht `expected` ist oder das
+    /// Binden scheitert.
+    fn bind(
+        &self,
+        folder: &Path,
+        expected: Option<&SessionPart>,
+        sessions_root: &Path,
+        id: &SessionId,
+    ) -> bool {
+        let Some(context) = self
+            .request(folder)
+            .and_then(|request| harw_runtime::resolve_home_context(&request, &self.profile).ok())
+        else {
+            return false;
+        };
+        let Some(part) = context
+            .memory
+            .part()
+            .filter(|_| context.memory.state() == MemoryState::Isolated)
+        else {
+            return false;
+        };
+        // Ein Projekt, das eine andere UIA angelegt hat, hat hier noch keinen Teil.
+        expected.is_none_or(|expected| expected.as_str() == part.as_str())
+            && harw_runtime::prepare_project_home(&context).is_ok()
+            && harw_runtime::bind_new_session(&context, sessions_root, id).is_ok()
+    }
+
+    /// Ordner aller Profile; `None`, wenn sie nicht vollständig lesbar sind.
+    fn profile_dirs(&self) -> Option<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(self.home.join("profiles")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+        Some(dirs)
+    }
+
+    /// Teile von `project` oder, ohne Angabe, aller Projekte.
+    fn parts(
+        &self,
+        records: &[ProjectRecord],
+        project: Option<&ProjectId>,
+    ) -> Option<BTreeSet<SessionPart>> {
+        let mut parts = BTreeSet::new();
+        for record in records
+            .iter()
+            .filter(|record| record.is_isolated())
+            .filter(|record| project.is_none_or(|project| record.id == *project))
+        {
+            let principals = record.policies.iter().map(|policy| &policy.principal);
+            for principal in principals.chain([&self.principal]) {
+                parts.insert(SessionPart::parse(record.part_id(principal).as_str()).ok()?);
+            }
+        }
+        for dir in self.profile_dirs()? {
+            let store = ProjectPartStore::new(harw_home::project_parts_dir(&dir));
+            for part in store.list().ok()? {
+                if project.is_none_or(|project| part.project().as_str() == project.as_str()) {
+                    parts.insert(SessionPart::parse(part.part().as_str()).ok()?);
+                }
+            }
+        }
+        Some(parts)
+    }
+}
+
+/// Ein sichtbares isoliertes Projekt mit seinem geprüften Zustand.
+struct IsolatedProject {
+    record: ProjectRecord,
+    badge: ProjectMemoryBadge,
+    part: String,
+}
+
+impl IsolatedProject {
+    fn of(scope: &ProjectScope, record: ProjectRecord) -> Self {
+        Self {
+            badge: scope.badge(&record),
+            part: record.part_id(&scope.principal).as_str().to_owned(),
+            record,
+        }
+    }
+}
+
+/// Ein Ordner, über den der Besitzer entscheiden muss.
+struct LockedFolder {
+    root: PathBuf,
+    key: String,
+    /// Das isolierte Projekt, dessentwegen er gesperrt ist.
+    project: ProjectId,
+    /// Er liegt in diesem Projekt und hat einen eigenen Harwness-Ordner.
+    nested: bool,
+}
+
+/// Was die Registry zu einem Schlüssel ohne sichtbare Session sagt.
+enum Registered {
+    No,
+    Ordinary(ResolvedProject),
+    /// Isoliert, nicht erreichbar oder nicht prüfbar.
+    Refused,
+}
+
+/// Das Projekt hinter einem Schlüssel aus einer Anfrage.
+struct KnownProject {
+    key: String,
+    label: String,
+    root: PathBuf,
+    /// `None`: ein gewöhnliches Projekt ohne Eintrag. Bei `locked` das isolierte Projekt.
+    record: Option<ProjectRecord>,
+    locked: bool,
+}
+
+/// Sessions eines Teils, die denselben Ordnerwechsel mitmachen.
+struct SessionMove {
+    sessions_root: PathBuf,
+    part: SessionPart,
+    /// Stelle in [`RelinkWork::roots`].
+    root: usize,
+    sessions: Vec<SessionId>,
+}
+
+impl FsProfileIndex {
+    fn scope(&self) -> Result<&ProjectScope, HostError> {
+        self.memory.as_ref().ok_or(HostError::NotFound)
+    }
+
+    /// Ob `folder` ein gewöhnliches, nutzbares Projekt ist. Ohne Kenntnis des Homes
+    /// genügt eine Marke, um ihn abzulehnen.
+    fn ordinary_folder(&self, folder: &Path) -> bool {
+        match &self.memory {
+            Some(scope) => scope.is_ordinary(folder),
+            None => !may_be_marked(folder),
+        }
+    }
+
+    /// Ein registriertes gewöhnliches Projekt direkt unter `new_project_root` ist auch
+    /// ohne Session erreichbar: ein Client hat es gerade angelegt, und sein Ordner war über
+    /// den Namen schon immer erreichbar. Jeder andere Eintrag bleibt verschlossen.
+    fn registered_project(&self, key: &str) -> Registered {
+        let Some(scope) = &self.memory else {
+            return Registered::No;
+        };
+        let Ok(records) = scope.records() else {
+            return Registered::Refused;
+        };
+        let Some(record) = records.iter().find(|record| record.project_key() == key) else {
+            return Registered::No;
+        };
+        let root = &record.canonical_root;
+        let parent = self
+            .options
+            .new_project_root
+            .as_deref()
+            .and_then(|parent| std::fs::canonicalize(parent).ok());
+        if record.is_isolated()
+            || parent.is_none()
+            || root.parent() != parent.as_deref()
+            || std::fs::canonicalize(root).ok().as_ref() != Some(root)
+            || !self.within_share_roots(root)
+            || !self.ordinary_folder(root)
+        {
+            return Registered::Refused;
+        }
+        Registered::Ordinary(ResolvedProject {
+            project_key: key.to_owned(),
+            label: wire_label(&record.name, key),
+            project_root: root.clone(),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Listen
+    // -----------------------------------------------------------------------
+
+    /// Gewöhnliche Projekte mit mindestens einer sichtbaren Session.
+    fn ordinary_groups(&self) -> Result<BTreeMap<String, ProjectGroup>, HostError> {
+        let entries = self.scan()?;
+        let mut groups: BTreeMap<String, ProjectGroup> = BTreeMap::new();
+        for (_, entry) in &entries {
+            let Some(row) = entry.row.as_ref().filter(|_| entry.visible) else {
+                continue;
+            };
+            if row.archived || row.is_system() {
+                continue;
+            }
+            let key = row.project_key.clone().unwrap_or_default();
+            let group = groups.entry(key.clone()).or_insert_with(|| ProjectGroup {
+                label: if key.is_empty() {
+                    NO_PROJECT_LABEL.to_owned()
+                } else {
+                    label_for(None, &key)
+                },
+                root: None,
+                count: 0,
+                last: row.updated_at,
+                newest_root_at: None,
+                memory: None,
+            });
+            group.count = group.count.saturating_add(1);
+            group.last = group.last.max(row.updated_at);
+            if let Some(root) = &entry.project_root
+                && !key.is_empty()
+                && group.newest_root_at.is_none_or(|at| row.updated_at >= at)
+            {
+                group.root = Some(root.clone());
+                group.newest_root_at = Some(row.updated_at);
+                group.label = label_for(Some(root), &key);
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Ergänzt isolierte Projekte, auch ohne Session, und gesperrte Ordner.
+    fn add_isolated_groups(&self, groups: &mut BTreeMap<String, ProjectGroup>) {
+        for project in self.isolated_projects() {
+            let Some(rows) = self.part_rows(&project) else {
+                continue;
+            };
+            let current = rows.iter().filter(|row| !row.archived);
+            let root = project.record.canonical_root.clone();
+            let key = project.record.project_key();
+            let group = ProjectGroup {
+                label: wire_label(&project.record.name, &key),
+                count: u32::try_from(current.clone().count()).unwrap_or(u32::MAX),
+                last: current
+                    .map(|row| row.updated_at)
+                    .max()
+                    .unwrap_or_else(|| folder_time(&root)),
+                root: Some(root),
+                newest_root_at: None,
+                memory: Some(project.badge),
+            };
+            groups.insert(key, group);
+        }
+        let Some((scope, records)) = self.listed_records() else {
+            return;
+        };
+        for folder in self.locked_folders(scope, &records) {
+            let badge = ProjectMemoryBadge {
+                state: ProjectMemoryState::Locked,
+                project_id: wire_project(&folder.project),
+                part_id: None,
+                settings: None,
+                learned_in: None,
+            };
+            match groups.entry(folder.key) {
+                // Frühere Sessions des Ordners oder das Projekt selbst.
+                GroupEntry::Occupied(mut known) => {
+                    known.get_mut().memory.get_or_insert(badge);
+                }
+                GroupEntry::Vacant(new) => {
+                    let label = label_for(Some(&folder.root), new.key());
+                    new.insert(ProjectGroup {
+                        label,
+                        count: 0,
+                        last: folder_time(&folder.root),
+                        root: Some(folder.root),
+                        newest_root_at: None,
+                        memory: Some(badge),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Registry für Listen: eine unlesbare lässt nur die isolierten Projekte aus.
+    fn listed_records(&self) -> Option<(&ProjectScope, Vec<ProjectRecord>)> {
+        let scope = self.memory.as_ref()?;
+        match scope.records() {
+            Ok(records) => Some((scope, records)),
+            Err(_) => {
+                tracing::warn!("profile index: project registry is not readable");
+                None
+            }
+        }
+    }
+
+    fn isolated_projects(&self) -> Vec<IsolatedProject> {
+        let Some((scope, records)) = self.listed_records() else {
+            return Vec::new();
+        };
+        records
+            .into_iter()
+            .filter(|record| {
+                record.is_isolated() && self.within_share_roots(&record.canonical_root)
+            })
+            .map(|record| IsolatedProject::of(scope, record))
+            .collect()
+    }
+
+    /// Das nutzbare Projekt, dessen Teil für diesen Host `part` ist.
+    fn own_project(&self, part: &SessionPart) -> Option<IsolatedProject> {
+        let (scope, records) = self.listed_records()?;
+        let record = records.into_iter().find(|record| {
+            record.is_isolated()
+                && self.within_share_roots(&record.canonical_root)
+                && record.part_id(&scope.principal).as_str() == part.as_str()
+        })?;
+        Some(IsolatedProject::of(scope, record))
+            .filter(|project| project.badge.state == ProjectMemoryState::Isolated)
+    }
+
+    /// Sichtbare Zeilen eines Projekts, auch archivierte. `None`, wenn sein Teil nicht
+    /// vollständig lesbar ist.
+    fn part_rows(&self, project: &IsolatedProject) -> Option<Vec<ProfileRow>> {
+        if project.badge.state != ProjectMemoryState::Isolated {
+            return Some(Vec::new());
+        }
+        let ids = SessionPart::parse(&project.part)
+            .ok()
+            .and_then(|part| list_sessions(&self.sessions_root, Some(&part)).ok());
+        if ids.is_none() {
+            tracing::warn!("profile index: sessions of an isolated project are not readable");
+        }
+        Some(
+            ids?.iter()
+                .filter_map(|id| self.part_row(project, id))
+                .collect(),
+        )
+    }
+
+    /// Schlüssel und Name kommen aus der Registry, nie aus dem Sidecar.
+    fn part_row(&self, project: &IsolatedProject, id: &SessionId) -> Option<ProfileRow> {
+        let inputs = || -> Option<(FileSig, Option<FileSig>)> {
+            let jsonl = TranscriptStore::new(&self.sessions_root)
+                .transcript_path(id)
+                .ok()?;
+            let sidecar = meta::meta_path(&self.sessions_root, id);
+            Some((
+                FileSig::read(&jsonl).ok()??,
+                FileSig::read(&sidecar).ok()?,
+            ))
+        };
+        let (sig, meta_sig) = inputs()?;
+        let entry = self.build_entry(id, sig, meta_sig, None, None);
+        if !entry.visible || inputs() != Some((sig, meta_sig)) {
+            return None;
+        }
+        let mut row = entry.row.filter(|row| !row.is_system())?;
+        let key = project.record.project_key();
+        row.project_label = Some(wire_label(&project.record.name, &key));
+        row.project_key = Some(key);
+        Some(row)
+    }
+
+    /// Ordner einer gebundenen Session; `None`, sobald irgendetwas nicht passt.
+    fn part_workdir(&self, id: &SessionId, part: &SessionPart) -> Option<PathBuf> {
+        let scope = self.memory.as_ref()?;
+        let saved = meta::load_for_catalog(&self.sessions_root, id).ok()??;
+        let dir = saved.project_root.or(saved.cwd)?;
+        let canonical = std::fs::canonicalize(&dir).ok()?;
+        let context = scope.context(&canonical)?;
+        (canonical == dir
+            && canonical.is_dir()
+            && self.within_share_roots(&canonical)
+            && context.state() == MemoryState::Isolated
+            && context
+                .part()
+                .is_some_and(|own| own.as_str() == part.as_str()))
+        .then_some(canonical)
+    }
+
+    /// Ordner, die wegen eines isolierten Projekts gesperrt sind: das Projekt selbst,
+    /// verschobene oder kopierte Ordner unter `new_project_root` und eigenständige Ordner
+    /// direkt in einem Projekt.
+    fn locked_folders(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+    ) -> Vec<LockedFolder> {
+        let isolated = || records.iter().filter(|record| record.is_isolated());
+        let mut candidates: Vec<PathBuf> = isolated()
+            .map(|record| record.canonical_root.clone())
+            .collect();
+        if let Some(parent) = self
+            .options
+            .new_project_root
+            .as_deref()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+        {
+            candidates.extend(subfolders(&parent).filter(|folder| may_be_marked(folder)));
+        }
+        for root in isolated().flat_map(ProjectRecord::roots) {
+            candidates.extend(subfolders(root).filter(|folder| {
+                std::fs::symlink_metadata(folder.join(harw_home::project_dir_name())).is_ok()
+            }));
+        }
+        let mut seen = HashSet::new();
+        candidates.retain(|folder| self.within_share_roots(folder) && seen.insert(folder.clone()));
+        candidates
+            .into_iter()
+            .filter_map(|root| {
+                let context = scope.context(&root)?;
+                let MemoryState::Locked(reason) = context.state() else {
+                    return None;
+                };
+                let record = context
+                    .project()
+                    .and_then(|id| records.iter().find(|record| record.id == *id))
+                    // Eine offene Anlage setzt nur ihre eigene Anfrage fort.
+                    .filter(|record| {
+                        record.is_isolated()
+                            && !matches!(record.pending, Some(PendingOperation::Create { .. }))
+                    })?;
+                Some(LockedFolder {
+                    key: project_key(&root),
+                    root,
+                    project: record.id.clone(),
+                    nested: reason == LockReason::NestedRoot,
+                })
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Verwaltung
+    // -----------------------------------------------------------------------
+
+    /// Das Projekt zu einem Schlüssel, den dieser Index zeigen darf.
+    fn known_project(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+        key: &str,
+    ) -> Result<Option<KnownProject>, HostError> {
+        if let Some(record) = records.iter().find(|record| {
+            record.project_key() == key && self.within_share_roots(&record.canonical_root)
+        }) {
+            return Ok(Some(KnownProject {
+                key: key.to_owned(),
+                label: record.name.clone(),
+                root: record.canonical_root.clone(),
+                record: Some(record.clone()),
+                locked: false,
+            }));
+        }
+        if let Some(folder) = self
+            .locked_folders(scope, records)
+            .into_iter()
+            .find(|folder| folder.key == key)
+        {
+            return Ok(Some(KnownProject {
+                key: key.to_owned(),
+                label: label_for(Some(&folder.root), key),
+                record: records
+                    .iter()
+                    .find(|record| record.id == folder.project)
+                    .cloned(),
+                root: folder.root,
+                locked: true,
+            }));
+        }
+        let Some(project) = self.resolve_existing_project(key)? else {
+            return Ok(None);
+        };
+        // Ein anderer Checkout desselben Repositorys hat denselben Eintrag.
+        let record = scope
+            .context(&project.project_root)
+            .and_then(|context| context.project().cloned())
+            .and_then(|id| records.iter().find(|record| record.id == id))
+            .filter(|record| !record.is_isolated())
+            .cloned();
+        Ok(Some(KnownProject {
+            key: project.project_key,
+            label: project.label,
+            root: project.project_root,
+            record,
+            locked: false,
+        }))
+    }
+
+    fn view_of(scope: &ProjectScope, known: &KnownProject) -> ProjectMemoryView {
+        let mut view = ProjectMemoryView {
+            project_key: known.key.clone(),
+            label: wire_label(&known.label, &known.key),
+            instance_id: None,
+            project_id: None,
+            part_id: None,
+            revision: 0,
+            state: ProjectMemoryState::Ordinary,
+            settings: None,
+            selected: Vec::new(),
+            // Hier nicht gezählt.
+            unknown_origin_entries: None,
+        };
+        let Some(record) = &known.record else {
+            return view;
+        };
+        view.project_id = wire_project(&record.id);
+        view.revision = record.revision;
+        if known.locked {
+            view.state = ProjectMemoryState::Locked;
+            return view;
+        }
+        view.state = scope.state_of(record);
+        view.settings = scope.settings(record, view.state);
+        if record.is_isolated() {
+            view.part_id = wire::PartId::parse(record.part_id(&scope.principal).as_str()).ok();
+        }
+        view.selected = record
+            .effective_policy(&scope.principal)
+            .selected
+            .iter()
+            .filter_map(|source| {
+                Some(wire::ProjectSourceSelection {
+                    project_id: wire_project(&source.project)?,
+                    release_epoch: wire_epoch(source.epoch)?,
+                })
+            })
+            .collect();
+        view
+    }
+
+    fn record_view(scope: &ProjectScope, record: ProjectRecord) -> ProjectMemoryView {
+        Self::view_of(
+            scope,
+            &KnownProject {
+                key: record.project_key(),
+                label: record.name.clone(),
+                root: record.canonical_root.clone(),
+                record: Some(record),
+                locked: false,
+            },
+        )
+    }
+
+    /// Name eines vorhandenen Ordners, wenn er gezeigt werden darf.
+    fn shown_folder(&self, folder: &Path) -> Option<ProjectMemoryName> {
+        let root = std::fs::canonicalize(folder).ok()?;
+        // Statt des Projekts kann hier ein Git-Verzeichnis genannt sein.
+        if !root.is_dir() || root.ends_with(".git") || !self.within_share_roots(&root) {
+            return None;
+        }
+        let key = project_key(&root);
+        Some(ProjectMemoryName {
+            label: wire_label(&label_for(Some(&root), &key), &key),
+            project_key: key,
+        })
+    }
+
+    /// Ordner für ein neues Projekt namens `name`; angelegt wird er hier nicht.
+    fn new_project_folder(&self, name: &str) -> Option<PathBuf> {
+        let parent = std::fs::canonicalize(self.options.new_project_root.as_deref()?).ok()?;
+        let folder = parent.join(folder_slug(name));
+        (parent.is_dir() && self.within_share_roots(&folder)).then_some(folder)
+    }
+
+    fn create_ordinary(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+        params: &wire::ProjectCreateParams,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectCreateResult, HostError> {
+        let mut requests = scope.lock();
+        if let Some(request) = requests.get(&params.request_id) {
+            if request.name != params.name {
+                return Ok(refused(ProjectCreateRefusal::RequestMismatch));
+            }
+            let record = records
+                .iter()
+                .find(|record| record.id == request.project && !record.is_isolated());
+            return Ok(match record {
+                Some(record) => created(Self::record_view(scope, record.clone())),
+                None => refused(ProjectCreateRefusal::Unavailable),
+            });
+        }
+        if created_by(records, &params.request_id).is_some() {
+            return Ok(refused(ProjectCreateRefusal::RequestMismatch));
+        }
+        let Some(folder) = self.new_project_folder(&params.name) else {
+            return Ok(refused(ProjectCreateRefusal::Unavailable));
+        };
+        match std::fs::symlink_metadata(&folder) {
+            Ok(_) => {
+                return Ok(ProjectCreateResult::Refused {
+                    reason: ProjectCreateRefusal::KnownProject,
+                    existing: self.shown_folder(&folder),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(refused(ProjectCreateRefusal::Unavailable)),
+        }
+        admitted()?;
+        if std::fs::create_dir(&folder).is_err() {
+            return Ok(refused(ProjectCreateRefusal::Unavailable));
+        }
+        if admitted().is_err() {
+            return Ok(ProjectCreateResult::Unknown);
+        }
+        match register_ordinary(&scope.home, &folder, &params.name) {
+            Ok(record) if record.canonical_root == folder && !record.is_isolated() => {
+                requests.remember(CreateRequest {
+                    id: params.request_id.clone(),
+                    name: params.name.clone(),
+                    project: record.id.clone(),
+                });
+                Ok(created(Self::record_view(scope, record)))
+            }
+            _ => {
+                let unregistered = scope.records().is_ok_and(|records| {
+                    !records
+                        .iter()
+                        .any(|record| record.roots().any(|root| root == folder))
+                });
+                // `remove_dir` nimmt nur einen leeren Ordner zurück.
+                Ok(if unregistered && std::fs::remove_dir(&folder).is_ok() {
+                    refused(ProjectCreateRefusal::Unavailable)
+                } else {
+                    ProjectCreateResult::Unknown
+                })
+            }
+        }
+    }
+
+    fn create_isolated(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+        params: &wire::ProjectCreateParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
+        use ProjectMemoryOutcome::{ConfirmFirst, Done};
+
+        let requests = scope.lock();
+        if requests.get(&params.request_id).is_some() {
+            return Ok(Done(refused(ProjectCreateRefusal::RequestMismatch)));
+        }
+        let Some(folder) = self.new_project_folder(&params.name) else {
+            return Ok(Done(refused(ProjectCreateRefusal::Unavailable)));
+        };
+        let earlier = created_by(records, &params.request_id);
+        let finished = earlier.is_some_and(|record| record.pending.is_none());
+        let widens = params.read_general || params.read_projects || params.released;
+        if widens && !confirmed && !finished {
+            return Ok(ConfirmFirst);
+        }
+        // Eine Wiederholung prüft den Ordner nicht noch einmal.
+        let inventory = if earlier.is_some() {
+            SessionInventory::incomplete()
+        } else {
+            self.session_inventory(scope, records)
+        };
+        let mut made = false;
+        if earlier.is_none() {
+            match std::fs::symlink_metadata(&folder) {
+                Ok(found) if found.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    admitted()?;
+                    if std::fs::create_dir(&folder).is_err() {
+                        return Ok(Done(refused(ProjectCreateRefusal::Unavailable)));
+                    }
+                    made = true;
+                }
+                _ => return Ok(Done(refused(ProjectCreateRefusal::Unavailable))),
+            }
+        }
+        // Nur der eigene, noch leere Ordner verschwindet wieder.
+        let drop_folder = || {
+            if made {
+                let _ = std::fs::remove_dir(&folder);
+            }
+        };
+        if !finished && let Err(error) = admitted() {
+            return if made {
+                Ok(Done(ProjectCreateResult::Unknown))
+            } else {
+                Err(error)
+            };
+        }
+        let request = CreateIsolated {
+            folder: folder.clone(),
+            name: params.name.clone(),
+            request_id: params.request_id.clone(),
+            principal: scope.principal.clone(),
+            read_general: params.read_general,
+            include_unknown_origin: false,
+            read_projects: params.read_projects,
+            released: params.released,
+            part_base: scope.part_base.clone(),
+        };
+        let record = match begin_create(&scope.home, &request, &inventory) {
+            Ok(record) => record,
+            Err(error) => {
+                let written = !is_definite(&error)
+                    && !scope
+                        .records()
+                        .is_ok_and(|records| created_by(&records, &params.request_id).is_none());
+                if written {
+                    return Ok(Done(ProjectCreateResult::Unknown));
+                }
+                let refusal = self.create_refusal(&error);
+                drop_folder();
+                return Ok(Done(refusal));
+            }
+        };
+        let operation = match &record.pending {
+            None => return Ok(Done(self.created_or_known(scope, record, params))),
+            Some(PendingOperation::Create { operation, .. }) => operation.clone(),
+            Some(PendingOperation::Relink { .. }) => {
+                return Ok(Done(self.known_refusal(&record)));
+            }
+        };
+        Ok(Done(
+            match Self::activate(scope, &record, &operation, admitted) {
+                Ok(record) => self.created_or_known(scope, record, params),
+                Err(undo)
+                    if undo
+                        && admitted().is_ok()
+                        && abort_create(&scope.home, &record.id, &operation).is_ok() =>
+                {
+                    drop_folder();
+                    refused(ProjectCreateRefusal::Unavailable)
+                }
+                Err(_) => ProjectCreateResult::Unknown,
+            },
+        ))
+    }
+
+    /// Die Schritte nach dem Eintrag in die Registry. `Err(true)`: die Anlage darf
+    /// zurückgenommen werden, `Err(false)`: die Zulassung ist entfallen.
+    fn activate(
+        scope: &ProjectScope,
+        record: &ProjectRecord,
+        operation: &OperationId,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectRecord, bool> {
+        let go = || admitted().map_err(|_| false);
+        let part = harw_memory::PartId::parse(record.part_id(&scope.principal).as_str())
+            .map_err(|_| true)?;
+        let project = harw_memory::ProjectId::parse(record.id.as_str()).map_err(|_| true)?;
+        go()?;
+        prepare_create(&scope.home, &record.id, operation).map_err(|_| true)?;
+        go()?;
+        scope
+            .part_store()
+            .create(&part, &project)
+            .map_err(|_| true)?;
+        go()?;
+        activate_create(&scope.home, &record.id, operation).map_err(|_| true)
+    }
+
+    /// Eine Wiederholung meldet das Projekt nur dann als angelegt, wenn es noch so ist.
+    fn created_or_known(
+        &self,
+        scope: &ProjectScope,
+        record: ProjectRecord,
+        params: &wire::ProjectCreateParams,
+    ) -> ProjectCreateResult {
+        let known = self.known_refusal(&record);
+        let view = Self::record_view(scope, record);
+        let wanted = ProjectMemorySettings {
+            read_general: params.read_general,
+            include_unknown_origin: false,
+            read_projects: params.read_projects,
+            released: params.released,
+        };
+        if view.settings == Some(wanted) {
+            created(view)
+        } else {
+            known
+        }
+    }
+
+    fn known_refusal(&self, record: &ProjectRecord) -> ProjectCreateResult {
+        let key = record.project_key();
+        ProjectCreateResult::Refused {
+            reason: ProjectCreateRefusal::KnownProject,
+            existing: self
+                .within_share_roots(&record.canonical_root)
+                .then(|| ProjectMemoryName {
+                    label: wire_label(&record.name, &key),
+                    project_key: key,
+                }),
+        }
+    }
+
+    fn create_refusal(&self, error: &ProjectMemoryError) -> ProjectCreateResult {
+        match error {
+            ProjectMemoryError::IsolationRefused(IsolationRefusal::Known {
+                relation, root, ..
+            }) => ProjectCreateResult::Refused {
+                reason: match relation {
+                    KnownRelation::Folder => ProjectCreateRefusal::KnownProject,
+                    KnownRelation::Repository => ProjectCreateRefusal::KnownRepository,
+                    KnownRelation::Below => ProjectCreateRefusal::KnownSubfolder,
+                    KnownRelation::Above => ProjectCreateRefusal::KnownParent,
+                },
+                existing: self.shown_folder(root),
+            },
+            ProjectMemoryError::IsolationRefused(IsolationRefusal::SearchLimit { .. }) => {
+                refused(ProjectCreateRefusal::ScanLimit)
+            }
+            ProjectMemoryError::LimitReached { .. } => refused(ProjectCreateRefusal::ProjectLimit),
+            ProjectMemoryError::RequestConflict => refused(ProjectCreateRefusal::RequestMismatch),
+            _ => refused(ProjectCreateRefusal::Unavailable),
+        }
+    }
+
+    /// Alle Session-Speicher des Homes; `None`, wenn einer nicht bestimmbar ist.
+    fn session_roots(&self, scope: &ProjectScope) -> Option<Vec<PathBuf>> {
+        let mut roots = vec![self.sessions_root.clone()];
+        roots.extend(scope.other_session_roots.iter().cloned());
+        for profile in scope.profile_dirs()? {
+            // Nicht mit Vorgaben weiterrechnen: ein unlesbares Profil kann Sessions haben.
+            let config =
+                harw_config::discover_config(&[scope.home.clone(), profile.clone()]).ok()?;
+            let configured = config.harness.session.store_dir.trim();
+            roots.push(if configured.is_empty() {
+                profile.join("sessions")
+            } else {
+                profile.join(configured)
+            });
+        }
+        let mut seen = HashSet::new();
+        roots.retain(|root| {
+            seen.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        });
+        Some(roots)
+    }
+
+    /// Wo jede Session dieses Homes lief. Ist eine nicht lesbar, wird nichts isoliert.
+    fn session_inventory(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+    ) -> SessionInventory {
+        self.session_locations(scope, records)
+            .map_or_else(SessionInventory::incomplete, SessionInventory::complete)
+    }
+
+    fn session_locations(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+    ) -> Option<Vec<SessionLocation>> {
+        let parts = scope.parts(records, None)?;
+        let folder = |path: Option<PathBuf>| path.filter(|path| !path.as_os_str().is_empty());
+        let mut locations = Vec::new();
+        for root in self.session_roots(scope)? {
+            let mut sessions = ordinary_sessions(&root)?;
+            for part in &parts {
+                sessions.extend(list_sessions(&root, Some(part)).ok()?);
+            }
+            for id in sessions {
+                let saved = match meta::load(&root, &id).ok()? {
+                    Some(saved) => saved,
+                    None => meta::peek(&root, &id).ok()?,
+                };
+                locations.push(SessionLocation {
+                    cwd: folder(saved.cwd),
+                    project_root: folder(saved.project_root),
+                    project_key: saved.project_key.filter(|key| !key.is_empty()),
+                });
+            }
+        }
+        Some(locations)
+    }
+
+    /// Welche Sessions welchem Ordnerwechsel folgen; `None`, wenn eine nicht lesbar ist.
+    /// Erst nach dem Beginn des Wechsels aufrufen: vorher könnten noch neue entstehen.
+    fn session_moves(&self, scope: &ProjectScope, work: &RelinkWork) -> Option<Vec<SessionMove>> {
+        let records = scope.records().ok()?;
+        let record = records.iter().find(|record| record.id == work.project)?;
+        let main = work
+            .roots
+            .iter()
+            .position(|root| root.new_root == record.canonical_root);
+        let parts = scope.parts(&records, Some(&work.project))?;
+        let mut moves = Vec::new();
+        for sessions_root in self.session_roots(scope)? {
+            for part in &parts {
+                let mut groups: BTreeMap<usize, Vec<SessionId>> = BTreeMap::new();
+                for id in list_sessions(&sessions_root, Some(part)).ok()? {
+                    let stored = meta::load(&sessions_root, &id).ok()?;
+                    let root = match stored.and_then(|saved| saved.project_root) {
+                        Some(folder) => work
+                            .roots
+                            .iter()
+                            .position(|root| root.old_root == folder || root.new_root == folder)
+                            .or_else(|| main.filter(|_| !record.roots().any(|own| own == folder))),
+                        None => main,
+                    };
+                    if let Some(root) = root {
+                        groups.entry(root).or_default().push(id);
+                    }
+                }
+                moves.extend(groups.into_iter().map(|(root, sessions)| SessionMove {
+                    sessions_root: sessions_root.clone(),
+                    part: part.clone(),
+                    root,
+                    sessions,
+                }));
+            }
+        }
+        Some(moves)
+    }
+
+    /// Führt einen begonnenen Ordnerwechsel zu Ende. Jeder Schritt ist wiederholbar.
+    fn finish_move(
+        &self,
+        scope: &ProjectScope,
+        steps: &mut Steps<'_>,
+        work: &RelinkWork,
+    ) -> Result<ProjectRecord, Stop> {
+        let home = &scope.home;
+        if !work.sessions_done {
+            // Ein am selben Ort ersetzter Ordner ändert keinen gespeicherten Pfad.
+            if !work.roots.is_empty() {
+                for step in self.session_moves(scope, work).ok_or(Stop::Uncertain)? {
+                    let root = work.roots.get(step.root).ok_or(Stop::Uncertain)?;
+                    let target = meta::ProjectRelink {
+                        old_root: &root.old_root,
+                        new_root: &root.new_root,
+                        new_key: &root.new_key,
+                    };
+                    steps.run(|| {
+                        meta::relink_sessions(
+                            &step.sessions_root,
+                            &step.part,
+                            &step.sessions,
+                            &target,
+                        )
+                    })?;
+                }
+            }
+            steps.run(|| confirm_relink_sessions(home, &work.project, &work.operation))?;
+        }
+        steps.run(|| finish_relink(home, &work.project, &work.operation))
+    }
+
+    /// Führt ein beschlossenes Löschen zu Ende. Jeder Schritt ist wiederholbar.
+    fn finish_part_delete(
+        scope: &ProjectScope,
+        steps: &mut Steps<'_>,
+        id: &ProjectId,
+        part: &harw_memory::PartId,
+        operation: &OperationId,
+    ) -> Result<ProjectRecord, Stop> {
+        let (home, principal) = (&scope.home, &scope.principal);
+        let store = scope.part_store();
+        let project = harw_memory::ProjectId::parse(id.as_str()).map_err(|_| Stop::Uncertain)?;
+        steps.run(|| store.begin_delete(part, &project))?;
+        steps.run(|| store.finish_delete(part))?;
+        steps.run(|| confirm_part_teardown(home, id, principal, operation))?;
+        steps.run(|| finish_delete(home, id, principal, operation, &scope.part_base))
+    }
+
+    /// Legt `part.v1` an, falls die UIA ihren Teil nie benutzt hat: ohne ihn bliebe das
+    /// Löschen offen. Einen gelöschten Teil nimmt der Aufruf nicht wieder in Betrieb.
+    fn ensure_part(
+        scope: &ProjectScope,
+        steps: &mut Steps<'_>,
+        id: &ProjectId,
+        part: &harw_memory::PartId,
+    ) -> Result<(), Stop> {
+        let store = scope.part_store();
+        let project = harw_memory::ProjectId::parse(id.as_str()).map_err(|_| Stop::Unavailable)?;
+        match store.load(part) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => steps.run(|| store.create(part, &project)).map(|_| ()),
+            Err(_) => Err(Stop::Unavailable),
+        }
+    }
+
+    /// Setzt beim Start unterbrochene Ordnerwechsel und eigene Löschungen fort. Eine
+    /// offene Anlage bleibt gesperrt, bis ihre Anfrage wiederholt wird.
+    pub(crate) fn resume_project_memory(&self) {
+        let Some(scope) = &self.memory else {
+            return;
+        };
+        let _changes = scope.lock();
+        let Ok(pending) = pending_operations(&scope.home) else {
+            tracing::warn!("profile index: interrupted project changes are not readable");
+            return;
+        };
+        let records = scope.records().unwrap_or_default();
+        let admitted = || -> Result<(), HostError> { Ok(()) };
+        for work in pending {
+            let mut steps = Steps::new(&admitted);
+            let resumed = match work {
+                PendingWork::Relink(work) if !has_hosted_part(&records, &work.project) => {
+                    self.finish_move(scope, &mut steps, &work)
+                }
+                PendingWork::Delete {
+                    project,
+                    principal,
+                    delete,
+                } if principal == scope.principal && !delete.include_chats => {
+                    let part = harw_home::PartId::derive(&project, &principal);
+                    harw_memory::PartId::parse(part.as_str())
+                        .map_err(|_| Stop::Unavailable)
+                        .and_then(|part| {
+                            Self::ensure_part(scope, &mut steps, &project, &part)?;
+                            Self::finish_part_delete(
+                                scope,
+                                &mut steps,
+                                &project,
+                                &part,
+                                &delete.operation,
+                            )
+                        })
+                }
+                _ => continue,
+            };
+            if resumed.is_err() {
+                tracing::warn!("profile index: an interrupted project change is still open");
+            }
+        }
+    }
+}
+
+/// Warum eine Änderung nicht zu Ende ging.
+enum Stop {
+    /// Nicht mehr zugelassen, bevor etwas geschrieben wurde.
+    Refused(HostError),
+    /// Nichts geändert: das Projekt hat inzwischen diese Revision.
+    Conflict(u64),
+    /// Nichts geändert.
+    Unavailable,
+    /// Ein Schritt kann gewirkt haben.
+    Uncertain,
+}
+
+/// Fehler eines einzelnen Schritts.
+enum StepError {
+    Memory(ProjectMemoryError),
+    Other,
+}
+
+impl From<ProjectMemoryError> for StepError {
+    fn from(error: ProjectMemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+impl From<ProjectPartError> for StepError {
+    fn from(_: ProjectPartError) -> Self {
+        Self::Other
+    }
+}
+
+impl From<SessionStoreError> for StepError {
+    fn from(_: SessionStoreError) -> Self {
+        Self::Other
+    }
+}
+
+/// Die dauerhaften Schritte einer Änderung. Jeder wird direkt vorher zugelassen, und nach
+/// dem ersten heißt kein Fehler mehr "nichts geändert".
+struct Steps<'a> {
+    admitted: Admitted<'a>,
+    begun: bool,
+}
+
+impl<'a> Steps<'a> {
+    fn new(admitted: Admitted<'a>) -> Self {
+        Self {
+            admitted,
+            begun: false,
+        }
+    }
+
+    fn run<T, E: Into<StepError>>(
+        &mut self,
+        step: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, Stop> {
+        if let Err(error) = (self.admitted)() {
+            return Err(if self.begun {
+                Stop::Uncertain
+            } else {
+                Stop::Refused(error)
+            });
+        }
+        match step().map_err(Into::into) {
+            Ok(value) => {
+                self.begun = true;
+                Ok(value)
+            }
+            Err(StepError::Memory(error)) if !self.begun && is_definite(&error) => {
+                Err(match error {
+                    ProjectMemoryError::RevisionConflict { actual, .. } => Stop::Conflict(actual),
+                    _ => Stop::Unavailable,
+                })
+            }
+            Err(_) => Err(Stop::Uncertain),
+        }
+    }
+}
+
+/// Bei einem Dateisystemfehler ist offen, ob der Schritt schon gespeichert war.
+fn is_definite(error: &ProjectMemoryError) -> bool {
+    !matches!(error, ProjectMemoryError::Home(_))
+}
+
+/// Was eine Änderung geworden ist, als Antwort. Fehlertexte bleiben hier.
+fn change_outcome(
+    result: Result<ProjectMemoryView, Stop>,
+) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+    Ok(ProjectMemoryOutcome::Done(match result {
+        Ok(memory) => ProjectMemoryChange::Applied {
+            memory: Box::new(memory),
+        },
+        Err(Stop::Refused(error)) => return Err(error),
+        Err(Stop::Conflict(revision)) => ProjectMemoryChange::Conflict { revision },
+        Err(Stop::Unavailable) => ProjectMemoryChange::Unavailable,
+        Err(Stop::Uncertain) => ProjectMemoryChange::Unknown,
+    }))
+}
+
+impl ProjectMemoryAuthority for FsProfileIndex {
+    fn create(
+        &self,
+        params: &wire::ProjectCreateParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
+        let scope = self.scope()?;
+        let records = scope.records();
+        let (None, Ok(records)) = (&params.instance_id, records) else {
+            return Ok(ProjectMemoryOutcome::Done(refused(
+                ProjectCreateRefusal::Unavailable,
+            )));
+        };
+        match params.memory {
+            wire::ProjectMemoryChoice::Normal => self
+                .create_ordinary(scope, &records, params, admitted)
+                .map(ProjectMemoryOutcome::Done),
+            wire::ProjectMemoryChoice::Isolated => {
+                self.create_isolated(scope, &records, params, confirmed, admitted)
+            }
+        }
+    }
+
+    fn view(&self, target: &wire::ProjectMemoryTarget) -> Result<ProjectMemoryView, HostError> {
+        let (scope, known) = self.read_target(target)?;
+        Ok(Self::view_of(scope, &known))
+    }
+
+    fn sources(
+        &self,
+        target: &wire::ProjectMemoryTarget,
+    ) -> Result<wire::ProjectMemorySourcesResult, HostError> {
+        let (scope, known) = self.read_target(target)?;
+        let released =
+            released_sources(&scope.home, &scope.principal).map_err(|_| registry_unreadable())?;
+        let own = known.record.as_ref().map(|record| &record.id);
+        Ok(wire::ProjectMemorySourcesResult {
+            sources: released
+                .into_iter()
+                .filter(|source| own != Some(&source.id))
+                .filter_map(|source| {
+                    let id = wire_project(&source.id)?;
+                    Some(wire::ProjectMemorySource {
+                        label: wire_label(&source.name, id.as_str()),
+                        release_epoch: wire_epoch(source.epoch)?,
+                        project_id: id,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    fn update(
+        &self,
+        params: &wire::ProjectMemoryUpdateParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+        let scope = self.scope()?;
+        let _changes = scope.lock();
+        let Some((known, released)) = self.change_target(scope, &params.target)?.and_then(|known| {
+            let released = released_sources(&scope.home, &scope.principal).ok()?;
+            Some((known, released))
+        }) else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        if let Some(stop) = stale_target(&known, params.project_id.as_ref(), params.expected_revision)
+        {
+            return change_outcome(Err(stop));
+        }
+
+        let switches = PolicyChange {
+            read_general: params.read_general,
+            include_unknown_origin: params.include_unknown_origin,
+            read_projects: params.read_projects,
+            released: params.released,
+        };
+        let isolated = known.record.as_ref().is_some_and(ProjectRecord::is_isolated);
+        if !isolated && switches != PolicyChange::default() {
+            return Err(HostError::Protocol(
+                "an ordinary project has no memory switches".into(),
+            ));
+        }
+        let usable = match &known.record {
+            Some(record) => match scope.state_of(record) {
+                ProjectMemoryState::Isolated => isolated,
+                ProjectMemoryState::Ordinary => !isolated,
+                _ => false,
+            },
+            None => true,
+        };
+        if known.locked || !usable {
+            return change_outcome(Err(Stop::Unavailable));
+        }
+        let policy = known.record.as_ref().map_or_else(
+            || harw_home::UiaPolicy::new(scope.principal.clone()),
+            |record| record.effective_policy(&scope.principal),
+        );
+        if params.include_unknown_origin == Some(true)
+            && !params.read_general.unwrap_or(policy.read_general)
+        {
+            return Err(HostError::Protocol(
+                "entries of unknown origin need general memory".into(),
+            ));
+        }
+
+        // Nur echte Änderungen, getrennt nach enger und weiter.
+        let toward = |value: bool| PolicyChange {
+            read_general: switches
+                .read_general
+                .filter(|new| *new == value && *new != policy.read_general),
+            include_unknown_origin: switches
+                .include_unknown_origin
+                .filter(|new| *new == value && *new != policy.include_unknown_origin),
+            read_projects: switches
+                .read_projects
+                .filter(|new| *new == value && *new != policy.read_projects),
+            released: switches
+                .released
+                .filter(|new| *new == value && *new != policy.released),
+        };
+        let (narrower, wider) = (toward(false), toward(true));
+        let wanted = params.sources.as_deref();
+        let removed: Vec<&ProjectId> = policy
+            .selected
+            .iter()
+            .map(|pin| &pin.project)
+            .filter(|project| {
+                wanted.is_some_and(|wanted| {
+                    !wanted
+                        .iter()
+                        .any(|source| source.project_id.as_str() == project.as_str())
+                })
+            })
+            .collect();
+        let mut added: Vec<(ProjectId, u64)> = Vec::new();
+        for source in wanted.unwrap_or_default() {
+            let epoch = stored_epoch(source.release_epoch);
+            let same = |project: &ProjectId| project.as_str() == source.project_id.as_str();
+            if policy
+                .selected
+                .iter()
+                .any(|pin| same(&pin.project) && pin.epoch == epoch)
+            {
+                continue;
+            }
+            // Genau die Freigabe, die der Besitzer gesehen hat, keine neuere.
+            let Some(known) = released
+                .iter()
+                .find(|known| same(&known.id) && known.epoch == epoch)
+            else {
+                return change_outcome(Err(Stop::Unavailable));
+            };
+            added.push((known.id.clone(), epoch));
+        }
+        let none = PolicyChange::default();
+        if narrower == none && wider == none && removed.is_empty() && added.is_empty() {
+            return Err(HostError::Protocol("nothing to change".into()));
+        }
+        if (wider.widens(&policy) || !added.is_empty()) && !confirmed {
+            return Ok(ProjectMemoryOutcome::ConfirmFirst);
+        }
+
+        let mut steps = Steps::new(admitted);
+        change_outcome((|| {
+            let (home, principal) = (&scope.home, &scope.principal);
+            let mut record = match &known.record {
+                Some(record) => record.clone(),
+                None => {
+                    let label = wire_label(&known.label, &known.key);
+                    steps.run(|| register_ordinary(home, &known.root, &label))?
+                }
+            };
+            let id = record.id.clone();
+            // Erst enger, dann weiter: dazwischen gilt nie mehr als vorher oder nachher.
+            if narrower != none {
+                record = steps
+                    .run(|| update_policy(home, &id, principal, record.revision, narrower))?;
+            }
+            for source in removed {
+                record = steps
+                    .run(|| deselect_source(home, &id, principal, record.revision, source))?;
+            }
+            if wider != none {
+                record =
+                    steps.run(|| update_policy(home, &id, principal, record.revision, wider))?;
+            }
+            for (source, epoch) in &added {
+                record =
+                    steps.run(|| select_source(home, &id, principal, record.revision, source))?;
+                let pinned = record
+                    .effective_policy(principal)
+                    .selected
+                    .iter()
+                    .any(|pin| pin.project == *source && pin.epoch == *epoch);
+                if !pinned {
+                    // Seit der Bestätigung gibt es eine andere Freigabe.
+                    steps
+                        .run(|| deselect_source(home, &id, principal, record.revision, source))?;
+                    return Err(Stop::Uncertain);
+                }
+            }
+            Ok(Self::view_of(
+                scope,
+                &KnownProject {
+                    record: Some(record),
+                    ..known
+                },
+            ))
+        })())
+    }
+
+    fn relink(
+        &self,
+        params: &wire::ProjectMemoryRelinkParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+        let scope = self.scope()?;
+        let _changes = scope.lock();
+        let Ok(records) = scope.records() else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        let found = self
+            .locked_folders(scope, &records)
+            .into_iter()
+            .find(|folder| {
+                folder.key == params.project_key
+                    && folder.project.as_str() == params.project_id.as_str()
+            })
+            .and_then(|folder| {
+                let record = records.iter().find(|record| record.id == folder.project)?;
+                Some((folder, record))
+            });
+        let Some((folder, record)) = found else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        if record.revision != params.expected_revision {
+            return change_outcome(Err(Stop::Conflict(record.revision)));
+        }
+        let moved = params.decision == ProjectFolderDecision::Moved;
+        // Teile einer gehosteten UIA kann dieser Host nicht vollständig nachziehen.
+        if moved == folder.nested || (moved && has_hosted_part(&records, &record.id)) {
+            return change_outcome(Err(Stop::Unavailable));
+        }
+        if !confirmed {
+            return Ok(ProjectMemoryOutcome::ConfirmFirst);
+        }
+
+        let mut steps = Steps::new(admitted);
+        let choice = match params.decision {
+            ProjectFolderDecision::PartOf => NestedChoice::Belongs,
+            ProjectFolderDecision::Separate => NestedChoice::Ordinary,
+            ProjectFolderDecision::Moved => {
+                return change_outcome(
+                    self.move_project(scope, &records, record, &folder.root, &mut steps)
+                        .map(|record| Self::record_view(scope, record)),
+                );
+            }
+        };
+        change_outcome(
+            steps
+                .run(|| {
+                    resolve_nested(
+                        &scope.home,
+                        &record.id,
+                        params.expected_revision,
+                        &folder.root,
+                        choice,
+                    )
+                })
+                .map(|record| {
+                    // Der Ordner behält in der Antwort den Schlüssel der Anfrage.
+                    Self::view_of(
+                        scope,
+                        &KnownProject {
+                            key: params.project_key.clone(),
+                            label: record.name.clone(),
+                            root: folder.root.clone(),
+                            record: Some(record),
+                            locked: false,
+                        },
+                    )
+                }),
+        )
+    }
+
+    fn delete(
+        &self,
+        params: &wire::ProjectMemoryDeleteParams,
+        confirmed: bool,
+        admitted: Admitted<'_>,
+    ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+        let scope = self.scope()?;
+        let _changes = scope.lock();
+        let Some(known) = self.change_target(scope, &params.target)? else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        if let Some(stop) = stale_target(&known, Some(&params.project_id), params.expected_revision)
+        {
+            return change_outcome(Err(stop));
+        }
+        let Some(record) = known
+            .record
+            .filter(|record| record.is_isolated() && !known.locked)
+        else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        let part = record.part_id(&scope.principal);
+        let active =
+            record.effective_policy(&scope.principal).part_state == PartState::Active;
+        // Chats bleiben: für sie gibt es noch keinen sicheren Löschweg.
+        if params.delete_chats
+            || part.as_str() != params.part_id.as_str()
+            || params.name != record.name
+            || record.pending.is_some()
+            || !active
+        {
+            return change_outcome(Err(Stop::Unavailable));
+        }
+        let Ok(part) = harw_memory::PartId::parse(part.as_str()) else {
+            return change_outcome(Err(Stop::Unavailable));
+        };
+        if !confirmed {
+            return Ok(ProjectMemoryOutcome::ConfirmFirst);
+        }
+
+        let mut steps = Steps::new(admitted);
+        change_outcome((|| {
+            Self::ensure_part(scope, &mut steps, &record.id, &part)?;
+            let operation = steps.run(|| {
+                begin_delete(
+                    &scope.home,
+                    &record.id,
+                    &scope.principal,
+                    params.expected_revision,
+                    &params.name,
+                    false,
+                )
+            })?;
+            let deleted =
+                Self::finish_part_delete(scope, &mut steps, &record.id, &part, &operation)?;
+            Ok(Self::record_view(scope, deleted))
+        })())
+    }
+}
+
+impl FsProfileIndex {
+    /// # Errors
+    /// `NotFound` für einen unbekannten Schlüssel; gehostete UIAs verwaltet dieser Index
+    /// nicht.
+    fn read_target(
+        &self,
+        target: &wire::ProjectMemoryTarget,
+    ) -> Result<(&ProjectScope, KnownProject), HostError> {
+        let scope = self.scope()?;
+        if target.instance_id.is_some() {
+            return Err(HostError::Denied(
+                "project memory of a hosted assistant is not available here".into(),
+            ));
+        }
+        let records = scope.records().map_err(|_| registry_unreadable())?;
+        let known = self
+            .known_project(scope, &records, &target.project_key)?
+            .ok_or(HostError::NotFound)?;
+        Ok((scope, known))
+    }
+
+    /// Wie [`Self::read_target`]; `None` steht für jeden Grund, nichts zu ändern.
+    fn change_target(
+        &self,
+        scope: &ProjectScope,
+        target: &wire::ProjectMemoryTarget,
+    ) -> Result<Option<KnownProject>, HostError> {
+        match (&target.instance_id, scope.records()) {
+            (None, Ok(records)) => self.known_project(scope, &records, &target.project_key),
+            _ => Ok(None),
+        }
+    }
+
+    fn move_project(
+        &self,
+        scope: &ProjectScope,
+        records: &[ProjectRecord],
+        record: &ProjectRecord,
+        folder: &Path,
+        steps: &mut Steps<'_>,
+    ) -> Result<ProjectRecord, Stop> {
+        let open = pending_relink(&scope.home, &record.id).map_err(|_| Stop::Unavailable)?;
+        let work = match open.filter(|_| record.canonical_root == folder) {
+            Some(work) => work,
+            None => {
+                let inventory = self.session_inventory(scope, records);
+                steps.run(|| {
+                    begin_relink(&scope.home, &record.id, record.revision, folder, &inventory)
+                })?
+            }
+        };
+        self.finish_move(scope, steps, &work)
+    }
+}
+
+/// Prüft Projekt und Revision einer Änderung gegen den aktuellen Stand.
+fn stale_target(
+    known: &KnownProject,
+    project: Option<&wire::ProjectId>,
+    expected_revision: u64,
+) -> Option<Stop> {
+    match (&known.record, project) {
+        (Some(record), Some(project)) if record.id.as_str() != project.as_str() => {
+            Some(Stop::Unavailable)
+        }
+        (Some(record), _) => {
+            (record.revision != expected_revision).then_some(Stop::Conflict(record.revision))
+        }
+        (None, _) => (expected_revision != 0).then_some(Stop::Unavailable),
+    }
+}
+
+fn has_hosted_part(records: &[ProjectRecord], project: &ProjectId) -> bool {
+    records
+        .iter()
+        .filter(|record| record.id == *project)
+        .flat_map(|record| &record.policies)
+        .any(|policy| matches!(policy.principal, UiaPrincipal::Hosted { .. }))
+}
+
+fn created_by<'a>(records: &'a [ProjectRecord], request: &str) -> Option<&'a ProjectRecord> {
+    records
+        .iter()
+        .find(|record| record.created_by_request.as_deref() == Some(request))
+}
+
+fn created(memory: ProjectMemoryView) -> ProjectCreateResult {
+    ProjectCreateResult::Created {
+        memory: Box::new(memory),
+        session_id: None,
+    }
+}
+
+fn refused(reason: ProjectCreateRefusal) -> ProjectCreateResult {
+    ProjectCreateResult::Refused {
+        reason,
+        existing: None,
+    }
+}
+
+fn denied() -> HostError {
+    HostError::Denied(DENIED_PROJECT_MEMORY.into())
+}
+
+fn registry_unreadable() -> HostError {
+    HostError::Storage("project registry unreadable".to_owned())
+}
+
+fn wire_project(id: &ProjectId) -> Option<wire::ProjectId> {
+    wire::ProjectId::parse(id.as_str()).ok()
+}
+
+/// Freigaben zählen in der Registry ab null, auf der Leitung ab eins.
+fn wire_epoch(stored: u64) -> Option<NonZeroU64> {
+    stored.checked_add(1).and_then(NonZeroU64::new)
+}
+
+fn stored_epoch(wire: NonZeroU64) -> u64 {
+    wire.get() - 1
+}
+
+/// `label`, wenn die Leitung ihn annimmt, sonst `fallback`.
+fn wire_label(label: &str, fallback: &str) -> String {
+    let valid = (1..=256).contains(&label.len()) && !label.chars().any(char::is_control);
+    if valid { label } else { fallback }.to_owned()
+}
+
+/// Ordnername für ein neues Projekt: `a-z0-9`, alles andere wird zu einem `-`.
+fn folder_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_SLUG);
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        let digest = harw_types::ContentDigest::of(name.as_bytes());
+        let hex: String = digest
+            .as_bytes()
+            .iter()
+            .take(4)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        return format!("project-{hex}");
+    }
+    slug.to_owned()
+}
+
+/// Ob `folder` die Marke eines isolierten Projekts trägt oder das nicht auszuschließen ist.
+fn may_be_marked(folder: &Path) -> bool {
+    let marker = folder
+        .join(harw_home::project_dir_name())
+        .join("state")
+        .join("project-id");
+    !std::fs::symlink_metadata(marker)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Echte Ordner direkt in `parent`, begrenzt.
+fn subfolders(parent: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .take(MAX_FOLDER_ENTRIES)
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+}
+
+fn folder_time(folder: &Path) -> Timestamp {
+    std::fs::metadata(folder)
+        .and_then(|found| found.modified())
+        .ok()
+        .and_then(|modified| Timestamp::try_from(modified).ok())
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// Gewöhnliche Sessions in `root`, auch solche, die bisher nur einen Sidecar haben.
+fn ordinary_sessions(root: &Path) -> Option<HashSet<SessionId>> {
+    let mut sessions: HashSet<SessionId> = list_sessions(root, None).ok()?.into_iter().collect();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(sessions),
+        Err(_) => return None,
+    };
+    for entry in entries {
+        if let Some(id) = entry
+            .ok()?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(META_SUFFIX))
+        {
+            sessions.insert(SessionId::from_str(id));
+        }
+    }
+    Some(sessions)
+}
+
+/// Ein Projekt der Liste, bevor gefiltert und geblättert wird.
+struct ProjectGroup {
+    label: String,
+    root: Option<PathBuf>,
+    count: u32,
+    last: Timestamp,
+    newest_root_at: Option<Timestamp>,
+    memory: Option<ProjectMemoryBadge>,
+}
+
+/// Filtert, sortiert und blättert die gesammelten Projekte.
+fn project_page(
+    groups: BTreeMap<String, ProjectGroup>,
+    params: &ProjectsParams,
+) -> Result<ProjectPage, HostError> {
+    let mut label_counts: HashMap<&str, usize> = HashMap::new();
+    for group in groups.values() {
+        *label_counts.entry(group.label.as_str()).or_default() += 1;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut summaries: Vec<ProjectSummary> = groups
+        .iter()
+        .map(|(key, group)| {
+            let collides = label_counts.get(group.label.as_str()).copied().unwrap_or(0) > 1;
+            ProjectSummary {
+                project_key: key.clone(),
+                label: group.label.clone(),
+                path_hint: if collides {
+                    group
+                        .root
+                        .as_deref()
+                        .and_then(|root| path_hint(root, home.as_deref()))
+                } else {
+                    None
+                },
+                session_count: group.count,
+                last_activity: group.last,
+                active_count: 0,
+                memory: group.memory.clone(),
+            }
+        })
+        .collect();
+
+    let query = params.query.as_deref().map(str::trim).unwrap_or_default();
+    if !query.is_empty() {
+        let needle = query.to_lowercase();
+        summaries.retain(|summary| {
+            summary.label.to_lowercase().contains(&needle)
+                || summary
+                    .path_hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.to_lowercase().contains(&needle))
+        });
+    }
+    summaries.sort_by(|a, b| {
+        b.last_activity
+            .as_millisecond()
+            .cmp(&a.last_activity.as_millisecond())
+            .then_with(|| a.project_key.cmp(&b.project_key))
+    });
+    if let Some(cursor) = params.cursor.as_deref() {
+        let (at, key) =
+            decode_cursor(cursor).ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
+        let cur_ms = at.as_millisecond();
+        summaries.retain(|summary| {
+            let ms = summary.last_activity.as_millisecond();
+            ms < cur_ms || (ms == cur_ms && summary.project_key > key)
+        });
+    }
+    let limit = clamp_limit(params.limit);
+    let has_more = summaries.len() > limit;
+    summaries.truncate(limit);
+    let next_cursor = if has_more {
+        summaries
+            .last()
+            .map(|last| encode_cursor(last.last_activity, &last.project_key))
+    } else {
+        None
+    };
+    Ok(ProjectPage {
+        projects: summaries,
+        next_cursor,
+    })
+}
+
+/// Bedingungen einer Session-Seite außer der Auswahl nach Zweck.
+struct PageFilter<'a> {
+    params: &'a PageParams,
+    cursor: Option<(Timestamp, String)>,
+    needle: String,
+}
+
+impl<'a> PageFilter<'a> {
+    fn new(params: &'a PageParams) -> Result<Self, HostError> {
+        let cursor = params
+            .cursor
+            .as_deref()
+            .map(|cursor| {
+                decode_cursor(cursor)
+                    .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))
+            })
+            .transpose()?;
+        let needle = params
+            .query
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        Ok(Self {
+            params,
+            cursor,
+            needle,
+        })
+    }
+
+    fn accepts(&self, row: &ProfileRow) -> bool {
+        if row.archived && !self.params.include_archived {
+            return false;
+        }
+        if let Some(wanted) = self.params.project_key.as_deref()
+            && row.project_key.as_deref().unwrap_or_default() != wanted
+        {
+            return false;
+        }
+        if let Some((at, key)) = &self.cursor {
+            let ms = row.updated_at.as_millisecond();
+            let cur_ms = at.as_millisecond();
+            if ms > cur_ms || (ms == cur_ms && row.session_id.as_str() >= key.as_str()) {
+                return false;
+            }
+        }
+        self.needle.is_empty()
+            || row.title.to_lowercase().contains(&self.needle)
+            || row
+                .first_message
+                .as_deref()
+                .is_some_and(|text| text.to_lowercase().contains(&self.needle))
+    }
+}
+
+/// `rows` enthält höchstens eine Zeile mehr als `limit`; sie belegt eine weitere Seite.
+fn cut_page(mut rows: Vec<ProfileRow>, limit: usize) -> ProfilePage {
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|last| encode_cursor(last.updated_at, last.session_id.as_str()))
+    } else {
+        None
+    };
+    ProfilePage { rows, next_cursor }
 }
 
 // Erst nach allen Filtern die gewünschte Seite auswählen. Die Session-ID

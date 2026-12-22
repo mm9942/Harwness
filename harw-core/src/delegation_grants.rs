@@ -12,7 +12,8 @@
 //!
 //! # Life of a grant
 //! 1. **Prepared:** a checked call waits under its giver and call id, together
-//!    with the user's answer. Its time does not run yet.
+//!    with the user's answer. Its time does not run yet. A call nobody
+//!    answers or activates is dropped after `PREPARED_FOR`.
 //! 2. **Active:** it admits starts while uses and time are left. Without uses
 //!    it stays in force for the workers it already started.
 //! 3. **Ended:** by time, by being taken back or because the receiver's run
@@ -64,11 +65,17 @@ const QUESTION_MAX_CHARS: usize = 4_000;
 const SHORT_LIST_MAX: usize = 8;
 /// Calls that may wait for an answer at once; the oldest is dropped beyond.
 const PREPARED_MAX: usize = 32;
+/// How long a call may wait for its answer and activation. Longer than the
+/// default approval time of the runtime (30 minutes), so that no answer in time
+/// is lost. A later answer grants nothing.
+const PREPARED_FOR: Duration = Duration::from_secs(35 * 60);
 /// Missing-right records of the whole tree.
 const REQUESTS_MAX: usize = 64;
 /// Missing-right records of one orchestrator.
 const REQUESTS_PER_SESSION_MAX: usize = 8;
-/// How long a missing right stays open, and a closed record readable.
+/// How long a missing right stays open, and a closed record readable. Once the
+/// orchestrator asked for the right, the time runs from that question and is
+/// not extended by asking or being refused again.
 const REQUEST_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Work that outlives the worker that starts it. A worker that got anything
@@ -736,6 +743,7 @@ pub(crate) struct PreparedGrant {
     pub(crate) checked: CheckedGrant,
     /// The user agreed to exactly this call.
     pub(crate) approved: bool,
+    since: Instant,
 }
 
 impl PreparedGrant {
@@ -827,7 +835,8 @@ impl Grant {
     }
 }
 
-/// A missing right with the time it was opened, repeated or closed.
+/// A missing right with the time it was opened, repeated, asked for or closed.
+/// Repeating counts only until it is asked for.
 #[derive(Debug, Clone)]
 struct RequestEntry {
     request: RightRequest,
@@ -865,6 +874,20 @@ impl BookState {
         }
         self.grants
             .retain(|grant| !grant.ended || grant.reserved > 0 || !grant.workers.is_empty());
+        // Before the requests: a forgotten call must not keep its request open.
+        self.prepared.retain(|call| {
+            let waits = now.saturating_duration_since(call.since) < PREPARED_FOR;
+            if !waits {
+                tracing::info!(
+                    target: "harw::audit",
+                    grant = %call.id,
+                    giver = %call.giver,
+                    receiver = %call.checked.receiver,
+                    "delegation_grant.timed_out"
+                );
+            }
+            waits
+        });
         let prepared = &self.prepared;
         for entry in &mut self.requests {
             let asked = prepared
@@ -996,6 +1019,7 @@ impl GrantBook {
             call,
             checked,
             approved: false,
+            since: now,
         });
     }
 
@@ -1308,8 +1332,9 @@ impl GrantBook {
 
     // ── Missing rights ──
 
-    /// Records a missing right of `session`. The same need again refreshes
-    /// the open record and keeps its id.
+    /// Records a missing right of `session`. The same need again keeps the open
+    /// record with its id and refreshes its time, unless it was already asked
+    /// for: repeated starts must not keep a question alive.
     ///
     /// # Returns
     /// The id, or `None` if the target is no possible name or every kept
@@ -1333,7 +1358,9 @@ impl GrantBook {
         }) {
             entry.request.call_id = call_id.cloned();
             entry.request.child = child.cloned();
-            entry.changed = now;
+            if !entry.request.asked {
+                entry.changed = now;
+            }
             return Some(entry.request.id.clone());
         }
         if !state.make_room(session) {
@@ -1373,7 +1400,12 @@ impl GrantBook {
             .collect()
     }
 
-    /// Notes that `session` asked its root about its own open request.
+    /// Notes that `session` asked its root about its own open request. The time
+    /// for the answer starts with the first question.
+    ///
+    /// # Returns
+    /// Whether the request is open and belongs to `session`, also if it was
+    /// already asked for.
     pub(crate) fn mark_asked(&self, session: &SessionId, id: &str, now: Instant) -> bool {
         let mut state = self.state_at(now);
         match state
@@ -1381,7 +1413,10 @@ impl GrantBook {
             .filter(|entry| &entry.request.session == session)
         {
             Some(entry) => {
-                entry.request.asked = true;
+                if !entry.request.asked {
+                    entry.request.asked = true;
+                    entry.changed = now;
+                }
                 true
             }
             None => false,
@@ -1930,6 +1965,102 @@ mod tests {
         nothing_new.closed = false;
         nothing_new.tools = set(&["fs.read"]);
         assert!(case.book.preview(&nothing_new, case.now).is_none());
+        Ok(())
+    }
+
+    // ── Missing rights ──
+
+    fn missing_executor() -> MissingRights {
+        MissingRights {
+            target: "executor".to_owned(),
+            target_not_granted: true,
+            ..MissingRights::default()
+        }
+    }
+
+    /// The time for the answer starts with the first question. Neither asking
+    /// again nor another refused start extends it.
+    #[test]
+    fn an_asked_request_runs_from_the_question_and_is_not_extended() -> TestResult {
+        let case = Case::new()?;
+        let at = |minutes: u32| case.now + MINUTE * minutes;
+        let record = |now: Instant| {
+            case.book
+                .record(&case.receiver, "coding", None, None, missing_executor(), now)
+                .ok_or(TestError::Missing("a recorded request"))
+        };
+        let id = record(at(0))?;
+        assert!(!case.book.mark_asked(&case.root, &id, at(9)));
+        assert!(case.book.mark_asked(&case.receiver, &id, at(9)));
+        assert!(case.book.open_request(&id, at(11)).is_some());
+
+        assert!(case.book.mark_asked(&case.receiver, &id, at(18)));
+        assert_eq!(record(at(18))?, id);
+        assert!(case.book.open_request(&id, at(19)).is_none());
+        assert!(!case.book.mark_asked(&case.receiver, &id, at(19)));
+        let states: Vec<RightRequestState> = case
+            .book
+            .view(&case.receiver, at(19))
+            .requests
+            .iter()
+            .map(|request| request.state)
+            .collect();
+        assert_eq!(states, [RightRequestState::Expired]);
+        Ok(())
+    }
+
+    /// A question nobody answers keeps its request open for a while, and then
+    /// both end. A late approval grants nothing.
+    #[test]
+    fn a_forgotten_question_ends_with_its_request() -> TestResult {
+        let case = Case::new()?;
+        let missing = missing_executor();
+        let id = case
+            .book
+            .record(
+                &case.receiver,
+                "coding",
+                None,
+                None,
+                missing.clone(),
+                case.now,
+            )
+            .ok_or(TestError::Missing("a recorded request"))?;
+        let call = parse(json!({"request_id": id, "reason": "because"}))?;
+        let rights = call
+            .wanted(Some(&missing))
+            .map_err(TestError::Unexpected)?;
+        let checked = CheckedGrant {
+            receiver: case.receiver.clone(),
+            receiver_role: "coding".to_owned(),
+            path: Vec::new(),
+            rights,
+        };
+        let call_id = ToolCallId::new();
+        case.book
+            .prepare(&case.root, &call_id, call, checked, case.now);
+
+        let end = case.now + PREPARED_FOR;
+        assert!(
+            case.book
+                .open_request(&id, end - Duration::from_secs(1))
+                .is_some()
+        );
+        case.book
+            .note_answer(&case.root, &call_id, GrantAnswer::Approved, end);
+        assert!(
+            case.book
+                .take_prepared(&case.root, &call_id, end)
+                .is_none()
+        );
+        let states: Vec<RightRequestState> = case
+            .book
+            .view(&case.receiver, end)
+            .requests
+            .iter()
+            .map(|request| request.state)
+            .collect();
+        assert_eq!(states, [RightRequestState::Expired]);
         Ok(())
     }
 

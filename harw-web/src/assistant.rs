@@ -65,6 +65,9 @@ pub enum AssistantCommand {
         head: String,
         #[serde(default)]
         recover: bool,
+        /// Handles of remembered facts for this message. An older page omits them.
+        #[serde(default)]
+        facts: Vec<String>,
     },
     Receipt {
         restart: bool,
@@ -173,18 +176,43 @@ impl AssistantDomain {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NotebookCommand {
-    List { query: String, archived: bool },
+    List {
+        query: String,
+        archived: bool,
+    },
     Scheduled {},
-    Suggest { head: String, turn: String },
-    ConfirmSuggestion { review: String },
-    More { cursor: String },
-    Get { note: String },
+    Suggest {
+        head: String,
+        turn: String,
+    },
+    ConfirmSuggestion {
+        review: String,
+    },
+    More {
+        cursor: String,
+    },
+    Get {
+        note: String,
+    },
     Renew {},
-    PreviewCreate { id: String, text: String },
-    PreviewSave { note: String, text: String },
-    PreviewDelete { note: String },
-    Save { review: String, text: String },
-    Delete { review: String },
+    PreviewCreate {
+        id: String,
+        text: String,
+    },
+    PreviewSave {
+        note: String,
+        text: String,
+    },
+    PreviewDelete {
+        note: String,
+    },
+    Save {
+        review: String,
+        text: String,
+    },
+    Delete {
+        review: String,
+    },
     PreviewFullCreate {
         id: String,
         content: serde_json::Value,
@@ -198,6 +226,12 @@ pub enum NotebookCommand {
     ApplyFull {
         review: String,
         edit: serde_json::Value,
+    },
+    Runs {
+        schedule: String,
+    },
+    SaveRun {
+        run: String,
     },
 }
 

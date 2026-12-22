@@ -31,10 +31,10 @@ class PersonalUiaWorkbenchTest {
 
     @Test
     fun browsingAndScheduledStatusNeverBecomeEdits() {
-        for (read in listOf(Command.Notes("", true), Command.Open(1u), Command.Scheduled, Command.Next)) {
+        for (read in listOf(Command.Notes("", true), Command.Open(1u), Command.Scheduled, Command.Next, Command.Runs("a"))) {
             assertFalse(read.writesNote())
         }
-        for (write in listOf(Command.Create("a", "new"), Command.Save("new"), Command.Delete)) {
+        for (write in listOf(Command.Create("a", "new"), Command.Save("new"), Command.Delete, Command.SaveRun(0u))) {
             assertTrue(write.writesNote())
         }
         assertEquals(Kind.entries.size, Kind.entries.map { it.scheduleLabel() }.distinct().size)

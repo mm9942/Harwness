@@ -1,4 +1,766 @@
-import type { Slot } from "./slot";
+import { useEffect, useMemo, useState, type JSX, type ReactNode } from "react";
 
-// What the assistant has learned.
-export const learningControl: Slot = {};
+import { isToken, type Message } from "@/lib/assistant";
+import { CodeForm } from "../CodeForm";
+import type { Slot, SlotProps } from "./slot";
+
+// What the assistant has learned, and the ways to correct, forget, pin or
+// pause it. Every change is previewed first. One that only takes something
+// away is confirmed here, every other one with a code of the enrolled device.
+// A change without an answer is only sent again when the user asks for it, and
+// then unchanged. A permission is never widened here.
+
+type Place = { field: string; scope: string };
+type Evidence = { source: string; observed_at: string | null; message: string | null };
+type Permission = {
+  sources: string[]; interval_seconds: number; remaining: number; expires_at: string | null; until_revoked: boolean;
+  // The exact end, which a change of another limit returns unchanged.
+  expires_raw: string; expired: boolean; allow_model: boolean; allow_remote_review: boolean;
+};
+type Field = { field: string; ceiling: string; owner_set: boolean; pinned: boolean };
+type Row = { slot: Place; mode: string; policy: Permission | null; last_check: string | null; incomplete: boolean };
+type Preference = {
+  slot: Place; value: string; reference: string; explicit: boolean; evidence: Evidence | null; sensitivity: string;
+  valid_until: string | null;
+};
+type Check = {
+  id: string; slot: Place; state: string; reason: string | null; evidence: Evidence | null;
+  checked_at: string | null; before: string; after: string; receipt: string | null;
+};
+type Change =
+  | { kind: "pause" | "resume" }
+  | { kind: "pin" | "unpin"; field: string }
+  | { kind: "set_manual" | "forget"; slot: Place }
+  | { kind: "correct"; slot: Place; value: string }
+  | { kind: "configure"; slot: Place; interval_seconds: number; budget: number; expires_at: string }
+  | { kind: "conversation"; remember: boolean };
+// The bridge gets this back unchanged. Only the handle is read.
+type Confirm = { raw: Record<string, unknown>; handle: string };
+type View = {
+  status: "view"; valid_ms: number; writable: boolean; conflict: boolean; generation: string;
+  checked_at: string; paused: boolean; pending: number; remembered: boolean | null;
+  fields: Field[]; slots: Row[]; preferences: Preference[];
+};
+type Review = {
+  status: "review"; valid_ms: number; change: Change; narrows: boolean; discards: number; values_removed: number;
+  confirm: Confirm;
+};
+const plain = [
+  "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable",
+] as const;
+type Plain = (typeof plain)[number];
+type Answer =
+  | View | Review
+  | { status: "activity"; valid_ms: number; generation: string; rows: Check[]; next: number | null }
+  | { status: "renewed"; valid_ms: number; confirm: Confirm }
+  | { status: "applied"; receipt: string; replayed: boolean }
+  | { status: "refused"; reason: string }
+  | { status: Plain };
+
+/** One field and scope with everything the server has told about it. */
+type Entry = { slot: Place; field?: Field; row?: Row; preference?: Preference };
+
+// Offered steps to a narrower permission. The server decides again.
+const CHECKS = [1, 2, 4, 8, 16, 32];
+const INTERVALS = [3_600, 21_600, 86_400];
+const ENDS = [3_600, 86_400, 604_800, 2_592_000];
+const unsupported = "Nicht unterstützt";
+const untimed = "Zeit nicht aufgezeichnet";
+
+const fieldNames: Record<string, string> = {
+  communication_style: "Kommunikationsstil", interests: "Interessen", self_description: "Selbstbeschreibung",
+  working_style: "Arbeitsstil",
+};
+const scopes: Record<string, string> = {
+  instance: "überall", converse: "in Gesprächen", explain: "in Erklärungen",
+  explore_idea: "beim Erkunden von Ideen", draft: "in Entwürfen", plan: "in Plänen",
+};
+const values: Record<string, string> = {
+  concise: "knapp", detailed: "ausführlich", conversational: "gesprächig", formal: "förmlich", music: "Musik",
+  science: "Wissenschaft", literature: "Literatur", art: "Kunst",
+  verified_checkpoint: "arbeitet mit geprüften Zwischenständen", evidence_first: "sucht zuerst nach Belegen",
+  attempt_aware: "berücksichtigt frühere Versuche",
+};
+// Values from verified work can never be corrected here.
+const choices: Record<string, readonly string[]> = {
+  communication_style: ["concise", "detailed", "conversational", "formal"],
+  interests: ["music", "science", "literature", "art"],
+};
+const modes: Record<string, string> = { manual: "manuell", propose: "Vorschläge", automatic: "automatisch" };
+const sources: Record<string, string> = { owner_messages: "deine Nachrichten", verified_work: "geprüfte Arbeit" };
+const sensitivities: Record<string, string> = {
+  unspecified: "unbekannt", normal: "normal", sensitive: "sensibel",
+};
+const states: Record<string, string> = {
+  running: "Wartet oder läuft", completed: "Abgeschlossen", no_change: "Keine Änderung", blocked: "Blockiert",
+  failed: "Fehlgeschlagen",
+};
+const causes: Record<string, string> = {
+  rejected: "der Vorschlag wurde abgelehnt", inconclusive: "kein eindeutiges Ergebnis",
+  model_declined: "das Modell hat es nicht bestätigt", model_unavailable: "das Modell war nicht verfügbar",
+  budget_used: "keine Prüfungen mehr übrig", expired: "die Zeit ist abgelaufen", pinned: "das Feld ist angeheftet",
+  not_remembered: "das Gespräch ist ausgenommen, oder sein Zustand ist unbekannt",
+};
+const refusals: Record<string, string> = {
+  not_permitted: "Dieses Gerät hat keine passende Freigabe.", owner_set: "Du hast dieses Feld selbst festgelegt.",
+  pinned: "Das Feld ist angeheftet.", paused: "Das Lernen ist pausiert.",
+  outside_time: "Die Freigabe ist abgelaufen, das Ende passt nicht, oder die nächste Prüfung ist noch nicht fällig.",
+  not_supported: "Der Server unterstützt diese Änderung nicht.",
+};
+const conflict = "Der Lernstand hat sich inzwischen geändert. Prüfe den aktuellen Stand, bevor du es noch einmal "
+  + "versuchst.";
+const outcomes: Record<Plain, string> = {
+  invalid: "Diese Änderung ist nicht möglich. Lade den aktuellen Stand.",
+  unchanged: "Das gilt bereits.",
+  protected: "Dieses Gerät darf hier nur lesen.",
+  conflict,
+  expired: "Die Zeit für diese Bestätigung ist abgelaufen. Prüfe den aktuellen Stand.",
+  uncertain: "Die Änderung ist nicht bestätigt. Sie kann schon gespeichert sein. Prüfe den aktuellen Stand.",
+  unavailable: "Der Server bietet diese Ansicht nicht an, oder dieses Gerät ist kein Eigentümergerät mit dauerhaftem "
+    + "Zugang. Vorschläge kannst du weiterhin über „Lernvorschläge“ oben in der Verwaltung prüfen.",
+};
+
+// An unknown word of a newer host is never shown as a known one.
+function word(names: Record<string, string>, value: string): string {
+  return Object.hasOwn(names, value) ? names[value]! : unsupported;
+}
+
+type Fields = Record<string, unknown>;
+
+function check(valid: boolean): asserts valid {
+  if (!valid) throw Error();
+}
+function fields(value: unknown): Fields {
+  check(typeof value === "object" && value !== null && !Array.isArray(value));
+  return value as Fields;
+}
+function filled(value: unknown): string {
+  check(typeof value === "string" && value !== "");
+  return value;
+}
+function flag(value: unknown): boolean {
+  check(typeof value === "boolean");
+  return value;
+}
+function count(value: unknown, max: number): number {
+  check(typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max);
+  return value;
+}
+function date(value: unknown): string {
+  const found = filled(value);
+  check(Number.isFinite(Date.parse(found)));
+  return found;
+}
+// The host sends a revision as text, because JavaScript would round it.
+function digits(value: unknown): string {
+  const found = filled(value);
+  check(/^(0|[1-9]\d{0,19})$/.test(found));
+  return found;
+}
+function token(value: unknown): string {
+  check(isToken(value));
+  return value;
+}
+// An unknown value arrives as null and stays unknown.
+function maybe<T>(value: unknown, read: (item: unknown) => T): T | null {
+  return value === null ? null : read(value);
+}
+function list<T>(value: unknown, read: (item: unknown) => T): T[] {
+  check(Array.isArray(value) && value.length <= 256);
+  return value.map(read);
+}
+
+function readPlace(value: unknown): Place {
+  const slot = fields(value);
+  return { field: filled(slot.field), scope: filled(slot.scope) };
+}
+
+function readEvidence(value: unknown): Evidence {
+  const row = fields(value);
+  return {
+    source: filled(row.source), observed_at: maybe(row.observed_at, date), message: maybe(row.message, filled),
+  };
+}
+
+function readPermission(value: unknown): Permission {
+  const row = fields(value);
+  const found: Permission = {
+    sources: list(row.sources, filled), interval_seconds: count(row.interval_seconds, 86_400),
+    remaining: count(row.remaining, 64), expires_at: maybe(row.expires_at, date),
+    until_revoked: flag(row.until_revoked), expires_raw: date(row.expires_raw), expired: flag(row.expired),
+    allow_model: flag(row.allow_model), allow_remote_review: flag(row.allow_remote_review),
+  };
+  check(found.until_revoked === (found.expires_at === null));
+  return found;
+}
+
+function readField(value: unknown): Field {
+  const row = fields(value);
+  return {
+    field: filled(row.field), ceiling: filled(row.ceiling), owner_set: flag(row.owner_set), pinned: flag(row.pinned),
+  };
+}
+
+function readRow(value: unknown): Row {
+  const row = fields(value);
+  return {
+    slot: readPlace(row.slot), mode: filled(row.mode), policy: maybe(row.policy, readPermission),
+    last_check: maybe(row.last_check, date), incomplete: flag(row.incomplete),
+  };
+}
+
+function readPreference(value: unknown): Preference {
+  const row = fields(value);
+  return {
+    slot: readPlace(row.slot), value: filled(row.value), reference: filled(row.reference),
+    explicit: flag(row.explicit), evidence: maybe(row.evidence, readEvidence), sensitivity: filled(row.sensitivity),
+    valid_until: maybe(row.valid_until, date),
+  };
+}
+
+function readCheck(value: unknown): Check {
+  const row = fields(value);
+  return {
+    id: filled(row.id), slot: readPlace(row.slot), state: filled(row.state), reason: maybe(row.reason, filled),
+    evidence: maybe(row.evidence, readEvidence), checked_at: maybe(row.checked_at, date),
+    before: digits(row.before), after: digits(row.after), receipt: maybe(row.receipt, filled),
+  };
+}
+
+function readChange(value: unknown): Change {
+  const change = fields(value);
+  const { kind } = change;
+  switch (kind) {
+    case "pause": case "resume": return { kind };
+    case "pin": case "unpin": return { kind, field: filled(change.field) };
+    case "set_manual": case "forget": return { kind, slot: readPlace(change.slot) };
+    case "correct": return { kind: "correct", slot: readPlace(change.slot), value: filled(change.value) };
+    case "configure": return {
+      kind: "configure", slot: readPlace(change.slot), interval_seconds: count(change.interval_seconds, 86_400),
+      budget: count(change.budget, 64), expires_at: date(change.expires_at),
+    };
+    case "conversation": return { kind: "conversation", remember: flag(change.remember) };
+    default: throw Error();
+  }
+}
+
+function readConfirm(value: unknown): Confirm {
+  const raw = fields(value);
+  return { raw, handle: token(raw.handle) };
+}
+
+function same(a: Place, b: Place): boolean {
+  return a.field === b.field && a.scope === b.scope;
+}
+function distinct(slots: Place[]): boolean {
+  return slots.every((slot, index) => !slots.slice(0, index).some(other => same(slot, other)));
+}
+
+/** `undefined` means unreadable. This never throws. */
+export function readLearning(data: unknown): Answer | undefined {
+  try {
+    const answer = fields(data);
+    const simple = plain.find(status => status === answer.status);
+    if (simple) return { status: simple };
+    switch (answer.status) {
+      case "view": {
+        const found: View = {
+          status: "view", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          conflict: flag(answer.conflict), generation: digits(answer.generation), checked_at: date(answer.checked_at),
+          paused: flag(answer.paused), pending: count(answer.pending, 65_535),
+          remembered: maybe(answer.remembered, flag), fields: list(answer.fields, readField),
+          slots: list(answer.slots, readRow), preferences: list(answer.preferences, readPreference),
+        };
+        check(new Set(found.fields.map(row => row.field)).size === found.fields.length);
+        check(distinct(found.slots.map(row => row.slot)) && distinct(found.preferences.map(row => row.slot)));
+        return found;
+      }
+      case "activity": return {
+        status: "activity", valid_ms: count(answer.valid_ms, 90_000), generation: digits(answer.generation),
+        rows: list(answer.rows, readCheck), next: maybe(answer.next, value => count(value, 65_535)),
+      };
+      case "review": return {
+        status: "review", valid_ms: count(answer.valid_ms, 90_000), change: readChange(answer.change),
+        narrows: flag(answer.narrows), discards: count(answer.discards, 65_535),
+        values_removed: count(answer.values_removed, 65_535), confirm: readConfirm(answer.confirm),
+      };
+      case "renewed": return {
+        status: "renewed", valid_ms: count(answer.valid_ms, 90_000), confirm: readConfirm(answer.confirm),
+      };
+      case "applied": return {
+        status: "applied", receipt: filled(answer.receipt), replayed: flag(answer.replayed),
+      };
+      case "refused": return { status: "refused", reason: filled(answer.reason) };
+      default: return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** Everything about one place, even if the server sent only a part of it. */
+function entries(view: View): Entry[] {
+  const slots = view.slots.map(row => row.slot);
+  const alone = view.preferences.map(row => row.slot).filter(slot => !slots.some(other => same(slot, other)));
+  return [...slots, ...alone].map(slot => ({
+    slot, field: view.fields.find(row => row.field === slot.field),
+    row: view.slots.find(row => same(row.slot, slot)),
+    preference: view.preferences.find(row => same(row.slot, slot)),
+  }));
+}
+
+/** The permission that this device may narrow. The server checks it again. */
+function limitable(view: View, { slot, field, row }: Entry): Permission | undefined {
+  const policy = row?.policy;
+  return view.writable && !view.paused && policy && row?.mode === "propose" && policy.allow_remote_review
+    && !policy.allow_model && Object.hasOwn(choices, slot.field) && policy.remaining > 0 && !policy.expired
+    && field && !field.pinned && !field.owner_set && field.ceiling !== "manual" ? policy : undefined;
+}
+
+function correctable(view: View, entry: Entry): boolean {
+  return limitable(view, entry) !== undefined && entry.preference !== undefined && view.remembered === true;
+}
+
+// A view that is opened again must not restart the clock of its answer.
+const seen = new WeakMap<object, number>();
+
+function remaining(data: unknown, valid: number): number {
+  if (typeof data !== "object" || data === null) return 0;
+  const now = performance.now();
+  const since = seen.get(data) ?? now;
+  seen.set(data, since);
+  return valid - (now - since);
+}
+
+function useFresh(data: unknown, valid: number | undefined): boolean {
+  const [expired, setExpired] = useState<unknown>();
+  useEffect(() => {
+    if (valid === undefined) return;
+    const timer = window.setTimeout(() => setExpired(data), Math.max(0, remaining(data, valid)));
+    return () => window.clearTimeout(timer);
+  }, [data, valid]);
+  return valid === undefined || (expired !== data && remaining(data, valid) > 0);
+}
+
+function Time({ value }: { value: string }) {
+  return <time dateTime={value}>
+    {new Date(value).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}
+  </time>;
+}
+
+/** A unit that divides the time exactly. */
+function duration(seconds: number): string {
+  if (seconds > 86_400 && seconds % 86_400 === 0) return `${seconds / 86_400} Tagen`;
+  if (seconds >= 3_600 && seconds % 3_600 === 0) return `${seconds / 3_600} h`;
+  if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60} min`;
+  return `${seconds} s`;
+}
+
+function placeName(slot: Place): string {
+  return `${word(fieldNames, slot.field)}, ${word(scopes, slot.scope)}`;
+}
+
+function End({ value, open }: { value: string; open: boolean }) {
+  return open ? "gilt, bis du sie widerrufst" : <Time value={value} />;
+}
+
+/** The text appears only if this page already shows the message. */
+function EvidenceText({ evidence, messages }: { evidence: Evidence | null; messages?: Message[] }) {
+  if (evidence === null) return "Beleg: Herkunft nicht aufgezeichnet";
+  const message = evidence.message === null ? undefined : messages?.find(item => item.id === evidence.message);
+  return <>Beleg: {word(sources, evidence.source)}
+    {" · "}{evidence.observed_at === null ? untimed : <Time value={evidence.observed_at} />}
+    {message && <>{" · "}<bdi>{message.text}</bdi>{message.truncated && " …"}</>}</>;
+}
+
+function subject(change: Change): string {
+  switch (change.kind) {
+    case "pause": return "Lernen pausieren";
+    case "resume": return "Lernen fortsetzen";
+    case "pin": return `Anheften: ${word(fieldNames, change.field)}`;
+    case "unpin": return `Lösen: ${word(fieldNames, change.field)}`;
+    case "set_manual": return `Auf manuell umstellen: ${placeName(change.slot)}`;
+    case "forget": return `Gelernten Wert vergessen: ${placeName(change.slot)}`;
+    case "correct": return `Gelernten Wert korrigieren: ${placeName(change.slot)}`;
+    case "configure": return `Freigabe einschränken: ${placeName(change.slot)}`;
+    case "conversation": return change.remember
+      ? "Dieses Gespräch wieder einbeziehen" : "Dieses Gespräch ausnehmen";
+  }
+}
+
+function effect(change: Change, discards: number): string {
+  switch (change.kind) {
+    case "pause": return "Es finden keine Prüfungen mehr statt. Gelernte Werte und wartende Nachrichten bleiben.";
+    case "resume": return "Die Prüfungen laufen im Rahmen der bestehenden Freigaben weiter.";
+    case "pin": return "Das Lernen ändert dieses ganze Feld nicht mehr, in keinem Bereich. Deine eigenen Änderungen "
+      + "bleiben möglich.";
+    case "unpin": return "Das Lernen darf dieses Feld im Rahmen der bestehenden Freigaben wieder ändern.";
+    case "set_manual": return "Die Lernfreigabe und die wartenden Nachrichten dieses Bereichs werden entfernt. Der "
+      + "gelernte Wert bleibt. Dieses Gerät kann das Lernen hier nicht wieder einschalten.";
+    case "forget": return "Der gelernte Wert wird entfernt, auch aus wiederherstellbaren Versionen. Die Lernfreigabe "
+      + "und die wartenden Nachrichten dieses Bereichs werden ebenfalls entfernt. Die ursprüngliche Nachricht bleibt "
+      + "im Gespräch. Dieses Gerät kann das Lernen hier nicht wieder einschalten.";
+    case "correct": return "Der gelernte Wert wird ersetzt. Ältere wartende Nachrichten dieses Bereichs werden "
+      + "verworfen.";
+    case "configure": return "Die Freigabe wird enger. Dieses Gerät kann sie nicht wieder erweitern.";
+    case "conversation": return change.remember
+      ? "Aus diesem Gespräch darf im Rahmen der bestehenden Freigaben wieder gelernt werden, und es darf wieder "
+        + "zusammengefasst werden. Gelöschtes kommt nicht zurück. Eine spätere Zusammenfassung kann auch Nachrichten "
+        + "aus der ausgenommenen Zeit umfassen."
+      : `Dieses Gespräch wird vom Lernen und vom Gedächtnis ausgenommen. Jetzt gelöscht: ${discards} wartende `
+        + "Lernnachrichten und die gespeicherte Zusammenfassung dieses Gesprächs, falls es eine gibt. Es bleiben: die "
+        + "Nachrichten selbst, bereits gelernte Werte und bereits gespeicherte Fakten. Danach wird aus diesem Gespräch "
+        + "nichts Neues gelernt, zusammengefasst oder gespeichert.";
+  }
+}
+
+/** The whole effect. The server has previewed it for exactly this view. */
+function ReviewFacts({ review, view }: { review: Review; view?: View }) {
+  const { change } = review;
+  const entry = "slot" in change && view ? entries(view).find(item => same(item.slot, change.slot)) : undefined;
+  const learned = entry?.preference && word(values, entry.preference.value);
+  const policy = entry?.row?.policy;
+  return <>
+    <h5>{subject(change)}</h5>
+    <p>{effect(change, review.discards)}</p>
+    <dl className="assistant-facts">
+      {change.kind === "correct" && <div><dt>Gelernter Wert</dt>
+        <dd>Vorher: {learned ?? "unbekannt"}</dd><dd>Danach: {word(values, change.value)}</dd></div>}
+      {(change.kind === "forget" || change.kind === "set_manual") && learned
+        && <div><dt>Gelernter Wert</dt><dd>{learned}</dd></div>}
+      {change.kind === "configure" && <>
+        <div><dt>Verbleibende Prüfungen</dt>
+          <dd>Vorher: {policy?.remaining ?? "unbekannt"}</dd><dd>Danach: {change.budget}</dd></div>
+        <div><dt>Höchstens eine Prüfung alle</dt>
+          <dd>Vorher: {policy ? duration(policy.interval_seconds) : "unbekannt"}</dd>
+          <dd>Danach: {duration(change.interval_seconds)}</dd></div>
+        <div><dt>Ende der Freigabe</dt>
+          <dd>Vorher: {policy ? <End value={policy.expires_raw} open={policy.until_revoked} /> : "unbekannt"}</dd>
+          <dd>Danach: <End value={change.expires_at}
+            open={policy?.until_revoked === true && change.expires_at === policy.expires_raw} /></dd></div>
+      </>}
+      {review.discards > 0 && !(change.kind === "conversation" && !change.remember)
+        && <div><dt>Wartende Nachrichten, die entfernt werden</dt><dd>{review.discards}</dd></div>}
+      {review.values_removed > 0
+        && <div><dt>Gelernte Werte, die entfernt werden</dt><dd>{review.values_removed}</dd></div>}
+    </dl>
+  </>;
+}
+
+function PermissionFacts({ policy }: { policy: Permission }) {
+  return <>
+    <dd>Lernt aus: {policy.sources.map(source => word(sources, source)).join(", ")}</dd>
+    <dd>Höchstens eine Prüfung alle {duration(policy.interval_seconds)}</dd>
+    <dd>Verbleibende Prüfungen: {policy.remaining}</dd>
+    <dd>Ende der Freigabe: <End value={policy.expires_raw} open={policy.until_revoked} /></dd>
+    {policy.expired && <dd>Diese Freigabe ist abgelaufen und erlaubt nichts.</dd>}
+    <dd>{policy.allow_model ? "Ein Modell darf an der Prüfung mitwirken."
+      : "An der Prüfung wirkt kein Modell mit."}</dd>
+    <dd>{policy.allow_remote_review ? "Dieses Gerät darf die Vorschläge prüfen."
+      : "Dieses Gerät darf die Vorschläge nicht prüfen."}</dd>
+  </>;
+}
+
+function PreferenceFacts({ preference, messages }: { preference: Preference; messages?: Message[] }) {
+  return <>
+    <dd>Gelernt: {word(values, preference.value)}</dd>
+    <dd>{preference.explicit ? "Das hast du direkt gesagt."
+      : "Das wurde abgeleitet und nicht direkt gesagt."}</dd>
+    <dd><EvidenceText evidence={preference.evidence} messages={messages} /></dd>
+    <dd>Sensibilität: {word(sensitivities, preference.sensitivity)}</dd>
+    <dd>{preference.valid_until === null ? "Dieser Wert hat kein bekanntes Ende."
+      : <>Dieser Wert gilt bis: <Time value={preference.valid_until} /></>}</dd>
+  </>;
+}
+
+type AskProps = { disabled: boolean; onAsk: (change: Fields) => void };
+
+/** Each button changes one limit and leads to its preview. */
+function Limits({ slot, policy, checkedAt, disabled, onAsk }: AskProps & {
+  slot: Place; policy: Permission; checkedAt: string;
+}) {
+  const ask = (change: Fields) => onAsk({
+    kind: "configure", slot, mode: "propose", sources: ["owner_messages"], interval_seconds: policy.interval_seconds,
+    budget: policy.remaining, expires_at: policy.expires_raw, allow_model: false, allow_remote_review: true, ...change,
+  });
+  const from = Date.parse(checkedAt);
+  const ends = ENDS.filter(seconds => from + seconds * 1_000 < Date.parse(policy.expires_raw));
+  return <details>
+    <summary>Freigabe einschränken</summary>
+    <div className="assistant-bar">
+      {CHECKS.filter(left => left < policy.remaining).map(left => <button key={`checks-${left}`} disabled={disabled}
+        onClick={() => ask({ budget: left })}>Verbleibende Prüfungen: {left}</button>)}
+      {INTERVALS.filter(seconds => seconds > policy.interval_seconds).map(seconds =>
+        <button key={`interval-${seconds}`} disabled={disabled} onClick={() => ask({ interval_seconds: seconds })}>
+          Höchstens eine Prüfung alle {duration(seconds)}</button>)}
+      {ends.map(seconds => <button key={`end-${seconds}`} disabled={disabled}
+        onClick={() => ask({ expires_at: new Date(from + seconds * 1_000).toISOString() })}>
+        Ende in {duration(seconds)}</button>)}
+    </div>
+  </details>;
+}
+
+function EntryFacts({ entry, view, messages, disabled, onAsk }: AskProps & {
+  entry: Entry; view: View; messages?: Message[];
+}) {
+  const { slot, row, preference } = entry;
+  if (row?.mode === "manual" && !row.policy && !preference && row.last_check === null && !row.incomplete) {
+    return <div><dt>{word(scopes, slot.scope)}</dt><dd>Manuell, nichts gelernt</dd></div>;
+  }
+  const policy = limitable(view, entry);
+  return <div>
+    <dt>{word(scopes, slot.scope)}</dt>
+    <dd>Modus: {row ? word(modes, row.mode) : "unbekannt"}</dd>
+    {row?.policy && <PermissionFacts policy={row.policy} />}
+    <dd>Letzte Prüfung: {row?.last_check ? <Time value={row.last_check} /> : "keine aufgezeichnet"}</dd>
+    {row?.incomplete && <dd>Seit der letzten Prüfung konnte nicht jede Nachricht berücksichtigt werden.</dd>}
+    {preference ? <PreferenceFacts preference={preference} messages={messages} /> : <dd>Nichts gelernt</dd>}
+    {preference && correctable(view, entry) && <dd>
+      <details>
+        <summary>Gelernten Wert korrigieren</summary>
+        <div className="assistant-bar">
+          {choices[slot.field]?.filter(value => value !== preference.value).map(value =>
+            <button key={value} disabled={disabled}
+              onClick={() => onAsk({ kind: "correct", slot, value, replaces: preference.reference })}>
+              {word(values, value)}</button>)}
+        </div>
+      </details>
+    </dd>}
+    {preference && !correctable(view, entry) && <dd>Eine Korrektur braucht eine gültige Freigabe mit Fernprüfung für
+      dieses Gerät, aktives Lernen, kein Anheften und ein einbezogenes Gespräch.</dd>}
+    {policy && <dd><Limits slot={slot} policy={policy} checkedAt={view.checked_at} disabled={disabled}
+      onAsk={onAsk} /></dd>}
+    {view.writable && <dd><div className="assistant-bar">
+      {preference && <button disabled={disabled} onClick={() => onAsk({ kind: "forget", slot })}>
+        Gelernten Wert vergessen</button>}
+      {row && row.mode !== "manual" && <button disabled={disabled} onClick={() => onAsk({ kind: "set_manual", slot })}>
+        Auf manuell umstellen</button>}
+    </div></dd>}
+  </div>;
+}
+
+/** An unknown choice is never shown as included. */
+function Conversation({ view, disabled, onAsk }: AskProps & { view: View }) {
+  const { remembered } = view;
+  const ask = (remember: boolean) => onAsk({ kind: "conversation", remember });
+  return <section aria-label="Dieses Gespräch">
+    <h4>Dieses Gespräch</h4>
+    <p>{remembered === null ? "Es ist unbekannt, ob dieses Gespräch vom Lernen und vom Gedächtnis erfasst wird."
+      : remembered ? "Vom Lernen und vom Gedächtnis erfasst." : "Vom Lernen und vom Gedächtnis ausgenommen."}</p>
+    <p>{remembered === false
+      ? "Die Ausnahme kann schon gespeichert sein, bevor alles gelöscht ist. Prüfe die Löschung erneut, um mögliche "
+        + "Reste zu entfernen."
+      : "Das Ausnehmen löscht wartende Lernnachrichten und die gespeicherte Zusammenfassung. Die Nachrichten selbst und "
+        + "alles bereits Gelernte oder Gespeicherte bleiben."}</p>
+    {view.writable && <div className="assistant-bar">
+      {remembered === false ? <>
+        <button disabled={disabled} onClick={() => ask(true)}>Wieder einbeziehen</button>
+        <button disabled={disabled} onClick={() => ask(false)}>Löschung erneut prüfen</button>
+      </> : <button disabled={disabled} onClick={() => ask(false)}>Dieses Gespräch ausnehmen</button>}
+    </div>}
+  </section>;
+}
+
+function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
+  const data = state.domains?.learning_control;
+  const answer = useMemo(() => readLearning(data), [data]);
+  const fresh = useFresh(data, answer && "valid_ms" in answer ? answer.valid_ms : undefined);
+  // The last view stays behind every later answer.
+  const [kept, setKept] = useState<{ data: unknown; view: View }>();
+  if (answer?.status === "view" && kept?.data !== data) setKept({ data, view: answer });
+  const view = answer?.status === "view" ? answer : kept?.view;
+  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review }>();
+  if (answer?.status === "review" && reviewed?.data !== data) setReviewed({ data, review: answer });
+  const inTime = useFresh(reviewed?.data, reviewed?.review.valid_ms);
+  // These belong to exactly one answer and end with it.
+  const [closed, setClosed] = useState<unknown>();
+  const [sent, setSent] = useState<unknown>();
+  // Only the first result of a sent confirmation tells what became of it. Later
+  // background reads change the notice.
+  const [result, setResult] = useState<{ data: unknown; refused: boolean }>();
+  if (sent !== undefined && sent === data && !busy && result?.data !== data) {
+    setResult({ data, refused: state.notice === "review" });
+  }
+  // The last question was about the exclusion of this conversation.
+  const [excluding, setExcluding] = useState(false);
+  const disabled = busy || session.pending;
+  const messages = state.history?.messages;
+
+  function send(operation: Fields, code?: string) {
+    void run({ action: "domain", domain: "learning_control", operation }, code);
+  }
+  function apply(confirm: Confirm, code?: string) {
+    // One confirmation per answer, whatever becomes of it.
+    setSent(data);
+    setResult(undefined);
+    send({ op: "apply", confirm: confirm.raw }, code);
+  }
+  function preview(expected: string, change: Fields) {
+    setExcluding(change.kind === "conversation" && change.remember === false);
+    send({ op: "preview", expected, change });
+  }
+  const show = () => send({ op: "show" });
+  const reload = <button disabled={disabled} onClick={show}>Neu laden</button>;
+
+  if (data === undefined) return <>
+    <p>Sieh nach, was deine UIA gelernt hat, und korrigiere, vergiss, hefte an oder pausiere es.</p>
+    <div className="assistant-bar"><button disabled={disabled} onClick={show}>Gelerntes anzeigen</button></div>
+  </>;
+
+  /** Without a confirmed answer only the user can send the same change again. */
+  function unconfirmed(notSent: boolean) {
+    const review = reviewed?.review;
+    const again = review && inTime ? review : undefined;
+    return <>
+      <p role="alert">{!notSent ? outcomes.uncertain
+        : "Die Bestätigung wurde nicht angenommen. Bei diesem Versuch wurde nichts gesendet. Hast du die Änderung vorher "
+          + "schon gesendet, prüfe zuerst den aktuellen Stand."}</p>
+      {again && <p>Du kannst genau dieselbe Änderung noch einmal bestätigen. Der Server wendet sie nur einmal an.</p>}
+      <div className="assistant-bar">
+        {again && <button disabled={disabled}
+          onClick={() => again.narrows ? apply(again.confirm) : send({ op: "renew", confirm: again.confirm.raw })}>
+          Dieselbe Änderung erneut bestätigen</button>}
+        {reload}
+      </div>
+    </>;
+  }
+  if (sent === data) return result?.data !== data
+    ? <p role="status">Die Änderung wird gespeichert …</p> : unconfirmed(result.refused);
+
+  function current(shown: View) {
+    const ask = (change: Fields) => preview(shown.generation, change);
+    const all = entries(shown);
+    // A value whose field the server did not describe is still shown.
+    const names = [...new Set([...shown.fields.map(row => row.field), ...all.map(entry => entry.slot.field)])];
+    return <>
+      <Conversation view={shown} disabled={disabled} onAsk={ask} />
+      <section aria-label="Lernen">
+        <h4>{shown.paused ? "Das Lernen ist pausiert" : "Das Lernen ist aktiv"}</h4>
+        <p>Wartende Nachrichten: {shown.pending === 0 ? "keine" : shown.pending}
+          {shown.pending > 0 && ". Über sie entscheidest du unter „Lernvorschläge“ oben in der Verwaltung."}</p>
+        {shown.writable && <div className="assistant-bar">
+          <button disabled={disabled} onClick={() => ask({ kind: shown.paused ? "resume" : "pause" })}>
+            {shown.paused ? "Lernen fortsetzen" : "Lernen pausieren"}</button>
+        </div>}
+      </section>
+      {!shown.writable && <p>Dieses Gerät darf hier nur lesen.</p>}
+      {names.map(name => {
+        const field = shown.fields.find(row => row.field === name);
+        return <section key={name} aria-label={word(fieldNames, name)}>
+          <h4>{word(fieldNames, name)}</h4>
+          {field && <p>Höchstens: {word(modes, field.ceiling)}, festgelegt von der installierten UIA</p>}
+          {field?.owner_set && <p>Von dir festgelegt, deshalb gilt kein gelernter Wert.</p>}
+          {field?.pinned && <p>Angeheftet: Das Lernen ändert dieses Feld nicht.</p>}
+          {field && shown.writable && <div className="assistant-bar">
+            <button disabled={disabled} onClick={() => ask({ kind: field.pinned ? "unpin" : "pin", field: name })}>
+              {field.pinned ? "Lösen" : "Anheften"}</button>
+          </div>}
+          <dl className="assistant-facts">
+            {all.filter(entry => entry.slot.field === name).map(entry => <EntryFacts key={entry.slot.scope}
+              entry={entry} view={shown} messages={messages} disabled={disabled} onAsk={ask} />)}
+          </dl>
+        </section>;
+      })}
+      <p>Eine neue Freigabe zum Lernen kann kein Gerät erteilen. Das geht nur auf dem Server. Dort zuerst die Vorschau
+        prüfen:</p>
+      <code>harw uia persona --device &lt;Geräte-ID&gt; --instance &lt;Instanz&gt; learning configure --field
+        &lt;Feld&gt; --scope &lt;Bereich&gt; --learning-mode propose --allow-remote-review</code>
+      <div className="assistant-bar">
+        <button disabled={disabled} onClick={() => send({ op: "activity" })}>Lernaktivität</button>
+        {reload}
+      </div>
+    </>;
+  }
+  /** A step without an effect leads back to the last view. */
+  const behind = () => view ? current(view) : <div className="assistant-bar">{reload}</div>;
+
+  /** The button or code form belongs to the facts of the preview above it. */
+  function confirmation(review: Review, confirm: Confirm) {
+    return <div role="group" aria-label="Änderung bestätigen">
+      <h4>Vorschau</h4>
+      <ReviewFacts review={review} view={view} />
+      {review.narrows ? <button className="primary" disabled={disabled} onClick={() => apply(confirm)}>Anwenden</button>
+        : <>
+          <p>Prüfsumme <code>{confirm.handle}</code></p>
+          <CodeForm review={confirm.handle} host={session.host} label="Genau diese Änderung anwenden"
+            disabled={disabled} onCode={code => apply(confirm, code)} />
+        </>}
+    </div>;
+  }
+
+  function body(shown: Answer): ReactNode {
+    switch (shown.status) {
+      case "view": return <>
+        {shown.conflict && <p role="alert">{conflict}</p>}
+        {!fresh && <p role="status">Dieser Stand ist nicht mehr ganz aktuell. Vor jeder Änderung prüft der Server ihn
+          erneut.</p>}
+        {current(shown)}
+      </>;
+      case "activity": {
+        const { next, generation } = shown;
+        return <>
+          <h4>Lernaktivität</h4>
+          {!shown.rows.length && <p>Keine Aktivität aufgezeichnet</p>}
+          {shown.rows.map(row => <article key={row.id}>
+            <h5>{word(states, row.state)}{row.reason !== null && ` · ${word(causes, row.reason)}`}</h5>
+            <p>{placeName(row.slot)}{" · "}{row.checked_at === null ? untimed : <Time value={row.checked_at} />}</p>
+            <p><EvidenceText evidence={row.evidence} messages={messages} /></p>
+            {row.state === "completed" && <p>Version der Persönlichkeit: {row.before} → {row.after}</p>}
+            {row.receipt !== null && <p>Beleg <code>{row.receipt}</code></p>}
+          </article>)}
+          <div className="assistant-bar">
+            {next !== null && <button disabled={disabled}
+              onClick={() => send({ op: "activity", from: { offset: next, expected: generation } })}>
+              Ältere Einträge</button>}
+            <button disabled={disabled} onClick={show}>Aktueller Stand</button>
+          </div>
+        </>;
+      }
+      case "review": return !fresh ? <>
+        <p role="status">Die Vorschau ist abgelaufen. Prüfe den aktuellen Stand und beginne von vorn.</p>
+        {behind()}
+      </> : <>
+        {confirmation(shown, shown.confirm)}
+        <div className="assistant-bar">
+          <button disabled={disabled} onClick={() => setClosed(data)}>Zurück</button>
+        </div>
+      </>;
+      case "renewed": return fresh && reviewed?.review.confirm.handle === shown.confirm.handle ? <>
+        <p>Das ist genau dieselbe Änderung wie zuvor. Der Server wendet sie nur einmal an.</p>
+        {confirmation(reviewed.review, shown.confirm)}
+        <div className="assistant-bar">{reload}</div>
+      </> : <>
+        <p role="status">{outcomes.expired}</p>
+        {behind()}
+      </>;
+      case "applied": return <>
+        <p role="status">{shown.replayed ? "Diese Änderung war bereits angewendet." : "Die Änderung ist angewendet."}</p>
+        <p>Beleg <code>{shown.receipt}</code></p>
+        <div className="assistant-bar">{reload}</div>
+      </>;
+      case "refused": return <>
+        <p role="alert">Der Server hat das abgelehnt. {word(refusals, shown.reason)}</p>
+        {behind()}
+      </>;
+      case "uncertain": return unconfirmed(false);
+      default: return <>
+        <p role="status">{shown.status === "unchanged" && excluding
+          ? "Das Gespräch ist ausgenommen, und es gibt nichts mehr zu löschen." : outcomes[shown.status]}</p>
+        {behind()}
+      </>;
+    }
+  }
+
+  if (!answer) return <>
+    <p role="alert">Die Antwort konnte nicht gelesen werden.</p>
+    <div className="assistant-bar">{reload}</div>
+  </>;
+  return <>{closed === data ? behind() : body(answer)}</>;
+}
+
+// Nothing learned about one assistant is ever shown for another one.
+function LearningControl(props: SlotProps): JSX.Element {
+  return <Panel key={props.session.selection} {...props} />;
+}
+
+export const learningControl: Slot = { section: { label: "Was die UIA gelernt hat", View: LearningControl } };

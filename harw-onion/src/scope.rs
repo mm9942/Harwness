@@ -22,6 +22,19 @@ impl IsolationScope {
     pub const DOD: Self = Self([4; 32]);
     /// Dedicated group for persistent Assistant presentation.
     pub const ASSISTANT: Self = Self([5; 32]);
+    /// Files circuit groups one transfer visit may use, counted from lane 0.
+    pub const FILES_LANES: u8 = 3;
+
+    /// Circuit group of one Files lane. Lane 0 is the compatibility group
+    /// [`Self::FILES`]; an unknown lane is refused, never mapped to another one.
+    pub fn files_lane(lane: u8) -> Result<Self, OnionError> {
+        match lane {
+            0 => Ok(Self::FILES),
+            1 => Self::from_label(b"harw.client.files.lane.1"),
+            2 => Self::from_label(b"harw.client.files.lane.2"),
+            _ => Err(OnionError::Config("invalid files lane".into())),
+        }
+    }
 
     /// Derive an application-specific group from a local canonical scope.
     /// Domain-separate the caller's label before supplying it; this does not
@@ -72,6 +85,27 @@ mod tests {
         assert_eq!(format!("{a:?}"), "IsolationScope(..)");
         assert!(IsolationScope::from_label(b"").is_err());
         assert!(IsolationScope::from_label(&[0; 1025]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn files_lanes_are_separate_and_lane_zero_keeps_the_files_group() -> Result<(), OnionError> {
+        assert_eq!(IsolationScope::files_lane(0)?, IsolationScope::FILES);
+        let mut groups = vec![
+            IsolationScope::SESSION,
+            IsolationScope::TERMINAL,
+            IsolationScope::OPERATOR_COMMAND,
+            IsolationScope::DOD,
+            IsolationScope::ASSISTANT,
+        ];
+        for lane in 0..IsolationScope::FILES_LANES {
+            let group = IsolationScope::files_lane(lane)?;
+            assert_eq!(group, IsolationScope::files_lane(lane)?);
+            assert!(!groups.contains(&group), "lane {lane} shares a group");
+            groups.push(group);
+        }
+        assert!(IsolationScope::files_lane(IsolationScope::FILES_LANES).is_err());
+        assert!(IsolationScope::files_lane(u8::MAX).is_err());
         Ok(())
     }
 }

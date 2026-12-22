@@ -21,7 +21,13 @@
 //!
 //! Scheitert ein Schritt vor dem `rename`, wird die Tempdatei entfernt und
 //! das Ziel bleibt unverändert.
+//!
+//! Nur unter Linux: `stage_file_at` legt eine fertige Datei neben ihr Ziel und
+//! übernimmt dabei alle Attribute einer vorhandenen Datei. Das `rename` macht
+//! der Aufrufer selbst, etwa nach einem eigenen Protokolleintrag.
 
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
@@ -29,6 +35,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +46,8 @@ use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 use rustix::io::{Errno, retry_on_intr};
 
 use crate::open::{invalid_input, mode_from_bits};
+#[cfg(target_os = "linux")]
+use crate::open::{same_file_at, validate_entry_name};
 
 /// Maximale Länge eines Verzeichniseintrags in Bytes (`NAME_MAX` unter Linux
 /// und den gängigen Unix-Dateisystemen).
@@ -309,13 +319,223 @@ fn sync_parent(dir: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 /// Lehnt ein für alle beschreibbares Verzeichnis ohne Sticky-Bit ab.
-fn ensure_not_shared_writable(dir: BorrowedFd<'_>) -> io::Result<()> {
+///
+/// Dort könnte jedes Konto eine Tempdatei vor dem `rename` austauschen (siehe
+/// „Voraussetzung“ bei [`write_atomic`]).
+///
+/// # Errors
+/// `PermissionDenied` ohne `errno` für ein solches Verzeichnis, sonst der
+/// `errno` von `fstat(2)`.
+pub fn ensure_not_shared_writable(dir: BorrowedFd<'_>) -> io::Result<()> {
     let mode = Mode::from_raw_mode(rustix::fs::fstat(dir)?.st_mode);
     if mode.contains(Mode::WOTH) && !mode.contains(Mode::SVTX) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "write_atomic: Zielverzeichnis ist für alle beschreibbar und hat kein Sticky-Bit",
         ));
+    }
+    Ok(())
+}
+
+/// Why [`stage_file_at`] left no file behind.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum StageError {
+    /// Owner, group, mode, ACL or another extended attribute of the existing
+    /// file cannot be kept, or the file is privileged and must not be replaced.
+    Attributes,
+    /// Any other failure of the file system or of the writer.
+    Io(io::Error),
+}
+
+#[cfg(target_os = "linux")]
+impl From<io::Error> for StageError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attributes => f.write_str("the attributes of the file cannot be kept"),
+            Self::Io(error) => write!(f, "the file cannot be staged: {error}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for StageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Attributes => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+/// Attributes that bind a file to its content or make it privileged.
+#[cfg(target_os = "linux")]
+const PRIVILEGED_ATTRIBUTES: [&str; 3] = ["security.capability", "security.ima", "security.evm"];
+
+/// Largest list of names and largest value of extended attributes on Linux.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_BUFFER: usize = 64 * 1024;
+
+/// Owner, group, mode and all extended attributes, including the ACL.
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct Attributes {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    extended: BTreeMap<OsString, Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Attributes {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        let mut buffer = vec![0; ATTRIBUTE_BUFFER];
+        let listed = match retry_on_intr(|| rustix::fs::flistxattr(file, &mut buffer[..])) {
+            Ok(length) => buffer[..length].to_vec(),
+            // The file system has no extended attributes.
+            Err(Errno::OPNOTSUPP) => Vec::new(),
+            Err(errno) => return Err(errno.into()),
+        };
+        let mut extended = BTreeMap::new();
+        for name in listed.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {
+            let name = OsStr::from_bytes(name);
+            let length = retry_on_intr(|| rustix::fs::fgetxattr(file, name, &mut buffer[..]))?;
+            extended.insert(name.to_owned(), buffer[..length].to_vec());
+        }
+        Ok(Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+            extended,
+        })
+    }
+
+    /// Gives `file` these attributes. The mode comes last, because a read-only
+    /// mode would refuse user attributes.
+    fn give_to(&self, file: &File) -> io::Result<()> {
+        let current = Self::of(file)?;
+        let uid = (current.uid != self.uid).then_some(self.uid);
+        let gid = (current.gid != self.gid).then_some(self.gid);
+        if uid.is_some() || gid.is_some() {
+            std::os::unix::fs::fchown(file, uid, gid)?;
+        }
+        // For example the default ACL of the folder.
+        for name in current.extended.keys() {
+            if !self.extended.contains_key(name) {
+                retry_on_intr(|| rustix::fs::fremovexattr(file, name.as_os_str()))?;
+            }
+        }
+        for (name, value) in &self.extended {
+            if current.extended.get(name) != Some(value) {
+                retry_on_intr(|| {
+                    rustix::fs::fsetxattr(
+                        file,
+                        name.as_os_str(),
+                        value,
+                        rustix::fs::XattrFlags::empty(),
+                    )
+                })?;
+            }
+        }
+        file.set_permissions(Permissions::from_mode(self.mode & 0o1777))
+    }
+}
+
+/// An error while attributes are read or copied. A full disk stays an I/O error.
+#[cfg(target_os = "linux")]
+fn attribute_error(error: io::Error) -> StageError {
+    match Errno::from_io_error(&error) {
+        Some(
+            Errno::PERM
+            | Errno::ACCESS
+            | Errno::OPNOTSUPP
+            | Errno::INVAL
+            | Errno::RANGE
+            | Errno::TOOBIG
+            | Errno::NODATA,
+        ) => StageError::Attributes,
+        _ => StageError::Io(error),
+    }
+}
+
+/// Writes a complete, synced file under the new name `temp` in `dir`. The
+/// caller moves it to its target, for example after a journal entry.
+///
+/// With `like` the file gets owner, group, mode, ACL and all other extended
+/// attributes of that file, which must be open for reading. Without `like` it
+/// gets the usual mode of a new file from the umask and the default ACL of
+/// `dir`. The returned handle is open for writing.
+///
+/// `dir` has the same precondition as at [`write_atomic`].
+///
+/// # Errors
+/// [`StageError::Attributes`] if not every attribute can be kept, and for a
+/// `like` with set-uid, set-gid, file capabilities or an integrity signature.
+/// Otherwise [`StageError::Io`], also for a `temp` that already exists. After
+/// an error this call leaves no file behind.
+#[cfg(target_os = "linux")]
+pub fn stage_file_at(
+    dir: BorrowedFd<'_>,
+    temp: &OsStr,
+    like: Option<&File>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<File, StageError> {
+    let temp = validate_entry_name(Path::new(temp))?;
+    ensure_not_shared_writable(dir)?;
+    let wanted = like
+        .map(Attributes::of)
+        .transpose()
+        .map_err(attribute_error)?;
+    if wanted.as_ref().is_some_and(|wanted| {
+        wanted.mode & 0o6000 != 0
+            || PRIVILEGED_ATTRIBUTES
+                .iter()
+                .any(|name| wanted.extended.contains_key(OsStr::new(name)))
+    }) {
+        return Err(StageError::Attributes);
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = mode_from_bits(if wanted.is_some() { 0o600 } else { 0o666 });
+    let fd = retry_on_intr(|| rustix::fs::openat(dir, temp, flags, mode))
+        .map_err(io::Error::from)?;
+    let mut file = File::from(fd);
+    let staged = fill_staged(dir, temp, &mut file, wanted.as_ref(), write);
+    if let Err(error) = staged {
+        // A name that somebody else has taken over is not ours to remove.
+        if matches!(same_file_at(dir, Path::new(temp), &file), Ok(true)) {
+            remove_temp(dir, temp);
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_staged(
+    dir: BorrowedFd<'_>,
+    temp: &OsStr,
+    file: &mut File,
+    wanted: Option<&Attributes>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), StageError> {
+    write(file)?;
+    if let Some(wanted) = wanted {
+        wanted.give_to(file).map_err(attribute_error)?;
+        if Attributes::of(file).map_err(attribute_error)? != *wanted {
+            return Err(StageError::Attributes);
+        }
+    }
+    file.sync_all()?;
+    if !same_file_at(dir, Path::new(temp), file)? {
+        return Err(io::Error::other("stage_file_at: the staged file was replaced").into());
     }
     Ok(())
 }
@@ -650,5 +870,176 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    mod staging {
+        use super::*;
+
+        const ACCESS_ACL: &str = "system.posix_acl_access";
+        const DEFAULT_ACL: &str = "system.posix_acl_default";
+
+        /// `false`: the file system of the test has no such attribute.
+        fn set(file: &File, name: &str, value: &[u8]) -> TestResult<bool> {
+            match rustix::fs::fsetxattr(file, name, value, rustix::fs::XattrFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(Errno::OPNOTSUPP) => Ok(false),
+                Err(errno) => Err(io::Error::from(errno).into()),
+            }
+        }
+
+        /// Read access for one more account, with the mode bits 0640.
+        fn acl() -> Vec<u8> {
+            let mut value = 2_u32.to_le_bytes().to_vec();
+            for (tag, rights, id) in [
+                (0x01_u16, 6_u16, u32::MAX),
+                (0x02, 4, 12345),
+                (0x04, 4, u32::MAX),
+                (0x10, 4, u32::MAX),
+                (0x20, 0, u32::MAX),
+            ] {
+                value.extend_from_slice(&tag.to_le_bytes());
+                value.extend_from_slice(&rights.to_le_bytes());
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            value
+        }
+
+        fn mode(path: &Path) -> TestResult<u32> {
+            Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+        }
+
+        fn stage(dir: &Path, like: Option<&File>) -> Result<File, StageError> {
+            let dir = crate::open_dir_nofollow(dir)?;
+            stage_file_at(dir.as_fd(), OsStr::new(".new"), like, |file| {
+                file.write_all(b"new")
+            })
+        }
+
+        fn staged(dir: &Path, like: Option<&File>) -> TestResult<File> {
+            stage(dir, like).map_err(ctx("stage"))
+        }
+
+        #[test]
+        fn a_replacement_keeps_mode_attributes_and_acl() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let old = tmp.path().join("old");
+            std::fs::write(&old, b"old")?;
+            let like = File::open(&old)?;
+            let user = set(&like, "user.note", b"kept")?;
+            let acl_set = set(&like, ACCESS_ACL, &acl())?;
+            if !acl_set {
+                std::fs::set_permissions(&old, Permissions::from_mode(0o640))?;
+            }
+            let file = staged(tmp.path(), Some(&like))?;
+            let new = tmp.path().join(".new");
+            assert_eq!(std::fs::read(&new)?, b"new");
+            assert_eq!(mode(&new)?, 0o640);
+            let kept = Attributes::of(&file)?;
+            assert!(kept == Attributes::of(&like)?);
+            assert_eq!(kept.extended.contains_key(OsStr::new("user.note")), user);
+            assert_eq!(kept.extended.contains_key(OsStr::new(ACCESS_ACL)), acl_set);
+            assert_eq!(std::fs::read(&old)?, b"old");
+            Ok(())
+        }
+
+        #[test]
+        fn a_read_only_file_keeps_its_user_attributes() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let old = tmp.path().join("old");
+            std::fs::write(&old, b"old")?;
+            let like = File::open(&old)?;
+            set(&like, "user.note", b"kept")?;
+            std::fs::set_permissions(&old, Permissions::from_mode(0o400))?;
+            let file = staged(tmp.path(), Some(&like))?;
+            assert_eq!(mode(&tmp.path().join(".new"))?, 0o400);
+            assert!(Attributes::of(&file)? == Attributes::of(&like)?);
+            Ok(())
+        }
+
+        #[test]
+        fn an_inherited_default_acl_is_removed_from_a_replacement() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let old = tmp.path().join("old");
+            std::fs::write(&old, b"old")?;
+            std::fs::set_permissions(&old, Permissions::from_mode(0o600))?;
+            if !set(&File::open(tmp.path())?, DEFAULT_ACL, &acl())? {
+                return Ok(());
+            }
+            let like = File::open(&old)?;
+            let file = staged(tmp.path(), Some(&like))?;
+            let kept = Attributes::of(&file)?;
+            assert!(!kept.extended.contains_key(OsStr::new(ACCESS_ACL)));
+            assert!(kept == Attributes::of(&like)?);
+            Ok(())
+        }
+
+        #[test]
+        fn a_privileged_file_is_never_replaced() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let old = tmp.path().join("old");
+            std::fs::write(&old, b"old")?;
+            for bits in [0o4755, 0o2755] {
+                std::fs::set_permissions(&old, Permissions::from_mode(bits))?;
+                let like = File::open(&old)?;
+                assert!(matches!(
+                    stage(tmp.path(), Some(&like)),
+                    Err(StageError::Attributes)
+                ));
+                assert_eq!(dir_names(tmp.path())?, vec![OsString::from("old")]);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_new_file_gets_the_usual_mode() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let usual = tmp.path().join("usual");
+            std::fs::write(&usual, b"x")?;
+            staged(tmp.path(), None)?;
+            assert_eq!(mode(&tmp.path().join(".new"))?, mode(&usual)?);
+            Ok(())
+        }
+
+        #[test]
+        fn a_failed_or_refused_stage_leaves_nothing_of_its_own() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let dir = crate::open_dir_nofollow(tmp.path())?;
+            let failed = stage_file_at(dir.as_fd(), OsStr::new(".new"), None, |file| {
+                file.write_all(b"half")?;
+                Err(io::Error::from(Errno::NOSPC))
+            });
+            let Err(StageError::Io(error)) = failed else {
+                return Err(TestError::Unexpected("I/O error expected".into()));
+            };
+            assert_eq!(Errno::from_io_error(&error), Some(Errno::NOSPC));
+            assert!(dir_names(tmp.path())?.is_empty());
+
+            // An existing entry is neither used nor removed, also a link.
+            symlink("missing", tmp.path().join(".new"))?;
+            assert!(matches!(stage(tmp.path(), None), Err(StageError::Io(_))));
+            assert!(tmp.path().join(".new").is_symlink());
+            assert!(!tmp.path().join("missing").exists());
+            for name in ["", ".", "..", "a/b"] {
+                assert!(stage_file_at(dir.as_fd(), OsStr::new(name), None, |_| Ok(())).is_err());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_name_taken_over_by_somebody_else_is_not_removed() -> TestResult {
+            let tmp = tempfile::tempdir()?;
+            let dir = crate::open_dir_nofollow(tmp.path())?;
+            let path = tmp.path().join(".new");
+            let result = stage_file_at(dir.as_fd(), OsStr::new(".new"), None, |file| {
+                file.write_all(b"mine")?;
+                // The first file still exists, so its inode is not used again.
+                std::fs::rename(&path, tmp.path().join("aside"))?;
+                std::fs::write(&path, b"foreign")
+            });
+            assert!(matches!(result, Err(StageError::Io(_))));
+            assert_eq!(std::fs::read(&path)?, b"foreign");
+            Ok(())
+        }
     }
 }

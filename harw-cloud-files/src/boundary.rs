@@ -1,11 +1,11 @@
 //! All object lookup, including metadata for listings, passes through openat2.
 //! Do not fall back when a kernel or seccomp policy lacks these resolution flags.
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -181,6 +181,62 @@ pub(crate) fn open_object(root: &File, rel: &Path) -> io::Result<File> {
         Mode::empty(),
     )?
     .into())
+}
+
+/// Opens a folder without any name rule. Only for the host's own trash,
+/// leftovers and removal, never for a path of a client.
+pub(crate) fn raw_directory(dir: &File, rel: &Path) -> io::Result<File> {
+    let selector = if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    };
+    Ok(openat2(
+        dir,
+        selector,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
+    )?
+    .into())
+}
+
+/// Where the object lies now, however it was moved since it was opened.
+fn kernel_path(file: &File) -> io::Result<PathBuf> {
+    let link = rustix::fs::readlinkat(
+        rustix_linux_procfs::proc_self_fd()?,
+        file.as_raw_fd().to_string(),
+        Vec::new(),
+    )?;
+    Ok(OsString::from_vec(link.into_bytes()).into())
+}
+
+/// Whether a mount point lies at or below the absolute path `literal`.
+pub(crate) fn holds_mount(literal: &Path) -> io::Result<bool> {
+    let table = std::fs::read("/proc/self/mountinfo")?;
+    Ok(table
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
+        .any(|point| Path::new(OsStr::from_bytes(&unescape_octal(point))).starts_with(literal)))
+}
+
+/// The kernel writes space, tab, line feed and backslash as `\040` and so on.
+fn unescape_octal(field: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&first, tail)) = rest.split_first() {
+        if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] = rest {
+            plain.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+            rest = tail;
+        } else {
+            plain.push(first);
+            rest = tail;
+        }
+    }
+    plain
 }
 
 pub(crate) fn revision(m: &Metadata) -> String {
@@ -428,6 +484,37 @@ impl Account {
                 .iter()
                 .any(|p| self.home.join(rel).starts_with(p))
     }
+    /// Whether a change may give an entry this path. A folder whose name starts
+    /// with a dot is never served, so it could not be found again. `rel` is
+    /// relative to the account's home.
+    pub fn may_name(&self, rel: &Path, folder: bool) -> bool {
+        self.allowed(rel)
+            && !(folder
+                && rel
+                    .file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(b".")))
+    }
+    /// The pinned home, for the host's own trash and leftovers.
+    pub fn base(&self) -> &File {
+        &self.pinned
+    }
+    /// Whether `folder` is or contains anything private. `literal` is its
+    /// absolute path. Private objects that were renamed since the start are
+    /// found through their handles; this needs no permission on them.
+    pub fn holds_private(&self, folder: &File, literal: &Path) -> io::Result<bool> {
+        if self.private.iter().any(|path| path.starts_with(literal))
+            || self.private_handles.contains_key(&identity(folder)?)
+        {
+            return Ok(true);
+        }
+        let folder = kernel_path(folder)?;
+        for private in self.private_handles.values() {
+            if kernel_path(private)?.starts_with(&folder) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn verify_directory(&self, dir: &File, approved_root: &File) -> io::Result<()> {
         let home_id = identity(&self.pinned)?;
         let approved_id = identity(approved_root)?;
@@ -461,6 +548,15 @@ impl Account {
         }
         Ok(file)
     }
+    /// The verified folder that holds `rel`. `rel` itself need not exist.
+    pub fn open_parent(&self, root: &File, rel: &Path) -> io::Result<File> {
+        if !permitted(rel) || rel.file_name().is_none() {
+            return Err(denied());
+        }
+        let parent = open_object(root, rel.parent().unwrap_or(Path::new("")))?;
+        self.verify_directory(&parent, root)?;
+        Ok(parent)
+    }
     pub fn open_entry(&self, root: &File, rel: &Path) -> io::Result<File> {
         if !permitted(rel) {
             return Err(denied());
@@ -469,8 +565,7 @@ impl Account {
             self.verify_directory(root, root)?;
             return root.try_clone();
         };
-        let parent = open_object(root, rel.parent().unwrap_or(Path::new("")))?;
-        self.verify_directory(&parent, root)?;
+        let parent = self.open_parent(root, rel)?;
         let file = self.child(&parent, leaf)?;
         self.verify_directory(&parent, root)?;
         Ok(file)
@@ -604,6 +699,69 @@ mod scope_tests {
 #[cfg(test)]
 mod rename_tests {
     use super::*;
+    #[test]
+    fn a_folder_with_something_private_is_found_even_after_a_rename() -> io::Result<()> {
+        let t = tempfile::tempdir()?;
+        let home = t.path().canonicalize()?;
+        let state = home.join("Documents/State");
+        std::fs::create_dir_all(&state)?;
+        std::fs::create_dir_all(home.join("Pictures/deep"))?;
+        let account = Account::at(
+            home.clone(),
+            vec![state.clone()],
+            rustix::process::geteuid().as_raw(),
+        )?;
+        let holds = |rel: &str| {
+            let folder = raw_directory(account.base(), Path::new(rel))?;
+            account.holds_private(&folder, &home.join(rel))
+        };
+        assert!(holds("Documents")?);
+        assert!(holds("Documents/State")?);
+        assert!(!holds("Pictures")?);
+        std::fs::rename(&state, home.join("Pictures/deep/archive"))?;
+        assert!(holds("Pictures")?);
+        assert!(holds("Pictures/deep/archive")?);
+        // The configured place itself stays protected.
+        assert!(holds("Documents")?);
+        Ok(())
+    }
+    #[test]
+    fn a_new_folder_name_may_not_start_with_a_dot() -> io::Result<()> {
+        let t = tempfile::tempdir()?;
+        let account = Account::at(
+            t.path().into(),
+            Vec::new(),
+            rustix::process::geteuid().as_raw(),
+        )?;
+        assert!(account.may_name(Path::new("Documents/.draft"), false));
+        assert!(!account.may_name(Path::new("Documents/.draft"), true));
+        assert!(account.may_name(Path::new("Documents/new"), true));
+        for name in ["Documents/.profile", "Documents/server.key", ".draft/new"] {
+            assert!(!account.may_name(Path::new(name), false), "{name}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn mount_points_are_read_with_their_escapes() -> io::Result<()> {
+        assert_eq!(unescape_octal(br"/mnt/a\040b\134c\9"), br"/mnt/a b\c\9");
+        assert!(holds_mount(Path::new("/proc"))?);
+        let t = tempfile::tempdir()?;
+        assert!(!holds_mount(t.path())?);
+        Ok(())
+    }
+    #[test]
+    fn a_raw_folder_never_leaves_its_start() -> io::Result<()> {
+        let t = tempfile::tempdir()?;
+        std::fs::create_dir(t.path().join(".own"))?;
+        std::os::unix::fs::symlink("/etc", t.path().join("link"))?;
+        let start = File::open(t.path())?;
+        assert!(raw_directory(&start, Path::new(".own")).is_ok());
+        assert!(raw_directory(&start, Path::new("")).is_ok());
+        for outside in ["link", "..", "/etc"] {
+            assert!(raw_directory(&start, Path::new(outside)).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn configured_private_root_stays_denied_after_rename() -> io::Result<()> {
         let t = tempfile::tempdir()?;

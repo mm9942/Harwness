@@ -1,11 +1,39 @@
-//! Mount point for the `Watches` review. It installs nothing, so the host
-//! reports the kind as unavailable. The feature installs its
-//! `AssistantWatchesProvider` here with `install_persistent_uia_watches`.
+//! Mounts the read-only watches of every instance. A device without its own
+//! `watches` enrollment is refused there. The host refuses every device while
+//! this is not installed.
 
-use harw_session_host::HostError;
+use std::{os::fd::AsFd as _, path::Path, sync::Arc};
+
+use harw_fsutil::open_dir_at;
+use harw_session_host::{AssistantGrantAuthority, HostError, uia_grants::PersonalUiaGrantStore};
+use harw_session_store::JobStore;
 
 use super::Mount;
+use crate::personal_uia_workbench::setup::Source;
 
-pub(super) fn install(_mount: &Mount<'_>) -> Result<(), HostError> {
-    Ok(())
+pub(super) fn install(mount: &Mount<'_>) -> Result<(), HostError> {
+    let mut instances = Vec::with_capacity(mount.instances.len());
+    for mounted in mount.instances {
+        let grants: Arc<dyn AssistantGrantAuthority> =
+            Arc::new(PersonalUiaGrantStore::from_directory(
+                open_dir_at(mounted.instance_state.as_fd(), Path::new("grants"))?,
+                mounted.instance.clone(),
+                mount.membership.clone(),
+            )?);
+        instances.push((
+            mounted.instance.clone(),
+            Arc::clone(&mounted.instance_state),
+            mounted.directory.clone(),
+            grants,
+        ));
+    }
+    Source::install_watches(
+        mount.host,
+        mount.home,
+        mount.remote_dir,
+        mount.remote,
+        mount.profile_name,
+        JobStore::new(mount.profile),
+        instances.into_iter(),
+    )
 }

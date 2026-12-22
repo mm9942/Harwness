@@ -12,6 +12,7 @@ use super::{
     AnswerDisposition, AnswerReceipt, FeedCursor, FindingBasis, LiveContainment, QuestionTicket,
     TerminalDisposition, digest_hex, label, uuid_v4,
 };
+use crate::uia::AssistantDefenseProcessor;
 
 pub const MAX_INCIDENT_OCCURRENCES: usize = 32;
 /// For the evidence and the counterevidence list separately.
@@ -19,6 +20,7 @@ pub const MAX_INCIDENT_EVIDENCE: usize = 64;
 pub const MAX_INCIDENT_RECEIPTS: usize = 48;
 pub const MAX_INCIDENT_CANDIDATES: usize = 16;
 pub const MAX_INCIDENT_HYPOTHESES: usize = 8;
+pub const MAX_INCIDENT_ASSESSMENTS: usize = 8;
 /// For each evidence list of one candidate.
 pub const MAX_CANDIDATE_EVIDENCE: usize = 8;
 pub const MAX_ABSORBED: usize = 16;
@@ -495,6 +497,123 @@ pub struct CandidateEntry {
     pub handed_over_unix: Option<i64>,
 }
 
+fn distinct<T: PartialEq>(rows: &[T]) -> bool {
+    rows.iter()
+        .enumerate()
+        .all(|(index, row)| !rows[..index].contains(row))
+}
+
+/// What the chosen model considers likely. It is never a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentLeaning {
+    LikelyHarmful,
+    LikelyLegitimate,
+    Inconclusive,
+}
+
+/// A fixed question for the owner. A model cannot bring its own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentQuestion {
+    ActivityExpected,
+    RecentChangeApproved,
+    TargetOwnerKnown,
+    SensorCoverageRestored,
+    ReceiptReconciled,
+    SimilarFindingsElsewhere,
+}
+
+/// Names only kinds of evidence, because the model never sees a digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssessedHypothesis {
+    pub kind: HypothesisKind,
+    pub supporting: Vec<EvidenceSource>,
+    pub contradicting: Vec<EvidenceSource>,
+}
+
+/// The complete answer of the chosen model. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityAssessment {
+    pub assessment: AssessmentLeaning,
+    pub hypotheses: Vec<AssessedHypothesis>,
+    pub counterevidence: Vec<EvidenceSource>,
+    pub uncertainty: Vec<Uncertainty>,
+    pub next_questions: Vec<AssessmentQuestion>,
+}
+
+impl SecurityAssessment {
+    /// Bounded lists without a repeated value. One source may both support
+    /// and contradict a hypothesis.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        (1..=3).contains(&self.hypotheses.len())
+            && self.hypotheses.iter().enumerate().all(|(index, row)| {
+                distinct(&row.supporting)
+                    && distinct(&row.contradicting)
+                    && !self.hypotheses[..index]
+                        .iter()
+                        .any(|other| other.kind == row.kind)
+            })
+            && distinct(&self.counterevidence)
+            && distinct(&self.uncertainty)
+            && self.next_questions.len() <= 4
+            && distinct(&self.next_questions)
+    }
+
+    /// Whether every named source is one of `sources`.
+    #[must_use]
+    pub fn cites(&self, sources: &[EvidenceSource]) -> bool {
+        self.hypotheses
+            .iter()
+            .flat_map(|row| row.supporting.iter().chain(&row.contradicting))
+            .chain(&self.counterevidence)
+            .all(|source| sources.contains(source))
+    }
+}
+
+/// None is an unknown count, not zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssessmentUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    pub reserved_tokens: u32,
+}
+
+/// One unconfirmed opinion on exact facts, with the place its input went to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentAssessment {
+    pub assistant: String,
+    pub position: FeedCursor,
+    pub record_digest: ContentDigest,
+    /// The facts of the record when the answer was stored.
+    pub bound: FactRevisions,
+    pub processor: AssistantDefenseProcessor,
+    pub input_digest: ContentDigest,
+    pub output_digest: ContentDigest,
+    pub usage: AssessmentUsage,
+    pub result: SecurityAssessment,
+    pub created_unix: i64,
+}
+
+impl IncidentAssessment {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        label(&self.assistant)
+            && self.position.valid()
+            && self.processor.valid()
+            && self.result.valid()
+            && self.created_unix > 0
+            && self.usage.reserved_tokens > 0
+    }
+}
+
 /// An observation of the unchanged target after a receipt, independent of the
 /// enforcement journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +739,10 @@ pub struct IncidentRecord {
     pub hypotheses: Vec<IncidentHypothesis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateEntry>,
+    /// Unconfirmed opinions of the chosen model, oldest first. An older
+    /// version cannot read a record which has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assessments: Vec<IncidentAssessment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipts: Vec<IncidentReceipt>,
     /// At least this many are missing. Zero means none.
@@ -974,6 +1097,7 @@ impl IncidentRecord {
             && self.counterevidence.len() <= MAX_INCIDENT_EVIDENCE
             && self.hypotheses.len() <= MAX_INCIDENT_HYPOTHESES
             && self.candidates.len() <= MAX_INCIDENT_CANDIDATES
+            && self.assessments.len() <= MAX_INCIDENT_ASSESSMENTS
             && self.receipts.len() <= MAX_INCIDENT_RECEIPTS
             && self.absorbed.len() <= MAX_ABSORBED
             && !self.absorbed.contains(&self.id)
@@ -1007,6 +1131,8 @@ impl IncidentRecord {
                         .any(|other| other.candidate.id == candidate.id)
             })
             && self.receipts.iter().all(IncidentReceipt::valid)
+            // The named occurrence may have been dropped since then.
+            && self.assessments.iter().all(IncidentAssessment::valid)
     }
 
     /// The record with everything that is only derived from it.
@@ -1185,6 +1311,7 @@ mod tests {
             counterevidence: Vec::new(),
             hypotheses: Vec::new(),
             candidates: Vec::new(),
+            assessments: Vec::new(),
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
@@ -1213,6 +1340,40 @@ mod tests {
             appended_revision: 1,
             handed_over_unix: None,
         })
+    }
+
+    fn assessment() -> IncidentAssessment {
+        IncidentAssessment {
+            assistant: "assistant-a".into(),
+            position: position(),
+            record_digest: row_digest(),
+            bound: FactRevisions::FIRST,
+            processor: AssistantDefenseProcessor {
+                route: "near".into(),
+                model: "small".into(),
+                destination: "http://127.0.0.1:39101".into(),
+                revision: std::num::NonZeroU64::MIN,
+            },
+            input_digest: ContentDigest::of(b"input"),
+            output_digest: ContentDigest::of(b"output"),
+            usage: AssessmentUsage {
+                input_tokens: None,
+                output_tokens: None,
+                reserved_tokens: 4096,
+            },
+            result: SecurityAssessment {
+                assessment: AssessmentLeaning::Inconclusive,
+                hypotheses: vec![AssessedHypothesis {
+                    kind: HypothesisKind::HarmfulActivity,
+                    supporting: vec![EvidenceSource::FindingRecord],
+                    contradicting: vec![EvidenceSource::FindingRecord],
+                }],
+                counterevidence: vec![EvidenceSource::OperatorAnswer],
+                uncertainty: vec![Uncertainty::SourceGap],
+                next_questions: vec![AssessmentQuestion::ActivityExpected],
+            },
+            created_unix: CREATED,
+        }
     }
 
     fn freeze() -> CandidateOperation {
@@ -1555,6 +1716,94 @@ mod tests {
         let mut receipt = stored;
         receipt["receipts"][0]["phase"] = phase;
         assert!(serde_json::from_value::<IncidentRecord>(receipt).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_an_assessment_keeps_its_form() -> TestResult {
+        let mut record = record()?;
+        let plain = serde_json::to_value(&record)?;
+        assert!(plain.get("assessments").is_none());
+        assert_eq!(serde_json::from_value::<IncidentRecord>(plain)?, record);
+
+        record.assessments = vec![assessment(); MAX_INCIDENT_ASSESSMENTS];
+        assert!(record.valid());
+        let stored = serde_json::to_value(&record)?;
+        // An unknown count is absent, zero is a count.
+        assert_eq!(
+            stored["assessments"][0]["usage"],
+            serde_json::json!({"reserved_tokens": 4096})
+        );
+        assert_eq!(serde_json::from_value::<IncidentRecord>(stored)?, record);
+        record.assessments[0].usage.input_tokens = Some(0);
+        let stored = serde_json::to_value(&record)?;
+        assert_eq!(stored["assessments"][0]["usage"]["input_tokens"], 0);
+
+        // A dropped occurrence must not make the whole store unreadable.
+        record.assessments[0].record_digest = ContentDigest::of(b"dropped");
+        assert!(record.valid());
+        record.assessments.push(assessment());
+        assert!(!record.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn an_assessment_is_complete_bounded_and_without_repetition() -> TestResult {
+        assert!(assessment().valid());
+        let changes: [fn(&mut IncidentAssessment); 11] = [
+            |row| row.assistant.clear(),
+            |row| row.processor.route.clear(),
+            |row| row.usage.reserved_tokens = 0,
+            |row| row.created_unix = 0,
+            |row| row.result.hypotheses.clear(),
+            |row| {
+                let mut again = row.result.hypotheses[0].clone();
+                again.supporting.clear();
+                row.result.hypotheses.push(again);
+            },
+            |row| row.result.hypotheses[0].supporting = vec![EvidenceSource::FindingRecord; 2],
+            |row| row.result.hypotheses[0].contradicting = vec![EvidenceSource::FindingRecord; 2],
+            |row| row.result.counterevidence = vec![EvidenceSource::OperatorAnswer; 2],
+            |row| row.result.uncertainty = vec![Uncertainty::SourceGap; 2],
+            |row| {
+                row.result.next_questions = vec![
+                    AssessmentQuestion::ActivityExpected,
+                    AssessmentQuestion::RecentChangeApproved,
+                    AssessmentQuestion::TargetOwnerKnown,
+                    AssessmentQuestion::SensorCoverageRestored,
+                    AssessmentQuestion::ReceiptReconciled,
+                ];
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut row = assessment();
+            change(&mut row);
+            assert!(!row.valid(), "{index}");
+        }
+
+        let result = assessment().result;
+        let (finding, answer) = (
+            EvidenceSource::FindingRecord,
+            EvidenceSource::OperatorAnswer,
+        );
+        assert!(result.cites(&[finding, answer]));
+        assert!(!result.cites(&[finding]) && !result.cites(&[answer]));
+
+        let whole = serde_json::to_value(&result)?;
+        for field in [
+            "assessment",
+            "hypotheses",
+            "counterevidence",
+            "uncertainty",
+            "next_questions",
+        ] {
+            let mut part = whole.clone();
+            part.as_object_mut().ok_or("object")?.remove(field);
+            assert!(serde_json::from_value::<SecurityAssessment>(part).is_err());
+        }
+        let mut more = whole;
+        more["command"] = serde_json::json!("none");
+        assert!(serde_json::from_value::<SecurityAssessment>(more).is_err());
         Ok(())
     }
 

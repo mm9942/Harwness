@@ -10,7 +10,7 @@ export type Action =
   | { action: "history"; before?: string }
   | { action: "history_part"; cursor: string }
   | { action: "mark_read"; head: string }
-  | { action: "send"; text: string; head: string; recover?: boolean }
+  | { action: "send"; text: string; head: string; recover?: boolean; facts?: string[] }
   | { action: "receipt"; restart: boolean }
   | { action: "settings" | "persona" | "activity" | "export_source" | "preview_cycle" }
   | { action: "lifecycle" | "setup" | "assigned_incidents" }

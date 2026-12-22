@@ -56,7 +56,7 @@ import uniffi.harw_mobile_ffi.ManageConfigEntry
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.setLocalImageConcurrency
 
-internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal, PersonalUia, AssistantLocal, AssistantCloud }
+internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal, PersonalUia, AssistantLocal, AssistantCloud, SystemSetup }
 
 /** Eltern-Route fuer Zurueck; `null` = Einstellungen schliessen. */
 internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route) {
@@ -65,7 +65,7 @@ internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route)
     SettingsRoute.Providers, SettingsRoute.Agents, SettingsRoute.Jobs, SettingsRoute.LocalModels,
     SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Knowledge,
     SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet, SettingsRoute.Terminal,
-    SettingsRoute.AssistantLocal, SettingsRoute.AssistantCloud -> SettingsRoute.Hub
+    SettingsRoute.AssistantLocal, SettingsRoute.AssistantCloud, SettingsRoute.SystemSetup -> SettingsRoute.Hub
     SettingsRoute.Uias -> SettingsRoute.AssistantLocal
 }
 
@@ -267,6 +267,9 @@ internal fun SettingsHub(
         HarwHeader(title = stringResource(R.string.settings_hub_title), onBack = onBack) {}
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
             HubSection(stringResource(R.string.settings_hub_profile_section), first = true) {
+                HubRow(stringResource(R.string.system_setup_title), stringResource(R.string.system_setup_summary), null) {
+                    onOpen(SettingsRoute.SystemSetup)
+                }
                 HubRow(stringResource(R.string.settings_hub_connection), connectionSubtitle(state), null) { onOpen(SettingsRoute.Connection) }
                 HubRow(stringResource(R.string.fleet_screen_title), stringResource(R.string.settings_hub_fleet_detail), null) { onOpen(SettingsRoute.Fleet) }
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -887,7 +890,7 @@ private fun ConfigEditDialog(
     )
 }
 
-private fun openNotificationSettings(context: Context) {
+internal fun openNotificationSettings(context: Context) {
     try {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)

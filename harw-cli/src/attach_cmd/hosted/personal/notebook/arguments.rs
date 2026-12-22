@@ -239,14 +239,12 @@ impl Arguments {
                     Zeroizing::default()
                 };
                 match page.review {
-                    Some(review) if full::token(&review) => {
-                        NotebookCommand::Full(FullNote::List {
-                            query,
-                            archived,
-                            offset: page.offset,
-                            review,
-                        })
-                    }
+                    Some(review) if full::token(&review) => NotebookCommand::Full(FullNote::List {
+                        query,
+                        archived,
+                        offset: page.offset,
+                        review,
+                    }),
                     review => NotebookCommand::List {
                         query,
                         archived,
@@ -393,7 +391,7 @@ mod tests {
         let next = ["runs", "--schedule", "watch", "--after", "work:7"];
         assert!(request(&next).is_err());
         assert!(matches!(
-            request(&[&next[..], &["--review", "1.2.3.proof"]].concat())?,
+            request(&[&next[..], &["--review", "1.2.3.proof"][..]].concat())?,
             Request::Command(
                 NotebookCommand::Runs { after: Some(after), review: Some(review), .. },
                 None,
@@ -402,12 +400,12 @@ mod tests {
         let save = ["save-run", "--schedule", "watch", "--run", "work:7"];
         assert!(request(&save).is_err());
         assert!(matches!(
-            request(&[&save[..], &["--review", "1.2.3.proof"]].concat())?,
+            request(&[&save[..], &["--review", "1.2.3.proof"][..]].concat())?,
             Request::Command(NotebookCommand::SaveRun { schedule, run, review }, None)
                 if schedule == "watch" && run.as_str() == "work:7" && review == "1.2.3.proof"
         ));
         let blank = ["save-run", "--schedule", "watch", "--run", " "];
-        assert!(request(&[&blank[..], &["--review", "1.2.3.proof"]].concat()).is_err());
+        assert!(request(&[&blank[..], &["--review", "1.2.3.proof"][..]].concat()).is_err());
         Ok(())
     }
 

@@ -73,13 +73,14 @@ pub use result_decision::{
     MobileResultDecisionReview, MobileResultDecisionRow,
 };
 pub use teams::{
-    MobileBlockedReason, MobileCheckOutcome, MobileContribution, MobileContributionCheck,
-    MobileContributionDraft, MobileContributionKind, MobileContributionOutput,
-    MobileContributionReceipt, MobileContributionSpec, MobileContributionState, MobileTeam,
-    MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
-    MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
-    MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
-    MobileTeamsSection,
+    MobileBlockedReason, MobileCheckOutcome, MobileComparison, MobileComparisonRow,
+    MobileContribution, MobileContributionCheck, MobileContributionDraft, MobileContributionKind,
+    MobileContributionOutput, MobileContributionReceipt, MobileContributionSpec,
+    MobileContributionState, MobileTaskAnswer, MobileTaskDraft, MobileTaskRecipient,
+    MobileTaskShare, MobileTeam, MobileTeamContent, MobileTeamDraft, MobileTeamEvidence,
+    MobileTeamGoal, MobileTeamGrant, MobileTeamMember, MobileTeamProposal, MobileTeamRole,
+    MobileTeamSharedItem, MobileTeamStep, MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage,
+    MobileTeamsResult, MobileTeamsReview, MobileTeamsSection,
 };
 pub use topics::{
     MobileEvidenceStance, MobileEvidenceState, MobileHypothesis, MobileHypothesisActor,

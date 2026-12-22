@@ -72,7 +72,7 @@
     <string name="uia_defense_duty_diagnose">Ursache suchen</string>
     <string name="uia_defense_duty_diagnose_detail">Untersucht einen Befund genauer.</string>
     <string name="uia_defense_duty_chat_evidence">Belege im Chat besprechen</string>
-    <string name="uia_defense_duty_chat_evidence_detail">Darf freigegebene Belege im Gespräch nennen.</string>
+    <string name="uia_defense_duty_chat_evidence_detail">Darf freigegebene Belege im Gespräch nennen. Ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port der Befunde.</string>
     <string name="uia_defense_duty_custody">Beweisprotokoll führen</string>
     <string name="uia_defense_duty_custody_detail">Hält fest, wer welchen Beleg gesehen hat.</string>
     <string name="uia_defense_observe_only">Nur beobachten</string>

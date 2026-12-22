@@ -1,12 +1,21 @@
 //! One instance-local journal. It holds references to committed events and
-//! typed, approved values. There is no transcript or unrestricted prompt here.
+//! typed, approved values. Short notes are the only free text, each with its
+//! source and state. There is no transcript or unrestricted prompt here.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use harw_runtime::personal_persona::{
+    catalog::{FieldSpec, built_in, owner_field_id},
+    claim::{Claim, ClaimState},
+};
 
 use super::*;
 
 const MAX_OBSERVATIONS: usize = 1024;
 const MAX_REQUESTS: usize = 32;
+/// Notes share one bounded journal with the persona history.
+pub(super) const MAX_CLAIMS: usize = 96;
+pub(super) const MAX_OWNER_FIELDS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +141,13 @@ pub(in crate::personal_uia_persona) struct State {
     /// The newest applied remote requests, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     requests: Vec<Request>,
+    /// Short notes under the ID of their statement. No persona revision, no
+    /// disclosure and no approval depends on them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claims: BTreeMap<ContentDigest, Claim>,
+    /// Note fields the owner added to the built-in ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claim_fields: BTreeMap<String, FieldSpec>,
 }
 
 impl State {
@@ -243,6 +259,26 @@ impl State {
                 return Err(HostError::Revoked);
             }
         }
+        self.validate_claims()
+    }
+
+    /// Every read runs this. The clock and the bounds of a field are left out,
+    /// so an expired note never makes the history unreadable.
+    fn validate_claims(&self) -> Result<(), HostError> {
+        if self.claims.len() > MAX_CLAIMS
+            || self.claim_fields.len() > MAX_OWNER_FIELDS
+            || self
+                .claim_fields
+                .iter()
+                .any(|(id, spec)| !owner_field_id(id) || !spec.valid())
+            || self.claims.iter().any(|(id, claim)| {
+                !claim.valid()
+                    || self.claim_spec(&claim.field).is_none()
+                    || claim.id().ok() != Some(*id)
+            })
+        {
+            return Err(HostError::Revoked);
+        }
         Ok(())
     }
 
@@ -251,6 +287,7 @@ impl State {
             json!({
                 "field":field, "subject":field.subject(), "pinned":self.pins.contains(&field),
                 "owner_override":snapshot.fields.owner().owns(field),
+                "sensitivity":field.sensitivity(),
             })
         });
         // Readable projection only. The stored policy keeps its exact deadline.
@@ -272,6 +309,7 @@ impl State {
             "observations":self.checks.len(), "last":self.checks.last(),
             "pending":self.pending.iter().map(|row| row.event).collect::<Vec<_>>(),
             "incomplete":self.incomplete,
+            "notes":{"active":self.claims.len() - self.proposals(), "proposed":self.proposals()},
         })
     }
 
@@ -310,10 +348,87 @@ impl State {
     }
 
     /// Discard what still waits from the conversation. Only one conversation
-    /// feeds this journal, so that is every waiting message.
+    /// feeds this journal, so that is every waiting message and every proposed
+    /// note that cites one. Accepted notes stay, as learned values do.
     pub(super) fn exclude_conversation(&mut self) {
         self.pending.clear();
         self.incomplete.clear();
+        self.claims
+            .retain(|_, claim| claim.state != ClaimState::Proposed || !claim.from_conversation());
+    }
+
+    pub(super) fn claims(&self) -> &BTreeMap<ContentDigest, Claim> {
+        &self.claims
+    }
+
+    pub(super) fn owner_fields(&self) -> &BTreeMap<String, FieldSpec> {
+        &self.claim_fields
+    }
+
+    pub(super) fn claim_spec(&self, id: &str) -> Option<FieldSpec> {
+        built_in(id).or_else(|| self.claim_fields.get(id).copied())
+    }
+
+    /// How many notes wait for an Owner device.
+    pub(super) fn proposals(&self) -> usize {
+        self.claims
+            .values()
+            .filter(|claim| claim.state == ClaimState::Proposed)
+            .count()
+    }
+
+    /// Drop expired notes and store this one. False means that there is no
+    /// room, then the note is not stored.
+    pub(super) fn put_claim(&mut self, claim: Claim, now: Timestamp) -> Result<bool, HostError> {
+        let spec = self.claim_spec(&claim.field).ok_or(HostError::Revoked)?;
+        let id = claim.id().map_err(|_| HostError::Revoked)?;
+        self.claims.retain(|_, known| !known.expired(now));
+        let others = self.claims.len() - usize::from(self.claims.contains_key(&id));
+        let in_field = self
+            .claims
+            .iter()
+            .filter(|(known, other)| **known != id && other.field == claim.field)
+            .count();
+        if others >= MAX_CLAIMS || in_field >= usize::from(spec.max_entries) {
+            return Ok(false);
+        }
+        self.claims.insert(id, claim);
+        Ok(true)
+    }
+
+    /// Activate a proposed note. The caller has checked it again.
+    pub(super) fn accept_claim(&mut self, id: ContentDigest) -> Result<(), HostError> {
+        let claim = self
+            .claims
+            .get_mut(&id)
+            .filter(|claim| claim.state == ClaimState::Proposed)
+            .ok_or(HostError::NotFound)?;
+        claim.state = ClaimState::Active;
+        Ok(())
+    }
+
+    pub(super) fn remove_claim(&mut self, id: ContentDigest) -> bool {
+        self.claims.remove(&id).is_some()
+    }
+
+    /// False means that there is no room for another field.
+    pub(super) fn add_field(&mut self, id: &str, spec: FieldSpec) -> Result<bool, HostError> {
+        if !owner_field_id(id) || !spec.valid() || self.claim_fields.contains_key(id) {
+            return Err(HostError::Revoked);
+        }
+        if self.claim_fields.len() >= MAX_OWNER_FIELDS {
+            return Ok(false);
+        }
+        self.claim_fields.insert(id.to_owned(), spec);
+        Ok(true)
+    }
+
+    /// Remove a field of the owner together with its notes. A built-in field
+    /// cannot be removed.
+    pub(super) fn remove_field(&mut self, id: &str) -> Result<(), HostError> {
+        self.claim_fields.remove(id).ok_or(HostError::NotFound)?;
+        self.claims.retain(|_, claim| claim.field != id);
+        Ok(())
     }
 
     pub(super) fn forget(&mut self, snapshot: &Snapshot, slot: Slot) -> PersonalPersonaOverrides {

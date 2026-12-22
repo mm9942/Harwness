@@ -57,6 +57,7 @@
     <string name="uia_watches_events">Gemeldete Ereignisse: %1$s</string>
     <string name="uia_watches_last_event">Letztes Ereignis: %1$s</string>
     <string name="uia_watches_ends">Endet: %1$s</string>
+    <string name="uia_watches_endless">Kein Ende. Sie läuft, bis du sie beendest.</string>
     <string name="uia_watches_once">Einmal melden, dann beenden</string>
     <string name="uia_watches_max_events">Endet nach so vielen Ereignissen: %1$s</string>
     <string name="uia_watches_pick_source">Was soll beobachtet werden?</string>

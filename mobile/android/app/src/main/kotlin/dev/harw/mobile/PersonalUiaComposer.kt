@@ -2,13 +2,19 @@ package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,6 +34,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
+import uniffi.harw_mobile_ffi.personalMemoryMessage
 
 private const val MaxPersonalUiaMessageBytes = 4 * 1024
 
@@ -105,6 +113,7 @@ internal fun PersonalUiaComposer(
     canSubmitNow: () -> Boolean,
     readingPart: () -> Boolean,
     onSubmit: (String) -> Unit,
+    picks: PersonalUiaMemoryPicks? = null,
 ) {
     if (permit.used) return
     val currentProof by rememberUpdatedState(canSubmitNow)
@@ -136,7 +145,26 @@ internal fun PersonalUiaComposer(
         while (paused() || currentProof()) delay(500)
         expired = true
     }
+    LaunchedEffect(picks, picks?.rows?.isEmpty()) {
+        // Shows in time that an entry has to be chosen again. It never contacts the server.
+        while (picks != null && picks.rows.isNotEmpty()) {
+            picks.refresh()
+            delay(1_000)
+        }
+    }
     val valid = validPersonalUiaMessage(permit.draft)
+    val fits = picks?.fits(permit.draft) ?: true
+    if (picks != null && (picks.rows.isNotEmpty() || picks.refused)) MemoryPickChips(picks)
+    val command = picks != null && picks.rows.isNotEmpty() && permit.draft.trimStart().startsWith("/")
+    // The names of the entries count toward the same limit.
+    val tooLong = valid && !fits && !command && picks?.rows?.all { it.current } == true
+    if (command) {
+        Text(
+            stringResource(R.string.memory_pick_command),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
     val palette = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
@@ -144,13 +172,13 @@ internal fun PersonalUiaComposer(
             onValueChange = { if (!permit.invalidated && it.length <= MaxPersonalUiaMessageBytes) permit.draft = it },
             label = { Text(label) },
             supportingText = { Text(limitLabel) },
-            isError = permit.draft.isNotBlank() && !valid,
+            isError = permit.draft.isNotBlank() && (!valid || tooLong),
             minLines = 1,
             maxLines = 4,
             modifier = Modifier.weight(1f),
         )
         FilledIconButton(
-            enabled = valid && !paused(),
+            enabled = valid && fits && !paused(),
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = palette.harwAccentButtonContainer(true),
                 contentColor = palette.harwAccentButtonContent(true),
@@ -159,13 +187,64 @@ internal fun PersonalUiaComposer(
             ),
             onClick = {
                 val text = permit.draft
-                if (!paused() && validPersonalUiaMessage(text) && canSubmitNow() && permit.consume()) {
+                // Null keeps the draft and the proof while an entry has to be chosen again.
+                val message = if (picks == null) text else picks.compose(text)
+                if (message != null && !paused() && validPersonalUiaMessage(message) && canSubmitNow() && permit.consume()) {
                     permit.draft = ""
-                    onSubmit(text)
+                    onSubmit(message)
                 }
             },
         ) { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = sendLabel) }
     }
+}
+
+/** Entries of the next message. Each one stays until the owner removes it or chooses it again. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MemoryPickChips(picks: PersonalUiaMemoryPicks) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        picks.rows.forEach { row ->
+            val entry = stringResource(R.string.memory_pick_entry, row.space, row.fact, row.revision.toString())
+            InputChip(
+                selected = row.current,
+                onClick = { picks.remove(picks.position(row.space, row.fact)) },
+                label = { Text(if (row.current) entry else stringResource(R.string.memory_pick_stale, entry)) },
+                trailingIcon = {
+                    Icon(
+                        Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.memory_pick_detach, entry),
+                        modifier = Modifier.size(InputChipDefaults.IconSize),
+                    )
+                },
+            )
+        }
+    }
+    val notices = listOfNotNull(
+        R.string.memory_pick_again.takeIf { picks.rows.any { row -> !row.current } },
+        R.string.memory_pick_refused.takeIf { picks.refused },
+    )
+    notices.forEach { notice ->
+        Text(
+            stringResource(notice),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+}
+
+/** A visible message. One that named entries shows them as its sources, not as a command. */
+@Composable
+internal fun PersonalUiaMessageText(role: MobilePersonalUiaMessageRole, text: String) {
+    val recalled = remember(role, text) {
+        if (role == MobilePersonalUiaMessageRole.USER) personalMemoryMessage(text) else null
+    }
+    if (recalled != null) {
+        Text(
+            stringResource(R.string.memory_pick_sources, recalled.entries.joinToString(" · ")),
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+    Text(recalled?.text ?: text, style = MaterialTheme.typography.bodyMedium)
 }
 
 /** Two unsent texts as one, or null if they are too long together. */

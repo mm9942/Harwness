@@ -3315,7 +3315,9 @@ version = "0.11.0"
 dependencies = [
  "blake3",
  "clap",
+ "harw-fsutil",
  "harw-protocol",
+ "harw-sealed-files",
  "harw-untrusted-text",
  "hex",
  "nix 0.31.3",
@@ -5405,12 +5407,19 @@ name = "harw-sealed-files"
 version = "0.11.0"
 dependencies = [
  "aws-lc-rs",
+ "blake3",
  "chacha20poly1305 0.11.0",
  "getrandom 0.4.3",
+ "harw-fsutil",
  "harw-protocol",
  "harw-session-remote",
  "harw-types",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zeroize",
 ]
 

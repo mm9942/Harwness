@@ -117,7 +117,18 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        let preferences = preferences(target, IsolationScope::FILES, false);
+        self.dial_hub_files_lane(target, 0, timeout).await
+    }
+
+    /// Dials the authenticated Onion route on the circuit group of one Files
+    /// lane. An unknown lane fails before the dial.
+    pub async fn dial_hub_files_lane(
+        &self,
+        target: &OnionLocator,
+        lane: u8,
+        timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        let preferences = preferences(target, IsolationScope::files_lane(lane)?, false);
         self.dial(
             &self.hub,
             target.host(),

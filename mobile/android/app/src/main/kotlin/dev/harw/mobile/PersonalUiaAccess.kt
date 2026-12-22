@@ -30,6 +30,9 @@ internal class PersonalUiaAccess(
     /** Presence last read on this visit, shared by the header and the activity view. */
     val workPresence = androidx.compose.runtime.mutableStateOf<PersonalUiaWorkPresence?>(null)
 
+    /** Entries for the next message of this visit only. */
+    val memoryPicks = PersonalUiaMemoryPicks { if (current()) visit.memoryPicks() else null }
+
     fun presentation() = if (current()) visit.presentation() else null
 
     /** Functions the selected coordinator offers on this visit now. A retired visit offers none. */
@@ -217,12 +220,6 @@ internal class PersonalUiaAccess(
         return null
     }
 
-    /** The caller closes the view. */
-    fun liveReply() = if (current()) visit.liveReply() else null
-
-    fun liveReplyMissing(live: uniffi.harw_mobile_ffi.MobilePersonalUiaLive) =
-        current() && visit.liveReplyMissing(live)
-
     suspend fun permissions(entry: PersonalUiaEntry) =
         if (matchesSelection(entry)) visit.permissions().takeIf { matchesSelection(entry) } else null
 
@@ -329,6 +326,7 @@ internal class PersonalUiaAccess(
     fun retire() {
         requestedSuggestion.value = null
         workPresence.value = null
+        memoryPicks.clear()
         visit.retire()
     }
 }

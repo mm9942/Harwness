@@ -3,7 +3,7 @@
 //! no text, provider argument, proxy, session mutation or log export method.
 pub mod context;
 
-use harw_types::{ApprovalId, DeviceId, NodeId, SessionId, TenantId};
+use harw_types::{ApprovalId, DeviceId, NodeId, SessionId, TenantId, TurnId};
 use serde::{Deserialize, Serialize};
 
 use crate::HostedState;
@@ -17,6 +17,10 @@ pub const MAX_LEASE_SECS: u16 = 600;
 pub const MAX_CAPTURE_EVENTS: u16 = 512;
 /// Every event of this closed schema is shorter, including two decimal u64s.
 pub const MAX_EVENT_BYTES: u32 = 128;
+/// The same for an event of a correlated capture.
+pub const MAX_EVENT_V2_BYTES: u32 = 256;
+/// Without a frame for this long after new data, a phone reports a stall.
+pub const UI_STALL_MS: u64 = 3_000;
 pub const MAX_CAPTURE_BYTES: u32 = 64 * 1024;
 pub const INVITATION_SECS: u64 = 120;
 /// Rows of one standing answer. Keeps it below the 8 KiB message limit.
@@ -95,6 +99,17 @@ pub enum DiagnosticDomain {
     Stream,
     Chat,
     Onion,
+    /// What the phone received and showed of the open chat: its display stages
+    /// and the closed stages of the stream that feeds them. A stalled display
+    /// can be told from a stalled stream only with both. Only a phone which
+    /// knows correlated captures offers it.
+    Ui,
+}
+
+/// Only a server or a phone with [`DiagnosticDomain::Ui`] knows correlated
+/// captures. Any other phone would lose its whole share on such a command.
+fn correlates(kind: EndpointKind, domain: DiagnosticDomain) -> bool {
+    kind == EndpointKind::Server || domain == DiagnosticDomain::Ui
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,7 +147,9 @@ impl EndpointDescriptor {
                 // v1 viewer cannot read the full inspection.
                 DiagnosticOperation::Capabilities
                 | DiagnosticOperation::StartCaptureV2 { .. }
-                | DiagnosticOperation::InspectV2 { .. } => false,
+                | DiagnosticOperation::InspectV2 { .. }
+                | DiagnosticOperation::StartCorrelated { .. }
+                | DiagnosticOperation::ReadCorrelated { .. } => false,
                 _ => true,
             }
     }
@@ -148,6 +165,10 @@ impl EndpointDescriptor {
                     *duration_secs <= self.remaining_secs
                 }
                 DiagnosticOperation::InspectV2 { .. } => self.kind == EndpointKind::Server,
+                DiagnosticOperation::StartCorrelated { duration_secs, .. } => {
+                    correlates(self.kind, self.domain) && *duration_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::ReadCorrelated { .. } => correlates(self.kind, self.domain),
                 _ => self.allows(operation),
             }
     }
@@ -289,6 +310,11 @@ impl GrantTerms {
                     max_events,
                     max_bytes,
                     ..
+                }
+                | DiagnosticOperation::StartCorrelated {
+                    max_events,
+                    max_bytes,
+                    ..
                 } => {
                     self.rights.capture
                         && *max_events <= self.max_events
@@ -296,7 +322,8 @@ impl GrantTerms {
                 }
                 DiagnosticOperation::StartCapture { .. }
                 | DiagnosticOperation::StopCapture { .. }
-                | DiagnosticOperation::CaptureStatus { .. } => self.rights.capture,
+                | DiagnosticOperation::CaptureStatus { .. }
+                | DiagnosticOperation::ReadCorrelated { .. } => self.rights.capture,
                 DiagnosticOperation::Subscribe { .. }
                 | DiagnosticOperation::Next { .. }
                 | DiagnosticOperation::Unsubscribe { .. } => self.rights.subscribe,
@@ -406,12 +433,12 @@ impl CaptureBudget {
         }
     }
 
-    /// Account for one recorded event by its serialized size.
-    pub fn charge(&mut self, event: &DiagnosticEvent) {
+    /// Account for one recorded event of either version by its serialized size.
+    pub fn charge(&mut self, event: &impl Serialize) {
         let size = serde_json::to_vec(event)
             .ok()
             .and_then(|encoded| u32::try_from(encoded.len()).ok())
-            .unwrap_or(MAX_EVENT_BYTES);
+            .unwrap_or(MAX_EVENT_V2_BYTES);
         self.events = self.events.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(size);
     }
@@ -420,6 +447,12 @@ impl CaptureBudget {
     #[must_use]
     pub fn spent(&self) -> bool {
         self.events == 0 || self.bytes < MAX_EVENT_BYTES
+    }
+
+    /// Like [`Self::spent`] for a correlated capture with its longer events.
+    #[must_use]
+    pub fn spent_v2(&self) -> bool {
+        self.events == 0 || self.bytes < MAX_EVENT_V2_BYTES
     }
 }
 
@@ -507,6 +540,19 @@ impl EndpointDescriptorV2 {
                         && operation.valid()
                         && *duration_secs <= self.remaining_secs
                 }
+                DiagnosticOperation::StartCorrelated { duration_secs, .. } => {
+                    self.protocol >= 2
+                        && self.rights.capture
+                        && operation.valid()
+                        && correlates(self.kind, self.domain)
+                        && *duration_secs <= self.remaining_secs
+                }
+                DiagnosticOperation::ReadCorrelated { .. } => {
+                    self.protocol >= 2
+                        && self.rights.capture
+                        && operation.valid()
+                        && correlates(self.kind, self.domain)
+                }
                 DiagnosticOperation::InspectV2 { .. } => {
                     self.protocol >= 2
                         && self.rights.read
@@ -565,6 +611,22 @@ pub enum DiagnosticOperation {
     InspectV2 {
         session: SessionId,
     },
+    /// A capture on one of two compared sources. The viewer sends the same id
+    /// to both. It ends like any other capture with that number. Only a server
+    /// or a phone with [`DiagnosticDomain::Ui`] knows this and the next one.
+    StartCorrelated {
+        id: CorrelationId,
+        purpose: CapturePurpose,
+        duration_secs: u16,
+        max_events: u16,
+        max_bytes: u32,
+    },
+    /// Read what this source recorded since the correlated capture started,
+    /// and its latest stages.
+    ReadCorrelated {
+        id: CorrelationId,
+        after: u64,
+    },
 }
 
 fn valid_duration(seconds: u16) -> bool {
@@ -603,7 +665,79 @@ impl DiagnosticOperation {
             | Self::Unsubscribe { id }
             | Self::CaptureStatus { id }
             | Self::StopCapture { id } => *id != 0,
+            Self::StartCorrelated {
+                id,
+                duration_secs,
+                max_events,
+                max_bytes,
+                ..
+            } => {
+                id.get() != 0
+                    && valid_duration(*duration_secs)
+                    && valid_budget(*max_events, *max_bytes)
+                    && *max_bytes >= MAX_EVENT_V2_BYTES
+            }
+            Self::ReadCorrelated { id, .. } => id.get() != 0,
         }
+    }
+}
+
+/// Random and chosen by the viewer for one capture. It is the capture id on
+/// every source and the key of its aliases.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CorrelationId(u64);
+
+impl CorrelationId {
+    /// `None` for 0, which no capture has.
+    #[must_use]
+    pub fn new(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self(value))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Computed at each source, so the raw ids never leave it. Both sources
+    /// know the same ids and get the same alias. Without a turn it names the
+    /// chat.
+    #[must_use]
+    pub fn alias(self, session: &SessionId, turn: Option<&TurnId>) -> CaptureAlias {
+        let key = blake3::derive_key(
+            "harw endpoint.diagnostics.v2 capture alias",
+            &self.0.to_le_bytes(),
+        );
+        let session = session.as_str().as_bytes();
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        hasher.update(&(session.len() as u64).to_le_bytes());
+        hasher.update(session);
+        match turn {
+            None => {
+                hasher.update(&[0]);
+            }
+            Some(turn) => {
+                hasher.update(&[1]);
+                hasher.update(turn.as_str().as_bytes());
+            }
+        }
+        let mut alias = [0; 8];
+        alias.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+        CaptureAlias(u64::from_le_bytes(alias))
+    }
+}
+
+/// Stands for a chat or turn within one capture only. The next capture has
+/// other aliases for the same chat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CaptureAlias(u64);
+
+impl CaptureAlias {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
     }
 }
 
@@ -636,15 +770,37 @@ pub enum DiagnosticStage {
     /// First output or usage seen from the provider, never a count or text.
     ProviderFirstByte,
     ProviderStreamFinished,
+    /// The phone applied received data to the state of the chat.
+    ReducerApplied,
+    /// The phone showed a frame with that state.
+    FrameRendered,
+    /// Data was received or applied, but no frame followed for
+    /// [`UI_STALL_MS`]. Measured by the phone itself.
+    UiStalled,
 }
 
 impl DiagnosticStage {
-    /// The provider milestones. A released v1 viewer cannot parse them.
+    /// A released v1 viewer cannot parse them.
     #[must_use]
     pub const fn requires_v2(self) -> bool {
+        self.is_provider() || self.is_ui()
+    }
+
+    /// The milestones of a model request.
+    #[must_use]
+    pub const fn is_provider(self) -> bool {
         matches!(
             self,
             Self::ProviderRequestStarted | Self::ProviderFirstByte | Self::ProviderStreamFinished
+        )
+    }
+
+    /// What the display of a phone did.
+    #[must_use]
+    pub const fn is_ui(self) -> bool {
+        matches!(
+            self,
+            Self::ReducerApplied | Self::FrameRendered | Self::UiStalled
         )
     }
 }
@@ -791,8 +947,118 @@ impl SessionInspect {
             && self
                 .provider_stage
                 .value()
-                .is_none_or(|stage| stage.requires_v2())
+                .is_none_or(|stage| stage.is_provider())
     }
+}
+
+/// An event of a correlated capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticEventV2 {
+    /// Random per recording origin. `sequence` and `elapsed_ms` compare only
+    /// within one epoch.
+    pub source_epoch: u64,
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    /// Unix milliseconds on the source's clock. The clocks may differ, so
+    /// never order by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_time: Option<u64>,
+    /// The event may have happened up to this much before `elapsed_ms`.
+    /// `None` means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_ms: Option<u64>,
+    /// The turn, or the chat if no turn is known. `None` if neither is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<CaptureAlias>,
+    pub stage: DiagnosticStage,
+}
+
+/// The latest stage per lane when the source answered, with its age on the
+/// source's own clock. It may be older than the capture, because a freeze
+/// starts before anyone looks. A source leaves a lane which it cannot measure
+/// `Unknown`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastProgress {
+    pub ui: Observed<DiagnosticStage>,
+    pub stream: Observed<DiagnosticStage>,
+    pub server: Observed<DiagnosticStage>,
+}
+
+impl LastProgress {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.ui.value().is_none_or(|stage| stage.is_ui())
+            && [self.stream, self.server]
+                .iter()
+                .all(|lane| lane.value().is_none_or(|stage| !stage.is_ui()))
+    }
+}
+
+/// What one source of a correlated capture knows. The viewer relates two
+/// sources only by its own send and receive times, which gives a range and
+/// never an exact time.
+///
+/// A phone under a grant for [`DiagnosticDomain::Ui`]
+/// - records its display stages at most 4 times per second and the closed
+///   stream stages of the open chat,
+/// - keeps `last.ui` and `last.stream` current even if it skips events,
+/// - leaves `last.server` `Unknown`,
+/// - uses a random epoch other than 0 for each window,
+/// - answers only events recorded after the capture started.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrelatedPage {
+    pub id: CorrelationId,
+    pub source_epoch: u64,
+    /// The source's monotonic clock when it answered.
+    pub elapsed_ms: u64,
+    /// The chat shown or shared now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<CaptureAlias>,
+    pub last: LastProgress,
+    pub cursor: u64,
+    pub gap: bool,
+    pub remaining_secs: u16,
+    pub events: Vec<DiagnosticEventV2>,
+}
+
+impl CorrelatedPage {
+    fn valid_for(&self, id: CorrelationId, after: u64) -> bool {
+        self.id == id
+            && self.source_epoch != 0
+            && valid_duration(self.remaining_secs)
+            && self.last.valid()
+            && self.events.len() <= MAX_PAGE_EVENTS
+            && self.events.iter().all(|event| {
+                event.source_epoch == self.source_epoch && event.elapsed_ms <= self.elapsed_ms
+            })
+            && continues(
+                after,
+                self.cursor,
+                self.gap,
+                self.events
+                    .iter()
+                    .map(|event| (event.sequence, event.elapsed_ms)),
+            )
+    }
+}
+
+/// Whether events, given by sequence and time, ascend from `after` to `cursor`.
+fn continues(after: u64, cursor: u64, gap: bool, events: impl Iterator<Item = (u64, u64)>) -> bool {
+    let mut last: Option<(u64, u64)> = None;
+    for (sequence, elapsed_ms) in events {
+        let ascends = match last {
+            Some((earlier, until)) => sequence > earlier && elapsed_ms >= until,
+            None => sequence > after,
+        };
+        if !ascends {
+            return false;
+        }
+        last = Some((sequence, elapsed_ms));
+    }
+    (gap || cursor >= after) && last.is_none_or(|(sequence, _)| sequence == cursor)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -835,6 +1101,9 @@ pub enum DiagnosticResult {
     InspectionV2 {
         last_event_age_ms: Option<u64>,
         inspect: Box<SessionInspect>,
+    },
+    Correlated {
+        page: Box<CorrelatedPage>,
     },
 }
 
@@ -903,15 +1172,37 @@ impl DiagnosticResult {
                         Op::Snapshot { .. } => remaining_secs.is_none(),
                         _ => remaining_secs.is_some_and(valid_duration),
                     }
-                    && (*gap || *cursor >= *after)
-                    && events
-                        .first()
-                        .is_none_or(|first| first.sequence > *after && first.sequence > 0)
-                    && events.windows(2).all(|pair| {
-                        pair[0].sequence < pair[1].sequence
-                            && pair[0].elapsed_ms <= pair[1].elapsed_ms
-                    })
-                    && events.last().is_none_or(|last| last.sequence == *cursor)
+                    && continues(
+                        *after,
+                        *cursor,
+                        *gap,
+                        events
+                            .iter()
+                            .map(|event| (event.sequence, event.elapsed_ms)),
+                    )
+            }
+            // A read after the end says why it ended. No alias is computed
+            // any more.
+            (
+                Self::Capture {
+                    id,
+                    state,
+                    remaining_secs,
+                },
+                Op::StartCorrelated { id: expected, .. }
+                | Op::ReadCorrelated { id: expected, .. },
+            ) => {
+                *id == expected.get()
+                    && match state {
+                        CaptureState::Active => {
+                            valid_duration(*remaining_secs)
+                                && matches!(operation, Op::StartCorrelated { .. })
+                        }
+                        _ => *remaining_secs == 0,
+                    }
+            }
+            (Self::Correlated { page }, Op::ReadCorrelated { id, after }) => {
+                page.valid_for(*id, *after)
             }
             _ => false,
         }
@@ -1000,6 +1291,11 @@ pub enum EndpointRequest {
     WithdrawStanding {
         id: u64,
     },
+    /// This visit can read [`DiagnosticDomain::Ui`] and correlated captures.
+    /// An older host refuses it as unknown. Without it the host leaves the
+    /// rows of that domain out, because an older viewer would lose its whole
+    /// directory with them.
+    Extend,
 }
 
 #[must_use]
@@ -1025,22 +1321,30 @@ impl EndpointRequest {
     #[must_use]
     pub fn valid(&self) -> bool {
         match self {
-            Self::Discover | Self::DiscoverV2 | Self::StandingPeers | Self::StandingGrants => true,
+            Self::Discover
+            | Self::DiscoverV2
+            | Self::StandingPeers
+            | Self::StandingGrants
+            | Self::Extend => true,
             Self::Invite { code } | Self::Review { code } => valid_code(*code),
             Self::Offer {
                 code,
                 viewer,
                 runtime_epoch,
                 grant_revision,
+                domain,
                 duration_secs,
                 ..
-            } => valid_offer(
-                *code,
-                viewer,
-                *runtime_epoch,
-                *grant_revision,
-                *duration_secs,
-            ),
+            } => {
+                *domain != DiagnosticDomain::Ui
+                    && valid_offer(
+                        *code,
+                        viewer,
+                        *runtime_epoch,
+                        *grant_revision,
+                        *duration_secs,
+                    )
+            }
             Self::OfferV2 {
                 code,
                 viewer,
@@ -1094,10 +1398,13 @@ impl EndpointRequest {
                 | Self::OfferStanding { .. }
                 | Self::StandingGrants
                 | Self::WithdrawStanding { .. }
+                | Self::Extend
                 | Self::Query {
                     operation: DiagnosticOperation::Capabilities
                         | DiagnosticOperation::StartCaptureV2 { .. }
-                        | DiagnosticOperation::InspectV2 { .. },
+                        | DiagnosticOperation::InspectV2 { .. }
+                        | DiagnosticOperation::StartCorrelated { .. }
+                        | DiagnosticOperation::ReadCorrelated { .. },
                     ..
                 }
         )
@@ -1170,6 +1477,8 @@ pub enum EndpointResponse {
         id: u64,
         confirmed: bool,
     },
+    /// Rows of [`DiagnosticDomain::Ui`] are listed from now on.
+    Extended,
 }
 
 /// Whether an accepted share is exactly the one that was offered.
@@ -1214,7 +1523,7 @@ impl EndpointResponse {
         }
     }
 
-    /// What a visit without [`FEATURE_V2`] may read. The provider milestones
+    /// What a visit without [`FEATURE_V2`] may read. The newer stages
     /// are left out and the cursor still moves past every other event.
     #[must_use]
     pub fn for_v1(mut self) -> Self {
@@ -1249,7 +1558,7 @@ impl EndpointResponse {
                                 .any(|other| other.target == endpoint.target)
                     })
             }
-            (Self::Invited, Req::Invite { .. }) => true,
+            (Self::Invited, Req::Invite { .. }) | (Self::Extended, Req::Extend) => true,
             (Self::Review { viewer }, Req::Review { .. }) => viewer.valid(),
             (
                 Self::Offered { endpoint },
@@ -2406,6 +2715,388 @@ mod tests {
         for answer in [peers, grants] {
             assert!(serde_json::to_vec(&answer)?.len() <= MAX_DIRECTORY_BYTES);
         }
+        Ok(())
+    }
+
+    fn session(name: &str) -> Result<SessionId, Box<dyn std::error::Error>> {
+        Ok(SessionId::try_from_str(name)?)
+    }
+
+    fn correlation(value: u64) -> Result<CorrelationId, Box<dyn std::error::Error>> {
+        Ok(CorrelationId::new(value).ok_or("zero")?)
+    }
+
+    fn correlated_start(id: CorrelationId, max_bytes: u32) -> DiagnosticOperation {
+        DiagnosticOperation::StartCorrelated {
+            id,
+            purpose: CapturePurpose::Stalled,
+            duration_secs: 30,
+            max_events: 100,
+            max_bytes,
+        }
+    }
+
+    fn correlated_page(id: CorrelationId) -> Result<CorrelatedPage, Box<dyn std::error::Error>> {
+        let chat = session("private-session")?;
+        let turn = TurnId::try_from_str("private-turn")?;
+        let event = |sequence, stage| DiagnosticEventV2 {
+            source_epoch: 9,
+            sequence,
+            elapsed_ms: sequence * 100,
+            wall_time: None,
+            uncertainty_ms: Some(300),
+            alias: Some(id.alias(&chat, Some(&turn))),
+            stage,
+        };
+        Ok(CorrelatedPage {
+            id,
+            source_epoch: 9,
+            elapsed_ms: 5_000,
+            session: Some(id.alias(&chat, None)),
+            last: LastProgress {
+                ui: Observed::Known {
+                    value: DiagnosticStage::UiStalled,
+                    age_ms: 40,
+                },
+                stream: Observed::Known {
+                    value: DiagnosticStage::AnswerProgress,
+                    age_ms: 40,
+                },
+                server: Observed::Unknown,
+            },
+            cursor: 6,
+            gap: false,
+            remaining_secs: 20,
+            events: vec![
+                event(5, DiagnosticStage::ReducerApplied),
+                event(6, DiagnosticStage::UiStalled),
+            ],
+        })
+    }
+
+    #[test]
+    fn an_alias_is_the_same_at_both_sources_and_only_there()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (id, next) = (correlation(7)?, correlation(8)?);
+        let (chat, other) = (session("chat")?, session("other")?);
+        let (turn, later) = (
+            TurnId::try_from_str("turn")?,
+            TurnId::try_from_str("later")?,
+        );
+        let alias = id.alias(&chat, Some(&turn));
+        assert_eq!(alias, correlation(7)?.alias(&chat, Some(&turn)));
+        for foreign in [
+            next.alias(&chat, Some(&turn)),
+            id.alias(&other, Some(&turn)),
+            id.alias(&chat, Some(&later)),
+            id.alias(&chat, None),
+            // The length keeps a shifted boundary apart.
+            id.alias(&session("cha")?, Some(&TurnId::try_from_str("tturn")?)),
+        ] {
+            assert_ne!(alias, foreign);
+        }
+        assert!(CorrelationId::new(0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_correlated_page_names_neither_chat_nor_turn() -> Result<(), Box<dyn std::error::Error>> {
+        let id = correlation(7)?;
+        let reply = DiagnosticResult::Correlated {
+            page: Box::new(correlated_page(id)?),
+        };
+        let encoded = serde_json::to_string(&reply)?;
+        assert!(!encoded.contains("private"));
+        assert!(!encoded.contains("wall_time"));
+        assert_eq!(serde_json::from_str::<DiagnosticResult>(&encoded)?, reply);
+        assert_eq!(
+            serde_json::to_string(&DiagnosticOperation::ReadCorrelated { id, after: 4 })?,
+            r#"{"op":"read_correlated","id":7,"after":4}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_correlated_page_is_one_ordered_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let id = correlation(7)?;
+        let read = DiagnosticOperation::ReadCorrelated { id, after: 4 };
+        let valid = |page: CorrelatedPage| {
+            DiagnosticResult::Correlated {
+                page: Box::new(page),
+            }
+            .valid_for(&read)
+        };
+        assert!(valid(correlated_page(id)?));
+        assert!(!valid(correlated_page(correlation(8)?)?));
+        let changes: [fn(&mut CorrelatedPage); 11] = [
+            |page| page.source_epoch = 0,
+            |page| page.events[0].source_epoch = 8,
+            |page| page.elapsed_ms = 599,
+            |page| page.remaining_secs = 0,
+            |page| page.cursor = 7,
+            |page| page.events[0].sequence = 4,
+            |page| page.events.swap(0, 1),
+            |page| page.events = vec![page.events[0]; MAX_PAGE_EVENTS + 1],
+            |page| {
+                page.last.ui = Observed::Known {
+                    value: DiagnosticStage::AnswerProgress,
+                    age_ms: 0,
+                }
+            },
+            |page| page.last.stream = page.last.ui,
+            |page| page.last.server = page.last.ui,
+        ];
+        for change in changes {
+            let mut page = correlated_page(id)?;
+            change(&mut page);
+            assert!(!valid(page));
+        }
+        let mut empty = correlated_page(id)?;
+        empty.events.clear();
+        empty.cursor = 4;
+        assert!(valid(empty.clone()));
+        empty.cursor = 3;
+        assert!(!valid(empty.clone()));
+        empty.gap = true;
+        assert!(valid(empty));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_correlated_capture_says_why() -> Result<(), Box<dyn std::error::Error>> {
+        let id = correlation(7)?;
+        let start = correlated_start(id, 4096);
+        let read = DiagnosticOperation::ReadCorrelated { id, after: 0 };
+        let receipt = |id, state, remaining_secs| DiagnosticResult::Capture {
+            id,
+            remaining_secs,
+            state,
+        };
+        let active = receipt(7, CaptureState::Active, 30);
+        assert!(active.valid_for(&start) && !active.valid_for(&read));
+        let ended = receipt(7, CaptureState::Exhausted, 0);
+        assert!(ended.valid_for(&start) && ended.valid_for(&read));
+        for wrong in [
+            receipt(8, CaptureState::Stopped, 0),
+            receipt(7, CaptureState::Stopped, 1),
+        ] {
+            assert!(!wrong.valid_for(&start) && !wrong.valid_for(&read));
+        }
+        assert!(
+            !DiagnosticResult::Correlated {
+                page: Box::new(correlated_page(id)?),
+            }
+            .valid_for(&start)
+        );
+        // Every other operation on the capture uses the same number.
+        assert!(ended.valid_for(&DiagnosticOperation::StopCapture { id: id.get() }));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_server_or_a_ui_phone_is_compared() -> Result<(), Box<dyn std::error::Error>> {
+        let id = correlation(7)?;
+        let terms = GrantTerms::legacy(true);
+        let start = correlated_start(id, terms.max_bytes);
+        let read = DiagnosticOperation::ReadCorrelated { id, after: 0 };
+        let mut stream = phone("phone")?;
+        stream.rights = terms.rights;
+        let ui = EndpointDescriptorV2 {
+            domain: DiagnosticDomain::Ui,
+            ..stream.clone()
+        };
+        let server = EndpointDescriptorV2 {
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            device: None,
+            issuer: stream.target.node.clone(),
+            ..stream.clone()
+        };
+        for (row, allowed) in [(&stream, false), (&ui, true), (&server, true)] {
+            assert!(row.valid());
+            for operation in [&start, &read] {
+                assert_eq!(row.allows(operation), allowed);
+                assert_eq!(row.to_v1().allows_under(&terms, operation), allowed);
+                assert!(!row.to_v1().allows(operation));
+                let older = EndpointDescriptorV2 {
+                    protocol: 1,
+                    ..row.clone()
+                };
+                assert!(older.valid() && !older.allows(operation));
+                let mut unrecorded = row.clone();
+                unrecorded.rights.capture = false;
+                assert!(!unrecorded.allows(operation));
+                assert!(
+                    !unrecorded
+                        .to_v1()
+                        .allows_under(&GrantTerms::legacy(false), operation)
+                );
+            }
+        }
+        let mut ending = ui;
+        ending.remaining_secs = 29;
+        assert!(!ending.allows(&start) && !ending.to_v1().allows_under(&terms, &start));
+        assert!(ending.allows(&read));
+
+        assert!(correlated_start(id, MAX_EVENT_V2_BYTES).valid());
+        assert!(!correlated_start(id, MAX_EVENT_V2_BYTES - 1).valid());
+        assert!(!correlated_start(CorrelationId(0), 4096).valid());
+        let mut narrow = terms;
+        narrow.max_events = 99;
+        assert!(!narrow.allows(&start));
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_asks_for_the_ui_domain_first() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            serde_json::to_string(&EndpointRequest::Extend)?,
+            r#"{"request":"extend"}"#
+        );
+        assert!(EndpointRequest::Extend.valid() && EndpointRequest::Extend.requires_v2());
+        assert!(EndpointResponse::Extended.valid_for(&EndpointRequest::Extend));
+        assert!(!EndpointResponse::Extended.valid_for(&EndpointRequest::DiscoverV2));
+        assert!(!EndpointResponse::Invited.valid_for(&EndpointRequest::Extend));
+        for operation in [
+            correlated_start(correlation(7)?, 4096),
+            DiagnosticOperation::ReadCorrelated {
+                id: correlation(7)?,
+                after: 0,
+            },
+        ] {
+            let request = EndpointRequest::Query {
+                target: target("phone")?,
+                operation: operation.clone(),
+            };
+            assert!(request.valid() && request.requires_v2());
+            assert!(
+                EndpointResponse::Command {
+                    target: target("phone")?,
+                    viewer: viewer()?,
+                    sequence: 1,
+                    operation,
+                }
+                .valid_for(&EndpointRequest::Poll {
+                    target: target("phone")?,
+                    completed: None,
+                })
+            );
+        }
+        // A v1 offer reaches viewers which do not know the domain.
+        for (domain, allowed) in [
+            (DiagnosticDomain::Stream, true),
+            (DiagnosticDomain::Ui, false),
+        ] {
+            let offer = EndpointRequest::Offer {
+                code: 1_000_000_000_000_000,
+                viewer: viewer()?,
+                runtime_epoch: 3,
+                grant_revision: 4,
+                domain,
+                allow_capture: true,
+                duration_secs: 60,
+            };
+            assert_eq!(offer.valid(), allowed);
+        }
+        let mut grant = standing(true)?;
+        grant.domain = DiagnosticDomain::Ui;
+        assert!(offer_standing(grant).valid());
+        Ok(())
+    }
+
+    #[test]
+    fn display_stages_are_newer_but_no_provider_milestones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let known = |value| Observed::Known { value, age_ms: 0 };
+        for stage in [
+            DiagnosticStage::ReducerApplied,
+            DiagnosticStage::FrameRendered,
+            DiagnosticStage::UiStalled,
+        ] {
+            assert!(stage.is_ui() && stage.requires_v2() && !stage.is_provider());
+            let mut inspect = inspection("session")?;
+            inspect.stage = known(stage);
+            assert!(!inspect.valid());
+            let mut inspect = inspection("session")?;
+            inspect.provider_stage = known(stage);
+            assert!(!inspect.valid());
+        }
+        assert!(DiagnosticStage::ProviderFirstByte.requires_v2());
+        assert!(!DiagnosticStage::ProviderFirstByte.is_ui());
+        assert!(!DiagnosticStage::AnswerProgress.requires_v2());
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_correlated_page_fits_one_message() -> Result<(), Box<dyn std::error::Error>> {
+        let id = CorrelationId(u64::MAX);
+        let stage = DiagnosticStage::ProviderStreamFinished;
+        let events: Vec<_> = (0..MAX_PAGE_EVENTS as u64)
+            .rev()
+            .map(|back| DiagnosticEventV2 {
+                source_epoch: u64::MAX,
+                sequence: u64::MAX - back,
+                elapsed_ms: u64::MAX,
+                wall_time: Some(u64::MAX),
+                uncertainty_ms: Some(u64::MAX),
+                alias: Some(CaptureAlias(u64::MAX)),
+                stage,
+            })
+            .collect();
+        for event in &events {
+            assert!(serde_json::to_vec(event)?.len() <= MAX_EVENT_V2_BYTES as usize);
+        }
+        let lane = |value| Observed::Partial {
+            value,
+            age_ms: u64::MAX,
+        };
+        let exact = EndpointRef {
+            node: NodeId::try_from_str("n".repeat(128))?,
+            runtime_epoch: u64::MAX,
+            grant_revision: u64::MAX,
+            route_epoch: u64::MAX,
+        };
+        let reply = EndpointResponse::Result {
+            target: exact.clone(),
+            result: DiagnosticResult::Correlated {
+                page: Box::new(CorrelatedPage {
+                    id,
+                    source_epoch: u64::MAX,
+                    elapsed_ms: u64::MAX,
+                    session: Some(CaptureAlias(u64::MAX)),
+                    last: LastProgress {
+                        ui: lane(DiagnosticStage::ReducerApplied),
+                        stream: lane(stage),
+                        server: lane(stage),
+                    },
+                    cursor: u64::MAX,
+                    gap: false,
+                    remaining_secs: MAX_LEASE_SECS,
+                    events,
+                }),
+            },
+        };
+        assert!(reply.valid_for(&EndpointRequest::Query {
+            target: exact,
+            operation: DiagnosticOperation::ReadCorrelated { id, after: 0 },
+        }));
+        assert!(serde_json::to_vec(&reply)?.len() < 7_680);
+        Ok(())
+    }
+
+    #[test]
+    fn a_longer_event_never_exceeds_the_budget() -> Result<(), Box<dyn std::error::Error>> {
+        let event = correlated_page(correlation(7)?)?.events[0];
+        let size = u32::try_from(serde_json::to_vec(&event)?.len())?;
+        let mut budget = CaptureBudget::new(MAX_CAPTURE_EVENTS, 600);
+        let mut recorded = 0;
+        while !budget.spent_v2() {
+            budget.charge(&event);
+            recorded += size;
+        }
+        assert!(recorded > 0 && recorded <= 600);
+        assert!(CaptureBudget::new(1, MAX_EVENT_V2_BYTES - 1).spent_v2());
+        assert!(!CaptureBudget::new(1, MAX_EVENT_V2_BYTES - 1).spent());
         Ok(())
     }
 }

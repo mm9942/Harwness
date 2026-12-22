@@ -13,10 +13,11 @@ use harw_protocol::{
     uia::{
         ASSISTANT_DEFENSE_ASSIGNMENTS, ASSISTANT_DOMAIN_REVIEW_SECS, AssistantCapability,
         AssistantDefenseAction, AssistantDefenseAssignment, AssistantDefenseChange as Change,
-        AssistantDefenseChoices, AssistantDefenseGrant, AssistantDefenseReply,
-        AssistantDefenseRequest, AssistantDefenseResult as Outcome, AssistantDefenseScope,
-        AssistantDefenseView, AssistantHumanAction, AssistantInstanceKey, AssistantInstanceRef,
-        CoordinatorRef, is_safe_display_name,
+        AssistantDefenseChoices, AssistantDefenseGrant, AssistantDefensePolicy,
+        AssistantDefenseProcessor, AssistantDefenseReply, AssistantDefenseRequest,
+        AssistantDefenseResult as Outcome, AssistantDefenseScope, AssistantDefenseView,
+        AssistantHumanAction, AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef,
+        is_safe_display_name,
     },
 };
 use harw_runtime::dod_watch::DodSystemSource;
@@ -31,7 +32,7 @@ use serde_json::{Value, json};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{
-    Frame, Result, Session, denied, digest,
+    Frame, Result, Session, denied, digest, processor,
     state::{
         self, Applied, Assignment, Grant, Installation, Locked, Pinned, Principal, State, Terms,
         files, roster,
@@ -384,6 +385,7 @@ pub(super) fn manage(
                 "expires_at":(!permanent).then_some(grant.expires_at),
                 "disclosure":[
                     "rules", "classes", "sensor_names", "limits", "effective_duties", "expiry",
+                    "assessment_models",
                 ],
                 "changes":access == DodSharingAccess::Manage,
                 "human_only":AssistantHumanAction::ALL,
@@ -542,7 +544,9 @@ impl Visit<'_> {
         until: Timestamp,
     ) -> Result<Evaluated<'r>> {
         match action {
-            AssistantDefenseAction::Inspect {} => self.inspect(remote, checked, until),
+            AssistantDefenseAction::Inspect {} => {
+                self.inspect(remote, share.writable, checked, until)
+            }
             AssistantDefenseAction::Preview { change } => {
                 self.change(remote, share, change, None, checked, until)
             }
@@ -598,6 +602,7 @@ impl Visit<'_> {
     fn inspect<'r>(
         &self,
         remote: &File,
+        writable: bool,
         checked: Timestamp,
         until: Timestamp,
     ) -> Result<Evaluated<'r>> {
@@ -632,11 +637,21 @@ impl Visit<'_> {
         let until = assignments
             .iter()
             .fold(until, |until, row| shown_until(row, checked, until));
+        let mut choices = choices(evidence.as_ref().map(|(frame, _)| &frame.snapshot));
+        // Only a device which can change terms learns the available models.
+        if writable {
+            let stored: Vec<_> = shown
+                .iter()
+                .filter_map(|(_, state)| state.assignment.as_ref()?.processor().cloned())
+                .collect();
+            choices.processors =
+                processor::offered(&self.source.home, &self.source.profile, &stored);
+        }
         Ok(Evaluated {
             outcome: Outcome::View {
                 view: Box::new(AssistantDefenseView {
                     assignments,
-                    choices: choices(evidence.as_ref().map(|(frame, _)| &frame.snapshot)),
+                    choices,
                     human_only: AssistantHumanAction::ALL.to_vec(),
                 }),
             },
@@ -756,6 +771,9 @@ impl Visit<'_> {
             }
             Change::Revoke { .. } | Change::Unassign { .. } => None,
         };
+        if !routed(self.source, change) {
+            return Ok(Evaluated::answer(Outcome::Protected {}, until));
+        }
         let Ok(mut next) = proposed(&before, &principal, change, evidence.as_ref(), at) else {
             return Ok(Evaluated::answer(Outcome::Protected {}, until));
         };
@@ -827,6 +845,35 @@ impl Visit<'_> {
     }
 }
 
+/// Whether the chosen model is exactly the current route of this profile. The
+/// owner chooses a changed one anew. Checked for a preview and again to apply.
+fn routed(source: &Source, change: &Change) -> bool {
+    match change {
+        Change::Assign {
+            processor: Some(chosen),
+            ..
+        } => processor::approved(&source.home, &source.profile, chosen).is_some(),
+        Change::Assign { .. }
+        | Change::Grant { .. }
+        | Change::Revoke { .. }
+        | Change::Unassign { .. } => true,
+    }
+}
+
+/// None is local handling without any model.
+fn limited(
+    scope: &AssistantDefenseScope,
+    policy: &AssistantDefensePolicy,
+    chosen: Option<&AssistantDefenseProcessor>,
+) -> Result<Terms> {
+    let mut terms = Terms::new(scope.clone(), policy.clone())?;
+    terms.processor = chosen.cloned();
+    if !terms.valid() {
+        return Err(HostError::Revoked);
+    }
+    Ok(terms)
+}
+
 /// The next state, or a refusal which the device sees as protected.
 fn proposed(
     before: &State,
@@ -840,7 +887,7 @@ fn proposed(
             Change::Assign {
                 scope,
                 policy,
-                processor: None,
+                processor: chosen,
                 expires_at,
                 ..
             },
@@ -850,7 +897,7 @@ fn proposed(
             if !offered(scope, old.as_ref(), &choices(Some(&frame.snapshot))) {
                 return Err(HostError::Revoked);
             }
-            let terms = Terms::new(scope.clone(), policy.clone())?;
+            let terms = limited(scope, policy, chosen.as_ref())?;
             let end = stored_end(*expires_at).ok_or(HostError::Revoked)?;
             before.assigned(principal, installation.clone(), Some(terms), end)
         }
@@ -866,7 +913,6 @@ fn proposed(
         }
         (Change::Revoke { .. }, _) => before.revoked(principal),
         (Change::Unassign { .. }, _) => before.unassigned(principal),
-        // No processor has been approved for an assignment yet.
         _ => Err(HostError::Revoked),
     }
 }
@@ -949,11 +995,13 @@ fn offered(
     old: Option<&AssistantDefenseScope>,
     choices: &AssistantDefenseChoices,
 ) -> bool {
-    scope.rules.iter().all(|rule| {
-        choices.rules.contains(rule) || old.is_some_and(|old| old.rules.contains(rule))
-    }) && scope.sources.iter().all(|source| {
-        choices.sources.contains(source) || old.is_some_and(|old| old.sources.contains(source))
-    })
+    scope
+        .rules
+        .iter()
+        .all(|rule| choices.rules.contains(rule) || old.is_some_and(|old| old.rules.contains(rule)))
+        && scope.sources.iter().all(|source| {
+            choices.sources.contains(source) || old.is_some_and(|old| old.sources.contains(source))
+        })
 }
 
 fn scope_of(assignment: &Assignment) -> AssistantDefenseScope {
@@ -1333,7 +1381,10 @@ pub(super) mod tests {
         let shown = row(&state, Some(&seen()))?;
         assert!(shown.scope == terms.scope && shown.policy == Some(terms.policy));
         assert_eq!(shown.revision.get(), state.revision);
-        assert_eq!(state::slot_name(shown.id.parse::<ContentDigest>()?), principal.slot()?);
+        assert_eq!(
+            state::slot_name(shown.id.parse::<ContentDigest>()?),
+            principal.slot()?
+        );
         let grant = shown.grant.as_ref().ok_or("grant")?;
         assert!(grant.duties == [Duty::Notify]);
         let checked = instant(at)?;
@@ -1342,8 +1393,7 @@ pub(super) mod tests {
             instant(at + 300)?
         );
 
-        let hidden =
-            |seen: Seen<'_>| row(&state, Some(&seen)).map(|shown| shown.grant.is_none());
+        let hidden = |seen: Seen<'_>| row(&state, Some(&seen)).map(|shown| shown.grant.is_none());
         let mut moved = principal.assistant.clone();
         moved.coordinator.epoch = fixture::revision(2)?;
         let mut other = fixture::source()?;
@@ -1418,6 +1468,70 @@ pub(super) mod tests {
         assert_eq!(grant.expires_at, UNTIL_REVOKED);
         let until = instant(at + 90)?;
         assert_eq!(shown_until(&shown, instant(at)?, until), until);
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_can_only_choose_the_exact_current_route() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let source = place(temp.path())?;
+        let provider = |port: u16| -> TestResult {
+            let directory = temp.path().join("providers");
+            std::fs::create_dir_all(&directory)?;
+            std::fs::write(
+                directory.join("near.toml"),
+                format!(
+                    "name = \"near\"\napi = \"openai-chat\"\n\
+                     base_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"small\"]\n"
+                ),
+            )?;
+            Ok(())
+        };
+        provider(39101)?;
+        let rows = processor::offered(&source.home, &source.profile, &[]);
+        let [chosen] = rows.as_slice() else {
+            return Err("one route".into());
+        };
+        let assign = |processor: Option<AssistantDefenseProcessor>| -> TestResult<Change> {
+            Ok(Change::Assign {
+                id: None,
+                expected: 0,
+                scope: fixture::terms(&["exec"], &[])?.scope,
+                policy: fixture::policy(),
+                processor,
+                expires_at: UNTIL_REVOKED,
+            })
+        };
+        let exact = assign(Some(chosen.clone()))?;
+        assert!(routed(&source, &exact) && routed(&source, &assign(None)?));
+        let changes: [fn(&mut AssistantDefenseProcessor); 3] = [
+            |row| row.model = "other".into(),
+            |row| row.destination = "http://127.0.0.1".into(),
+            |row| row.revision = NonZeroU64::MIN,
+        ];
+        for change in changes {
+            let mut claimed = chosen.clone();
+            change(&mut claimed);
+            assert!(!routed(&source, &assign(Some(claimed))?));
+        }
+        // The confirmation of one route never counts for another or for none.
+        let (share, start) = (share()?, fixture::revision(5)?);
+        let until = Timestamp::from_second(90)?;
+        assert_ne!(
+            share.review(start, &exact, until, None)?,
+            share.review(start, &assign(None)?, until, None)?
+        );
+        // Changed between the preview and its confirmation.
+        provider(39102)?;
+        assert!(!routed(&source, &exact));
+
+        let scope = fixture::terms(&["exec"], &[])?.scope;
+        let mut policy = fixture::policy();
+        let terms = limited(&scope, &policy, Some(chosen))?;
+        assert!(terms.processor.as_ref() == Some(chosen));
+        policy.max_tokens = 0;
+        assert!(limited(&scope, &policy, Some(chosen)).is_err());
+        assert!(limited(&scope, &policy, None)?.processor.is_none());
         Ok(())
     }
 

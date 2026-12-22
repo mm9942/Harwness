@@ -2,8 +2,8 @@
 
 use super::*;
 use harw_extension_api::{
-    MIXED_TASK_KIND, SelectionRecord, SelectionRefusal, SelectionRequest, TargetGroup,
-    select_target,
+    MIXED_TASK_KIND, MissingRights, RightRequestState, SelectionRecord, SelectionRefusal,
+    SelectionRequest, TargetGroup, select_target,
 };
 
 /// Liest den angezeigten Auftrag eines Handoff-Calls aus dessen Argumenten.
@@ -163,6 +163,53 @@ pub(super) fn with_selection(
             ToolCallResult::Success { value }
         }
         error @ ToolCallResult::Error { .. } => error,
+    }
+}
+
+/// Name of the field, and of the last line of an error, that names a recorded
+/// missing right.
+const MISSING_RIGHTS_FIELD: &str = "missing_rights";
+
+/// Adds the open request the runtime recorded for `call_id` to the answer, so
+/// that the model can ask for exactly this right.
+///
+/// A success object gets a field, an error a last line: its start may be a
+/// marker other code looks for. Without a record the answer stays as it is.
+pub(super) fn with_missing_rights(
+    result: ToolCallResult,
+    session: &AgentSession,
+    call_id: &ToolCallId,
+) -> ToolCallResult {
+    let Some(request) = session.registry().spawner().and_then(|spawner| {
+        spawner
+            .grant_view(session.id())
+            .requests
+            .into_iter()
+            .rfind(|request| {
+                &request.session == session.id()
+                    && request.state == RightRequestState::Open
+                    && request.call_id.as_ref() == Some(call_id)
+            })
+    }) else {
+        return result;
+    };
+    let missing = serde_json::json!({
+        "request_id": request.id,
+        "target": request.missing.target,
+        "target_not_granted": request.missing.target_not_granted,
+        "tools": request.missing.tools,
+        "permissions": request.missing.permissions,
+    });
+    match result {
+        ToolCallResult::Success { mut value } => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(MISSING_RIGHTS_FIELD.to_owned(), missing);
+            }
+            ToolCallResult::Success { value }
+        }
+        ToolCallResult::Error { message } => ToolCallResult::Error {
+            message: format!("{message}\n{MISSING_RIGHTS_FIELD}: {missing}"),
+        },
     }
 }
 
@@ -838,6 +885,9 @@ struct DelegationRefusal {
     label: &'static str,
     /// The answer to the model.
     message: String,
+    /// The right whose lack caused the refusal, to be recorded. `None` if
+    /// nothing is missing that could be granted, or if that must not be told.
+    missing: Option<MissingRights>,
 }
 
 impl DelegationRefusal {
@@ -845,6 +895,7 @@ impl DelegationRefusal {
         Self {
             label,
             message: message.into(),
+            missing: None,
         }
     }
 
@@ -857,7 +908,27 @@ impl DelegationRefusal {
             SelectionRefusal::PreferSpecialist { .. } => "prefer-specialist",
             SelectionRefusal::NoMatch { .. } => "no-match",
         };
-        Self::new(label, selection_refusal_text(call_name, refusal))
+        // An unknown and a hidden name are both "not offered" and must leave
+        // the same record. What plan mode holds back is no missing right.
+        let missing = match refusal {
+            SelectionRefusal::NotOffered { agent, .. } => Some(MissingRights {
+                target: agent.clone(),
+                target_not_granted: true,
+                ..MissingRights::default()
+            }),
+            SelectionRefusal::Unsuitable { agent, .. } => Some(MissingRights {
+                target: agent.clone(),
+                ..MissingRights::default()
+            }),
+            SelectionRefusal::MissingRole { .. }
+            | SelectionRefusal::WithheldByPlanMode { .. }
+            | SelectionRefusal::PreferSpecialist { .. }
+            | SelectionRefusal::NoMatch { .. } => None,
+        };
+        Self {
+            missing,
+            ..Self::new(label, selection_refusal_text(call_name, refusal))
+        }
     }
 }
 
@@ -1239,7 +1310,13 @@ pub(super) fn delegation_step(
         Ok(chosen) => chosen,
         Err(refusal) => {
             tracing::info!(refusal = refusal.label, "turn_loop.delegation_refused");
-            return (None, Some(ToolCallResult::error(refusal.message)));
+            if let (Some(missing), Some(spawner)) = (refusal.missing, session.registry().spawner())
+            {
+                // The id is looked up below, together with what is missing.
+                let _ = spawner.record_missing_rights(session.id(), Some(&call.id), missing);
+            }
+            let result = ToolCallResult::error(refusal.message);
+            return (None, Some(with_missing_rights(result, session, &call.id)));
         }
     };
     let arguments = request.arguments;

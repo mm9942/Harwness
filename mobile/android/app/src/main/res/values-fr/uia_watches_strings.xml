@@ -57,6 +57,7 @@
     <string name="uia_watches_events">Événements signalés : %1$s</string>
     <string name="uia_watches_last_event">Dernier événement : %1$s</string>
     <string name="uia_watches_ends">Fin : %1$s</string>
+    <string name="uia_watches_endless">Sans fin. Elle continue jusqu’à ce que vous y mettiez fin.</string>
     <string name="uia_watches_once">Signaler une fois, puis arrêter</string>
     <string name="uia_watches_max_events">S’arrête après ce nombre d’événements : %1$s</string>
     <string name="uia_watches_pick_source">Que faut-il surveiller ?</string>

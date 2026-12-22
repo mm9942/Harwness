@@ -1057,6 +1057,13 @@ impl Chat {
                 Command::Submit { text, review } => {
                     Box::pin(self.submit_shown(&text, &review, commands, views)).await
                 }
+                Command::SubmitWithFacts {
+                    text,
+                    facts,
+                    review,
+                } => {
+                    Box::pin(self.submit_with_facts(&text, &facts, &review, commands, views)).await
+                }
                 command => self.execute(command).await,
             };
             let mut result = result.map_err(|error| self.issue(&error).to_owned());
@@ -1127,7 +1134,11 @@ impl Chat {
                 review,
                 confirm,
             } => self.suggest_note(item, review, confirm).await?,
-            Command::EditNote(_) | Command::Servers | Command::Server { .. } => {
+            Command::EditNote(_)
+            | Command::PickFact(_)
+            | Command::SubmitWithFacts { .. }
+            | Command::Servers
+            | Command::Server { .. } => {
                 return Err(CHANGED.into());
             }
             Command::Settings => self.settings(None).await?,

@@ -1213,6 +1213,42 @@ mod tests {
         Ok(())
     }
 
+    /// The ledger runs child agents only: a job tool of the session finds none.
+    #[tokio::test]
+    async fn the_child_ledger_is_no_service_of_the_session() -> TestResult {
+        use harw_extension_api::{ToolCall, ToolExecutionContext, ToolName};
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let id = SessionId::new();
+        let built = config
+            .core_factory(echo_model())
+            .with_agent_job_store(Arc::new(JobStore::new(&config.state_dir)))
+            .build(&id, None, wiring())?;
+        assert!(built.session.registry().agent_job_submitter().is_some());
+
+        let spawn = built.session.spawn_context().ok_or("no spawn context")?;
+        let context =
+            ToolExecutionContext::new(id, harw_types::TurnId::new(), spawn.sandbox.clone());
+        let call = ToolCall {
+            id: harw_types::ToolCallId::new(),
+            name: ToolName::new("cancel"),
+            arguments: harw_tools::serde_json::json!({"work_id": "unknown"}),
+        };
+        let executor = built
+            .session
+            .registry()
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&call.name))
+            .ok_or("a hosted session has the cancel tool")?;
+        let Err(error) = executor.execute(&context, &call).await else {
+            return Err("the session reached a job ledger".into());
+        };
+        let error = error.to_string();
+        assert!(error.contains("job store is not configured"), "{error}");
+        Ok(())
+    }
+
     /// Passes the built cores on and keeps what a test admits children with.
     struct Observed {
         inner: LocalCoreFactory,

@@ -17,11 +17,10 @@ use {
         AssistantContributionReceipt, AssistantContributionResult, AssistantContributionSpec,
         AssistantContributionState, AssistantCooperationAction, AssistantCooperationChange,
         AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
-        AssistantCooperationResult,
-        AssistantGroup, AssistantGroupBudget, AssistantGroupContent, AssistantGroupGoal,
-        AssistantGroupMember, AssistantGroupRole, AssistantInstanceId, AssistantPermissionsRequest,
-        AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
-        AssistantTaskRecipient,
+        AssistantCooperationResult, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
+        AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
+        AssistantPermissionsRequest, AssistantResultComparison, AssistantStepEvidence,
+        AssistantStepProposal, AssistantTask, AssistantTaskRecipient,
     },
     harw_types::{ContentDigest, WorkId},
     jiff::Timestamp,
@@ -2373,7 +2372,10 @@ mod tests {
             critiques: vec![critique],
         })?;
         let display = shown.comparison(&found);
-        assert_eq!((display.disagreements, display.unresolved), (vec![0], vec![1]));
+        assert_eq!(
+            (display.disagreements, display.unresolved),
+            (vec![0], vec![1])
+        );
         assert!(display.rows[0].outcomes.is_empty() && display.rows[0].server_id.is_none());
         assert_eq!(
             (display.rows[1].tokens, display.rows[1].wall_secs),

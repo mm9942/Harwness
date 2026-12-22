@@ -181,6 +181,7 @@
     <string name="uia_teams_compare_single">Zu dieser Aufgabe gibt es noch keine andere Antwort.</string>
     <string name="uia_teams_compare_limited">Es gibt mehr Antworten, als ein Vergleich zeigt.</string>
     <string name="uia_teams_compare_omitted">Dieses Ergebnis ist zu lang für den Vergleich. Öffne es einzeln, um es zu lesen.</string>
+    <string name="uia_teams_compare_unavailable">Die Antworten konnten nicht verglichen werden. Vielleicht hat diese Arbeit keine vergleichbare Aufgabe, es gibt sie nicht mehr oder der Server war nicht erreichbar.</string>
     <string name="uia_teams_mark_disagreement">Widerspruch</string>
     <string name="uia_teams_mark_unresolved">Ungeklärt</string>
     <string name="uia_teams_mark_missing">ohne Ergebnis</string>

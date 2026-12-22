@@ -368,6 +368,7 @@ pub(super) fn mount_services(
                 &mounted.record,
                 mounted.recall_directory(),
                 None,
+                dod_watch.cloned(),
             ) {
                 Ok(submission) => submissions.replace(&mounted.instance, submission)?,
                 Err(_) => tracing::warn!("Personal UIA approved model route could not be mounted"),
@@ -383,6 +384,7 @@ pub(super) fn mount_services(
             Arc::clone(&catalog),
             Arc::clone(&submissions),
             &config,
+            dod_watch.cloned(),
         )
     } else {
         None

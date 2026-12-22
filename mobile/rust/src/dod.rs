@@ -133,6 +133,46 @@ impl From<dod::LiveContainment> for MobileDodContainment {
     }
 }
 
+/// One fact about where a report comes from. Kind, certainty and reason are
+/// stable keys, not UI text.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodOriginFact {
+    pub kind: String,
+    /// Untrusted plain text. None exactly when the certainty is "unknown", and
+    /// then `reason` says why.
+    pub value: Option<String>,
+    pub certainty: String,
+    pub reason: Option<String>,
+}
+
+/// What the server established about the source of a report. None in a total
+/// is unknown, never zero.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodOrigin {
+    pub facts: Vec<MobileDodOriginFact>,
+    pub first_seen_unix: Option<i64>,
+    pub occurrences: Option<u64>,
+}
+
+impl From<dod::FindingOrigin> for MobileDodOrigin {
+    fn from(origin: dod::FindingOrigin) -> Self {
+        Self {
+            facts: origin
+                .facts
+                .into_iter()
+                .map(|fact| MobileDodOriginFact {
+                    kind: origin_kind(fact.kind).into(),
+                    value: fact.value,
+                    certainty: origin_certainty(fact.certainty).into(),
+                    reason: fact.reason.map(|reason| origin_reason(reason).into()),
+                })
+                .collect(),
+            first_seen_unix: origin.first_seen_unix,
+            occurrences: origin.occurrences,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodFinding {
     pub id: String,
@@ -152,6 +192,10 @@ pub struct MobileDodFinding {
     /// unverified source. Present with empty fields when it is unknown.
     #[uniffi(default = None)]
     pub attribution: Option<MobileDodFindingAttribution>,
+    /// None when an older host does not report it, or when it was left out to
+    /// keep the answer small. `attribution` still applies then.
+    #[uniffi(default = None)]
+    pub origin: Option<MobileDodOrigin>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -201,6 +245,94 @@ pub struct MobileDodVerdictPage {
 pub struct MobileDodVerdictCursor {
     pub sequence: u64,
     pub verdict_digest: String,
+}
+
+/// Opaque position issued by the server. It is only returned unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodHistoryCursor {
+    pub position: String,
+}
+
+/// None reads the newest page.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodHistoryRequest {
+    pub before: Option<MobileDodHistoryCursor>,
+}
+
+/// One entry of the server's own history. Kind and outcome are stable keys,
+/// not UI text. Only the kind "group" is an incident of the dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodIncidentEntry {
+    pub id: String,
+    pub kind: String,
+    /// Number of the dispatcher group.
+    pub incident_id: Option<u64>,
+    /// None, like severity and summary, when the report is no longer stored.
+    pub rule: Option<String>,
+    pub severity: Option<String>,
+    pub summary: Option<String>,
+    pub first_unix: i64,
+    pub last_unix: i64,
+    /// Counts every report. `findings` can name fewer of them.
+    pub reports: u64,
+    pub findings: Vec<String>,
+    /// None when nothing was recorded.
+    pub outcome: Option<String>,
+    pub origin: Option<MobileDodOrigin>,
+}
+
+impl From<dod::IncidentEntry> for MobileDodIncidentEntry {
+    fn from(entry: dod::IncidentEntry) -> Self {
+        Self {
+            id: entry.id,
+            kind: incident_kind(entry.kind).into(),
+            incident_id: entry.incident_id,
+            rule: entry.rule,
+            severity: entry.severity,
+            summary: entry.summary,
+            first_unix: entry.first_unix,
+            last_unix: entry.last_unix,
+            reports: entry.reports,
+            findings: entry.findings,
+            outcome: entry
+                .outcome
+                .map(|outcome| incident_outcome(outcome).into()),
+            origin: entry.origin.map(Into::into),
+        }
+    }
+}
+
+/// One page of older incidents, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodHistoryPage {
+    pub rows: Vec<MobileDodIncidentEntry>,
+    /// Continues with older entries. None on the oldest page.
+    pub next_before: Option<MobileDodHistoryCursor>,
+    /// The requested position is gone. This is the newest page instead.
+    pub cursor_lost: bool,
+    /// Entries the server keeps now, not every report there ever was.
+    pub total: u64,
+    pub oldest_unix: Option<i64>,
+    /// Damaged lines that were skipped.
+    pub unreadable_lines: u64,
+    /// False while the history is still being filled or could not be saved.
+    pub complete: bool,
+}
+
+impl From<dod::HistoryPage> for MobileDodHistoryPage {
+    fn from(page: dod::HistoryPage) -> Self {
+        Self {
+            rows: page.rows.into_iter().map(Into::into).collect(),
+            next_before: page.next_before.map(|cursor| MobileDodHistoryCursor {
+                position: cursor.as_str().to_owned(),
+            }),
+            cursor_lost: page.cursor_lost,
+            total: page.total,
+            oldest_unix: page.oldest_unix,
+            unreadable_lines: page.unreadable_lines,
+            complete: page.complete,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -303,6 +435,9 @@ pub struct MobileDodQuery {
     pub question_after: Option<MobileDodQuestionCursor>,
     #[uniffi(default = None)]
     pub verdict_before: Option<MobileDodVerdictCursor>,
+    /// Ignored when the server does not support it.
+    #[uniffi(default = None)]
+    pub history: Option<MobileDodHistoryRequest>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -730,6 +865,10 @@ pub struct MobileDodSnapshot {
     /// without an inbox, because a stopped owner shows none.
     #[uniffi(default = None)]
     pub dispatcher: Option<MobileDodDispatcher>,
+    /// None when it was not requested, the host is older or the owner keeps
+    /// no history. That is not an empty history.
+    #[uniffi(default = None)]
+    pub history: Option<MobileDodHistoryPage>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -863,6 +1002,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             verified_empty: value.verified_empty,
             owner_status: value.owner_status,
             dispatcher: value.dispatcher.map(Into::into),
+            history: value.history.map(Into::into),
             findings_retained_total: value.findings_retained_total,
             findings_retained_severity: value.findings_retained_severity.map(Into::into),
             expected_sensors: value.expected_sensors,
@@ -944,6 +1084,65 @@ fn sensor_provenance(source: dod::SensorProvenance) -> &'static str {
     }
 }
 
+fn origin_kind(kind: dod::OriginKind) -> &'static str {
+    match kind {
+        dod::OriginKind::Host => "host",
+        dod::OriginKind::Sensor => "sensor",
+        dod::OriginKind::User => "user",
+        dod::OriginKind::Process => "process",
+        dod::OriginKind::Service => "service",
+        dod::OriginKind::Container => "container",
+        dod::OriginKind::Port => "port",
+        dod::OriginKind::Protocol => "protocol",
+        dod::OriginKind::BindAddress => "bind_address",
+        dod::OriginKind::RemoteAddress => "remote_address",
+        dod::OriginKind::Path => "path",
+        dod::OriginKind::Unknown => "unknown",
+    }
+}
+
+fn origin_certainty(certainty: dod::OriginCertainty) -> &'static str {
+    match certainty {
+        dod::OriginCertainty::Observed => "observed",
+        dod::OriginCertainty::Derived => "derived",
+        dod::OriginCertainty::Unknown => "unknown",
+    }
+}
+
+fn origin_reason(reason: dod::OriginReason) -> &'static str {
+    match reason {
+        dod::OriginReason::NoPermission => "no_permission",
+        dod::OriginReason::ProcessEnded => "process_ended",
+        dod::OriginReason::NotReported => "not_reported",
+        dod::OriginReason::SeveralSources => "several_sources",
+        dod::OriginReason::Withheld => "withheld",
+        dod::OriginReason::UnverifiedSource => "unverified_source",
+        dod::OriginReason::Other => "other",
+    }
+}
+
+fn incident_kind(kind: dod::IncidentKind) -> &'static str {
+    match kind {
+        dod::IncidentKind::Group => "group",
+        dod::IncidentKind::Repeated => "repeated",
+        dod::IncidentKind::Single => "single",
+        dod::IncidentKind::Unknown => "unknown",
+    }
+}
+
+fn incident_outcome(outcome: dod::IncidentOutcome) -> &'static str {
+    match outcome {
+        dod::IncidentOutcome::Notice => "notice",
+        dod::IncidentOutcome::Dropped => "dropped",
+        dod::IncidentOutcome::Starved => "starved",
+        dod::IncidentOutcome::Withdrawn => "withdrawn",
+        dod::IncidentOutcome::Answered => "answered",
+        dod::IncidentOutcome::Failed => "failed",
+        dod::IncidentOutcome::Verdict => "verdict",
+        dod::IncidentOutcome::Unknown => "unknown",
+    }
+}
+
 fn coverage_state(state: dod::CoverageState) -> &'static str {
     match state {
         dod::CoverageState::Available => "available",
@@ -988,6 +1187,7 @@ fn finding(row: dod::FindingRow) -> MobileDodFinding {
         record_digest: row.record_digest,
         containment: row.containment.map(Into::into),
         attribution: row.attribution.map(Into::into),
+        origin: row.origin.map(Into::into),
     }
 }
 
@@ -997,6 +1197,80 @@ pub struct MobileDodRead {
     pub feed_supported: bool,
     pub answer_supported: bool,
     pub paging_supported: bool,
+    /// Origins and history were negotiated with this server. A requested page
+    /// can still be absent.
+    #[uniffi(default = false)]
+    pub history_supported: bool,
+}
+
+/// The recipient check asks for the inbox and nothing else.
+fn answer_check() -> dod::SnapshotRequest {
+    dod::SnapshotRequest {
+        include_inbox: true,
+        ..dod::SnapshotRequest::default()
+    }
+}
+
+/// Builds only what this server negotiated. Everything else is left out, so
+/// an older server receives exactly the request it already knows.
+fn snapshot_request(
+    query: MobileDodQuery,
+    supports: impl Fn(&str) -> bool,
+) -> Result<dod::SnapshotRequest, harw_protocol::PortError> {
+    let feed_supported = supports(features::DOD_FEED_V1);
+    let paging_supported = supports(features::DOD_INBOX_PAGES_V1);
+    let history_supported = supports(features::DOD_HISTORY_V1);
+    let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
+    let include_verdicts = query.include_verdicts && supports(features::DOD_VERDICTS_V1);
+    let history = query
+        .history
+        .filter(|_| history_supported)
+        .map(|request| {
+            request
+                .before
+                .map(|cursor| dod::HistoryCursor::try_from(cursor.position))
+                .transpose()
+                .map(|before| dod::HistoryRequest { before })
+        })
+        .transpose()?;
+    Ok(dod::SnapshotRequest {
+        assignments_only: false,
+        include_verdicts,
+        verdict_before: query
+            .verdict_before
+            .filter(|_| include_verdicts)
+            .map(|cursor| dod::VerdictCursor {
+                sequence: cursor.sequence,
+                verdict_digest: cursor.verdict_digest,
+            }),
+        include_inbox,
+        journal_after: query.journal_after.filter(|_| include_inbox).map(|cursor| {
+            dod::DispatchJournalCursor {
+                owner_epoch: cursor.owner_epoch,
+                sequence: cursor.sequence,
+            }
+        }),
+        feed: query
+            .feed
+            .filter(|_| feed_supported)
+            .map(|request| dod::FeedRequest {
+                after: request.after.map(|cursor| dod::FeedCursor {
+                    instance: cursor.instance,
+                    sequence: cursor.sequence,
+                }),
+            }),
+        question_after: query
+            .question_after
+            .filter(|_| include_inbox && paging_supported)
+            .map(|cursor| dod::DodQuestionCursor {
+                owner_epoch: cursor.owner_epoch,
+                revision: cursor.revision,
+            }),
+        // Only the separately negotiated action socket can resolve a receipt.
+        receipt_request_id: None,
+        include_origin: history_supported,
+        history,
+    })
 }
 
 // Re-check the recipient on the same socket as the answer or exact
@@ -1005,12 +1279,7 @@ async fn require_answer_actor(
     port: &dyn harw_protocol::SessionPort,
     expected_recipient: &str,
 ) -> Result<(), harw_protocol::PortError> {
-    let snapshot = port
-        .dod_snapshot(dod::SnapshotRequest {
-            include_inbox: true,
-            ..dod::SnapshotRequest::default()
-        })
-        .await?;
+    let snapshot = port.dod_snapshot(answer_check()).await?;
     if snapshot.source != dod::ExportSource::System
         || snapshot.health_stale != Some(false)
         || !snapshot.inbox.as_ref().is_some_and(|inbox| {
@@ -1034,51 +1303,13 @@ impl MobileCore {
     ) -> Result<MobileDodRead, MobileError> {
         self.dod_call(expected_link, features::DOD_READ_V1, move |port, hello| {
             Box::pin(async move {
-                let supports = |feature| hello.features.iter().any(|name| name == feature);
+                let supports = |feature: &str| hello.features.iter().any(|name| name == feature);
                 let feed_supported = supports(features::DOD_FEED_V1);
                 let answer_supported = supports(features::DOD_ANSWER_V1);
                 let paging_supported = supports(features::DOD_INBOX_PAGES_V1);
-                let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
-                let include_verdicts =
-                    query.include_verdicts && supports(features::DOD_VERDICTS_V1);
-                let request = dod::SnapshotRequest {
-                    assignments_only: false,
-                    include_verdicts,
-                    verdict_before: query.verdict_before.filter(|_| include_verdicts).map(
-                        |cursor| dod::VerdictCursor {
-                            sequence: cursor.sequence,
-                            verdict_digest: cursor.verdict_digest,
-                        },
-                    ),
-                    include_inbox,
-                    journal_after: query.journal_after.filter(|_| include_inbox).map(|cursor| {
-                        dod::DispatchJournalCursor {
-                            owner_epoch: cursor.owner_epoch,
-                            sequence: cursor.sequence,
-                        }
-                    }),
-                    feed: query
-                        .feed
-                        .filter(|_| feed_supported)
-                        .map(|request| dod::FeedRequest {
-                            after: request.after.map(|cursor| dod::FeedCursor {
-                                instance: cursor.instance,
-                                sequence: cursor.sequence,
-                            }),
-                        }),
-                    question_after: query
-                        .question_after
-                        .filter(|_| include_inbox && paging_supported)
-                        .map(|cursor| dod::DodQuestionCursor {
-                            owner_epoch: cursor.owner_epoch,
-                            revision: cursor.revision,
-                        }),
-                    // Only the separately negotiated action socket can resolve a receipt.
-                    receipt_request_id: None,
-                    // Needs DOD_HISTORY_V1, which this client does not request.
-                    include_origin: false,
-                    history: None,
-                };
+                let history_supported = supports(features::DOD_HISTORY_V1);
+                let request = snapshot_request(query, supports)?;
+                let include_inbox = request.include_inbox;
                 let mut snapshot = MobileDodSnapshot::from(port.dod_snapshot(request).await?);
                 if !include_inbox
                     || !supports(features::DOD_ASSIGNED_V1)
@@ -1096,6 +1327,7 @@ impl MobileCore {
                     feed_supported,
                     answer_supported,
                     paging_supported,
+                    history_supported,
                 })
             })
         })
@@ -1390,5 +1622,337 @@ mod tests {
         assert_eq!(current.sensors[0].readings, Some(0));
         assert_eq!(current.sensors[0].errors, None);
         assert_eq!(current.probes.unwrap().decode_errors, Some(0));
+    }
+
+    fn request(
+        query: MobileDodQuery,
+        granted: &[&str],
+    ) -> Result<dod::SnapshotRequest, harw_protocol::PortError> {
+        snapshot_request(query, |feature: &str| {
+            granted.iter().any(|name| *name == feature)
+        })
+    }
+
+    fn history_query(before: Option<&str>) -> MobileDodQuery {
+        MobileDodQuery {
+            include_verdicts: false,
+            feed: None,
+            include_inbox: false,
+            journal_after: None,
+            question_after: None,
+            verdict_before: None,
+            history: Some(MobileDodHistoryRequest {
+                before: before.map(|position| MobileDodHistoryCursor {
+                    position: position.into(),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn an_old_server_receives_nothing_new() {
+        let granted = [
+            features::DOD_READ_V1,
+            features::DOD_VERDICTS_V1,
+            features::DOD_FEED_V1,
+            features::DOD_INBOX_V1,
+            features::DOD_INBOX_PAGES_V1,
+        ];
+        // A cursor that is never sent is not checked either.
+        for before in [None, Some("e1.41"), Some("a b")] {
+            let query = MobileDodQuery {
+                include_verdicts: true,
+                include_inbox: true,
+                ..history_query(before)
+            };
+            assert_eq!(
+                serde_json::to_value(request(query, &granted).unwrap()).unwrap(),
+                serde_json::json!({"include_verdicts": true, "include_inbox": true})
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_server_is_asked_for_origins_and_only_the_requested_page() {
+        let granted = [features::DOD_READ_V1, features::DOD_HISTORY_V1];
+        let plain = MobileDodQuery {
+            history: None,
+            ..history_query(None)
+        };
+        for (query, expected) in [
+            (plain, serde_json::json!({"include_origin": true})),
+            (
+                history_query(None),
+                serde_json::json!({"include_origin": true, "history": {}}),
+            ),
+            (
+                history_query(Some("e1.41")),
+                serde_json::json!({"include_origin": true, "history": {"before": "e1.41"}}),
+            ),
+        ] {
+            let request = request(query, &granted).unwrap();
+            request.validate().unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), expected);
+        }
+    }
+
+    /// `Denied` would read as an unsupported server and retire the wake grant.
+    #[test]
+    fn a_malformed_history_cursor_is_refused_without_repeating_it() {
+        let granted = [features::DOD_READ_V1, features::DOD_HISTORY_V1];
+        for bad in ["", "a b"] {
+            let error = request(history_query(Some(bad)), &granted).unwrap_err();
+            assert!(matches!(error, harw_protocol::PortError::Protocol(_)));
+            assert!(bad.is_empty() || !error.to_string().contains(bad));
+        }
+    }
+
+    #[test]
+    fn the_answer_check_asks_for_the_inbox_only() {
+        assert_eq!(
+            serde_json::to_value(answer_check()).unwrap(),
+            serde_json::json!({"include_inbox": true})
+        );
+    }
+
+    /// Every key the server knows keeps its wire name. A newer one arrives
+    /// as unknown, or as other for a reason.
+    #[test]
+    fn origin_and_history_keys_match_the_wire_names() {
+        let wire = |name: &str| serde_json::json!(name);
+        for name in [
+            "host",
+            "sensor",
+            "user",
+            "process",
+            "service",
+            "container",
+            "port",
+            "protocol",
+            "bind_address",
+            "remote_address",
+            "path",
+            "unknown",
+        ] {
+            let kind = serde_json::from_value(wire(name)).unwrap();
+            assert_eq!(origin_kind(kind), name);
+        }
+        for name in ["observed", "derived", "unknown"] {
+            let certainty = serde_json::from_value(wire(name)).unwrap();
+            assert_eq!(origin_certainty(certainty), name);
+        }
+        for name in [
+            "no_permission",
+            "process_ended",
+            "not_reported",
+            "several_sources",
+            "withheld",
+            "unverified_source",
+            "other",
+        ] {
+            let reason = serde_json::from_value(wire(name)).unwrap();
+            assert_eq!(origin_reason(reason), name);
+        }
+        for name in ["group", "repeated", "single", "unknown"] {
+            let kind = serde_json::from_value(wire(name)).unwrap();
+            assert_eq!(incident_kind(kind), name);
+        }
+        for name in [
+            "notice",
+            "dropped",
+            "starved",
+            "withdrawn",
+            "answered",
+            "failed",
+            "verdict",
+            "unknown",
+        ] {
+            let outcome = serde_json::from_value(wire(name)).unwrap();
+            assert_eq!(incident_outcome(outcome), name);
+        }
+        let newer = || wire("moon_phase");
+        assert_eq!(
+            origin_kind(serde_json::from_value(newer()).unwrap()),
+            "unknown"
+        );
+        assert_eq!(
+            origin_certainty(serde_json::from_value(newer()).unwrap()),
+            "unknown"
+        );
+        assert_eq!(
+            origin_reason(serde_json::from_value(newer()).unwrap()),
+            "other"
+        );
+        assert_eq!(
+            incident_kind(serde_json::from_value(newer()).unwrap()),
+            "unknown"
+        );
+        assert_eq!(
+            incident_outcome(serde_json::from_value(newer()).unwrap()),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn a_missing_origin_fact_keeps_its_reason_and_is_never_derived() {
+        let instance = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        let row = |id: &str| {
+            serde_json::json!({
+                "id": id, "rule": "listener-new", "severity": "high", "observed_unix": 12,
+                "summary": "evidence", "instance": null, "sequence": null,
+            })
+        };
+        let mut located = row("located");
+        located["origin"] = serde_json::json!({"facts": [
+            {"kind": "port", "value": "8080", "certainty": "observed"},
+            {"kind": "process", "certainty": "unknown", "reason": "no_permission"},
+            {"kind": "satellite", "value": "a", "certainty": "derived"},
+        ]});
+        // Left out for size: what the row already said about its source stays.
+        let mut shortened = row("shortened");
+        shortened["attribution"] = serde_json::json!({
+            "uid": 0, "process": {"pid": 42, "comm": "curl"},
+            "cgroup": {"kernel_id": 77, "target_digest": "ab".repeat(32)},
+        });
+        let mut replayed = row("replayed");
+        replayed["instance"] = instance.into();
+        replayed["sequence"] = 1.into();
+        replayed["origin"] = serde_json::json!({
+            "facts": [], "first_seen_unix": 12, "occurrences": 3,
+        });
+        let head = serde_json::json!({"instance": instance, "sequence": 1});
+        let mut wire = serde_json::to_value(dod::Snapshot::no_assignments()).unwrap();
+        wire["source"] = "system".into();
+        wire["findings_state"] = "readable".into();
+        wire["findings"] = serde_json::json!([located, shortened]);
+        wire["feed_head"] = head.clone();
+        wire["feed"] = serde_json::json!({
+            "gap": false, "more": false, "next": head, "rows": [replayed],
+        });
+        let view = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire).unwrap());
+
+        let fact = |kind: &str, value: Option<&str>, certainty: &str, reason: Option<&str>| {
+            MobileDodOriginFact {
+                kind: kind.into(),
+                value: value.map(Into::into),
+                certainty: certainty.into(),
+                reason: reason.map(Into::into),
+            }
+        };
+        assert_eq!(
+            view.findings[0].origin,
+            Some(MobileDodOrigin {
+                facts: vec![
+                    fact("port", Some("8080"), "observed", None),
+                    fact("process", None, "unknown", Some("no_permission")),
+                    fact("unknown", Some("a"), "derived", None),
+                ],
+                first_seen_unix: None,
+                occurrences: None,
+            })
+        );
+        assert_eq!(view.findings[1].origin, None);
+        let known = view.findings[1].attribution.as_ref().unwrap();
+        assert_eq!((known.uid, known.pid), (Some(0), Some(42)));
+        assert_eq!(
+            view.feed.unwrap().rows[0].origin,
+            Some(MobileDodOrigin {
+                facts: Vec::new(),
+                first_seen_unix: Some(12),
+                occurrences: Some(3),
+            })
+        );
+    }
+
+    #[test]
+    fn a_history_page_keeps_lost_details_and_an_empty_page_apart() {
+        let view = |history: Option<serde_json::Value>| {
+            let mut wire = serde_json::to_value(dod::Snapshot::no_assignments()).unwrap();
+            if let Some(history) = history {
+                wire["history"] = history;
+            }
+            let wire = serde_json::from_value::<dod::Snapshot>(wire).unwrap();
+            MobileDodSnapshot::from(wire).history
+        };
+        assert_eq!(view(None), None);
+        assert_eq!(
+            view(Some(serde_json::json!({
+                "rows": [], "total": 0, "unreadable_lines": 0, "complete": true,
+            }))),
+            Some(MobileDodHistoryPage {
+                rows: Vec::new(),
+                next_before: None,
+                cursor_lost: false,
+                total: 0,
+                oldest_unix: None,
+                unreadable_lines: 0,
+                complete: true,
+            })
+        );
+
+        let page = view(Some(serde_json::json!({
+            "rows": [
+                {"id": "b", "kind": "group", "incident_id": 4, "rule": "listener-new",
+                 "severity": "high", "summary": "evidence", "first_unix": 20,
+                 "last_unix": 30, "reports": 5, "findings": ["one", "two"],
+                 "outcome": "dropped", "origin": {"facts": [], "occurrences": 5}},
+                {"id": "a", "kind": "single", "first_unix": 10, "last_unix": 10,
+                 "reports": 1, "findings": ["gone"]},
+            ],
+            "next_before": "e1.41", "cursor_lost": true, "total": 48,
+            "unreadable_lines": 3, "complete": false,
+        })))
+        .unwrap();
+        assert_eq!(
+            page.rows,
+            vec![
+                MobileDodIncidentEntry {
+                    id: "b".into(),
+                    kind: "group".into(),
+                    incident_id: Some(4),
+                    rule: Some("listener-new".into()),
+                    severity: Some("high".into()),
+                    summary: Some("evidence".into()),
+                    first_unix: 20,
+                    last_unix: 30,
+                    reports: 5,
+                    findings: vec!["one".into(), "two".into()],
+                    outcome: Some("dropped".into()),
+                    origin: Some(MobileDodOrigin {
+                        facts: Vec::new(),
+                        first_seen_unix: None,
+                        occurrences: Some(5),
+                    }),
+                },
+                MobileDodIncidentEntry {
+                    id: "a".into(),
+                    kind: "single".into(),
+                    incident_id: None,
+                    rule: None,
+                    severity: None,
+                    summary: None,
+                    first_unix: 10,
+                    last_unix: 10,
+                    reports: 1,
+                    findings: vec!["gone".into()],
+                    outcome: None,
+                    origin: None,
+                },
+            ]
+        );
+        assert!(page.cursor_lost && !page.complete);
+        assert_eq!((page.total, page.unreadable_lines), (48, 3));
+        assert_eq!(page.oldest_unix, None);
+
+        // The issued position goes back unchanged.
+        let next = page.next_before.unwrap();
+        assert_eq!(next.position, "e1.41");
+        let older = request(
+            history_query(Some(&next.position)),
+            &[features::DOD_HISTORY_V1],
+        )
+        .unwrap();
+        let before = older.history.unwrap().before.unwrap();
+        assert_eq!(before.as_str(), next.position);
     }
 }

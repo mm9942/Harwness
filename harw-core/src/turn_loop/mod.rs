@@ -566,8 +566,8 @@ use crate::session::{AgentSession, SpawnContext, TurnHandle};
 use crate::state_store::{StateStore, StateStoreError, UsageRound};
 use crate::tool_call_meter::ToolCallMeter;
 use harw_extension_api::{
-    ApprovalDecision, DelegationTargetInfo, LoadedInstructions, SpawnInput, ToolExecutor,
-    TurnInputContext, TurnStartInput, TurnStopInput,
+    AgentSpawner, ApprovalDecision, DelegationTargetInfo, GrantAnswer, LoadedInstructions,
+    RightRequestState, SpawnInput, ToolExecutor, TurnInputContext, TurnStartInput, TurnStopInput,
 };
 use harw_protocol::events::TurnEvent;
 use harw_protocol::items::{
@@ -590,6 +590,9 @@ use tracing::Instrument as _;
 /// Präfix, an dem ein Tool-Call als Handoff erkannt wird (Agents-SDK-Muster
 /// `transfer_to_<role>`).
 pub const HANDOFF_PREFIX: &str = "transfer_to_";
+
+/// Name des Werkzeugs, mit dem die Wurzel ein befristetes Recht gibt.
+pub(crate) const AGENT_GRANT_TOOL: &str = "agent.grant";
 
 /// Anfang des Endgrunds ([`TurnControl::stop_detail`]) eines Turns, den das
 /// Token-Budget beendet hat. Der Kind-Spawner erkennt daran, dass die
@@ -811,7 +814,9 @@ fn cancel_owned_background_children(session: &AgentSession, reason: CancelReason
 enum BackgroundWait {
     /// Mindestens eine Meldung liegt im Verlauf; der Turn läuft weiter.
     Delivered,
-    /// Kein Kind läuft (mehr) oder keine Kind-Sitzung: der Turn endet normal.
+    /// Keine Kind-Sitzung, oder es läuft kein Kind (mehr) und kein erbetenes
+    /// Recht ist offen: der Turn endet normal. Ebenso, wenn das Budget endet,
+    /// während nur noch die Antwort auf ein erbetenes Recht fehlt.
     Idle,
     /// Abbruch oder Budget-/Zeitende während des Wartens; bereits
     /// vorliegende Meldungen sind zugestellt, die laufenden Hintergrund-Kinder
@@ -819,8 +824,107 @@ enum BackgroundWait {
     Stopped(CancelReason),
 }
 
+/// Ob diese Sitzung selbst um ein Recht gebeten hat, über das noch nicht
+/// entschieden ist. Ein nur vermerkter Bedarf hält ihr Ende nicht auf.
+fn awaits_right(session: &AgentSession, spawner: &dyn AgentSpawner) -> bool {
+    spawner
+        .grant_view(session.id())
+        .requests
+        .iter()
+        .any(|request| {
+            &request.session == session.id()
+                && request.asked
+                && request.state == RightRequestState::Open
+        })
+}
+
+/// Die noch nicht mitgeteilten Ausgänge der Rechte, um die diese
+/// Kind-Sitzung gebeten hat; leer für die Wurzel und ohne Spawner.
+///
+/// # Description
+/// Der Spawner schließt einen Vermerk still, deshalb sagt es der Turn-Loop
+/// dem Modell. Kennung und Text hängen nur am Vermerk und seinem Endstand:
+/// dieselbe Kennung mit anderem Text wäre ein Identitätskonflikt. Quelle ist
+/// der Elternteil, denn eine Kind-Meldung nennt nie ihren Empfänger.
+fn right_request_outcomes(
+    session: &AgentSession,
+) -> Vec<harw_types::background_result::BackgroundResult> {
+    let (Some(parent), Some(spawner)) = (session.parent_session_id(), session.registry().spawner())
+    else {
+        return Vec::new();
+    };
+    spawner
+        .grant_view(session.id())
+        .requests
+        .iter()
+        .filter(|request| &request.session == session.id() && request.asked)
+        .filter_map(|request| {
+            let outcome = match request.state {
+                RightRequestState::Open => return None,
+                RightRequestState::Granted => {
+                    "was granted. The temporary right is active; start the worker again now."
+                }
+                RightRequestState::Refused => {
+                    "was not granted: it was refused or not answered. Continue without it."
+                }
+                RightRequestState::Expired => {
+                    "was not granted: nobody answered in time. Continue without it."
+                }
+            };
+            let id =
+                harw_types::ItemId::try_from_str(format!("right-request-outcome:{}", request.id))
+                    .ok()?;
+            if crate::dod_taint::session_was_told(session, &id) {
+                return None;
+            }
+            harw_types::background_result::BackgroundResult::capture_with_id(
+                id,
+                session.id().clone(),
+                harw_types::background_result::BackgroundSource::ChildMessage {
+                    child: parent.clone(),
+                    question: false,
+                },
+                format!(
+                    "[Right request {}] The right you asked for to start '{}' {outcome}",
+                    request.id,
+                    harw_untrusted_text::escape_line(&request.missing.target, 128)
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Stellt wartende Meldungen von Hintergrund-Kindern und die Ausgänge
+/// erbetener Rechte zu.
+///
+/// # Description
+/// Ein zugestellter Ausgang wird am Turn vermerkt: die Verdichtung kann seine
+/// Zeile entfernen, solange der Vermerk noch lesbar ist.
+///
+/// # Returns
+/// `true`, wenn mindestens eine neue Zeile im Verlauf steht.
+///
+/// # Errors
+/// Fehler des [`StateStore`] beim Zustellen; dann gilt nichts als mitgeteilt.
+async fn deliver_background_results(
+    session: &mut AgentSession,
+    store: &dyn StateStore,
+) -> CoreResult<bool> {
+    let outcomes = right_request_outcomes(session);
+    let told: Vec<harw_types::ItemId> = outcomes
+        .iter()
+        .map(|outcome| outcome.id().clone())
+        .collect();
+    let delivered = persist_background_results(session, store, outcomes).await?;
+    for id in &told {
+        crate::dod_taint::note_session_told(session, id);
+    }
+    Ok(delivered)
+}
+
 /// Wartet am Ende eines Orchestrator-Kind-Turns auf Ergebnisse noch
-/// laufender Hintergrund-Kinder.
+/// laufender Hintergrund-Kinder und auf die Antwort zu Rechten, um die er
+/// gebeten hat.
 ///
 /// # Description
 /// Gewartet wird ohne Modellaufruf ([`BACKGROUND_RESULT_POLL`]). Ein
@@ -828,6 +932,10 @@ enum BackgroundWait {
 /// Warten als [`BackgroundWait::Stopped`] — nie als Erfolg. Der Aufrufer
 /// endet dann über [`cancel_turn`], das die noch laufenden Hintergrund-Kinder
 /// dieser Sitzung abbricht ([`cancel_owned_background_children`]).
+///
+/// Einzige Ausnahme: endet das Budget, während nur noch auf ein erbetenes
+/// Recht gewartet wird, ist die eigene Arbeit getan und der Turn endet normal
+/// ([`BackgroundWait::Idle`]). Mit dem Lauf endet auch die Bitte.
 ///
 /// # Errors
 /// Fehler des [`StateStore`] beim Zustellen.
@@ -842,6 +950,9 @@ async fn await_background_results(
     let Some(spawner) = session.registry().spawner().cloned() else {
         return Ok(BackgroundWait::Idle);
     };
+    // Ob seit dem letzten Durchlauf nur noch ein erbetenes Recht fehlte. Ein
+    // schon beim Eintritt erschöpftes Budget bleibt ein Abbruch.
+    let mut only_right_left = false;
     loop {
         // Erst der Stopp-Prüfpunkt, dann die Zustellung. Bei einem Stopp
         // werden die noch laufenden Geschwister *vor* dem fehlbaren
@@ -853,6 +964,19 @@ async fn await_background_results(
             .model_checkpoint()
             .or_else(|| control.tool_checkpoint(0))
         {
+            if only_right_left
+                && reason == CancelReason::Budget
+                && spawner.running_background_children(session.id()) == 0
+            {
+                // Für eine weitere Runde fehlt das Budget; ein eben
+                // eingetroffener Ausgang steht nur noch im Verlauf.
+                deliver_background_results(session, store).await?;
+                tracing::info!(
+                    session = %session.id(),
+                    "turn_loop.right_wait_ended_with_budget"
+                );
+                return Ok(BackgroundWait::Idle);
+            }
             cancel_owned_background_children(session, reason);
             persist_background_results(session, store, Vec::new()).await?;
             tracing::info!(
@@ -862,12 +986,18 @@ async fn await_background_results(
             );
             return Ok(BackgroundWait::Stopped(reason));
         }
-        if persist_background_results(session, store, Vec::new()).await? {
+        // Vor der Zustellung gelesen: eine Bitte, die dazwischen entschieden
+        // wird, sieht erst der nächste Durchlauf, statt mit `Idle` verloren zu
+        // gehen.
+        let awaiting = awaits_right(session, spawner.as_ref());
+        if deliver_background_results(session, store).await? {
             return Ok(BackgroundWait::Delivered);
         }
-        if spawner.running_background_children(session.id()) == 0 {
+        let running = spawner.running_background_children(session.id());
+        if running == 0 && !awaiting {
             return Ok(BackgroundWait::Idle);
         }
+        only_right_left = running == 0;
         tokio::time::sleep(BACKGROUND_RESULT_POLL).await;
     }
 }
@@ -1326,7 +1456,89 @@ fn stream_sink_for_round(
 /// - Sonst vermerkt der Turn die Call-Id
 ///   ([`crate::dod_taint::DodTaint::note_ask`]); nur dann nennt
 ///   [`crate::dod_taint::pending_ask_reason`] der Oberfläche den Grund.
+///
+/// # Befristete Rechte (`agent.grant`)
+/// Erst nach den Handlern prüft der Spawner die Bitte, höchstens einmal je
+/// Befragung (`review_grant_call`): eine ungültige Bitte wird abgelehnt,
+/// ohne dass jemand gefragt wird. Auch diese Prüfung kann eine Entscheidung
+/// nur verschärfen.
 pub async fn check_approval(session: &AgentSession, call: &ToolCall) -> ApprovalDecision {
+    let decision = decide_approval(session, call).await;
+    review_grant_call(session, call, decision)
+}
+
+/// Ob die Sitzung einen Akteur hat, der eine Rückfrage beantworten darf.
+fn approval_actor_present(session: &AgentSession) -> bool {
+    session
+        .spawn_context()
+        .is_some_and(|context| context.approval_actor.is_some())
+}
+
+/// Lässt den Spawner eine Bitte um ein befristetes Recht prüfen, bevor jemand
+/// gefragt wird, und hinterlegt den Fragetext für die Oberfläche.
+///
+/// # Description
+/// Andere Werkzeuge und eine schon abgelehnte Bitte bleiben unverändert. Ein
+/// `Allow` (Full Access) wird ebenso geprüft: ohne geprüfte Bitte lässt sich
+/// das Recht nicht aktivieren. Ein `Allow` außerhalb von Full Access gewährt
+/// nichts, weil die Aktivierung dann die vermerkte Zustimmung verlangt.
+fn review_grant_call(
+    session: &AgentSession,
+    call: &ToolCall,
+    decision: ApprovalDecision,
+) -> ApprovalDecision {
+    if call.name.as_str() != AGENT_GRANT_TOOL || matches!(decision, ApprovalDecision::Deny(_)) {
+        return decision;
+    }
+    let asks = matches!(decision, ApprovalDecision::AskUser(_));
+    if asks
+        && !crate::policy::DodTaintPolicy::ask_answerable(
+            session.registry().approval_handlers(),
+            approval_actor_present(session),
+        )
+    {
+        return ApprovalDecision::Deny(
+            "nobody can approve a temporary right in this session; nothing was granted".to_owned(),
+        );
+    }
+    let Some(spawner) = session.registry().spawner() else {
+        return ApprovalDecision::Deny(
+            "temporary rights are not available in this session".to_owned(),
+        );
+    };
+    let question = match spawner.review_grant(session.id(), &call.id, &call.arguments) {
+        Ok(question) => question,
+        Err(reason) => return ApprovalDecision::Deny(reason),
+    };
+    if asks && !crate::dod_taint::note_session_question(session, &call.id, question) {
+        note_grant_answer(session, call, GrantAnswer::TimedOut);
+        return ApprovalDecision::Deny(
+            "the question about this temporary right cannot be shown; nothing was granted"
+                .to_owned(),
+        );
+    }
+    decision
+}
+
+/// Meldet dem Spawner die Antwort auf `agent.grant`; ohne Wirkung für jedes
+/// andere Werkzeug.
+///
+/// # Description
+/// `Approved` meldet allein der Zustimmungszweig von
+/// [`resume_after_approval_with_store`]. `TimedOut` räumt nur eine geprüfte
+/// Bitte ab, die niemand mehr verwendet; nach der Aktivierung ist es ohne
+/// Wirkung.
+fn note_grant_answer(session: &AgentSession, call: &ToolCall, answer: GrantAnswer) {
+    if call.name.as_str() != AGENT_GRANT_TOOL {
+        return;
+    }
+    if let Some(spawner) = session.registry().spawner() {
+        spawner.note_grant_answer(session.id(), &call.id, answer);
+    }
+}
+
+// Die Entscheidung der Handler samt DoD-Taint (siehe `check_approval`).
+async fn decide_approval(session: &AgentSession, call: &ToolCall) -> ApprovalDecision {
     let tainted = crate::dod_taint::session_turn_tainted(session);
     let (decision, policy_asked) =
         crate::dod_taint::with_review_taint(tainted, aggregate_approval(session, call)).await;
@@ -1345,9 +1557,7 @@ pub async fn check_approval(session: &AgentSession, call: &ToolCall) -> Approval
     if !taint_caused_ask {
         return decision;
     }
-    let actor_present = session
-        .spawn_context()
-        .is_some_and(|context| context.approval_actor.is_some());
+    let actor_present = approval_actor_present(session);
     if !crate::policy::DodTaintPolicy::ask_answerable(handlers, actor_present) {
         tracing::info!(
             tool = %crate::dod_taint::display_tool_name(call.name.as_str()),
@@ -2942,7 +3152,11 @@ async fn resume_after_child_with_approvals(
         .is_some_and(|spawner| spawner.child_runs_in_background(&child));
     // Vor allem Weiteren: Ereignis, Verlauf und Speicher tragen denselben Wert.
     let selection = session.pending_handoff_selection(&child, &call_id).cloned();
-    let child_result = with_selection(child_result, selection.as_ref());
+    let child_result = with_missing_rights(
+        with_selection(child_result, selection.as_ref()),
+        session,
+        &call_id,
+    );
     let child_outcome = match &child_result {
         ToolCallResult::Success { .. } => "completed",
         _ => "failed",
@@ -3255,6 +3469,9 @@ async fn resume_after_approval_with_store(
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
             }
             ApprovalReply::Decision(ApprovalResolution::Reject { reason }) => {
+                // Auch der Zeitablauf kommt hier an: beides beendet die
+                // geprüfte Bitte und den Vermerk dahinter.
+                note_grant_answer(session, &pending.call, GrantAnswer::Rejected);
                 let denied_result = ToolCallResult::error(format!("denied by user: {reason}"));
                 notify_tool_outcome(
                     session,
@@ -3270,6 +3487,9 @@ async fn resume_after_approval_with_store(
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
             }
             ApprovalReply::Decision(ApprovalResolution::Approve) => {
+                // Die einzige Stelle, die eine Zustimmung melden darf: hier
+                // steht fest, dass genau dieser Aufruf freigegeben wurde.
+                note_grant_answer(session, &pending.call, GrantAnswer::Approved);
                 // Zulassung beim `ToolCallMeter` (falls registriert): der nun
                 // genehmigte Aufruf wird gebucht, bevor er ausgeführt oder
                 // gespawnt wird — derselbe Haken wie im sequenziellen Pfad von
@@ -3283,6 +3503,7 @@ async fn resume_after_approval_with_store(
                 let permit = match admit_tool_call(&control, pending.call.name.as_str()).await {
                     Ok(permit) => permit,
                     Err(refused) => {
+                        note_grant_answer(session, &pending.call, GrantAnswer::TimedOut);
                         notify_tool_outcome(
                             session,
                             pending.call.name.as_str(),
@@ -3419,11 +3640,14 @@ async fn resume_after_approval_with_store(
                         // nachsteuern kann statt seinen ganzen Turn zu verlieren.
                         Err(error) => {
                             drop(permit);
-                            session.history_mut().push_tool_result(
-                                pending.call.id,
+                            let result = with_missing_rights(
                                 ToolCallResult::error(spawn_rejection_text(&role, &error)),
-                                0,
+                                session,
+                                &pending.call.id,
                             );
+                            session
+                                .history_mut()
+                                .push_tool_result(pending.call.id, result, 0);
                             persist_last(session, store).await?;
                             return drive_turn(session, model, store, approvals, &ctx, handle, control)
                                 .await;
@@ -3459,7 +3683,11 @@ async fn resume_after_approval_with_store(
                             role,
                         });
                     };
-                    let result = with_selection(result, selection.as_ref());
+                    let result = with_missing_rights(
+                        with_selection(result, selection.as_ref()),
+                        session,
+                        &pending.call.id,
+                    );
                     // Seiteneffekt-Grenze: Kind gespawnt und übergeben.
                     drop(permit);
                     notify_tool_outcome(
@@ -3506,7 +3734,7 @@ async fn resume_after_approval_with_store(
                     // Prüfpunkt-Treffer.
                     // R18 D-D: das dritte Tupelfeld ist die Platzierung aus den
                     // Ausführer-Metadaten (`ToolExecutor::execute_placed`).
-                    let (result, was_cancelled): (PlacedCallResult, bool) = async {
+                    let executed: CoreResult<(PlacedCallResult, bool)> = async {
                         match find_executor(session, &pending.call.name) {
                             Some(executor) => {
                                 let (result, duration_ms, cancelled, placement) = match tool_execution_context(
@@ -3565,10 +3793,14 @@ async fn resume_after_approval_with_store(
                         }
                     }
                     .instrument(tool_span)
-                    .await?;
+                    .await;
                     // Seiteneffekt-Grenze: das Werkzeug ist gelaufen (oder
                     // abgebrochen), sein Ergebnis steht fest.
                     drop(permit);
+                    // Vor dem `?`: auch ein interner Fehler lässt keine geprüfte
+                    // Bitte zurück.
+                    note_grant_answer(session, &pending.call, GrantAnswer::TimedOut);
+                    let (result, was_cancelled) = executed?;
                     if was_cancelled {
                         // Derselbe Weg wie im sequenziellen Pfad oben: der
                         // laufende Call bekommt sein eigenes (bereits als
@@ -3796,9 +4028,10 @@ async fn drive_turn(
         // `assemble_round_request`). Eine Wiederholung nach Notfall-
         // Kompaktierung baut den Request über denselben Weg neu.
         // Abschlussmeldungen von Hintergrund-Kindern eines Orchestrator-Kindes
-        // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
+        // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI),
+        // ebenso die Ausgänge der Rechte, um die es gebeten hat.
         if !personal_compose {
-            persist_background_results(session, store, Vec::new()).await?;
+            deliver_background_results(session, store).await?;
         }
         let continuation = continuation_instruction;
         let Some((mut request, mut round_context)) = assemble_round_request(
@@ -4737,6 +4970,7 @@ async fn drive_turn(
             let permit = match admit_tool_call(&control, call.name.as_str()).await {
                 Ok(permit) => permit,
                 Err(refused) => {
+                    note_grant_answer(session, &call, GrantAnswer::TimedOut);
                     notify_tool_outcome(session, call.name.as_str(), &call.arguments, &refused);
                     notify_tool_progress(session);
                     session
@@ -4878,7 +5112,11 @@ async fn drive_turn(
                 // jede andere abgelehnte Admission (HARW-ORCH-001).
                 if let Err(error) = &spawned {
                     drop(permit);
-                    let mut result = ToolCallResult::error(spawn_rejection_text(&role, error));
+                    let mut result = with_missing_rights(
+                        ToolCallResult::error(spawn_rejection_text(&role, error)),
+                        session,
+                        &call.id,
+                    );
                     let abort_reason = apply_tool_guard(
                         session,
                         store,
@@ -4944,7 +5182,11 @@ async fn drive_turn(
                         role,
                     });
                 };
-                let result = with_selection(result, selection.as_ref());
+                let result = with_missing_rights(
+                    with_selection(result, selection.as_ref()),
+                    session,
+                    &call.id,
+                );
                 // Seiteneffekt-Grenze: Kind gespawnt und übergeben.
                 drop(permit);
                 notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
@@ -4983,12 +5225,12 @@ async fn drive_turn(
             // Zweites Feld: `true`, wenn der Ausführer `ToolsError::Cancelled`
             // meldete (der `ToolExecutionContext` unten trägt `control`s
             // `CancelToken`, siehe `tool_execution_context`) — ausgewertet
-            // NACH `.instrument(tool_span).await?`, um denselben Weg wie ein
+            // NACH `.instrument(tool_span).await`, um denselben Weg wie ein
             // `tool_checkpoint()`-Treffer zu nehmen statt das Ergebnis als
             // normalen Tool-Fehler ans Modell zurückzuspielen.
             // R18 D-D: das dritte Tupelfeld ist die Platzierung aus den
             // Ausführer-Metadaten (`ToolExecutor::execute_placed`).
-            let (result, was_cancelled): (PlacedCallResult, bool) = async {
+            let executed: CoreResult<(PlacedCallResult, bool)> = async {
                 match find_executor(session, &call.name) {
                     Some(executor) => {
                         let (result, duration_ms, cancelled, placement) = match tool_execution_context(
@@ -5050,10 +5292,14 @@ async fn drive_turn(
                 }
             }
             .instrument(tool_span)
-            .await?;
+            .await;
             // Seiteneffekt-Grenze: das Werkzeug ist gelaufen (oder
             // abgebrochen), sein Ergebnis steht fest.
             drop(permit);
+            // Vor dem `?`: auch ein interner Fehler lässt keine geprüfte
+            // Bitte zurück.
+            note_grant_answer(session, &call, GrantAnswer::TimedOut);
+            let (result, was_cancelled) = executed?;
             if was_cancelled {
                 // Derselbe Weg wie ein Vorab-`tool_checkpoint()`-Treffer
                 // (Moduldoku „W4a A-LOOP"): der laufende Call bekommt sein

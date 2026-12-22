@@ -1023,6 +1023,22 @@ impl Chat {
                 let mut refs = vec![];
                 for row in rows {
                     report.view.rows.push(self.automation_row(row));
+                    if row.runs > 0 {
+                        offer(
+                            &mut report,
+                            format!(
+                                "{} · {}",
+                                self.label("personal.runs_open", "Run history"),
+                                row.id
+                            ),
+                            Command::Notebook(harw_tui::hosted::personal::NotebookCommand::Runs {
+                                schedule: row.id.clone(),
+                                after: None,
+                                review: None,
+                            }),
+                            None,
+                        );
+                    }
                     if !row.can_edit && !row.can_resume {
                         continue;
                     }

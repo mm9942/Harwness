@@ -78,6 +78,9 @@ pub struct ChoiceDialog {
     title: String,
     /// Optionaler Hinweistext oberhalb der Optionsliste.
     prompt: Option<String>,
+    /// Weitere Zeilen unter dem Hinweistext, je Eintrag eine (siehe
+    /// [`Self::with_details`]).
+    details: Vec<String>,
     /// Liste der Optionsbeschriftungen in Anzeigereihenfolge.
     options: Vec<String>,
     /// Index in `options`, der aktuell markiert ist.
@@ -120,6 +123,7 @@ impl ChoiceDialog {
         Self {
             title: title.into(),
             prompt,
+            details: Vec::new(),
             options,
             selected: 0,
             footer_hint: None,
@@ -133,6 +137,7 @@ impl ChoiceDialog {
         debug_assert_eq!(self.options.len(), fresh.options.len());
         self.title = fresh.title;
         self.prompt = fresh.prompt;
+        self.details = fresh.details;
         self.options = fresh.options;
         self.footer_hint = fresh.footer_hint;
     }
@@ -180,6 +185,14 @@ impl ChoiceDialog {
         self
     }
 
+    /// Ergänzt den Hinweistext um eigene Zeilen. Sie werden umgebrochen und
+    /// scrollen gemeinsam mit ihm; die Optionen bleiben angeheftet.
+    #[must_use]
+    pub(crate) fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
+        self
+    }
+
     /// Berechnet die Höhe (in Zeilen, inklusive Rahmen), die [`Self::render`]
     /// benötigt, um jede Option und den Hinweistext ohne Abschneiden
     /// darzustellen.
@@ -197,13 +210,17 @@ impl ChoiceDialog {
     ///
     /// # Rückgabe
     /// Rahmen (2) plus, falls ein Hinweistext gesetzt ist, dessen eine Zeile
-    /// plus eine Leerzeile (siehe [`Self::render`]) plus eine Zeile je Option
-    /// plus die Fußzeile (1).
+    /// (und je Detailzeile eine weitere) plus eine Leerzeile (siehe
+    /// [`Self::render`]) plus eine Zeile je Option plus die Fußzeile (1).
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn desired_height(&self) -> u16 {
         let border = 2u16;
-        let prompt_rows: u16 = if self.prompt.is_some() { 2 } else { 0 };
+        let body = usize::from(self.prompt.is_some()) + self.details.len();
+        let prompt_rows = match body {
+            0 => 0,
+            rows => u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(1),
+        };
         let option_rows = u16::try_from(self.options.len()).unwrap_or(u16::MAX);
         let footer_rows = 1u16;
         border
@@ -219,7 +236,7 @@ impl ChoiceDialog {
     pub fn desired_height_for(&self, width: u16) -> u16 {
         let inner = width.saturating_sub(2).max(1);
         let prompt_rows = self
-            .prompt_lines(style::Theme::Dark)
+            .body_lines(self.prompt.as_deref(), style::Theme::Dark)
             .map_or(0, |lines| wrapped_rows(&lines, inner).saturating_add(1));
         let footer_rows = wrapped_rows(&[Line::from(self.footer_text().to_owned())], inner);
         let rows = 2 + prompt_rows + self.options.len() + footer_rows;
@@ -254,13 +271,16 @@ impl ChoiceDialog {
             .unwrap_or_else(|| tr("dialogs.choice_footer", FOOTER_HINT))
     }
 
-    fn prompt_lines(&self, theme: style::Theme) -> Option<Vec<Line<'static>>> {
-        self.prompt.as_ref().map(|prompt| {
-            vec![Line::styled(
-                sanitize_inline(prompt),
-                style::dim_style(theme),
-            )]
-        })
+    /// Hinweistext und Detailzeilen; `None`, wenn es keins von beiden gibt.
+    fn body_lines(&self, prompt: Option<&str>, theme: style::Theme) -> Option<Vec<Line<'static>>> {
+        let prompt =
+            prompt.map(|text| Line::styled(sanitize_inline(text), style::dim_style(theme)));
+        let details = self
+            .details
+            .iter()
+            .map(|detail| Line::from(sanitize_inline(detail)));
+        let lines: Vec<_> = prompt.into_iter().chain(details).collect();
+        (!lines.is_empty()).then_some(lines)
     }
 
     /// Verarbeitet einen Tastendruck und gibt eine [`ChoiceAction`] zurück.
@@ -390,8 +410,7 @@ impl ChoiceDialog {
 
         // Hinweistext: bekommt, was die Optionen übrig lassen (mindestens
         // eine Zeile), und scrollt darüber hinaus.
-        let prompt =
-            prompt.map(|text| vec![Line::styled(sanitize_inline(text), style::dim_style(theme))]);
+        let prompt = self.body_lines(prompt, theme);
         let prompt_rows = prompt
             .as_ref()
             .map_or(0, |lines| wrapped_rows(lines, width));

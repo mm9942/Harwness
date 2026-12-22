@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use harw_onion::OnionPublisherStatus;
 use harw_runtime::{
     EmbeddedAgent,
-    deployment::network::{Deployment, Entry},
+    deployment::network::{Deployment, Entry, GatewayRoute},
 };
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
 use crate::{
     embedded_uia::{EmbeddedUia, profiled},
     session_listener::{ONION_STARTUP_TIMEOUT, OnionPublicationStatus},
-    session_serve_remote::RemoteIngress,
+    session_serve_remote::{EmbeddedPublication, RemoteIngress},
 };
 
 const REFUSED: &str = "embedded gateway publication or operator authority unavailable";
@@ -23,6 +23,42 @@ const REFUSED: &str = "embedded gateway publication or operator authority unavai
 #[cfg(feature = "eop-dual-plane")]
 #[path = "embedded/children.rs"]
 pub(super) mod children;
+
+/// Channels, hosts and stores that no embedded gateway may be given.
+const REFUSED_NAMES: [&str; 16] = [
+    "HARW_AGENT_INTERNAL_CONFIG",
+    "HARW_AGENT_INTERNAL_BROKER_CONFIG",
+    "HARW_AGENT_INTERNAL_TOOLS",
+    "HARW_R18_AGENT_TOOLS",
+    "HARW_FLEET_WORKER_CONFIG",
+    "HARW_ONION_TERMINAL_CONFIG",
+    "HARW_ONION_OPERATOR_COMMAND_CONFIG",
+    "HARW_DIRECT_OWNER_STATUS_INSTANCE",
+    "HARW_DIRECT_OWNER_PLACEMENT",
+    "HARW_PRIVATE_REMOTE_WRITER",
+    "HARW_PRIVATE_WRITER_CREATE_RECEIPTS",
+    "HARW_PRIVATE_WRITER_READINESS",
+    "HARW_CLOUD_LIBRARY_KEY_FILE",
+    "HARW_CLOUD_ASSISTANT_KEY_FILE",
+    "HARW_CLOUD_FILES_OWNER_ROOT",
+    "HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE",
+];
+
+/// Whether the environment asks only for services this entry deploys. An
+/// address rollover changes no service, so its configuration is admitted.
+/// Its Internal half needs the deployed Internal settings.
+fn environment_admitted(internal: bool, set: impl Fn(&str) -> bool) -> bool {
+    internal == set("HARW_INTERNAL_PROBE_CONFIG")
+        && (internal
+            || ![
+                "HARW_SEALED_CHILD_INFO_CONFIG",
+                "HARW_INTERNAL_ATTEMPT_DIRECTORY",
+                "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG",
+            ]
+            .into_iter()
+            .any(&set))
+        && !REFUSED_NAMES.into_iter().any(&set)
+}
 
 fn check_entry(section: &harw_config::SessionListenerSection, entry: &Entry) -> Result<(), String> {
     let Entry::Gateway {
@@ -39,32 +75,9 @@ fn check_entry(section: &harw_config::SessionListenerSection, entry: &Entry) -> 
         || !section.onion_only
         || section.node_id.as_deref() != Some(node.as_str())
         || section.shared_socket_tenant.is_some()
-        || internal_settings.is_some() != std::env::var_os("HARW_INTERNAL_PROBE_CONFIG").is_some()
-        || (internal_settings.is_none()
-            && (std::env::var_os("HARW_SEALED_CHILD_INFO_CONFIG").is_some()
-                || std::env::var_os("HARW_INTERNAL_ATTEMPT_DIRECTORY").is_some()))
-        || [
-            "HARW_ONION_ROLLOVER_CONFIG",
-            "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG",
-            "HARW_AGENT_INTERNAL_CONFIG",
-            "HARW_AGENT_INTERNAL_BROKER_CONFIG",
-            "HARW_AGENT_INTERNAL_TOOLS",
-            "HARW_R18_AGENT_TOOLS",
-            "HARW_FLEET_WORKER_CONFIG",
-            "HARW_ONION_TERMINAL_CONFIG",
-            "HARW_ONION_OPERATOR_COMMAND_CONFIG",
-            "HARW_DIRECT_OWNER_STATUS_INSTANCE",
-            "HARW_DIRECT_OWNER_PLACEMENT",
-            "HARW_PRIVATE_REMOTE_WRITER",
-            "HARW_PRIVATE_WRITER_CREATE_RECEIPTS",
-            "HARW_PRIVATE_WRITER_READINESS",
-            "HARW_CLOUD_LIBRARY_KEY_FILE",
-            "HARW_CLOUD_ASSISTANT_KEY_FILE",
-            "HARW_CLOUD_FILES_OWNER_ROOT",
-            "HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE",
-        ]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
+        || !environment_admitted(internal_settings.is_some(), |name| {
+            std::env::var_os(name).is_some()
+        })
     {
         return Err(REFUSED.into());
     }
@@ -144,6 +157,15 @@ async fn published(status: &mut OnionPublicationStatus) -> Result<(), String> {
     }
 }
 
+/// A managed publication may move on to a higher signed generation. A fixed
+/// one stays bound to its exact launch.
+fn route(publication: EmbeddedPublication) -> GatewayRoute {
+    match publication.managed {
+        None => GatewayRoute::Fixed(publication.status),
+        Some((genesis, current)) => GatewayRoute::Managed { genesis, current },
+    }
+}
+
 async fn serve(
     ingress: &RemoteIngress,
     deployment: Arc<Deployment>,
@@ -152,20 +174,59 @@ async fn serve(
 ) -> Result<(), String> {
     let (mut client, mut internal) = ingress.embedded_publications().ok_or(REFUSED)?;
     tokio::time::timeout(ONION_STARTUP_TIMEOUT, async {
-        published(&mut client).await?;
-        if let Some(status) = &mut internal {
-            published(status).await?;
+        published(&mut client.status).await?;
+        if let Some(internal) = &mut internal {
+            published(&mut internal.status).await?;
         }
         Ok::<(), String>(())
     })
     .await
     .map_err(|_| REFUSED)??;
     let mounted = deployment
-        .mount_gateway(agent, client, internal)
+        .mount_gateway(agent, route(client), internal.map(route))
         .map_err(|_| REFUSED)?;
     profiled::activate(embedded, mounted)?;
     while profiled::gateway_mounted() && ingress.embedded_publications().is_some() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Err(REFUSED.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROLLOVER: &str = "HARW_ONION_ROLLOVER_CONFIG";
+    const INTERNAL_ROLLOVER: &str = "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG";
+    const PROBE: &str = "HARW_INTERNAL_PROBE_CONFIG";
+
+    fn admitted(internal: bool, names: &[&str]) -> bool {
+        environment_admitted(internal, |name| names.contains(&name))
+    }
+
+    #[test]
+    fn address_rollovers_are_admitted_for_deployed_planes_only() {
+        assert!(admitted(false, &[]));
+        assert!(admitted(false, &[ROLLOVER]));
+        assert!(admitted(true, &[PROBE]));
+        assert!(admitted(true, &[PROBE, ROLLOVER, INTERNAL_ROLLOVER]));
+        assert!(!admitted(false, &[INTERNAL_ROLLOVER]));
+        assert!(!admitted(false, &[PROBE]));
+        assert!(!admitted(true, &[ROLLOVER, INTERNAL_ROLLOVER]));
+    }
+
+    #[test]
+    fn every_other_service_stays_refused() {
+        for name in REFUSED_NAMES {
+            assert!(!admitted(false, &[name]), "{name}");
+            assert!(!admitted(true, &[PROBE, name]), "{name}");
+        }
+        for name in [
+            "HARW_SEALED_CHILD_INFO_CONFIG",
+            "HARW_INTERNAL_ATTEMPT_DIRECTORY",
+        ] {
+            assert!(!admitted(false, &[name]), "{name}");
+            assert!(admitted(true, &[PROBE, name]), "{name}");
+        }
+    }
 }

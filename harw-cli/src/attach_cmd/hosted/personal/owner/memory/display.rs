@@ -13,6 +13,9 @@ struct Menu<'a> {
     review: Review,
     context: &'a str,
     access: Access,
+    sharing: NonZeroU64,
+    /// End of this page on the host. It is later than the end of the review.
+    until: Instant,
     targets: Vec<Value>,
 }
 
@@ -23,12 +26,15 @@ impl Chat {
         reply: &Reply,
         context: &str,
         review: Review,
+        until: Instant,
     ) -> Result<Report, String> {
         let mut menu = Menu {
             chat: self,
             review,
             context,
             access: reply.access,
+            sharing: reply.sharing_revision,
+            until,
             targets: Vec::new(),
         };
         let mut report = self.report(self.label("personal.memories","Memories"),json!({
@@ -310,6 +316,31 @@ impl Menu<'_> {
             self.targets.push(target);
             return Ok(());
         }
+        // The pane only shows the reason for a fact without the approval.
+        let mut label = format!(
+            "{} · {title}",
+            chat.label("personal.recall_use", "Use in the next message")
+        );
+        if row.inference {
+            target["recall"] = json!(format!("{space}:{fact}"));
+            report
+                .cli_notes
+                .push(format!("{title} · send: /recall-spaces {space}:{fact} …"));
+        } else {
+            label.push_str(" · ");
+            label.push_str(chat.label("personal.recall_denied", "Not approved for the assistant"));
+        }
+        offer(
+            report,
+            label,
+            Command::PickFact(FactPick {
+                row: row.clone(),
+                context: self.context.to_owned(),
+                sharing: self.sharing,
+                until: self.until,
+            }),
+            None,
+        );
         let save = self.access.save && row.can_save;
         if save || self.access.forget {
             let review = self.token(Scope::MemoryRecord(space, fact, revision))?;

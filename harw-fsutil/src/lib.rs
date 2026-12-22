@@ -16,7 +16,8 @@
 //! - **Atomares Schreiben** ([`atomic`]): [`write_atomic`] — Tempdatei im
 //!   Zielverzeichnis, `fsync`, `rename`; ein Ziel-Symlink wird ersetzt, nie
 //!   gefolgt. Setzt ein nicht von Dritten beschreibbares Zielverzeichnis
-//!   voraus.
+//!   voraus. Nur unter Linux legt `stage_file_at` eine Datei samt Attributen
+//!   bereit, und `rename_noreplace_at` verschiebt, ohne je zu ersetzen.
 //! - **Rechteprüfung** ([`perm`]): [`ensure_private_regular`].
 //! - **Begrenzter Walk** ([`walk`]): [`walk_beneath`] folgt nie Symlinks,
 //!   hat Tiefen-, Anzahl- und Zeitgrenzen und eine deterministische
@@ -63,9 +64,13 @@ pub mod walk;
 mod test_support;
 
 pub use atomic::{
-    AtomicWriteOptions, AtomicWriteOutcome, write_atomic, write_atomic_at_checked,
-    write_atomic_at_with_outcome, write_atomic_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, ensure_not_shared_writable, write_atomic,
+    write_atomic_at_checked, write_atomic_at_with_outcome, write_atomic_with_outcome,
 };
+#[cfg(target_os = "linux")]
+pub use atomic::{StageError, stage_file_at};
+#[cfg(target_os = "linux")]
+pub use open::rename_noreplace_at;
 pub use open::{
     OpenMode, ensure_owned_directory, entry_type_at, is_symlink_loop, mkdir_at, open_beneath,
     open_dir_anchor_nofollow, open_dir_at, open_dir_nofollow, open_nofollow, read_dir_names,

@@ -57,6 +57,7 @@
     <string name="uia_watches_events">Reported events: %1$s</string>
     <string name="uia_watches_last_event">Last event: %1$s</string>
     <string name="uia_watches_ends">Ends: %1$s</string>
+    <string name="uia_watches_endless">No end. It runs until you end it.</string>
     <string name="uia_watches_once">Report once, then stop</string>
     <string name="uia_watches_max_events">Stops after this many events: %1$s</string>
     <string name="uia_watches_pick_source">What should be watched?</string>

@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS trash(id TEXT PRIMARY KEY, export_id TEXT NOT NULL, o
  place BLOB NOT NULL, folder INTEGER NOT NULL, size INTEGER, revision TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploads(transfer_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, device TEXT NOT NULL,
  fingerprint BLOB NOT NULL, export_id TEXT NOT NULL, manifest BLOB NOT NULL,
- state TEXT NOT NULL CHECK(state IN('open','done')), time INTEGER NOT NULL DEFAULT(unixepoch()));";
+ state TEXT NOT NULL CHECK(state IN('open','done')), time INTEGER NOT NULL DEFAULT(unixepoch()));
+CREATE TABLE IF NOT EXISTS leftovers(export_id TEXT NOT NULL, place BLOB NOT NULL,
+ time INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(export_id,place));";
 /// Writer row `w` belongs to the current generation and to a read grant of
 /// exactly the same device key.
 const WRITER_VALID: &str = "EXISTS(SELECT 1 FROM exports e JOIN grants g ON g.export_id=e.id
@@ -65,6 +67,7 @@ const CHANGE_SECONDS: i64 = 30 * DAY_SECONDS;
 const FINISHED_CHANGES: i64 = 4096;
 const TRASH_SECONDS: i64 = 30 * DAY_SECONDS;
 const UPLOAD_SECONDS: i64 = 7 * DAY_SECONDS;
+const LEFTOVER_SECONDS: i64 = DAY_SECONDS;
 const OPEN_UPLOADS: i64 = 16;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 pub(crate) struct Policy {
@@ -207,6 +210,11 @@ pub(crate) enum Expired<'a> {
     Trash(&'a TrashItem),
     /// Transfer ID.
     Upload(&'a str),
+    /// See [`Policy::note_leftover`].
+    Leftover {
+        export: &'a str,
+        place: &'a Path,
+    },
 }
 fn unavailable<T>(_: T) -> HostRefusal {
     HostRefusal::Unavailable
@@ -817,6 +825,23 @@ impl Policy {
 /// given at [`Policy::may_write`].
 #[allow(dead_code)] // Called by the host's change and transfer code.
 impl Policy {
+    /// ID and root of every export, whoever may read it. `/` is the filesystem
+    /// export, and an empty root is Home.
+    pub(crate) fn export_roots(&self) -> io::Result<Vec<(String, PathBuf)>> {
+        let db = self.lock()?;
+        let mut q = db
+            .prepare("SELECT id,root FROM exports ORDER BY id")
+            .map_err(db_err)?;
+        q.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                PathBuf::from(OsString::from_vec(row.get(1)?)),
+            ))
+        })
+        .map_err(db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db_err)
+    }
     /// Another device key or another request under the same ID is a conflict.
     pub(crate) fn lookup_change(
         &self,
@@ -914,6 +939,60 @@ impl Policy {
             }
         }
         tx.commit().map_err(unavailable)
+    }
+    /// Device and ID of the started change whose temporary object this is. An
+    /// inode is used again after its file is gone, so the digest of the request
+    /// must also start with `digest_start` in hexadecimal.
+    pub(crate) fn started_by(
+        &self,
+        object: FileIdentity,
+        digest_start: &str,
+    ) -> Result<Option<(Recipient, String)>, HostRefusal> {
+        self.lock()
+            .map_err(unavailable)?
+            .query_row(
+                "SELECT tenant,device,fingerprint,change_id FROM changes
+                 WHERE state='started' AND temp_identity=?1
+                 AND substr(hex(digest),1,length(?2))=upper(?2) ORDER BY rowid DESC LIMIT 1",
+                params![object.to_bytes(), digest_start],
+                |row| {
+                    Ok((
+                        Recipient {
+                            tenant: row.get(0)?,
+                            device: row.get(1)?,
+                            fingerprint: row.get(2)?,
+                        },
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(unavailable)
+    }
+    /// Remembers a hidden object of the host before it is put beside a target.
+    /// `place` is relative to the account's home. Without this row a crash
+    /// would leave the object where nothing looks for it.
+    pub(crate) fn note_leftover(&self, export: &str, place: &Path) -> Result<(), HostRefusal> {
+        self.lock()
+            .map_err(unavailable)?
+            .execute(
+                "INSERT INTO leftovers(export_id,place) VALUES(?,?)
+                 ON CONFLICT(export_id,place) DO UPDATE SET time=unixepoch()",
+                params![export, place.as_os_str().as_bytes()],
+            )
+            .map_err(unavailable)?;
+        Ok(())
+    }
+    /// Call it only after the object is gone.
+    pub(crate) fn forget_leftover(&self, export: &str, place: &Path) -> Result<(), HostRefusal> {
+        self.lock()
+            .map_err(unavailable)?
+            .execute(
+                "DELETE FROM leftovers WHERE export_id=? AND place=?",
+                params![export, place.as_os_str().as_bytes()],
+            )
+            .map_err(unavailable)?;
+        Ok(())
     }
     /// Record before the move, and remove the row with `take_trash` if the move
     /// did not happen.
@@ -1171,7 +1250,7 @@ impl Policy {
     /// the row stays for the next run.
     pub(crate) fn expire(&self, mut remove: impl FnMut(Expired<'_>) -> bool) -> io::Result<()> {
         // `remove` may use the policy, so no guard is held while it runs.
-        let (trash, uploads) = {
+        let (trash, uploads, leftovers) = {
             let db = self.lock()?;
             db.execute(
                 "DELETE FROM changes WHERE state!='started' AND time<unixepoch()-?
@@ -1203,7 +1282,20 @@ impl Policy {
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
-            (trash, uploads)
+            let leftovers = db
+                .prepare("SELECT export_id,place,time FROM leftovers WHERE time<unixepoch()-?")
+                .map_err(db_err)?
+                .query_map([LEFTOVER_SECONDS], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PathBuf::from(OsString::from_vec(row.get(1)?)),
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            (trash, uploads, leftovers)
         };
         for item in &trash {
             if remove(Expired::Trash(item)) {
@@ -1219,6 +1311,17 @@ impl Policy {
                     .execute(
                         "DELETE FROM uploads WHERE transfer_id=? AND time=?",
                         params![transfer_id, time],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        for (export, place, time) in &leftovers {
+            if remove(Expired::Leftover { export, place }) {
+                // The same place may have been noted again meanwhile.
+                self.lock()?
+                    .execute(
+                        "DELETE FROM leftovers WHERE export_id=? AND place=? AND time=?",
+                        params![export, place.as_os_str().as_bytes(), time],
                     )
                     .map_err(db_err)?;
             }
@@ -1837,6 +1940,9 @@ mod tests {
                 seen.push(match expired {
                     Expired::Trash(item) => item.entry.trash_id.clone(),
                     Expired::Upload(transfer) => transfer.to_owned(),
+                    Expired::Leftover { export, place } => {
+                        format!("{export}:{}", place.display())
+                    }
                 });
                 gone
             })?;
@@ -1850,6 +1956,102 @@ mod tests {
         assert_eq!(run(true)?, ["new"]);
         assert_eq!(rows(&policy, "uploads")?, 0);
         assert_eq!(rows(&policy, "trash")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn leftovers_expire_after_a_day_and_keep_their_row_until_they_are_gone() -> io::Result<()> {
+        let (_temp, policy, _phone, id) = writable_folder()?;
+        let places = [Path::new("Documents/old"), Path::new("Documents/new")];
+        let note = |place: &Path| assert_eq!(policy.note_leftover(&id, place), Ok(()));
+        let run = |gone: bool, again: bool| -> io::Result<Vec<PathBuf>> {
+            let mut seen = Vec::new();
+            policy.expire(|expired| {
+                if let Expired::Leftover { export, place } = expired {
+                    assert_eq!(export, id);
+                    seen.push(place.to_owned());
+                    if again {
+                        note(place);
+                    }
+                }
+                gone
+            })?;
+            Ok(seen)
+        };
+        let age = |place: &Path| {
+            policy
+                .lock()?
+                .execute(
+                    "UPDATE leftovers SET time=unixepoch()-? WHERE place=?",
+                    params![LEFTOVER_SECONDS + 60, place.as_os_str().as_bytes()],
+                )
+                .map_err(db_err)
+        };
+        for place in places {
+            note(place);
+        }
+        assert!(run(true, false)?.is_empty());
+        age(places[0])?;
+        assert_eq!(run(false, false)?, [places[0]]);
+        // Noted again while it was removed: the new object keeps its row.
+        assert_eq!(run(true, true)?, [places[0]]);
+        assert_eq!(rows(&policy, "leftovers")?, 2);
+        age(places[0])?;
+        assert_eq!(run(true, false)?, [places[0]]);
+        assert_eq!(rows(&policy, "leftovers")?, 1);
+        assert_eq!(policy.forget_leftover("other", places[1]), Ok(()));
+        assert_eq!(rows(&policy, "leftovers")?, 1);
+        assert_eq!(policy.forget_leftover(&id, places[1]), Ok(()));
+        assert_eq!(rows(&policy, "leftovers")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn export_roots_include_exports_without_a_grant() -> io::Result<()> {
+        let temp = private_dir()?;
+        let policy = Policy::initialize(temp.path(), "source")?;
+        for root in ["", "/", "Documents"] {
+            policy.share(&folder(root), &[device("phone", 1)])?;
+        }
+        policy.revoke(Revoke::All)?;
+        let mut roots: Vec<_> = policy
+            .export_roots()?
+            .into_iter()
+            .map(|(_, root)| root)
+            .collect();
+        roots.sort();
+        assert_eq!(roots, ["", "/", "Documents"].map(PathBuf::from));
+        Ok(())
+    }
+
+    #[test]
+    fn a_started_change_is_found_by_its_object_and_digest() -> io::Result<()> {
+        let (_temp, policy, phone, id) = writable_folder()?;
+        let digest = [0xab; 32];
+        let change = entry("c1", &id, &digest);
+        let object = change.temporary.ok_or_else(denied)?;
+        assert_eq!(policy.begin_change(&phone, false, &change), Ok(None));
+        let found = |object: FileIdentity, start: &str| {
+            policy
+                .started_by(object, start)
+                .map(|found| found.map(|(r, id)| (r.device, r.fingerprint, id)))
+        };
+        let start = "ab".repeat(16);
+        assert_eq!(
+            found(object, &start),
+            Ok(Some(("phone".into(), [1; 32], "c1".into())))
+        );
+        assert_eq!(found(object, &"ac".repeat(16)), Ok(None));
+        let other = FileIdentity {
+            inode: object.inode + 1,
+            ..object
+        };
+        assert_eq!(found(other, &start), Ok(None));
+        assert_eq!(
+            policy.finish_change(&phone, "c1", ChangeOutcome::Unknown),
+            Ok(())
+        );
+        assert_eq!(found(object, &start), Ok(None));
         Ok(())
     }
 }

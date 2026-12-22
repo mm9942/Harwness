@@ -181,6 +181,7 @@
     <string name="uia_teams_compare_single">Todavía no hay otra respuesta a esta tarea.</string>
     <string name="uia_teams_compare_limited">Hay más respuestas de las que muestra una comparación.</string>
     <string name="uia_teams_compare_omitted">Este resultado es demasiado largo para la comparación. Ábrelo por separado para leerlo.</string>
+    <string name="uia_teams_compare_unavailable">No se pudieron comparar las respuestas. Puede que este trabajo no tenga una tarea comparable, que ya no exista o que no se pudiera contactar con el servidor.</string>
     <string name="uia_teams_mark_disagreement">Desacuerdo</string>
     <string name="uia_teams_mark_unresolved">Sin resolver</string>
     <string name="uia_teams_mark_missing">sin resultado</string>

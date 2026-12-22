@@ -5,17 +5,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use harw_protocol::{
     HostedState,
     endpoint::{
-        CaptureBudget, CapturePurpose, CaptureState, DiagnosticEvent, DiagnosticOperation as Op,
-        DiagnosticResult as Reply, DiagnosticStage as Stage, MAX_PAGE_EVENTS,
+        CaptureBudget, CapturePurpose, CaptureState, CorrelatedPage, CorrelationId,
+        DiagnosticEvent, DiagnosticEventV2, DiagnosticOperation as Op, DiagnosticResult as Reply,
+        DiagnosticStage as Stage, LastProgress, MAX_PAGE_EVENTS, Observed, SessionInspect,
     },
 };
 use harw_session_host::host::EndpointSessionSample;
+use harw_types::{SessionId, TurnId};
+
+use super::super::random_id;
 
 pub(super) type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 const RETAINED: usize = 128;
@@ -32,6 +36,8 @@ struct Lease {
     /// As requested and what is left of it. Only captures have a budget.
     limits: CaptureBudget,
     left: CaptureBudget,
+    /// The last event before a correlated capture. `None` for any other lease.
+    correlated: Option<u64>,
 }
 
 impl Lease {
@@ -45,6 +51,7 @@ impl Lease {
             purpose: None,
             limits: CaptureBudget::default(),
             left: CaptureBudget::default(),
+            correlated: None,
         }
     }
 
@@ -53,6 +60,15 @@ impl Lease {
         self.limits = limits;
         self.left = limits;
         self
+    }
+
+    /// Whether the next event of this capture might not fit.
+    fn exceeds(&self, budget: &CaptureBudget) -> bool {
+        if self.correlated.is_some() {
+            budget.spent_v2()
+        } else {
+            budget.spent()
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -83,14 +99,51 @@ pub(super) fn seconds(duration: Duration) -> u16 {
     u16::try_from(duration.as_millis().div_ceil(1000)).unwrap_or(u16::MAX)
 }
 
+/// An event with what only a correlated capture may tell about it.
+struct Recorded {
+    event: DiagnosticEvent,
+    wall_ms: Option<u64>,
+    late_ms: Option<u64>,
+    turn: Option<TurnId>,
+}
+
+impl Recorded {
+    fn correlated(
+        &self,
+        epoch: u64,
+        session: Option<&SessionId>,
+        id: CorrelationId,
+    ) -> DiagnosticEventV2 {
+        DiagnosticEventV2 {
+            source_epoch: epoch,
+            sequence: self.event.sequence,
+            elapsed_ms: self.event.elapsed_ms,
+            wall_time: self.wall_ms,
+            uncertainty_ms: self.late_ms,
+            alias: session.map(|session| id.alias(session, self.turn.as_ref())),
+            stage: self.event.stage,
+        }
+    }
+}
+
 pub(super) struct Projection {
     start: Instant,
+    /// Random name of this recording. 0 if there is none, and then no
+    /// correlated capture can be read.
+    epoch: u64,
     recent: VecDeque<Instant>,
-    events: VecDeque<DiagnosticEvent>,
+    events: VecDeque<Recorded>,
     total: u64,
     dropped: u64,
     previous: Option<EndpointSessionSample>,
     last_event: Option<Instant>,
+    /// Both as of the latest sample. They leave as a keyed alias only.
+    session: Option<SessionId>,
+    turn: Option<TurnId>,
+    /// The latest sample and its distance to the one before. A change may have
+    /// happened at any time in between.
+    observed: Option<Instant>,
+    late_ms: Option<u64>,
     subscriptions: BTreeMap<u64, Lease>,
     captures: BTreeMap<u64, Lease>,
     /// The budget of the whole grant, as granted and what is left of it.
@@ -102,12 +155,17 @@ impl Projection {
     pub(super) fn new(start: Instant, budget: CaptureBudget) -> Self {
         Self {
             start,
+            epoch: random_id().unwrap_or_default(),
             recent: VecDeque::new(),
             events: VecDeque::new(),
             total: 0,
             dropped: 0,
             previous: None,
             last_event: None,
+            session: None,
+            turn: None,
+            observed: None,
+            late_ms: None,
             subscriptions: BTreeMap::new(),
             captures: BTreeMap::new(),
             limits: budget,
@@ -164,16 +222,31 @@ impl Projection {
     }
 
     /// An event counts once for the grant and once for each running capture.
-    fn charge(&mut self, event: &DiagnosticEvent) {
+    fn charge(&mut self, recorded: &Recorded) {
         if !self.tracing() {
             return;
         }
-        self.budget.charge(event);
-        let spent = self.budget.spent();
-        for lease in self.captures.values_mut() {
+        let (epoch, session) = (self.epoch, self.session.as_ref());
+        let longer = |id| recorded.correlated(epoch, session, id);
+        // The longer form counts for the grant as soon as one capture gets it.
+        let id = self
+            .captures
+            .iter()
+            .filter(|(_, lease)| {
+                lease.state == CaptureState::Active && lease.correlated.is_some()
+            })
+            .find_map(|(id, _)| CorrelationId::new(*id));
+        match id {
+            Some(id) => self.budget.charge(&longer(id)),
+            None => self.budget.charge(&recorded.event),
+        }
+        for (id, lease) in &mut self.captures {
             if lease.state == CaptureState::Active {
-                lease.left.charge(event);
-                if spent || lease.left.spent() {
+                match lease.correlated.and(CorrelationId::new(*id)) {
+                    Some(id) => lease.left.charge(&longer(id)),
+                    None => lease.left.charge(&recorded.event),
+                }
+                if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
                     lease.end(CaptureState::Exhausted);
                 }
             }
@@ -181,22 +254,36 @@ impl Projection {
     }
 
     fn event(&mut self, now: Instant, stage: Stage) {
-        let event = DiagnosticEvent {
-            sequence: self.total.saturating_add(1),
-            stage,
-            elapsed_ms: millis(now.saturating_duration_since(self.start)),
+        let recorded = Recorded {
+            event: DiagnosticEvent {
+                sequence: self.total.saturating_add(1),
+                stage,
+                elapsed_ms: millis(now.saturating_duration_since(self.start)),
+            },
+            wall_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(millis),
+            late_ms: self.late_ms,
+            turn: self.turn.clone(),
         };
-        self.charge(&event);
+        self.charge(&recorded);
         if self.events.len() == RETAINED {
             self.events.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.total = event.sequence;
-        self.events.push_back(event);
+        self.total = recorded.event.sequence;
+        self.events.push_back(recorded);
         self.last_event = Some(now);
     }
 
     pub(super) fn observe(&mut self, now: Instant, sample: EndpointSessionSample) {
+        self.late_ms = self
+            .observed
+            .replace(now)
+            .map(|before| millis(now.saturating_duration_since(before)));
+        self.turn.clone_from(&sample.turn);
+        self.session = Some(sample.detail.session.clone());
         let previous = self.previous.take();
         if previous.as_ref().is_none_or(|p| p.state != sample.state) {
             let stage = match &sample.state {
@@ -258,13 +345,13 @@ impl Projection {
         let gap = self
             .events
             .front()
-            .is_some_and(|first| first.sequence > after.saturating_add(1));
+            .is_some_and(|first| first.event.sequence > after.saturating_add(1));
         let events: Vec<_> = self
             .events
             .iter()
+            .map(|recorded| recorded.event)
             .filter(|e| e.sequence > after)
             .take(MAX_PAGE_EVENTS)
-            .copied()
             .collect();
         let cursor = events.last().map_or(after, |event| event.sequence);
         Reply::Events {
@@ -273,6 +360,57 @@ impl Projection {
             gap,
             remaining_secs,
             events,
+        }
+    }
+
+    /// Only events after `first`, the last one before the capture. The time
+    /// before is described by one latest stage and its age, nothing else.
+    fn correlated(
+        &self,
+        now: Instant,
+        id: CorrelationId,
+        first: u64,
+        after: u64,
+        remaining_secs: u16,
+    ) -> Reply {
+        let Some(sample) = self.previous.as_ref().filter(|_| self.epoch != 0) else {
+            return Reply::Unavailable;
+        };
+        let session = self.session.as_ref();
+        let (cursor, gap, events) = if after > self.total {
+            (self.total, true, Vec::new())
+        } else {
+            let from = after.max(first);
+            let gap = self
+                .events
+                .front()
+                .is_some_and(|first| first.event.sequence > from.saturating_add(1));
+            let events: Vec<_> = self
+                .events
+                .iter()
+                .filter(|recorded| recorded.event.sequence > from)
+                .take(MAX_PAGE_EVENTS)
+                .map(|recorded| recorded.correlated(self.epoch, session, id))
+                .collect();
+            let cursor = events.last().map_or(from, |event| event.sequence);
+            (cursor, gap, events)
+        };
+        Reply::Correlated {
+            page: Box::new(CorrelatedPage {
+                id,
+                source_epoch: self.epoch,
+                elapsed_ms: millis(now.saturating_duration_since(self.start)),
+                session: session.map(|session| id.alias(session, None)),
+                last: LastProgress {
+                    ui: Observed::Unknown,
+                    stream: Observed::Unknown,
+                    server: latest(&sample.detail),
+                },
+                cursor,
+                gap,
+                remaining_secs,
+                events,
+            }),
         }
     }
 
@@ -292,6 +430,7 @@ impl Projection {
             if prior.duration != lease.duration
                 || prior.purpose != lease.purpose
                 || prior.limits != lease.limits
+                || prior.correlated.is_some() != lease.correlated.is_some()
             {
                 return Reply::Conflict;
             }
@@ -300,7 +439,7 @@ impl Projection {
         if self.captures.len() >= MAX_HANDLES || count(&self.captures) >= 4 {
             return Reply::Busy;
         }
-        if self.budget.spent() || lease.left.spent() {
+        if lease.exceeds(&self.budget) || lease.exceeds(&lease.left) {
             lease.end(CaptureState::Exhausted);
         }
         let result = capture(id, &lease, now);
@@ -392,6 +531,32 @@ impl Projection {
                     Lease::new(now, duration_secs, 0, current).limited(Some(purpose), limits);
                 self.start_capture(now, id, lease)
             }
+            Op::StartCorrelated {
+                id,
+                purpose,
+                duration_secs,
+                max_events,
+                max_bytes,
+            } => {
+                let limits = CaptureBudget::new(max_events, max_bytes);
+                let mut lease =
+                    Lease::new(now, duration_secs, 0, current).limited(Some(purpose), limits);
+                lease.correlated = Some(self.total);
+                self.start_capture(now, id.get(), lease)
+            }
+            Op::ReadCorrelated { id, after } => {
+                let Some((lease, first)) = self
+                    .captures
+                    .get(&id.get())
+                    .and_then(|lease| lease.correlated.map(|first| (lease, first)))
+                else {
+                    return Reply::Unavailable;
+                };
+                if lease.state != CaptureState::Active {
+                    return capture(id.get(), lease, now);
+                }
+                self.correlated(now, id, first, after, lease.remaining(now))
+            }
             Op::StopCapture { id } | Op::CaptureStatus { id } => {
                 let Some(lease) = self.captures.get_mut(&id) else {
                     return Reply::Unavailable;
@@ -402,6 +567,25 @@ impl Projection {
                 capture(id, lease, now)
             }
         }
+    }
+}
+
+/// The latest known step of the session. While a turn runs, a younger model
+/// request says more than the step before it.
+fn latest(detail: &SessionInspect) -> Observed<Stage> {
+    let running = detail.stage.value().is_none_or(|stage| {
+        matches!(
+            stage,
+            Stage::TurnStarted | Stage::AnswerProgress | Stage::ReasoningProgress
+        )
+    });
+    match detail.provider_stage {
+        Observed::Known { age_ms, .. }
+            if running && detail.stage.age_ms().is_none_or(|age| age_ms < age) =>
+        {
+            detail.provider_stage
+        }
+        _ => detail.stage,
     }
 }
 
@@ -439,9 +623,8 @@ fn millis(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use harw_protocol::endpoint::{
-        MAX_CAPTURE_BYTES, MAX_CAPTURE_EVENTS, Observed, SessionInspect, SessionOwner,
+        MAX_CAPTURE_BYTES, MAX_CAPTURE_EVENTS, MAX_EVENT_BYTES, MAX_EVENT_V2_BYTES, SessionOwner,
     };
-    use harw_types::SessionId;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn detail() -> SessionInspect {
@@ -559,6 +742,7 @@ mod tests {
             milestones: Vec::new(),
             milestone_position: None,
             detail: detail(),
+            turn: None,
         };
         projection.observe(now, sample(HostedState::Running, 1));
         projection.query(now, limited(1, CapturePurpose::Other, 1), current);
@@ -570,7 +754,7 @@ mod tests {
             projection
                 .events
                 .iter()
-                .all(|event| event.stage != Stage::AnswerProgress)
+                .all(|recorded| recorded.event.stage != Stage::AnswerProgress)
         );
     }
 
@@ -583,6 +767,7 @@ mod tests {
             milestones: kept.to_vec(),
             milestone_position: position,
             detail: detail(),
+            turn: None,
         }
     }
 
@@ -590,7 +775,7 @@ mod tests {
         projection
             .events
             .iter()
-            .map(|event| event.stage)
+            .map(|recorded| recorded.event.stage)
             .filter(|stage| stage.requires_v2())
             .collect()
     }
@@ -842,6 +1027,7 @@ mod tests {
             milestones: Vec::new(),
             milestone_position: None,
             detail: detail(),
+            turn: None,
         };
         projection.observe(now, sample(0));
         projection.query(
@@ -857,14 +1043,14 @@ mod tests {
             !projection
                 .events
                 .iter()
-                .any(|e| e.stage == Stage::AnswerProgress)
+                .any(|e| e.event.stage == Stage::AnswerProgress)
         );
         projection.observe(now, sample(11));
         assert!(
             projection
                 .events
                 .iter()
-                .any(|e| e.stage == Stage::AnswerProgress)
+                .any(|e| e.event.stage == Stage::AnswerProgress)
         );
         assert!(!projection.active(now + Duration::from_secs(5)));
         for _ in 0..RETAINED {
@@ -881,5 +1067,197 @@ mod tests {
         assert!(projection.admit(now));
         assert!(!projection.admit(now));
         assert!(projection.admit(now + Duration::from_secs(1)));
+    }
+
+    fn correlation(value: u64) -> Result<CorrelationId, &'static str> {
+        CorrelationId::new(value).ok_or("zero")
+    }
+
+    fn compare(id: CorrelationId, max_events: u16, max_bytes: u32) -> Op {
+        Op::StartCorrelated {
+            id,
+            purpose: CapturePurpose::Stalled,
+            duration_secs: 20,
+            max_events,
+            max_bytes,
+        }
+    }
+
+    fn progress(live_position: u32, turn: &TurnId) -> EndpointSessionSample {
+        EndpointSessionSample {
+            live_position,
+            progress: Some(Stage::AnswerProgress),
+            turn: Some(turn.clone()),
+            ..milestones(&[], None)
+        }
+    }
+
+    fn read(projection: &mut Projection, now: Instant, id: CorrelationId, after: u64) -> Reply {
+        let operation = Op::ReadCorrelated { id, after };
+        let reply = projection.query(now, operation.clone(), Arc::new(|| true));
+        assert!(reply.valid_for(&operation));
+        reply
+    }
+
+    fn page(reply: Reply) -> Result<CorrelatedPage, &'static str> {
+        match reply {
+            Reply::Correlated { page } => Ok(*page),
+            _ => Err("no page"),
+        }
+    }
+
+    #[test]
+    fn a_correlated_page_starts_with_its_capture() -> Result<(), &'static str> {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut projection = projection(start);
+        let current: Current = Arc::new(|| true);
+        let id = correlation(7)?;
+        let turn = TurnId::from_str("turn");
+        assert_eq!(
+            projection.query(
+                start,
+                Op::ReadCorrelated { id, after: 0 },
+                current.clone()
+            ),
+            Reply::Unavailable
+        );
+        projection.observe(start, progress(1, &turn));
+        assert_eq!(projection.events[0].late_ms, None);
+        let before = projection.total;
+        projection.query(at(100), compare(id, 100, MAX_CAPTURE_BYTES), current);
+
+        let empty = page(read(&mut projection, at(100), id, 0))?;
+        assert_eq!((empty.cursor, empty.events.len()), (before, 0));
+        assert!(!empty.gap);
+
+        projection.observe(at(400), progress(2, &turn));
+        let first = page(read(&mut projection, at(450), id, before))?;
+        assert_eq!(first.elapsed_ms, 450);
+        assert_eq!(first.source_epoch, projection.epoch);
+        assert_eq!(first.events.len(), 1);
+        let event = first.events[0];
+        assert_eq!(
+            (event.stage, event.elapsed_ms, event.uncertainty_ms),
+            (Stage::AnswerProgress, 400, Some(400))
+        );
+        let session = SessionId::from_str("session");
+        assert_eq!(event.alias, Some(id.alias(&session, Some(&turn))));
+        assert_eq!(first.session, Some(id.alias(&session, None)));
+
+        // A cursor from another recording is a gap, not an error.
+        let foreign = page(read(&mut projection, at(450), id, 99))?;
+        assert!(foreign.gap && foreign.events.is_empty());
+        assert_eq!(foreign.cursor, projection.total);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frozen_turn_shows_its_last_step_without_any_event() -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut projection = projection(now);
+        let id = correlation(7)?;
+        let known = |value, age_ms| Observed::Known { value, age_ms };
+        let mut sample = progress(1, &TurnId::from_str("turn"));
+        sample.detail.stage = known(Stage::AnswerProgress, 90_000);
+        projection.observe(now, sample.clone());
+        projection.query(
+            now,
+            compare(id, 100, MAX_CAPTURE_BYTES),
+            Arc::new(|| true),
+        );
+        projection.observe(now, sample.clone());
+        let frozen = page(read(&mut projection, now, id, 0))?;
+        assert!(frozen.events.is_empty());
+        assert_eq!(frozen.last.server, sample.detail.stage);
+        assert_eq!(frozen.last.ui, Observed::Unknown);
+        assert_eq!(frozen.last.stream, Observed::Unknown);
+
+        let request = known(Stage::ProviderRequestStarted, 60_000);
+        for (stage, provider, expected) in [
+            (sample.detail.stage, request, request),
+            (known(Stage::AnswerProgress, 5), request, known(Stage::AnswerProgress, 5)),
+            (Observed::Unknown, request, request),
+            (known(Stage::Idle, 90_000), request, known(Stage::Idle, 90_000)),
+            (Observed::Unknown, Observed::Unknown, Observed::Unknown),
+        ] {
+            sample.detail.stage = stage;
+            sample.detail.provider_stage = provider;
+            assert_eq!(latest(&sample.detail), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_correlated_capture_answers_with_its_state() -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut projection = projection(now);
+        let current: Current = Arc::new(|| true);
+        let (id, plain) = (correlation(7)?, correlation(8)?);
+        projection.observe(now, progress(1, &TurnId::from_str("turn")));
+        projection.query(now, compare(id, 100, MAX_CAPTURE_BYTES), current.clone());
+        projection.query(now, limited(8, CapturePurpose::Stalled, 100), current.clone());
+        // The number of one kind never names a capture of the other.
+        for other in [
+            limited(7, CapturePurpose::Stalled, 100),
+            compare(plain, 100, MAX_CAPTURE_BYTES),
+        ] {
+            assert_eq!(
+                projection.query(now, other, current.clone()),
+                Reply::Conflict
+            );
+        }
+        assert_eq!(read(&mut projection, now, plain, 0), Reply::Unavailable);
+        assert_eq!(
+            projection.query(now, Op::StopCapture { id: 7 }, current),
+            ended(7, CaptureState::Stopped)
+        );
+        assert_eq!(
+            read(&mut projection, now, id, 0),
+            ended(7, CaptureState::Stopped)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_correlated_capture_never_exceeds_a_budget() -> Result<(), &'static str> {
+        let now = Instant::now();
+        let id = correlation(7)?;
+        let limit = 3 * MAX_EVENT_V2_BYTES;
+        for (granted, wanted) in [(limit, MAX_CAPTURE_BYTES), (MAX_CAPTURE_BYTES, limit)] {
+            let mut projection =
+                Projection::new(now, CaptureBudget::new(MAX_CAPTURE_EVENTS, granted));
+            projection.observe(now, progress(1, &TurnId::from_str("turn")));
+            let before = projection.events.len();
+            projection.query(now, compare(id, 100, wanted), Arc::new(|| true));
+            let mut position = 1;
+            while projection.tracing() {
+                position += 1;
+                projection.observe(now, progress(position, &TurnId::from_str("turn")));
+            }
+            let session = SessionId::from_str("session");
+            let recorded: usize = projection
+                .events
+                .iter()
+                .skip(before)
+                .map(|event| {
+                    serde_json::to_vec(&event.correlated(projection.epoch, Some(&session), id))
+                        .map(|encoded| encoded.len())
+                })
+                .sum::<Result<_, _>>()
+                .map_err(|_| "event")?;
+            assert!(recorded > 0 && recorded <= limit as usize);
+        }
+        // Enough for a plain event only.
+        let mut projection = Projection::new(now, CaptureBudget::new(9, MAX_EVENT_BYTES));
+        assert_eq!(
+            projection.query(
+                now,
+                compare(id, 9, MAX_CAPTURE_BYTES),
+                Arc::new(|| true)
+            ),
+            ended(7, CaptureState::Exhausted)
+        );
+        Ok(())
     }
 }

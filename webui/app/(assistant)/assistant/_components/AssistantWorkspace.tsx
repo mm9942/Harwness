@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 
 import { personalUiaTitle } from "@/components/ui/PersonalUiaLink";
 import { avatar, type Entry, type Session, type View } from "@/lib/assistant";
@@ -10,7 +10,9 @@ import { ChatTurnList } from "../../../(chat)/chat/_components/ChatTurnList";
 import { CodeForm } from "./CodeForm";
 import { ContextPanel } from "./ContextPanel";
 import { ManagementPanel } from "./ManagementPanel";
+import { RecallChoice } from "./MemoryPanel";
 import { DocumentDraft } from "./DocumentDraft";
+import { maxRecallFacts, recallPrefix, recallPrefixBytes, sameRecallFact, type RecallFact } from "@/lib/assistantManagement";
 import { noteText } from "@/lib/assistantNotebook";
 import { NotebookPanel } from "./NotebookPanel";
 import { IncidentEvidence } from "./Evidence";
@@ -22,13 +24,14 @@ import { useAssistant, type Notice, type Run, type State } from "./useAssistant"
 import "./assistant.css";
 
 // Certain ends of a send without a saved reply.
-type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed";
+type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed";
 
 const notices: Record<Notice | Unsent, string> = {
   stopped: "Die Antwort wurde gestoppt. Laufende Aufträge laufen weiter.",
   withdrawn_message: "Die Nachricht wurde vor dem Start zurückgezogen.",
   queue_full: "Die Warteschlange ist voll. Die Nachricht wurde nicht angenommen.",
   failed: "Es wurde keine Antwort gespeichert. Prüfe den Verlauf.",
+  facts_changed: "Ein ausgewählter Eintrag ist nicht mehr verfügbar. Es wurde nichts gesendet.",
   idle: "Für diese Ansicht liegt keine autorisierte UIA-Auswahl vor.",
   signed_out: "Du bist abgemeldet. Die Ansicht wurde geleert.",
   cleanup_failed: "Du bist abgemeldet. Das verbundene Gerät konnte die Löschung der Prüfbelege nicht bestätigen.",
@@ -57,6 +60,25 @@ function availability(view: View): string {
   return view.unread ? word + " · " + view.unread + " ungelesen" : word;
 }
 
+type Message = { text: string; facts: readonly RecallFact[] };
+
+/** Entries and text of a message of the owner. An answer that merely quotes
+ * the directive stays as it is. */
+function ownMessage(message: { role: string; text: string }) {
+  return message.role === "user" ? recallPrefix(message.text) : undefined;
+}
+
+/** Text that was certainly not sent. It returns only on request and never
+ * over a new draft. */
+function UnsentText({ text, draft, disabled, onTake }: {
+  text: string; draft: string; disabled: boolean; onTake: (text: string) => void;
+}) {
+  return <p>
+    <button type="button" disabled={disabled || !!draft} onClick={() => onTake(text)}>Nicht gesendeten Text übernehmen</button>
+    {!!draft && <small>Leere dafür zuerst das Nachrichtenfeld.</small>}
+  </p>;
+}
+
 function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook, dismissManagement }: {
   dismissManagement: () => void;
   state: State; session: Session; busy?: string; run: Run; dismissEvidence: () => void; dismissNotebook: () => void;
@@ -69,6 +91,53 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const [recover, setRecover] = useState(false);
   const [sent, setSent] = useState<string>();
   const [opening, setOpening] = useState(false);
+  // Entries for the next message. They end with this selection.
+  const [facts, setFacts] = useState<readonly RecallFact[]>([]);
+  const [ended, setEnded] = useState(false);
+  const [held, setHeld] = useState<string>();
+  const [refused, setRefused] = useState<Message>();
+  const underway = useRef<Message | undefined>(undefined);
+  // A bridge may name an outcome this page does not list yet.
+  const notice: string | undefined = state.notice;
+  useEffect(() => {
+    if (!facts.length) return;
+    // A part of the choice would be another message than the one on display.
+    const left = Math.min(...facts.map(row => row.until)) - performance.now();
+    const timer = window.setTimeout(() => { setFacts([]); setEnded(true); }, Math.max(0, left));
+    return () => window.clearTimeout(timer);
+  }, [facts]);
+  useEffect(() => {
+    if (busy === "send") return;
+    const message = underway.current;
+    underway.current = undefined;
+    // After every other outcome the text may have arrived. Never offer it.
+    if (message && notice === "facts_changed") setRefused(message);
+  }, [notice, busy]);
+  function toggle(fact: RecallFact) {
+    setEnded(false);
+    setFacts(rows => {
+      const same = rows.find(row => row.space === fact.space && row.fact === fact.fact);
+      if (!same) return rows.length >= maxRecallFacts ? rows : [...rows, fact];
+      return sameRecallFact(same, fact) ? rows.filter(row => row !== same) : rows.map(row => row === same ? fact : row);
+    });
+  }
+  function submit(text: string) {
+    if (!history) return;
+    if (facts.length && text.trimStart().startsWith("/")) {
+      setRefused(undefined);
+      setHeld(text);
+      return;
+    }
+    setHeld(undefined);
+    setRefused(undefined);
+    setEnded(false);
+    underway.current = facts.length ? { text, facts } : undefined;
+    setFacts([]);
+    setSent(text);
+    void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}),
+      ...(facts.length ? { facts: facts.map(row => row.handle) } : {}) })
+      .finally(() => setSent(undefined));
+  }
   function discardReview() {
     dismissNotebook();
     dismissManagement();
@@ -96,6 +165,7 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const disabled = !!busy || opening;
   const image = avatar(view);
   const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage" || busy === "domain";
+  const unsent = held ?? refused?.text;
   const slotProps = { session, state, busy: disabled, run };
   return (
     <>
@@ -130,9 +200,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
           <button disabled={disabled} onClick={() => void run({ action: "receipt", restart: false })}>Empfang prüfen</button>
         </aside>}
         {tab === "preferences" && <Preferences session={session} state={state} busy={disabled} run={run} />}
-        {tab === "manage" && <ManagementPanel view={state.management} host={session.host}
-          busy={disabled} pending={session.pending} run={run} dismiss={discardReview}
-          extra={<SlotSections {...slotProps} />} />}
+        {tab === "manage" && <RecallChoice.Provider value={caps.includes("send_message") ? { facts, toggle } : undefined}>
+          <ManagementPanel view={state.management} host={session.host}
+            busy={disabled} pending={session.pending} run={run} dismiss={discardReview}
+            extra={<SlotSections {...slotProps} />} />
+        </RecallChoice.Provider>}
         {tab === "notebook" && <NotebookPanel dismiss={discardReview} host={session.host} view={state.notebook} busy={disabled} pending={session.pending} run={run}
           remind={note => {
             // Capture the exact open note before run clears the notebook.
@@ -157,7 +229,9 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
             <small>Öffne längere Nachrichten vor dem Seitenwechsel. Danach kannst du sie über „Neueste laden“ erneut aufrufen.</small>
           )}
           {history && !history.messages.length && <p>Hier beginnt dein Gespräch mit {view.name}.</p>}
-          <ChatTurnList turns={(history?.messages ?? []).map(message => ({ ...message, feedback: null }))}
+          <ChatTurnList turns={(history?.messages ?? []).map(message => ({
+            ...message, text: ownMessage(message)?.text ?? message.text, feedback: null,
+          }))}
             feedbackRouteMissing personal={{
               name: view.name,
               opening: id => !!index.get(id)?.opening,
@@ -173,21 +247,45 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                         show("notebook");
                         void run({ action: "notebook", operation: { op: "suggest", head: history.head, turn: id } });
                       }}>Als Notiz vormerken</button> : null;
-                return <>{action}{message && <SlotMessages {...slotProps} message={message} />}</>;
+                const sources = message && ownMessage(message)?.facts;
+                return <>{sources && <small>Verwendete Einträge{sources.map(row =>
+                  <span key={row.space + "/" + row.fact}> · <bdi>{row.space} / {row.fact}</bdi></span>)}</small>}
+                  {action}{message && <SlotMessages {...slotProps} message={message} />}</>;
               },
             }} />
           <LiveReply session={session} history={history} expanded={state.expanded} busy={!!busy} run={run}
             sent={busy === "send" ? sent : undefined} opening={setOpening} />
           {caps.includes("send_message") ? <>
-            <ChatComposer pending={busy === "send"} byteLimit={4096}
-              draftTool={props => <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />}
+            {!!facts.length && <aside aria-label="Für die nächste Nachricht">
+              <p>Für die nächste Nachricht</p>
+              <ul>{facts.map(row => <li key={row.space + "/" + row.fact}>
+                <bdi>{row.space} / {row.fact}</bdi> · Revision {row.revision}{" "}
+                <button disabled={busy === "send"} aria-label={row.space + " / " + row.fact + " entfernen"}
+                  onClick={() => toggle(row)}>Entfernen</button>
+              </li>)}</ul>
+            </aside>}
+            {ended && <p role="status">Die Auswahl der Einträge ist abgelaufen. Wähle sie erneut aus.</p>}
+            {held !== undefined && <p role="alert">Entferne zuerst die Einträge, wenn du einen Befehl mit / senden möchtest.</p>}
+            {refused && <aside>
+              <p role="alert">Ein ausgewählter Eintrag ist nicht mehr verfügbar. Es wurde nichts gesendet.</p>
+              <div className="assistant-bar">
+                {refused.facts.map(({ space, fact }) => <button key={space + "/" + fact} disabled={disabled || session.pending} onClick={() => {
+                  show("manage");
+                  void run({ action: "manage", operation: { op: "search", query: fact } });
+                }}>„{space} / {fact}“ erneut anzeigen</button>)}
+              </div>
+            </aside>}
+            <ChatComposer pending={busy === "send"} byteLimit={4096 - recallPrefixBytes(facts)}
+              draftTool={props => <>
+                {unsent !== undefined && <UnsentText text={unsent} draft={props.text} disabled={props.disabled} onTake={text => {
+                  props.insert(text);
+                  setHeld(undefined);
+                  setRefused(undefined);
+                }} />}
+                <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />
+              </>}
               disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"}
-              onSubmit={text => {
-                if (!history) return;
-                setSent(text);
-                void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}) })
-                  .finally(() => setSent(undefined));
-              }} />
+              onSubmit={submit} />
             {session.permissions_supported && !session.pending && <label className="assistant-recovery">
               <input type="checkbox" checked={recover} disabled={disabled} onChange={event => setRecover(event.currentTarget.checked)} />
               <span>Empfang nach einem Neustart prüfen

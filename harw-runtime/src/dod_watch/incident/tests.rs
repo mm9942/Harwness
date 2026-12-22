@@ -1,12 +1,18 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
-use harw_protocol::dod::{
-    self as wire, FeedCursor, FindingBasis, LiveContainment,
-    incident::{
-        CandidateDraft, CandidateOperation, DiagnosticCheck, EvidenceSource, HypothesisKind,
+use harw_protocol::{
+    dod::{
+        self as wire, FeedCursor, FindingBasis, LiveContainment,
+        incident::{
+            AssessedHypothesis, AssessmentLeaning, AssessmentUsage, CandidateDraft,
+            CandidateOperation, DiagnosticCheck, EvidenceSource, HypothesisKind,
+            SecurityAssessment,
+        },
     },
+    uia::AssistantDefenseProcessor,
 };
 use harw_types::{
     ImpactSeverity,
@@ -128,6 +134,48 @@ impl Fixture {
         let candidate = self.propose(record.record(), number, freeze())?;
         let revision = record.record().revision;
         Ok(append_candidate(record, revision, candidate)?)
+    }
+
+    fn assessment(
+        &self,
+        record: &IncidentRecord,
+        number: u64,
+        created_unix: i64,
+    ) -> IncidentAssessment {
+        IncidentAssessment {
+            assistant: "assistant-a".into(),
+            position: FeedCursor {
+                instance: SENTINEL.into(),
+                sequence: number,
+            },
+            record_digest: record_digest(number),
+            bound: record.facts,
+            processor: AssistantDefenseProcessor {
+                route: "near".into(),
+                model: "small".into(),
+                destination: "http://127.0.0.1:39101".into(),
+                revision: NonZeroU64::MIN,
+            },
+            input_digest: ContentDigest::of(b"input"),
+            output_digest: ContentDigest::of(b"output"),
+            usage: AssessmentUsage {
+                input_tokens: None,
+                output_tokens: None,
+                reserved_tokens: 4096,
+            },
+            result: SecurityAssessment {
+                assessment: AssessmentLeaning::Inconclusive,
+                hypotheses: vec![AssessedHypothesis {
+                    kind: HypothesisKind::HarmfulActivity,
+                    supporting: vec![EvidenceSource::FindingRecord],
+                    contradicting: Vec::new(),
+                }],
+                counterevidence: Vec::new(),
+                uncertainty: Vec::new(),
+                next_questions: Vec::new(),
+            },
+            created_unix,
+        }
     }
 }
 
@@ -405,6 +453,120 @@ fn a_changed_target_stops_the_hand_over() -> TestResult {
         record_incident(&setup.owner, foreign).err(),
         Some(IncidentError::Refused)
     );
+    Ok(())
+}
+
+#[test]
+fn an_assessment_is_read_back_and_moves_no_fact() -> TestResult {
+    let setup = Fixture::new()?;
+    let mut record = record_incident(&setup.owner, setup.facts(1))?;
+    assert!(!fs::read_to_string(setup.file())?.contains("\"assessments\""));
+    let before = record.record().clone();
+    let entry = setup.assessment(&before, 1, setup.now);
+    append_assessment(&mut record, before.revision, entry.clone())?;
+    assert_eq!(record.record().facts, before.facts);
+    assert_eq!(record.record().revision, before.revision + 1);
+    assert_eq!(record.record().assessments, [entry.clone()]);
+    let read = read_incident(&setup.owner, before.id)?.ok_or("record")?;
+    assert_eq!(read.record(), record.record());
+    assert_eq!(read_incidents(&setup.owner)?, [record.record().clone()]);
+    assert_eq!(
+        append_assessment(&mut record, before.revision, entry).err(),
+        Some(IncidentError::Conflict)
+    );
+    assert_eq!(record.record().assessments.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_assessment_of_other_facts_or_an_invalid_one_writes_nothing() -> TestResult {
+    let setup = Fixture::new()?;
+    let old = record_incident(&setup.owner, setup.facts(1))?;
+    let late = setup.assessment(old.record(), 1, setup.now);
+    let mut changed = setup.facts(1);
+    let other = ContentDigest::of(b"other target");
+    changed.occurrence.target = Some(other);
+    changed.containment = Some(LiveContainment {
+        target_digest: other.to_string(),
+        ..sample(setup.now)
+    });
+    let mut record = record_incident(&setup.owner, changed)?;
+    let revision = record.record().revision;
+    let bytes = fs::read(setup.file())?;
+
+    let current = setup.assessment(record.record(), 1, setup.now);
+    let mut unknown = current.clone();
+    unknown.record_digest = record_digest(9);
+    let mut free = current.clone();
+    free.usage.reserved_tokens = 0;
+    let mut future = current;
+    future.created_unix = setup.now + 3600;
+    for (entry, error) in [
+        (late, IncidentError::Stale),
+        (unknown, IncidentError::Stale),
+        (free, IncidentError::Refused),
+        (future, IncidentError::Refused),
+    ] {
+        assert_eq!(
+            append_assessment(&mut record, revision, entry).err(),
+            Some(error)
+        );
+        assert_eq!(fs::read(setup.file())?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_newest_assessments_are_kept_also_after_a_join() -> TestResult {
+    let times = |record: &IncidentRecord| -> Vec<i64> {
+        record
+            .assessments
+            .iter()
+            .map(|entry| entry.created_unix)
+            .collect()
+    };
+    let setup = Fixture::new()?;
+    // Ten in all, of which the two oldest go.
+    let start = setup.now - 20;
+    let kept: Vec<i64> = (start + 2..start + 10).collect();
+    assert_eq!(kept.len(), MAX_INCIDENT_ASSESSMENTS);
+    let mut record = record_incident(&setup.owner, setup.facts(1))?;
+    for at in start..start + 10 {
+        let revision = record.record().revision;
+        let entry = setup.assessment(record.record(), 1, at);
+        append_assessment(&mut record, revision, entry)?;
+    }
+    assert_eq!(times(record.record()), kept);
+
+    let setup = Fixture::new()?;
+    for (number, offset) in [(1, 0), (2, 1)] {
+        let mut record = record_incident(&setup.owner, setup.facts(number))?;
+        for index in 0..5 {
+            let revision = record.record().revision;
+            let entry = setup.assessment(record.record(), number, start + 2 * index + offset);
+            append_assessment(&mut record, revision, entry)?;
+        }
+    }
+    let joined = record_incident(&setup.owner, setup.grouped(2, 7, &[1, 2]))?;
+    assert_eq!(setup.owner.load()?.incidents.len(), 1);
+    assert_eq!(times(joined.record()), kept);
+    assert!(joined.record().valid());
+    Ok(())
+}
+
+#[test]
+fn an_assessment_keeps_an_open_proposal_current() -> TestResult {
+    let setup = Fixture::new()?;
+    let mut record = record_incident(&setup.owner, setup.facts(1))?;
+    let id = setup.append(&mut record, 1)?;
+    let revision = record.record().revision;
+    let entry = setup.assessment(record.record(), 1, setup.now);
+    append_assessment(&mut record, revision, entry)?;
+    let entry = record.record().candidates.first().ok_or("entry")?;
+    assert!(!record.record().stale(entry, clock()));
+    let revision = record.record().revision;
+    let handed = hand_over(&mut record, revision, id, setup.now)?;
+    assert_eq!(handed.id, id);
     Ok(())
 }
 

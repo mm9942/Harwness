@@ -14,6 +14,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,11 +25,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileMemoryAccess
+import uniffi.harw_mobile_ffi.MobileMemoryPick
+import uniffi.harw_mobile_ffi.MobileMemoryPickStatus
+import uniffi.harw_mobile_ffi.MobileMemoryPicks
 import uniffi.harw_mobile_ffi.MobileMemoryRight as Right
 import uniffi.harw_mobile_ffi.MobileMemoryRow
 import uniffi.harw_mobile_ffi.MobileMemorySource
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
+import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerReview
 import uniffi.harw_mobile_ffi.MobileSharedMemoryGrant
 import uniffi.harw_mobile_ffi.MobileSharedMemoryPurpose as SharedPurpose
 import uniffi.harw_mobile_ffi.MobileSharedMemoryRecipient
@@ -46,6 +51,117 @@ internal fun List<UInt>.toggleRead(source: UInt): List<UInt> = when {
     source in this -> this - source
     size >= 8 -> this
     else -> this + source
+}
+
+/** Most entries for one message. Rust checks it again. */
+private const val MaxMemoryPicks = 8
+
+/** Whether the command can change an entry or a right that an attached entry relies on. */
+internal fun Command.changesMemory(): Boolean = when (this) {
+    is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
+    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared -> true
+    else -> false
+}
+
+/**
+ * Entries the owner attached to the next message of one visit. Rust keeps the names and their end.
+ * Main thread only. Without an entry nothing here touches Rust or changes a message.
+ */
+internal class PersonalUiaMemoryPicks(open: () -> MobileMemoryPicks?) {
+    private val held by lazy(LazyThreadSafetyMode.NONE, open)
+
+    var rows by mutableStateOf(emptyList<MobileMemoryPick>())
+        private set
+
+    /** The host did not confirm the last message with entries. */
+    var refused by mutableStateOf(false)
+        private set
+
+    // The exact message with its entries, and the text the owner typed.
+    private var sent: Pair<String, String>? = null
+
+    fun position(space: String, fact: String): Int = rows.indexOfFirst { it.space == space && it.fact == fact }
+
+    /** Only from a tap of the owner. [index] is the row on the page of [review]. */
+    fun pick(review: MobilePersonalUiaOwnerReview, index: UInt): MobileMemoryPickStatus {
+        val picks = held ?: return MobileMemoryPickStatus.REFRESH_REQUIRED
+        val status = try {
+            review.pickMemory(picks, index)
+        } catch (_: IllegalStateException) {
+            // The page closed between the tap and this call.
+            MobileMemoryPickStatus.REFRESH_REQUIRED
+        }
+        if (status == MobileMemoryPickStatus.ADDED) refused = false
+        rows = picks.rows()
+        return status
+    }
+
+    /** Compares the attached entries with a freshly loaded page. */
+    fun check(review: MobilePersonalUiaOwnerReview) {
+        if (rows.isEmpty()) return
+        try {
+            held?.let(review::checkMemory)
+        } catch (_: IllegalStateException) {
+            // A closed page says nothing. The host still checks every entry.
+        }
+        refresh()
+    }
+
+    fun remove(index: Int) {
+        if (index !in rows.indices) return
+        held?.remove(index.toUInt())
+        refresh()
+        if (rows.isEmpty()) refused = false
+    }
+
+    fun refresh() {
+        if (rows.isNotEmpty()) rows = held?.rows().orEmpty()
+    }
+
+    /** The owner has to choose every entry again. They stay visible until then. */
+    fun expire() {
+        if (rows.isEmpty()) return
+        held?.expire()
+        refresh()
+    }
+
+    /** The exact message to send, or null while one entry has to be chosen again. */
+    fun compose(text: String): String? {
+        if (rows.isEmpty()) return text
+        val message = held?.compose(text)
+        if (message == null) {
+            refresh()
+            return null
+        }
+        sent = message to text
+        return message
+    }
+
+    fun fits(text: String): Boolean = rows.isEmpty() || held?.compose(text) != null
+
+    /** What the owner typed. A message without entries is its own text. */
+    fun typed(message: String): String = sent?.takeIf { it.first == message }?.second ?: message
+
+    /** The message left this device. Its entries belong to no other one, even while its outcome is open. */
+    fun settle(message: String) {
+        if (sent?.first == message) clear()
+    }
+
+    /** The typed text of a refused message with entries, or null for any other message. */
+    fun refuse(message: String): String? {
+        val text = sent?.takeIf { it.first == message }?.second ?: return null
+        sent = null
+        expire()
+        refused = true
+        return text
+    }
+
+    fun clear() {
+        if (rows.isNotEmpty()) held?.clear()
+        rows = emptyList()
+        refused = false
+        sent = null
+    }
 }
 
 @Composable
@@ -185,14 +301,19 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
 }
 
 @Composable
-internal fun MemoryRecords(result: Outcome.Records, actions: OwnerActions) {
+internal fun MemoryRecords(
+    result: Outcome.Records, actions: OwnerActions,
+    picks: PersonalUiaMemoryPicks? = null, review: MobilePersonalUiaOwnerReview? = null,
+) {
+    LaunchedEffect(review) { if (picks != null && review != null) picks.check(review) }
     if (result.partial) Text(stringResource(R.string.memory_partial))
     Text(memoryRights(result.access))
+    MemoryPickNote(result.rows, picks, review)
     if (!result.partial && result.rows.isEmpty()) Text(stringResource(R.string.memory_empty))
     var selected by remember { mutableStateOf<Int?>(null) }
     val index = selected
     if (index != null) {
-        MemoryDetails(result.rows[index], index.toUInt(), null, result.access, actions) {
+        MemoryDetails(result.rows[index], index.toUInt(), null, result.access, actions, picks, review) {
             selected = null
             actions.changed(false)
         }
@@ -204,9 +325,42 @@ internal fun MemoryRecords(result: Outcome.Records, actions: OwnerActions) {
         OutlinedButton(onClick = {
             if (result.access.view) actions.load(Command.Get(position.toUInt())) else selected = position
         }) { Text(stringResource(if (result.access.view) R.string.memory_open else R.string.memory_metadata)) }
+        MemoryPick(row, position.toUInt(), picks, review)
     }
     if (result.more) TextButton(onClick = { actions.load(Command.Next) }) {
         Text(stringResource(R.string.uia_notes_next_page))
+    }
+}
+
+private fun MobileMemoryRow.approvedForAssistant() = inference && !project
+
+@Composable
+private fun MemoryPickNote(
+    rows: List<MobileMemoryRow>, picks: PersonalUiaMemoryPicks?, review: MobilePersonalUiaOwnerReview?,
+) {
+    if (picks == null || review == null || rows.none { it.approvedForAssistant() }) return
+    Text(stringResource(R.string.memory_pick_note), style = MaterialTheme.typography.bodySmall)
+}
+
+/** Attaches one entry to the next message. Nothing is preselected, and a changed entry is offered again. */
+@Composable
+private fun MemoryPick(
+    row: MobileMemoryRow, index: UInt, picks: PersonalUiaMemoryPicks?, review: MobilePersonalUiaOwnerReview?,
+) {
+    if (picks == null || review == null) return
+    var changed by remember(review) { mutableStateOf(false) }
+    val held = picks.rows.getOrNull(picks.position(row.space, row.fact))
+    val attached = held != null && held.current && held.revision == row.revision
+    val approved = row.approvedForAssistant()
+    val full = held == null && picks.rows.size >= MaxMemoryPicks
+    OutlinedButton(enabled = attached || (approved && !full), onClick = {
+        if (attached) picks.remove(picks.position(row.space, row.fact))
+        else changed = picks.pick(review, index) == MobileMemoryPickStatus.REFRESH_REQUIRED
+    }) { Text(stringResource(if (attached) R.string.memory_pick_remove else R.string.memory_pick_add)) }
+    when {
+        !approved -> Text(stringResource(R.string.memory_pick_not_approved))
+        full -> Text(stringResource(R.string.memory_pick_full))
+        changed -> Text(stringResource(R.string.memory_pick_changed))
     }
 }
 
@@ -220,15 +374,20 @@ private fun memorySummary(row: MobileMemoryRow): String {
 }
 
 @Composable
-internal fun MemoryRecord(result: Outcome.Record, actions: OwnerActions) {
+internal fun MemoryRecord(
+    result: Outcome.Record, actions: OwnerActions,
+    picks: PersonalUiaMemoryPicks? = null, review: MobilePersonalUiaOwnerReview? = null,
+) {
+    LaunchedEffect(review) { if (picks != null && review != null) picks.check(review) }
     Text(memoryRights(result.access))
-    MemoryDetails(result.row, 0u, result.text, result.access, actions, null)
+    MemoryPickNote(listOf(result.row), picks, review)
+    MemoryDetails(result.row, 0u, result.text, result.access, actions, picks, review, null)
 }
 
 @Composable
 private fun MemoryDetails(
     row: MobileMemoryRow, index: UInt, text: String?, access: MobileMemoryAccess, actions: OwnerActions,
-    back: (() -> Unit)?,
+    picks: PersonalUiaMemoryPicks?, review: MobilePersonalUiaOwnerReview?, back: (() -> Unit)?,
 ) {
     val summary = memorySummary(row)
     Text(summary)
@@ -253,6 +412,7 @@ private fun MemoryDetails(
         }) { Text(stringResource(R.string.uia_notes_discard)) }
         return
     }
+    MemoryPick(row, index, picks, review)
     listOf(
         Triple(Right.READ, R.string.memory_read, row.readRevision),
         Triple(Right.INFERENCE, R.string.memory_inference, row.inferenceRevision),

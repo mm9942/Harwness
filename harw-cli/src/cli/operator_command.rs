@@ -35,6 +35,21 @@ pub enum OperatorCommandAction {
         #[arg(last = true, required = true, num_args = 1..=16)]
         argv: Vec<String>,
     },
+    /// Führt einen Shell-Ausdruck aus, wenn der Operator des Ziels das erlaubt.
+    /// Der vollständige Text muss vorher im Terminal bestätigt werden.
+    Expression {
+        #[command(flatten)]
+        target: OperatorCommandTarget,
+        /// Ausführungsprofil-ID für Shell-Ausdrücke vom Ziel.
+        #[arg(long)]
+        execution_profile: String,
+        /// Angebotener Arbeitsverzeichnis-Selektor vom Ziel.
+        #[arg(long)]
+        workspace: String,
+        /// Vollständiger Shell-Text als ein einziges Argument nach `--`.
+        #[arg(last = true, required = true)]
+        expression: String,
+    },
     /// Liest den Status eines früheren Vorgangs auf demselben Knoten.
     Status {
         #[command(flatten)]
@@ -56,6 +71,7 @@ impl OperatorCommandAction {
         match self {
             Self::Profiles { target }
             | Self::Run { target, .. }
+            | Self::Expression { target, .. }
             | Self::Status { target, .. }
             | Self::Cancel { target, .. } => &target.host,
         }

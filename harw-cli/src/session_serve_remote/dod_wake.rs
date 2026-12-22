@@ -119,6 +119,33 @@ fn wake_registration_requires_a_local_dispatcher_and_a_nonroot_service_uid() {
     }
 }
 
+/// Whether the policy guard let a pass begin. False while the policy is only
+/// busy, every other refusal stays an error.
+fn admitted(answer: Result<(), PortError>) -> Result<bool, PortError> {
+    match answer {
+        Ok(()) => Ok(true),
+        Err(PortError::Busy(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn only_a_busy_policy_skips_a_pass() {
+    assert!(matches!(admitted(Ok(())), Ok(true)));
+    assert!(matches!(
+        admitted(Err(PortError::Busy("policy".into()))),
+        Ok(false)
+    ));
+    assert!(matches!(
+        admitted(Err(PortError::Revoked)),
+        Err(PortError::Revoked)
+    ));
+    assert!(matches!(
+        admitted(Err(PortError::Denied("policy".into()))),
+        Err(PortError::Denied(_))
+    ));
+}
+
 impl Registration {
     fn provider(self: &Arc<Self>) -> DodWakeProvider {
         let registration = Arc::clone(self);
@@ -240,7 +267,12 @@ impl Mount {
                 effect()
             })
         };
-        guard(&mut || Ok(()))?;
+        // Nothing has been read, claimed or sent yet, and the effect is empty.
+        // Busy can only mean that the gateway is changing its own policy, so
+        // this pass is skipped. Any later Busy remains an error.
+        if !admitted(guard(&mut || Ok(())))? {
+            return Ok(previous);
+        }
         let snapshot = crate::dod_session_view::snapshot(
             &self.home,
             SnapshotRequest {

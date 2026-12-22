@@ -48,6 +48,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
+import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkKind as WorkKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkList
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkRow
 import uniffi.harw_mobile_ffi.MobileWatchChange as WatchChange
@@ -83,8 +84,12 @@ internal enum class WatchKind(@StringRes val label: Int) {
     /** Needs an id typed by the owner. */
     val typed get() = this != APPROVALS && this != WORK
 
-    /** Only these sources have a state and a title to compare. */
+    /** Only these sources have a state to compare. */
     val comparable get() = this != APPROVALS && this != NODE
+
+    /** The host reads a title only from a session or project. */
+    val fields: List<WatchField> get() =
+        if (this == SESSION || this == PROJECT) WatchField.entries else listOf(WatchField.STATE)
 
     /** What the host accepts for this source. */
     val events: List<WatchEvent> get() = when (this) {
@@ -116,6 +121,8 @@ private class WatchesPage(val reply: MobileWatchesPage, val result: WatchesResul
 
 /** Entries of the activity list to choose from. */
 private class WorkChoices(val reply: MobilePersonalUiaWorkList, private val started: Long) {
+    /** The host watches only jobs and cycles. */
+    val rows = reply.rows.filter { it.kind == WorkKind.JOB || it.kind == WorkKind.CYCLE }
     fun remaining() = remainingPersonalUiaGrant(started, reply.validForMillis, SystemClock.elapsedRealtime())
 }
 
@@ -168,7 +175,7 @@ private class WatchDraft {
     }
 
     fun predicate(): WatchPredicate? = if (polling && kind.comparable) {
-        WatchField.entries.filter { it in fields }.takeIf { it.isNotEmpty() }?.let { WatchPredicate.Change(it, interval) }
+        kind.fields.filter { it in fields }.takeIf { it.isNotEmpty() }?.let { WatchPredicate.Change(it, interval) }
     } else {
         kind.events.filter { it in events }.takeIf { it.isNotEmpty() }?.let { WatchPredicate.Events(it) }
     }
@@ -549,6 +556,7 @@ private fun WatchView(row: WatchRow) {
 
 @Composable
 private fun EndView(expiresAt: String?, maxEvents: UShort?) {
+    if (expiresAt == null && maxEvents == null) Text(stringResource(R.string.uia_watches_endless))
     expiresAt?.let { Text(stringResource(R.string.uia_watches_ends, personalUiaTimestamp(it))) }
     maxEvents?.let {
         Text(if (it.toInt() == 1) stringResource(R.string.uia_watches_once)
@@ -683,7 +691,7 @@ private fun WatchEditor(
         onChoice = { draft.polling = it },
     )
     if (kind.comparable && draft.polling) {
-        WatchField.entries.forEach { field ->
+        kind.fields.forEach { field ->
             Check(stringResource(field.watchLabel()), field in draft.fields, true) {
                 draft.fields = if (it) draft.fields + field else draft.fields - field
             }
@@ -724,8 +732,8 @@ private fun WorkPicker(draft: WatchDraft, choices: WorkChoices?, enabled: Boolea
         Text(stringResource(R.string.uia_watches_work_choose))
     }
     if (choices == null) return
-    if (choices.reply.rows.isEmpty()) Text(stringResource(R.string.uia_watches_work_empty))
-    choices.reply.rows.forEach { row ->
+    if (choices.rows.isEmpty()) Text(stringResource(R.string.uia_watches_work_empty))
+    choices.rows.forEach { row ->
         Row(
             Modifier.fillMaxWidth().selectable(
                 selected = draft.work?.work == row.work, enabled = true, role = Role.RadioButton,

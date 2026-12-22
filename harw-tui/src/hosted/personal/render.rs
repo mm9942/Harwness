@@ -183,6 +183,9 @@ pub(super) fn draw_in(frame: &mut Frame<'_>, area: Rect, screen: &mut Screen, em
             style,
         ));
     }
+    for (index, line) in screen.fact_lines().into_iter().enumerate() {
+        lines.push(Line::styled(line, if index == 0 { accent } else { muted }));
+    }
     if let Some((prompt, _)) = &screen.confirmation {
         focus = None;
         lines = vec![

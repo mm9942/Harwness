@@ -2,7 +2,7 @@
 
 mod capabilities;
 mod cooperation;
-pub use cooperation::AssistantCooperationView;
+pub use cooperation::{AssistantCooperationView, ResultComparison};
 mod dod_reader;
 pub use dod_reader::DodReader;
 mod endpoint;

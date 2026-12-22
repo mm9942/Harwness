@@ -1,10 +1,16 @@
 //! Independent, manually operated diagnostics using the same authenticated
 //! Client plane. This visit has no assistant/session mutation capabilities.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use harw_protocol::endpoint::{
-    EndpointDescriptorV2, EndpointRequest, EndpointResponse, StandingRow,
+    CaptureAlias, CapturePurpose, CaptureState, CorrelationId, DiagnosticEventV2, DiagnosticStage,
+    EndpointDescriptorV2, EndpointKind, EndpointRequest, EndpointResponse, LastProgress, Observed,
+    StandingRow,
 };
 use harw_session_remote::{ConnectCancellation, EndpointConnection};
 
@@ -19,7 +25,9 @@ use crate::{
 pub struct EndpointVisit {
     channel: EndpointConnection,
     cancellation: ConnectCancellation,
-    viewer: std::sync::OnceLock<DiagnosticViewer>,
+    viewer: OnceLock<DiagnosticViewer>,
+    /// Whether the host knows correlated captures. Asked once per visit.
+    extended: OnceLock<bool>,
 }
 
 /// One directory read with everything the host reports about its rows.
@@ -59,6 +67,7 @@ impl AssistantPresentationClient {
             channel,
             cancellation: stop.disarm(),
             viewer: Default::default(),
+            extended: Default::default(),
         })
     }
 }
@@ -69,6 +78,31 @@ impl EndpointVisit {
             .exchange(request, &self.cancellation)
             .await
             .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Tell the host that this visit can read the rows of comparable phones.
+    /// An older host does not know the request, which is not an error. Each
+    /// list asks first, so all of them name the same rows.
+    async fn extend(&self) -> crate::Result<bool> {
+        if !self.channel.supports_v2() {
+            return Ok(false);
+        }
+        if let Some(extended) = self.extended.get() {
+            return Ok(*extended);
+        }
+        let extended = match self.exchange(EndpointRequest::Extend).await {
+            Ok(EndpointResponse::Extended) => true,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::NotFound)) => false,
+            Err(error) => return Err(error),
+            Ok(_) => return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+        };
+        Ok(*self.extended.get_or_init(|| extended))
+    }
+
+    /// Whether this host can compare two sources. Known once a list was read.
+    #[must_use]
+    pub fn correlates(&self) -> bool {
+        self.extended.get().is_some_and(|extended| *extended)
     }
 
     /// The authenticated viewer, once a directory has been received.
@@ -82,6 +116,7 @@ impl EndpointVisit {
     /// # Errors
     /// Refuses a changed viewer or a malformed directory.
     pub async fn directory(&self) -> crate::Result<Vec<EndpointDescriptor>> {
+        self.extend().await?;
         let EndpointResponse::Directory { viewer, endpoints } =
             self.exchange(EndpointRequest::Discover).await?
         else {
@@ -96,6 +131,7 @@ impl EndpointVisit {
     /// # Errors
     /// An older host answers `NotFound`. A changed viewer is refused.
     pub async fn standing_grants(&self) -> crate::Result<Vec<StandingRow>> {
+        self.extend().await?;
         let EndpointResponse::StandingGrants { viewer, grants, .. } =
             self.exchange(EndpointRequest::StandingGrants).await?
         else {
@@ -139,6 +175,7 @@ impl EndpointVisit {
     /// # Errors
     /// Refuses a changed viewer or a malformed directory.
     pub async fn listing(&self) -> crate::Result<EndpointListing> {
+        self.extend().await?;
         if !self.channel.supports_v2() {
             let endpoints = self.directory().await?;
             return Ok(EndpointListing {
@@ -189,13 +226,106 @@ impl EndpointVisit {
         endpoint: &EndpointDescriptorV2,
         operation: DiagnosticOperation,
     ) -> crate::Result<DiagnosticResult> {
-        if self.viewer.get().is_none() || !endpoint.allows(&operation) {
+        self.permit(endpoint, &operation)?;
+        self.ask(&endpoint.target, operation).await
+    }
+
+    /// Nothing is sent for a refused operation.
+    fn permit(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        operation: &DiagnosticOperation,
+    ) -> crate::Result<()> {
+        let correlated = matches!(
+            operation,
+            DiagnosticOperation::StartCorrelated { .. }
+                | DiagnosticOperation::ReadCorrelated { .. }
+        );
+        if self.viewer.get().is_none()
+            || !endpoint.allows(operation)
+            || (correlated && !self.correlates())
+        {
             return Err(SdkError::invalid(
                 "endpoint",
                 "invalid diagnostic operation",
             ));
         }
-        self.ask(&endpoint.target, operation).await
+        Ok(())
+    }
+
+    /// Start the capture of one compared source with the full limits of its
+    /// grant. It is sent once. After a lost answer only its state is read.
+    /// The view stays [`SourceState::Waiting`] if nothing was sent. In any
+    /// other case the capture may run, so stop it at the end.
+    ///
+    /// # Errors
+    /// Refuses a source without the right or the ability. Reports a start
+    /// which was refused or whose outcome is unknown.
+    pub async fn start_correlated(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        view: &mut SourceView,
+        purpose: CapturePurpose,
+        duration_secs: u16,
+    ) -> crate::Result<()> {
+        let terms = match self.capabilities(endpoint).await? {
+            DiagnosticResult::Capabilities { terms, .. } => terms,
+            other => return Err(refused(&other)),
+        };
+        let operation = DiagnosticOperation::StartCorrelated {
+            id: view.id,
+            purpose,
+            duration_secs,
+            max_events: terms.max_events,
+            max_bytes: terms.max_bytes,
+        };
+        self.permit(endpoint, &operation)?;
+        let status = DiagnosticOperation::CaptureStatus { id: view.id.get() };
+        let reply = match self.ask(&endpoint.target, operation).await {
+            Ok(reply) => reply,
+            // The start may have arrived.
+            Err(error) => match self.query_v2(endpoint, status).await {
+                Ok(reply @ DiagnosticResult::Capture { .. }) => reply,
+                _ => {
+                    view.lose();
+                    return Err(error);
+                }
+            },
+        };
+        if let DiagnosticResult::Capture { state, .. } = reply {
+            view.settle(state);
+            return Ok(());
+        }
+        view.lose();
+        Err(refused(&reply))
+    }
+
+    /// Read one compared source once. `origin` must be the same for both. A
+    /// busy source keeps its last answer.
+    ///
+    /// # Errors
+    /// The source counts as lost after any other failure.
+    pub async fn read_correlated(
+        &self,
+        endpoint: &EndpointDescriptorV2,
+        view: &mut SourceView,
+        origin: Instant,
+    ) -> crate::Result<()> {
+        let elapsed = || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let operation = DiagnosticOperation::ReadCorrelated {
+            id: view.id,
+            after: view.cursor,
+        };
+        let sent = elapsed();
+        match self.query_v2(endpoint, operation).await {
+            Ok(reply) => view.apply(sent, elapsed(), reply),
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::Busy)) => {}
+            Err(error) => {
+                view.lose();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Ask an enrolled endpoint on the same account to review this viewer.
@@ -258,5 +388,964 @@ impl EndpointVisit {
 impl Drop for EndpointVisit {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn refused(reply: &DiagnosticResult) -> SdkError {
+    SdkError::RemoteCall(if matches!(reply, DiagnosticResult::Busy) {
+        RemoteCallErrorKind::Busy
+    } else {
+        RemoteCallErrorKind::NotFound
+    })
+}
+
+/// No new step for this long counts as standing still.
+pub const STILL_MS: u64 = 10_000;
+/// Events kept per source.
+const MAX_COMPARED: usize = 256;
+
+fn signed(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// How far the capture of one compared source got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceState {
+    /// Nothing was sent yet.
+    Waiting,
+    /// The capture runs.
+    Reading,
+    /// The source ended the capture for this reason.
+    Ended(CaptureState),
+    /// The source cannot be read any more. Its capture may still run.
+    Lost,
+}
+
+/// The distance from the source's clock to the viewer's clock in
+/// milliseconds, as a range. Each answer was given between its request and
+/// its receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Clock {
+    /// What all answers together permit. Empty if the source's clock stood
+    /// still in between, for example while the phone slept.
+    tight: (i64, i64),
+    wide: (i64, i64),
+}
+
+impl Clock {
+    fn merge(self, (lo, hi): (i64, i64)) -> Self {
+        Self {
+            tight: (self.tight.0.max(lo), self.tight.1.min(hi)),
+            wide: (self.wide.0.min(lo), self.wide.1.max(hi)),
+        }
+    }
+
+    fn range(self) -> (i64, i64) {
+        if self.tight.0 <= self.tight.1 {
+            self.tight
+        } else {
+            self.wide
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    received_ms: u64,
+    elapsed_ms: u64,
+    session: Option<CaptureAlias>,
+    last: LastProgress,
+}
+
+/// What one of two compared sources has told so far.
+#[derive(Clone, Debug)]
+pub struct SourceView {
+    kind: EndpointKind,
+    id: CorrelationId,
+    state: SourceState,
+    epoch: Option<u64>,
+    clock: Option<Clock>,
+    answer: Option<Answer>,
+    events: VecDeque<DiagnosticEventV2>,
+    cursor: u64,
+    gap: bool,
+}
+
+impl SourceView {
+    /// Both views of a comparison need the same id.
+    #[must_use]
+    pub fn new(kind: EndpointKind, id: CorrelationId) -> Self {
+        Self {
+            kind,
+            id,
+            state: SourceState::Waiting,
+            epoch: None,
+            clock: None,
+            answer: None,
+            events: VecDeque::new(),
+            cursor: 0,
+            gap: false,
+        }
+    }
+
+    /// Whether this is the phone or the server.
+    #[must_use]
+    pub fn kind(&self) -> EndpointKind {
+        self.kind
+    }
+
+    /// The capture on this source.
+    #[must_use]
+    pub fn id(&self) -> CorrelationId {
+        self.id
+    }
+
+    /// Read a source only while it is [`SourceState::Reading`].
+    #[must_use]
+    pub fn state(&self) -> SourceState {
+        self.state
+    }
+
+    /// Where the next read continues.
+    #[must_use]
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Events are missing.
+    #[must_use]
+    pub fn gap(&self) -> bool {
+        self.gap
+    }
+
+    /// Take one answer. Both times are milliseconds on the same monotonic
+    /// clock of the viewer, right before the request and after the receipt.
+    pub fn apply(&mut self, sent_ms: u64, received_ms: u64, reply: DiagnosticResult) {
+        let page = match reply {
+            DiagnosticResult::Correlated { page } => *page,
+            DiagnosticResult::Capture { state, .. } => return self.settle(state),
+            DiagnosticResult::Busy => return,
+            _ => return self.lose(),
+        };
+        if self.epoch != Some(page.source_epoch) {
+            // Neither the numbers nor the times of the old recording compare
+            // with those of the new one.
+            self.gap |= self.epoch.is_some();
+            self.epoch = Some(page.source_epoch);
+            self.events.clear();
+            self.clock = None;
+        }
+        let elapsed = signed(page.elapsed_ms);
+        let offset = (
+            signed(sent_ms).saturating_sub(elapsed),
+            signed(received_ms)
+                .saturating_add(1)
+                .saturating_sub(elapsed),
+        );
+        self.clock = Some(match self.clock {
+            Some(clock) => clock.merge(offset),
+            None => Clock {
+                tight: offset,
+                wide: offset,
+            },
+        });
+        self.state = SourceState::Reading;
+        self.answer = Some(Answer {
+            received_ms,
+            elapsed_ms: page.elapsed_ms,
+            session: page.session,
+            last: page.last,
+        });
+        self.cursor = page.cursor;
+        self.gap |= page.gap;
+        self.events.extend(page.events);
+        while self.events.len() > MAX_COMPARED {
+            self.events.pop_front();
+            self.gap = true;
+        }
+    }
+
+    fn settle(&mut self, state: CaptureState) {
+        self.state = if state == CaptureState::Active {
+            SourceState::Reading
+        } else {
+            SourceState::Ended(state)
+        };
+    }
+
+    /// The source does not answer any more. What it last said is no longer
+    /// the present.
+    pub fn lose(&mut self) {
+        self.state = SourceState::Lost;
+        self.answer = None;
+    }
+
+    /// The last answer, unless the other source has answered much later.
+    fn current(&self, other: Option<&Self>) -> Option<&Answer> {
+        let answer = self.answer.as_ref()?;
+        let latest = other
+            .and_then(|other| other.answer.as_ref())
+            .map_or(0, |other| other.received_ms);
+        (latest.saturating_sub(answer.received_ms) < STILL_MS).then_some(answer)
+    }
+
+    /// The viewer's time of the last answer less an age, as a range.
+    fn before_answer(&self, age_ms: u64) -> Option<(i64, i64)> {
+        let (lo, hi) = self.clock?.range();
+        let at = signed(self.answer.as_ref()?.elapsed_ms).saturating_sub(signed(age_ms));
+        Some((lo.saturating_add(at), hi.saturating_add(at)))
+    }
+
+    /// The events on the viewer's clock, still without their relation to the
+    /// other source.
+    fn placed(&self) -> Vec<Placed> {
+        let Some((lo, hi)) = self.clock.map(Clock::range) else {
+            return Vec::new();
+        };
+        self.events
+            .iter()
+            .map(|event| {
+                let at = signed(event.elapsed_ms);
+                let placed = ComparedEvent {
+                    source: self.kind,
+                    stage: event.stage,
+                    earliest_ms: event
+                        .uncertainty_ms
+                        .map(|late| lo.saturating_add(at).saturating_sub(signed(late))),
+                    latest_ms: hi.saturating_add(at),
+                    wall_time: event.wall_time,
+                    certain: false,
+                    round: None,
+                };
+                (placed, event.alias)
+            })
+            .collect()
+    }
+}
+
+/// What the measured facts of both sources show. It names a place and never a
+/// cause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Finding {
+    /// The phone received data and did not show it.
+    Phone,
+    /// The stream on the phone ended, or steps of the server did not arrive.
+    Connection,
+    /// The server has reported no new step for at least [`STILL_MS`].
+    Server,
+    /// The server waits for a person, another agent or new input.
+    Waiting,
+    /// Steps arrive and are shown.
+    Moving,
+    /// The phone shows another chat than the one the server shares.
+    OtherChat,
+    /// The facts do not suffice.
+    Unknown,
+}
+
+impl Finding {
+    /// The closed name for scripts and the browser.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Connection => "connection",
+            Self::Server => "server",
+            Self::Waiting => "waiting",
+            Self::Moving => "moving",
+            Self::OtherChat => "other_chat",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// An event with the range of its time on the viewer's clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComparedEvent {
+    /// Which source recorded it.
+    pub source: EndpointKind,
+    /// What happened.
+    pub stage: DiagnosticStage,
+    /// Milliseconds since the comparison began. `None` means unknown.
+    pub earliest_ms: Option<i64>,
+    /// It did not happen later than this.
+    pub latest_ms: i64,
+    /// Unix milliseconds on the source's own clock, for display only.
+    pub wall_time: Option<u64>,
+    /// Its place among the other source's events is proven.
+    pub certain: bool,
+    /// The same number stands for the same chat or turn.
+    pub round: Option<u16>,
+}
+
+impl ComparedEvent {
+    fn before(&self, other: &Self) -> bool {
+        other
+            .earliest_ms
+            .is_some_and(|earliest| self.latest_ms < earliest)
+    }
+}
+
+type Placed = (ComparedEvent, Option<CaptureAlias>);
+
+/// Both sources side by side.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Comparison {
+    /// The conclusion from the facts below.
+    pub finding: Finding,
+    /// `None` means that this is not proven either way.
+    pub same_chat: Option<bool>,
+    /// The latest display step of the phone. The ages of all three lanes
+    /// count back from the last answer of their source.
+    pub ui: Observed<DiagnosticStage>,
+    /// The latest step which the phone received.
+    pub stream: Observed<DiagnosticStage>,
+    /// The latest step of the server.
+    pub server: Observed<DiagnosticStage>,
+    /// Each source in its own order.
+    pub events: Vec<ComparedEvent>,
+}
+
+/// Compare two sources of one capture id. Nothing here measures or sends.
+#[must_use]
+pub fn merge_sources(a: &SourceView, b: &SourceView) -> Comparison {
+    let find = |kind: EndpointKind| {
+        [(a, b), (b, a)]
+            .into_iter()
+            .find(|(view, _)| view.kind == kind)
+    };
+    let (phone, server) = (find(EndpointKind::Android), find(EndpointKind::Server));
+    let lane = |source: Option<(&SourceView, &SourceView)>,
+                pick: fn(&LastProgress) -> Observed<DiagnosticStage>| {
+        source
+            .and_then(|(view, other)| view.current(Some(other)))
+            .map_or(Observed::Unknown, |answer| pick(&answer.last))
+    };
+    let ui = lane(phone, |last| last.ui);
+    let stream = lane(phone, |last| last.stream);
+    let work = lane(server, |last| last.server);
+    let session = |view: &SourceView| view.answer.as_ref().and_then(|answer| answer.session);
+    let same_chat = session(a)
+        .zip(session(b))
+        .filter(|_| a.id == b.id)
+        .map(|(first, second)| first == second);
+    let missed = same_chat == Some(true)
+        && phone
+            .zip(server)
+            .is_some_and(|((phone, _), (server, _))| undelivered(phone, &stream, server, &work));
+    Comparison {
+        finding: conclude(same_chat, missed, &ui, &stream, &work),
+        same_chat,
+        ui,
+        stream,
+        server: work,
+        events: merge_events(a, b),
+    }
+}
+
+/// Steps of the server which a phone in the same chat would receive.
+fn delivers(stage: DiagnosticStage) -> bool {
+    matches!(
+        stage,
+        DiagnosticStage::AnswerProgress
+            | DiagnosticStage::ReasoningProgress
+            | DiagnosticStage::TurnCompleted
+            | DiagnosticStage::TurnAborted
+            | DiagnosticStage::TurnFailed
+    )
+}
+
+/// Whether the server took a step which is proven to be newer than everything
+/// the phone received, and old enough that it should have arrived.
+fn undelivered(
+    phone: &SourceView,
+    stream: &Observed<DiagnosticStage>,
+    server: &SourceView,
+    work: &Observed<DiagnosticStage>,
+) -> bool {
+    let Some((_, received)) = stream.age_ms().and_then(|age| phone.before_answer(age)) else {
+        return false;
+    };
+    let Some((answered, _)) = phone.before_answer(0) else {
+        return false;
+    };
+    let latest = work
+        .value()
+        .filter(|stage| delivers(**stage))
+        .and_then(|_| server.before_answer(work.age_ms()?))
+        .map(|(earliest, latest)| (Some(earliest), latest));
+    server
+        .placed()
+        .into_iter()
+        .filter(|(event, _)| delivers(event.stage))
+        .map(|(event, _)| (event.earliest_ms, event.latest_ms))
+        .chain(latest)
+        .any(|(earliest, latest)| {
+            earliest.is_some_and(|earliest| received < earliest)
+                && latest.saturating_add(signed(STILL_MS)) < answered
+        })
+}
+
+fn conclude(
+    same_chat: Option<bool>,
+    missed: bool,
+    ui: &Observed<DiagnosticStage>,
+    stream: &Observed<DiagnosticStage>,
+    work: &Observed<DiagnosticStage>,
+) -> Finding {
+    use DiagnosticStage as Stage;
+    let known = |lane: &Observed<Stage>| match lane {
+        Observed::Known { value, .. } => Some(*value),
+        _ => None,
+    };
+    let recent = |lane: &Observed<Stage>| lane.age_ms().is_some_and(|age| age < STILL_MS);
+    if same_chat == Some(false) {
+        return Finding::OtherChat;
+    }
+    if known(ui) == Some(Stage::UiStalled) {
+        return Finding::Phone;
+    }
+    let broken = matches!(
+        known(stream),
+        Some(
+            Stage::Detached
+                | Stage::EndOfStream
+                | Stage::ConnectionError
+                | Stage::ProtocolError
+                | Stage::Revoked
+                | Stage::Disconnected
+                | Stage::Reattach
+                | Stage::Connecting
+                | Stage::Cancelled
+        )
+    );
+    if broken || missed {
+        return Finding::Connection;
+    }
+    match work.value() {
+        Some(
+            Stage::WaitingForApproval
+            | Stage::WaitingForChild
+            | Stage::Queued
+            | Stage::Idle
+            | Stage::TurnCompleted
+            | Stage::TurnAborted
+            | Stage::TurnFailed
+            | Stage::EndOfStream,
+        ) => Finding::Waiting,
+        Some(
+            Stage::TurnStarted
+            | Stage::AnswerProgress
+            | Stage::ReasoningProgress
+            | Stage::ProviderRequestStarted
+            | Stage::ProviderFirstByte
+            | Stage::ProviderStreamFinished,
+        ) => {
+            if !recent(work) {
+                // Also true for an outdated step. Only "no new step" is said.
+                Finding::Server
+            } else if same_chat == Some(true)
+                && recent(stream)
+                && recent(ui)
+                && matches!(
+                    ui.value(),
+                    Some(Stage::ReducerApplied | Stage::FrameRendered)
+                )
+            {
+                Finding::Moving
+            } else {
+                Finding::Unknown
+            }
+        }
+        _ => Finding::Unknown,
+    }
+}
+
+fn relate(events: &mut [Placed], others: &[Placed]) {
+    for (event, _) in events {
+        event.certain = others
+            .iter()
+            .all(|(other, _)| event.before(other) || other.before(event));
+    }
+}
+
+fn merge_events(a: &SourceView, b: &SourceView) -> Vec<ComparedEvent> {
+    let (mut first, mut second) = (a.placed(), b.placed());
+    relate(&mut first, &second);
+    relate(&mut second, &first);
+    let mut merged = Vec::with_capacity(first.len() + second.len());
+    let (mut left, mut right) = (first.into_iter().peekable(), second.into_iter().peekable());
+    // Compare only the heads, so each source keeps its own order.
+    loop {
+        let later = match (left.peek(), right.peek()) {
+            (Some((x, _)), Some((y, _))) => y.latest_ms < x.latest_ms,
+            (left, _) => left.is_none(),
+        };
+        let Some(next) = (if later { right.next() } else { left.next() }) else {
+            break;
+        };
+        merged.push(next);
+    }
+    let mut rounds: Vec<CaptureAlias> = Vec::new();
+    merged
+        .into_iter()
+        .map(|(mut event, alias)| {
+            // Aliases of different captures say nothing about each other.
+            if let Some(alias) = alias.filter(|_| a.id == b.id) {
+                let index = rounds
+                    .iter()
+                    .position(|known| *known == alias)
+                    .unwrap_or_else(|| {
+                        rounds.push(alias);
+                        rounds.len() - 1
+                    });
+                event.round = u16::try_from(index + 1).ok();
+            }
+            event
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_protocol::endpoint::CorrelatedPage;
+    use harw_types::{SessionId, TurnId};
+
+    use DiagnosticStage as Stage;
+    use EndpointKind::{Android, Server};
+
+    fn id(value: u64) -> Result<CorrelationId, &'static str> {
+        CorrelationId::new(value).ok_or("zero")
+    }
+
+    fn known(value: Stage, age_ms: u64) -> Observed<Stage> {
+        Observed::Known { value, age_ms }
+    }
+
+    fn event(sequence: u64, elapsed_ms: u64, stage: Stage) -> DiagnosticEventV2 {
+        DiagnosticEventV2 {
+            source_epoch: 1,
+            sequence,
+            elapsed_ms,
+            wall_time: None,
+            uncertainty_ms: Some(0),
+            alias: None,
+            stage,
+        }
+    }
+
+    /// An answer at `elapsed_ms` of the source's clock, about the same chat.
+    fn page(elapsed_ms: u64, last: LastProgress, events: Vec<DiagnosticEventV2>) -> CorrelatedPage {
+        let id = CorrelationId::new(7).unwrap_or_else(|| unreachable!());
+        CorrelatedPage {
+            id,
+            source_epoch: 1,
+            elapsed_ms,
+            session: Some(id.alias(&SessionId::from_str("chat"), None)),
+            last,
+            cursor: events.last().map_or(0, |event| event.sequence),
+            gap: false,
+            remaining_secs: 20,
+            events,
+        }
+    }
+
+    fn reply(page: CorrelatedPage) -> DiagnosticResult {
+        DiagnosticResult::Correlated {
+            page: Box::new(page),
+        }
+    }
+
+    fn shown(ui: Observed<Stage>, stream: Observed<Stage>) -> LastProgress {
+        LastProgress {
+            ui,
+            stream,
+            server: Observed::Unknown,
+        }
+    }
+
+    fn worked(server: Observed<Stage>) -> LastProgress {
+        LastProgress {
+            ui: Observed::Unknown,
+            stream: Observed::Unknown,
+            server,
+        }
+    }
+
+    /// Both clocks run like the viewer's, and each answer took 100 ms.
+    fn views(
+        at_ms: u64,
+        phone: LastProgress,
+        server: LastProgress,
+        events: Vec<DiagnosticEventV2>,
+    ) -> Result<(SourceView, SourceView), &'static str> {
+        let mut first = SourceView::new(Android, id(7)?);
+        first.apply(at_ms, at_ms + 100, reply(page(at_ms, phone, Vec::new())));
+        let mut second = SourceView::new(Server, id(7)?);
+        second.apply(at_ms, at_ms + 100, reply(page(at_ms, server, events)));
+        Ok((first, second))
+    }
+
+    #[test]
+    fn each_source_keeps_its_order_and_an_overlap_is_not_certain() -> Result<(), &'static str> {
+        let mut phone = SourceView::new(Android, id(7)?);
+        let quiet = shown(Observed::Unknown, Observed::Unknown);
+        let mut late = event(3, 5_000, Stage::FrameRendered);
+        late.uncertainty_ms = None;
+        phone.apply(
+            10_000,
+            10_100,
+            reply(page(
+                5_000,
+                quiet,
+                vec![
+                    event(1, 1_000, Stage::AnswerProgress),
+                    event(2, 1_000, Stage::ReducerApplied),
+                    late,
+                ],
+            )),
+        );
+        let mut server = SourceView::new(Server, id(7)?);
+        server.apply(
+            10_000,
+            10_100,
+            reply(page(
+                50_000,
+                worked(Observed::Unknown),
+                vec![
+                    event(1, 40_000, Stage::TurnStarted),
+                    event(2, 46_050, Stage::AnswerProgress),
+                    event(3, 49_000, Stage::AnswerProgress),
+                ],
+            )),
+        );
+        for merged in [
+            merge_sources(&phone, &server),
+            merge_sources(&server, &phone),
+        ] {
+            let of = |kind| {
+                merged
+                    .events
+                    .iter()
+                    .filter(|event| event.source == kind)
+                    .map(|event| (event.stage, event.earliest_ms, event.certain))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                of(Android),
+                [
+                    (Stage::AnswerProgress, Some(6_000), false),
+                    (Stage::ReducerApplied, Some(6_000), false),
+                    // Nothing is known about its start, so only a later event
+                    // of the server could be placed.
+                    (Stage::FrameRendered, None, false),
+                ]
+            );
+            assert_eq!(
+                of(Server),
+                [
+                    (Stage::TurnStarted, Some(0), false),
+                    (Stage::AnswerProgress, Some(6_050), false),
+                    (Stage::AnswerProgress, Some(9_000), false),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn events_apart_by_more_than_both_ranges_are_certain() -> Result<(), &'static str> {
+        let (mut phone, server) = views(
+            20_000,
+            shown(Observed::Unknown, Observed::Unknown),
+            worked(Observed::Unknown),
+            vec![event(1, 1_000, Stage::TurnStarted)],
+        )?;
+        phone.apply(
+            21_000,
+            21_100,
+            reply(page(
+                21_000,
+                shown(Observed::Unknown, Observed::Unknown),
+                vec![event(1, 1_050, Stage::Attached), event(2, 9_000, Stage::Detached)],
+            )),
+        );
+        let merged = merge_sources(&phone, &server).events;
+        assert_eq!(
+            merged
+                .iter()
+                .map(|event| (event.source, event.certain))
+                .collect::<Vec<_>>(),
+            [(Server, false), (Android, false), (Android, true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_which_stood_still_widens_the_range() -> Result<(), &'static str> {
+        let quiet = shown(Observed::Unknown, Observed::Unknown);
+        let mut phone = SourceView::new(Android, id(7)?);
+        phone.apply(1_000, 1_400, reply(page(500, quiet, Vec::new())));
+        phone.apply(3_000, 3_100, reply(page(2_500, quiet, Vec::new())));
+        assert_eq!(phone.clock.map(Clock::range), Some((500, 601)));
+        // Ten seconds passed here and only one there.
+        phone.apply(13_000, 13_100, reply(page(3_500, quiet, Vec::new())));
+        assert_eq!(phone.clock.map(Clock::range), Some((500, 9_601)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_recording_is_a_gap_and_busy_changes_nothing() -> Result<(), &'static str> {
+        let quiet = worked(known(Stage::Idle, 0));
+        let mut view = SourceView::new(Server, id(7)?);
+        assert_eq!(view.state(), SourceState::Waiting);
+        let first = page(1_000, quiet, vec![event(4, 900, Stage::Idle)]);
+        view.apply(1_000, 1_100, reply(first.clone()));
+        view.apply(1_200, 1_300, DiagnosticResult::Busy);
+        assert_eq!(
+            (view.state(), view.cursor(), view.gap()),
+            (SourceState::Reading, 4, false)
+        );
+        assert!(view.answer.is_some());
+
+        let mut restarted = page(50, quiet, Vec::new());
+        restarted.source_epoch = 2;
+        view.apply(2_000, 2_100, reply(restarted));
+        assert!(view.gap() && view.events.is_empty());
+        assert_eq!(view.clock.map(Clock::range), Some((1_950, 2_051)));
+
+        view.apply(
+            3_000,
+            3_100,
+            DiagnosticResult::Capture {
+                id: 7,
+                remaining_secs: 0,
+                state: CaptureState::Expired,
+            },
+        );
+        assert_eq!(view.state(), SourceState::Ended(CaptureState::Expired));
+        assert!(view.answer.is_some());
+        view.apply(4_000, 4_100, DiagnosticResult::Unavailable);
+        assert_eq!(view.state(), SourceState::Lost);
+
+        let mut full = SourceView::new(Server, id(7)?);
+        let many = (1..=MAX_COMPARED as u64 + 1)
+            .map(|sequence| event(sequence, 1, Stage::Idle))
+            .collect();
+        full.apply(1_000, 1_100, reply(page(1_000, quiet, many)));
+        assert!(full.gap() && full.events.len() == MAX_COMPARED);
+        Ok(())
+    }
+
+    #[test]
+    fn every_finding_follows_from_measured_facts() -> Result<(), &'static str> {
+        const LONG: u64 = 60_000;
+        let progress = |age| known(Stage::AnswerProgress, age);
+        let applied = |age| known(Stage::FrameRendered, age);
+        let find = |ui, stream, work, events| {
+            let (phone, server) = views(100_000, shown(ui, stream), worked(work), events)?;
+            let merged = merge_sources(&phone, &server);
+            assert_eq!(merged.same_chat, Some(true));
+            assert_eq!(merged.finding, merge_sources(&server, &phone).finding);
+            Ok::<_, &'static str>(merged.finding)
+        };
+        let none = Vec::new;
+        for (finding, expected) in [
+            (
+                find(
+                    known(Stage::UiStalled, 10),
+                    progress(10),
+                    progress(10),
+                    none(),
+                )?,
+                Finding::Phone,
+            ),
+            (
+                find(
+                    applied(LONG),
+                    known(Stage::Disconnected, 900),
+                    progress(LONG),
+                    none(),
+                )?,
+                Finding::Connection,
+            ),
+            // The server went on for a while and the phone got none of it.
+            (
+                find(
+                    applied(LONG),
+                    progress(LONG),
+                    progress(20),
+                    vec![event(1, 80_000, Stage::AnswerProgress)],
+                )?,
+                Finding::Connection,
+            ),
+            // The same, known only from the latest step.
+            (
+                find(
+                    applied(LONG),
+                    progress(LONG),
+                    known(Stage::TurnCompleted, 30_000),
+                    none(),
+                )?,
+                Finding::Connection,
+            ),
+            // A quiet server has just gone on. Its step may still be on the way.
+            (
+                find(
+                    applied(LONG),
+                    progress(LONG),
+                    progress(20),
+                    vec![event(1, 99_900, Stage::AnswerProgress)],
+                )?,
+                Finding::Unknown,
+            ),
+            // The phone may have received it before losing sight of the stream.
+            (
+                find(
+                    applied(LONG),
+                    Observed::Unknown,
+                    progress(20),
+                    vec![event(1, 80_000, Stage::AnswerProgress)],
+                )?,
+                Finding::Unknown,
+            ),
+            (
+                find(
+                    applied(LONG),
+                    progress(LONG),
+                    known(Stage::WaitingForApproval, 0),
+                    none(),
+                )?,
+                Finding::Waiting,
+            ),
+            (
+                find(applied(LONG), progress(LONG), progress(LONG), none())?,
+                Finding::Server,
+            ),
+            (
+                find(
+                    applied(LONG),
+                    progress(LONG),
+                    Observed::Stale {
+                        value: Stage::AnswerProgress,
+                        age_ms: LONG,
+                    },
+                    none(),
+                )?,
+                Finding::Server,
+            ),
+            (
+                find(applied(200), progress(300), progress(300), none())?,
+                Finding::Moving,
+            ),
+            (
+                find(
+                    Observed::Unknown,
+                    progress(300),
+                    progress(300),
+                    none(),
+                )?,
+                Finding::Unknown,
+            ),
+        ] {
+            assert_eq!(finding, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unproven_time_never_blames_the_connection() -> Result<(), &'static str> {
+        let mut unclear = event(1, 80_000, Stage::AnswerProgress);
+        unclear.uncertainty_ms = None;
+        let (phone, server) = views(
+            100_000,
+            shown(Observed::Unknown, known(Stage::AnswerProgress, 60_000)),
+            worked(known(Stage::AnswerProgress, 20)),
+            vec![unclear],
+        )?;
+        assert_eq!(merge_sources(&phone, &server).finding, Finding::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn another_chat_and_a_lost_source_are_told_apart() -> Result<(), &'static str> {
+        let stalled = known(Stage::UiStalled, 10);
+        let work = known(Stage::AnswerProgress, 20);
+        let (phone, mut server) = views(
+            1_000,
+            shown(stalled, Observed::Unknown),
+            worked(work),
+            Vec::new(),
+        )?;
+        let mut other = page(2_000, shown(stalled, Observed::Unknown), Vec::new());
+        other.session = Some(id(7)?.alias(&SessionId::from_str("other"), None));
+        let mut elsewhere = phone.clone();
+        elsewhere.apply(2_000, 2_100, reply(other));
+        let merged = merge_sources(&elsewhere, &server);
+        assert_eq!(merged.same_chat, Some(false));
+        assert_eq!(merged.finding, Finding::OtherChat);
+
+        // A source which fell silent does not describe the present.
+        let mut silent = phone.clone();
+        server.apply(
+            20_000,
+            20_100,
+            reply(page(20_000, worked(work), Vec::new())),
+        );
+        let merged = merge_sources(&silent, &server);
+        assert_eq!((merged.ui, merged.server), (Observed::Unknown, work));
+        assert_eq!(merged.finding, Finding::Unknown);
+
+        silent.lose();
+        let merged = merge_sources(&silent, &server);
+        assert_eq!(merged.same_chat, None);
+        assert_eq!((merged.ui, merged.server), (Observed::Unknown, work));
+        server.lose();
+        assert_eq!(merge_sources(&phone, &server).server, Observed::Unknown);
+
+        // Aliases of two captures cannot be compared.
+        let mut foreign = SourceView::new(Server, id(8)?);
+        foreign.apply(1_000, 1_100, reply(page(1_000, worked(work), Vec::new())));
+        assert_eq!(merge_sources(&phone, &foreign).same_chat, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_number_stands_for_the_same_turn() -> Result<(), &'static str> {
+        let chat = SessionId::from_str("chat");
+        let turn = |name: &str| Some(id(7).ok()?.alias(&chat, Some(&TurnId::from_str(name))));
+        let named = |sequence, elapsed_ms, alias| DiagnosticEventV2 {
+            alias,
+            ..event(sequence, elapsed_ms, Stage::AnswerProgress)
+        };
+        let quiet = shown(Observed::Unknown, Observed::Unknown);
+        let mut phone = SourceView::new(Android, id(7)?);
+        phone.apply(
+            9_000,
+            9_100,
+            reply(page(
+                9_000,
+                quiet,
+                vec![named(1, 2_000, turn("two")), named(2, 3_000, None)],
+            )),
+        );
+        let mut server = SourceView::new(Server, id(7)?);
+        server.apply(
+            9_000,
+            9_100,
+            reply(page(
+                9_000,
+                worked(Observed::Unknown),
+                vec![named(1, 1_000, turn("one")), named(2, 4_000, turn("two"))],
+            )),
+        );
+        let rounds: Vec<_> = merge_sources(&phone, &server)
+            .events
+            .iter()
+            .map(|event| event.round)
+            .collect();
+        assert_eq!(rounds, [Some(1), Some(2), None, Some(2)]);
+        Ok(())
     }
 }

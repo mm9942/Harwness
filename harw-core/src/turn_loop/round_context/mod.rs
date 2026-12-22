@@ -1,7 +1,7 @@
 //! Round request assembly, budgeting and compaction.
 
 use super::*;
-use harw_extension_api::InstructionsProvider;
+use harw_extension_api::{GrantSummary, GrantView, InstructionsProvider, RightRequest};
 use harw_instructions::WorkflowInstructionsProvider;
 
 /// Prüft die [`crate::auto_compact::AutoCompactPolicy`] der Session und
@@ -433,6 +433,14 @@ pub(super) async fn assemble_round_request(
                 tracing::debug!(reason = %error, "turn_loop.delegation_targets_unavailable");
             }
         }
+        // Befristete Rechte und offene Bitten, jede Runde neu aus der Laufzeit
+        // gelesen: die Verdichtung kann sie nicht verlieren.
+        if let Some(fragment) = delegation_rights_fragment(
+            &spawner.grant_view(session.id()),
+            session.parent_session_id().is_none(),
+        ) {
+            fragments.push(fragment);
+        }
     }
 
     if let Some(projection) = projection {
@@ -591,6 +599,196 @@ pub(super) async fn assemble_round_request(
         None => request,
     };
     Ok(Some((request, round_context)))
+}
+
+/// Höchstlänge (Zeichen) eines Namens im Block der befristeten Rechte.
+const RIGHT_NAME_MAX_CHARS: usize = 128;
+
+/// Baut den Block der befristeten Weitergaberechte und offenen Bitten, oder
+/// `None`, wenn es nichts zu zeigen gibt.
+///
+/// # Description
+/// Reine Anzeige, nie eine Berechtigung. Die Vertrauensklasse ist `Data`, weil
+/// ein erbetenes Ziel ein Name ist, den ein Modell geschrieben hat; jeder Name
+/// steht escapt in genau einer Zeile. Die Sektion ist die der
+/// Delegationsziele: eine eigene fiele unter jeder Kontextdecke weg.
+///
+/// # Arguments
+/// - `view` (`&GrantView`): was die Sitzung sehen darf.
+/// - `root` (`bool`): `true` für die Wurzel, die Rechte gibt; sonst der
+///   Orchestrator, der sie nur an seine Worker weitergeben kann.
+pub(super) fn delegation_rights_fragment(
+    view: &GrantView,
+    root: bool,
+) -> Option<harw_context::Fragment> {
+    let open: Vec<&RightRequest> = view
+        .requests
+        .iter()
+        .filter(|request| request.state == RightRequestState::Open)
+        .collect();
+    if view.rights.is_empty() && open.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if !view.rights.is_empty() {
+        lines.push(if root {
+            "Temporary rights you gave (display only):".to_owned()
+        } else {
+            "Temporary rights for workers you start (display only; you cannot call these tools \
+             yourself):"
+                .to_owned()
+        });
+        lines.extend(view.rights.iter().map(|right| right_line(right, root)));
+    }
+    if !open.is_empty() {
+        lines.push(if root {
+            "Open requests for a right:".to_owned()
+        } else {
+            "Your open requests for a right:".to_owned()
+        });
+        lines.extend(open.into_iter().map(|request| request_line(request, root)));
+    }
+    let body = lines.join("\n");
+    let label = harw_context::FragmentLabel::try_new("delegation.rights").ok()?;
+    let section =
+        harw_context::SectionName::try_new(harw_context::ceiling::DELEGATION_TARGETS_SECTION)
+            .ok()?;
+    Some(harw_context::Fragment {
+        label,
+        section,
+        trust: harw_context::TrustClass::Data,
+        stability: harw_context::Stability::Fresh,
+        origin: harw_context::FragmentOrigin {
+            provider: "turn_loop.delegation_rights".to_owned(),
+            namespace: "core".to_owned(),
+            produced_at: jiff::Timestamp::now(),
+        },
+        cost: harw_lens_types::CostEstimate(body.len() as u32),
+        digest: harw_types::ContentDigest::of(body.as_bytes()),
+        body,
+    })
+}
+
+/// Eine Zeile je Recht. Ohne Grenze steht dort „until the run ends“, nie 0.
+fn right_line(right: &GrantSummary, root: bool) -> String {
+    let mut parts = Vec::new();
+    if !right.tools.is_empty() {
+        parts.push(format!("tools: {}", shown_names(&right.tools)));
+    }
+    if !right.permissions.is_empty() {
+        parts.push(format!(
+            "permissions: {}",
+            shown_permissions(&right.permissions)
+        ));
+    }
+    if !right.hosts.is_empty() {
+        parts.push(format!("hosts: {}", shown_names(&right.hosts)));
+    }
+    if !right.targets.is_empty() {
+        parts.push(format!(
+            "newly allowed workers: {}",
+            shown_names(&right.targets)
+        ));
+    }
+    parts.push(if right.workers.is_empty() {
+        "for: every worker that may be started".to_owned()
+    } else {
+        format!("for: {}", shown_names(&right.workers))
+    });
+    parts.push(right.uses_left.map_or_else(
+        || "starts left: any number until the run ends".to_owned(),
+        |uses| format!("starts left: {uses}"),
+    ));
+    // Volle Minuten, aufgerundet: der Block ändert sich selten und zeigt für
+    // ein geltendes Recht nie 0.
+    parts.push(right.seconds_left.map_or_else(
+        || "time left: until the run ends".to_owned(),
+        |seconds| format!("time left: {} min", seconds.div_ceil(60).max(1)),
+    ));
+    let holder = if root || right.in_transit {
+        format!(
+            " of {} ({})",
+            shown_name(&right.receiver_role),
+            shown_name(right.receiver.as_str())
+        )
+    } else {
+        String::new()
+    };
+    let transit = if right.in_transit {
+        " [passes through you; not usable for your own workers]"
+    } else {
+        ""
+    };
+    format!(
+        "- right {}{holder}{transit}: {}",
+        shown_name(&right.id),
+        parts.join("; ")
+    )
+}
+
+/// Eine Zeile je offener Bitte; die Wurzel sieht zusätzlich, von wem sie kommt.
+fn request_line(request: &RightRequest, root: bool) -> String {
+    let mut parts = vec![format!("worker: {}", shown_name(&request.missing.target))];
+    if request.missing.target_not_granted {
+        parts.push("this worker is not granted".to_owned());
+    }
+    if !request.missing.tools.is_empty() {
+        parts.push(format!(
+            "missing tools: {}",
+            shown_names(&request.missing.tools)
+        ));
+    }
+    if !request.missing.permissions.is_empty() {
+        parts.push(format!(
+            "missing permissions: {}",
+            shown_permissions(&request.missing.permissions)
+        ));
+    }
+    parts.push(format!(
+        "asked for: {}",
+        if request.asked { "yes" } else { "no" }
+    ));
+    let sender = if root {
+        format!(
+            " from {} ({})",
+            shown_name(&request.role),
+            shown_name(request.session.as_str())
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "- request {}{sender}: {}",
+        shown_name(&request.id),
+        parts.join("; ")
+    )
+}
+
+/// `name`, einzeilig escapt und gekürzt.
+fn shown_name(name: &str) -> String {
+    harw_untrusted_text::escape_line(name, RIGHT_NAME_MAX_CHARS)
+}
+
+fn shown_names(names: &BTreeSet<String>) -> String {
+    names
+        .iter()
+        .map(|name| shown_name(name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Die Rechte in ihrer Schreibweise aus Konfiguration und `missing_rights`.
+fn shown_permissions(permissions: &BTreeSet<harw_authority::Permission>) -> String {
+    permissions
+        .iter()
+        .map(|permission| {
+            serde_json::to_value(permission)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{permission:?}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Bereitet die getriggerten Skill-Auszüge einer Runde vor (PL-95 S3).

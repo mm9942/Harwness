@@ -11,7 +11,8 @@
 //!   Auflösung bleibt unterhalb eines Wurzel-Deskriptors.
 //! - Einzelne Einträge relativ zu einem Verzeichnis-Deskriptor, ohne je
 //!   einem Symlink zu folgen: [`open_dir_at`], [`mkdir_at`], [`unlink_at`],
-//!   [`rename_at`], [`entry_type_at`], [`same_file_at`] und [`read_dir_names`].
+//!   [`rename_at`], [`entry_type_at`], [`same_file_at`] und [`read_dir_names`]
+//!   sowie, nur unter Linux, `rename_noreplace_at` zwischen zwei Verzeichnissen.
 //!   Sie nehmen nur **einen** Namen (kein `/`, nicht `.`/`..`), damit kein
 //!   Zwischenglied aufgelöst wird; [`ensure_owned_directory`] prüft einen geöffneten
 //!   Verzeichnis-Deskriptor (Typ, Eigentümer, keine Schreibrechte für Gruppe
@@ -528,7 +529,7 @@ pub(crate) fn invalid_input(message: &'static str) -> io::Error {
 /// Abgelehnt (`InvalidInput`): leer, `.`, `..` und alles mit `/`. Ein `/`
 /// hieße, dass `*at(2)` ein Zwischenglied auflöst — und dabei einem Symlink
 /// folgen könnte.
-fn validate_entry_name(name: &Path) -> io::Result<&OsStr> {
+pub(crate) fn validate_entry_name(name: &Path) -> io::Result<&OsStr> {
     let bytes = name.as_os_str().as_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
         return Err(invalid_input(
@@ -705,6 +706,35 @@ pub fn rename_at(dir: BorrowedFd<'_>, from: &Path, to: &Path) -> io::Result<()> 
     let from = validate_entry_name(from)?;
     let to = validate_entry_name(to)?;
     retry_on_intr(|| rustix::fs::renameat(dir, from, dir, to))?;
+    Ok(())
+}
+
+/// Moves the entry `from` of `from_dir` to the free name `to` of `to_dir`
+/// (`renameat2(2)` with `RENAME_NOREPLACE`).
+///
+/// An existing `to` of any kind, also a dangling symlink, stays untouched. A
+/// symlink at `from` is moved itself. There is no fallback for a file system
+/// without this flag, because a check followed by a rename could overwrite.
+///
+/// # Errors
+/// `InvalidInput` for a name that is not exactly one path component; `EEXIST`
+/// if `to` exists; `EXDEV` between file systems; `EINVAL` without support for
+/// the flag or for a folder moved into itself; otherwise the `errno` of
+/// `renameat2(2)`.
+#[cfg(target_os = "linux")]
+pub fn rename_noreplace_at(
+    from_dir: BorrowedFd<'_>,
+    from: &Path,
+    to_dir: BorrowedFd<'_>,
+    to: &Path,
+) -> io::Result<()> {
+    use rustix::fs::RenameFlags;
+
+    let from = validate_entry_name(from)?;
+    let to = validate_entry_name(to)?;
+    retry_on_intr(|| {
+        rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE)
+    })?;
     Ok(())
 }
 
@@ -1548,5 +1578,41 @@ mod tests {
             return Err(TestError::Unexpected("Err erwartet".into()));
         };
         expect_errno(&err, &[Errno::NOTDIR])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_noreplace_moves_between_folders_and_never_overwrites() -> TestResult {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        let top = File::from(open_dir_nofollow(root)?);
+        let dir = File::from(open_dir_nofollow(&root.join("dir"))?);
+        let rename = |from: &str, to: &str| {
+            rename_noreplace_at(top.as_fd(), Path::new(from), dir.as_fd(), Path::new(to))
+        };
+        symlink("fehlt", root.join("dir/dangling"))?;
+        for taken in ["inner.txt", "dangling"] {
+            let Err(err) = rename("top.txt", taken) else {
+                return Err(TestError::Unexpected("Err erwartet".into()));
+            };
+            expect_errno(&err, &[Errno::EXIST])?;
+        }
+        assert_eq!(std::fs::read(root.join("dir/inner.txt"))?, b"inner");
+        assert!(root.join("dir/dangling").is_symlink());
+        assert_eq!(std::fs::read(root.join("top.txt"))?, b"top");
+
+        rename("top.txt", "moved.txt")?;
+        assert_eq!(std::fs::read(root.join("dir/moved.txt"))?, b"top");
+        assert!(!root.join("top.txt").exists());
+        // The link itself moves, never its target.
+        rename("link_dir", "link")?;
+        assert!(root.join("dir/link").is_symlink());
+        for (from, to) in [("dir/inner.txt", "x"), ("dangling", "../x"), ("..", "x")] {
+            let Err(err) = rename(from, to) else {
+                return Err(TestError::Unexpected("Err erwartet".into()));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        Ok(())
     }
 }

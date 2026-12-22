@@ -969,6 +969,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -994,6 +995,7 @@ dependencies = [
  "chacha20 0.10.2",
  "cipher 0.5.2",
  "poly1305 0.9.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -2784,7 +2786,9 @@ version = "0.11.0"
 dependencies = [
  "blake3",
  "clap",
+ "harw-fsutil",
  "harw-protocol",
+ "harw-sealed-files",
  "harw-untrusted-text",
  "hex",
  "nix 0.31.3",
@@ -4015,6 +4019,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-sealed-files"
+version = "0.11.0"
+dependencies = [
+ "aws-lc-rs",
+ "blake3",
+ "chacha20poly1305 0.11.0",
+ "getrandom 0.4.3",
+ "harw-fsutil",
+ "harw-protocol",
+ "harw-session-remote",
+ "harw-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "harw-secrets"
 version = "0.11.0"
 dependencies = [
@@ -4101,6 +4125,8 @@ version = "0.11.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "chacha20poly1305 0.11.0",
+ "crypt_guard",
  "futures-util",
  "getrandom 0.4.3",
  "harw-fsutil",

@@ -983,7 +983,7 @@ impl Dialer {
                                     deadline.saturating_duration_since(tokio::time::Instant::now());
                                 dialer
                                     .acquire_optional(
-                                        key, route, channel, &profile, &local, options, budget,
+                                        key, route, channel, 0, &profile, &local, options, budget,
                                         &cancel,
                                     )
                                     .await
@@ -1044,6 +1044,7 @@ impl Dialer {
                 key,
                 route,
                 channel,
+                0,
                 profile,
                 local,
                 options,
@@ -1073,10 +1074,33 @@ impl Dialer {
         scope: u64,
         cancellation: &ConnectCancellation,
     ) -> Result<Arc<RemoteConnection>, super::cloud_files::CloudBrowseError> {
+        self.connect_file_lane(anchor, target, local, options, scope, 0, cancellation)
+            .await
+    }
+
+    /// Acquire one of the Files lanes of a visit, each on its own circuits.
+    ///
+    /// Every lane needs its own visit number as `scope`, because the scope is
+    /// part of the channel key: two lanes with one scope would share a
+    /// connection. The owner of the visit retires every scope and ends the
+    /// whole visit on `IdentityChanged`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn connect_file_lane(
+        &self,
+        anchor: &ValidatedProfile,
+        target: &ValidatedProfile,
+        local: &LocalNode,
+        options: ConnectOptions,
+        scope: u64,
+        lane: u8,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Arc<RemoteConnection>, super::cloud_files::CloudBrowseError> {
         use super::cloud_files::CloudBrowseError as Error;
         #[cfg(feature = "onion")]
         {
             let result = async {
+                // An unknown lane dials nothing on any route.
+                harw_onion::IsolationScope::files_lane(lane).map_err(ConnectFailure::from_onion)?;
                 #[cfg(all(unix, feature = "android-vpn"))]
                 if let Some(managed) = self.managed_for(target, local) {
                     return self
@@ -1104,6 +1128,7 @@ impl Dialer {
                     key,
                     route,
                     ClientChannel::Files,
+                    lane,
                     target,
                     local,
                     options,
@@ -1124,7 +1149,7 @@ impl Dialer {
         }
         #[cfg(not(feature = "onion"))]
         {
-            let _ = (anchor, target, local, options, scope, cancellation);
+            let _ = (anchor, target, local, options, scope, lane, cancellation);
             Err(Error::OnionRequired)
         }
     }
@@ -1151,6 +1176,8 @@ impl Dialer {
         let _ = (target, local, scope, options);
     }
 
+    /// `files_lane` selects the circuits of a Files channel, also when the
+    /// connection is renewed. Every other channel ignores it.
     #[cfg(feature = "onion")]
     #[allow(clippy::too_many_arguments)]
     async fn acquire_optional(
@@ -1158,6 +1185,7 @@ impl Dialer {
         key: ChannelKey,
         route: OptionalOnionRoute,
         channel: ClientChannel,
+        files_lane: u8,
         profile: &ValidatedProfile,
         local: &LocalNode,
         options: ConnectOptions,
@@ -1180,7 +1208,9 @@ impl Dialer {
                 let options = options.clone();
                 async move {
                     dialer
-                        .dial_optional(route, channel, &profile, &local, options, &attempt)
+                        .dial_optional(
+                            route, channel, files_lane, &profile, &local, options, &attempt,
+                        )
                         .await
                 }
             },
@@ -1198,10 +1228,12 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    #[allow(clippy::too_many_arguments)]
     async fn dial_optional(
         &self,
         route: OptionalOnionRoute,
         channel: ClientChannel,
+        files_lane: u8,
         profile: &ValidatedProfile,
         local: &LocalNode,
         mut options: ConnectOptions,
@@ -1213,7 +1245,7 @@ impl Dialer {
             if let Some(client) = route.protected.as_ref() {
                 return match channel {
                     ClientChannel::Files => client
-                        .dial_hub_files(locator, ONION_DIAL_TIMEOUT)
+                        .dial_hub_files_lane(locator, files_lane, ONION_DIAL_TIMEOUT)
                         .await
                         .map(IsolatedOnionChannel::Files),
                     ClientChannel::Dod => client
@@ -1236,8 +1268,9 @@ impl Dialer {
                 ClientChannel::Files => self
                     .tor_client()
                     .map_err(|_| onion_unavailable())?
-                    .dial_files_retaining_client(
+                    .dial_files_lane_retaining_client(
                         locator,
+                        files_lane,
                         ONION_BOOTSTRAP_TIMEOUT,
                         ONION_DIAL_TIMEOUT,
                     )
@@ -1666,6 +1699,117 @@ mod tests {
                 .is_err(),
             "a visit left a queued direct connection"
         );
+        Ok(())
+    }
+
+    /// A pinned Files target. `Dialer::default()` has no Tor storage, so every
+    /// lane to it ends as `Offline` after its retry pause.
+    fn files_target()
+    -> Result<(ValidatedProfile, LocalNode, ConnectOptions), Box<dyn std::error::Error>> {
+        let (owner, _) = restore_identity(&[1; 32], "Owner".into())?;
+        let (_, device) = restore_identity(&[3; 32], "Phone".into())?;
+        let profile = ValidatedProfile::new(ServerProfile {
+            version: 1,
+            label: "Owner".into(),
+            endpoint: "127.0.0.1:9".into(),
+            server_node_id: owner.node_id,
+            server_public_key_hex: owner.public_key_hex,
+            onion: Some(
+                "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
+            ),
+            admin_url: None,
+            owner_status_hub: None,
+        })?;
+        let mut options = ConnectOptions::new("Harw Cloud Files");
+        options.requested_caps = Some(ClientCaps::NONE);
+        options.features = vec![features::CLOUD_FILES_V1.to_owned()];
+        Ok((profile, device, options))
+    }
+
+    #[tokio::test]
+    async fn retiring_one_files_lane_leaves_the_other_and_the_visit_can_end_both()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (target, device, options) = files_target()?;
+        let dialer = Dialer::default();
+        let cancel = ConnectCancellation::new();
+        let lane = |scope: u64, lane: u8| {
+            dialer.connect_file_lane(
+                &target,
+                &target,
+                &device,
+                options.clone(),
+                scope,
+                lane,
+                &cancel,
+            )
+        };
+
+        let (first, second, ()) = tokio::join!(lane(1, 0), lane(2, 1), async {
+            dialer.retire_file_source(&target, &device, 1, &options);
+        });
+        assert!(matches!(first, Err(CloudBrowseError::Cancelled)));
+        assert!(matches!(second, Err(CloudBrowseError::Offline)));
+
+        let (first, second, ()) = tokio::join!(lane(1, 0), lane(2, 1), async {
+            dialer.retire_file_source(&target, &device, 1, &options);
+            dialer.retire_file_source(&target, &device, 2, &options);
+        });
+        assert!(matches!(first, Err(CloudBrowseError::Cancelled)));
+        assert!(matches!(second, Err(CloudBrowseError::Cancelled)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_network_change_ends_every_dialing_files_lane()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (target, device, options) = files_target()?;
+        let dialer = Dialer::default();
+        let cancel = ConnectCancellation::new();
+        let lane = |scope: u64, lane: u8| {
+            dialer.connect_file_lane(
+                &target,
+                &target,
+                &device,
+                options.clone(),
+                scope,
+                lane,
+                &cancel,
+            )
+        };
+
+        let (first, second, ()) = tokio::join!(lane(1, 0), lane(2, 1), async {
+            dialer.retire_network_channels();
+        });
+        assert!(matches!(first, Err(CloudBrowseError::Cancelled)));
+        assert!(matches!(second, Err(CloudBrowseError::Cancelled)));
+        // The new network admits the same visit number again.
+        assert!(matches!(lane(1, 0).await, Err(CloudBrowseError::Offline)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_files_lane_reports_a_changed_pin_and_refuses_an_unknown_number()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (target, device, options) = files_target()?;
+        let mut changed = target.clone();
+        changed.profile.server_public_key_hex = "00".into();
+        let dialer = Dialer::default();
+        let cancel = ConnectCancellation::new();
+
+        let (intact, mismatch) = tokio::join!(
+            dialer.connect_file_lane(&target, &target, &device, options.clone(), 1, 0, &cancel),
+            dialer.connect_file_lane(&target, &changed, &device, options.clone(), 2, 1, &cancel),
+        );
+        assert!(matches!(intact, Err(CloudBrowseError::Offline)));
+        assert!(matches!(mismatch, Err(CloudBrowseError::IdentityChanged)));
+
+        let unknown = harw_onion::IsolationScope::FILES_LANES;
+        assert!(matches!(
+            dialer
+                .connect_file_lane(&target, &target, &device, options, 3, unknown, &cancel)
+                .await,
+            Err(CloudBrowseError::Offline)
+        ));
         Ok(())
     }
 }

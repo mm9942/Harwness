@@ -22,9 +22,10 @@ use harw_fsutil::{
 };
 use harw_protocol::dod::incident::{
     CandidateEntry, ContainmentReadback, EvidenceRef, FactRevisions, FindingOccurrence,
-    IncidentGrouping, IncidentHypothesis, IncidentPhase, IncidentReceipt, IncidentRecord,
-    MAX_ABSORBED, MAX_INCIDENT_CANDIDATES, MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES,
-    MAX_INCIDENT_RECEIPTS, SecurityActionCandidate, confirms, containment_state,
+    IncidentAssessment, IncidentGrouping, IncidentHypothesis, IncidentPhase, IncidentReceipt,
+    IncidentRecord, MAX_ABSORBED, MAX_INCIDENT_ASSESSMENTS, MAX_INCIDENT_CANDIDATES,
+    MAX_INCIDENT_EVIDENCE, MAX_INCIDENT_OCCURRENCES, MAX_INCIDENT_RECEIPTS,
+    SecurityActionCandidate, confirms, containment_state,
 };
 use harw_types::{ContentDigest, NodeId, dod_audit::DefenseAction};
 use serde::{Deserialize, Serialize};
@@ -148,9 +149,7 @@ impl IncidentOwner {
         };
         ensure_private_regular(&file)?;
         let mut bytes = Vec::new();
-        (&file)
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        (&file).take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES
             || file.metadata()?.nlink() != 1
             || !same_file_at(self.directory.as_fd(), path, &file)?
@@ -286,6 +285,14 @@ pub fn read_incident(
         .map(|record| OwnedIncident { owner, record }))
 }
 
+/// Reads all records without a lock.
+///
+/// # Errors
+/// `Storage` when the store exists but is not safely readable.
+pub fn read_incidents(owner: &IncidentOwner) -> Result<Vec<IncidentRecord>> {
+    Ok(owner.load()?.incidents)
+}
+
 /// Adds one verified observation to its incident and joins records which a
 /// group connects. Host only: no field of `facts` may come from an assistant.
 ///
@@ -350,6 +357,7 @@ pub fn record_incident(owner: &IncidentOwner, facts: IncidentFacts) -> Result<Ow
             counterevidence: Vec::new(),
             hypotheses: Vec::new(),
             candidates: Vec::new(),
+            assessments: Vec::new(),
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
@@ -436,6 +444,42 @@ pub fn append_candidate(
     Ok(id)
 }
 
+/// Adds one assessment of the exact current facts. It moves no fact counter,
+/// so open proposals stay current, and it proves nothing.
+///
+/// # Errors
+/// `Conflict` when the record moved on, `Stale` for other facts or an unknown
+/// occurrence, and `Refused` for an invalid assessment.
+pub fn append_assessment(
+    record: &mut OwnedIncident<'_>,
+    expected_revision: u64,
+    assessment: IncidentAssessment,
+) -> Result<()> {
+    let owner = record.owner;
+    let _lock = owner.lock()?;
+    let mut document = owner.load()?;
+    let stored = document.held(&record.record, expected_revision)?;
+    let at = clock();
+    if !assessment.valid() || at < assessment.created_unix {
+        return Err(IncidentError::Refused);
+    }
+    if assessment.bound != stored.facts
+        || stored
+            .occurrence(&assessment.position, assessment.record_digest)
+            .is_none()
+    {
+        return Err(IncidentError::Stale);
+    }
+    stored.revision = next(stored.revision)?;
+    stored.updated_unix = stored.updated_unix.max(at);
+    stored.assessments.push(assessment);
+    trim_assessments(stored);
+    let written = stored.clone();
+    owner.save(&document)?;
+    record.record = written;
+    Ok(())
+}
+
 /// Notes once that a proposal reached the owner, after checking it against the
 /// current facts and time again. This approves nothing.
 ///
@@ -512,7 +556,9 @@ impl IncidentFacts {
         // The id already names this epoch and group or this exact occurrence.
         if record.id == id
             || record.absorbed.contains(&id)
-            || record.occurrence(&row.position, row.record_digest).is_some()
+            || record
+                .occurrence(&row.position, row.record_digest)
+                .is_some()
         {
             return true;
         }
@@ -556,7 +602,10 @@ fn join(record: &mut IncidentRecord, other: IncidentRecord) -> Result<()> {
         record.grouping = other.grouping;
     }
     for row in other.occurrences {
-        if record.occurrence(&row.position, row.record_digest).is_none() {
+        if record
+            .occurrence(&row.position, row.record_digest)
+            .is_none()
+        {
             record.occurrences.push(row);
         }
     }
@@ -566,8 +615,20 @@ fn join(record: &mut IncidentRecord, other: IncidentRecord) -> Result<()> {
         add_receipt(&mut record.receipts, receipt);
     }
     record.candidates.extend(other.candidates);
+    record.assessments.extend(other.assessments);
+    trim_assessments(record);
     record.recovery = record.recovery.or(other.recovery);
     Ok(())
+}
+
+/// Keeps the newest assessments, oldest first.
+fn trim_assessments(record: &mut IncidentRecord) {
+    record.assessments.sort_by_key(|entry| entry.created_unix);
+    let extra = record
+        .assessments
+        .len()
+        .saturating_sub(MAX_INCIDENT_ASSESSMENTS);
+    record.assessments.drain(..extra);
 }
 
 /// Applies one observation without moving any counter.

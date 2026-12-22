@@ -565,6 +565,12 @@ fn task_tokens_to_bytes(
 /// Leerlaufen der Schleife in `enforce_child_budget`).
 const QUESTION_BUDGET_RECHECK: Duration = Duration::from_millis(10);
 
+/// Zeit, die ein Turn nach dem Ende des Zeitbudgets noch bekommt, um regulär
+/// zu enden, wenn er nur auf ein erbetenes Recht gewartet hat und seine Bitte
+/// verworfen wurde. Muss länger sein als der Abstand von 2 s, in dem der
+/// Turn-Loop beim Warten nachsieht.
+const RIGHT_WAIT_GRACE: Duration = Duration::from_secs(5);
+
 /// Runde 9, E3: Deckel der letzten Antwort in der Übergabe eines regulär
 /// beendeten Kindes (Fortsetzungs-Buch).
 const COMPLETED_HANDOFF_ANSWER_MAX_BYTES: usize = 8 * 1024;
@@ -6402,7 +6408,8 @@ impl ManagedAgentSpawner {
     /// Die rohe letzte Antwort liegt in beiden Fällen im Ergebnisarchiv
     /// (`agent.result`); die Tokens der Verdichtung zählen zu
     /// [`ChildRunResult::usage`]. Das Zeitbudget liefert weiterhin einen
-    /// Fehler.
+    /// Fehler; nur ein Lauf, der allein noch auf ein erbetenes Recht wartet,
+    /// endet dann regulär und ohne dieses Recht.
     ///
     /// Runde 5, Teil M: bei **jedem** nicht regulären Ende (Zeitbudget,
     /// Werkzeug-Budget, Lease, Abbruch, Turn-/Provider-Fehler) legt der
@@ -7146,6 +7153,28 @@ impl ManagedAgentSpawner {
         })
     }
 
+    /// Ob der Lauf von `child` auf ein erbetenes, noch offenes Recht wartet
+    /// und keines seiner Kinder mehr läuft. Ein nur vermerkter Bedarf zählt
+    /// nicht.
+    ///
+    /// # Concurrency
+    /// Kurze Sperren nacheinander; der Aufrufer darf keine halten.
+    fn only_waits_for_right(&self, child: &SessionId) -> bool {
+        self.background.running_for(child).is_empty()
+            && !self
+                .list_children_for(child)
+                .iter()
+                .any(|record| record.status == ChildStatus::Running)
+            && self
+                .grants
+                .view(child, Instant::now())
+                .requests
+                .iter()
+                .any(|request| {
+                    request.asked && request.state == harw_extension_api::RightRequestState::Open
+                })
+    }
+
     /// Setzt `budget` für einen Lauf durch (Kern von
     /// [`Self::run_child_with_budget`], ohne Verbrauchsanrechnung).
     async fn enforce_child_budget(
@@ -7204,6 +7233,10 @@ impl ManagedAgentSpawner {
                 // ein fragendes Kind bleibt am Leben, bis die Frage
                 // beantwortet, abgebrochen oder abgelaufen ist. Das Ende eines
                 // befristeten Rechts verschiebt sie nicht.
+                //
+                // Wartet der Lauf nur noch auf ein erbetenes Recht, wird die
+                // Bitte verworfen und der Turn darf in `RIGHT_WAIT_GRACE`
+                // regulär enden; danach gilt er als Überschreitung.
                 let limit = Duration::from_millis(limit_ms);
                 let grant_end = self.grants.worker_end(child);
                 let timed = loop {
@@ -7215,18 +7248,36 @@ impl ManagedAgentSpawner {
                             end.saturating_duration_since(Instant::now())
                         }))
                         .max(QUESTION_BUDGET_RECHECK);
-                    match tokio::time::timeout(remaining, turn.as_mut()).await {
+                    let polled = tokio::time::timeout(remaining, turn.as_mut()).await;
+                    let elapsed = match polled {
                         Ok(outcome) => break Ok(outcome),
-                        Err(elapsed) => {
-                            if grant_end.is_none_or(|end| Instant::now() < end)
-                                && (self.comms.has_pending_question(child)
-                                    || self.comms.question_wait(child) > waited)
-                            {
-                                continue;
-                            }
-                            break Err(elapsed);
-                        }
+                        Err(elapsed) => elapsed,
+                    };
+                    if grant_end.is_some_and(|end| Instant::now() >= end) {
+                        break Err(elapsed);
                     }
+                    if self.comms.has_pending_question(child)
+                        || self.comms.question_wait(child) > waited
+                    {
+                        continue;
+                    }
+                    if !self.only_waits_for_right(child) {
+                        break Err(elapsed);
+                    }
+                    // Ohne offene Bitte endet der Turn beim nächsten Nachsehen
+                    // von selbst. Dieser Zweig verlässt die Schleife immer,
+                    // die Nachfrist gibt es also höchstens einmal.
+                    self.end_grants_of_run(child);
+                    tracing::info!(
+                        child = %child,
+                        limit = limit_ms,
+                        "child_budget.right_wait_ended",
+                    );
+                    let grace = grant_end.map_or(RIGHT_WAIT_GRACE, |end| {
+                        RIGHT_WAIT_GRACE.min(end.saturating_duration_since(Instant::now()))
+                    });
+                    let last = tokio::time::timeout(grace, turn.as_mut()).await;
+                    break last;
                 };
                 match timed {
                     Ok(outcome) => outcome,
@@ -9728,6 +9779,50 @@ impl ManagedAgentSpawner {
         Ok(result)
     }
 
+    /// Vermerkt, was dem freigegebenen, aber ungeeigneten `target` fehlt, wie
+    /// es die Admission bei einem abgelehnten Start tut.
+    ///
+    /// # Returns
+    /// Die Kennung des offenen Vermerks. `None`, wenn kein befristetes Recht
+    /// helfen könnte oder das Ziel nicht in `unsuitable` steht: sonst verriete
+    /// der Vermerk, was ein verborgenes Ziel braucht.
+    ///
+    /// # Concurrency
+    /// Kurze Sperren nacheinander; der Aufrufer darf weder den Manager-Lock
+    /// noch `active` halten.
+    fn record_unsuitable_target(
+        &self,
+        session: &SessionId,
+        call_id: &ToolCallId,
+        target: &str,
+    ) -> Option<String> {
+        self.grant_policy.as_ref()?;
+        if !self
+            .delegation_targets_for(session, false)
+            .ok()?
+            .unsuitable
+            .iter()
+            .any(|unsuitable| unsuitable.name == target)
+        {
+            return None;
+        }
+        let base = {
+            let manager = self.manager.lock().ok()?;
+            self.need_base(&manager, session)?
+        };
+        self.record_missing_requirements(&base, call_id, target);
+        self.grants
+            .view(session, Instant::now())
+            .requests
+            .into_iter()
+            .rfind(|request| {
+                request.state == harw_extension_api::RightRequestState::Open
+                    && request.call_id.as_ref() == Some(call_id)
+                    && request.missing.target == target
+            })
+            .map(|request| request.id)
+    }
+
     /// Die Namen aus [`Self::delegation_targets_for`] (ohne angefragten
     /// Plan-Modus) mit dem Grund als [`AgentSpawnError`] — für Tests, die
     /// einen fehlenden Spawn-Kontext nicht verschlucken dürfen.
@@ -11298,6 +11393,15 @@ impl AgentSpawner for ManagedAgentSpawner {
         call_id: Option<&ToolCallId>,
         missing: harw_extension_api::MissingRights,
     ) -> Option<String> {
+        // Nur ein Zielname: der Turn-Loop meldet so ein angebotenes Ziel, das
+        // die Zielliste als ungeeignet führt.
+        if let Some(call_id) = call_id
+            && !missing.target_not_granted
+            && missing.tools.is_empty()
+            && missing.permissions.is_empty()
+        {
+            return self.record_unsuitable_target(session, call_id, &missing.target);
+        }
         self.record_need(session, call_id, missing)
     }
 

@@ -57,6 +57,7 @@
     <string name="uia_watches_events">Eventos comunicados: %1$s</string>
     <string name="uia_watches_last_event">Último evento: %1$s</string>
     <string name="uia_watches_ends">Termina: %1$s</string>
+    <string name="uia_watches_endless">Sin final. Sigue activo hasta que lo finalices.</string>
     <string name="uia_watches_once">Avisar una vez y terminar</string>
     <string name="uia_watches_max_events">Termina tras este número de eventos: %1$s</string>
     <string name="uia_watches_pick_source">¿Qué se debe seguir?</string>

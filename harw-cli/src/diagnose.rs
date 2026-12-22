@@ -2,6 +2,7 @@
 
 mod client;
 pub(crate) use client::review::{AuthorizedEndpoint, OwnerRead, ReviewVisit};
+pub(crate) use client::session_coverage;
 mod console;
 pub(crate) mod server;
 

@@ -8,6 +8,7 @@ use std::{
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use harw_fsutil::{OpenMode, open_beneath};
@@ -163,6 +164,9 @@ const MAX_OWN_CHANGES: usize = 512;
 /// How often a recorded change asks for the shared policy lock afterwards. Each
 /// attempt waits by itself.
 const LOCK_ATTEMPTS: usize = 20;
+/// How often and how long an effect waits for a running change of this gateway.
+const CHANGE_ATTEMPTS: usize = 20;
+const CHANGE_PAUSE: Duration = Duration::from_millis(50);
 const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The policy changes of this gateway, so that adding a device does not end a
@@ -284,11 +288,7 @@ impl Step<'_> {
     /// `exact` says that its content differs by this change only.
     pub(in crate::session_serve_remote) fn finish(mut self, dir: &File, exact: bool) {
         self.open = false;
-        let mut chain = self
-            .own
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut chain = self.own.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((file, before)) = chain.writing.take() else {
             return;
         };
@@ -453,13 +453,46 @@ impl Policy {
         self.pins.own.standing(&self.directory, &self.enrolled)
     }
 
+    /// Run `effect` at most once under the live authority of the device.
+    ///
+    /// A change of this gateway itself is awaited shortly. Otherwise a wake
+    /// that is already claimed would be lost, although the consent holds. An
+    /// effect that has begun is never repeated. Blocks.
     pub(super) fn with_owner(
         &self,
         host: &SessionHost,
         effect: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        let _guard =
-            lock_current_remote(&self.path, &self.directory).map_err(|_| PortError::Revoked)?;
+        let mut begun = false;
+        for _ in 1..CHANGE_ATTEMPTS {
+            let result = self.try_owner(host, &mut || {
+                begun = true;
+                effect()
+            });
+            // The host reports a membership that is being written as revoked.
+            let changing = matches!(result, Err(PortError::Busy(_)))
+                || (result.is_err() && self.standing() == Standing::Writing);
+            if begun || !changing {
+                return result;
+            }
+            std::thread::sleep(CHANGE_PAUSE);
+        }
+        self.try_owner(host, effect)
+    }
+
+    fn try_owner(
+        &self,
+        host: &SessionHost,
+        effect: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        let Ok(_guard) = lock_current_remote(&self.path, &self.directory) else {
+            // A writer holds the lock. That alone revokes nothing.
+            return Err(if self.same_enrollment() {
+                PortError::Busy("the device policy is locked".into())
+            } else {
+                PortError::Revoked
+            });
+        };
         host.with_current_dod_wake_device(&self.member, &mut || {
             self.check(&self.member)?;
             effect()
@@ -477,9 +510,7 @@ mod own_change_tests {
 
     use harw_node_listener::DeviceRegistry;
     use harw_node_transport::{LivePinnedPeers, ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
-    use harw_session_host::{
-        HostConfig, approvals::MemoryApprovals, replay::MemoryTranscripts,
-    };
+    use harw_session_host::{HostConfig, approvals::MemoryApprovals, replay::MemoryTranscripts};
 
     use super::*;
     use crate::{
@@ -518,8 +549,7 @@ mod own_change_tests {
             let home = root.join("home");
             let remote = remote_state_dir(&home)?;
             private_dir(&remote)?;
-            let mut config =
-                RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, &root);
+            let mut config = RemoteServeConfig::new(remote.parent().ok_or("state")?, &home, &root);
             let pins = pin("endpoint", &PHONE) + &pin("tablet-node", &TABLET);
             fixture_key(&remote.join(PEERS_FILE), pins.as_bytes())?;
             config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
@@ -711,8 +741,14 @@ mod own_change_tests {
             f.policy.check(&f.policy.member),
             Err(PortError::Busy(_))
         ));
-        step.finish(&f.policy.directory, true);
-        assert!(f.holds());
+        // A wake waits for the end of the change and is then sent once.
+        let sent = std::thread::scope(|scope| {
+            let wake = scope.spawn(|| f.holds());
+            std::thread::sleep(CHANGE_PAUSE * 2);
+            step.finish(&f.policy.directory, true);
+            wake.join()
+        });
+        assert!(matches!(sent, Ok(true)));
 
         // Without its end the same change is a foreign one.
         let step = own.begin(&f.policy.directory, PolicyFile::Registry);
@@ -720,6 +756,34 @@ mod own_change_tests {
         f.replace(PolicyFile::Registry)?;
         drop(step);
         assert!(!f.holds());
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_waits_only_shortly_and_never_repeats_an_effect() -> Test {
+        let f = Fixture::new()?;
+        let mut calls = 0;
+        let mut send = || -> Result<(), PortError> {
+            calls += 1;
+            Err(PortError::Busy("relay".into()))
+        };
+        let result = f.policy.with_owner(&f.host, &mut send);
+        assert!(matches!(result, Err(PortError::Busy(_))));
+
+        // A change that does not end keeps the effect back.
+        let step = f
+            .gate
+            .own
+            .begin(&f.policy.directory, PolicyFile::Registry)
+            .ok_or("change")?;
+        f.replace(PolicyFile::Registry)?;
+        let result = f.policy.with_owner(&f.host, &mut send);
+        assert!(matches!(result, Err(PortError::Busy(_))));
+        drop(step);
+        // Without its end it is a foreign one.
+        let result = f.policy.with_owner(&f.host, &mut send);
+        assert!(matches!(result, Err(PortError::Revoked)));
+        assert_eq!(calls, 1);
         Ok(())
     }
 }

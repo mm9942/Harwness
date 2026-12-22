@@ -6,6 +6,7 @@ mod device;
 pub(crate) use device::device_choices_text;
 
 use harw_config::ResolvedConfig;
+use harw_protocol::uia::AssistantModelChoice;
 use harw_provider_http::ExactRequestAdmission;
 use harw_session_host::{
     HostError,
@@ -180,6 +181,38 @@ pub(crate) fn followed_selection(
         || policy.destinations.get(provider) != Some(&profile_destination(config, provider)?)
     {
         return Err("Für dieses Anbieterziel fehlt die Bestätigung der Profilbindung.".into());
+    }
+    Ok(selected)
+}
+
+/// Resolve another model for work or reflection. It must stand in the
+/// owner-approved menu, at the destination which was confirmed with it.
+/// Without a menu nothing is approved, and there is no fallback.
+pub(crate) fn approved_choice(
+    config: &ResolvedConfig,
+    policy: &PersonalUiaProfilePolicy,
+    route: &PersonalUiaModelRoute,
+) -> Result<ProfileModelSnapshot, String> {
+    let approved = policy
+        .device_choices
+        .iter()
+        .flat_map(|menu| &menu.approved)
+        .find(|choice| {
+            choice.provider == route.provider.as_str() && choice.model == route.model.as_str()
+        })
+        .ok_or("Dieses Modell steht nicht in der bestätigten Auswahl.")?;
+    let selected = device::resolve_choice(
+        config,
+        &AssistantModelChoice {
+            effort: None,
+            ..approved.clone()
+        },
+    )?;
+    let provider = selected.route.provider.as_str();
+    if policy.destinations.len() > MAX_PROFILE_DESTINATIONS
+        || policy.destinations.get(provider) != Some(&profile_destination(config, provider)?)
+    {
+        return Err("Das Anbieterziel wurde seit der Bestätigung geändert.".into());
     }
     Ok(selected)
 }
@@ -371,7 +404,7 @@ pub(crate) fn configure(
     Ok((report.text(), json))
 }
 
-fn model_route(provider: &str, model: &str) -> Result<PersonalUiaModelRoute, String> {
+pub(crate) fn model_route(provider: &str, model: &str) -> Result<PersonalUiaModelRoute, String> {
     let route = PersonalUiaModelRoute {
         provider: ProviderId::try_from_str(provider).map_err(|_| "Ungültige Provider-ID.")?,
         model: ModelId::try_from_str(model).map_err(|_| "Ungültige Modell-ID.")?,
@@ -546,7 +579,7 @@ mod tests {
     use harw_protocol::uia::{
         AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
     };
-    use harw_session_host::uia_catalog::PersonalUiaCatalog;
+    use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaDeviceChoices};
     use harw_types::{NodeId, SessionId, TenantId};
 
     #[test]
@@ -557,6 +590,67 @@ mod tests {
         assert!(model_route(" my-provider", "Model").is_err());
         assert!(model_route("my-provider", "Model\u{202e}").is_err());
         assert!(model_route("my-provider", &"m".repeat(257)).is_err());
+        Ok(())
+    }
+
+    fn write_endpoint(home: &Path, port: u16) -> TestResult {
+        let providers = home.join("providers");
+        std::fs::create_dir_all(&providers).map_err(ctx("providers"))?;
+        std::fs::write(
+            providers.join("menu-provider.toml"),
+            format!(
+                "name = \"menu-provider\"\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nauth_header = \"none\"\nenabled = true\n"
+            ),
+        )
+        .map_err(ctx("provider file"))
+    }
+
+    #[test]
+    fn a_second_model_needs_the_menu_and_its_confirmed_destination() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        write_endpoint(home.path(), 39_111)?;
+        let models = home.path().join("models");
+        std::fs::create_dir(&models).map_err(ctx("models"))?;
+        for model in ["menu-model", "other-model"] {
+            std::fs::write(
+                models.join(format!("{model}.toml")),
+                format!("id = {model:?}\nprovider = \"menu-provider\"\ncontext_window = 32768\n"),
+            )
+            .map_err(ctx("model file"))?;
+        }
+        let read = || {
+            harw_config::discover_config(&[home.path().to_path_buf()]).map_err(ctx("configuration"))
+        };
+        let config = read()?;
+        let mut policy = PersonalUiaProfilePolicy {
+            device_choices: Some(PersonalUiaDeviceChoices {
+                approved_revision: NonZeroU64::MIN,
+                approved: vec![AssistantModelChoice {
+                    provider: "menu-provider".into(),
+                    model: "menu-model".into(),
+                    effort: None,
+                }],
+                selected: 0,
+            }),
+            owner_device: DeviceId::try_from_str("phone").map_err(ctx("device"))?,
+            membership_revision: 1,
+            destinations: BTreeMap::from([(
+                "menu-provider".to_owned(),
+                profile_destination(&config, "menu-provider").map_err(ctx("destination"))?,
+            )]),
+        };
+        let listed = model_route("menu-provider", "menu-model").map_err(ctx("listed"))?;
+        let unlisted = model_route("menu-provider", "other-model").map_err(ctx("unlisted"))?;
+        let chosen = approved_choice(&config, &policy, &listed).map_err(ctx("approved"))?;
+        assert!(chosen.route == listed);
+        assert!(approved_choice(&config, &policy, &unlisted).is_err());
+
+        // The same provider ID now sends to another endpoint.
+        write_endpoint(home.path(), 39_112)?;
+        assert!(approved_choice(&read()?, &policy, &listed).is_err());
+
+        policy.device_choices = None;
+        assert!(approved_choice(&config, &policy, &listed).is_err());
         Ok(())
     }
 

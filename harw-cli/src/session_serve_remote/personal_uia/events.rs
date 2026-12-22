@@ -1,7 +1,9 @@
 //! Wake only the in-memory roster of this ingress. The consumers own separate
 //! durable cursors and recheck policy before each individual effect. For
 //! finished and blocked work the stored inbox entry itself is that receipt.
-//! Timers are hints: a delayed tick must never create a second occurrence.
+//! A watch keeps its position in the notebook, and the entry of an event is
+//! the receipt there too. Timers are hints: a delayed tick must never create
+//! a second occurrence.
 
 use std::{
     fs::File,
@@ -20,7 +22,7 @@ use tokio::{
 };
 
 use super::{MountedInstance, STORE, load_profile};
-use crate::personal_uia_provision::open_private;
+use crate::{personal_uia_provision::open_private, personal_uia_workbench::setup::Source};
 
 const INTERVAL: Duration = Duration::from_secs(20);
 
@@ -38,12 +40,14 @@ enum Consumer {
     Notebook,
     Outreach,
     Work,
+    Watches,
 }
 
 pub(in crate::session_serve_remote) struct EventDrivers {
     notebook: JoinHandle<()>,
     outreach: JoinHandle<()>,
     work: JoinHandle<()>,
+    watches: JoinHandle<()>,
 }
 
 impl EventMount {
@@ -82,6 +86,7 @@ impl EventMount {
             notebook: start(Consumer::Notebook),
             outreach: start(Consumer::Outreach),
             work: start(Consumer::Work),
+            watches: start(Consumer::Watches),
         }
     }
 
@@ -145,6 +150,15 @@ impl EventMount {
         consumer: Consumer,
     ) {
         let mut failed = false;
+        if matches!(consumer, Consumer::Watches) {
+            // Half a beat behind the others, so that the work notice usually
+            // comes first and the notebook is free.
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                () = tokio::time::sleep(INTERVAL / 2) => {},
+            }
+        }
         while !*shutdown.borrow() && !host.is_draining() && !listener.is_finished() {
             tokio::select! {
                 biased;
@@ -223,6 +237,21 @@ impl EventMount {
                 .await
                 .is_ok_and(|result| result.is_ok())
             }
+            Consumer::Watches => {
+                let mount = Arc::clone(self);
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || {
+                    Source::watch_tick(
+                        &mount.home,
+                        &host,
+                        &mount.remote,
+                        &mount.catalog,
+                        &instances,
+                    )
+                })
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
         }
     }
 }
@@ -233,6 +262,7 @@ impl Consumer {
             Self::Notebook => "notebook",
             Self::Outreach => "outreach",
             Self::Work => "work",
+            Self::Watches => "watches",
         }
     }
 }
@@ -240,8 +270,9 @@ impl Consumer {
 impl EventDrivers {
     pub(in crate::session_serve_remote) async fn join(self) {
         // Do not detach a started blocking write during listener shutdown.
-        let (notebook, outreach, work) = tokio::join!(self.notebook, self.outreach, self.work);
-        if notebook.is_err() || outreach.is_err() || work.is_err() {
+        let (notebook, outreach, work, watches) =
+            tokio::join!(self.notebook, self.outreach, self.work, self.watches);
+        if notebook.is_err() || outreach.is_err() || work.is_err() || watches.is_err() {
             tracing::warn!("Personal UIA event task stopped unexpectedly");
         }
     }

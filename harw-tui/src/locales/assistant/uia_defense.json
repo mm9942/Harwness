@@ -576,16 +576,16 @@
     "hi": "कारण खोजना"
   },
   "uia_defense.duty_chat_evidence": {
-    "en": "Discuss evidence in the chat",
-    "de": "Belege im Chat besprechen",
-    "es": "Comentar las pruebas en el chat",
-    "fr": "Discuter des preuves dans le chat",
-    "pt": "Discutir evidências no chat",
-    "ja": "チャットで証拠を扱う",
-    "zh-CN": "在聊天中讨论证据",
-    "ko": "채팅에서 증거 논의",
-    "vi": "Trao đổi bằng chứng trong trò chuyện",
-    "hi": "चैट में साक्ष्य पर चर्चा"
+    "en": "Discuss evidence in the chat (if the chosen model is also the chat model, it receives ids, times, sensor, service, container and port)",
+    "de": "Belege im Chat besprechen (ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port)",
+    "es": "Comentar las pruebas en el chat (si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto)",
+    "fr": "Discuter des preuves dans le chat (si le modèle choisi est aussi celui du chat, il reçoit identifiants, heures, capteur, service, conteneur et port)",
+    "pt": "Discutir evidências no chat (se o modelo escolhido também for o do chat, ele recebe identificadores, horários, sensor, serviço, contêiner e porta)",
+    "ja": "チャットで証拠を扱う（選択したモデルがチャットのモデルでもある場合、ID、時刻、センサー、サービス、コンテナ、ポートを受け取ります）",
+    "zh-CN": "在聊天中讨论证据（如果所选模型也是聊天模型，它会收到标识、时间、传感器、服务、容器和端口）",
+    "ko": "채팅에서 증거 논의(선택한 모델이 채팅 모델이기도 하면 ID, 시간, 센서, 서비스, 컨테이너, 포트를 받음)",
+    "vi": "Trao đổi bằng chứng trong trò chuyện (nếu mô hình đã chọn cũng là mô hình trò chuyện, nó nhận mã định danh, thời gian, cảm biến, dịch vụ, container và cổng)",
+    "hi": "चैट में साक्ष्य पर चर्चा (यदि चुना गया मॉडल चैट मॉडल भी है, तो उसे पहचान, समय, सेंसर, सेवा, कंटेनर और पोर्ट मिलते हैं)"
   },
   "uia_defense.duty_custody": {
     "en": "Keep the evidence record",

@@ -2,6 +2,7 @@
 //! No free-form output from a model is stored as a learned field.
 
 use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_memory::facts::Sensitivity;
 use harw_types::ContentDigest;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +56,17 @@ impl PreferenceField {
             Self::CommunicationStyle => "interaction",
             Self::Interests | Self::SelfDescription => "assistant",
             Self::WorkingStyle => "work",
+        }
+    }
+
+    /// Every learned value is one of the fixed harmless words below, without
+    /// any personal detail. A new field must choose its own classification.
+    pub const fn sensitivity(self) -> Sensitivity {
+        match self {
+            Self::CommunicationStyle
+            | Self::Interests
+            | Self::SelfDescription
+            | Self::WorkingStyle => Sensitivity::Normal,
         }
     }
 }
@@ -186,6 +198,13 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_learned_field_is_classified() {
+        for field in PreferenceField::ALL {
+            assert_eq!(field.sensitivity(), Sensitivity::Normal);
+        }
+    }
 
     #[test]
     fn current_request_then_explicit_then_specific_with_neutral_conflicts() {

@@ -6579,6 +6579,7 @@ struct RecordedRequest {
     tools: Vec<ToolSpec>,
     items: Vec<TurnItem>,
     messages: Vec<crate::history::ModelMessage>,
+    data_block: Option<String>,
 }
 
 impl RecordingModel {
@@ -6608,6 +6609,7 @@ impl ModelProvider for RecordingModel {
                 tools: request.tools.clone(),
                 items: request.history.items().to_vec(),
                 messages: request.history.to_model_messages(),
+                data_block: request.data_block.clone(),
             });
         let next = self
             .responses
@@ -11926,5 +11928,1112 @@ async fn compact_session_now_restores_the_history_when_saving_fails() -> TestRes
     assert_eq!(serde_json::to_string(session.history().items())?, before);
     assert!(store.events().is_empty(), "kein Event ohne Speichern");
     assert_eq!(store.observed(), None);
+    Ok(())
+}
+
+// ------------------------------------------------------------------
+// Befristete Rechte (`agent.grant`): Prüfung, Zustimmung, Ausgang
+// ------------------------------------------------------------------
+
+/// Der Fragetext, den der [`GrantSpawner`] zu einer gültigen Bitte schreibt.
+const GRANT_QUESTION: &str = "Allow coding-orchestrator to start 'executor'?";
+
+/// Was der [`GrantSpawner`] hält und mitschreibt.
+#[derive(Default)]
+struct GrantState {
+    view: harw_extension_api::GrantView,
+    targets: Vec<DelegationTargetInfo>,
+    /// Ablehnungsgrund der Prüfung; `None` heißt gültig.
+    invalid: Option<String>,
+    reviews: Vec<ToolCallId>,
+    answers: Vec<(ToolCallId, GrantAnswer)>,
+    recorded: Vec<harw_extension_api::MissingRights>,
+    started: Vec<String>,
+    /// Fehlertext, mit dem ein Start abgelehnt wird.
+    refuse_start: Option<String>,
+    /// Was bei einem Start als fehlend vermerkt wird.
+    lost_at_start: Option<harw_extension_api::MissingRights>,
+    /// `false`: die Laufzeit vermerkt nichts (wie die Vorgabe des Traits).
+    records: bool,
+    running: usize,
+    cancelled: usize,
+}
+
+/// Spawner mit gestellter Sicht auf befristete Rechte. Er aktiviert ein Recht
+/// nur nach einer vermerkten Zustimmung zu genau diesem Aufruf oder unter
+/// `full_mode`, wie die Laufzeit.
+struct GrantSpawner {
+    full_mode: bool,
+    state: Mutex<GrantState>,
+}
+
+impl GrantSpawner {
+    fn new() -> Arc<Self> {
+        Self::with_full_mode(false)
+    }
+
+    fn with_full_mode(full_mode: bool) -> Arc<Self> {
+        Arc::new(Self {
+            full_mode,
+            state: Mutex::new(GrantState {
+                targets: target_infos(&["explorer"]),
+                records: true,
+                ..GrantState::default()
+            }),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, GrantState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Legt eine Bitte von `session` um den Worker `executor` an.
+    fn seed_request(&self, session: &SessionId, asked: bool) {
+        self.state().view.requests = vec![right_request(session, asked)];
+    }
+
+    /// Entscheidet die gestellte Bitte; eine Zusage gibt auch das Ziel frei.
+    fn close(&self, outcome: RightRequestState) {
+        let mut state = self.state();
+        for request in &mut state.view.requests {
+            request.state = outcome;
+        }
+        if outcome == RightRequestState::Granted {
+            state.targets = target_infos(&["executor", "explorer"]);
+        }
+    }
+
+    /// Führt eine zugestimmte Bitte aus.
+    fn activate(&self, receiver: &SessionId, call: &ToolCallId) -> Result<(), String> {
+        let mut state = self.state();
+        let approved = state
+            .answers
+            .iter()
+            .any(|(id, answer)| id == call && *answer == GrantAnswer::Approved);
+        let allowed = approved || (self.full_mode && state.reviews.contains(call));
+        if !allowed {
+            return Err("nobody approved this call".to_owned());
+        }
+        state.targets = target_infos(&["executor", "explorer"]);
+        state.view.rights = vec![grant_summary(receiver)];
+        Ok(())
+    }
+
+    fn note_missing(
+        state: &mut GrantState,
+        session: &SessionId,
+        call: Option<&ToolCallId>,
+        missing: harw_extension_api::MissingRights,
+    ) {
+        let mut request = right_request(session, false);
+        request.call_id = call.cloned();
+        request.missing = missing;
+        state.view.requests.push(request);
+    }
+}
+
+impl AgentSpawner for GrantSpawner {
+    fn spawn_child<'a>(
+        &'a self,
+        role: &'a str,
+        input: SpawnInput,
+        _sandbox: SandboxSpec,
+        _suggestions: Option<AgentSuggestions>,
+    ) -> SpawnFuture<'a> {
+        let mut state = self.state();
+        if let Some(missing) = state.lost_at_start.clone() {
+            Self::note_missing(
+                &mut state,
+                &input.parent_session_id,
+                Some(&input.handoff_call_id),
+                missing,
+            );
+        }
+        let result = match state.refuse_start.clone() {
+            Some(reason) => Err(harw_extension_api::AgentSpawnError::new(reason)),
+            None => {
+                state.started.push(role.to_owned());
+                Ok(SessionId::new())
+            }
+        };
+        drop(state);
+        Box::pin(async move { result })
+    }
+
+    fn delegation_target_names(&self, _parent_session_id: &SessionId) -> Vec<String> {
+        self.state()
+            .targets
+            .iter()
+            .map(|target| target.name.clone())
+            .collect()
+    }
+
+    fn delegation_targets(
+        &self,
+        _parent_session_id: &SessionId,
+        plan_mode: bool,
+    ) -> Result<harw_extension_api::DelegationTargets, harw_extension_api::DelegationUnavailable>
+    {
+        Ok(harw_extension_api::DelegationTargets {
+            plan_mode,
+            targets: self.state().targets.clone(),
+            ..harw_extension_api::DelegationTargets::default()
+        })
+    }
+
+    fn running_background_children(&self, _parent: &SessionId) -> usize {
+        self.state().running
+    }
+
+    fn cancel_background_children(&self, _parent: &SessionId, _reason: &str) -> usize {
+        let mut state = self.state();
+        state.cancelled += 1;
+        std::mem::take(&mut state.running)
+    }
+
+    fn review_grant(
+        &self,
+        _session: &SessionId,
+        call_id: &ToolCallId,
+        _arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        let mut state = self.state();
+        state.reviews.push(call_id.clone());
+        state
+            .invalid
+            .clone()
+            .map_or_else(|| Ok(GRANT_QUESTION.to_owned()), Err)
+    }
+
+    fn note_grant_answer(&self, _session: &SessionId, call_id: &ToolCallId, answer: GrantAnswer) {
+        self.state().answers.push((call_id.clone(), answer));
+    }
+
+    fn record_missing_rights(
+        &self,
+        session: &SessionId,
+        call_id: Option<&ToolCallId>,
+        missing: harw_extension_api::MissingRights,
+    ) -> Option<String> {
+        let mut state = self.state();
+        state.recorded.push(missing.clone());
+        if !state.records {
+            return None;
+        }
+        Self::note_missing(&mut state, session, call_id, missing);
+        Some("r-1".to_owned())
+    }
+
+    fn grant_view(&self, _session: &SessionId) -> harw_extension_api::GrantView {
+        self.state().view.clone()
+    }
+}
+
+/// Bietet `agent.grant` an und aktiviert über den [`GrantSpawner`].
+struct GrantProvider {
+    spawner: Arc<GrantSpawner>,
+    stub: Arc<StubToolProvider>,
+}
+
+impl GrantProvider {
+    fn over(spawner: &Arc<GrantSpawner>) -> Arc<dyn ToolProvider> {
+        Arc::new(Self {
+            spawner: Arc::clone(spawner),
+            stub: StubToolProvider::with_names(&[AGENT_GRANT_TOOL]),
+        })
+    }
+}
+
+impl ToolProvider for GrantProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.stub.tools()
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        (name.as_str() == AGENT_GRANT_TOOL)
+            .then(|| Arc::new(GrantExecutor(Arc::clone(&self.spawner))) as Arc<dyn ToolExecutor>)
+    }
+}
+
+struct GrantExecutor(Arc<GrantSpawner>);
+
+impl ToolExecutor for GrantExecutor {
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolExecutionContext,
+        call: &'a ToolCall,
+    ) -> ToolExecutorFuture<'a> {
+        let output = match self.0.activate(&SessionId::new(), &call.id) {
+            Ok(()) => ToolOutput::Text {
+                content: "granted".to_owned(),
+            },
+            Err(message) => ToolOutput::Error { message },
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+fn right_request(session: &SessionId, asked: bool) -> harw_extension_api::RightRequest {
+    harw_extension_api::RightRequest {
+        id: "r-1".to_owned(),
+        session: session.clone(),
+        role: "coding-orchestrator".to_owned(),
+        call_id: None,
+        child: None,
+        missing: harw_extension_api::MissingRights {
+            target: "executor".to_owned(),
+            target_not_granted: true,
+            ..harw_extension_api::MissingRights::default()
+        },
+        asked,
+        state: RightRequestState::Open,
+    }
+}
+
+fn grant_summary(receiver: &SessionId) -> harw_extension_api::GrantSummary {
+    harw_extension_api::GrantSummary {
+        id: "g-1".to_owned(),
+        receiver: receiver.clone(),
+        receiver_role: "coding-orchestrator".to_owned(),
+        tools: BTreeSet::from(["shell.exec".to_owned()]),
+        permissions: BTreeSet::new(),
+        hosts: BTreeSet::new(),
+        targets: BTreeSet::from(["executor".to_owned()]),
+        workers: BTreeSet::new(),
+        uses_left: None,
+        seconds_left: None,
+        in_transit: false,
+    }
+}
+
+/// Sitzung über `spawner` mit echter Kontextdecke der Wurzel; `child` macht
+/// sie zu einem Orchestrator-Kind.
+fn grant_session_with(
+    spawner: &Arc<GrantSpawner>,
+    provider: Arc<dyn ToolProvider>,
+    handlers: Vec<Arc<dyn harw_extension_api::ApprovalHandler>>,
+    child: bool,
+    approval_actor: bool,
+) -> TestResult<AgentSession> {
+    use harw_context::{ContextBudgetSpec, ContextCeiling, SectionName, TrustClass};
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut builder = ExtensionRegistryBuilder::default()
+        .tool_provider(provider)
+        .spawner(Arc::clone(spawner) as Arc<dyn AgentSpawner>)
+        .agent_job_submitter(RecordingJobSubmitter::new());
+    for handler in handlers {
+        builder = builder.approval_handler(handler);
+    }
+    let mut context = test_spawn_context()?;
+    if !approval_actor {
+        context.approval_actor = None;
+    }
+    context.ceiling = Some(ContextCeiling {
+        sections: harw_context::ceiling::ROOT_CONTEXT_SECTIONS
+            .iter()
+            .map(|name| SectionName::try_new(*name))
+            .collect::<Result<_, _>>()?,
+        max_trust: TrustClass::Instruction,
+        budget: ContextBudgetSpec {
+            total: harw_lens_types::BudgetSpec { total: 1_000_000 },
+            per_section: Default::default(),
+        },
+    });
+    Ok(AgentSession::new(
+        AgentRole::Assistant,
+        child.then(SessionId::new),
+        builder.build(),
+        tx,
+    )
+    .with_spawn_context(context))
+}
+
+/// Die Wurzel, deren Freigabe-Handler zu `call` mit `decision` antwortet.
+fn granting_root(
+    spawner: &Arc<GrantSpawner>,
+    call: &ToolCallId,
+    decision: ApprovalDecision,
+) -> TestResult<AgentSession> {
+    grant_session_with(
+        spawner,
+        GrantProvider::over(spawner),
+        vec![Arc::new(CountingApproval::new(vec![(
+            call.clone(),
+            decision,
+        )]))],
+        false,
+        true,
+    )
+}
+
+fn asking() -> ApprovalDecision {
+    ApprovalDecision::AskUser(harw_types::ItemId::new())
+}
+
+/// Ein Orchestrator-Kind ohne eigene Werkzeuge.
+fn requesting_child(spawner: &Arc<GrantSpawner>) -> TestResult<AgentSession> {
+    grant_session_with(
+        spawner,
+        StubToolProvider::with_names(&[]),
+        Vec::new(),
+        true,
+        true,
+    )
+}
+
+/// Entscheidet die gestellte Bitte, während das Turn-Ende wartet.
+fn close_soon(
+    spawner: &Arc<GrantSpawner>,
+    outcome: RightRequestState,
+) -> tokio::task::JoinHandle<()> {
+    let spawner = Arc::clone(spawner);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        spawner.close(outcome);
+    })
+}
+
+/// Die Antworten „ein Aufruf von `agent.grant`, dann Text".
+fn grant_then_text(call_id: &ToolCallId) -> Vec<crate::model::ModelResponse> {
+    vec![
+        response_with(vec![call(call_id, AGENT_GRANT_TOOL)]),
+        crate::model::ModelResponse::text("weiter"),
+    ]
+}
+
+/// Prüft, dass genau ein Aufruf mit `denied: <reason>` abgelehnt wurde.
+fn expect_denied(session: &AgentSession, reason: &str) -> TestResult {
+    expect_single_error(session, &format!("denied: {reason}"))
+}
+
+/// Die Zustimmung aktiviert genau diesen Aufruf; die nächste Anfrage zeigt das
+/// neue Ziel als Werkzeug und das Recht im Block, trotz echter Kontextdecke.
+#[tokio::test]
+async fn an_approved_grant_is_active_in_the_next_request() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let id = ToolCallId::new();
+    let mut session = granting_root(&spawner, &id, asking())?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = RecordingModel::new(grant_then_text(&id));
+
+    let paused = run_turn(&mut session, &model, &store, TurnInput::user("gib frei")).await?;
+    assert_eq!(awaited_call(&paused), Some(&id));
+    assert_eq!(
+        crate::dod_taint::pending_ask_reason(&session).as_deref(),
+        Some(GRANT_QUESTION)
+    );
+    assert!(spawner.state().answers.is_empty(), "noch keine Antwort");
+    assert!(spawner.state().view.rights.is_empty());
+
+    let outcome = resume_after_approval(
+        &mut session,
+        &model,
+        &store,
+        ApprovalActor::Operator {
+            id: "test-operator".to_owned(),
+        },
+        ApprovalResolution::Approve,
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(spawner.state().reviews, vec![id.clone()]);
+    assert_eq!(
+        spawner.state().answers,
+        vec![
+            (id.clone(), GrantAnswer::Approved),
+            (id, GrantAnswer::TimedOut),
+        ]
+    );
+
+    let requests = model.take_requests();
+    let [before, after] = requests.as_slice() else {
+        return Err(TestError::Unexpected(format!(
+            "zwei Anfragen, bekommen {}",
+            requests.len()
+        )));
+    };
+    assert!(find_function(&before.tools, "transfer_to_executor").is_err());
+    find_function(&after.tools, "transfer_to_executor")?;
+    assert!(
+        !before
+            .data_block
+            .as_deref()
+            .unwrap_or_default()
+            .contains("right g-1")
+    );
+    let block = after
+        .data_block
+        .as_deref()
+        .ok_or(TestError::Missing("Block der befristeten Rechte"))?;
+    assert!(block.contains("right g-1"), "{block}");
+    Ok(())
+}
+
+/// Ablehnung und Zeitablauf vermerken nie eine Zustimmung und aktivieren
+/// nichts.
+#[tokio::test]
+async fn a_rejected_or_timed_out_grant_activates_nothing() -> TestResult {
+    for resolution in [
+        ApprovalResolution::Reject {
+            reason: "nein".to_owned(),
+        },
+        ApprovalResolution::timed_out(),
+    ] {
+        let spawner = GrantSpawner::new();
+        let id = ToolCallId::new();
+        let mut session = granting_root(&spawner, &id, asking())?;
+        let store = crate::state_store::InMemoryStateStore::new();
+        let model = ScriptedModel::new(grant_then_text(&id));
+        let paused = run_turn(&mut session, &model, &store, TurnInput::user("gib frei")).await?;
+        assert_eq!(awaited_call(&paused), Some(&id));
+
+        let outcome = resume_after_approval(
+            &mut session,
+            &model,
+            &store,
+            ApprovalActor::Operator {
+                id: "test-operator".to_owned(),
+            },
+            resolution,
+        )
+        .await?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(spawner.state().answers, vec![(id, GrantAnswer::Rejected)]);
+        assert!(spawner.state().view.rights.is_empty());
+        expect_single_error(&session, "denied by user: ")?;
+    }
+    Ok(())
+}
+
+/// Ein `Allow` außerhalb von Full Access ist keine Zustimmung, und die Antwort
+/// auf einen anderen Aufruf zählt nicht.
+#[tokio::test]
+async fn an_answer_for_another_call_does_not_activate_a_grant() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let id = ToolCallId::new();
+    let mut session = granting_root(&spawner, &id, ApprovalDecision::Allow)?;
+    spawner.note_grant_answer(session.id(), &ToolCallId::new(), GrantAnswer::Approved);
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        grant_then_text(&id),
+        TurnControl::new(),
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert!(spawner.state().view.rights.is_empty());
+    expect_single_error(&session, "nobody approved this call")
+}
+
+/// Full Access: geprüft wird trotzdem, gefragt wird niemand, und eine
+/// Zustimmung wird nicht erfunden.
+#[tokio::test]
+async fn full_mode_reviews_a_grant_once_without_a_pause() -> TestResult {
+    let spawner = GrantSpawner::with_full_mode(true);
+    let id = ToolCallId::new();
+    let mut session = granting_root(&spawner, &id, ApprovalDecision::Allow)?;
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        grant_then_text(&id),
+        TurnControl::new(),
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(spawner.state().reviews, vec![id.clone()]);
+    assert_eq!(spawner.state().answers, vec![(id, GrantAnswer::TimedOut)]);
+    assert_eq!(spawner.state().view.rights.len(), 1);
+    Ok(())
+}
+
+/// Eine ungültige Bitte wird abgelehnt, bevor jemand gefragt wird.
+#[tokio::test]
+async fn an_invalid_grant_is_denied_without_asking() -> TestResult {
+    for decision in [asking(), ApprovalDecision::Allow] {
+        let spawner = GrantSpawner::with_full_mode(true);
+        spawner.state().invalid = Some("the tool is never grantable".to_owned());
+        let id = ToolCallId::new();
+        let mut session = granting_root(&spawner, &id, decision)?;
+        let store = crate::state_store::InMemoryStateStore::new();
+
+        let outcome = run_taint_turn(
+            &mut session,
+            &store,
+            grant_then_text(&id),
+            TurnControl::new(),
+        )
+        .await?;
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(spawner.state().reviews.len(), 1);
+        assert!(spawner.state().view.rights.is_empty());
+        expect_denied(&session, "the tool is never grantable")?;
+    }
+    Ok(())
+}
+
+/// Wo niemand antworten kann, wird gar nicht erst geprüft; dasselbe gilt für
+/// einen schon abgelehnten Aufruf.
+#[tokio::test]
+async fn an_unanswerable_or_denied_grant_is_never_reviewed() -> TestResult {
+    let unanswerable = "nobody can approve a temporary right in this session";
+    let mut cases: Vec<(ApprovalDecision, Option<&'static str>, bool, &str)> = vec![
+        (asking(), None, false, unanswerable),
+        (
+            ApprovalDecision::Deny("nein".to_owned()),
+            None,
+            true,
+            "nein",
+        ),
+    ];
+    for label in crate::policy::NON_INTERACTIVE_ASK_LABELS {
+        cases.push((asking(), Some(*label), true, unanswerable));
+    }
+    for (decision, label, approval_actor, reason) in cases {
+        let spawner = GrantSpawner::new();
+        let id = ToolCallId::new();
+        let mut handlers: Vec<Arc<dyn harw_extension_api::ApprovalHandler>> = vec![Arc::new(
+            CountingApproval::new(vec![(id.clone(), decision)]),
+        )];
+        if let Some(label) = label {
+            handlers.push(Arc::new(LabelledAllow(label)));
+        }
+        let session = grant_session_with(
+            &spawner,
+            GrantProvider::over(&spawner),
+            handlers,
+            false,
+            approval_actor,
+        )?;
+
+        let decided = check_approval(&session, &call(&id, AGENT_GRANT_TOOL)).await;
+        assert!(
+            matches!(&decided, ApprovalDecision::Deny(text) if text.starts_with(reason)),
+            "{label:?}: {decided:?}"
+        );
+        assert!(spawner.state().reviews.is_empty(), "{label:?}");
+    }
+    Ok(())
+}
+
+/// Ohne Steuerblock ließe sich die Frage nicht zeigen: die geprüfte Bitte wird
+/// wieder abgeräumt.
+#[tokio::test]
+async fn a_grant_whose_question_cannot_be_shown_is_denied() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let id = ToolCallId::new();
+    let session = granting_root(&spawner, &id, asking())?;
+
+    let decided = check_approval(&session, &call(&id, AGENT_GRANT_TOOL)).await;
+    assert!(matches!(decided, ApprovalDecision::Deny(_)), "{decided:?}");
+    assert_eq!(spawner.state().answers, vec![(id, GrantAnswer::TimedOut)]);
+    Ok(())
+}
+
+/// Auch über die Vorprüfung des Parallel-Pfads: jeder Handler und die Prüfung
+/// laufen genau einmal.
+#[tokio::test]
+async fn the_parallel_preflight_reviews_a_grant_only_once() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let grant = ToolCallId::new();
+    let lookup = ToolCallId::new();
+    let handler = Arc::new(CountingApproval::new(vec![(grant.clone(), asking())]));
+    let executions = Arc::new(AtomicUsize::new(0));
+    let mut session = grant_session_with(
+        &spawner,
+        StubParallelProvider::instant(&["lookup", AGENT_GRANT_TOOL], executions),
+        vec![Arc::clone(&handler) as Arc<dyn harw_extension_api::ApprovalHandler>],
+        false,
+        true,
+    )?;
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        vec![response_with(vec![
+            call(&lookup, "lookup"),
+            call(&grant, AGENT_GRANT_TOOL),
+        ])],
+        TurnControl::new(),
+    )
+    .await?;
+    assert_eq!(awaited_call(&outcome), Some(&grant));
+    assert_eq!(handler.reviews_for(&grant), 1);
+    assert_eq!(handler.reviews_for(&lookup), 1);
+    assert_eq!(spawner.state().reviews, vec![grant]);
+    Ok(())
+}
+
+/// Fragetext und Taint-Grund stehen beide in der Rückfrage, der Fragetext vorn.
+#[tokio::test]
+async fn a_grant_question_and_the_taint_reason_are_both_shown() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let id = ToolCallId::new();
+    let mut session = granting_root(&spawner, &id, asking())?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        grant_then_text(&id),
+        TurnControl::new(),
+    )
+    .await?;
+    assert_eq!(awaited_call(&outcome), Some(&id));
+
+    let turn = session
+        .current_turn()
+        .cloned()
+        .ok_or(TestError::Missing("laufender Turn"))?;
+    let control = session
+        .active_turn_control()
+        .ok_or(TestError::Missing("Steuerblock des Turns"))?;
+    assert!(control.dod_taint().note_dispatch(&turn, "dod.findings"));
+    assert!(control.dod_taint().note_ask(&turn, &id));
+    assert_eq!(
+        crate::dod_taint::pending_ask_reason(&session),
+        Some(format!(
+            "{GRANT_QUESTION}\n{}",
+            crate::dod_taint::ask_reason(AGENT_GRANT_TOOL)
+        ))
+    );
+    Ok(())
+}
+
+/// Endet das Modell gleich nach der Bitte, wartet derselbe Lauf auf die
+/// Antwort und startet danach den Worker.
+#[tokio::test]
+async fn a_run_waits_for_its_right_and_then_starts_the_worker() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let mut session = requesting_child(&spawner)?;
+    spawner.seed_request(session.id(), true);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = RecordingModel::new(vec![
+        crate::model::ModelResponse::text("Ich habe um das Recht gebeten."),
+        response_with(vec![ToolCall {
+            id: ToolCallId::new(),
+            name: ToolName::new("transfer_to_executor"),
+            arguments: serde_json::json!({"task": "baue"}),
+        }]),
+        crate::model::ModelResponse::text("Worker gestartet."),
+    ]);
+    let decided = close_soon(&spawner, RightRequestState::Granted);
+
+    let outcome = run_turn(&mut session, &model, &store, TurnInput::user("auftrag")).await?;
+    decided.await.map_err(ctx("die Bitte wird entschieden"))?;
+
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(spawner.state().started, vec!["executor".to_owned()]);
+    assert_eq!(background_results_containing(&session, "was granted"), 1);
+    let requests = model.take_requests();
+    assert_eq!(requests.len(), 3);
+    find_function(&requests[1].tools, "transfer_to_executor")?;
+    Ok(())
+}
+
+/// Eine abgelehnte oder abgelaufene Bitte wird genau einmal mitgeteilt, dann
+/// endet der Lauf normal.
+#[tokio::test]
+async fn a_refused_or_expired_right_is_told_once_and_ends_the_run() -> TestResult {
+    for closed in [RightRequestState::Refused, RightRequestState::Expired] {
+        let spawner = GrantSpawner::new();
+        let mut session = requesting_child(&spawner)?;
+        spawner.seed_request(session.id(), true);
+        let store = crate::state_store::InMemoryStateStore::new();
+        let decided = close_soon(&spawner, closed);
+
+        let outcome = run_taint_turn(
+            &mut session,
+            &store,
+            vec![
+                crate::model::ModelResponse::text("warte"),
+                crate::model::ModelResponse::text("ohne das Recht fertig"),
+            ],
+            TurnControl::new(),
+        )
+        .await?;
+        decided.await.map_err(ctx("die Bitte wird entschieden"))?;
+
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(
+            background_results_containing(&session, "was not granted"),
+            1,
+            "{closed:?}"
+        );
+        assert!(spawner.state().started.is_empty());
+        assert!(spawner.state().view.rights.is_empty());
+    }
+    Ok(())
+}
+
+fn one_second() -> TurnControl {
+    TurnControl::new().with_limits(TurnLimits {
+        wall_time: Duration::from_secs(1),
+        ..TurnLimits::unlimited()
+    })
+}
+
+/// Fehlt am Budget-Ende nur noch ein Recht, ist die Arbeit getan; läuft noch
+/// ein Kind, bleibt es ein Abbruch.
+#[tokio::test]
+async fn a_budget_end_completes_only_when_nothing_but_a_right_is_awaited() -> TestResult {
+    for running in [0, 1] {
+        let spawner = GrantSpawner::new();
+        let mut session = requesting_child(&spawner)?;
+        spawner.seed_request(session.id(), true);
+        spawner.state().running = running;
+        let store = crate::state_store::InMemoryStateStore::new();
+
+        let outcome = run_taint_turn(
+            &mut session,
+            &store,
+            vec![crate::model::ModelResponse::text(
+                "fertig bis auf das Recht",
+            )],
+            one_second(),
+        )
+        .await?;
+        if running == 0 {
+            assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+            assert_eq!(spawner.state().cancelled, 0);
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    TurnOutcome::Cancelled {
+                        reason: CancelReason::Budget
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(spawner.state().cancelled, 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_user_cancel_while_a_right_is_awaited_stays_a_cancel() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let mut session = requesting_child(&spawner)?;
+    spawner.seed_request(session.id(), true);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let token = CancelToken::new();
+    let control = TurnControl::new().with_cancel(token.clone());
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel(CancelReason::User);
+    });
+
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        vec![crate::model::ModelResponse::text("warte")],
+        control,
+    )
+    .await?;
+    canceller.await.map_err(ctx("der Abbruch kommt an"))?;
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+/// Ein nur vermerkter Bedarf, um den niemand gebeten hat, hält nichts auf.
+#[tokio::test]
+async fn a_request_nobody_asked_for_does_not_delay_the_end() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let mut session = requesting_child(&spawner)?;
+    spawner.seed_request(session.id(), false);
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let outcome = tokio::time::timeout(
+        BACKGROUND_RESULT_POLL / 2,
+        run_taint_turn(
+            &mut session,
+            &store,
+            vec![crate::model::ModelResponse::text("fertig")],
+            TurnControl::new(),
+        ),
+    )
+    .await
+    .map_err(ctx("der Lauf endet ohne zu warten"))??;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    Ok(())
+}
+
+/// Der Ausgang bleibt mitgeteilt, auch wenn die Verdichtung seine Zeile
+/// entfernt hat; die Wurzel bekommt nie eine.
+#[tokio::test]
+async fn an_outcome_is_not_repeated_after_its_row_was_compacted_away() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let mut session = requesting_child(&spawner)?;
+    spawner.seed_request(session.id(), true);
+    spawner.close(RightRequestState::Granted);
+    session
+        .try_start_turn()
+        .map_err(ctx("eine ruhende Sitzung startet einen Turn"))?;
+    session.set_active_turn_control(TurnControl::new());
+
+    assert!(deliver_background_results(&mut session, &store).await?);
+    assert_eq!(background_results_containing(&session, "was granted"), 1);
+    session.history_mut().truncate(0);
+    assert!(!deliver_background_results(&mut session, &store).await?);
+    assert_eq!(background_results_containing(&session, "was granted"), 0);
+
+    let root = granting_root(&spawner, &ToolCallId::new(), asking())?;
+    spawner.seed_request(root.id(), true);
+    spawner.close(RightRequestState::Granted);
+    assert!(right_request_outcomes(&root).is_empty());
+    Ok(())
+}
+
+/// Der Block kommt jede Runde aus der Laufzeit: eine Verdichtung des Verlaufs
+/// nimmt ihn nicht mit.
+#[tokio::test]
+async fn the_rights_block_survives_compaction() -> TestResult {
+    let spawner = GrantSpawner::new();
+    let mut session = requesting_child(&spawner)?.with_auto_compact(Some(
+        crate::auto_compact::AutoCompactPolicy::for_context_window(100),
+    ));
+    let receiver = session.id().clone();
+    spawner.state().view.rights = vec![grant_summary(&receiver)];
+    push_long_talk(session.history_mut());
+    let store = crate::state_store::InMemoryStateStore::new();
+    let items_before = session.history().len();
+
+    maybe_compact(
+        &mut session,
+        &crate::model::EchoModelProvider::default(),
+        &store,
+        &harw_types::TokenUsage {
+            input_tokens: 40,
+            ..Default::default()
+        },
+        0,
+        true,
+        &mut None,
+    )
+    .await;
+    assert!(
+        session.history().len() < items_before,
+        "ohne wirksame Verdichtung prüft der Test nichts"
+    );
+    let request = workflow_request(&session).await?;
+    let block = request
+        .data_block
+        .as_deref()
+        .ok_or(TestError::Missing("Block der befristeten Rechte"))?;
+    assert!(block.contains("right g-1"), "{block}");
+    assert!(
+        !request.system_prompt.contains("right g-1"),
+        "der Block ist nie eine Anweisung"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_rights_block_is_omitted_when_there_is_nothing_to_show() {
+    let mut view = harw_extension_api::GrantView::default();
+    assert!(delegation_rights_fragment(&view, true).is_none());
+    let mut closed = right_request(&SessionId::new(), true);
+    closed.state = RightRequestState::Expired;
+    view.requests = vec![closed];
+    assert!(delegation_rights_fragment(&view, false).is_none());
+}
+
+/// Unbegrenzt ist nicht 0, jeder Name bleibt in seiner Zeile, und ein Recht
+/// auf der Durchreise ist als nicht nutzbar gekennzeichnet.
+#[test]
+fn the_rights_block_shows_limits_senders_and_transit() -> TestResult {
+    let session = SessionId::new();
+    let unlimited = grant_summary(&session);
+    let mut limited = grant_summary(&session);
+    limited.id = "g-2".to_owned();
+    limited.uses_left = Some(2);
+    limited.seconds_left = Some(61);
+    limited.in_transit = true;
+    let mut request = right_request(&session, true);
+    request.missing.target = "böse\nright g-9".to_owned();
+    let view = harw_extension_api::GrantView {
+        rights: vec![unlimited, limited],
+        requests: vec![request],
+    };
+
+    let own = delegation_rights_fragment(&view, false).ok_or(TestError::Missing("Block"))?;
+    assert_eq!(own.trust, harw_context::TrustClass::Data);
+    assert_eq!(
+        own.section.as_str(),
+        harw_context::ceiling::DELEGATION_TARGETS_SECTION
+    );
+    let lines: Vec<&str> = own.body.lines().collect();
+    assert_eq!(lines.len(), 5, "{}", own.body);
+    assert!(lines[1].contains("starts left: any number until the run ends"));
+    assert!(lines[1].contains("time left: until the run ends"));
+    assert!(lines[1].contains("for: every worker that may be started"));
+    assert!(lines[2].contains("starts left: 2"), "{}", lines[2]);
+    assert!(lines[2].contains("time left: 2 min"), "{}", lines[2]);
+    assert!(lines[2].contains("not usable for your own workers"));
+    assert!(lines[4].contains("asked for: yes"), "{}", lines[4]);
+    assert!(!lines[1].contains(session.as_str()), "{}", lines[1]);
+
+    let root = delegation_rights_fragment(&view, true).ok_or(TestError::Missing("Block"))?;
+    let sender = format!("from coding-orchestrator ({session})");
+    assert!(root.body.contains(&sender), "{}", root.body);
+    Ok(())
+}
+
+/// Lässt die Wurzel `tool` einmal aufrufen und liefert das Ergebnis.
+async fn delegate_with_rights(
+    spawner: &Arc<GrantSpawner>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> TestResult<ToolCallResult> {
+    let mut session = grant_session_with(
+        spawner,
+        StubToolProvider::with_names(&[]),
+        Vec::new(),
+        false,
+        true,
+    )?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let outcome = run_taint_turn(
+        &mut session,
+        &store,
+        vec![
+            response_with(vec![ToolCall {
+                id: ToolCallId::new(),
+                name: ToolName::new(tool),
+                arguments,
+            }]),
+            crate::model::ModelResponse::text("weiter"),
+        ],
+        TurnControl::new(),
+    )
+    .await?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    single_result(&session)
+}
+
+/// Trennt einen Fehlertext von der letzten Zeile mit den fehlenden Rechten.
+fn split_missing_rights(result: ToolCallResult) -> TestResult<(String, serde_json::Value)> {
+    let ToolCallResult::Error { message } = result else {
+        return Err(TestError::Unexpected(format!("{result:?}")));
+    };
+    let (text, missing) = message
+        .split_once("\nmissing_rights: ")
+        .ok_or(TestError::Missing("Zeile missing_rights"))?;
+    Ok((text.to_owned(), serde_json::from_str(missing)?))
+}
+
+/// Ein nicht freigegebenes Ziel wird vermerkt und genannt; ohne Vermerk bleibt
+/// der Text wie bisher.
+#[tokio::test]
+async fn an_ungranted_target_names_the_missing_right() -> TestResult {
+    let expected =
+        crate::delegation_visibility::not_delegable_message("geheim", &["explorer".to_owned()]);
+    let arguments = serde_json::json!({"agent": "geheim", "task": "x"});
+
+    let spawner = GrantSpawner::new();
+    let result = delegate_with_rights(&spawner, AGENTS_DELEGATE_TOOL, arguments.clone()).await?;
+    let (text, missing) = split_missing_rights(result)?;
+    assert_eq!(text, expected);
+    assert_eq!(
+        missing,
+        serde_json::json!({
+            "request_id": "r-1",
+            "target": "geheim",
+            "target_not_granted": true,
+            "tools": [],
+            "permissions": [],
+        })
+    );
+    assert_eq!(spawner.state().recorded.len(), 1);
+
+    let silent = GrantSpawner::new();
+    silent.state().records = false;
+    let result = delegate_with_rights(&silent, AGENTS_DELEGATE_TOOL, arguments).await?;
+    assert_eq!(result, ToolCallResult::error(expected));
+    Ok(())
+}
+
+/// Ein abgelehnter Start behält seinen Text und nennt danach, was fehlte.
+#[tokio::test]
+async fn a_refused_start_names_the_missing_right() -> TestResult {
+    let expected = spawn_rejection_text(
+        "explorer",
+        &harw_extension_api::AgentSpawnError::new("Sandbox zu eng"),
+    );
+    for lost in [
+        Some(harw_extension_api::MissingRights {
+            target: "explorer".to_owned(),
+            ..harw_extension_api::MissingRights::default()
+        }),
+        None,
+    ] {
+        let spawner = GrantSpawner::new();
+        spawner.state().refuse_start = Some("Sandbox zu eng".to_owned());
+        spawner.state().lost_at_start = lost.clone();
+        let result = delegate_with_rights(
+            &spawner,
+            "transfer_to_explorer",
+            serde_json::json!({"task": "x"}),
+        )
+        .await?;
+        if lost.is_some() {
+            let (text, missing) = split_missing_rights(result)?;
+            assert_eq!(text, expected);
+            assert_eq!(missing["request_id"], serde_json::json!("r-1"));
+            assert_eq!(missing["target_not_granted"], serde_json::json!(false));
+        } else {
+            assert_eq!(result, ToolCallResult::error(expected.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Ein Worker, der ohne ein Werkzeug startet, meldet es im Startergebnis.
+#[tokio::test]
+async fn a_start_with_a_lost_tool_names_it() -> TestResult {
+    for lost in [
+        Some(harw_extension_api::MissingRights {
+            target: "explorer".to_owned(),
+            tools: BTreeSet::from(["shell.exec".to_owned()]),
+            ..harw_extension_api::MissingRights::default()
+        }),
+        None,
+    ] {
+        let spawner = GrantSpawner::new();
+        spawner.state().lost_at_start = lost.clone();
+        let result = delegate_with_rights(
+            &spawner,
+            "transfer_to_explorer",
+            serde_json::json!({"task": "x"}),
+        )
+        .await?;
+        let ToolCallResult::Success { value } = result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        assert_eq!(spawner.state().started, vec!["explorer".to_owned()]);
+        if lost.is_some() {
+            assert_eq!(
+                value["missing_rights"]["tools"],
+                serde_json::json!(["shell.exec"])
+            );
+        } else {
+            assert!(value.get("missing_rights").is_none(), "{value}");
+        }
+    }
     Ok(())
 }

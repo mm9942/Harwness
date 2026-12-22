@@ -44,9 +44,9 @@ use harw_session_remote::{
 use harw_types::{ContentDigest, cancel::CancelToken};
 use serde::{Deserialize, Serialize};
 
+use super::super::directory;
 use super::{
-    super::directory,
-    DIAL, Lease, Owner,
+    BOOT, DIAL, Lease, Owner,
     identity::{Credentials, Destination, Rollover, Settings},
     messages::{RETRY, usable},
 };
@@ -105,6 +105,18 @@ fn choose(
         return None;
     };
     (own_inlet != Some(chosen.locator())).then(|| chosen.clone())
+}
+
+/// Time for the visits of one `settle` call. Once a signed Commit waits for
+/// its proof, the job depends on the new address and may use all of it. Every
+/// other visit before the job is optional: a candidate that was aborted
+/// meanwhile never answers, and only a running job can look up that Abort.
+fn allowance(budget: Duration, before_job: bool, recovering: bool) -> Duration {
+    if before_job && !recovering {
+        budget.min(BOOT) / 4
+    } else {
+        budget.min(VISIT)
+    }
 }
 
 /// Journal and checkpoint are private, independent of each other and of
@@ -388,31 +400,39 @@ impl Pins {
     }
 
     /// Stages, recovers and acknowledges signed changes. Only allowed before
-    /// the first attempt stream and after a successful handoff. A failure
-    /// leaves the durable state for the next launch.
+    /// the first attempt stream (`before_job`) and after a successful handoff.
+    /// `budget` is the whole time that is left, `allowance` takes its part. A
+    /// failure leaves the durable state for the next visit.
     pub(super) async fn settle(
         &mut self,
         onion: &OnionClient,
         local: &LocalNode,
         budget: Duration,
-        confirm: bool,
+        before_job: bool,
         current: impl Fn() -> bool,
     ) {
-        let Some(until) = Instant::now().checked_add(budget) else {
-            return;
-        };
+        let started = Instant::now();
         let dialer = InternalProbeDialer::Onion(onion);
         // An earlier process may have stopped before its acknowledgment.
-        let mut lookup = confirm;
+        let mut lookup = before_job;
         let mut unconfirmed = false;
+        let mut visited = false;
         loop {
             let Ok(snapshot) = self.recipient.current() else {
                 return;
             };
-            let open = snapshot.pending().is_some() || snapshot.is_recovering();
+            let recovering = snapshot.is_recovering();
+            let open = snapshot.pending().is_some() || recovering;
             lookup &= snapshot.active().generation() > self.genesis;
-            let left = until.saturating_duration_since(Instant::now());
-            if !(open || lookup || unconfirmed) || left.is_zero() || !current() {
+            // An expired offer can no longer be staged. One visit still finds
+            // its Commit, any other decision comes with a later lookup.
+            let over = visited
+                && !recovering
+                && snapshot.pending().is_some_and(|signed| {
+                    super::now_ms().is_none_or(|now| now >= signed.offer.expires_at_ms)
+                });
+            let left = allowance(budget, before_job, recovering).saturating_sub(started.elapsed());
+            if !(open || lookup || unconfirmed) || over || left.is_zero() || !current() {
                 return;
             }
             let limit = if open { VISIT } else { CONFIRM };
@@ -425,20 +445,13 @@ impl Pins {
                     &ConnectCancellation::new(),
                 )
                 .await;
-            // An expired offer can no longer be staged. Its decision comes
-            // with a later lookup.
-            let over = matches!(visit, Err(RolloverError::Expired))
-                || !snapshot.is_recovering()
-                    && snapshot.pending().is_some_and(|signed| {
-                        super::now_ms().is_none_or(|now| now >= signed.offer.expires_at_ms)
-                    });
-            lookup = false;
-            unconfirmed = visit.is_err() && (open || unconfirmed);
-            if over {
+            if matches!(visit, Err(RolloverError::Expired)) {
                 return;
             }
-            tokio::time::sleep(VISIT_PAUSE.min(until.saturating_duration_since(Instant::now())))
-                .await;
+            visited = true;
+            lookup = false;
+            unconfirmed = visit.is_err() && (open || unconfirmed);
+            tokio::time::sleep(VISIT_PAUSE).await;
         }
     }
 
@@ -799,6 +812,17 @@ mod tests {
     }
 
     #[test]
+    fn an_undecided_change_leaves_most_of_the_time_to_the_job() {
+        let [short, long] = [60, 3_600].map(Duration::from_secs);
+        assert_eq!(allowance(short, true, false), short / 4);
+        assert_eq!(allowance(long, true, false), BOOT / 4);
+        // Without the proof of a stored Commit the job has no owner address.
+        assert_eq!(allowance(short, true, true), short);
+        assert_eq!(allowance(long, true, true), VISIT);
+        assert_eq!(allowance(VISIT, false, false), VISIT);
+    }
+
+    #[test]
     fn pin_directories_never_nest_with_each_other_or_the_runtime() {
         let [pins, floor, worker] = ["/p/pins", "/p/floor", "/p/worker"].map(Path::new);
         assert!(apart([pins, floor], &[worker]));
@@ -861,7 +885,11 @@ mod tests {
         foreign.tenant = "other".into();
         assert!(floor.current(&foreign).is_err());
         drop(floor);
-        assert!(Floor::open(path, &foreign, false)?.current(&foreign).is_err());
+        assert!(
+            Floor::open(path, &foreign, false)?
+                .current(&foreign)
+                .is_err()
+        );
         // A damaged record is an error and never an absent floor.
         std::fs::write(path.join(RECORD), b"{}")?;
         assert!(Floor::open(path, scope, true)?.current(scope).is_err());
@@ -876,7 +904,7 @@ mod tests {
         let mut chain = Chain::new(&fixture, &pins)?;
         let older = chain.decide(B, true)?;
         let open = chain.offer(C)?;
-        pins.accept(&[older.clone()], Some(open.clone()))?;
+        pins.accept(std::slice::from_ref(&older), Some(open.clone()))?;
         pins.accept(&[], Some(open))?;
         pins.accept(&[], None)?;
         assert!(pins.recipient.current()?.checkpoint() == before);
@@ -884,8 +912,6 @@ mod tests {
         // The same generation at another address is a contradiction.
         let mut chain = Chain::new(&fixture, &pins)?;
         let aborted = chain.decide(B, false)?;
-        let other = "bibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaib.onion:443";
-        assert!(version(&route(3, other)).is_none());
         let mut elsewhere = chain.decide(C, true)?;
         elsewhere.0.offer.candidate.locator = B.into();
         pins.accept(&[aborted, elsewhere], None)?;
@@ -902,7 +928,10 @@ mod tests {
 
         let mut forged = offer.clone();
         forged.signature[0] ^= 1;
-        assert!(pins.accept(&[(forged.clone(), decision.clone())], None).is_err());
+        assert!(
+            pins.accept(&[(forged.clone(), decision.clone())], None)
+                .is_err()
+        );
         assert!(pins.accept(&[], Some(forged)).is_err());
         let mut undecided = decision.clone();
         undecided.signature[0] ^= 1;

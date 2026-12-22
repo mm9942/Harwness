@@ -40,6 +40,9 @@ private const val TerminalInputNoticeMillis = 3_000L
 private const val TerminalResizeAdmissionMillis = 2_000L
 private const val TerminalTextPageRows = 64u
 
+/** Tabs of one view, and also the attached windows that the native side allows in the whole app. */
+internal const val TerminalMaxTabs = 4
+
 internal fun terminalResumeRetryDelay(attempt: Int): Long? =
     if (attempt in 0 until 4) 250L shl attempt else null
 
@@ -78,6 +81,62 @@ internal fun terminalRowIds(
     }
 }
 
+/** Whether the host accepted the end or reported a final state. */
+internal fun terminalEnded(phase: MobileTerminalPhase): Boolean = when (phase) {
+    MobileTerminalPhase.CLOSING, MobileTerminalPhase.EXITED,
+    MobileTerminalPhase.REVOKED, MobileTerminalPhase.LOST -> true
+    MobileTerminalPhase.ATTACHED, MobileTerminalPhase.DETACHED, MobileTerminalPhase.UNKNOWN -> false
+}
+
+/** Where the requested end of a tab's session stands. A confirmed end closes the tab instead. */
+internal sealed interface TerminalEnd {
+    data object Running : TerminalEnd
+    /** The request may have arrived. */
+    data class Unconfirmed(val reason: Int = R.string.terminal_tab_end_unconfirmed) : TerminalEnd
+    /** Nothing was sent, or the host refused it. */
+    data class NotEnded(val reason: Int) : TerminalEnd
+}
+
+internal fun terminalEndResult(confirmed: Boolean): TerminalEnd? =
+    if (confirmed) null else TerminalEnd.Unconfirmed()
+
+/** A failed retry says nothing about an [earlier] request that may have arrived. */
+internal fun terminalEndFailure(error: Exception, earlier: TerminalEnd.Unconfirmed? = null): TerminalEnd = when {
+    error is MobileTerminalException.Unknown -> TerminalEnd.Unconfirmed()
+    earlier != null -> TerminalEnd.Unconfirmed(terminalIssue(error))
+    else -> TerminalEnd.NotEnded(terminalIssue(error))
+}
+
+/** The tab that follows a closed one: its right neighbour, else its left one. */
+internal fun <T> terminalNeighbour(tabs: List<T>, closed: T): T? {
+    val index = tabs.indexOfFirst { it === closed }
+    if (index < 0) return null
+    return tabs.getOrNull(index + 1) ?: tabs.getOrNull(index - 1)
+}
+
+/** The native start is busy both when this app holds all its windows and when the host refuses for its limit. */
+internal fun terminalStartIssue(error: Exception, attachedInApp: Int): Int = when {
+    error !is MobileTerminalException.Busy -> terminalIssue(error)
+    attachedInApp >= TerminalMaxTabs -> R.string.shell_limit
+    else -> R.string.terminal_tab_limit_host
+}
+
+/** The offered profiles, or only the [wanted] one while it still runs under the same account. */
+internal fun terminalLaunchProfiles(
+    offered: List<MobileTerminalProfile>,
+    wanted: MobileTerminalProfile?,
+): List<MobileTerminalProfile> =
+    if (wanted == null) offered else offered.filter { it.id == wanted.id && it.account == wanted.account }
+
+/** A chosen folder is never dropped: an older host refuses it instead. */
+private fun MobileTerminalDirectory.prepare(
+    profile: MobileTerminalProfile,
+    grid: TerminalGrid,
+    folder: String?,
+): MobileTerminalOpen =
+    if (folder == null) prepareOpen(profile.id, grid.rows, grid.cols)
+    else prepareOpenIn(profile.id, grid.rows, grid.cols, folder)
+
 private fun MobileTerminalStatus.terminalTarget() = RemoteTerminalVisit.TerminalTarget(
     nodeId, account, profile, terminalId, requestId, writerEpoch,
 )
@@ -93,7 +152,7 @@ internal class RemoteTerminalServiceOwner(private val scope: CoroutineScope) {
             if (previous.matches(access.anchor)) return previous
             previous.close()
         }
-        val visit = RemoteTerminalVisit(scope, access) { retired ->
+        val visit = RemoteTerminalVisit(scope, access, { visits.values.sumOf { it.attachedWindows } }) { retired ->
             if (visits[window] === retired) visits.remove(window)
         }
         return visit.takeUnless { it.isClosed }?.also { visits[window] = it }
@@ -113,6 +172,7 @@ internal class RemoteTerminalServiceOwner(private val scope: CoroutineScope) {
 internal class RemoteTerminalVisit(
     parent: CoroutineScope,
     private val access: PinnedOnionAccess,
+    private val attachedInApp: () -> Int,
     private val onClosed: (RemoteTerminalVisit) -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
@@ -126,7 +186,7 @@ internal class RemoteTerminalVisit(
     fun isPresentedBy(owner: Any) = presentation.presenter === owner && visible()
     private var nextTab = 0
     private var navigationEpoch = 0L
-    private var pendingOperation: Job? = null
+    private var pendingOperation by mutableStateOf<Job?>(null)
     private var pendingOperationId: Any? = null
     private var selected by mutableStateOf<Source?>(null)
     private var resumeTarget: ResumeTarget? = null
@@ -155,6 +215,26 @@ internal class RemoteTerminalVisit(
         private set
     var ending by mutableStateOf<Choice?>(null)
         private set
+    /** The tab whose end needs a confirmation. A directory refresh clears [ending], but not this. */
+    var endingTab by mutableStateOf<Tab?>(null)
+        private set
+    var tabMenu by mutableStateOf<Tab?>(null)
+        private set
+    /** The one session that is being opened from the tab row or from Files. */
+    var launch by mutableStateOf<Launch?>(null)
+        private set
+    /** A launch that only needs the size of its terminal. */
+    val launchToStart: Launch?
+        get() = launch?.takeIf {
+            it.profile != null && !it.starting && it.failure == null && pendingOperation == null
+        }
+    val choosesLaunchHost: Boolean
+        get() = launch?.let {
+            it.pin == null && it.sourceId == null && it.failure == null && pins.size > 1
+        } == true
+    val hasTabRoom: Boolean
+        get() = tabs.size + (if (launch?.starting == true) 1 else 0) < TerminalMaxTabs
+    internal val attachedWindows: Int get() = tabs.count { it.window != null }
     var observed by mutableStateOf<MobileTerminalStatus?>(null)
         private set
     internal var resumeIssue by mutableStateOf<ResumeIssue?>(null)
@@ -188,6 +268,45 @@ internal class RemoteTerminalVisit(
     ) {
         val grid = TerminalGrid(receipt.rows, receipt.cols)
     }
+
+    /** One new session on its way from the tap to its tab. The tap is the confirmation, so it starts at most once. */
+    internal class Launch(
+        val directory: String?,
+        internal val sourceId: String? = null,
+        internal val wanted: MobileTerminalProfile? = null,
+    ) {
+        var pin by mutableStateOf<ServerProfile?>(null)
+            internal set
+        var profiles by mutableStateOf<List<MobileTerminalProfile>>(emptyList())
+            internal set
+        var profile by mutableStateOf<MobileTerminalProfile?>(null)
+            internal set
+        var starting by mutableStateOf(false)
+            internal set
+        var failure by mutableStateOf<Int?>(null)
+            internal set
+        /** The user asked to see the progress. */
+        var detail by mutableStateOf(false)
+            internal set
+        val choosesProfile: Boolean get() = profile == null && failure == null && profiles.size > 1
+        internal var source: Source? = null
+        internal var listing: MobileTerminalDirectory? = null
+        internal var job: Job? = null
+
+        /** True exactly once. */
+        internal fun claimStart(): Boolean {
+            if (profile == null || starting || failure != null) return false
+            starting = true
+            return true
+        }
+
+        companion object {
+            /** Same profile and start folder. An unknown folder stays unknown. */
+            fun duplicate(status: MobileTerminalStatus) =
+                Launch(status.startDirectory, wanted = MobileTerminalProfile(status.profile, status.account))
+        }
+    }
+
     class Choice internal constructor(internal val source: Source, internal val native: MobileTerminalChoice, val status: MobileTerminalStatus)
     class Screen private constructor(
         val rows: List<MobileTerminalRow>,
@@ -308,6 +427,8 @@ internal class RemoteTerminalVisit(
             internal set
         var notice by mutableStateOf<Int?>(null)
             internal set
+        /** Set once the user asked to end this session. */
+        internal var end by mutableStateOf<TerminalEnd?>(null)
         internal var inputRejectionNotice by mutableStateOf<Int?>(null)
         internal var inputRejectionExpiry: Job? = null
         internal var observedPartialInput: MobileTerminalPartialInput? = null
@@ -344,10 +465,14 @@ internal class RemoteTerminalVisit(
                         pins = available
                         removeClosedTabs()
                         prepareFirstSource()
+                        resolveLaunchHost()
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    if (authorized()) notice = R.string.shell_read_error
+                    if (authorized()) {
+                        notice = R.string.shell_read_error
+                        launch?.takeIf { it.pin == null }?.let { failLaunch(it, R.string.shell_read_error) }
+                    }
                 }
             }
         }
@@ -395,6 +520,15 @@ internal class RemoteTerminalVisit(
         resumeRetry = null
         dismissOpen()
         dismissEnd()
+        dismissTabEnd()
+        dismissTabMenu()
+        val started = launch?.takeIf { it.starting }
+        if (started == null) cancelLaunch()
+        else {
+            // The host may already have opened it.
+            started.job?.cancel()
+            failLaunch(started, R.string.shell_outcome_unknown)
+        }
     }
 
     fun present(target: ResumeTarget?): Boolean {
@@ -414,7 +548,9 @@ internal class RemoteTerminalVisit(
     }
 
     fun resumeTarget(): ResumeTarget? =
-        resumeTarget ?: closedTarget ?: (active ?: tabs.lastOrNull { it.window != null } ?: tabs.lastOrNull())?.let(::captureResume)
+        resumeTarget ?: closedTarget ?: tabs.filter { it.end == null }.let { kept ->
+            kept.firstOrNull { it === active } ?: kept.lastOrNull { it.window != null } ?: kept.lastOrNull()
+        }?.let(::captureResume)
 
     private fun recoverable(tab: Tab): Boolean =
         tab.window == null && tab.status.phase == MobileTerminalPhase.UNKNOWN && access.current(tab.source.pin)
@@ -428,9 +564,8 @@ internal class RemoteTerminalVisit(
         }
 
     private fun reconnectPin(tab: Tab): ServerProfile? {
-        if (active !== tab || !visible() || busy || !recoverable(tab)) return null
-        val sourceScope = tab.source.pin.chatgptGatewayScope()
-        return pins.firstOrNull { it.chatgptGatewayScope() == sourceScope && access.current(it) }
+        if (active !== tab || !visible() || busy || tab.end != null || !recoverable(tab)) return null
+        return pinFor(tab)
     }
 
     fun canReconnect(tab: Tab): Boolean = reconnectPin(tab) != null
@@ -445,6 +580,8 @@ internal class RemoteTerminalVisit(
     }
 
     private fun captureResume(tab: Tab): ResumeTarget? {
+        // Never reattach a session that the user asked to end.
+        if (tab.end != null) return null
         val status = tab.status
         if (status.phase != MobileTerminalPhase.ATTACHED && status.phase != MobileTerminalPhase.UNKNOWN) return null
         return ResumeTarget(
@@ -528,11 +665,14 @@ internal class RemoteTerminalVisit(
     }
 
     fun hide() {
-        val shouldRefresh = tabs.isNotEmpty() || pendingOperation != null
+        val shouldRefresh = tabs.isNotEmpty() || pendingOperation != null || launch?.starting == true
         presenting = false
         showSources()
         dismissOpen()
         dismissEnd()
+        dismissTabEnd()
+        dismissTabMenu()
+        cancelLaunch()
         tabs.forEach(::scrub)
         tabs = emptyList()
         if (shouldRefresh) refresh()
@@ -547,28 +687,38 @@ internal class RemoteTerminalVisit(
         clearDirectory()
         receipts = emptyList()
         selected = try {
-            known.firstOrNull { it.pin === pin && live(it) } ?: run {
-                val native = access.openTerminal(pin) ?: return
-                val lease = access.lease(pin, native::retire)
-                if (lease == null) {
-                    native.retire()
-                    native.close()
-                    return
-                }
-                Source(pin, native, lease, scope).also { source ->
-                    known.add(source)
-                    source.scope.launch {
-                        native.awaitRetired()
-                        if (!isClosed) retire(source)
-                    }
-                }
-            }
+            sourceFor(pin) ?: return
         } catch (error: Exception) {
             notice = terminalIssue(error)
             null
         }
         selected?.takeUnless(::live)?.let(::retire)
         refresh()
+    }
+
+    /** The live source of this pin, opened if needed. */
+    private fun sourceFor(pin: ServerProfile): Source? {
+        known.firstOrNull { it.pin === pin && live(it) }?.let { return it }
+        val native = access.openTerminal(pin) ?: return null
+        val lease = access.lease(pin, native::retire)
+        if (lease == null) {
+            native.retire()
+            native.close()
+            return null
+        }
+        return Source(pin, native, lease, scope).also { source ->
+            known.add(source)
+            source.scope.launch {
+                native.awaitRetired()
+                if (!isClosed) retire(source)
+            }
+        }
+    }
+
+    /** The current pin of this tab's host. The one it was opened with can be replaced meanwhile. */
+    private fun pinFor(tab: Tab): ServerProfile? {
+        val sourceScope = tab.source.pin.chatgptGatewayScope()
+        return pins.firstOrNull { it.chatgptGatewayScope() == sourceScope && access.current(it) }
     }
 
     fun showSources() {
@@ -651,14 +801,14 @@ internal class RemoteTerminalVisit(
         if (selectedCurrent(source)) receipts = saved
     }
 
-    fun requestOpen(profile: MobileTerminalProfile, grid: TerminalGrid) {
+    fun requestOpen(profile: MobileTerminalProfile, grid: TerminalGrid, folder: String? = null) {
         val source = selected ?: return
         val directory = source.directory ?: return
-        if (!current(source) || busy || tabs.size >= 4 || profiles.none { it === profile }) return
+        if (!current(source) || busy || !hasTabRoom || profiles.none { it === profile }) return
         cancelResume()
         dismissOpen()
         try {
-            val native = directory.prepareOpen(profile.id, grid.rows, grid.cols)
+            val native = directory.prepare(profile, grid, folder)
             try {
                 plan = Plan(source, profile, native, native.receipt())
             } catch (error: Exception) {
@@ -672,7 +822,7 @@ internal class RemoteTerminalVisit(
 
     fun updateOpenViewport(expected: Plan, grid: TerminalGrid) {
         if (plan === expected && current(expected.source) && !expected.grid.matchesOpenViewport(grid)) {
-            requestOpen(expected.profile, grid)
+            requestOpen(expected.profile, grid, expected.receipt.startDirectory)
         }
     }
 
@@ -684,10 +834,10 @@ internal class RemoteTerminalVisit(
 
     fun open(approved: Plan, viewport: TerminalGrid?) {
         val source = approved.source
-        if (plan !== approved || !approved.grid.matchesOpenViewport(viewport) || !current(source) || busy || tabs.size >= 4) return
+        if (plan !== approved || !approved.grid.matchesOpenViewport(viewport) || !current(source) || busy || !hasTabRoom) return
         val view = navigationEpoch
         plan = null
-        operation(source) {
+        operation(source, { terminalStartIssue(it, attachedInApp()) }) {
             try {
                 approved.native.use {
                     val started = it.start()
@@ -706,7 +856,7 @@ internal class RemoteTerminalVisit(
 
     private fun attach(choice: Choice, resume: ResumeTarget?) {
         if (!ownsChoice(choice) || busy || choice.status.phase != MobileTerminalPhase.DETACHED) return
-        if (tabs.size >= 4 && replacingTab(resume) == null) return
+        if (!hasTabRoom && replacingTab(resume) == null) return
         if (resume == null) cancelResume()
         val view = navigationEpoch
         operation(choice.source) {
@@ -781,7 +931,11 @@ internal class RemoteTerminalVisit(
 
     private fun ownsChoice(choice: Choice) = current(choice.source) && choices.any { it === choice }
 
-    private fun operation(source: Source, work: suspend () -> Unit) {
+    private fun operation(
+        source: Source,
+        issue: (Exception) -> Int = ::terminalIssue,
+        work: suspend () -> Unit,
+    ) {
         if (!current(source) || busy) return
         busy = true
         notice = null
@@ -793,7 +947,7 @@ internal class RemoteTerminalVisit(
                 work()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (current(source)) notice = terminalIssue(error)
+                if (current(source)) notice = issue(error)
             } finally {
                 if (pendingOperationId === operationId) {
                     pendingOperationId = null
@@ -822,14 +976,18 @@ internal class RemoteTerminalVisit(
         window: MobileTerminalWindow,
         view: Long,
         resume: ResumeTarget? = null,
+        launched: Launch? = null,
     ): Boolean {
+        // The host of a launch need not be the selected source.
+        fun accepts() = if (launched == null) current(source) && navigationEpoch == view
+            else visible() && live(source) && launch === launched
         var adopted = false
         var unownedFrame: MobileTerminalFrame? = null
         try {
             val frame = window.nextFrame(0uL) ?: return false
             unownedFrame = frame
             val decoded = withContext(Dispatchers.Default) { decodeFrame(frame) }
-            if (!current(source) || navigationEpoch != view) return false
+            if (!accepts()) return false
             val status = decoded.status
             if (resume != null && !resume.acceptsAttachment(
                     status, access.anchor.device, source.pin.chatgptGatewayScope(), source.recoveryScope,
@@ -838,7 +996,7 @@ internal class RemoteTerminalVisit(
                 return false
             }
             val previous = replacingTab(resume)
-            if (tabs.size >= 4 && previous == null) return false
+            if (tabs.size >= TerminalMaxTabs && previous == null) return false
             val key = WindowKey(status.nodeId, access.anchor.device, status.terminalId, status.writerEpoch)
             if (tabs.any { tab -> tab.key == key }) return false
             val tab = Tab(previous?.number ?: ++nextTab, key, source, window, status).also {
@@ -856,7 +1014,11 @@ internal class RemoteTerminalVisit(
                 tabs = tabs.map { existing -> if (existing === previous) tab else existing }
             }
             adopted = true
-            focusTab(tab)
+            // Whoever changed to another tab during a launch stays there. A focus change would also
+            // void an open or attach that was started meanwhile.
+            if (launched == null || (pendingOperation == null && (navigationEpoch == view || active == null))) {
+                focusTab(tab)
+            }
             // Enter the observer's cleanup scope even if its parent was cancelled.
             tab.observer = source.scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 observe(tab, window, frame, decoded.screen)
@@ -1006,7 +1168,7 @@ internal class RemoteTerminalVisit(
     }
 
     private fun bindWriter(tab: Tab) {
-        if (!presentation.focused) return
+        if (!presentation.focused || tab.end != null) return
         if (!live(tab.source) || tab.status.phase != MobileTerminalPhase.ATTACHED) return
         val epoch = tab.status.writerEpoch
         val lease = tab.window?.focusWriter(epoch) ?: return
@@ -1210,12 +1372,273 @@ internal class RemoteTerminalVisit(
         tabs = tabs.filterNot { it === tab }
     }
 
+    /** Ends the session of this tab. Nothing tells whether a program runs in it, so only an ended one needs no confirmation. */
+    fun requestTabEnd(tab: Tab) {
+        if (!visible() || tabs.none { it === tab } || tab.end === TerminalEnd.Running) return
+        if (terminalEnded(tab.status.phase)) closeTab(tab) else endingTab = tab
+    }
+
+    fun dismissTabEnd() { endingTab = null }
+
+    fun endTab(tab: Tab) {
+        if (endingTab !== tab || !visible()) return
+        endingTab = null
+        runTabEnd(tab)
+    }
+
+    fun retryTabEnd(tab: Tab) {
+        if (!visible() || tab.end == null || tab.end === TerminalEnd.Running) return
+        runTabEnd(tab)
+    }
+
+    /** Closes only the view. The session keeps whatever state it has. */
+    fun closeTabView(tab: Tab) {
+        if (!visible() || tab.end == null || tab.end === TerminalEnd.Running) return
+        closeTab(tab)
+    }
+
+    private fun runTabEnd(tab: Tab) {
+        if (tabs.none { it === tab } || tab.end === TerminalEnd.Running) return
+        // It can end by itself while the confirmation or an unconfirmed result is shown.
+        if (terminalEnded(tab.status.phase)) {
+            closeTab(tab)
+            return
+        }
+        cancelResume()
+        if (active === tab) blur()
+        val window = tab.window
+        val earlier = tab.end as? TerminalEnd.Unconfirmed
+        tab.end = TerminalEnd.Running
+        // Not the source's scope: a source that retires meanwhile must still give a result.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val next = try {
+                if (window != null) {
+                    val result = window.endRemote()
+                    tab.status = result.status
+                    terminalEndResult(result.confirmed)
+                } else endListed(tab)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                terminalEndFailure(error, earlier)
+            }
+            finishTabEnd(tab, next)
+        }
+    }
+
+    /** Without its window the terminal is found in a fresh list. That list is the state query before at most one close. */
+    private suspend fun endListed(tab: Tab): TerminalEnd? {
+        val source = pinFor(tab)?.let(::sourceFor) ?: throw MobileTerminalException.SourceChanged()
+        if (source.recoveryScope != tab.source.recoveryScope) throw MobileTerminalException.IdentityChanged()
+        val directory = source.native.directory()
+        val listed = directory.choices()
+        try {
+            val choice = listed.firstOrNull { tab.receiptTarget.matchesTerminal(it.observed()) }
+                ?: return TerminalEnd.Unconfirmed(R.string.remote_terminal_resume_missing)
+            val observed = choice.observed()
+            tab.status = observed
+            if (terminalEnded(observed.phase)) return null
+            val status = choice.closeRemote()
+            tab.status = status
+            return terminalEndResult(terminalEnded(status.phase))
+        } finally {
+            listed.forEach { it.close() }
+            directory.close()
+        }
+    }
+
+    private fun finishTabEnd(tab: Tab, next: TerminalEnd?) {
+        when {
+            next == null -> closeTab(tab)
+            tabs.any { it === tab } -> tab.end = next
+            authorized() -> notice = R.string.terminal_tab_end_unconfirmed
+        }
+    }
+
+    private fun closeTab(tab: Tab) {
+        if (tabs.none { it === tab }) return
+        val wasActive = active === tab
+        val next = if (wasActive) terminalNeighbour(tabs, tab) else null
+        if (endingTab === tab) dismissTabEnd()
+        if (tabMenu === tab) dismissTabMenu()
+        if (wasActive) blur()
+        scrub(tab)
+        tabs = tabs.filterNot { it === tab }
+        if (!wasActive) return
+        navigationEpoch++
+        active = next
+        if (next != null) bindWriter(next) else if (visible()) refresh()
+    }
+
+    fun showTabMenu(tab: Tab) {
+        if (visible() && tabs.any { it === tab }) tabMenu = tab
+    }
+
+    fun dismissTabMenu() { tabMenu = null }
+
+    /** Opens another session. While one is on its way, a second tap only shows its progress. */
+    fun requestNew() {
+        val running = launch
+        if (running != null) running.detail = true
+        else if (begin(Launch(null))) resolveLaunchHost()
+    }
+
+    /** Opens a new session with the host, profile and start folder of this one. */
+    fun duplicate(tab: Tab) {
+        if (!visible() || tabs.none { it === tab }) return
+        val next = Launch.duplicate(tab.status)
+        if (!begin(next) || next.failure != null) return
+        val pin = pinFor(tab)
+        if (pin == null) failLaunch(next, R.string.shell_source_changed) else chooseHost(next, pin)
+    }
+
+    /**
+     * Opens a session in this folder of the host with this server node id. False if this view is
+     * not shown or another session is still being opened. A failure is shown in the terminal.
+     */
+    fun openIn(sourceId: String, directory: String): Boolean {
+        if (!begin(Launch(directory, sourceId))) return false
+        resolveLaunchHost()
+        return true
+    }
+
+    private fun begin(next: Launch): Boolean {
+        if (!visible()) return false
+        // Two quick taps open one session.
+        if (launch?.let { it.failure == null } == true) return false
+        cancelLaunch()
+        launch = next
+        if (!hasTabRoom || attachedInApp() >= TerminalMaxTabs) failLaunch(next, R.string.shell_limit)
+        else cancelResume()
+        return true
+    }
+
+    /** Runs again when the pins arrive. Several hosts without a wish wait for the user. */
+    private fun resolveLaunchHost() {
+        val pending = launch?.takeIf { it.pin == null && it.failure == null } ?: return
+        if (pins.isEmpty()) return
+        if (pending.sourceId == null) {
+            pins.singleOrNull()?.let { chooseHost(pending, it) }
+            return
+        }
+        val pin = pins.singleOrNull { it.serverNodeId == pending.sourceId }
+        if (pin == null) failLaunch(pending, R.string.terminal_tab_host_missing) else chooseHost(pending, pin)
+    }
+
+    fun chooseHost(expected: Launch, pin: ServerProfile) {
+        if (launch !== expected || expected.pin != null || expected.failure != null || !visible()) return
+        if (pins.none { it === pin } || !access.current(pin)) {
+            failLaunch(expected, R.string.shell_source_changed)
+            return
+        }
+        expected.pin = pin
+        expected.job = scope.launch {
+            try {
+                val source = sourceFor(pin) ?: throw MobileTerminalException.SourceChanged()
+                // Its own listing: the one of the Sources view closes with every refresh.
+                val listing = source.native.directory()
+                if (launch !== expected) {
+                    listing.close()
+                    return@launch
+                }
+                expected.source = source
+                expected.listing = listing
+                if (expected.directory != null && !listing.supportsDirectory()) {
+                    throw MobileTerminalException.UpdateRequired()
+                }
+                val offered = terminalLaunchProfiles(listing.profiles(), expected.wanted)
+                expected.profiles = offered
+                if (offered.isEmpty()) {
+                    failLaunch(
+                        expected,
+                        if (expected.wanted != null) R.string.shell_profile_changed else R.string.terminal_tab_no_profile,
+                    )
+                } else {
+                    expected.profile = offered.singleOrNull()
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                failLaunch(expected, terminalIssue(error))
+            }
+        }
+    }
+
+    fun chooseProfile(expected: Launch, profile: MobileTerminalProfile) {
+        if (launch !== expected || !expected.choosesProfile || expected.profiles.none { it === profile }) return
+        expected.profile = profile
+    }
+
+    /** Starts a resolved launch. An uncertain start is reported and never repeated. */
+    fun startLaunch(expected: Launch, grid: TerminalGrid) {
+        if (launch !== expected || !visible() || pendingOperation != null || expected.starting) return
+        val source = expected.source ?: return
+        val listing = expected.listing ?: return
+        val profile = expected.profile ?: return
+        if (tabs.size >= TerminalMaxTabs) {
+            failLaunch(expected, R.string.shell_limit)
+            return
+        }
+        if (!expected.claimStart()) return
+        val view = navigationEpoch
+        expected.job = scope.launch {
+            try {
+                val opened = listing.prepare(profile, grid, expected.directory).use {
+                    val window = it.start().window
+                    window != null && adopt(source, window, view, launched = expected)
+                }
+                if (opened) releaseLaunch(expected) else failLaunch(expected, R.string.shell_outcome_unknown)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                failLaunch(expected, terminalStartIssue(error, attachedInApp()))
+            }
+            try {
+                if (selectedCurrent(source)) refreshReceipts(source)
+            } catch (error: Exception) {
+                // The next refresh reads the receipts again and reports the reason.
+                if (error is CancellationException) throw error
+            }
+        }
+    }
+
+    fun dismissLaunch(expected: Launch) {
+        if (launch !== expected) return
+        if (expected.starting) expected.detail = false else cancelLaunch()
+    }
+
+    private fun failLaunch(expected: Launch, issue: Int) {
+        if (launch !== expected) return
+        expected.failure = issue
+        expected.starting = false
+        closeListing(expected)
+    }
+
+    private fun releaseLaunch(expected: Launch) {
+        closeListing(expected)
+        if (launch === expected) launch = null
+    }
+
+    private fun cancelLaunch() {
+        val cancelled = launch ?: return
+        cancelled.job?.cancel()
+        releaseLaunch(cancelled)
+    }
+
+    private fun closeListing(expected: Launch) {
+        expected.listing?.close()
+        expected.listing = null
+    }
+
     private fun removeClosedTabs() {
         if (active?.let { !access.current(it.source.pin) } == true) {
             blur()
             active = null
         }
-        tabs = tabs.filter { it === active || it.window != null || recoverable(it) }
+        tabs = tabs.filter {
+            it === active || it.window != null || recoverable(it) ||
+                // The result of a requested end is still shown.
+                (it.end != null && access.current(it.source.pin))
+        }
+        if (tabs.none { it === endingTab }) dismissTabEnd()
+        if (tabs.none { it === tabMenu }) dismissTabMenu()
     }
 
     private fun scrub(tab: Tab, retainRecovery: Boolean = false) {
@@ -1321,6 +1744,7 @@ internal class RemoteTerminalVisit(
         closedTarget = resumeTarget()
         isClosed = true
         presentation.presenter?.let(presentation::release)
+        cancelLaunch()
         showSources()
         known.toList().forEach(::retire)
         tabs = emptyList()

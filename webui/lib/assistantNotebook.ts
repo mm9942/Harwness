@@ -26,7 +26,9 @@ export type NotebookCommand =
   | { op: "delete"; review: string }
   | { op: "preview_full_create"; id: string; content: NoteContent }
   | { op: "preview_full"; note: string; edit: NoteEdit; schedules?: ScheduleChoice }
-  | { op: "apply_full"; review: string; edit: NoteEdit };
+  | { op: "apply_full"; review: string; edit: NoteEdit }
+  | { op: "runs"; schedule: string }
+  | { op: "save_run"; run: string };
 
 export const scheduleKinds = {
   reminder: "Erinnerung", research: "Recherche", setup_health: "Einrichtungsprüfung",
@@ -61,6 +63,26 @@ export type Schedule = {
   last_run_at: string | null; last_change: boolean | null;
 };
 
+export type RunChange = "baseline" | "no_match" | "unchanged" | "appeared" | "removed" | "changed";
+export type RunGap = "refused" | "redirect" | "gone" | "unreachable" | "timeout" | "unsupported" | "too_large"
+  | "stale" | "untrusted" | "interrupted" | "budget_exhausted" | "pending_domain";
+export type RunEvidence = "available" | "withdrawn" | "expired";
+export type RunOutcome =
+  | { kind: "delivered" }
+  | { kind: "measured"; url: string; observed_at: string; change: RunChange; compared_with?: string;
+      digest: string; evidence: RunEvidence; excerpt?: string }
+  | { kind: "checked"; observed_at: string; change: RunChange }
+  | { kind: "unavailable"; gap: RunGap };
+export type RunReport = {
+  partial: boolean; findings: { text: string; evidence: string[] }[]; gaps: RunGap[]; next_step?: string;
+};
+export type RunRow = {
+  work: string; due_at: string; completed_at: string; outcome: RunOutcome;
+  report?: RunReport; saved_note?: string;
+  // One-use handle, only for an available result without a note.
+  save: string | null;
+};
+
 type Review = {
   status: "review"; valid_ms: number; writable: boolean; review: string;
   id: string; expected: string; delete: boolean;
@@ -70,6 +92,7 @@ type Review = {
 export type Choice = { edit: NoteEdit; schedules: LinkedSchedule[] };
 
 type Access = { valid_ms: number; writable: boolean; review?: Review };
+export type RunHistory = Access & { status: "runs"; schedule: string; rows: RunRow[]; more: string | null };
 export type Notes = Access & { status: "notes"; full?: true; rows: Note[]; more: string | null };
 export type Opened = Access & {
   status: "note"; note: Note; text: string;
@@ -81,7 +104,10 @@ export type Notebook = Notes | Opened | Suggested
   | { status: "saved"; id: string; revision: string; current: string; replay: boolean; deleted: boolean }
   | { status: "conflict"; id: string; current: string | null }
   | { status: "protected"; id: string }
-  | { status: "unavailable" | "changed" | "uncertain" };
+  | { status: "unavailable" | "changed" | "uncertain" }
+  | RunHistory
+  | { status: "run_saved"; schedule: string; note: string; revision: string; replay: boolean }
+  | { status: "run_refused"; schedule: string };
 
 export function noteId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);
@@ -150,6 +176,34 @@ export function schedule(row: Schedule) {
     && (row.runs === 0 ? row.last_run_at === null : date(row.last_run_at))
     && (row.last_change === null || (row.runs > 0 && typeof row.last_change === "boolean"));
 }
+function plain(value: unknown, length: number): value is string {
+  return noteText(value) && label(value, length);
+}
+function outcome(value: RunOutcome) {
+  // Unknown words are shown as unsupported, but a gap never carries a change.
+  switch (value?.kind) {
+    case "delivered": return true;
+    case "unavailable": return typeof value.gap === "string" && !("change" in value);
+    case "checked": return date(value.observed_at) && typeof value.change === "string";
+    case "measured": return plain(value.url, 2048) && date(value.observed_at) && typeof value.change === "string"
+      && isToken(value.digest) && typeof value.evidence === "string"
+      && (value.compared_with === undefined || plain(value.compared_with, 256))
+      && (value.excerpt === undefined || (value.evidence === "available" && plain(value.excerpt, 640)));
+    default: return false;
+  }
+}
+function report(value: RunReport) {
+  return typeof value.partial === "boolean" && Array.isArray(value.findings)
+    && value.findings.every(item => plain(item?.text, 4096))
+    && Array.isArray(value.gaps) && value.gaps.every(gap => typeof gap === "string")
+    && (value.next_step === undefined || plain(value.next_step, 4096));
+}
+function runRow(row: RunRow) {
+  return plain(row.work, 256) && date(row.due_at) && date(row.completed_at) && outcome(row.outcome)
+    && (row.report === undefined || report(row.report)) && (row.saved_note === undefined || noteId(row.saved_note))
+    && (row.save === null || (isToken(row.save) && row.saved_note === undefined
+      && row.outcome.kind === "measured" && row.outcome.evidence === "available"));
+}
 
 export function readNotebook(data: unknown, op: NotebookCommand, previous?: Notebook, history?: History): Notebook {
   const view = data as Exclude<Notebook, Suggested> | Review | { status: "renewed"; valid_ms: number; writable: boolean }
@@ -158,7 +212,7 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
   if (view.status === "unavailable" || view.status === "changed" || view.status === "uncertain") {
     return { status: view.status };
   }
-  if (["note", "notes", "scheduled", "renewed", "review", "suggestion", "choice"].includes(view.status) && !("valid_ms" in view)) throw Error();
+  if (["note", "notes", "scheduled", "renewed", "review", "suggestion", "choice", "runs"].includes(view.status) && !("valid_ms" in view)) throw Error();
   if ("valid_ms" in view && (!Number.isInteger(view.valid_ms) || view.valid_ms < 0
     || view.valid_ms > 90_000 || typeof view.writable !== "boolean")) throw Error();
   // A view never moves between the two notebook versions.
@@ -228,6 +282,24 @@ export function readNotebook(data: unknown, op: NotebookCommand, previous?: Note
         throw Error();
       }
       return { ...previous, valid_ms: view.valid_ms, review: view };
+    }
+    case "runs": {
+      if (op.op === "more") {
+        if (previous?.status !== "runs" || previous.more !== op.cursor || previous.schedule !== view.schedule) throw Error();
+      } else if (op.op !== "runs" || op.schedule !== view.schedule) throw Error();
+      if (!noteId(view.schedule) || !Array.isArray(view.rows) || view.rows.length > 6 || !view.rows.every(runRow)
+        || (view.more !== null && (!isToken(view.more) || view.rows.length !== 6))
+        || (!view.writable && view.rows.some(row => row.save !== null))
+        || new Set(view.rows.map(row => row.work)).size !== view.rows.length) throw Error();
+      return view;
+    }
+    case "run_saved":
+    case "run_refused": {
+      if (op.op !== "save_run" || previous?.status !== "runs" || previous.schedule !== view.schedule
+        || !previous.rows.some(row => row.save === op.run)) throw Error();
+      if (view.status === "run_saved" && (!noteId(view.note) || !revision(view.revision)
+        || typeof view.replay !== "boolean")) throw Error();
+      return view;
     }
     case "saved":
     case "protected":

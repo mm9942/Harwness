@@ -288,7 +288,7 @@ Keep this local command open while access is needed.
 
 `harw diagnose allow` shows the remaining time and the running captures and
 subscriptions. If it was started with `--capture`, type `s` and press Enter to
-stop only the captures. `harw session list --device "$ALIAS" --json` returns
+stop only the captures. `harw session list --host "$ALIAS" --json` returns
 the exact IDs of the sessions that the host authorizes for this device.
 
 ```sh

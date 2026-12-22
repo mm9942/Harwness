@@ -19,6 +19,7 @@ class SettingsHubTest {
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.Commands))
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.AssistantLocal))
         assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.AssistantCloud))
+        assertEquals(SettingsRoute.Hub, settingsParent(SettingsRoute.SystemSetup))
         assertEquals(SettingsRoute.AssistantLocal, settingsParent(SettingsRoute.Uias))
         assertNull(settingsParent(SettingsRoute.PersonalUia))
     }

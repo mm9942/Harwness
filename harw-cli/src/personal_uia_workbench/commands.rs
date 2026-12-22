@@ -156,6 +156,8 @@ enum Command {
     },
     /// Verwaltet Forschungsthemen mit Fragen, konkurrierenden Erklärungen und Belegen.
     Topic(super::topics::Args),
+    /// Lesende Beobachtungen anlegen, anzeigen und entfernen.
+    Watch(super::watches::Args),
     /// Einmalige, ausdrücklich geprüfte Diagnose eines freigegebenen Endpunkts.
     Diagnose(super::diagnosis::Args),
     /// Prüft oder erteilt dem ausgewählten Owner-Gerät Zugriff auf dieses Notizbuch.
@@ -501,8 +503,13 @@ fn local_command(
         }
         _ => (None, None, None),
     };
+    // Reading a source can open the notebook itself.
+    let seen = match &command {
+        Command::Watch(args) => super::watches::look(home, target, args)?,
+        _ => None,
+    };
     with_owner(home, target, None, |owner, session| {
-        dispatch(owner, session, command, input, turn, topic)
+        dispatch(owner, session, command, input, turn, topic, seen)
     })
 }
 
@@ -548,6 +555,7 @@ fn dispatch(
     input: Option<NoteContent>,
     turn: Option<AssistantOwnerWorkReference>,
     topic: Option<TopicContent>,
+    seen: Option<super::watches::Sighting>,
 ) -> Result<Value, HostError> {
     match command {
         Command::Enable { confirm } => return enrollment(owner, session, true, confirm.as_deref()),
@@ -561,6 +569,9 @@ fn dispatch(
         Command::Planning(args) => super::planning::manage(owner, session, &binding, args),
         Command::Scheduling(args) => super::scheduling::manage(owner, session, &binding, args),
         Command::Topic(args) => super::topics::manage(owner, session, &binding, args, topic),
+        Command::Watch(args) => {
+            super::watches::manage(owner, session, &binding, args, seen.as_ref())
+        }
         Command::Share { access, confirm } => {
             sharing(owner, session, &binding, access, confirm.as_deref())
         }
@@ -936,11 +947,16 @@ fn enrollment(
             "remote_setup_read": "approved_handoff_time_and_own_active_health_observation_only",
             "access": ["read_and_edit_all_notes", "review_own_reminders", "review_exact_public_sources","review_handed_off_local_setup_health"],
             "existing_schedules_on_this_device_will_stop": previous.is_some(),
+            "existing_watches_on_this_device_will_end": previous.is_some(),
             "model_access": false, "automatic_research": false,
         }));
     }
     if let Some(previous) = &previous {
         session.state.diagnosis.withdraw(previous);
+        session
+            .state
+            .watches
+            .retain(|watch| &watch.binding != previous);
         session
             .state
             .scheduling
@@ -1025,6 +1041,7 @@ fn sharing(
             "can_edit_research_topics":next == Access::Edit,
             "can_stop_or_keep_schedules_of_this_enrollment_when_their_note_changes":next == Access::Edit,
             "revokes_schedule_controls_and_their_pending_reminders":session.state.scheduling.iter().any(|grant|&grant.binding==binding),
+            "ends_watches_created_through_this_device":session.state.watches.iter().any(|watch|watch.granted && &watch.binding==binding),
             "can_start_jobs":false, "can_read_diagnoses":false, "can_grant_access":false,
             "model_access":false, "separate_setup_projection_unchanged":true,
         }));
@@ -1706,6 +1723,7 @@ mod link_tests {
             planning: Vec::new(),
             scheduling: Vec::new(),
             diagnosis: Default::default(),
+            watches: Vec::new(),
         };
         Ok((state, key))
     }

@@ -1380,3 +1380,323 @@ fn command(change: &Change, review: &str) -> String {
     }
     line
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const LANGUAGE: UiLanguage = UiLanguage::English;
+    const ALL: Rights = Rights {
+        admit: true,
+        cancel: true,
+        steer: true,
+    };
+
+    #[derive(clap::Parser)]
+    struct Shell {
+        #[command(flatten)]
+        arguments: Arguments,
+    }
+
+    fn parsed(line: &str) -> TestResult<Action> {
+        // The texts contain no quoted quotes here, so this split is exact.
+        let line = line.strip_prefix("work ").ok_or("command")?;
+        let mut words = vec!["work".to_owned()];
+        for (index, part) in line.split('\'').enumerate() {
+            if index % 2 == 1 {
+                words.push(part.to_owned());
+            } else {
+                words.extend(part.split_whitespace().map(str::to_owned));
+            }
+        }
+        Ok(Shell::try_parse_from(words)?.arguments.action()?)
+    }
+
+    fn target() -> Target {
+        Target {
+            work: "w-1".into(),
+            kind: Kind::Job,
+            title: Some("Compare offers".into()),
+            state: harw_protocol::uia::AssistantWorkState::Running,
+            revision: 4,
+            lease_epoch: 2,
+            can_cancel: true,
+            can_steer: false,
+            can_pause: true,
+            can_resume: false,
+        }
+    }
+
+    fn message() -> Message {
+        Message {
+            id: ItemId("personal-1".into()),
+            text: Zeroizing::new("Compare the offers".into()),
+            digest: ContentDigest::of(b"Compare the offers"),
+        }
+    }
+
+    fn receipt(operation: Operation, outcome: Done) -> Receipt {
+        Receipt {
+            request_id: "work-1".into(),
+            operation,
+            work: "w-1".into(),
+            outcome,
+            revision: None,
+            recorded_at: Timestamp::UNIX_EPOCH,
+            replay: false,
+        }
+    }
+
+    fn shown_operations(page: &Page) -> Vec<Operation> {
+        page.options
+            .iter()
+            .filter_map(|row| match &row.command {
+                Command::Domain(Domain::WorkControl(Action::Preview { change, .. })) => {
+                    Some(change.operation())
+                }
+                Command::EditNote(NoteEditor::Work(input)) => Some(input.change.operation()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_possible_and_permitted_changes_are_offered() {
+        let page = target_page(LANGUAGE, &target(), ALL, "page");
+        assert_eq!(
+            shown_operations(&page),
+            [Operation::Pause, Operation::Cancel]
+        );
+        assert!(page.text.iter().any(|row| row.contains("budget keeps")));
+
+        let cancel = Rights {
+            cancel: true,
+            ..Rights::default()
+        };
+        let page = target_page(LANGUAGE, &target(), cancel, "page");
+        assert_eq!(shown_operations(&page), [Operation::Cancel]);
+
+        let page = target_page(LANGUAGE, &target(), Rights::default(), "page");
+        assert!(page.options.is_empty() && page.commands.is_empty());
+        assert!(page.text.iter().any(|row| row.contains("cannot change")));
+
+        let mut waiting = target();
+        waiting.can_steer = true;
+        waiting.can_resume = true;
+        let page = target_page(LANGUAGE, &waiting, ALL, "page");
+        assert_eq!(
+            shown_operations(&page),
+            [
+                Operation::Pause,
+                Operation::Resume,
+                Operation::Steer,
+                Operation::Cancel
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_outcome_offers_no_new_attempt() {
+        for operation in [
+            Operation::Admit,
+            Operation::Cancel,
+            Operation::Steer,
+            Operation::Pause,
+            Operation::Resume,
+        ] {
+            let page = receipt_page(LANGUAGE, &receipt(operation, Done::Unconfirmed));
+            assert!(page.text[0].contains("unknown") && page.text[0].contains("not repeated"));
+            assert_eq!(page.options.len(), 1);
+            assert!(matches!(
+                &page.options[0].command,
+                Command::Domain(Domain::WorkControl(Action::Inspect { work })) if work == "w-1"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_requested_stop_is_not_shown_as_a_stop() {
+        let requested = receipt_page(LANGUAGE, &receipt(Operation::Cancel, Done::Requested));
+        assert!(requested.text[0].contains("not confirmed"));
+        assert!(matches!(
+            &requested.options[0].command,
+            Command::Domain(Domain::WorkControl(Action::Receipt { request_id }))
+                if request_id == "work-1"
+        ));
+        let stopped = receipt_page(LANGUAGE, &receipt(Operation::Cancel, Done::Cancelled));
+        assert!(stopped.text[0].contains("confirmed the end"));
+        assert_eq!(stopped.options.len(), 1);
+        let told = receipt_page(LANGUAGE, &receipt(Operation::Steer, Done::Delivered));
+        assert!(told.text[0].contains("does not show"));
+    }
+
+    #[test]
+    fn a_change_is_sent_only_after_its_exact_confirmation() -> TestResult {
+        let change = Change::Cancel {
+            work: "w-1".into(),
+            expected: 4,
+            lease_epoch: 2,
+        };
+        let end = Timestamp::from_second(100)?;
+        let target = target();
+        let subject = Subject {
+            target: Some(&target),
+            workspace: None,
+        };
+        let apply = Action::Apply {
+            request_id: "work-1".into(),
+            change: change.clone(),
+            approval: "cd".repeat(32),
+            until: end,
+            review: "page".into(),
+        };
+        let page = preview_page(LANGUAGE, &subject, apply).ok_or("page")?;
+        let question = page.options[0].confirmation.as_deref().ok_or("question")?;
+        assert!(question.contains("Compare offers") && question.contains("cannot continue"));
+        for command in [
+            page.options[0].command.clone(),
+            Command::Domain(Domain::WorkControl(parsed(&page.commands[0])?)),
+        ] {
+            assert!(matches!(
+                command,
+                Command::Domain(Domain::WorkControl(Action::Apply {
+                    request_id, change: sent, approval, until, review,
+                })) if request_id == "work-1" && sent == change
+                    && approval == "cd".repeat(32) && until == end && review == "page"
+            ));
+        }
+        let (unnamed, _) = page.commands[0].split_once(" --request").ok_or("request")?;
+        assert!(parsed(unnamed).is_err());
+        assert!(preview_page(LANGUAGE, &subject, Action::Open).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn new_work_needs_a_right_and_a_workspace_of_the_host() -> TestResult {
+        let names = ["notes".to_owned()];
+        let page = start_page(LANGUAGE, &message(), ALL, &names, "page");
+        assert!(matches!(
+            &page.options[0].command,
+            Command::EditNote(NoteEditor::Work(TextInput {
+                change: Change::Admit { source, source_digest, thread: None, objective, workspace },
+                review,
+            })) if source.as_str() == "personal-1"
+                && *source_digest == ContentDigest::of(b"Compare the offers")
+                && objective == "Compare the offers"
+                && workspace.as_deref() == Some("notes")
+                && review == "page"
+        ));
+        assert!(matches!(
+            parsed(&page.commands[0])?,
+            Action::Preview { change: Change::Admit { objective, .. }, .. }
+                if objective == "Compare the offers"
+        ));
+
+        let none = start_page(LANGUAGE, &message(), ALL, &[], "page");
+        assert!(none.options.is_empty() && none.text[1].contains("no workspace"));
+        let refused = start_page(LANGUAGE, &message(), Rights::default(), &names, "page");
+        assert!(refused.options.is_empty());
+
+        let mut long = message();
+        long.text = Zeroizing::new("a".repeat(5_000));
+        let page = start_page(LANGUAGE, &long, ALL, &names, "page");
+        assert!(matches!(
+            &page.options[0].command,
+            Command::EditNote(NoteEditor::Work(TextInput {
+                change: Change::Admit { objective, .. },
+                ..
+            })) if objective.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_alone_starts_nothing() -> TestResult {
+        assert!(matches!(
+            parsed("work start --item personal-1")?,
+            Action::Start { item } if item == "personal-1"
+        ));
+        // A confirmation without the reviewed task is refused.
+        assert!(
+            parsed(
+                "work start --item personal-1 --confirm ab --until 1970-01-01T00:01:40Z --request work-1"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_rights_end_with_the_selection_and_an_open_request_stays() -> TestResult {
+        let instance = serde_json::from_value(json!({
+            "scope": {"issuer": "issuer", "issuer_key_fingerprint": vec![1u8; 32],
+                "tenant": "t", "user_id": "owner"}, "instance_id": "one",
+        }))?;
+        let mut state = State {
+            rights: Some(ALL),
+            asked: Some(Instant::now()),
+            open: Some(Open {
+                instance,
+                request_id: "work-1".into(),
+            }),
+        };
+        state.retire();
+        assert!(state.rights.is_none() && state.asked.is_none());
+        state.settle("work-2");
+        assert!(state.open.is_some());
+        state.settle("work-1");
+        assert!(state.open.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn every_request_has_its_own_valid_name() -> Result<(), String> {
+        let (first, second) = (request_id()?, request_id()?);
+        assert_ne!(first, second);
+        assert!(first.len() <= 96 && !first.contains(' '));
+        Ok(())
+    }
+
+    /// A key missing from the catalogs would silently stay English.
+    #[test]
+    fn every_change_and_outcome_is_translated() {
+        let german = UiLanguage::German;
+        for operation in [
+            Operation::Admit,
+            Operation::Cancel,
+            Operation::Steer,
+            Operation::Pause,
+            Operation::Resume,
+        ] {
+            assert_ne!(
+                operation_name(german, operation),
+                operation_name(LANGUAGE, operation)
+            );
+            assert_ne!(
+                confirm_name(german, operation),
+                confirm_name(LANGUAGE, operation)
+            );
+            assert_ne!(effect(german, operation), effect(LANGUAGE, operation));
+            for outcome in [
+                Done::Admitted,
+                Done::Requested,
+                Done::Delivered,
+                Done::Cancelled,
+                Done::Paused,
+                Done::Resumed,
+                Done::AlreadyTerminal,
+                Done::Unconfirmed,
+            ] {
+                assert_ne!(
+                    outcome_text(german, operation, outcome),
+                    outcome_text(LANGUAGE, operation, outcome)
+                );
+            }
+        }
+        assert_ne!(refused(german), refused(LANGUAGE));
+    }
+}

@@ -1,8 +1,9 @@
-//! Single commit point for private notes, research topics, reviewed calendar
-//! and publication receipts. The small cleartext routing prefix contains only
-//! a revision, device ID and next UTC wake. It is authenticated with the
-//! encrypted body and never grants authority. A sweep can skip idle notebooks
-//! without decrypting notes or touching AuthHub.
+//! Single commit point for private notes, research topics, reviewed calendar,
+//! watches and publication receipts. The small cleartext routing prefix
+//! contains only a revision, device ID and next UTC wake, and the devices with
+//! running watches. It is authenticated with the encrypted body and never
+//! grants authority. A sweep can skip idle notebooks without decrypting notes
+//! or touching AuthHub.
 
 use std::{
     collections::BTreeSet,
@@ -22,9 +23,13 @@ use harw_knowledge::workbench::{
     assistant::{AssistantScope, Notebook},
     topic::Availability,
 };
-use harw_ops::workbench::agenda::{
-    Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
+use harw_ops::workbench::{
+    agenda::{
+        Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
+    },
+    watch::Watch,
 };
+use harw_protocol::uia::AssistantWatchStatus;
 use harw_session_host::{
     HostError,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
@@ -69,6 +74,9 @@ struct Header {
     version: u8,
     revision: u64,
     wake: Vec<Wake>,
+    /// Devices whose watches need the next pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    watching: Vec<DeviceId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +95,8 @@ pub(super) struct State {
     pub(super) scheduling: Vec<super::scheduling::Grant>,
     #[serde(default, skip_serializing_if = "super::diagnosis::History::empty")]
     pub(super) diagnosis: super::diagnosis::History,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) watches: Vec<Watch>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,6 +111,7 @@ impl State {
     fn valid_sharing(&self, revision: u64) -> bool {
         super::scheduling::valid(self, revision)
             && super::planning::valid(&self.planning, &self.enrolled, revision)
+            && super::watches::valid(self, revision)
             && self.sharing.len() <= self.enrolled.len()
             && self.sharing.iter().enumerate().all(|(index, share)| {
                 share.revision.get() <= revision
@@ -128,6 +139,21 @@ impl State {
                     at,
                 })
             })
+            .collect()
+    }
+
+    /// Devices with an active watch or an undelivered event.
+    fn watching(&self) -> Vec<DeviceId> {
+        self.enrolled
+            .iter()
+            .filter(|binding| {
+                self.watches.iter().any(|watch| {
+                    &watch.binding == *binding
+                        && (watch.status == AssistantWatchStatus::Active
+                            || !watch.pending.is_empty())
+                })
+            })
+            .map(|binding| binding.device.clone())
             .collect()
     }
 
@@ -261,7 +287,11 @@ fn routing(file: &mut File) -> Result<(Header, Vec<u8>), HostError> {
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
     let header: Header = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if header.version != 1 || header.revision == 0 || header.wake.len() > MAX_DEVICES {
+    if header.version != 1
+        || header.revision == 0
+        || header.wake.len() > MAX_DEVICES
+        || header.watching.len() > MAX_DEVICES
+    {
         return Err(unavailable());
     }
     Ok((header, bytes))
@@ -297,6 +327,16 @@ pub(super) fn due_devices(dir: &File, now: Timestamp) -> Result<Vec<DeviceId>, H
         .filter(|row| row.at <= now)
         .map(|row| row.device)
         .collect())
+}
+
+/// Also only a routing hint, see [`due_devices`]. Whether a watch is due is
+/// known after decrypting.
+pub(super) fn watching_devices(dir: &File) -> Result<Vec<DeviceId>, HostError> {
+    let Some(mut file) = data(dir)? else {
+        return Ok(Vec::new());
+    };
+    let (header, _) = routing(&mut file)?;
+    Ok(header.watching)
 }
 
 pub(super) struct Session<'a> {
@@ -403,6 +443,7 @@ impl<'a> Session<'a> {
                     planning: Vec::new(),
                     scheduling: Vec::new(),
                     diagnosis: Default::default(),
+                    watches: Vec::new(),
                 },
             });
         };
@@ -426,6 +467,7 @@ impl<'a> Session<'a> {
             || !state.valid_sharing(header.revision)
             || !state.diagnosis.valid(&state.enrolled)
             || state.wake() != header.wake
+            || state.watching() != header.watching
         {
             return Err(unavailable());
         }
@@ -481,6 +523,7 @@ impl<'a> Session<'a> {
             version: 1,
             revision,
             wake: self.state.wake(),
+            watching: self.state.watching(),
         })
         .map_err(|_| unavailable())?;
         let bytes = Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| unavailable())?);
@@ -545,8 +588,8 @@ impl Target {
         Ok(found)
     }
 
-    /// End every schedule except the kept reservations, then withdraw planning,
-    /// scheduling and sharing. Notes and enrolled devices stay as they are.
+    /// End every schedule except the kept reservations and every watch, then
+    /// withdraw planning, scheduling and sharing. Notes and enrolled devices stay as they are.
     ///
     /// The instance is already paused, so this only reduces and asks for no
     /// device grant. The caller holds the exact catalog record and the epoch.
@@ -585,8 +628,10 @@ impl Target {
             scope,
         };
         let state = &mut session.state;
-        let mut changed =
-            !state.scheduling.is_empty() || !state.planning.is_empty() || !state.sharing.is_empty();
+        let mut changed = !state.scheduling.is_empty()
+            || !state.planning.is_empty()
+            || !state.sharing.is_empty()
+            || !state.watches.is_empty();
         for row in &mut state.agenda.entries {
             if row.status.active() {
                 if row.reservation.is_some() && keep.contains(row.plan.id.as_str()) {
@@ -599,7 +644,9 @@ impl Target {
                 changed = true;
             }
         }
-        // A scheduling grant is only valid beside the matching sharing row.
+        // A device watch is only valid beside its scheduling grant, and that
+        // grant beside the matching sharing row.
+        state.watches.clear();
         state.scheduling.clear();
         state.planning.clear();
         state.sharing.clear();
@@ -647,6 +694,14 @@ fn holdings(state: &State) -> Found {
             });
         }
     }
+    for watch in &state.watches {
+        if watch.status == AssistantWatchStatus::Active {
+            found.holdings.push(Holding {
+                revision: Some(super::watches::REVISION),
+                ..Holding::ends("notebook_watch", watch.id.as_str())
+            });
+        }
+    }
     let mut access = |kind, binding: &Binding, revision: NonZeroU64| {
         found.access.push(Holding {
             revision: Some(revision.get()),
@@ -667,3 +722,131 @@ fn holdings(state: &State) -> Found {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod watch_tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use super::*;
+    use crate::personal_uia_workbench::{scheduling::Grant, watches::sample};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn private() -> TestResult<(tempfile::TempDir, File)> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let dir = File::open(root.path())?;
+        Ok((root, dir))
+    }
+
+    fn scope() -> ContentDigest {
+        ContentDigest::of(b"instance A")
+    }
+
+    #[test]
+    fn a_notebook_without_watches_keeps_its_stored_bytes() -> TestResult {
+        let (_root, dir) = private()?;
+        let mut store = Session::open(&dir, scope())?;
+        assert!(!serde_json::to_string(&store.state)?.contains("watches"));
+        store.save(Timestamp::MAX)?;
+        drop(store);
+        let (header, prefix) = routing(&mut data(&dir)?.ok_or("data")?)?;
+        assert!(header.watching.is_empty());
+        assert!(!String::from_utf8(prefix)?.contains("watching"));
+        assert!(watching_devices(&dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_devices_with_running_watches_are_routed() -> TestResult {
+        let (_root, dir) = private()?;
+        let watch = sample("one")?;
+        let device = watch.binding.device.clone();
+        let mut store = Session::open(&dir, scope())?;
+        // A watch needs the enrollment of its device.
+        store.state.watches.push(watch.clone());
+        assert!(store.save(Timestamp::MAX).is_err());
+        store.state.enrolled.push(watch.binding.clone());
+        store.save(Timestamp::MAX)?;
+        drop(store);
+        assert_eq!(watching_devices(&dir)?, vec![device]);
+        // A watch cannot wake the calendar.
+        assert!(due_devices(&dir, Timestamp::MAX)?.is_empty());
+
+        let mut store = Session::open(&dir, scope())?;
+        store.state.watches.push(watch);
+        assert!(!store.state.valid_sharing(9));
+        store.state.watches.truncate(1);
+        assert_eq!(holdings(&store.state).holdings.len(), 1);
+        for watch in &mut store.state.watches {
+            watch.status = AssistantWatchStatus::Expired;
+        }
+        assert!(holdings(&store.state).holdings.is_empty());
+        store.save(Timestamp::MAX)?;
+        drop(store);
+        assert!(watching_devices(&dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_watch_needs_the_right_of_its_device() -> TestResult {
+        let mut watch = sample("one")?;
+        watch.granted = true;
+        let binding = watch.binding.clone();
+        let (_root, dir) = private()?;
+        let mut state = Session::open(&dir, scope())?.state;
+        state.enrolled.push(binding.clone());
+        state.watches.push(watch);
+        assert!(!state.valid_sharing(5));
+        let revision = |value| NonZeroU64::new(value).ok_or("revision");
+        state.sharing.push(Sharing {
+            binding: binding.clone(),
+            revision: revision(2)?,
+            writable: false,
+        });
+        state.scheduling.push(Grant {
+            binding,
+            revision: revision(3)?,
+            config_revision: revision(1)?,
+            notebook_revision: revision(2)?,
+            reminders: Vec::new(),
+            key: [7; 32],
+            automation_reminders: true,
+            automation_research: true,
+            watches: false,
+        });
+        assert!(!state.valid_sharing(5));
+        for grant in &mut state.scheduling {
+            grant.watches = true;
+        }
+        assert!(state.valid_sharing(5));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_watch_cannot_differ_from_the_routing_prefix() -> TestResult {
+        let (root, dir) = private()?;
+        let watch = sample("one")?;
+        let mut store = Session::open(&dir, scope())?;
+        store.state.enrolled.push(watch.binding.clone());
+        store.state.watches.push(watch);
+        // Seal a valid body behind a prefix which hides the device.
+        let prefix = serde_json::to_vec(&Header {
+            version: 1,
+            revision: 1,
+            wake: Vec::new(),
+            watching: Vec::new(),
+        })?;
+        let body = serde_json::to_vec(&store.state)?;
+        let sealed = custody::seal(&dir, PURPOSE, &context(scope(), &prefix)?, &body)?;
+        drop(store);
+        let mut file = u32::try_from(prefix.len())?.to_be_bytes().to_vec();
+        file.extend_from_slice(&prefix);
+        file.extend_from_slice(&sealed);
+        let path = root.path().join(DATA);
+        fs::write(&path, file)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert!(Session::open(&dir, scope()).is_err());
+        Ok(())
+    }
+}

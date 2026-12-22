@@ -42,8 +42,10 @@ mod storage;
 
 pub use command::PolicyArgs;
 pub(crate) use command::run;
-pub(crate) use ledger::{Bound, Budget, Decision, Demand, Refusal, Reservation, Usage, Want};
-pub(crate) use remote::install;
+pub(crate) use ledger::{
+    Bound, Budget, Decision, Demand, Refusal, Reservation, Usage, Want, price_of,
+};
+pub(crate) use remote::{Served, install};
 
 const DAY_SECS: i64 = 86_400;
 /// Retention runs at most this often for one instance.

@@ -1358,12 +1358,12 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         <ReceiptFacts receipt={shown.receipt} />
         {page ? act(de.back, () => setClosed(data)) : again}
       </>;
-      case "comparison": return closed === data && page ? list(page) : !editing && <>
+      case "comparison": return !editing && (closed === data && page ? list(page) : <>
         {!fresh && <p role="status">{de.stale}</p>}
         <ComparisonFacts compared={shown.comparison} disabled={disabled}
           onOpen={row => send({ op: "receipt", row })} onRequest={row => setForm({ kind: "request", row })} />
         {page ? act(de.back, () => setClosed(data)) : again}
-      </>;
+      </>);
       case "review": return !live ? <>{!fresh && <p role="status">{de.expired}</p>}{next}</> : <>
         <h4>{de.review}</h4>
         <p>{session.view?.name}</p>

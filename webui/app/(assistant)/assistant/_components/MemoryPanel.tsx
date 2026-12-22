@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
 
 import {
-  memoryKey, rights, safeText,
-  type Change, type Fact, type Facts, type ManagementCommand, type Memory, type OpenFact, type Right, type SharedDetail,
+  maxRecallFacts, memoryKey, rights, safeText, sameRecallFact,
+  type Change, type Fact, type Facts, type ManagementCommand, type Memory, type OpenFact, type RecallFact, type Right, type SharedDetail,
   type SharedGrant, type SharedMemory, type SharedPurpose, type SharedRecord, type SharedRight, type SharedState, type Source,
 } from "@/lib/assistantManagement";
+
+/** Entries for the next message. Without a provider the panel offers none. */
+export const RecallChoice = createContext<{
+  facts: readonly RecallFact[]; toggle: (fact: RecallFact) => void;
+} | undefined>(undefined);
 
 type Controls = { busy: boolean; invoke: (operation: ManagementCommand) => void };
 
@@ -75,6 +80,27 @@ function WriteFact({ source, record, busy, invoke }: Controls & (
   </>;
 }
 
+// Choosing changes nothing on the host, so `writable` does not matter here.
+function RecallToggle({ view, row, busy }: { view: Facts | OpenFact; row: Fact; busy: boolean }) {
+  const choice = useContext(RecallChoice);
+  if (!choice) return null;
+  const { handle, space, fact, revision, updated, read_revision, inference_revision } = row;
+  const same = choice.facts.find(item => item.space === space && item.fact === fact);
+  const chosen = !!same && sameRecallFact(same, row);
+  const full = !same && choice.facts.length >= maxRecallFacts;
+  const until = view.recall_until;
+  return <>
+    <button aria-pressed={chosen} disabled={busy || !chosen && (!row.inference || until === undefined || full)}
+      onClick={() => choice.toggle({
+        handle, space, fact, revision, updated, read_revision, inference_revision, until: until ?? 0,
+      })}>
+      {chosen ? "Aus der Nachricht entfernen" : "Im Gespräch verwenden"}
+    </button>
+    {!row.inference && <small>Nicht für den Assistenten freigegeben</small>}
+    {row.inference && full && <small>Höchstens acht Einträge pro Nachricht</small>}
+  </>;
+}
+
 function Entry({ view, row, busy, invoke }: Controls & { view: Facts | OpenFact; row: Fact }) {
   const { access, writable } = view;
   const handle = row.handle;
@@ -91,6 +117,7 @@ function Entry({ view, row, busy, invoke }: Controls & { view: Facts | OpenFact;
       <pre className="assistant-note-body">{view.text}</pre>
       {!row.project && access.save && row.can_save && writable && <WriteFact record={view} busy={busy} invoke={invoke} />}
     </> : access.view && <button disabled={busy} onClick={() => invoke({ op: "fact", handle })}>Eintrag öffnen</button>}
+    {!row.project && <RecallToggle view={view} row={row} busy={busy} />}
     {actions && <div className="assistant-bar">
       {access.revoke && allowed.map(right =>
         <button key={right} disabled={busy} onClick={() => invoke({

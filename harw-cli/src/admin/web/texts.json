@@ -1,0 +1,650 @@
+{
+  "admin_access.title": {
+    "en": "Device request",
+    "de": "Geräteanfrage",
+    "es": "Solicitud de dispositivo",
+    "fr": "Demande d’appareil"
+  },
+  "admin_access.review_title": {
+    "en": "Check before approving",
+    "de": "Vor der Freigabe prüfen",
+    "es": "Comprobar antes de aprobar",
+    "fr": "Vérifier avant d’approuver"
+  },
+  "admin_access.requests": {
+    "en": "Device requests",
+    "de": "Geräteanfragen",
+    "es": "Solicitudes de dispositivos",
+    "fr": "Demandes d’appareils"
+  },
+  "admin_access.no_requests": {
+    "en": "There are no device requests.",
+    "de": "Es gibt keine Geräteanfragen.",
+    "es": "No hay solicitudes de dispositivos.",
+    "fr": "Il n’y a aucune demande d’appareil."
+  },
+  "admin_access.waiting": {
+    "en": "New devices without an open request",
+    "de": "Neue Geräte ohne offene Anfrage",
+    "es": "Dispositivos nuevos sin solicitud abierta",
+    "fr": "Nouveaux appareils sans demande ouverte"
+  },
+  "admin_access.device": {
+    "en": "Device",
+    "de": "Gerät",
+    "es": "Dispositivo",
+    "fr": "Appareil"
+  },
+  "admin_access.name": {
+    "en": "Name",
+    "de": "Name",
+    "es": "Nombre",
+    "fr": "Nom"
+  },
+  "admin_access.device_id": {
+    "en": "Device ID",
+    "de": "Geräte-ID",
+    "es": "ID del dispositivo",
+    "fr": "ID de l’appareil"
+  },
+  "admin_access.node_id": {
+    "en": "Node ID",
+    "de": "Node-ID",
+    "es": "ID del nodo",
+    "fr": "ID du nœud"
+  },
+  "admin_access.key_code": {
+    "en": "Key code",
+    "de": "Prüfcode",
+    "es": "Código de la clave",
+    "fr": "Code de la clé"
+  },
+  "admin_access.kind": {
+    "en": "Request",
+    "de": "Anfrage",
+    "es": "Solicitud",
+    "fr": "Demande"
+  },
+  "admin_access.state": {
+    "en": "State",
+    "de": "Zustand",
+    "es": "Estado",
+    "fr": "État"
+  },
+  "admin_access.from": {
+    "en": "Requested from",
+    "de": "Angefragt von",
+    "es": "Solicitado desde",
+    "fr": "Demandé depuis"
+  },
+  "admin_access.time_left": {
+    "en": "Expires in",
+    "de": "Läuft ab in",
+    "es": "Caduca en",
+    "fr": "Expire dans"
+  },
+  "admin_access.created": {
+    "en": "Requested on",
+    "de": "Angefragt am",
+    "es": "Solicitado el",
+    "fr": "Demandé le"
+  },
+  "admin_access.closes": {
+    "en": "Closes on",
+    "de": "Schließt am",
+    "es": "Se cierra el",
+    "fr": "Se ferme le"
+  },
+  "admin_access.requested_role": {
+    "en": "Requested role",
+    "de": "Angefragte Rolle",
+    "es": "Rol solicitado",
+    "fr": "Rôle demandé"
+  },
+  "admin_access.requested_rights": {
+    "en": "Requested permissions",
+    "de": "Angefragte Rechte",
+    "es": "Permisos solicitados",
+    "fr": "Autorisations demandées"
+  },
+  "admin_access.assistant": {
+    "en": "Assistant",
+    "de": "Assistent",
+    "es": "Asistente",
+    "fr": "Assistant"
+  },
+  "admin_access.instance": {
+    "en": "Assistant ID",
+    "de": "Assistenten-ID",
+    "es": "ID del asistente",
+    "fr": "ID de l’assistant"
+  },
+  "admin_access.role": {
+    "en": "Role",
+    "de": "Rolle",
+    "es": "Rol",
+    "fr": "Rôle"
+  },
+  "admin_access.rights": {
+    "en": "Assistant permissions",
+    "de": "Rechte beim Assistenten",
+    "es": "Permisos del asistente",
+    "fr": "Autorisations de l’assistant"
+  },
+  "admin_access.rights_none": {
+    "en": "No assistant permission is given",
+    "de": "Es wird kein Recht beim Assistenten vergeben",
+    "es": "No se concede ningún permiso del asistente",
+    "fr": "Aucune autorisation de l’assistant n’est accordée"
+  },
+  "admin_access.approvals": {
+    "en": "May answer approval questions",
+    "de": "Darf Freigabefragen beantworten",
+    "es": "Puede responder a las solicitudes de aprobación",
+    "fr": "Peut répondre aux demandes d’approbation"
+  },
+  "admin_access.valid": {
+    "en": "Valid until or for",
+    "de": "Gültig bis oder für",
+    "es": "Válido hasta o durante",
+    "fr": "Valable jusqu’au ou pendant"
+  },
+  "admin_access.duration": {
+    "en": "Duration",
+    "de": "Dauer",
+    "es": "Duración",
+    "fr": "Durée"
+  },
+  "admin_access.current": {
+    "en": "Now",
+    "de": "Bisher",
+    "es": "Actual",
+    "fr": "Actuel"
+  },
+  "admin_access.new": {
+    "en": "After approval",
+    "de": "Nach der Freigabe",
+    "es": "Tras la aprobación",
+    "fr": "Après l’approbation"
+  },
+  "admin_access.new_device": {
+    "en": "New device",
+    "de": "Neues Gerät",
+    "es": "Dispositivo nuevo",
+    "fr": "Nouvel appareil"
+  },
+  "admin_access.not_stated": {
+    "en": "Not known here",
+    "de": "Hier nicht bekannt",
+    "es": "No se conoce aquí",
+    "fr": "Non connu ici"
+  },
+  "admin_access.yes": {
+    "en": "Yes",
+    "de": "Ja",
+    "es": "Sí",
+    "fr": "Oui"
+  },
+  "admin_access.no": {
+    "en": "No",
+    "de": "Nein",
+    "es": "No",
+    "fr": "Non"
+  },
+  "admin_access.compare": {
+    "en": "Approve only if the key code matches the one shown on the device.",
+    "de": "Gib nur frei, wenn der Prüfcode mit dem auf dem Gerät übereinstimmt.",
+    "es": "Aprueba solo si el código de la clave coincide con el que muestra el dispositivo.",
+    "fr": "N’approuvez que si le code de la clé correspond à celui affiché sur l’appareil."
+  },
+  "admin_access.membership": {
+    "en": "With this approval the device will count as belonging to the same person as this assistant.",
+    "de": "Mit dieser Freigabe zählt das Gerät als Gerät derselben Person, der dieser Assistent gehört.",
+    "es": "Con esta aprobación, el dispositivo se considerará de la misma persona a la que pertenece este asistente.",
+    "fr": "Avec cette approbation, l’appareil sera considéré comme appartenant à la même personne que cet assistant."
+  },
+  "admin_access.approve": {
+    "en": "Approve exactly this",
+    "de": "Genau so freigeben",
+    "es": "Aprobar exactamente esto",
+    "fr": "Approuver exactement ceci"
+  },
+  "admin_access.refuse": {
+    "en": "Refuse",
+    "de": "Ablehnen",
+    "es": "Rechazar",
+    "fr": "Refuser"
+  },
+  "admin_access.change": {
+    "en": "Change",
+    "de": "Ändern",
+    "es": "Cambiar",
+    "fr": "Modifier"
+  },
+  "admin_access.review": {
+    "en": "Check approval",
+    "de": "Freigabe prüfen",
+    "es": "Comprobar la aprobación",
+    "fr": "Vérifier l’approbation"
+  },
+  "admin_access.review_again": {
+    "en": "Check the change",
+    "de": "Änderung prüfen",
+    "es": "Comprobar el cambio",
+    "fr": "Vérifier la modification"
+  },
+  "admin_access.open": {
+    "en": "Open",
+    "de": "Öffnen",
+    "es": "Abrir",
+    "fr": "Ouvrir"
+  },
+  "admin_access.reload": {
+    "en": "Read the state again",
+    "de": "Zustand neu lesen",
+    "es": "Volver a leer el estado",
+    "fr": "Relire l’état"
+  },
+  "admin_access.back": {
+    "en": "Back to the overview",
+    "de": "Zur Übersicht",
+    "es": "Volver al resumen",
+    "fr": "Retour à l’aperçu"
+  },
+  "admin_access.logout": {
+    "en": "Sign out",
+    "de": "Abmelden",
+    "es": "Cerrar sesión",
+    "fr": "Se déconnecter"
+  },
+  "admin_access.decision": {
+    "en": "Decision",
+    "de": "Entscheidung",
+    "es": "Decisión",
+    "fr": "Décision"
+  },
+  "admin_access.decision_approved": {
+    "en": "Approved",
+    "de": "Freigegeben",
+    "es": "Aprobada",
+    "fr": "Approuvée"
+  },
+  "admin_access.decision_refused": {
+    "en": "Refused",
+    "de": "Abgelehnt",
+    "es": "Rechazada",
+    "fr": "Refusée"
+  },
+  "admin_access.decided_by": {
+    "en": "Decided",
+    "de": "Entschieden",
+    "es": "Decidida",
+    "fr": "Décidée"
+  },
+  "admin_access.decided_at": {
+    "en": "Decided on",
+    "de": "Entschieden am",
+    "es": "Decidida el",
+    "fr": "Décidée le"
+  },
+  "admin_access.by_local": {
+    "en": "on the gateway computer",
+    "de": "auf dem Gateway-Rechner",
+    "es": "en el equipo del gateway",
+    "fr": "sur l’ordinateur du gateway"
+  },
+  "admin_access.by_admin": {
+    "en": "on the admin page",
+    "de": "auf der Verwaltungsseite",
+    "es": "en la página de administración",
+    "fr": "sur la page d’administration"
+  },
+  "admin_access.by_device": {
+    "en": "with an owner device",
+    "de": "mit einem Eigentümergerät",
+    "es": "con un dispositivo del propietario",
+    "fr": "avec un appareil du propriétaire"
+  },
+  "admin_access.failure": {
+    "en": "Reason",
+    "de": "Grund",
+    "es": "Motivo",
+    "fr": "Raison"
+  },
+  "admin_access.failure_subject_changed": {
+    "en": "The device or its access has changed since the check.",
+    "de": "Das Gerät oder sein Zugriff hat sich seit der Prüfung geändert.",
+    "es": "El dispositivo o su acceso ha cambiado desde la comprobación.",
+    "fr": "L’appareil ou son accès a changé depuis la vérification."
+  },
+  "admin_access.failure_revoked": {
+    "en": "The device or its access was revoked.",
+    "de": "Das Gerät oder sein Zugriff wurde widerrufen.",
+    "es": "El dispositivo o su acceso fue revocado.",
+    "fr": "L’appareil ou son accès a été révoqué."
+  },
+  "admin_access.failure_restart_required": {
+    "en": "The gateway can apply this only after a restart.",
+    "de": "Das Gateway kann dies erst nach einem Neustart anwenden.",
+    "es": "El gateway solo puede aplicarlo después de un reinicio.",
+    "fr": "Le gateway ne peut l’appliquer qu’après un redémarrage."
+  },
+  "admin_access.failure_storage": {
+    "en": "The gateway could not save the change.",
+    "de": "Das Gateway konnte die Änderung nicht speichern.",
+    "es": "El gateway no pudo guardar el cambio.",
+    "fr": "Le gateway n’a pas pu enregistrer la modification."
+  },
+  "admin_access.failure_internal": {
+    "en": "The gateway could not apply the change.",
+    "de": "Das Gateway konnte die Änderung nicht anwenden.",
+    "es": "El gateway no pudo aplicar el cambio.",
+    "fr": "Le gateway n’a pas pu appliquer la modification."
+  },
+  "admin_access.kind_renewal": {
+    "en": "Renew access to the assistant",
+    "de": "Zugriff auf den Assistenten verlängern",
+    "es": "Renovar el acceso al asistente",
+    "fr": "Renouveler l’accès à l’assistant"
+  },
+  "admin_access.kind_access": {
+    "en": "New access to the assistant",
+    "de": "Neuer Zugriff auf den Assistenten",
+    "es": "Acceso nuevo al asistente",
+    "fr": "Nouvel accès à l’assistant"
+  },
+  "admin_access.kind_role": {
+    "en": "Change or renew the role",
+    "de": "Rolle ändern oder verlängern",
+    "es": "Cambiar o renovar el rol",
+    "fr": "Modifier ou renouveler le rôle"
+  },
+  "admin_access.kind_join": {
+    "en": "Add a new device",
+    "de": "Neues Gerät hinzufügen",
+    "es": "Añadir un dispositivo nuevo",
+    "fr": "Ajouter un nouvel appareil"
+  },
+  "admin_access.state_open": {
+    "en": "Waiting for a decision",
+    "de": "Wartet auf eine Entscheidung",
+    "es": "A la espera de una decisión",
+    "fr": "En attente d’une décision"
+  },
+  "admin_access.state_applying": {
+    "en": "Approved, not in effect yet",
+    "de": "Freigegeben, noch nicht wirksam",
+    "es": "Aprobada, aún sin efecto",
+    "fr": "Approuvée, pas encore effective"
+  },
+  "admin_access.state_applied": {
+    "en": "In effect",
+    "de": "Wirksam",
+    "es": "En vigor",
+    "fr": "Effective"
+  },
+  "admin_access.state_refused": {
+    "en": "Refused",
+    "de": "Abgelehnt",
+    "es": "Rechazada",
+    "fr": "Refusée"
+  },
+  "admin_access.state_superseded": {
+    "en": "Replaced by a newer permission or a revocation",
+    "de": "Durch ein neueres Recht oder einen Widerruf ersetzt",
+    "es": "Sustituida por un permiso más reciente o una revocación",
+    "fr": "Remplacée par une autorisation plus récente ou une révocation"
+  },
+  "admin_access.state_lapsed": {
+    "en": "Closed without effect because its time ran out",
+    "de": "Ohne Wirkung geschlossen, weil die Zeit abgelaufen ist",
+    "es": "Cerrada sin efecto porque se agotó el tiempo",
+    "fr": "Fermée sans effet, car le délai a expiré"
+  },
+  "admin_access.state_failed": {
+    "en": "Approved, but not applied",
+    "de": "Freigegeben, aber nicht angewendet",
+    "es": "Aprobada, pero no aplicada",
+    "fr": "Approuvée, mais non appliquée"
+  },
+  "admin_access.role_observer": {
+    "en": "Observer (read only)",
+    "de": "Beobachter (nur lesen)",
+    "es": "Observador (solo lectura)",
+    "fr": "Observateur (lecture seule)"
+  },
+  "admin_access.role_operator": {
+    "en": "Operator",
+    "de": "Operator",
+    "es": "Operador",
+    "fr": "Opérateur"
+  },
+  "admin_access.role_maintainer": {
+    "en": "Maintainer",
+    "de": "Maintainer",
+    "es": "Mantenedor",
+    "fr": "Mainteneur"
+  },
+  "admin_access.role_owner": {
+    "en": "Owner",
+    "de": "Eigentümer",
+    "es": "Propietario",
+    "fr": "Propriétaire"
+  },
+  "admin_access.right_discover": {
+    "en": "Find this assistant",
+    "de": "Diesen Assistenten finden",
+    "es": "Encontrar este asistente",
+    "fr": "Trouver cet assistant"
+  },
+  "admin_access.right_read_conversation": {
+    "en": "Read the conversation",
+    "de": "Unterhaltung lesen",
+    "es": "Leer la conversación",
+    "fr": "Lire la conversation"
+  },
+  "admin_access.right_send_message": {
+    "en": "Send messages",
+    "de": "Nachrichten senden",
+    "es": "Enviar mensajes",
+    "fr": "Envoyer des messages"
+  },
+  "admin_access.right_configure": {
+    "en": "Change approved model settings",
+    "de": "Freigegebene Modelleinstellungen ändern",
+    "es": "Cambiar los ajustes de modelo autorizados",
+    "fr": "Modifier les paramètres de modèle autorisés"
+  },
+  "admin_access.right_observe_activity": {
+    "en": "Read the work status",
+    "de": "Arbeitsstatus lesen",
+    "es": "Consultar el progreso",
+    "fr": "Consulter l’avancement"
+  },
+  "admin_access.right_steer_tasks": {
+    "en": "Steer running tasks",
+    "de": "Laufende Aufgaben steuern",
+    "es": "Dirigir las tareas en curso",
+    "fr": "Orienter les tâches en cours"
+  },
+  "admin_access.right_delegate_tasks": {
+    "en": "Delegate approved work",
+    "de": "Freigegebene Arbeit delegieren",
+    "es": "Delegar tareas autorizadas",
+    "fr": "Déléguer les tâches autorisées"
+  },
+  "admin_access.right_cancel_tasks": {
+    "en": "Cancel tasks",
+    "de": "Aufgaben abbrechen",
+    "es": "Cancelar tareas",
+    "fr": "Annuler des tâches"
+  },
+  "admin_access.right_manage_memory": {
+    "en": "Manage the memory of the assistant",
+    "de": "Gedächtnis des Assistenten verwalten",
+    "es": "Gestionar la memoria del asistente",
+    "fr": "Gérer la mémoire de l’assistant"
+  },
+  "admin_access.right_manage_devices": {
+    "en": "Manage the devices of the assistant",
+    "de": "Geräte des Assistenten verwalten",
+    "es": "Gestionar los dispositivos del asistente",
+    "fr": "Gérer les appareils de l’assistant"
+  },
+  "admin_access.right_manage_triggers": {
+    "en": "Manage automatic triggers",
+    "de": "Automatische Auslöser verwalten",
+    "es": "Gestionar los activadores automáticos",
+    "fr": "Gérer les déclencheurs automatiques"
+  },
+  "admin_access.right_read_persona_revision": {
+    "en": "Read the persona revision",
+    "de": "Persona-Revision lesen",
+    "es": "Leer la revisión del perfil",
+    "fr": "Lire la révision du profil"
+  },
+  "admin_access.right_manage_lifecycle": {
+    "en": "Pause or resume the assistant or its new work",
+    "de": "Assistenten oder seine neue Arbeit pausieren oder fortsetzen",
+    "es": "Pausar o reanudar el asistente o sus trabajos nuevos",
+    "fr": "Suspendre ou reprendre l’assistant ou ses nouveaux travaux"
+  },
+  "admin_access.term_until_revoked": {
+    "en": "Until revoked",
+    "de": "Bis zum Widerruf",
+    "es": "Hasta la revocación",
+    "fr": "Jusqu’à la révocation"
+  },
+  "admin_access.term_year": {
+    "en": "{count} year (365 days)",
+    "de": "{count} Jahr (365 Tage)",
+    "es": "{count} año (365 días)",
+    "fr": "{count} an (365 jours)"
+  },
+  "admin_access.term_day": {
+    "en": "{count} day",
+    "de": "{count} Tag",
+    "es": "{count} día",
+    "fr": "{count} jour"
+  },
+  "admin_access.term_days": {
+    "en": "{count} days",
+    "de": "{count} Tage",
+    "es": "{count} días",
+    "fr": "{count} jours"
+  },
+  "admin_access.term_hour": {
+    "en": "{count} hour",
+    "de": "{count} Stunde",
+    "es": "{count} hora",
+    "fr": "{count} heure"
+  },
+  "admin_access.term_hours": {
+    "en": "{count} hours",
+    "de": "{count} Stunden",
+    "es": "{count} horas",
+    "fr": "{count} heures"
+  },
+  "admin_access.term_minutes": {
+    "en": "{count} minutes",
+    "de": "{count} Minuten",
+    "es": "{count} minutos",
+    "fr": "{count} minutes"
+  },
+  "admin_access.term_seconds": {
+    "en": "{count} seconds",
+    "de": "{count} Sekunden",
+    "es": "{count} segundos",
+    "fr": "{count} secondes"
+  },
+  "admin_access.ended_at": {
+    "en": "Ended on {time}",
+    "de": "Geendet am {time}",
+    "es": "Terminó el {time}",
+    "fr": "Terminé le {time}"
+  },
+  "admin_access.earlier": {
+    "en": "Last request of this device: {state}",
+    "de": "Letzte Anfrage dieses Geräts: {state}",
+    "es": "Última solicitud de este dispositivo: {state}",
+    "fr": "Dernière demande de cet appareil : {state}"
+  },
+  "admin_access.already_known": {
+    "en": "This device is already registered, so it is not added again. An ended role is renewed through its own request.",
+    "de": "Dieses Gerät ist bereits eingetragen und wird nicht erneut hinzugefügt. Eine beendete Rolle wird über eine eigene Anfrage verlängert.",
+    "es": "Este dispositivo ya está registrado, por lo que no se añade de nuevo. Un rol terminado se renueva con su propia solicitud.",
+    "fr": "Cet appareil est déjà enregistré et n’est pas ajouté à nouveau. Un rôle terminé se renouvelle par sa propre demande."
+  },
+  "admin_access.enrollment_missing": {
+    "en": "This request is unknown or has expired (after 10 minutes). Start again in the app.",
+    "de": "Die Anfrage ist unbekannt oder abgelaufen (nach 10 Minuten). Bitte in der App neu starten.",
+    "es": "Esta solicitud es desconocida o ha caducado (a los 10 minutos). Vuelve a empezar en la aplicación.",
+    "fr": "Cette demande est inconnue ou a expiré (après 10 minutes). Recommencez dans l’application."
+  },
+  "admin_access.changed": {
+    "en": "The request or the device has changed in the meantime. Nothing was sent. Check the state shown now.",
+    "de": "Die Anfrage oder das Gerät hat sich inzwischen geändert. Es wurde nichts gesendet. Prüfe den jetzt gezeigten Stand.",
+    "es": "La solicitud o el dispositivo ha cambiado mientras tanto. No se envió nada. Comprueba el estado que se muestra ahora.",
+    "fr": "La demande ou l’appareil a changé entre-temps. Rien n’a été envoyé. Vérifiez l’état affiché maintenant."
+  },
+  "admin_access.stale": {
+    "en": "This request can no longer be answered as it was made. The device or its access has changed, or the time to answer is over.",
+    "de": "Diese Anfrage kann so nicht mehr beantwortet werden. Das Gerät oder sein Zugriff hat sich geändert, oder die Zeit zum Antworten ist vorbei.",
+    "es": "Esta solicitud ya no se puede responder tal como se hizo. El dispositivo o su acceso ha cambiado, o el plazo para responder ha terminado.",
+    "fr": "Il n’est plus possible de répondre à cette demande telle quelle. L’appareil ou son accès a changé, ou le délai de réponse est écoulé."
+  },
+  "admin_access.missing": {
+    "en": "This request does not exist or is no longer kept.",
+    "de": "Diese Anfrage gibt es nicht oder sie wird nicht mehr aufbewahrt.",
+    "es": "Esta solicitud no existe o ya no se conserva.",
+    "fr": "Cette demande n’existe pas ou n’est plus conservée."
+  },
+  "admin_access.later": {
+    "en": "The gateway data is busy. Nothing was decided. Try again.",
+    "de": "Die Gateway-Daten sind gerade belegt. Es wurde nichts entschieden. Bitte erneut versuchen.",
+    "es": "Los datos del gateway están ocupados. No se decidió nada. Inténtalo de nuevo.",
+    "fr": "Les données du gateway sont occupées. Rien n’a été décidé. Réessayez."
+  },
+  "admin_access.unreadable": {
+    "en": "The request list or the device list cannot be read safely. Nothing was decided.",
+    "de": "Die Anfrageliste oder die Geräteliste ist nicht sicher lesbar. Es wurde nichts entschieden.",
+    "es": "La lista de solicitudes o la de dispositivos no se puede leer de forma segura. No se decidió nada.",
+    "fr": "La liste des demandes ou celle des appareils ne peut pas être lue de façon sûre. Rien n’a été décidé."
+  },
+  "admin_access.not_possible": {
+    "en": "This is not possible. Nothing was changed.",
+    "de": "Das ist nicht möglich. Es wurde nichts geändert.",
+    "es": "Esto no es posible. No se cambió nada.",
+    "fr": "Ce n’est pas possible. Rien n’a été modifié."
+  },
+  "admin_access.unknown": {
+    "en": "It is not known whether the decision was saved. Do not send it again. Read the request again first.",
+    "de": "Es ist unklar, ob die Entscheidung gespeichert wurde. Sende sie nicht noch einmal. Lies zuerst die Anfrage neu.",
+    "es": "No se sabe si la decisión se guardó. No la envíes otra vez. Primero vuelve a leer la solicitud.",
+    "fr": "On ne sait pas si la décision a été enregistrée. Ne l’envoyez pas à nouveau. Relisez d’abord la demande."
+  },
+  "admin_access.invalid": {
+    "en": "The input is not valid. Nothing was changed.",
+    "de": "Die Eingabe ist ungültig. Es wurde nichts geändert.",
+    "es": "Los datos no son válidos. No se cambió nada.",
+    "fr": "La saisie n’est pas valide. Rien n’a été modifié."
+  },
+  "admin_access.no_gateway": {
+    "en": "No running gateway was found. A decision is saved and takes effect at the next gateway start: {command}",
+    "de": "Es wurde kein laufendes Gateway gefunden. Eine Entscheidung wird gespeichert und beim nächsten Start des Gateways wirksam: {command}",
+    "es": "No se encontró ningún gateway en marcha. La decisión se guarda y surte efecto en el próximo inicio del gateway: {command}",
+    "fr": "Aucun gateway en cours d’exécution n’a été trouvé. Une décision est enregistrée et prend effet au prochain démarrage du gateway : {command}"
+  },
+  "admin_access.restart_required": {
+    "en": "The gateway can apply this approval only after a restart: {command}",
+    "de": "Das Gateway kann diese Freigabe erst nach einem Neustart anwenden: {command}",
+    "es": "El gateway solo puede aplicar esta aprobación después de un reinicio: {command}",
+    "fr": "Le gateway ne peut appliquer cette approbation qu’après un redémarrage : {command}"
+  },
+  "admin_access.gateway_unknown": {
+    "en": "It is not known whether a gateway is running.",
+    "de": "Es ist unklar, ob ein Gateway läuft.",
+    "es": "No se sabe si hay un gateway en marcha.",
+    "fr": "On ne sait pas si un gateway est en cours d’exécution."
+  }
+}

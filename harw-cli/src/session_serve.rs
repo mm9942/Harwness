@@ -852,6 +852,39 @@ mod tests {
         Ok(())
     }
 
+    /// The ledger runs child agents only: a job tool of the session finds none.
+    #[tokio::test]
+    async fn the_child_ledger_is_no_service_of_the_session() -> TestResult {
+        use harw_extension_api::{ToolCall, ToolExecutionContext, ToolName};
+        let temp = tempfile::tempdir()?;
+        write_fixture_uia(temp.path())?;
+        let id = SessionId::new();
+        let built = factory_in(temp.path(), 4242).build(&id, None, wiring())?;
+        assert!(built.session.registry().agent_job_submitter().is_some());
+
+        let spawn = built.session.spawn_context().ok_or("no spawn context")?;
+        let context =
+            ToolExecutionContext::new(id, harw_types::TurnId::new(), spawn.sandbox.clone());
+        let call = ToolCall {
+            id: harw_types::ToolCallId::new(),
+            name: ToolName::new("cancel"),
+            arguments: serde_json::json!({"work_id": "unknown"}),
+        };
+        let executor = built
+            .session
+            .registry()
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&call.name))
+            .ok_or("a hosted session has the cancel tool")?;
+        let Err(error) = executor.execute(&context, &call).await else {
+            return Err("the session reached a job ledger".into());
+        };
+        let error = error.to_string();
+        assert!(error.contains("job store is not configured"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn an_embedded_agent_cannot_be_replaced() -> TestResult {
         let irs = harw_registry_defaults::embedded_agents::builtin_agent_irs(

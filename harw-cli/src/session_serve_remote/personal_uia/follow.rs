@@ -71,6 +71,7 @@ pub(in crate::session_serve_remote) struct ProfileWatch {
     fixed_destinations: HashMap<harw_types::ProviderId, harw_types::ContentDigest>,
     catalog: Arc<PersonalUiaCatalog>,
     routes: Arc<FleetSubmissions>,
+    dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     // The synchronous mount refresh runs before the listener is activated.
     ingress: Option<WatchIngress>,
 }
@@ -105,6 +106,7 @@ impl ProfileWatch {
         catalog: Arc<PersonalUiaCatalog>,
         routes: Arc<FleetSubmissions>,
         config: &harw_config::ResolvedConfig,
+        dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     ) -> Option<Self> {
         let instances: Vec<_> = instances
             .iter()
@@ -134,6 +136,7 @@ impl ProfileWatch {
             fixed_destinations,
             catalog,
             routes,
+            dod_watch,
             ingress: None,
         };
         watch.refresh(host);
@@ -256,6 +259,7 @@ impl ProfileWatch {
             &next,
             mounted.recall_directory(),
             Some(guard.clone()),
+            self.dod_watch.clone(),
         )
         .map_err(|_| HostError::Revoked)?
         .ok_or(HostError::Revoked)?;
@@ -310,6 +314,7 @@ impl ProfileWatch {
             current,
             mounted.recall_directory(),
             None,
+            self.dod_watch.clone(),
         )
         .map_err(|_| HostError::Revoked)?
         .ok_or(HostError::Revoked)?;

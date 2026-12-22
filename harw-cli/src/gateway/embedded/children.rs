@@ -35,9 +35,13 @@ use harw_core::{
 use harw_job_runtime::{Budget, JobKind, JobOutcome, JobState, RetryPolicy};
 use harw_job_store::RecordStore;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
-use harw_protocol::internal_probe::runtime::Permit;
+use harw_protocol::{
+    internal_probe::runtime::{Permit, ResultBody},
+    onion_rollover::{HandoverState, MAX_ROLLOVER_STATE, RolloverPlane, SignedOffer},
+};
 use harw_runtime::{ChildBackendHandle, RuntimeSpec, deployment::network::RemoteChildDispatch};
 use harw_session_host::driver::ExecutionAdmission;
+use harw_session_remote::rollover::{MAX_RECOVERY_BUNDLE_BYTES, RecoveryBundle};
 use harw_session_store::{CancelRequest, ClaimRequest, CompleteRequest, JobStore};
 use harw_types::{
     ContentDigest, DeviceId, NodeId, PermissionTier, SessionId, TenantId, WorkId, WorkspaceId,
@@ -51,11 +55,14 @@ use tokio::sync::watch;
 use crate::{
     embedded_uia::profiled,
     job_worker::native_worker::{self, ChildApproval, ChildMailbox, WorkerLineage, execute_child},
+    onion_rollover::PrivateDirectory,
 };
 
 const REFUSED: &str = "remote child admission or worker receipt unavailable";
 const WORKER: &str = "remote-child-owner-v1";
 const MAX_POLICY: u64 = 8192;
+/// Current step of the worker's recipient role in its exchange directory.
+const HANDOVER: &str = "agent-onion-rollover-v1.json";
 static SELECTION: OnceLock<Arc<Selection>> = OnceLock::new();
 
 #[derive(Deserialize)]
@@ -76,6 +83,104 @@ struct Policy {
     permit: Permit,
     wall_seconds: NonZeroU32,
     valid_until_ms: NonZeroU64,
+    /// Signed address records of this owner for exactly this worker.
+    #[serde(default)]
+    address: Option<Address>,
+}
+
+/// Exchange directory of the worker's own recipient role and the commitment
+/// of its scope. It is read only and grants the worker nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Address {
+    directory: PathBuf,
+    scope: ContentDigest,
+}
+
+impl Address {
+    fn valid(&self, job_root: &Path) -> bool {
+        self.directory.is_absolute()
+            && !self
+                .directory
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            && !self.directory.starts_with(job_root)
+            && !job_root.starts_with(&self.directory)
+            && self.scope.as_bytes() != &[0; 32]
+    }
+
+    /// Whether the record was made for this worker. Its signatures are not
+    /// judged here. The worker verifies them with its own pinned authority.
+    fn owns(&self, signed: &SignedOffer, worker: &NodeId, key: &ContentDigest) -> bool {
+        let scope = &signed.offer.scope;
+        scope
+            .commitment()
+            .is_ok_and(|commitment| commitment == *self.scope.as_bytes())
+            && scope.plane == RolloverPlane::Internal
+            && scope.recipient_node == worker.as_str()
+            && scope.recipient_fingerprint == *key.as_bytes()
+    }
+
+    /// The one signed step after the lineage `after`. `Unknown` only if the
+    /// readable records of this worker contain none, `None` if any of them
+    /// is unreadable or foreign.
+    fn next(
+        &self,
+        worker: &NodeId,
+        key: &ContentDigest,
+        after: ContentDigest,
+    ) -> Option<ResultBody> {
+        let directory = PrivateDirectory::open(&self.directory).ok()?;
+        // Read the present step first. A step that is archived in between is
+        // then still found in the history.
+        let present = retained(&directory, HANDOVER, MAX_ROLLOVER_STATE)?;
+        let history = retained(
+            &directory,
+            &format!("agent-recovery-{}.json", self.scope),
+            MAX_RECOVERY_BUNDLE_BYTES,
+        )?;
+        directory.still_owned().ok()?;
+        let follows = |signed: &SignedOffer| signed.offer.prior_lineage == *after.as_bytes();
+        if let Some(bytes) = history {
+            let bundle = RecoveryBundle::from_json(&bytes).ok()?;
+            let rows = bundle.transitions();
+            if !rows.iter().all(|(offer, _)| self.owns(offer, worker, key)) {
+                return None;
+            }
+            if let Some((offer, decision)) = rows.iter().find(|(offer, _)| follows(offer)) {
+                return Some(ResultBody::Address {
+                    offer: Box::new(offer.clone()),
+                    decision: Some(Box::new(decision.clone())),
+                });
+            }
+        }
+        if let Some(bytes) = present {
+            let state = HandoverState::from_wire(&bytes).ok()?;
+            if !self.owns(&state.offer, worker, key) {
+                return None;
+            }
+            if follows(&state.offer) {
+                return Some(ResultBody::Address {
+                    offer: Box::new(state.offer),
+                    decision: state.decision.map(Box::new),
+                });
+            }
+        }
+        Some(ResultBody::Unknown)
+    }
+}
+
+/// `Some(None)` only if the file does not exist.
+fn retained(directory: &PrivateDirectory, name: &str, limit: usize) -> Option<Option<Vec<u8>>> {
+    let Some(file) = directory.file(name).ok()? else {
+        return Some(None);
+    };
+    let mut bytes = Vec::new();
+    (&file)
+        .take(u64::try_from(limit).ok()?.checked_add(1)?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit && directory.same_file(name, &file).ok()?).then_some(Some(bytes))
 }
 
 impl Policy {
@@ -111,6 +216,10 @@ impl Policy {
             || wall > limits.max_wall()
             || max_tokens.get() > limits.max_tokens()
             || self.wall_seconds.get() <= max_seconds.get()
+            || self
+                .address
+                .as_ref()
+                .is_some_and(|address| !address.valid(&self.job_root))
         {
             return None;
         }
@@ -229,6 +338,15 @@ impl Selection {
         }
         !self.withdrawn.load(Ordering::Acquire)
     }
+
+    fn address(&self, after: ContentDigest) -> Option<ResultBody> {
+        let policy = &self.policy;
+        let body = match &policy.address {
+            Some(address) => address.next(&policy.worker, &policy.worker_key, after)?,
+            None => ResultBody::Unknown,
+        };
+        self.current().then_some(body)
+    }
 }
 
 /// Recheck membership on every signed refresh, including during the
@@ -245,6 +363,21 @@ pub(crate) fn worker_current(root: &SessionId, permit: &Permit, lineage: &Worker
         && lineage.transport == policy.worker_key
         && permit == &policy.permit
         && selection.current()
+}
+
+/// The next signed address record for the enrolled worker of this exact
+/// start. It carries no permit, key, lease or progress.
+pub(crate) fn worker_address(
+    root: &SessionId,
+    permit: &Permit,
+    lineage: &WorkerLineage,
+    after: ContentDigest,
+) -> Option<ResultBody> {
+    let selection = SELECTION.get()?;
+    if !worker_current(root, permit, lineage) {
+        return None;
+    }
+    selection.address(after)
 }
 
 /// Called after the deployment has retained the owner-only file and exact digest.
@@ -651,7 +784,13 @@ mod tests {
     use harw_core::{
         admission::idempotent_work_id, child_backend::ChildAnswerFuture, child_comms::ChildComms,
     };
-    use harw_protocol::internal_probe::runtime::{WorkerOperation, WorkerProfile, WorkerText};
+    use harw_protocol::{
+        internal_probe::runtime::{WorkerOperation, WorkerProfile, WorkerText},
+        onion_rollover::{
+            DecisionKind, HandoverProgress, ML_DSA_87_SIGNATURE_BYTES, RouteDecision, RouteOffer,
+            RouteScope, RouteVersion, SignedDecision, VERSION,
+        },
+    };
     use harw_types::{ApprovalActor, cancel::CancelToken};
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
@@ -721,6 +860,7 @@ mod tests {
             worker_key: ContentDigest::of(b"worker key"),
             wall_seconds: some_or(NonZeroU32::new(25), "wall")?,
             valid_until_ms: NonZeroU64::MAX,
+            address: None,
             permit: Permit::StartWorker {
                 profile: WorkerProfile::AgentOutbound,
                 agent: "worker@1".into(),
@@ -786,6 +926,246 @@ mod tests {
         assert!(!backend.selection.current());
         fs::write(&paths, authorized).map_err(ctx("reenroll"))?;
         assert!(!backend.selection.current());
+        Ok(())
+    }
+
+    type Step = (SignedOffer, SignedDecision);
+
+    /// One well-formed step for the fixture's worker. The parent does not
+    /// verify signatures, so these are placeholders of the right length.
+    fn step(policy: &Policy, generation: u64, prior_lineage: ContentDigest) -> TestResult<Step> {
+        let route = |generation: u64| RouteVersion {
+            generation,
+            locator: format!("address-{generation}"),
+        };
+        let offer = RouteOffer {
+            version: VERSION,
+            scope: RouteScope {
+                deployment: "deployment".into(),
+                service: "agents".into(),
+                plane: RolloverPlane::Internal,
+                node: "owner".into(),
+                transport_fingerprint: [1; 32],
+                tenant: "tenant".into(),
+                recipient_node: policy.worker.as_str().into(),
+                recipient_fingerprint: *policy.worker_key.as_bytes(),
+                enrollment_revision: 1,
+                policy_revision: 1,
+                authority_id: "locator-authority".into(),
+                authority_version: 1,
+            },
+            prior: route(generation - 1),
+            prior_record: [2; 32],
+            prior_lineage: *prior_lineage.as_bytes(),
+            prior_high_water: generation - 1,
+            candidate: route(generation),
+            rotation_id: [3; 16],
+            probe_nonce: [4; 32],
+            not_before_ms: 100,
+            expires_at_ms: 200,
+        };
+        let decision = RouteDecision {
+            version: VERSION,
+            offer_digest: offer.commitment().map_err(ctx("offer"))?,
+            rotation_id: offer.rotation_id,
+            candidate_generation: generation,
+            decided_at_ms: 150,
+            decision_epoch: generation,
+            kind: DecisionKind::Commit {
+                drain_until_ms: 160,
+            },
+        };
+        let signature = vec![7; ML_DSA_87_SIGNATURE_BYTES];
+        Ok((
+            SignedOffer {
+                offer,
+                signature: signature.clone(),
+            },
+            SignedDecision {
+                decision,
+                signature,
+            },
+        ))
+    }
+
+    fn publish(directory: &Path, name: &str, bytes: &[u8]) -> TestResult {
+        let path = directory.join(name);
+        fs::write(&path, bytes).map_err(ctx("exchange file"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(ctx("private exchange file"))
+    }
+
+    fn handover(offer: &SignedOffer, decision: Option<&SignedDecision>) -> TestResult<Vec<u8>> {
+        serde_json::to_vec(&HandoverState {
+            offer: offer.clone(),
+            decision: decision.cloned(),
+            progress: HandoverProgress {
+                required: 1,
+                staged: 0,
+                committed: 0,
+            },
+        })
+        .map_err(ctx("handover"))
+    }
+
+    fn body(offer: &SignedOffer, decision: Option<&SignedDecision>) -> ResultBody {
+        ResultBody::Address {
+            offer: Box::new(offer.clone()),
+            decision: decision.map(|signed| Box::new(signed.clone())),
+        }
+    }
+
+    /// The fixture with an empty exchange directory for its worker.
+    fn exchange() -> TestResult<(tempfile::TempDir, tempfile::TempDir, RemoteChildBackend)> {
+        let (home, mut backend, _) = fixture()?;
+        let directory = tempfile::tempdir().map_err(ctx("exchange"))?;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .map_err(ctx("private exchange"))?;
+        let policy = &mut some_or(Arc::get_mut(&mut backend.selection), "unique policy")?.policy;
+        let (offer, _) = step(policy, 2, ContentDigest::of(b"root"))?;
+        let scope = offer.offer.scope.commitment().map_err(ctx("scope"))?;
+        policy.address = Some(Address {
+            directory: directory.path().to_owned(),
+            scope: blake3::Hash::from_bytes(scope)
+                .to_string()
+                .parse()
+                .map_err(ctx("scope digest"))?,
+        });
+        assert!(policy.bounds().is_some());
+        Ok((home, directory, backend))
+    }
+
+    #[test]
+    fn the_next_address_step_is_found_by_lineage_in_the_history_first() -> TestResult {
+        let (_home, directory, backend) = exchange()?;
+        let selection = &backend.selection;
+        let policy = &selection.policy;
+        let [root, first, second] =
+            ["root", "first", "second"].map(|name| ContentDigest::of(name.as_bytes()));
+        // Nothing was published yet.
+        assert_eq!(selection.address(root), Some(ResultBody::Unknown));
+
+        let rows = [step(policy, 2, root)?, step(policy, 3, first)?];
+        let history = RecoveryBundle::to_json(&rows).map_err(ctx("history"))?;
+        let scope = some_or(policy.address.as_ref(), "address")?.scope;
+        publish(
+            directory.path(),
+            &format!("agent-recovery-{scope}.json"),
+            &history,
+        )?;
+        let (open, decision) = step(policy, 4, second)?;
+        publish(directory.path(), HANDOVER, &handover(&open, None)?)?;
+        assert!(selection.address(root) == Some(body(&rows[0].0, Some(&rows[0].1))));
+        assert!(selection.address(first) == Some(body(&rows[1].0, Some(&rows[1].1))));
+        assert!(selection.address(second) == Some(body(&open, None)));
+        assert_eq!(
+            selection.address(ContentDigest::of(b"newest")),
+            Some(ResultBody::Unknown)
+        );
+        publish(
+            directory.path(),
+            HANDOVER,
+            &handover(&open, Some(&decision))?,
+        )?;
+        assert!(selection.address(second) == Some(body(&open, Some(&decision))));
+
+        // The history wins over a present step after the same lineage.
+        let (other, _) = step(policy, 5, root)?;
+        publish(directory.path(), HANDOVER, &handover(&other, None)?)?;
+        assert!(selection.address(root) == Some(body(&rows[0].0, Some(&rows[0].1))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_or_damaged_address_record_is_not_reported_as_unknown() -> TestResult {
+        let (_home, directory, backend) = exchange()?;
+        let selection = &backend.selection;
+        let root = ContentDigest::of(b"root");
+        let (own, _) = step(&selection.policy, 2, root)?;
+        let write = |bytes: &[u8]| publish(directory.path(), HANDOVER, bytes);
+        write(&handover(&own, None)?)?;
+        assert!(selection.address(root) == Some(body(&own, None)));
+
+        let mut foreign = own.clone();
+        foreign.offer.scope.recipient_node = "other-worker".into();
+        write(&handover(&foreign, None)?)?;
+        assert_eq!(selection.address(root), None);
+        // The lineage of the request does not matter for a foreign record.
+        assert_eq!(selection.address(ContentDigest::of(b"other")), None);
+        for damaged in [b"{}".to_vec(), vec![b' '; MAX_ROLLOVER_STATE + 1]] {
+            write(&damaged)?;
+            assert_eq!(selection.address(root), None);
+        }
+        write(&handover(&own, None)?)?;
+        fs::set_permissions(
+            directory.path().join(HANDOVER),
+            fs::Permissions::from_mode(0o644),
+        )
+        .map_err(ctx("shared file"))?;
+        assert_eq!(selection.address(root), None);
+        write(&handover(&own, None)?)?;
+        let scope = some_or(selection.policy.address.as_ref(), "address")?.scope;
+        publish(
+            directory.path(),
+            &format!("agent-recovery-{scope}.json"),
+            b"[]",
+        )?;
+        assert_eq!(selection.address(root), None);
+        Ok(())
+    }
+
+    #[test]
+    fn no_address_record_leaves_a_withdrawn_selection() -> TestResult {
+        let (_home, backend, _) = fixture()?;
+        let after = ContentDigest::of(b"root");
+        // Without an exchange directory there is nothing newer to know.
+        assert_eq!(backend.selection.address(after), Some(ResultBody::Unknown));
+        backend.selection.withdrawn.store(true, Ordering::Release);
+        assert_eq!(backend.selection.address(after), None);
+
+        let (_home, directory, backend) = exchange()?;
+        let (own, _) = step(&backend.selection.policy, 2, after)?;
+        publish(directory.path(), HANDOVER, &handover(&own, None)?)?;
+        backend.selection.withdrawn.store(true, Ordering::Release);
+        assert_eq!(backend.selection.address(after), None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_address_directory_is_optional_and_apart_from_the_jobs() -> TestResult {
+        let digest = |text: &str| ContentDigest::of(text.as_bytes()).to_string();
+        let mut value = json!({
+            "version": 1, "revision": 1, "tenant": "tenant", "device": "mobile",
+            "caller": "phone", "caller_key": digest("caller"), "root": "root",
+            "workspace": "workspace", "job_root": "/private/jobs", "role": "reviewer",
+            "worker": "worker", "worker_key": digest("worker key"),
+            "permit": {
+                "permit": "start_worker", "profile": "agent-outbound", "agent": "worker@1",
+                "artifact": digest("artifact"), "task": digest("task"),
+                "max_tokens": 40, "max_seconds": 5,
+            },
+            "wall_seconds": 25, "valid_until_ms": 9_000,
+        });
+        let parse = |value: &Value| {
+            serde_json::from_value::<Policy>(value.clone()).map_err(ctx("child policy"))
+        };
+        let policy = parse(&value)?;
+        assert!(policy.address.is_none() && policy.bounds().is_some());
+        for (directory, admitted) in [
+            ("/private/exchange", true),
+            ("exchange", false),
+            ("/private/x/../exchange", false),
+            ("/private/jobs", false),
+            ("/private/jobs/exchange", false),
+            ("/private", false),
+        ] {
+            value["address"] = json!({"directory": directory, "scope": digest("scope")});
+            assert_eq!(parse(&value)?.bounds().is_some(), admitted, "{directory}");
+        }
+        value["address"] = json!({"directory": "/private/exchange", "scope": "0".repeat(64)});
+        assert!(parse(&value)?.bounds().is_none());
+        value["address"]["key"] = json!("extra");
+        assert!(parse(&value).is_err());
         Ok(())
     }
 

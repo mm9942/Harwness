@@ -15,9 +15,10 @@ import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
-  | "stopped" | "withdrawn_message" | "queue_full" | "failed";
+  | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed";
 // Certain outcomes of one send. Anything else needs a receipt check.
-const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed"];
+const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed",
+  "facts_changed"];
 export type State = {
   session?: Session;
   notice?: Notice;
@@ -141,7 +142,7 @@ export function useAssistant() {
     setBusy(action.action);
     // Never present a previous independent observation during reauthorization.
     dismissEvidence();
-    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion", "apply_full"].includes(action.operation.op);
+    changingNote.current = action.action === "notebook" && ["save", "delete", "confirm_suggestion", "apply_full", "save_run"].includes(action.operation.op);
     const opened = current.current.notebook;
     const source = action.action === "manage" && action.operation.op === "scheduling" && action.operation.note
       && opened?.status === "note" && !opened.review && !opened.note.protected && opened.note.author === "owner"

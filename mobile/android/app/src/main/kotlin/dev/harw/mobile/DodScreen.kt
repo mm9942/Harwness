@@ -1,53 +1,62 @@
 package dev.harw.mobile
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Surface
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.semantics.Role
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Badge
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryScrollableTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -55,30 +64,26 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileDodAnswer
-import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
+import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
+import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
+import uniffi.harw_mobile_ffi.MobileDodCursor
 import uniffi.harw_mobile_ffi.MobileDodDefenseAction
 import uniffi.harw_mobile_ffi.MobileDodDefenseAudit
 import uniffi.harw_mobile_ffi.MobileDodDefenseAuditRow
 import uniffi.harw_mobile_ffi.MobileDodDefenseAuditState
 import uniffi.harw_mobile_ffi.MobileDodDefenseOutcome
 import uniffi.harw_mobile_ffi.MobileDodDisposition
-import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
-import uniffi.harw_mobile_ffi.MobileDodQuestion
-import uniffi.harw_mobile_ffi.MobileDodSnapshot
-import uniffi.harw_mobile_ffi.MobileDodSensor
-import uniffi.harw_mobile_ffi.MobileDodFinding
-import uniffi.harw_mobile_ffi.MobileDodCursor
 import uniffi.harw_mobile_ffi.MobileDodFeedRequest
-import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
 import uniffi.harw_mobile_ffi.MobileDodInbox
 import uniffi.harw_mobile_ffi.MobileDodJournalCursor
 import uniffi.harw_mobile_ffi.MobileDodQuery
+import uniffi.harw_mobile_ffi.MobileDodQuestion
 import uniffi.harw_mobile_ffi.MobileDodQuestionCursor
 import uniffi.harw_mobile_ffi.MobileDodRead
+import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodTicket
 import uniffi.harw_mobile_ffi.MobileDodVerdictCursor
-import uniffi.harw_mobile_ffi.MobileDodTerminalRow
 
 internal enum class HomeDestination { Local, Cloud, Dod }
 
@@ -147,18 +152,19 @@ private fun DodSegment(
                     label, Modifier.weight(1f, fill = false),
                     textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge,
                 )
-                if (pendingQuestions != null && pendingQuestions > 0u) {
-                    val description = pluralStringResource(
-                        R.plurals.dod_pending_question_count,
-                        pendingQuestions.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt(),
-                        pendingQuestions.toString(),
-                    )
-                    Badge(Modifier.clearAndSetSemantics { contentDescription = description }) {
-                        Text(if (pendingQuestions > 99u) stringResource(R.string.dod_pending_question_overflow) else pendingQuestions.toString())
-                    }
-                }
+                if (pendingQuestions != null && pendingQuestions > 0u) DodQuestionBadge(pendingQuestions)
             }
         }
+    }
+}
+
+@Composable
+private fun DodQuestionBadge(count: UInt) {
+    val description = pluralStringResource(
+        R.plurals.dod_pending_question_count, count.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt(), count.toString(),
+    )
+    Badge(Modifier.clearAndSetSemantics { contentDescription = description }) {
+        Text(if (count > 99u) stringResource(R.string.dod_pending_question_overflow) else count.toString())
     }
 }
 
@@ -171,52 +177,77 @@ internal enum class DodSection(val label: Int) {
     Inbox(R.string.dod_status_inbox),
 }
 
-private enum class DodInboxFilter(val label: Int) {
-    All(R.string.dod_inbox_filter_all),
-    Open(R.string.dod_inbox_filter_open),
-    Unconfirmed(R.string.dod_inbox_filter_unconfirmed),
-    Answered(R.string.dod_inbox_filter_answered),
+private val DodSection.readsInbox: Boolean get() = this == DodSection.Overview || this == DodSection.Incidents ||
+    this == DodSection.Decisions || this == DodSection.Inbox
+
+private val DodSection.readsVerdicts: Boolean get() = this == DodSection.Decisions || this == DodSection.Incidents
+
+/** Each page asks only for the parts it shows. */
+internal fun dodPageQuery(
+    section: DodSection, history: Boolean, findingAfter: MobileDodCursor?, journalAfter: MobileDodJournalCursor?,
+    questionAfter: MobileDodQuestionCursor?, verdictBefore: MobileDodVerdictCursor?,
+): MobileDodQuery = MobileDodQuery(
+    includeVerdicts = section.readsVerdicts,
+    feed = if (section == DodSection.Findings && history) MobileDodFeedRequest(findingAfter) else null,
+    includeInbox = section.readsInbox,
+    journalAfter = journalAfter.takeIf { section.readsVerdicts },
+    questionAfter = questionAfter.takeIf { section == DodSection.Inbox },
+    verdictBefore = verdictBefore.takeIf { section == DodSection.Decisions },
+)
+
+/** A missing part is an answer only when this read asked for it. */
+internal fun MobileDodQuery.covers(section: DodSection): Boolean =
+    (includeInbox || !section.readsInbox) && (includeVerdicts || !section.readsVerdicts)
+
+internal data class DodPageRead(
+    val scope: DodAlertScope, val query: MobileDodQuery, val ready: DodReadResult.Ready, val requestedAt: Long,
+)
+
+/** [fresh] only for the answer to the current visit of this page. A kept page is for reading, never for acting. */
+internal data class DodShownRead(val page: DodPageRead, val fresh: Boolean) {
+    val current: DodReadResult.Ready? get() = page.ready.takeIf { fresh }
 }
 
-/** Same severity classes as the page summary. A value without its own class stays reachable under Other. */
-internal enum class DodSeverityFilter(val severity: String?, val label: Int) {
-    All(null, R.string.dod_inbox_filter_all),
-    Critical("critical", R.string.dod_status_critical),
-    High("high", R.string.dod_status_high),
-    Medium("medium", R.string.dod_status_medium),
-    Low("low", R.string.dod_status_low),
-    Info("info", R.string.dod_status_info),
-    Other(null, R.string.dod_findings_severity_other);
-
-    fun accepts(value: String): Boolean = when (this) {
-        All -> true
-        Other -> entries.none { it.severity == value }
-        else -> severity == value
+/** A null [read] has not been answered yet. Only then an earlier page of the same scope stays visible. */
+internal fun dodShownRead(
+    scope: DodAlertScope?, active: DodAlertScope?, section: DodSection,
+    read: DodReadResult?, kept: Map<DodSection, DodPageRead>,
+): DodShownRead? {
+    if (scope == null || scope != active) return null
+    val own = kept[section]?.takeIf { it.scope == scope }
+    return when (read) {
+        is DodReadResult.Ready -> own?.takeIf { it.ready === read }?.let { DodShownRead(it, fresh = true) }
+        null -> {
+            // The page's own entry also keeps its scroll position valid.
+            val page = own ?: kept.values.filter { it.scope == scope && it.query.covers(section) }
+                .maxByOrNull { it.ready.observedAt }
+            page?.let { DodShownRead(it, fresh = false) }
+        }
+        DodReadResult.Unavailable, DodReadResult.Unsupported, DodReadResult.Busy -> null
     }
 }
 
-internal data class DodFindingFilter(
-    val search: String = "", val severity: DodSeverityFilter = DodSeverityFilter.All,
-) {
-    val active: Boolean get() = severity != DodSeverityFilter.All || search.isNotBlank()
+/** An alert opens only on the answer to its own visit, never on a kept page. */
+internal fun DodAlertDestination.opensOn(
+    shown: DodShownRead?, snapshot: MobileDodSnapshot?, audit: DodDefenseAuditView, now: Long,
+): Boolean {
+    val ready = shown?.current ?: return false
+    return snapshot != null && availableAt(snapshot, audit, now - ready.observedAt)
 }
 
-private fun dodSearchTerms(search: String): List<String> = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+/** What every page gets. [nowUnix] continues the host's clock, so the two devices' wall clocks are never compared. */
+internal data class DodPageContext(
+    val snapshot: MobileDodSnapshot, val requestedAt: Long, val nowUnix: Long, val fresh: Boolean,
+    val audit: DodDefenseAuditView, val openSection: (DodSection) -> Unit, val openFinding: (String) -> Unit,
+)
 
-private fun dodTermsMatch(terms: List<String>, vararg fields: String?): Boolean =
+/** The dispatcher says so itself. Without this field an older host leaves the state unknown. */
+internal fun MobileDodSnapshot.dispatcherStopped(): Boolean = dispatcher?.state == "stopped"
+
+internal fun dodSearchTerms(search: String): List<String> = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+
+internal fun dodTermsMatch(terms: List<String>, vararg fields: String?): Boolean =
     terms.all { term -> fields.any { field -> field?.contains(term, ignoreCase = true) == true } }
-
-/** Narrows only the rows of the loaded page. It never asks the host for more findings. */
-internal fun dodVisibleFindings(
-    rows: List<MobileDodFinding>, sensor: String?, filter: DodFindingFilter, label: (Int) -> String,
-): List<MobileDodFinding> {
-    val terms = dodSearchTerms(filter.search)
-    return rows.filter {
-        (sensor == null || it.sensor == sensor) && filter.severity.accepts(it.severity) &&
-            dodTermsMatch(terms, it.id, it.rule, it.summary, it.severity, dodStatusLabel(it.severity)?.let(label),
-                it.basis, dodStatusLabel(it.basis)?.let(label), it.sensor, it.recordDigest)
-    }
-}
 
 @Composable
 internal fun DodScreen(
@@ -254,8 +285,11 @@ internal fun DodScreen(
     }
     val currentFence by rememberUpdatedState(fence)
     val currentRoute by rememberUpdatedState(routeCurrent)
-    var read by remember(fence) { mutableStateOf<DodReadResult>(DodReadResult.Unavailable) }
-    var auditRequestedAt by remember(fence) { mutableStateOf(0L) }
+    // Null until this visit of the page has been answered.
+    var read by remember(fence) { mutableStateOf<DodReadResult?>(null) }
+    // Last answer per tab, in memory only. Another profile, server or link starts empty.
+    var kept by remember(scope, route.visit) { mutableStateOf(emptyMap<DodSection, DodPageRead>()) }
+    val pages = key(scope, route.visit) { rememberSaveableStateHolder() }
     var loading by remember(fence) { mutableStateOf(false) }
     var confirmationError by remember(fence) { mutableStateOf<String?>(null) }
     var checkingAnswer by remember(fence) { mutableStateOf(false) }
@@ -271,20 +305,26 @@ internal fun DodScreen(
             notificationMute = readDodNotificationMute(context)
         }
     }
-    val ready = (read as? DodReadResult.Ready)?.takeIf { scope != null && dodAlertScope(connection.state.value) == scope }
-    val snapshot = if (ready != null) ready.value.snapshot.agedHealth(ready.observedAt) else null
-    val audit = if ((section == DodSection.Decisions || section == DodSection.Incidents) && snapshot != null) {
-        rememberDefenseAudit(snapshot, auditRequestedAt)
+    val shown = dodShownRead(scope, dodAlertScope(connection.state.value), section, read, kept)
+    // Answers, receipts, handoffs and alerts use only this. A kept page never gets there.
+    val ready = shown?.current
+    val snapshot = if (shown != null) shown.page.ready.value.snapshot.agedHealth(shown.page.ready.observedAt) else null
+    val audit = if ((section == DodSection.Decisions || section == DodSection.Incidents) && snapshot != null && shown != null) {
+        rememberDefenseAudit(snapshot, shown.page.requestedAt)
     } else DodDefenseAuditView(MobileDodDefenseAuditState.MISSING)
-    val inbox = snapshot?.inbox
-    val inboxCurrent = if (ready != null && inbox != null && snapshot != null) {
-        currentSample(maxOf(snapshot.asOfUnix, inbox.asOfUnix), minOf(snapshot.asOfUnix, inbox.asOfUnix),
-            ready.observedAt)
+    val shownInbox = snapshot?.inbox
+    val inboxCurrent = if (shown != null && shownInbox != null && snapshot != null) {
+        currentSample(maxOf(snapshot.asOfUnix, shownInbox.asOfUnix), minOf(snapshot.asOfUnix, shownInbox.asOfUnix),
+            shown.page.ready.observedAt)
     } else false
+    val inbox = shownInbox.takeIf { ready != null }
     val actor = inbox?.answerScope
     val rawAnswerState by connection.dodAnswers.state.collectAsState()
     val answer = rawAnswerState.takeIf { it.scope == scope && it.recipient == actor && actor != null } ?: DodAnswerStatus()
-    val needsInbox = section in setOf(DodSection.Inbox, DodSection.Decisions, DodSection.Overview, DodSection.Incidents)
+    // For display only: unconfirmed answers stay visible while the page is read again.
+    val shownActor = shownInbox?.answerScope
+    val shownAnswer = rawAnswerState.takeIf { it.scope == scope && it.recipient == shownActor && shownActor != null }
+        ?: DodAnswerStatus()
     val lookup = answer.receiptRequest(actor, preferredReceipt).takeIf { section == DodSection.Inbox }
     var receiptNotice by remember(fence, actor, lookup) { mutableStateOf<Int?>(null) }
     val selectedSection = section
@@ -298,16 +338,11 @@ internal fun DodScreen(
         section == selectedSection && questionAfter == selectedQuestion && findingAfter == selectedFinding &&
         journalAfter == selectedJournal && verdictBefore == selectedVerdict && history == selectedHistory && refresh == selectedRefresh
 
+    val query = remember(fence) {
+        dodPageQuery(section, history, findingAfter, journalAfter, questionAfter, verdictBefore)
+    }
     LaunchedEffect(fence) {
         if (scope == null) return@LaunchedEffect
-        val query = MobileDodQuery(
-            includeVerdicts = section == DodSection.Decisions || section == DodSection.Incidents,
-            feed = if (section == DodSection.Findings && history) MobileDodFeedRequest(findingAfter) else null,
-            includeInbox = needsInbox,
-            journalAfter = journalAfter.takeIf { section == DodSection.Decisions || section == DodSection.Incidents },
-            questionAfter = questionAfter.takeIf { section == DodSection.Inbox },
-            verdictBefore = selectedVerdict.takeIf { selectedSection == DodSection.Decisions },
-        )
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (destination != null && !entered) read = DodReadResult.Unavailable
             while (current()) {
@@ -323,7 +358,12 @@ internal fun DodScreen(
                 if (result != DodReadResult.Busy) {
                     // Include the round trip in the audit age. A busy read
                     // must not give an older snapshot a new starting time.
-                    auditRequestedAt = requestedAt
+
+                    // Written before the read, which is only shown with its own
+                    // entry. A refused or failed read removes every kept page.
+                    kept = if (result is DodReadResult.Ready) {
+                        kept + (selectedSection to DodPageRead(scope, query, result, requestedAt))
+                    } else emptyMap()
                     read = result
                 }
                 delay(if (result == DodReadResult.Busy) 1_000 else 15_000)
@@ -333,8 +373,8 @@ internal fun DodScreen(
 
     val notificationTicket = linkedTicket
     fun matchesAlert(): Boolean = destination != null && scope != null && scope == route.scope &&
-        snapshot != null && ready != null && read === ready && current() &&
-        destination.availableAt(snapshot, audit, android.os.SystemClock.elapsedRealtime() - ready.observedAt)
+        ready != null && read === ready && current() &&
+        destination.opensOn(shown, snapshot, audit, android.os.SystemClock.elapsedRealtime())
     if (!entered && destination != null) {
         val accepted = unlocked() && matchesAlert()
         LaunchedEffect(fence, ready, accepted) {
@@ -461,112 +501,203 @@ internal fun DodScreen(
         DodAssistantAssignmentDialog(connection, onProtect = {}) { assignmentOpen = false }
     }
 
-    LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
-        if (allowOverview) item(key = "dod-multi-node") {
-            DodCard {
-                val eligible = PinnedOnionAnchor.of(state) != null && !state.workerProfile && state.profileReady
-                OutlinedButton(enabled = eligible && overviewAccess == null, onClick = {
-                    if (currentRoute() && overviewAccess == null) {
-                        overviewAccess = connection.dodOverviewAccess()
-                        overviewUnavailable = overviewAccess == null
+    fun openFindings(sensor: String?, filter: DodFindingFilter) {
+        sensorFilter = sensor
+        findingFilter = filter
+        history = false
+        findingAfter = null
+        pages.removeState(DodSection.Findings.name)
+        section = DodSection.Findings
+    }
+    val pending by dodPendingQuestions.collectAsState()
+    val pendingQuestions = pending?.takeIf { it.scope == scope }?.count
+    val waiting = scope != null && read == null
+
+    Column(modifier.fillMaxWidth()) {
+        DodScreenHeader(state, loading, onRefresh = { refresh++ })
+        DodTabRow(section, pendingQuestions) { section = it }
+        // Constant height, so the page below never jumps.
+        Box(Modifier.fillMaxWidth().height(4.dp)) {
+            if (waiting) {
+                val description = stringResource(R.string.dod_status_loading)
+                LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = description })
+            }
+        }
+        // Every tab keeps its own scroll position. The page on screen is rebuilt
+        // with its holder, so it never carries a position to another server or link.
+        key(scope, route.visit) {
+            pages.SaveableStateProvider(selectedSection.name) {
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(), state = rememberLazyListState(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val reportedSensors = snapshot?.let { dodReportedSensors(it.health, it.sensors, it.sensorsTruncated) }
+                        .takeIf { snapshot?.healthStale == false }
+                    if (notificationMute != null || snapshot != null) item(key = "dod-notice") {
+                        // The age of a page that is being reloaded is no new warning.
+                        val source = if (ready != null) snapshot else shown?.page?.ready?.value?.snapshot
+                        DodPageNotice(notificationMute, snapshot, source, reportedSensors)
                     }
-                }) { Text(stringResource(R.string.dod_multi_open)) }
-                if (!eligible) Text(stringResource(R.string.dod_multi_required))
-                else if (overviewUnavailable) Text(stringResource(R.string.dod_multi_unverified))
-            }
-        }
-        if (allowOverview) item(key = "dod-assistant-assignment") {
-            DodCard {
-                Text(stringResource(R.string.uia_defense_title))
-                Text(stringResource(R.string.uia_defense_summary))
-                OutlinedButton(enabled = !state.local, onClick = { if (currentRoute()) assignmentOpen = true }) {
-                    Text(stringResource(R.string.uia_defense_open))
-                }
-            }
-        }
-        notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
-        if (snapshot == null || ready == null) {
-            item { DodUnavailable(state, read, loading) }
-            if (allowOverview && scope == null) item { DodWakeControls(connection) }
-        } else {
-            val focus = destination?.takeIf { matchesAlert() }
-            val reportedSensors = dodReportedSensors(snapshot.health, snapshot.sensors, snapshot.sensorsTruncated)
-                .takeIf { snapshot.healthStale == false }
-            item { DodSourceCard(snapshot, state.profile?.serverNodeId, reportedSensors) }
-            if (snapshot.healthStale != false || snapshot.inbox?.sourceCurrent == false || snapshot.inbox?.coverageGap == true) {
-                item { DodSourceNotice(snapshot) }
-            }
-            if (section == DodSection.Overview || section == DodSection.Incidents) {
-                items(snapshot.assignments.orEmpty()) { assignment ->
-                    DodAssignedIncident(snapshot, assignment, ready.observedAt) { selected ->
-                        if (current() && read === ready && snapshot.assignedTicket(
-                                selected, android.os.SystemClock.elapsedRealtime() - ready.observedAt,
-                            ) != null
-                        ) {
-                            linkedTicket = null
-                            inboxFilter = DodInboxFilter.Open
-                            inboxSearch = ""
-                            questionAfter = null
-                            preferredReceipt = null
-                            handoff = selected
-                            section = DodSection.Inbox
+                    if (snapshot == null || shown == null) {
+                        item { DodUnavailable(state, read, loading || waiting) }
+                    } else {
+                        val focus = destination?.takeIf { matchesAlert() }
+                        val answered = shown.page.ready
+                        val asked = shown.page.query
+                        val requestedAt = shown.page.requestedAt
+                        if (selectedSection == DodSection.Overview || selectedSection == DodSection.Incidents) {
+                            val open: ((MobileDodAssignedIncident) -> Unit)? = if (ready != null) {
+                                { selected ->
+                                    if (current() && read === ready && snapshot.assignedTicket(
+                                            selected, android.os.SystemClock.elapsedRealtime() - ready.observedAt,
+                                        ) != null
+                                    ) {
+                                        linkedTicket = null
+                                        inboxFilter = DodInboxFilter.Open
+                                        inboxSearch = ""
+                                        questionAfter = null
+                                        preferredReceipt = null
+                                        handoff = selected
+                                        pages.removeState(DodSection.Inbox.name)
+                                        section = DodSection.Inbox
+                                    }
+                                }
+                            } else null
+                            items(snapshot.assignments.orEmpty()) { assignment ->
+                                DodAssignedIncident(snapshot, assignment, answered.observedAt, open)
+                            }
+                        } else if (selectedSection == DodSection.Inbox && notificationTicket != null && ready != null) {
+                            items(snapshot.assignments.orEmpty().filter {
+                                snapshot.assignedTicket(it, android.os.SystemClock.elapsedRealtime() - ready.observedAt) == notificationTicket
+                            }) { assignment ->
+                                DodAssignedIncident(snapshot, assignment, ready.observedAt, onOpen = null)
+                            }
+                        }
+                        val page = DodPageContext(
+                            snapshot, requestedAt,
+                            nowUnix = snapshot.asOfUnix +
+                                (android.os.SystemClock.elapsedRealtime() - requestedAt).coerceAtLeast(0L) / 1_000L,
+                            fresh = ready != null, audit = audit,
+                            openSection = { if (current()) section = it },
+                            openFinding = { id -> if (current()) openFindings(null, DodFindingFilter(search = id)) },
+                        )
+                        // Paging describes what was really read, not the page that is still loading.
+                        when (selectedSection) {
+                            DodSection.Overview -> {
+                                val key = dodCheckpointScope(state)
+                                val alertControls: (@Composable () -> Unit)? = if (key != null && scope != null) {
+                                    { DodAlertControls(connection, scope, key) }
+                                } else null
+                                dodOverviewPage(page, reportedSensors, inboxCurrent, alertControls)
+                            }
+                            DodSection.Sensors -> dodSensorsPage(page, (focus as? DodAlertDestination.Coverage)?.target) { id ->
+                                if (current()) openFindings(id, findingFilter)
+                            }
+                            DodSection.Findings -> dodFindingsPage(
+                                page, answered.value.feedSupported, asked.feed != null, asked.feed?.after, sensorFilter,
+                                (focus as? DodAlertDestination.Finding)?.cursor, { sensorFilter = null },
+                                filter = findingFilter,
+                                onFilter = { findingFilter = it },
+                                label = { context.getString(it) },
+                            ) { replay, after ->
+                                history = replay
+                                findingAfter = after
+                            }
+                            DodSection.Incidents -> dodIncidentsPage(page, inboxCurrent) { journalAfter = it }
+                            DodSection.Decisions -> dodDecisionsPage(page, asked.verdictBefore, { verdictBefore = it },
+                                (focus as? DodAlertDestination.Enforcement)?.row,
+                                (focus as? DodAlertDestination.Dispatch)?.row) { journalAfter = it }
+                            DodSection.Inbox -> dodInboxPage(
+                                page, answered.value.pagingSupported,
+                                answered.value.answerSupported && shownActor != null, shownAnswer,
+                                confirmationError, lookup?.requestId, receiptNotice,
+                                ready != null && !loading && !checkingAnswer && !authorization.busy && scope != null &&
+                                    snapshot.healthStale == false && snapshot.source == "system" && inboxCurrent,
+                                asked.questionAfter, { questionAfter = it },
+                                focused = linkedTicket?.takeIf { ready != null && dodQuestionStillOpen(ready, it) },
+                                search = inboxSearch,
+                                onSearch = { inboxSearch = it.take(160) },
+                                filter = inboxFilter,
+                                onFilter = { inboxFilter = it },
+                                onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
+                                label = { context.getString(it) },
+                                onAnswer = ::submit,
+                            )
                         }
                     }
-                }
-            } else if (section == DodSection.Inbox && notificationTicket != null) {
-                items(snapshot.assignments.orEmpty().filter {
-                    snapshot.assignedTicket(it, android.os.SystemClock.elapsedRealtime() - ready.observedAt) == notificationTicket
-                }) { assignment ->
-                    DodAssignedIncident(snapshot, assignment, ready.observedAt, onOpen = null)
-                }
-            }
-            when (section) {
-                DodSection.Overview -> {
-                    val key = dodCheckpointScope(state)
-                    if (key != null && scope != null) item(key = "dod-alert-controls") {
-                        DodCard { DodAlertControls(connection, scope, key) }
-                    }
-                    overview(snapshot, reportedSensors, inboxCurrent)
-                }
-                DodSection.Sensors -> sensors(snapshot, (focus as? DodAlertDestination.Coverage)?.target) { id ->
-                    if (current()) {
-                        sensorFilter = id
-                        history = false
-                        findingAfter = null
-                        section = DodSection.Findings
+                    if (allowOverview) {
+                        val wakeControls: (@Composable () -> Unit)? = if (snapshot == null && scope == null) {
+                            { DodWakeControls(connection) }
+                        } else null
+                        dodOverviewServices(
+                            serversEligible = PinnedOnionAnchor.of(state) != null && !state.workerProfile && state.profileReady,
+                            serversOpen = overviewAccess != null, serversUnavailable = overviewUnavailable,
+                            onServers = {
+                                if (currentRoute() && overviewAccess == null) {
+                                    overviewAccess = connection.dodOverviewAccess()
+                                    overviewUnavailable = overviewAccess == null
+                                }
+                            },
+                            assignmentEnabled = !state.local,
+                            onAssignment = { if (currentRoute()) assignmentOpen = true },
+                            wakeControls = wakeControls,
+                        )
                     }
                 }
-                DodSection.Findings -> findings(
-                    snapshot, ready.value.feedSupported, history, findingAfter, sensorFilter,
-                    (focus as? DodAlertDestination.Finding)?.cursor, auditRequestedAt, { sensorFilter = null },
-                    filter = findingFilter,
-                    onFilter = { findingFilter = it },
-                    label = { context.getString(it) },
-                ) { replay, after ->
-                    history = replay
-                    findingAfter = after
-                }
-                DodSection.Incidents -> incidents(snapshot, audit, inboxCurrent) { journalAfter = it }
-                DodSection.Decisions -> decisions(snapshot, audit, verdictBefore, { verdictBefore = it },
-                    (focus as? DodAlertDestination.Enforcement)?.row,
-                    (focus as? DodAlertDestination.Dispatch)?.row) { journalAfter = it }
-                DodSection.Inbox -> operatorInbox(
-                    inbox, ready.value.pagingSupported,
-                    ready.value.answerSupported && inbox?.answerScope != null, answer,
-                    confirmationError, lookup?.requestId, receiptNotice, !loading && !checkingAnswer && !authorization.busy && scope != null && snapshot.healthStale == false &&
-                        snapshot.source == "system" && inboxCurrent, questionAfter, { questionAfter = it },
-                    focused = linkedTicket?.takeIf { dodQuestionStillOpen(ready, it) },
-                    search = inboxSearch,
-                    onSearch = { inboxSearch = it.take(160) },
-                    filter = inboxFilter,
-                    onFilter = { inboxFilter = it },
-                    onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
-                    label = { context.getString(it) },
-                    onAnswer = ::submit,
-                )
             }
         }
+    }
+}
+
+@Composable
+private fun DodScreenHeader(state: WorkspaceState, loading: Boolean, onRefresh: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        val node = state.profile?.serverNodeId
+        Text(
+            if (state.online && node != null) node else stringResource(R.string.dod_status_disconnected),
+            Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        IconButton(onClick = onRefresh, enabled = state.online && !loading) {
+            Icon(Icons.Outlined.Refresh, stringResource(R.string.unified_home_refresh))
+        }
+    }
+}
+
+@Composable
+private fun DodTabRow(section: DodSection, pendingQuestions: UInt?, onSelection: (DodSection) -> Unit) {
+    SecondaryScrollableTabRow(
+        selectedTabIndex = section.ordinal, containerColor = Color.Transparent, edgePadding = 12.dp, minTabWidth = 0.dp,
+    ) {
+        DodSection.entries.forEach { tab ->
+            Tab(
+                selected = section == tab, onClick = { onSelection(tab) },
+                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(tab.label), maxLines = 1)
+                        // An unknown count shows nothing, never a zero.
+                        if (tab == DodSection.Inbox && pendingQuestions != null && pendingQuestions > 0u) {
+                            DodQuestionBadge(pendingQuestions)
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+/** The one place for messages about the source, the same on every tab. */
+@Composable
+private fun DodPageNotice(
+    muted: DodNotificationMute?, snapshot: MobileDodSnapshot?, source: MobileDodSnapshot?, sensors: DodReportedSensors?,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        muted?.let { DodNotificationMuteNotice(it) }
+        snapshot?.let { DodSourceCard(it, sensors) }
+        source?.takeIf {
+            it.healthStale != false || it.inbox?.sourceCurrent == false || it.inbox?.coverageGap == true || it.dispatcherStopped()
+        }?.let { DodSourceNotice(it) }
     }
 }
 
@@ -603,45 +734,7 @@ private fun dodQuestionStillOpen(ready: DodReadResult.Ready, expected: MobileDod
 }
 
 @Composable
-private fun DodSectionSwitcher(
-    state: WorkspaceState, section: DodSection, loading: Boolean,
-    onRefresh: () -> Unit, onSelection: (DodSection) -> Unit,
-) {
-    Column(Modifier.padding(horizontal = 12.dp)) {
-        Row(Modifier.fillMaxWidth()) {
-            val node = state.profile?.serverNodeId
-            Text(
-                if (state.online && node != null) node else stringResource(R.string.dod_status_disconnected),
-                Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-            )
-            TextButton(onClick = onRefresh, enabled = state.online && !loading) {
-                Text(stringResource(R.string.unified_home_refresh))
-            }
-        }
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val columns = when {
-                maxWidth >= 312.dp * scale -> 3
-                maxWidth >= 208.dp * scale -> 2
-                else -> 1
-            }
-            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                DodSection.entries.chunked(columns).forEach { group ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        group.forEach { tab ->
-                            DodSegment(stringResource(tab.label), section == tab, Modifier.weight(1f)) {
-                                onSelection(tab)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: Boolean) {
+private fun DodUnavailable(state: WorkspaceState, read: DodReadResult?, loading: Boolean) {
     DodCard {
         val label = when {
             loading -> R.string.dod_status_loading
@@ -654,10 +747,8 @@ private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: 
 }
 
 @Composable
-private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?, sensors: DodReportedSensors?) {
+private fun DodSourceCard(snapshot: MobileDodSnapshot, sensors: DodReportedSensors?) {
     DodCard {
-        Text(stringResource(R.string.dod_status_node, dodValue(node)), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
             stringResource(if (snapshot.source == "system") R.string.dod_status_verified else R.string.dod_status_unverified),
             Modifier.semantics { heading() },
@@ -703,79 +794,16 @@ private fun DodSourceNotice(snapshot: MobileDodSnapshot) {
                 null -> Text(stringResource(R.string.dod_health_age_unknown))
                 false -> Unit
             }
-            if (snapshot.inbox?.sourceCurrent == false) Text(stringResource(R.string.dod_health_dispatch_stale))
+            val stopped = snapshot.dispatcherStopped()
+            if (stopped || snapshot.inbox?.sourceCurrent == false) Text(stringResource(R.string.dod_health_dispatch_stale))
+            if (stopped) dodReasonText(snapshot.dispatcher?.stop)?.let { Text(stringResource(it)) }
             if (snapshot.inbox?.coverageGap == true) Text(stringResource(R.string.dod_health_dispatch_gap))
         }
     }
 }
 
-private fun LazyListScope.overview(
-    snapshot: MobileDodSnapshot, sensors: DodReportedSensors?, inboxCurrent: Boolean,
-) {
-    item {
-        DodCard {
-            Text(stringResource(if (snapshot.installed) R.string.dod_status_installed else R.string.dod_status_not_installed))
-            Text(stringResource(R.string.dod_status_warden, dodStatus(snapshot.warden)))
-            Text(stringResource(R.string.dod_status_health_export, dodStatus(snapshot.health)))
-            val healthSchema = snapshot.healthSchemaVersion
-            Text(
-                when {
-                    healthSchema == null -> stringResource(R.string.dod_health_schema_unknown)
-                    snapshot.health == "readable" -> stringResource(R.string.dod_health_schema, healthSchema.toString())
-                    else -> stringResource(R.string.dod_health_schema_unsupported, healthSchema.toString())
-                },
-            )
-            if (sensors != null) {
-                val label = if (sensors.truncated) R.string.dod_health_attention_partial else R.string.dod_health_attention
-                Text(stringResource(label, sensors.attention))
-            }
-            val inventory = dodSensorInventory(
-                snapshot.source, snapshot.health, snapshot.healthStale, snapshot.sensorsTruncated,
-                snapshot.expectedSensors, snapshot.sensors,
-            )
-            if (inventory == null) Text(stringResource(R.string.dod_health_expected_unknown))
-            else {
-                Text(stringResource(R.string.dod_inventory_count, inventory.present, inventory.expected))
-                for (id in inventory.missing) {
-                    Text(stringResource(R.string.dod_inventory_missing, id), color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
-    }
-    item {
-        DodCard {
-            Text(stringResource(R.string.dod_status_findings_export, dodStatus(snapshot.findingsState)))
-            DodRecentFindings(snapshot)
-        }
-    }
-    item {
-        DodCard {
-            val journal = snapshot.inbox?.journal
-            val memberships = dodIncidentMemberships(journal)
-            DodOpenIncidents(snapshot, inboxCurrent)
-            if (memberships == null) {
-                Text(stringResource(R.string.dod_health_journal_unavailable))
-            } else {
-                Text(stringResource(R.string.dod_health_journal_incidents, memberships.size))
-                if (journal?.gap == true) {
-                    Text(stringResource(R.string.dod_health_journal_gap), color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
-    }
-    if (snapshot.probes == null) item { DodCard { Text(stringResource(R.string.dod_status_ipc_unknown)) } }
-    snapshot.probes?.let { probes ->
-        item { DodCard {
-            DodHeading(stringResource(R.string.dod_status_ipc))
-            Text(stringResource(R.string.dod_status_connected, dodValue(probes.connected)))
-            Text(stringResource(R.string.dod_status_events, dodValue(probes.events), dodValue(probes.dropped)))
-            Text(stringResource(R.string.dod_status_ipc_errors, dodValue(probes.rejected), dodValue(probes.decodeErrors)))
-        } }
-    }
-}
-
 @Composable
-private fun DodOpenIncidents(snapshot: MobileDodSnapshot, inboxCurrent: Boolean) {
+internal fun DodOpenIncidents(snapshot: MobileDodSnapshot, inboxCurrent: Boolean) {
     val count = snapshot.openIncidentTotal(inboxCurrent)
     DodHeading(
         if (count == null) stringResource(R.string.dod_health_open_incidents_unknown)
@@ -784,7 +812,7 @@ private fun DodOpenIncidents(snapshot: MobileDodSnapshot, inboxCurrent: Boolean)
 }
 
 @Composable
-private fun DodRetainedFindings(snapshot: MobileDodSnapshot) {
+internal fun DodRetainedFindings(snapshot: MobileDodSnapshot) {
     val total = snapshot.findingsRetainedTotal.takeIf {
         snapshot.source == "system" && snapshot.findingsState == "readable"
     }
@@ -805,7 +833,7 @@ private fun DodRetainedFindings(snapshot: MobileDodSnapshot) {
 }
 
 @Composable
-private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
+internal fun DodRecentFindings(snapshot: MobileDodSnapshot) {
     DodRetainedFindings(snapshot)
     val page = dodFindingSummary(
         snapshot.source, snapshot.findingsState, snapshot.findingsComplete, snapshot.verifiedEmpty,
@@ -840,144 +868,9 @@ private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
 @Composable
 internal fun dodValue(value: Any?): String = value?.toString() ?: stringResource(R.string.dod_status_unknown)
 
-/** Plan order. A family without its own label follows, and a sensor without a reported family comes last. */
-private val dodSensorGroupOrder = listOf(
-    R.string.dod_detail_family_cpu, R.string.dod_detail_family_memory, R.string.dod_detail_family_thermal,
-    R.string.dod_detail_family_gpu, R.string.dod_detail_family_block_io, R.string.dod_detail_family_process_cgroup,
-    R.string.dod_detail_family_network, R.string.dod_detail_family_integrity, R.string.dod_detail_family_container,
-    R.string.dod_detail_family_advisory, R.string.dod_detail_family_probe, R.string.dod_detail_family_sandbox,
-    R.string.dod_health_family_other, R.string.dod_health_family_unknown,
-)
-
-/** The host sends "unknown" for a family code it does not know. No family at all means nobody reported one. */
-internal fun dodSensorGroupLabel(family: String?): Int = when (family) {
-    null -> R.string.dod_health_family_unknown
-    "unknown" -> R.string.dod_health_family_other
-    else -> dodSensorFamilyLabel(family) ?: R.string.dod_health_family_other
-}
-
-internal fun dodSensorGroups(sensors: List<MobileDodSensor>): List<Pair<Int, List<MobileDodSensor>>> =
-    sensors.groupBy { dodSensorGroupLabel(it.detail?.family) }.toList()
-        .sortedBy { (label, _) -> dodSensorGroupOrder.indexOf(label) }
-
-private fun LazyListScope.sensors(
-    snapshot: MobileDodSnapshot, focus: DodCoverageTarget?, onFindings: (String) -> Unit,
-) {
-    val selected = focus as? DodCoverageTarget.Sensor
-    val active = snapshot.sensors.singleOrNull { it == selected?.row }
-    if (active != null) item(key = active.id) {
-        DodSensorCard(active, snapshot.healthStale, snapshot.source == "system", onFindings)
-    } else if (selected != null && selected.row == null) item {
-        DodCard { Text(stringResource(R.string.dod_inventory_missing, selected.id), color = MaterialTheme.colorScheme.error) }
-    }
-    if (focus is DodCoverageTarget.Drops) snapshot.probes?.let { probes ->
-        item { DodCard {
-            DodHeading(stringResource(R.string.dod_status_ipc))
-            Text(stringResource(R.string.dod_status_events, dodValue(probes.events), dodValue(probes.dropped)))
-        } }
-    }
-    item { DodCard {
-        DodHeading(stringResource(R.string.dod_status_coverage))
-        val coverage = snapshot.coverage.takeIf { snapshot.healthStale == false }
-        Text(stringResource(R.string.dod_status_filesystem, dodStatus(coverage?.filesystem)))
-        Text(stringResource(R.string.dod_status_advisory, dodStatus(coverage?.advisoryDb)))
-        Text(stringResource(R.string.dod_status_docker, dodStatus(coverage?.dockerCgroupfs)))
-        Text(stringResource(R.string.dod_status_listener, dodStatus(coverage?.ipcListener)))
-        Text(stringResource(R.string.dod_status_sandbox, dodStatus(coverage?.landlock)))
-        if (coverage?.requestedAbi != null || coverage?.effectiveAbi != null) {
-            Text(stringResource(
-                R.string.dod_status_abi, dodValue(coverage.requestedAbi), dodValue(coverage.effectiveAbi),
-            ))
-        }
-    } }
-    if (snapshot.sensorsTruncated) item { DodCard { Text(stringResource(R.string.dod_status_sensor_limit)) } }
-    if (snapshot.sensors.isEmpty()) item { DodCard { Text(stringResource(R.string.dod_status_no_sensors, dodStatus(snapshot.health))) } }
-    val inventory = dodSensorInventory(
-        snapshot.source, snapshot.health, snapshot.healthStale, snapshot.sensorsTruncated,
-        snapshot.expectedSensors, snapshot.sensors,
-    )
-    // The focused missing sensor already has its own card above.
-    val missing = inventory?.missing.orEmpty().filterNot { selected?.row == null && it == selected?.id }
-    if (inventory == null) item { DodCard { Text(stringResource(R.string.dod_health_expected_unknown)) } }
-    else if (missing.isNotEmpty()) item { DodCard {
-        missing.forEach { Text(stringResource(R.string.dod_inventory_missing, it), color = MaterialTheme.colorScheme.error) }
-    } }
-    dodSensorGroups(snapshot.sensors.filterNot { it == active }).forEach { (label, rows) ->
-        item { Box(Modifier.padding(horizontal = 16.dp)) { DodHeading(stringResource(label)) } }
-        items(rows, key = { it.id }) { sensor ->
-            DodSensorCard(sensor, snapshot.healthStale, snapshot.source == "system", onFindings)
-        }
-    }
-}
-
-private fun LazyListScope.findings(
-    snapshot: MobileDodSnapshot, replaySupported: Boolean, history: Boolean, after: MobileDodCursor?,
-    sensor: String?, focused: MobileDodCursor?, requestedAt: Long, onClearFilter: () -> Unit,
-    filter: DodFindingFilter, onFilter: (DodFindingFilter) -> Unit, label: (Int) -> String,
-    onPage: (Boolean, MobileDodCursor?) -> Unit,
-) {
-    val feed = snapshot.feed.takeIf { history }
-    val rows = if (history) feed?.rows.orEmpty() else snapshot.findings
-    val visible = dodVisibleFindings(rows, sensor, filter, label).sortedByDescending {
-        focused != null && it.instance == focused.instance && it.sequence == focused.sequence
-    }
-    if (sensor != null) item { DodCard {
-        Text(stringResource(R.string.dod_sensor_filter, sensor, rows.count { it.sensor == sensor }))
-        TextButton(onClick = onClearFilter) { Text(stringResource(R.string.dod_sensor_all)) }
-    } }
-    val next = feed?.let {
-        dodHistoryContinuation(after?.historyCursor(), it.next?.historyCursor(), it.more, it.rows.size)
-    }
-    item {
-        DodCard {
-            if (history) {
-                Text(
-                    if (feed == null) stringResource(R.string.dod_status_history)
-                    else stringResource(R.string.dod_status_history_page, rows.size),
-                )
-                if (feed == null) Text(stringResource(R.string.dod_status_history_unavailable))
-                if (feed?.gap == true) Text(stringResource(R.string.dod_status_history_gap), color = MaterialTheme.colorScheme.error)
-                if (feed?.more == false) Text(stringResource(R.string.dod_status_history_end))
-                if (feed?.more == true && next == null) Text(stringResource(R.string.dod_status_history_restart))
-                TextButton(onClick = { onPage(false, null) }) { Text(stringResource(R.string.dod_status_recent_findings)) }
-                if (after != null) TextButton(onClick = { onPage(true, null) }) { Text(stringResource(R.string.dod_status_history_first)) }
-                if (next != null) TextButton(onClick = { onPage(true, MobileDodCursor(next.instance, next.sequence)) }) {
-                    Text(stringResource(R.string.dod_status_history_next))
-                }
-            } else {
-                DodRecentFindings(snapshot)
-                if (replaySupported && snapshot.source == "system") {
-                    TextButton(onClick = { onPage(true, null) }) { Text(stringResource(R.string.dod_status_history_browse)) }
-                }
-            }
-            if (rows.isEmpty() && feed != null) Text(stringResource(R.string.dod_status_history_empty, dodStatus(snapshot.findingsState)))
-        }
-    }
-    if (rows.isNotEmpty() || filter.active) item(key = "dod-findings-search") {
-        DodCard {
-            DodInboxSearch(
-                filter.search, { onFilter(filter.copy(search = it.take(160))) },
-                DodSeverityFilter.entries, filter.severity, { onFilter(filter.copy(severity = it)) },
-            ) { it.label }
-            val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-            if (rows.isNotEmpty() && visible.isEmpty()) {
-                Text(stringResource(R.string.dod_findings_filter_hides, rows.size), feedback)
-            } else if (rows.isNotEmpty() && filter.active) {
-                Text(stringResource(R.string.dod_findings_filter_shown, visible.size, rows.size), feedback)
-            }
-            if (filter.active) TextButton(onClick = { onFilter(DodFindingFilter()) }) {
-                Text(stringResource(R.string.dod_findings_filter_reset))
-            }
-        }
-    }
-    items(visible) { DodFindingCard(it, snapshot.asOfUnix, requestedAt) }
-}
-
-private fun MobileDodCursor.historyCursor() = DodHistoryCursor(instance, sequence)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCursor?) -> Unit) {
+internal fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCursor?) -> Unit) {
     val journal = inbox.journal ?: return
     val start = journal.headSequence - journal.retainedTotal.toULong()
     Text(stringResource(R.string.dod_status_routing_events, journal.rows.size, journal.retainedTotal.toString()))
@@ -992,246 +885,9 @@ private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCur
     }
 }
 
-private fun LazyListScope.incidents(
-    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView, inboxCurrent: Boolean,
-    onPage: (MobileDodJournalCursor?) -> Unit,
-) {
-    val inbox = snapshot.inbox
-    val journal = inbox?.journal
-    val groups = dodIncidentMemberships(journal).orEmpty()
-    item { DodCard {
-        DodOpenIncidents(snapshot, inboxCurrent)
-        DodRetainedFindings(snapshot)
-    } }
-    item { DodCard {
-        val membershipLabel = if (journal == null) {
-            stringResource(R.string.dod_health_journal_unavailable)
-        } else {
-            stringResource(R.string.dod_health_journal_incidents, groups.size)
-        }
-        DodHeading(membershipLabel)
-        if (inbox != null) DodJournalPaging(inbox, onPage)
-    } }
-    items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->
-        DodCard {
-            DodHeading(stringResource(R.string.dod_status_incident, id.toString()))
-            rows.mapNotNull { it.findingId }.distinct().forEach { Text(stringResource(R.string.dod_status_finding, it)) }
-            Text(stringResource(R.string.dod_status_membership, dodTime(rows.last().atUnix)))
-            var expanded by remember(inbox?.ownerEpoch, id) { mutableStateOf(false) }
-            TextButton(onClick = { expanded = !expanded }) {
-                Text(stringResource(if (expanded) R.string.dod_timeline_hide else R.string.dod_timeline_show))
-            }
-            if (expanded) {
-                Text(stringResource(R.string.dod_timeline_partial), style = MaterialTheme.typography.bodySmall)
-                dodIncidentTimeline(snapshot, id, audit.history).forEach { event ->
-                    Text(dodTime(event.at), style = MaterialTheme.typography.labelSmall)
-                    when (event) {
-                        is DodTimelineEntry.Dispatch -> {
-                            Text(dodStatus(event.row.kind))
-                            event.row.findingId?.let { Text(stringResource(R.string.dod_status_finding, it)) }
-                            event.row.jobId?.let { Text(stringResource(R.string.dod_status_job, it.toString())) }
-                            event.row.detail?.let { Text(it) }
-                        }
-                        is DodTimelineEntry.Observation -> {
-                            Text(stringResource(R.string.dod_status_producer_severity, dodStatus(event.row.severity)))
-                            Text(event.row.rule)
-                            Text(event.row.summary)
-                        }
-                        is DodTimelineEntry.Assessment -> {
-                            Text(stringResource(R.string.dod_status_classification, dodStatus(event.row.classification)))
-                            Text(stringResource(R.string.dod_status_model_severity, dodStatus(event.row.severity)))
-                            Text(event.row.rationale)
-                        }
-                        is DodTimelineEntry.Answer -> DodReceiptCard(event.row)
-                        is DodTimelineEntry.Enforcement -> DodDefenseAuditRow(event.row)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun LazyListScope.decisions(
-    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView,
-    verdictBefore: MobileDodVerdictCursor?, onVerdictPage: (MobileDodVerdictCursor?) -> Unit,
-    focused: MobileDodDefenseAuditRow?, dispatch: MobileDodDispatchEvent?, onPage: (MobileDodJournalCursor?) -> Unit,
-) {
-    val active = audit.history?.rows?.singleOrNull { it == focused }
-    if (active != null) item { DodDefenseAuditRow(active) }
-    val event = snapshot.inbox?.journal?.rows?.singleOrNull { it == dispatch }
-    if (event != null) item(key = "dispatch:" + event.sequence) { DodDispatchCard(event) }
-    item { DodCard {
-        Text(stringResource(R.string.dod_status_warden, dodStatus(snapshot.warden)))
-        Text(stringResource(R.string.dod_status_annotation))
-    } }
-    val inbox = snapshot.inbox
-    inbox?.recentAnswers?.takeIf { it.isNotEmpty() }?.let { receipts ->
-        item { DodCard { DodHeading(stringResource(R.string.dod_status_recent_answers)) } }
-        items(receipts) { DodReceiptCard(it) }
-    }
-    inbox?.journal?.let { journal ->
-        item { DodCard {
-            DodHeading(stringResource(R.string.dod_status_dispatch_history))
-            DodJournalPaging(inbox, onPage)
-        } }
-        items(journal.rows.asReversed().filterNot { it == event }, key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
-    }
-    inbox?.takeIf { it.terminalCommitted != null || it.terminal.isNotEmpty() }?.let { page ->
-        item { DodCard {
-            DodHeading(stringResource(R.string.dod_status_triage_outcomes))
-            page.terminalCommitted?.let { Text(stringResource(R.string.dod_status_committed, it.sequence.toString())) }
-        } }
-        items(page.terminal.asReversed(), key = { "terminal:${it.position.instance}:${it.position.sequence}" }) {
-            DodTerminalCard(it)
-        }
-    }
-    item { DodDefenseAuditSummary(audit.state, audit.history) }
-    items(audit.history?.rows.orEmpty().filter { it != active }) { row -> DodDefenseAuditRow(row) }
-    verdicts(snapshot, verdictBefore, onVerdictPage)
-}
-
-@Composable
-private fun DodTerminalCard(row: MobileDodTerminalRow) {
-    DodCard {
-        DodHeading(dodStatus(row.state))
-        Text(stringResource(R.string.dod_status_finding, row.findingId))
-        row.recordDigest?.let { Text(stringResource(R.string.dod_status_record, it)) }
-        row.representative?.let { Text(stringResource(R.string.dod_status_representative_finding, it)) }
-        row.verdictSequence?.let {
-            val label = if (row.representative != null) {
-                R.string.dod_status_representative_verdict
-            } else R.string.dod_status_model_verdict
-            Text(stringResource(label, it.toString()))
-        }
-        row.verdictDigest?.let { Text(stringResource(R.string.dod_status_verdict_digest, it), style = MaterialTheme.typography.bodySmall) }
-    }
-}
-
-private fun LazyListScope.verdicts(
-    snapshot: MobileDodSnapshot, before: MobileDodVerdictCursor?, onPage: (MobileDodVerdictCursor?) -> Unit,
-) {
-    val page = snapshot.verdicts
-    if (page == null) {
-        item { DodCard { Text(stringResource(R.string.dod_status_verdict_history_missing)) } }
-        return
-    }
-    if (page.state != "readable") {
-        item { DodCard { Text(stringResource(R.string.dod_status_verdict_chain_missing)) } }
-        return
-    }
-    item { DodCard {
-        Text(stringResource(R.string.dod_status_verdict_count, page.rows.size, dodValue(page.retainedTotal)))
-        if (page.cursorLost) Text(stringResource(R.string.dod_status_verdict_restart))
-        if (before != null) TextButton(onClick = { onPage(null) }) { Text(stringResource(R.string.dod_status_recent_verdicts)) }
-        page.nextBefore?.let { next ->
-            TextButton(onClick = { onPage(next) }) { Text(stringResource(R.string.dod_status_older_verdicts)) }
-        }
-    } }
-    if (page.rows.isEmpty() && !page.cursorLost) item { DodCard { Text(stringResource(R.string.dod_status_no_verdicts)) } }
-    items(page.rows.asReversed(), key = { it.sequence.toString() }) { verdict ->
-        var expanded by remember(verdict.verdictDigest) { mutableStateOf(false) }
-        DodCard {
-            DodHeading(stringResource(R.string.dod_status_classification, dodStatus(verdict.classification)))
-            Text(stringResource(R.string.dod_status_model_severity, dodStatus(verdict.severity)))
-            Text(stringResource(R.string.dod_status_finding, verdict.findingId))
-            verdict.suggestedResponse?.let { Text(stringResource(R.string.dod_status_suggestion, dodStatus(it))) }
-            Text(dodTime(verdict.createdUnix))
-            TextButton(onClick = { expanded = !expanded }) {
-                val label = if (expanded) R.string.dod_status_hide_rationale else R.string.dod_status_show_rationale
-                DodFindingAction(label, verdict.findingId)
-            }
-            if (expanded) {
-                Text(verdict.model ?: stringResource(R.string.dod_status_model_unknown))
-                Text(verdict.rationale)
-                Text(stringResource(R.string.dod_status_record, verdict.recordDigest), style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-private fun LazyListScope.operatorInbox(
-    inbox: MobileDodInbox?, pagingSupported: Boolean, answerSupported: Boolean, answer: DodAnswerStatus,
-    confirmationError: String?, receiptRequested: String?, receiptNotice: Int?, ready: Boolean, after: MobileDodQuestionCursor?,
-    onPage: (MobileDodQuestionCursor?) -> Unit, focused: MobileDodTicket?, search: String, onSearch: (String) -> Unit,
-    filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
-    label: (Int) -> String, onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
-) {
-    val terms = dodSearchTerms(search)
-    fun matches(kind: DodInboxFilter, vararg fields: String?): Boolean =
-        (filter == DodInboxFilter.All || filter == kind) && dodTermsMatch(terms, *fields)
-
-    val unresolved = answer.unresolved.filter {
-        matches(DodInboxFilter.Unconfirmed, it.requestId, it.ticket.findingId, it.ticket.recordDigest)
-    }
-    val questions = inbox?.questions.orEmpty().filter {
-        matches(DodInboxFilter.Open, it.ticket.findingId, it.ticket.recordDigest, it.severity,
-            dodStatusLabel(it.severity)?.let(label), it.sensor, it.uid?.toString(), it.cgroupKid?.toString())
-    }.sortedByDescending { it.ticket == focused }
-    val receipts = inbox?.recentAnswers.orEmpty().filter {
-        matches(DodInboxFilter.Answered, it.request.requestId, it.request.ticket.findingId, it.request.ticket.recordDigest,
-            label(dodAnswerLabel(it.request.answer)), label(receiptDescription(it)))
-    }
-    item { DodCard {
-        DodHeading(stringResource(R.string.dod_status_operator_inbox))
-        if (inbox == null) Text(stringResource(R.string.dod_status_inbox_missing)) else {
-            Text(stringResource(
-                R.string.dod_status_inbox_counts,
-                inbox.pendingTotal.toString(), inbox.queued.toString(), inbox.inFlight.toString(),
-            ))
-            DodInboxSearch(search, onSearch, DodInboxFilter.entries, filter, onFilter) { it.label }
-            if (!inbox.sourceCurrent) Text(stringResource(R.string.dod_status_source_stale), color = MaterialTheme.colorScheme.error)
-            if (inbox.skippedUnattributed > 0uL) Text(stringResource(R.string.dod_status_skipped, inbox.skippedUnattributed.toString()))
-            if (inbox.questionGap) Text(stringResource(R.string.dod_status_questions_gap))
-            if (after != null) TextButton(onClick = { onPage(null) }) { Text(stringResource(R.string.dod_status_first_page)) }
-            val next = inbox.questionNext
-            if (next != null) TextButton(onClick = { onPage(next) }) { Text(stringResource(R.string.dod_status_next_page)) }
-            if (!pagingSupported && inbox.questions.size.toUInt() < inbox.pendingTotal) {
-                Text(stringResource(R.string.dod_status_partial_questions))
-            }
-        }
-        if (!answerSupported) Text(stringResource(R.string.dod_status_read_only))
-        val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-        confirmationError?.let { Text(it, feedback) }
-        answer.messageRes?.let { Text(stringResource(it), feedback) }
-        answer.receipt?.let { Text(stringResource(receiptDescription(it)), feedback) }
-        if (answer.sending) Text(stringResource(R.string.dod_status_saving), feedback)
-    } }
-    if (inbox != null && unresolved.isEmpty() && questions.isEmpty() && receipts.isEmpty() &&
-        (terms.isNotEmpty() || filter != DodInboxFilter.All)
-    ) item { DodCard { Text(stringResource(R.string.dod_inbox_no_matches)) } }
-
-    items(unresolved, key = { "unresolved:" + it.requestId }) { pending ->
-        DodCard {
-            Text(stringResource(R.string.dod_status_unconfirmed))
-            Text(stringResource(R.string.dod_status_request, pending.requestId), style = MaterialTheme.typography.bodySmall)
-            if (receiptRequested == pending.requestId && receiptNotice != null) {
-                Text(stringResource(receiptNotice), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
-            if (answer.checking == pending) Text(stringResource(R.string.dod_status_loading))
-            TextButton(onClick = { onCheck(pending.requestId) }, enabled = !answer.sending && answer.checking == null) {
-                val description = stringResource(R.string.dod_status_action_request, pending.requestId)
-                Text(
-                    stringResource(R.string.dod_status_check_receipt),
-                    Modifier.clearAndSetSemantics { contentDescription = description },
-                )
-            }
-        }
-    }
-    if (inbox == null) return
-    val canAnswer = ready && answerSupported && inbox.sourceCurrent
-    items(questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
-        DodQuestionCard(question, canAnswer && answer.mayAnswer(question.ticket)) { choice ->
-            onAnswer(question, choice)
-        }
-    }
-
-    if (receipts.isNotEmpty()) item { DodCard { DodHeading(stringResource(R.string.dod_status_recent_receipts)) } }
-    items(receipts, key = { "receipt:" + it.request.requestId }) { DodReceiptCard(it) }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun <T> DodInboxSearch(
+internal fun <T> DodInboxSearch(
     search: String, onSearch: (String) -> Unit, options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> Int,
 ) {
     OutlinedTextField(
@@ -1247,7 +903,7 @@ private fun <T> DodInboxSearch(
 }
 
 @Composable
-private fun DodHeading(text: String) {
+internal fun DodHeading(text: String) {
     Text(text, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
 }
 
@@ -1323,26 +979,7 @@ private fun rememberDefenseAudit(snapshot: MobileDodSnapshot, requestedAt: Long)
 }
 
 @Composable
-private fun DodDefenseAuditSummary(state: MobileDodDefenseAuditState, verified: MobileDodDefenseAudit?) {
-    DodCard {
-        DodHeading(stringResource(R.string.dod_defense_audit))
-        val label = when (state) {
-            MobileDodDefenseAuditState.MISSING -> R.string.dod_defense_missing
-            MobileDodDefenseAuditState.INVALID -> R.string.dod_defense_invalid
-            MobileDodDefenseAuditState.STALE -> R.string.dod_defense_stale
-            MobileDodDefenseAuditState.VERIFIED -> R.string.dod_defense_verified
-        }
-        Text(stringResource(label))
-        verified?.let { audit ->
-            Text(stringResource(R.string.dod_defense_written, dodTime(audit.writtenUnix)))
-            if (audit.truncated) Text(stringResource(R.string.dod_defense_truncated))
-            if (audit.rows.isEmpty()) Text(stringResource(R.string.dod_defense_empty))
-        }
-    }
-}
-
-@Composable
-private fun DodDefenseAuditRow(row: MobileDodDefenseAuditRow) {
+internal fun DodDefenseAuditRow(row: MobileDodDefenseAuditRow) {
     DodCard {
         val action = when (row.action) {
             MobileDodDefenseAction.FREEZE -> R.string.dod_defense_freeze
@@ -1371,63 +1008,6 @@ private val MobileDodDefenseOutcome.label: Int get() = when (this) {
     MobileDodDefenseOutcome.OBSERVED_PROCESSES_GONE -> R.string.dod_defense_observed_processes_gone
 }
 
-@Composable
-private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean?, verified: Boolean, onFindings: (String) -> Unit) {
-    if (sensor.state == "not_present") {
-        val name = dodSensorFamilyLabel(sensor.detail?.family)?.let { stringResource(it) } ?: sensor.id
-        val text = if (sensor.reason == "virtual_machine") R.string.dod_sensor_not_present_virtual else R.string.dod_sensor_not_present
-        DodCard {
-            Text(stringResource(text, name), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (stale != false) {
-                Text(
-                    stringResource(if (stale == true) R.string.dod_health_stale else R.string.dod_health_age_unknown),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        return
-    }
-    DodCard {
-        DodHeading(sensor.id)
-        val state = when (stale) {
-            true -> stringResource(R.string.dod_health_stale)
-            null -> stringResource(R.string.dod_health_age_unknown)
-            false -> null
-        }
-        val status = dodStatus(sensor.state)
-        Text(if (state == null) status else stringResource(R.string.dod_status_sensor_age, status, state),
-            color = if (stale != false || sensor.state != "bound") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-        Text(stringResource(R.string.dod_status_readings, dodValue(sensor.readings), dodValue(sensor.errors)))
-        Text(stringResource(R.string.dod_status_last_reading, dodTime(sensor.lastOkUnix)))
-        sensor.reason?.let { Text(it) }
-        DodSensorDetail(sensor)
-        if (verified) TextButton(onClick = { onFindings(sensor.id) }) {
-            Text(stringResource(R.string.dod_sensor_findings, sensor.id))
-        }
-    }
-}
-
-@Composable
-private fun DodFindingCard(finding: MobileDodFinding, asOf: Long, requestedAt: Long) {
-    DodCard {
-        Text(
-            stringResource(R.string.dod_status_producer_severity, dodStatus(finding.severity)),
-            color = if (finding.severity in setOf("high", "critical")) {
-                MaterialTheme.colorScheme.error
-            } else MaterialTheme.colorScheme.onSurface,
-        )
-        DodHeading(finding.rule)
-        Text(finding.summary)
-        Text(stringResource(R.string.dod_status_basis, dodStatus(finding.basis)), style = MaterialTheme.typography.bodySmall)
-        finding.sensor?.let { Text(stringResource(R.string.dod_status_sensor, it), style = MaterialTheme.typography.bodySmall) }
-        finding.recordDigest?.let { Text(stringResource(R.string.dod_status_producer_digest, it), style = MaterialTheme.typography.bodySmall) }
-        if (finding.scopeObfuscated) Text(stringResource(R.string.dod_status_withheld), style = MaterialTheme.typography.bodySmall)
-        Text(dodTime(finding.observedUnix), style = MaterialTheme.typography.bodySmall)
-        DodFindingAttribution(finding)
-        DodLiveContainment(finding.containment, asOf, requestedAt)
-    }
-}
-
 internal fun dodInstant(unix: Long?): String? =
     unix?.let { runCatching { java.time.Instant.ofEpochSecond(it).toString() }.getOrNull() }
 
@@ -1445,61 +1025,19 @@ internal fun dodAnswerConfirmationTitle(answer: MobileDodAnswer): Int = when (an
     MobileDodAnswer.TREAT_NORMALLY -> R.string.dod_answer_confirm_normal
 }
 
-private fun receiptDescription(receipt: MobileDodAnswerReceipt): Int = when (receipt.disposition) {
+internal fun receiptDescription(receipt: MobileDodAnswerReceipt): Int = when (receipt.disposition) {
     MobileDodDisposition.SKIPPED_CURRENT_TRIAGE -> R.string.dod_status_receipt_skipped
     MobileDodDisposition.TRIAGE_QUEUED -> R.string.dod_status_receipt_queued
     MobileDodDisposition.TRIAGE_NOT_QUEUED -> R.string.dod_status_receipt_not_queued
 }
 
 @Composable
-private fun DodQuestionCard(question: MobileDodQuestion, enabled: Boolean, onAnswer: (MobileDodAnswer) -> Unit) {
-    DodCard {
-        DodHeading(stringResource(R.string.dod_status_question, dodStatus(question.severity)))
-        Text(stringResource(R.string.dod_status_sensor_uid, question.sensor, dodValue(question.uid)))
-        Text(stringResource(R.string.dod_status_cgroup, dodValue(question.cgroupKid)))
-        Text(stringResource(R.string.dod_status_finding, question.ticket.findingId))
-        Text(stringResource(R.string.dod_status_record, question.ticket.recordDigest), style = MaterialTheme.typography.bodySmall)
-        Text(
-            stringResource(R.string.dod_status_asked, dodTime(question.askedUnix), dodTime(question.expiresUnix)),
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Text(
-            stringResource(
-                R.string.dod_answer_skip_effect,
-                stringResource(dodAnswerLabel(MobileDodAnswer.ALLOW_CURRENT)),
-                stringResource(dodAnswerLabel(MobileDodAnswer.TREAT_AS_LOW)),
-            ),
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        MobileDodAnswer.entries.forEach { answer ->
-            TextButton(onClick = { onAnswer(answer) }, enabled = enabled) {
-                DodFindingAction(dodAnswerLabel(answer), question.ticket.findingId)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DodReceiptCard(receipt: MobileDodAnswerReceipt) {
+internal fun DodReceiptCard(receipt: MobileDodAnswerReceipt) {
     DodCard {
         DodHeading(stringResource(receiptDescription(receipt)))
         Text(stringResource(dodAnswerLabel(receipt.request.answer)))
         Text(stringResource(R.string.dod_status_finding, receipt.request.ticket.findingId), style = MaterialTheme.typography.bodySmall)
         Text(dodTime(receipt.acceptedUnix), style = MaterialTheme.typography.bodySmall)
-    }
-}
-
-@Composable
-private fun DodDispatchCard(row: MobileDodDispatchEvent) {
-    DodCard {
-        DodHeading(dodStatus(row.kind))
-        row.detail?.let { Text(it) }
-        row.severity?.let { Text(stringResource(R.string.dod_status_severity, dodStatus(it))) }
-        row.findingId?.let { Text(stringResource(R.string.dod_status_finding, it)) }
-        row.jobId?.let { Text(stringResource(R.string.dod_status_job, it.toString())) }
-        row.relatedJobId?.let { Text(stringResource(R.string.dod_status_merged_into, it.toString())) }
-        row.incidentId?.let { Text(stringResource(R.string.dod_status_incident, it.toString())) }
-        Text(dodTime(row.atUnix), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1509,7 +1047,7 @@ private fun DodDispatchCard(row: MobileDodDispatchEvent) {
 internal fun dodStatus(value: String?): String =
     dodStatusLabel(value)?.let { stringResource(it) } ?: dodValue(value)
 
-private fun dodStatusLabel(value: String?): Int? = when (value) {
+internal fun dodStatusLabel(value: String?): Int? = when (value) {
     "unknown" -> R.string.dod_status_unknown
     "enabled" -> R.string.dod_status_enabled
     "disabled" -> R.string.dod_status_disabled

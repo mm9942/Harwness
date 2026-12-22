@@ -70,6 +70,18 @@ harw command cancel --host lab RECEIPT
 
 The example assumes the installed `diagnostics` profile advertises the exact shown vector. The CLI writes a versioned receipt bound to the original node, server pin, and enrolled device key before submission. Save the whole receipt for status or cancellation. A verified locator change for the same identities preserves that binding. The CLI sanitizes output before rendering it. The CLI never submits that intent again after a lost reply. Verify the command capability in a disposable Linux VM with the intended delegated cgroup, kernel and service-manager account setup before enabling it on a live gateway.
 
+### Shell expression profiles
+
+A gateway file can offer shell expressions beside its fixed profiles. This is off unless the file has an `expressions` object with its own `grant_file` and `profiles`. No template or provisioning script creates it. Each expression profile needs its own ID, launcher account, launcher process, socket and state. It never shares them with a fixed profile, and both kinds together stay within eight profiles. Its `info` object contains `id`, `account`, `cwds` and `interpreter`. `interpreter` is a fixed argument vector that ends in `-c`, for example `["/usr/bin/bash", "--noprofile", "--norc", "-c"]`. `cwds` lists the selectors the user may choose from. In the isolated scope each one starts a fresh private workspace. An Owner Host profile accepts only `/root`. The launcher file uses `expression` with the same object in place of `profile`. A launcher file with both or neither is refused.
+
+The separate grant file uses `"capability": "operator_expression"`. A grant for fixed commands never covers an expression, and the peer must also be a human Owner in both execution scopes. Fleet and agent paths cannot reach these profiles. The user sees the full text, node, profile, account and folder before each run. The request binds these exact values, and the launcher passes the text as one argument after `-c`. Containment, the 30-second limit, output bounds, receipts, cancellation and uncertain outcomes are the same as for fixed commands. The ledger records the mode and never the text.
+
+```text
+harw command expression --host lab --execution-profile shell --workspace scratch -- 'df -h | sort'
+```
+
+An older client or gateway keeps working with fixed commands. A gateway build from before this mode refuses to start on a ledger that holds expression records, so do not downgrade such a gateway.
+
 ## Isolated launcher recovery fixture
 
 [The disposable guest runner](tests/isolated_vm.py) uses the installed launchers and a [non-root broker test executable](tests/isolated.rs). It requires a dedicated disposable Linux VM. Build the three binaries and select the executable for the `isolated` test target from the final command's compiler artifacts.

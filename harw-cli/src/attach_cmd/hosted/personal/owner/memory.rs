@@ -10,9 +10,13 @@ use harw_protocol::uia::{
     AssistantSharedMemoryResult as SharedView, AssistantSharedMemoryRight as SharedRight,
     AssistantSharedMemoryState as SharedState,
 };
+use harw_tui::hosted::personal::{FactPick, View};
 use harwness_sdk::{
     AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
+    AssistantMemoryRow, AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
 };
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// More rows of new grants than this belong into the command line.
 const MAX_GRANT_OFFERS: usize = 48;
@@ -44,6 +48,36 @@ fn target_scope(action: &Fact) -> Scope<'_> {
             right,
         } => Scope::MemoryRight(space, fact, *expected, *right),
     }
+}
+
+/// Whether the pick belongs to this selection, grant and sharing revision.
+fn bound(pick: &FactPick, context: &str, sharing: NonZeroU64, now: Instant) -> bool {
+    pick.context == context && pick.sharing == sharing && now < pick.until
+}
+
+/// The current row of a pick, if it is still exactly the one shown.
+fn current_row<'a>(
+    pick: &FactPick,
+    rows: &'a [AssistantMemoryRow],
+) -> Option<&'a AssistantMemoryRow> {
+    rows.iter()
+        .find(|row| AssistantRecallSelection::unchanged(&pick.row, row))
+}
+
+/// Positions of the picks the owner has to see and choose again.
+fn refused_facts(
+    facts: &[FactPick],
+    rows: &[AssistantMemoryRow],
+    context: &str,
+    sharing: NonZeroU64,
+    now: Instant,
+) -> Vec<usize> {
+    let changed =
+        |pick: &FactPick| !bound(pick, context, sharing, now) || current_row(pick, rows).is_none();
+    let facts = facts.iter().enumerate();
+    facts
+        .filter_map(|(index, pick)| changed(pick).then_some(index))
+        .collect()
 }
 
 enum Approval<'a> {
@@ -136,6 +170,9 @@ impl Chat {
             .review_reply(&access, request.action.writes(), call)
             .await?;
         reply.validate_for(&request).map_err(|_| failure)?;
+        // A picked fact may wait for its message as long as the host allows.
+        let until =
+            projection_deadline(start, reply.checked_at, reply.expires_at).map_err(|_| failure)?;
         let review = self
             .reviewed_until(
                 reply.sharing_revision,
@@ -149,7 +186,8 @@ impl Chat {
         {
             return self.shared_report(&reply, &access.context, review);
         }
-        let mut report = self.memory_report(&request.action, &reply, &access.context, review)?;
+        let mut report =
+            self.memory_report(&request.action, &reply, &access.context, review, until)?;
         // An older host never sees or offers the shared view.
         if shared_spaces && matches!(&request.action, Fact::Overview) {
             let token = review.token(&access.context, Scope::Memory)?;
@@ -165,6 +203,189 @@ impl Chat {
             );
         }
         Ok(report)
+    }
+
+    /// One message with facts the owner picked. Every fact is read again
+    /// first. The message is sent at most once, and only if all of them are
+    /// still exactly as shown. Otherwise the first changed one is shown again.
+    pub(in super::super) async fn submit_with_facts(
+        &mut self,
+        text: &str,
+        facts: &[FactPick],
+        review: &str,
+        commands: &mut mpsc::Receiver<Command>,
+        views: &mpsc::Sender<super::super::Reply>,
+    ) -> Result<View, String> {
+        self.preview = None;
+        let rows = self.refresh(None).await?;
+        if self.selection.selected().is_none() {
+            self.retire();
+            return Ok(self.chooser(&rows)?.view);
+        }
+        let mut access = self.review_authority(None, Scope::Memory)?;
+        let sharing = match facts.first() {
+            Some(pick) if facts.len() <= MAX_ASSISTANT_RECALL_FACTS => pick.sharing,
+            _ => return self.show_refused(None, Vec::new()).await,
+        };
+        let now = Instant::now();
+        if facts
+            .iter()
+            .any(|pick| !bound(pick, &access.context, sharing, now))
+        {
+            let refused = facts
+                .iter()
+                .filter(|pick| !bound(pick, &access.context, sharing, now))
+                .collect();
+            return self.show_refused(Some(self.recall_gone()), refused).await;
+        }
+        access.sharing = Some(sharing);
+        for pick in facts {
+            access.deadline = access.deadline.min(pick.until);
+        }
+        let current = self.current_facts(&access, facts).await;
+        let refused = refused_facts(facts, &current, &access.context, sharing, Instant::now());
+        if !refused.is_empty() {
+            let refused = refused.iter().filter_map(|index| facts.get(*index));
+            let refused = refused.collect();
+            return self.show_refused(Some(self.recall_gone()), refused).await;
+        }
+        let mut selection = AssistantRecallSelection::default();
+        let picked = facts
+            .iter()
+            .filter_map(|pick| current_row(pick, &current))
+            .try_for_each(|row| selection.add(row));
+        let composed = picked.and_then(|()| selection.compose(text));
+        let Ok(composed) = composed.map(Zeroizing::new) else {
+            return self.show_refused(None, Vec::new()).await;
+        };
+        self.submit_shown(&composed, review, commands, views).await
+    }
+
+    fn recall_gone(&self) -> &'static str {
+        self.label(
+            "personal.recall_gone",
+            "A chosen memory is no longer available. Nothing was sent.",
+        )
+    }
+
+    /// Metadata of the picked facts as the host lists them now. A failed read
+    /// ends the search, so the facts it would have found stay missing.
+    async fn current_facts(
+        &self,
+        access: &Authority,
+        facts: &[FactPick],
+    ) -> Vec<AssistantMemoryRow> {
+        let mut found: Vec<AssistantMemoryRow> = Vec::new();
+        for pick in facts {
+            let mut offset = 0;
+            // One page often lists several picks.
+            while current_row(pick, &found).is_none() {
+                let query = pick.row.fact.clone();
+                let action = Fact::Search { query, offset };
+                let Ok((rows, next)) = self.current_page(access, action).await else {
+                    return found;
+                };
+                found.extend(rows.into_iter().filter(|row| {
+                    facts
+                        .iter()
+                        .any(|pick| AssistantRecallSelection::unchanged(&pick.row, row))
+                }));
+                match next {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
+            }
+        }
+        found
+    }
+
+    /// One read for a message with facts. Unlike a displayed review it does
+    /// not shorten the lifetime of the selection.
+    async fn current_page(
+        &self,
+        access: &Authority,
+        action: Fact,
+    ) -> Result<(Vec<AssistantMemoryRow>, Option<u16>), String> {
+        let selected = self.selected()?;
+        let request = AssistantMemoryRequest {
+            instance: selected.instance.clone(),
+            definition: selected.definition.clone(),
+            config_revision: selected.config_revision,
+            grant_revision: access.grant,
+            sharing_revision: access.sharing,
+            action,
+        };
+        request.validate().map_err(|_| self.invalid_review())?;
+        let limit = access.deadline;
+        let call = self.client.memory_if_current(
+            &self.selection,
+            access.grant,
+            access.sharing,
+            request.action.clone(),
+            || self.store.check().is_ok() && Instant::now() < limit,
+        );
+        let ((reply, _), start) = self.review_reply(access, false, call).await?;
+        reply.validate_for(&request).map_err(|_| UNAVAILABLE)?;
+        if Some(reply.sharing_revision) != access.sharing {
+            return Err(CHANGED.into());
+        }
+        projection_deadline(start, reply.checked_at, reply.expires_at)?;
+        match reply.result {
+            Outcome::Records { rows, next_offset } => Ok((rows, next_offset)),
+            _ => Err(CHANGED.into()),
+        }
+    }
+
+    /// Nothing was sent. An error here would retire the selection and lose
+    /// the typed text, so the refusal is an ordinary view.
+    async fn show_refused(
+        &mut self,
+        reason: Option<&'static str>,
+        refused: Vec<&FactPick>,
+    ) -> Result<View, String> {
+        let again = match refused.first() {
+            Some(pick) => {
+                let query = pick.row.fact.clone();
+                self.memory(Fact::Search { query, offset: 0 }, None)
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        let mut report = match again {
+            Some(report) => report,
+            None => self.history(None, None, None).await?,
+        };
+        self.decorate(&mut report);
+        let names: Vec<String> = refused
+            .iter()
+            .map(|pick| format!("{} / {}", pick.row.space, pick.row.fact))
+            .collect();
+        if !names.is_empty() {
+            report.view.rows.insert(0, names.join("\n"));
+        }
+        report.view.status = reason.unwrap_or_else(|| self.invalid_review()).into();
+        report.view.recall_refused = true;
+        self.verify().await?;
+        Ok(report.view)
+    }
+
+    /// A sent message with its facts as sources instead of the directive.
+    pub(in super::super) fn with_sources(&self, text: &str) -> String {
+        let Some(prefix) = AssistantRecallSelection::parse_prefix(text) else {
+            return text.to_owned();
+        };
+        let sources: Vec<String> = prefix
+            .facts
+            .iter()
+            .map(|(space, fact)| format!("{space} / {fact}"))
+            .collect();
+        format!(
+            "[{} · {}] {}",
+            self.label("personal.recall_sources", "Memories used"),
+            sources.join(", "),
+            prefix.text
+        )
     }
 
     fn shared_term(&self, expires_at: Option<Timestamp>) -> String {
@@ -594,5 +815,80 @@ fn shared(action: Shared, token: &str) -> Command {
     Command::Memory {
         action: Fact::Shared { action },
         review: Some(token.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str) -> AssistantMemoryRow {
+        AssistantMemoryRow {
+            space: "house".into(),
+            fact: name.into(),
+            project: false,
+            revision: 3,
+            updated: Timestamp::UNIX_EPOCH,
+            can_save: true,
+            read_revision: 5,
+            inference_revision: Some(6),
+            outreach_revision: None,
+            inference: true,
+            outreach: false,
+        }
+    }
+
+    fn pick(name: &str, now: Instant) -> FactPick {
+        FactPick {
+            row: row(name),
+            context: "context".into(),
+            sharing: NonZeroU64::MIN,
+            until: now + std::time::Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn only_facts_exactly_as_shown_travel_with_a_message() {
+        let now = Instant::now();
+        let facts = [pick("food", now), pick("tools", now)];
+        let check = |rows: &[AssistantMemoryRow]| {
+            refused_facts(&facts, rows, "context", NonZeroU64::MIN, now)
+        };
+        // Neither the order nor other rows matter.
+        assert!(check(&[row("tools"), row("foods"), row("food")]).is_empty());
+        assert_eq!(check(&[row("food")]), [1]);
+        assert_eq!(check(&[]), [0, 1]);
+        let changes: [fn(&mut AssistantMemoryRow); 4] = [
+            |row| row.revision = 4,
+            |row| (row.inference, row.inference_revision) = (false, None),
+            |row| row.inference_revision = Some(7),
+            // Deleted and created again with the same revision number.
+            |row| (row.updated, row.read_revision) = (Timestamp::MAX, 8),
+        ];
+        for change in changes {
+            let mut other = row("food");
+            change(&mut other);
+            assert_eq!(check(&[other, row("tools")]), [0]);
+        }
+    }
+
+    #[test]
+    fn a_pick_ends_with_its_approval() {
+        let now = Instant::now();
+        let facts = [pick("food", now)];
+        let rows = [row("food")];
+        let second = NonZeroU64::MIN.saturating_add(1);
+        let end = facts[0].until;
+        for (context, sharing, now, refused) in [
+            ("context", NonZeroU64::MIN, now, false),
+            ("other grant", NonZeroU64::MIN, now, true),
+            ("context", second, now, true),
+            ("context", NonZeroU64::MIN, end, true),
+        ] {
+            assert_eq!(
+                !refused_facts(&facts, &rows, context, sharing, now).is_empty(),
+                refused
+            );
+        }
     }
 }

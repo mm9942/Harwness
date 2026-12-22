@@ -23,12 +23,14 @@
 //!    nächsten Runden-Grenze als „[Nachricht von <rolle>] …" liest;
 //!    `parent.message` meldet eine Information (Rate-Limit) oder stellt eine
 //!    Frage an den direkten Elternteil und wartet mit Zeitlimit auf die
-//!    Antwort. Ein entferntes Kind holt die Texte selbst ab
-//!    ([`RemoteMailbox`]); ihr Stand ([`MessageState`]) steht im Journal.
+//!    Antwort. Eine Rechteanfrage geht an die Wurzel, die allein befristete
+//!    Rechte geben kann, und wartet nicht. Ein entferntes Kind holt die Texte
+//!    selbst ab ([`RemoteMailbox`]); ihr Stand ([`MessageState`]) steht im Journal.
 //!
 //! # Sicherheit
 //! Nichts hier verleiht Rechte. Nachrichten sind reiner Text zwischen
-//! direkt verbundenen Sitzungen; die Eltern-Kind-Bindung prüft der Spawner
+//! direkt verbundenen Sitzungen (eine Rechteanfrage geht an die eigene
+//! Wurzel); die Eltern-Kind-Bindung prüft der Spawner
 //! (Admission-Record), nie ein Modell-Argument. Fremde, unbekannte und
 //! beendete Kinder bekommen dieselbe Ablehnung. Jede Nachricht ist auf
 //! [`MESSAGE_MAX_BYTES`] gedeckelt, jedes Postfach auf
@@ -49,7 +51,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use harw_extension_api::AgentSpawnError;
+use harw_extension_api::{AgentSpawnError, AgentSpawner, RightRequestState};
 use harw_protocol::internal_probe::runtime::{WorkerText, parent_message};
 use harw_types::SessionId;
 use harw_types::{
@@ -252,15 +254,19 @@ pub enum ParentMessageKind {
     Info,
     /// Frage; das Kind wartet mit Zeitlimit auf `agent.message`.
     Question,
+    /// Bitte um ein vermerktes Weitergaberecht; geht an die Wurzel und wartet
+    /// nicht.
+    RightRequest,
 }
 
 impl ParentMessageKind {
-    /// Stabiles Label (`info`, `question`).
+    /// Stabiles Label (`info`, `question`, `right_request`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Info => "info",
             Self::Question => "question",
+            Self::RightRequest => "right_request",
         }
     }
 
@@ -272,8 +278,10 @@ impl ParentMessageKind {
         match value.map(str::trim) {
             None | Some("" | "info") => Ok(Self::Info),
             Some("question") => Ok(Self::Question),
+            Some("right_request") => Ok(Self::RightRequest),
             Some(other) => Err(format!(
-                "`kind` muss \"info\" oder \"question\" sein, nicht \"{other}\""
+                "`kind` muss \"info\", \"question\" oder \"right_request\" sein, nicht \
+                 \"{other}\""
             )),
         }
     }
@@ -311,7 +319,7 @@ pub enum JournalEntryKind {
     },
     /// Eine Nachricht an den Elternteil (`parent.message`).
     MessageOut {
-        /// `info` oder `question`.
+        /// `info`, `question` oder `right_request`.
         kind: ParentMessageKind,
         /// Kurzform des Textes.
         text: String,
@@ -1057,12 +1065,14 @@ pub struct ParentMessage {
     question_id: Option<u64>,
     /// Das meldende Kind.
     pub child: SessionId,
-    /// Sein Elternteil (Empfänger).
+    /// Der Empfänger: sein Elternteil, bei einer Rechteanfrage die Wurzel.
     pub parent: SessionId,
     /// Rolle des Kindes.
     pub role: String,
-    /// `info` oder `question`.
+    /// `info`, `question` oder `right_request`.
     pub kind: ParentMessageKind,
+    /// Kennung des erbetenen Rechts; nur bei einer Rechteanfrage.
+    pub request_id: Option<String>,
     /// Der Text (≤ [`MESSAGE_MAX_BYTES`]).
     pub text: String,
     /// Zeitpunkt.
@@ -1088,8 +1098,12 @@ impl ParentMessage {
     #[must_use]
     pub fn to_model_text(&self) -> String {
         let label = match self.kind {
-            ParentMessageKind::Info => "Nachricht",
-            ParentMessageKind::Question => "Frage",
+            ParentMessageKind::Info => "Nachricht".to_owned(),
+            ParentMessageKind::Question => "Frage".to_owned(),
+            ParentMessageKind::RightRequest => format!(
+                "Rechteanfrage {}",
+                self.request_id.as_deref().unwrap_or_default()
+            ),
         };
         format!("[{label} von {} ({})] {}", self.role, self.child, self.text)
     }
@@ -1100,6 +1114,7 @@ impl ParentMessage {
         let prefix = match self.kind {
             ParentMessageKind::Info => "",
             ParentMessageKind::Question => "Frage: ",
+            ParentMessageKind::RightRequest => "Rechteanfrage: ",
         };
         format!("{} › {prefix}{}", self.role, excerpt(&self.text, 300))
     }
@@ -1734,6 +1749,7 @@ impl ChildComms {
                 parent: parent.clone(),
                 role: role.to_owned(),
                 kind: ParentMessageKind::Info,
+                request_id: None,
                 text: text.to_owned(),
                 at: Timestamp::now(),
             },
@@ -1814,6 +1830,7 @@ impl ChildComms {
             parent: parent.clone(),
             role: journal.role.clone(),
             kind: ParentMessageKind::Info,
+            request_id: None,
             text,
             at: Timestamp::now(),
         })
@@ -1845,6 +1862,59 @@ impl ChildComms {
             });
         }
         let to_root = Self::route_to_parent(&mut state, message);
+        drop(state);
+        if to_root {
+            self.inbox_wake.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// `parent.message {kind: "right_request"}`: legt die Bitte um das Recht
+    /// `request_id` im Eingang der Wurzel ab, ohne zu warten.
+    ///
+    /// # Errors
+    /// Meldung für das Modell, wenn der Eingang voll ist; eine ungelesene
+    /// Meldung wird nie verdrängt.
+    fn post_right_request(
+        &self,
+        child: &SessionId,
+        root: &SessionId,
+        role: &str,
+        request_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let mut state = self.state();
+        if state
+            .inbox
+            .get(root.as_str())
+            .is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
+        {
+            return Err(
+                "der Eingang der Wurzel ist voll; die Bitte wurde nicht gesendet, versuche es \
+                 später erneut"
+                    .to_owned(),
+            );
+        }
+        if let Some(journal) = state.journals.get_mut(child.as_str()) {
+            journal.push(JournalEntryKind::MessageOut {
+                kind: ParentMessageKind::RightRequest,
+                text: excerpt(text, ENTRY_DETAIL_MAX_CHARS),
+            });
+        }
+        let to_root = Self::route_to_parent(
+            &mut state,
+            ParentMessage {
+                id: ItemId::new(),
+                question_id: None,
+                child: child.clone(),
+                parent: root.clone(),
+                role: role.to_owned(),
+                kind: ParentMessageKind::RightRequest,
+                request_id: Some(request_id.to_owned()),
+                text: text.to_owned(),
+                at: Timestamp::now(),
+            },
+        );
         drop(state);
         if to_root {
             self.inbox_wake.notify_waiters();
@@ -1938,6 +2008,7 @@ impl ChildComms {
                 parent: parent.clone(),
                 role: role.to_owned(),
                 kind: ParentMessageKind::Question,
+                request_id: None,
                 text: text.to_owned(),
                 at: Timestamp::now(),
             },
@@ -2601,6 +2672,74 @@ impl ManagedAgentSpawner {
         Ok(record.parent)
     }
 
+    /// `parent.message {kind: "right_request"}`: bittet die Wurzel um das
+    /// Recht hinter dem eigenen offenen Vermerk `request_id`.
+    ///
+    /// # Beschreibung
+    /// Geht an die Wurzel statt an den direkten Elternteil, weil nur sie ein
+    /// befristetes Recht geben kann. Kehrt sofort zurück; den Ausgang liest
+    /// das Kind an seiner nächsten Runden-Grenze. Eine schon gestellte Bitte
+    /// wird nicht noch einmal gesendet. Der Text verleiht nichts: was erbeten
+    /// ist, steht allein im Vermerk der Laufzeit.
+    ///
+    /// # Returns
+    /// Die Wurzel, an die die Bitte ging.
+    ///
+    /// # Errors
+    /// [`AgentSpawnError`], wenn `child` kein admittiertes Kind ist, bei
+    /// leerem/zu langem Text oder vollem Eingang der Wurzel; mit immer
+    /// derselben Meldung für eine fremde, geschlossene oder unbekannte
+    /// Kennung.
+    pub fn post_right_request(
+        &self,
+        child: &SessionId,
+        request_id: &str,
+        text: &str,
+    ) -> Result<SessionId, AgentSpawnError> {
+        let record = self.child_record(child).ok_or_else(|| AgentSpawnError {
+            kind: Default::default(),
+            message: "parent.message: diese Sitzung hat keinen Elternteil".to_owned(),
+        })?;
+        let text = validate_message(text).map_err(AgentSpawnError::new)?;
+        let Some(request) = AgentSpawner::grant_view(self, child)
+            .requests
+            .into_iter()
+            .find(|request| {
+                request.id == request_id
+                    && &request.session == child
+                    && request.state == RightRequestState::Open
+            })
+        else {
+            // Der Vermerk ist nicht (mehr) offen; die Ablehnung kommt aus
+            // derselben Quelle wie für jede andere unpassende Kennung.
+            return Err(self
+                .ask_right_request(child, request_id)
+                .err()
+                .unwrap_or_else(|| {
+                    AgentSpawnError::new("parent.message: die Bitte wurde nicht gesendet")
+                }));
+        };
+        let root = self.root_for(child).ok_or_else(|| {
+            AgentSpawnError::new("parent.message: die Wurzel dieser Sitzung ist nicht bekannt")
+        })?;
+        if request.asked {
+            return Ok(root);
+        }
+        // Erst einreihen: ein voller Eingang lässt nie einen Vermerk zurück,
+        // der als erbeten gilt.
+        self.comms
+            .post_right_request(child, &root, &record.role, request_id, &text)
+            .map_err(AgentSpawnError::new)?;
+        self.ask_right_request(child, request_id)?;
+        tracing::info!(
+            child = %child,
+            root = %root,
+            request = %request.id,
+            "child_comms.right_request_to_root"
+        );
+        Ok(root)
+    }
+
     /// `parent.message {kind: "question"}`: fragt den direkten Elternteil
     /// und wartet höchstens `timeout` auf `agent.message`.
     ///
@@ -3132,6 +3271,104 @@ mod tests {
                 .to_model_text()
                 .starts_with("[Nachricht von root-orchestrator")
         );
+    }
+
+    #[test]
+    fn a_right_request_is_a_kind_of_its_own() {
+        for (kind, label) in [
+            (ParentMessageKind::Info, "info"),
+            (ParentMessageKind::Question, "question"),
+            (ParentMessageKind::RightRequest, "right_request"),
+        ] {
+            assert_eq!(kind.as_str(), label);
+            assert_eq!(ParentMessageKind::parse(Some(label)), Ok(kind));
+        }
+        let refused = ParentMessageKind::parse(Some("grant"));
+        assert!(refused.is_err_and(|message| {
+            ["\"info\"", "\"question\"", "\"right_request\""]
+                .iter()
+                .all(|label| message.contains(label))
+        }));
+    }
+
+    /// Die Bitte eines tieferen Orchestrators steht im Eingang der Wurzel,
+    /// nicht beim Orchestrator darüber, und bremst keine Info-Nachricht.
+    #[test]
+    fn a_right_request_of_a_deeper_orchestrator_reaches_the_root() -> TestResult {
+        let comms = ChildComms::default();
+        let (middle, root) = ids();
+        let deep = SessionId::new();
+        comms.open_journal(&middle, &root, "root-orchestrator", None);
+        comms.open_journal(&deep, &middle, "coding-orchestrator", None);
+        comms
+            .post_right_request(&deep, &root, "coding-orchestrator", "r-1", "Bitte shell")
+            .map_err(TestError::Unexpected)?;
+        assert!(!comms.has_parent_messages(&middle));
+
+        let records = comms.pending_results(&root);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].source(),
+            &BackgroundSource::ChildMessage {
+                child: deep.clone(),
+                question: false,
+            }
+        );
+        assert_eq!(
+            records[0].body(),
+            format!("[Rechteanfrage r-1 von coding-orchestrator ({deep})] Bitte shell")
+        );
+        let message = comms
+            .take_parent_messages(&root)
+            .pop()
+            .ok_or(TestError::Missing("die Bitte"))?;
+        assert_eq!(message.request_id.as_deref(), Some("r-1"));
+        assert_eq!(
+            message.display_line(),
+            "coding-orchestrator › Rechteanfrage: Bitte shell"
+        );
+        assert!(!comms.has_pending_question(&deep));
+        assert!(
+            comms
+                .post_info(
+                    &deep,
+                    &middle,
+                    "coding-orchestrator",
+                    "weiter",
+                    Instant::now()
+                )
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_root_inbox_refuses_a_right_request_and_keeps_its_mail() {
+        let comms = ChildComms::default();
+        let (child, root) = ids();
+        for _ in 0..PARENT_INBOX_MAX {
+            let sent = comms.post_info(&SessionId::new(), &root, "w", "alt", Instant::now());
+            assert!(sent.is_ok());
+        }
+        assert!(
+            comms
+                .post_right_request(&child, &root, "coding-orchestrator", "r-1", "neu")
+                .is_err()
+        );
+        let inbox = comms.take_parent_messages(&root);
+        assert_eq!(inbox.len(), PARENT_INBOX_MAX);
+        assert!(inbox.iter().all(|message| message.text == "alt"));
+    }
+
+    #[test]
+    fn a_session_without_a_parent_cannot_ask_for_a_right() {
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(crate::SessionManager::new(events))),
+            crate::ChildLimits::conservative(),
+        );
+        let refused = spawner.post_right_request(&SessionId::new(), "r-1", "Bitte");
+        assert!(refused.is_err_and(|error| error.message.contains("keinen Elternteil")));
     }
 
     #[test]

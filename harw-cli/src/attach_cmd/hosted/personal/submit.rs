@@ -422,10 +422,10 @@ impl Chat {
         view.rows = messages
             .iter()
             .map(|message| match message.role {
-                AssistantHistoryRole::User => row(you, &message.text),
+                AssistantHistoryRole::User => row(you, &self.with_sources(&message.text)),
                 AssistantHistoryRole::Assistant => row(assistant, &message.text),
             })
-            .chain([row(you, text)])
+            .chain([row(you, &self.with_sources(text))])
             .collect();
         // The receipt is open only because this send runs.
         view.status.clear();

@@ -4,9 +4,9 @@
 
 use harw_protocol::channel::{JobAction, JobProgress, JobView};
 use harw_protocol::session_wire::{
-    AgentDefinition, AgentStopParams, AgentsListParams, AgentsListResult, JobDetail,
-    JobHistoryEntry, JobRow, JobTargetParams, JobsListParams, JobsListResult, RunningAgent,
-    features,
+    AgentDefinition, AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult,
+    JobDetail, JobHistoryEntry, JobRow, JobTargetParams, JobsListParams, JobsListResult,
+    RunningAgent, SelectedAgent, features,
 };
 use harw_types::SessionId;
 
@@ -15,6 +15,10 @@ use crate::{ManageRunResult, MobileCore, MobileError};
 
 const NO_OVERVIEW_DETAIL: &str =
     "Server kennt keine Jobs- und Agenten-Übersicht (Feature overview fehlt)";
+const NO_AGENT_SELECT_DETAIL: &str =
+    "Server kennt keine Agentenauswahl (Feature agent_select_v1 fehlt)";
+/// Laengster Agentenname in Bytes, wie beim Host.
+const MAX_AGENT_NAME_BYTES: usize = 200;
 
 /// Ein dauerhafter Job des Profils.
 #[derive(Clone, Debug, uniffi::Record)]
@@ -90,10 +94,23 @@ pub struct OverviewAgentDef {
     pub active: bool,
 }
 
+/// Der fuer eine Session gewaehlte Agent.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OverviewSelectedAgent {
+    pub session_id: String,
+    pub agent: String,
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct OverviewAgents {
     pub running: Vec<OverviewAgent>,
     pub library: Vec<OverviewAgentDef>,
+    /// Namen, die `agents_select_on_link` annimmt, der beste zuerst. Leer ohne `agent_select_v1`.
+    #[uniffi(default = [])]
+    pub startable: Vec<String>,
+    /// Sessions mit gewaehltem Agenten; alle anderen nutzen den Standardagenten.
+    #[uniffi(default = [])]
+    pub selected: Vec<OverviewSelectedAgent>,
 }
 
 impl From<JobRow> for OverviewJob {
@@ -193,12 +210,34 @@ impl From<AgentDefinition> for OverviewAgentDef {
     }
 }
 
+impl From<SelectedAgent> for OverviewSelectedAgent {
+    fn from(selected: SelectedAgent) -> Self {
+        Self {
+            session_id: selected.session_id.to_string(),
+            agent: selected.agent,
+        }
+    }
+}
+
 impl From<AgentsListResult> for OverviewAgents {
     fn from(result: AgentsListResult) -> Self {
         Self {
             running: result.running.into_iter().map(Into::into).collect(),
             library: result.library.into_iter().map(Into::into).collect(),
+            startable: result.startable,
+            selected: result.selected.into_iter().map(Into::into).collect(),
         }
+    }
+}
+
+/// Agentenname wie in `startable`: 1..=200 Bytes, kein Steuerzeichen.
+pub(crate) fn check_agent_name(name: &str) -> Result<(), MobileError> {
+    if (1..=MAX_AGENT_NAME_BYTES).contains(&name.len()) && !name.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(MobileError::Denied {
+            detail: "Ungültiger Agentenname".to_owned(),
+        })
     }
 }
 
@@ -214,11 +253,36 @@ where
         + Send
         + 'static,
 {
-    core.manage_call_routed(features::OVERVIEW, isolated, expected_link, call)
+    feature_call(
+        core,
+        features::OVERVIEW,
+        NO_OVERVIEW_DETAIL,
+        isolated,
+        expected_link,
+        call,
+    )
+}
+
+/// Ein Aufruf hinter `feature`; fehlt es, wird nichts gesendet und `missing` ist der Grund.
+fn feature_call<T, F>(
+    core: &MobileCore,
+    feature: &'static str,
+    missing: &str,
+    isolated: bool,
+    expected_link: Option<&str>,
+    call: F,
+) -> Result<T, MobileError>
+where
+    T: Send + 'static,
+    F: for<'a> FnOnce(&'a dyn harw_protocol::SessionPort) -> harw_protocol::PortFuture<'a, T>
+        + Send
+        + 'static,
+{
+    core.manage_call_routed(feature, isolated, expected_link, call)
         .map_err(|error| match error {
             MobileError::Denied { detail } if detail == crate::manage::NO_MANAGE_DETAIL => {
                 MobileError::Denied {
-                    detail: NO_OVERVIEW_DETAIL.to_owned(),
+                    detail: missing.to_owned(),
                 }
             }
             other => other,
@@ -376,5 +440,121 @@ impl MobileCore {
             port.agents_stop(params)
         })?;
         run_result(result, jiff::Timestamp::now())
+    }
+
+    /// Laesst sich auf der aktiven Verbindung der Agent eines Chats waehlen? Nie ein Fehler.
+    pub fn agent_selection_supported(&self) -> bool {
+        self.feature_granted(features::AGENT_SELECT_V1)
+    }
+
+    /// `agents.select` (Cap steer): `agent` aus `startable`, `None` = Standardagent des Hosts.
+    /// Ein Aufruf ohne Wiederholung. Ein Chat auf dem Modell dieses Geraets lehnt einen Agenten
+    /// mit `reason_code = "on_device_model"` ab, ohne den Host zu fragen.
+    pub fn agents_select_on_link(
+        &self,
+        session_id: String,
+        agent: Option<String>,
+        client_msg_id: String,
+        expected_link: Option<String>,
+    ) -> Result<ManageRunResult, MobileError> {
+        check_client_msg_id(&client_msg_id)?;
+        if let Some(name) = agent.as_deref() {
+            check_agent_name(name)?;
+        }
+        let session_id = SessionId::try_from_str(session_id).map_err(|_| MobileError::Session {
+            detail: "Invalid session ID".to_owned(),
+        })?;
+        #[cfg(feature = "local-host")]
+        if agent.is_some()
+            && let Some(model) = self.on_device_model(expected_link.as_deref())?
+            && model.chat_runs_on_device(session_id.as_str())?
+        {
+            return Ok(ManageRunResult {
+                ok: false,
+                text: crate::local::ON_DEVICE_AGENTS.to_owned(),
+                data_json: None,
+                data_truncated: false,
+                effect: crate::ManageEffect::Refused,
+                reason_code: Some("on_device_model".to_owned()),
+                stepup: None,
+            });
+        }
+        let params = AgentSelectParams {
+            session_id,
+            agent,
+            client_msg_id,
+        };
+        let result = feature_call(
+            self,
+            features::AGENT_SELECT_V1,
+            NO_AGENT_SELECT_DETAIL,
+            false,
+            expected_link.as_deref(),
+            move |port| port.agents_select(params),
+        )?;
+        run_result(result, jiff::Timestamp::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(startable: &[&str], selected: &[(&str, &str)]) -> OverviewAgents {
+        AgentsListResult {
+            running: Vec::new(),
+            library: Vec::new(),
+            startable: startable.iter().map(|name| (*name).to_owned()).collect(),
+            selected: selected
+                .iter()
+                .map(|(session, agent)| SelectedAgent {
+                    session_id: SessionId::from_str(*session),
+                    agent: (*agent).to_owned(),
+                })
+                .collect(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn startable_and_selected_agents_keep_the_host_order() {
+        let agents = listed(
+            &["root-orchestrator", "coding-orchestrator", "analyst"],
+            &[("sess-2", "analyst"), ("sess-1", "root-orchestrator")],
+        );
+        assert_eq!(
+            agents.startable,
+            ["root-orchestrator", "coding-orchestrator", "analyst"]
+        );
+        let selected: Vec<_> = agents
+            .selected
+            .iter()
+            .map(|row| (row.session_id.as_str(), row.agent.as_str()))
+            .collect();
+        assert_eq!(
+            selected,
+            [("sess-2", "analyst"), ("sess-1", "root-orchestrator")]
+        );
+    }
+
+    #[test]
+    fn an_old_host_offers_no_agent_choice() -> Result<(), serde_json::Error> {
+        let old: AgentsListResult = serde_json::from_str(r#"{"running":[],"library":[]}"#)?;
+        let agents = OverviewAgents::from(old);
+        assert!(agents.startable.is_empty() && agents.selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_names_are_bounded_and_printable() {
+        assert!(check_agent_name("coding-orchestrator").is_ok());
+        assert!(check_agent_name(&"a".repeat(MAX_AGENT_NAME_BYTES)).is_ok());
+        let long = "a".repeat(MAX_AGENT_NAME_BYTES + 1);
+        for bad in ["", "a\nb", "a\0", long.as_str()] {
+            assert!(matches!(
+                check_agent_name(bad),
+                Err(MobileError::Denied { .. })
+            ));
+        }
     }
 }

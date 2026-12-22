@@ -76,7 +76,7 @@ struct Fleet {
     /// One change of existing work at a time, so that a receipt read during a
     /// change waits for its record.
     turn: Mutex<()>,
-    /// Requests whose work is being started right now.
+    /// Requests that start or change work right now.
     starting: Mutex<HashSet<ContentDigest>>,
 }
 
@@ -719,6 +719,11 @@ impl Visit<'_> {
         if let Some(stored) = receipts.read(&order.request)? {
             return self.replayed(order, &stored);
         }
+        // A start with the same request ID has no record at first. The mark
+        // also keeps such a start out until this change has its receipt.
+        let Ok(_starting) = Starting::enter(&self.fleet.starting, order.request) else {
+            return Ok(Outcome::Conflict);
+        };
         if WorkRequest::read(&self.mounted.source.directory, order.request_id)?.is_some() {
             return Ok(Outcome::Conflict);
         }
@@ -999,7 +1004,8 @@ impl Visit<'_> {
     }
 }
 
-/// Marks a request while its work is being started.
+/// Marks a request while it starts or changes work, so that one request ID
+/// never stands for two operations.
 struct Starting<'a> {
     all: &'a Mutex<HashSet<ContentDigest>>,
     request: ContentDigest,

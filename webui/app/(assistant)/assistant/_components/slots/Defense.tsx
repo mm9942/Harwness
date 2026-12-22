@@ -152,7 +152,7 @@ const de = {
     notify: ["Freiwillige Meldungen senden", "Hält sich an Abstand, Schwere und Ruhezeit."],
     correlate: ["Zusammengehörige Befunde verbinden", "Erkennt gemeinsame Ursachen."],
     diagnose: ["Ursache suchen", "Untersucht einen Befund genauer."],
-    chat_evidence: ["Belege im Chat besprechen", "Darf freigegebene Belege im Gespräch nennen."],
+    chat_evidence: ["Belege im Chat besprechen", "Darf freigegebene Belege im Gespräch nennen. Ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port der Befunde."],
     custody: ["Beweisprotokoll führen", "Hält fest, wer welchen Beleg gesehen hat."],
   } satisfies Record<Duty, [string, string]> as Record<Duty, readonly [string, string]>,
   human: {
@@ -253,7 +253,7 @@ const en: Texts = {
     notify: ["Send optional messages", "Follows the interval, severity and quiet hours."],
     correlate: ["Connect related findings", "Recognizes common causes."],
     diagnose: ["Look for the cause", "Examines a finding more closely."],
-    chat_evidence: ["Discuss evidence in the chat", "May mention released evidence in the conversation."],
+    chat_evidence: ["Discuss evidence in the chat", "May mention released evidence in the conversation. If the chosen model is also the chat model, it receives ids, times, sensor, service, container and port of the findings."],
     custody: ["Keep the evidence record", "Records who has seen which evidence."],
   },
   human: {
@@ -349,7 +349,7 @@ const es: Texts = {
     notify: ["Enviar mensajes opcionales", "Respeta el intervalo, la gravedad y las horas de silencio."],
     correlate: ["Relacionar hallazgos", "Reconoce causas comunes."],
     diagnose: ["Buscar la causa", "Examina un hallazgo con más detalle."],
-    chat_evidence: ["Comentar las pruebas en el chat", "Puede mencionar pruebas autorizadas en la conversación."],
+    chat_evidence: ["Comentar las pruebas en el chat", "Puede mencionar pruebas autorizadas en la conversación. Si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto de los hallazgos."],
     custody: ["Llevar el registro de pruebas", "Anota quién ha visto cada prueba."],
   },
   human: {
@@ -445,7 +445,7 @@ const fr: Texts = {
     notify: ["Envoyer des messages facultatifs", "Respecte l’intervalle, la gravité et les heures calmes."],
     correlate: ["Relier les constats", "Reconnaît les causes communes."],
     diagnose: ["Chercher la cause", "Examine un constat de plus près."],
-    chat_evidence: ["Discuter des preuves dans le chat", "Peut mentionner des preuves autorisées dans la conversation."],
+    chat_evidence: ["Discuter des preuves dans le chat", "Peut mentionner des preuves autorisées dans la conversation. Si le modèle choisi est aussi celui du chat, il reçoit les identifiants, heures, capteur, service, conteneur et port des constats."],
     custody: ["Tenir le registre des preuves", "Note qui a consulté chaque preuve."],
   },
   human: {

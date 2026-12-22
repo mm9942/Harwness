@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_tab_new">New session</string>
+    <string name="terminal_tab_opening">Opening session…</string>
+    <string name="terminal_tab_choose_host">Choose a host</string>
+    <string name="terminal_tab_menu">Session menu</string>
+    <string name="terminal_tab_duplicate">Duplicate</string>
+    <string name="terminal_tab_folder">Start folder: %1$s</string>
+    <string name="terminal_tab_folder_unknown">Start folder unknown. A duplicate starts in the profile’s normal folder.</string>
+    <string name="terminal_tab_limit_host">The host accepts no further terminal session now. End a session there, then try again.</string>
+    <string name="terminal_tab_host_missing">This host is no longer available for terminals.</string>
+    <string name="terminal_tab_no_profile">This host offers no terminal profile.</string>
+    <string name="terminal_tab_ending">Ending session…</string>
+    <string name="terminal_tab_end_unconfirmed">The end is not confirmed. The session may still be running.</string>
+    <string name="terminal_tab_not_ended">The session was not ended.</string>
+    <string name="terminal_tab_retry">Try again</string>
+    <string name="terminal_tab_close_view">Close view only</string>
+</resources>

@@ -134,6 +134,7 @@ internal fun PersonalUiaOwnerReviews(
         window.clear()
         window.notice = null
         window.writing = command.writesOwnerState()
+        if (command.changesMemory()) access.memoryPicks.expire()
         val failure = if (window.writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -265,7 +266,7 @@ internal fun PersonalUiaOwnerReviews(
                                 window.notice?.let { Text(stringResource(it)) }
                                 if (page != null && remaining > 0L && page.remaining() > 0L) {
                                     if (!canChange()) Text(stringResource(R.string.uia_management_pending))
-                                    OwnerResults(page.response.result, actions)
+                                    OwnerResults(page.response.result, actions, access.memoryPicks, page.response.review)
                                 }
                             }
                         }
@@ -330,7 +331,12 @@ private fun OwnerHeading(name: String, coordinator: String, page: OwnerPage?, re
 }
 
 @Composable
-private fun OwnerResults(result: Outcome?, actions: OwnerActions) {
+private fun OwnerResults(
+    result: Outcome?,
+    actions: OwnerActions,
+    picks: PersonalUiaMemoryPicks,
+    review: uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerReview?,
+) {
     when (result) {
         is Outcome.Suggestion -> {
             val label = stringResource(R.string.uia_notes_confirm_new, result.id)
@@ -363,8 +369,8 @@ private fun OwnerResults(result: Outcome?, actions: OwnerActions) {
         is Outcome.Plan -> PlanningView(result, actions)
         is Outcome.Preview -> PlanningPreview(result, actions)
         is Outcome.Sources -> MemorySources(result, actions)
-        is Outcome.Records -> MemoryRecords(result, actions)
-        is Outcome.Record -> MemoryRecord(result, actions)
+        is Outcome.Records -> MemoryRecords(result, actions, picks, review)
+        is Outcome.Record -> MemoryRecord(result, actions, picks, review)
         is Outcome.SharedMemory -> SharedMemoryView(result, actions)
         is Outcome.SharedSpace -> SharedMemorySpace(result, actions)
         is Outcome.SharedPreview -> SharedMemoryPreview(result, actions)

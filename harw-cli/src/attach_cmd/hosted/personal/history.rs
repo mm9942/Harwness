@@ -358,7 +358,11 @@ impl Chat {
                     &[("name", &name), ("part", &part.to_string())],
                 )
             };
-            let body = message.text.replace('\n', "\n    ");
+            let body = if role == "user" {
+                self.with_sources(&message.text).replace('\n', "\n    ")
+            } else {
+                message.text.replace('\n', "\n    ")
+            };
             view.rows.push(format!("{label}{marker}  ·  {body}"));
             if role == "initiative" && (fragment.is_some() || index + 1 == messages.len()) {
                 view.rows.push(

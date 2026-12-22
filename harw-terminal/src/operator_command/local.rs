@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use harw_job_core::ExitOutcome;
+use harw_protocol::operator_command::{MAX_EXPRESSION_BYTES, valid_expression};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -20,6 +21,8 @@ use crate::{ExecutionScope, local, state};
 pub(crate) const MAGIC: &[u8; 3] = b"HC2";
 pub(crate) const PROBE: u8 = b'P';
 pub(crate) const PREPARE: u8 = b'Q';
+/// Prepare one shell expression. The header is confirmed before the text follows.
+pub(crate) const PREPARE_EXPRESSION: u8 = b'V';
 pub(crate) const READY: u8 = b'Y';
 pub(crate) const COMMIT: u8 = b'M';
 pub(crate) const STARTED: u8 = b'S';
@@ -112,6 +115,25 @@ impl Prepared {
     ) -> io::Result<Self> {
         let mut socket = connect(path, uid, scope, PREPARE, profile)?;
         socket.write_all(custody)?;
+        Self::confirmed(socket)
+    }
+
+    pub(crate) fn open_expression(
+        path: &Path,
+        uid: u32,
+        scope: ExecutionScope,
+        profile: &[u8; 32],
+        custody: &[u8; 32],
+        expression: &str,
+    ) -> io::Result<Self> {
+        let mut socket = connect(path, uid, scope, PREPARE_EXPRESSION, profile)?;
+        socket.write_all(custody)?;
+        local::receive_ready(&mut socket)?;
+        send_expression(&socket, expression)?;
+        Self::confirmed(socket)
+    }
+
+    fn confirmed(mut socket: UnixStream) -> io::Result<Self> {
         let (_, id) = local::receive_prepared(&mut socket)?;
         if !state::valid_id(&id) {
             return Err(io::Error::other("invalid operator command lease ID"));
@@ -135,6 +157,30 @@ impl Prepared {
             stderr,
         })
     }
+}
+
+fn send_expression(mut socket: &UnixStream, expression: &str) -> io::Result<()> {
+    let length = u16::try_from(expression.len())
+        .map_err(|_| io::Error::other("invalid shell expression length"))?;
+    socket.write_all(&length.to_be_bytes())?;
+    socket.write_all(expression.as_bytes())
+}
+
+/// Read the length-prefixed text of PREPARE_EXPRESSION. The launcher checks it
+/// again and does not rely on the gateway. No error contains the text.
+pub(crate) fn receive_expression(mut socket: &UnixStream) -> io::Result<String> {
+    let mut length = [0; 2];
+    socket.read_exact(&mut length)?;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length == 0 || length > MAX_EXPRESSION_BYTES {
+        return Err(io::Error::other("invalid shell expression length"));
+    }
+    let mut bytes = vec![0; length];
+    socket.read_exact(&mut bytes)?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|expression| valid_expression(expression))
+        .ok_or_else(|| io::Error::other("invalid shell expression"))
 }
 
 /// The verified exec image is paused before its first instruction.
@@ -340,6 +386,22 @@ fn receive_pipes(socket: &UnixStream) -> io::Result<(File, File)> {
 mod tests {
     use super::*;
     use rustix::fs::fcntl_setfl;
+
+    #[test]
+    fn expression_handoff_keeps_the_exact_text_and_refuses_an_invalid_one() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let text = "printf '%s\\n' \"a b\";\n\tid | wc -c ";
+        send_expression(&sender, text)?;
+        assert_eq!(receive_expression(&receiver)?, text);
+        for refused in ["-x id", "a\0b", "a\rb", " "] {
+            send_expression(&sender, refused)?;
+            let error = receive_expression(&receiver).expect_err("refused text");
+            assert_eq!(error.to_string(), "invalid shell expression");
+        }
+        (&sender).write_all(&(MAX_EXPRESSION_BYTES as u16 + 1).to_be_bytes())?;
+        assert!(receive_expression(&receiver).is_err());
+        Ok(())
+    }
 
     #[test]
     fn timed_out_exit_keeps_the_launcher_reason_and_process_signal() -> io::Result<()> {
