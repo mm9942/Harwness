@@ -22,7 +22,8 @@ pub const METHOD_JOB_CONTROL: &str = "jobs.control.v1";
 pub const DOMAIN_WIRE_MINOR: u32 = 5;
 
 /// Projects with their own memory are readable on the SessionQuery and
-/// Attachments visits. The ordinary Session grants it together with
+/// Attachments visits. Their owner also sees their jobs on JobEvents, where
+/// observe is enough, and controls them on JobControl. The ordinary Session grants it together with
 /// `project_memory_v1` to announce this; a client requests it on a visit only
 /// then, so either side can be updated first. It never admits a `project.*`
 /// method.
@@ -171,7 +172,7 @@ impl ClientChannel {
                 MEDIA,
                 PROJECT_MEMORY_VISITS_V1,
             ],
-            Self::JobControl | Self::JobEvents => &[OVERVIEW],
+            Self::JobControl | Self::JobEvents => &[OVERVIEW, PROJECT_MEMORY_VISITS_V1],
             Self::Library => &[CLOUD_LIBRARY_V1],
             Self::DodAction => &[
                 DOD_READ_V1,

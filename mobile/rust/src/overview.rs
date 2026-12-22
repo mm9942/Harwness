@@ -46,6 +46,9 @@ pub struct OverviewJob {
 pub struct OverviewJobs {
     pub jobs: Vec<OverviewJob>,
     pub truncated: bool,
+    /// Work of a project with its own memory could not be read. `None`: no statement.
+    #[uniffi(default = None)]
+    pub projects_unread: Option<bool>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -178,6 +181,7 @@ impl From<JobsListResult> for OverviewJobs {
         Self {
             jobs: result.jobs.into_iter().map(Into::into).collect(),
             truncated: result.truncated,
+            projects_unread: result.projects_unread,
         }
     }
 }
@@ -274,8 +278,7 @@ impl From<AgentGraph> for OverviewAgentGraph {
             .saturating_add(u64::from(graph.orphans_omitted));
         Self {
             revision: graph.revision,
-            checked_ms: u64::try_from(graph.checked_at.as_millisecond())
-                .unwrap_or(0),
+            checked_ms: u64::try_from(graph.checked_at.as_millisecond()).unwrap_or(0),
             unchanged: graph.unchanged,
             agents: nodes.into_iter().map(Into::into).collect(),
             orphans: graph.orphans.into_iter().map(Into::into).collect(),

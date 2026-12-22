@@ -39,6 +39,7 @@
     <string name="overview_jobs_load_failed">Jobs konnten nicht geladen werden.</string>
     <string name="overview_jobs_empty">Keine Jobs im Profil.</string>
     <string name="overview_jobs_empty_filtered">Keine Jobs in diesem Zustand.</string>
+    <string name="overview_jobs_projects_unread">Die Arbeit mindestens eines Projekts mit eigenem Gedächtnis ist gerade nicht lesbar.</string>
     <string name="overview_jobs_truncated">Weitere Jobs vorhanden; Filter eingrenzen.</string>
     <string name="overview_card_submitted">Angelegt %1$s (vor %2$s)</string>
     <string name="overview_card_duration">Dauer %1$s</string>

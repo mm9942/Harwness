@@ -5,7 +5,7 @@
 //! A connection without the feature never learns that such a project or one of
 //! its chats exists: every gate here answers as if there were none. The
 //! SessionQuery and Attachments visits have a feature of their own that only
-//! shows them.
+//! shows them; JobEvents and JobControl use it for the jobs of these projects.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -356,10 +356,16 @@ impl HostInner {
 }
 
 impl HostConnection {
+    /// Whether the caller owns the projects of a shared profile and may change
+    /// something there.
+    fn project_memory_owner(&self, caps: ClientCaps, wire_minor: u32) -> bool {
+        caps.steer && self.project_memory_reader(caps, wire_minor)
+    }
+
     /// Whether the caller owns the projects of a shared profile. Takes the caps
     /// as a parameter because hello holds the `granted` lock while it filters
     /// the features.
-    fn project_memory_owner(&self, caps: ClientCaps, wire_minor: u32) -> bool {
+    fn project_memory_reader(&self, caps: ClientCaps, wire_minor: u32) -> bool {
         let identity = &self.identity;
         let managed_status = self
             .direct_owner_status
@@ -367,7 +373,6 @@ impl HostConnection {
             .is_some_and(|binding| binding.managed_stamp().is_some());
         wire_minor >= PROJECT_MEMORY_WIRE_MINOR
             && caps.observe
-            && caps.steer
             && !managed_status
             && identity.principal.kind() == PrincipalKind::Human
             && identity.principal.tier() == PermissionTier::Owner
@@ -389,7 +394,22 @@ impl HostConnection {
             && self.project_memory_owner(caps, wire_minor)
     }
 
-    /// Whether hello may grant reading on the two visits, or announce it on an
+    /// Which job ledgers this caller may use. A change needs steer as well,
+    /// which the overview admits before.
+    pub(super) fn job_ledgers(&self) -> Result<crate::overview::JobLedgers, HostError> {
+        let caps = self.granted()?;
+        Ok(
+            if self.project_memory_granted()
+                && self.project_memory_reader(caps, PROJECT_MEMORY_WIRE_MINOR)
+            {
+                crate::overview::JobLedgers::WithProjects
+            } else {
+                crate::overview::JobLedgers::Profile
+            },
+        )
+    }
+
+    /// Whether hello may grant reading on the four visits, or announce it on an
     /// ordinary connection that also `requested` the managing feature.
     pub(super) fn project_memory_visits_available(
         &self,
@@ -397,19 +417,22 @@ impl HostConnection {
         wire_minor: u32,
         requested: &[String],
     ) -> bool {
-        let place = match &self.client_domain {
-            Some(visit) => matches!(
-                visit.channel,
-                ClientChannel::SessionQuery | ClientChannel::Attachments
-            ),
+        match &self.client_domain {
+            Some(visit) => match visit.channel {
+                ClientChannel::JobEvents => self.project_memory_reader(caps, wire_minor),
+                ClientChannel::SessionQuery
+                | ClientChannel::Attachments
+                | ClientChannel::JobControl => self.project_memory_owner(caps, wire_minor),
+                _ => false,
+            },
             None => {
                 self.ordinary_presence
                     && requested
                         .iter()
                         .any(|name| name == features::PROJECT_MEMORY_V1)
+                    && self.project_memory_owner(caps, wire_minor)
             }
-        };
-        place && self.project_memory_owner(caps, wire_minor)
+        }
     }
 
     /// Whether the features `granted` at hello show isolated projects on this
@@ -2278,20 +2301,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_owner_reads_and_only_on_the_two_visits() -> TestResult {
+    async fn only_the_owner_reads_and_only_on_the_four_visits() -> TestResult {
         let fx = fixture(ShareMode::Continue)?;
         let minor = PROJECT_MEMORY_WIRE_MINOR;
         let open = |fx: &Fixture, identity, channel| {
             fx.host
                 .connect_client_domain(identity, channel, Arc::new(|write| write()))
         };
-        let (query, files) = (ClientChannel::SessionQuery, ClientChannel::Attachments);
+        let query = ClientChannel::SessionQuery;
+        let (events, control) = (ClientChannel::JobEvents, ClientChannel::JobControl);
         let caps = query.domain_caps();
         for channel in harw_protocol::channel::CLIENT_DOMAINS {
             let visit = open(&fx, on_phone(fx.owner())?, channel)?;
             assert_eq!(
                 visit.project_memory_visits_available(caps, minor, &[]),
-                channel == query || channel == files
+                [query, ClientChannel::Attachments, events, control].contains(&channel)
+            );
+            // Watching jobs needs no steer; everything else does.
+            assert_eq!(
+                visit.project_memory_visits_available(ClientCaps::OBSERVE, minor, &[]),
+                channel == events
             );
             // Asking for the managing feature changes nothing on a visit.
             assert!(!visit.project_memory_available(caps, minor));
@@ -2309,8 +2338,10 @@ mod tests {
         let visit = open(&fx, on_phone(maintainer)?, query)?;
         assert!(!visit.project_memory_visits_available(caps, minor, &[]));
         let read_only = fixture(ShareMode::Read)?;
-        let visit = open(&read_only, on_phone(read_only.owner())?, query)?;
-        assert!(!visit.project_memory_visits_available(caps, minor, &[]));
+        for channel in [query, events, control] {
+            let visit = open(&read_only, on_phone(read_only.owner())?, channel)?;
+            assert!(!visit.project_memory_visits_available(caps, minor, &[]));
+        }
         Ok(())
     }
 }

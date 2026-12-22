@@ -8,6 +8,8 @@
 //! tenant sees only its own jobs, a foreign job answers like an unknown one.
 //! Personal and ambiguous launches remain outside the profile overview even
 //! for unrestricted callers. The personal activity path owns disclosure.
+//! Jobs of projects with their own memory are in ledgers of their own. They
+//! appear only in a [`JobsView`] with [`JobLedgers::WithProjects`].
 //! The host admits every call first (hello, feature, caps, tenant); nothing
 //! here reads rights or tenants from request params.
 
@@ -21,7 +23,7 @@ use harw_protocol::session_wire::{
     JobsListParams, JobsListResult, MAX_OVERVIEW_ROWS,
 };
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, RetryRequest, SessionStoreError};
-use harw_types::{ApprovalActor, SessionId, TenantId, WorkId};
+use harw_types::{ApprovalActor, ContentDigest, SessionId, TenantId, WorkId};
 use jiff::Timestamp;
 use tokio::sync::Semaphore;
 
@@ -29,12 +31,25 @@ use crate::driver::LiveAgent;
 use crate::error::HostError;
 
 mod events;
+mod projects;
+
+pub use projects::{
+    JobLedgers, JobsSeen, LedgerId, ProjectJobLedgers, ProjectLedger, ProjectLedgerList,
+};
 
 /// Source of the agent library (built-in roster and custom definitions).
 pub type AgentLibrary = Arc<dyn Fn() -> Vec<AgentDefinition> + Send + Sync>;
 
 /// Records scanned per call at most (bounds the cost of a listing).
 const MAX_SCAN: usize = 2_000;
+/// Records scanned per call at most in all project ledgers together.
+const MAX_PROJECT_SCAN: usize = 2_000;
+/// Project ledgers read per call at most.
+const MAX_PROJECT_LEDGERS: usize = 64;
+/// Text for a project job whose ledger is closed right now.
+const PROJECT_WORK_UNREAD: &str = "the work of this project cannot be read right now";
+/// Replaces a store error that would show the directory of a project part.
+const DETAILS_WITHHELD: &str = "details withheld for an isolated project";
 /// Page size of the store listing.
 const PAGE: usize = 200;
 /// Bound of one `key: value` line of the spec summary (chars).
@@ -100,6 +115,8 @@ pub(crate) struct JobAgent {
 pub struct Overview {
     jobs: Option<Arc<JobStore>>,
     library: Option<AgentLibrary>,
+    /// `None`: this host knows no projects with their own memory.
+    projects: Option<Arc<dyn ProjectJobLedgers>>,
 }
 
 impl std::fmt::Debug for Overview {
@@ -107,6 +124,7 @@ impl std::fmt::Debug for Overview {
         f.debug_struct("Overview")
             .field("jobs", &self.jobs.is_some())
             .field("library", &self.library.is_some())
+            .field("projects", &self.projects.is_some())
             .finish()
     }
 }
@@ -116,7 +134,31 @@ impl Overview {
     /// optional agent library.
     #[must_use]
     pub fn new(jobs: Option<Arc<JobStore>>, library: Option<AgentLibrary>) -> Self {
-        Self { jobs, library }
+        Self {
+            jobs,
+            library,
+            projects: None,
+        }
+    }
+
+    /// Also makes the jobs of projects with their own memory available, but only
+    /// to a [`JobLedgers::WithProjects`] view.
+    #[must_use]
+    pub fn with_project_jobs(mut self, source: Arc<dyn ProjectJobLedgers>) -> Self {
+        self.projects = Some(source);
+        self
+    }
+
+    /// The jobs in `ledgers`. The host has checked that the caller may use them.
+    #[must_use]
+    pub fn jobs_view(&self, ledgers: JobLedgers) -> JobsView<'_> {
+        JobsView {
+            overview: self,
+            projects: match ledgers {
+                JobLedgers::Profile => None,
+                JobLedgers::WithProjects => self.projects.as_deref(),
+            },
+        }
     }
 
     /// The agent library rows; empty without a source.
@@ -137,69 +179,25 @@ impl Overview {
         tenant: Option<&TenantId>,
         params: &JobsListParams,
     ) -> Result<JobsListResult, HostError> {
-        self.job_table(
-            tenant,
-            params,
-            harw_types::ContentDigest::of(b"local overview"),
-        )
-        .map(|table| table.snapshot)
+        self.jobs_view(JobLedgers::Profile)
+            .jobs_list(tenant, params)
+            .map(|seen| seen.answer)
     }
 
-    pub(crate) fn job_table(
+    /// `jobs.table.v1`: as [`Self::jobs_list`], each row with its cursor for
+    /// `audience`.
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] when the store cannot be read.
+    pub fn job_table(
         &self,
         tenant: Option<&TenantId>,
         params: &JobsListParams,
-        audience: harw_types::ContentDigest,
+        audience: ContentDigest,
     ) -> Result<JobTable, HostError> {
-        let Some(store) = &self.jobs else {
-            return Ok(JobTable {
-                snapshot: JobsListResult {
-                    jobs: Vec::new(),
-                    truncated: false,
-                },
-                cursors: Vec::new(),
-            });
-        };
-        let limit = params
-            .limit
-            .map_or(MAX_OVERVIEW_ROWS, |limit| limit.clamp(1, MAX_OVERVIEW_ROWS))
-            as usize;
-        let mut rows: Vec<(Timestamp, JobRow, JobCursor)> = Vec::new();
-        let mut cursor = None;
-        let mut scanned = 0usize;
-        loop {
-            let page = store.list(&JobListQuery {
-                states: None,
-                holder: None,
-                limit: PAGE,
-                cursor: cursor.clone(),
-            })?;
-            scanned += page.jobs.len();
-            for record in &page.jobs {
-                if !visible(store, tenant, record) {
-                    continue;
-                }
-                let row = row_of(record, Timestamp::now());
-                if params.states.is_empty() || params.states.iter().any(|s| *s == row.state) {
-                    rows.push((record.submitted_at, row, events::cursor(record, audience)?));
-                }
-            }
-            match page.next_cursor {
-                Some(next) if scanned < MAX_SCAN && !page.jobs.is_empty() => cursor = Some(next),
-                _ => break,
-            }
-        }
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.work_id.cmp(&b.1.work_id)));
-        let truncated = rows.len() > limit;
-        rows.truncate(limit);
-        let (jobs, cursors) = rows
-            .into_iter()
-            .map(|(_, row, cursor)| (row, cursor))
-            .unzip();
-        Ok(JobTable {
-            snapshot: JobsListResult { jobs, truncated },
-            cursors,
-        })
+        self.jobs_view(JobLedgers::Profile)
+            .job_table(tenant, params, audience)
+            .map(|seen| seen.answer)
     }
 
     /// The visible jobs of one chat, for its agent graph. `None` without a job
@@ -284,8 +282,8 @@ impl Overview {
         tenant: Option<&TenantId>,
         work_id: &str,
     ) -> Result<JobDetail, HostError> {
-        let record = self.visible_job(tenant, work_id)?;
-        Ok(events::detail(&record))
+        self.jobs_view(JobLedgers::Profile)
+            .jobs_get(tenant, work_id)
     }
 
     /// `jobs.cancel`: the store's cancel transition (the same one `/cancel`
@@ -299,23 +297,8 @@ impl Overview {
         actor: &ApprovalActor,
         work_id: &str,
     ) -> Result<CommandRunResult, HostError> {
-        let store = self.store()?;
-        let id = self.visible_job(tenant, work_id)?.job.id;
-        let outcome = store.cancel(
-            &id,
-            &CancelRequest {
-                cancelled_at: Timestamp::now(),
-                cancelled_by: actor.clone(),
-                reason: "abgebrochen über die Übersicht".to_owned(),
-            },
-        );
-        Ok(match outcome {
-            Ok(transition) => applied(format!(
-                "Job {} abgebrochen (war {:?}, Revision {}).",
-                transition.work_id, transition.previous_state, transition.revision
-            )),
-            Err(error) => refused(&error),
-        })
+        self.jobs_view(JobLedgers::Profile)
+            .jobs_cancel(tenant, actor, work_id)
     }
 
     /// `jobs.retry`: the store's retry transition (the same one `/retry`
@@ -329,10 +312,186 @@ impl Overview {
         actor: &ApprovalActor,
         work_id: &str,
     ) -> Result<CommandRunResult, HostError> {
-        let store = self.store()?;
-        let id = self.visible_job(tenant, work_id)?.job.id;
-        let outcome = store.retry(
-            &id,
+        self.jobs_view(JobLedgers::Profile)
+            .jobs_retry(tenant, actor, work_id)
+    }
+
+    fn store(&self) -> Result<&Arc<JobStore>, HostError> {
+        self.jobs
+            .as_ref()
+            .ok_or_else(|| HostError::Denied("no job store on this host".into()))
+    }
+}
+
+/// The jobs of the ledgers one caller may use. Every id it returns or accepts for
+/// a project job names the ledger, so an operation reaches only the ledger in
+/// which the job was observed.
+pub struct JobsView<'a> {
+    overview: &'a Overview,
+    /// Only with [`JobLedgers::WithProjects`] and an installed source.
+    projects: Option<&'a dyn ProjectJobLedgers>,
+}
+
+/// One visible job and the ledger it is in; `None` is the profile's.
+struct Found {
+    ledger: Option<LedgerId>,
+    store: Arc<JobStore>,
+    record: StoredJob,
+}
+
+impl Found {
+    fn wire_id(&self) -> WorkId {
+        projects::wire_id(self.ledger.as_ref(), &self.record.job.id)
+    }
+
+    /// The refusal of the store, without the directory of a project part.
+    fn refused(&self, error: &SessionStoreError) -> CommandRunResult {
+        let text = error.to_string();
+        let part = self
+            .store
+            .root()
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .and_then(std::ffi::OsStr::to_str);
+        if self.ledger.is_some() && part.is_some_and(|part| text.contains(part)) {
+            return refused(DETAILS_WITHHELD);
+        }
+        refused(&text)
+    }
+}
+
+/// A listed row with its sort key.
+type Listed = (Timestamp, JobRow, JobCursor);
+
+/// What a listing found in the project ledgers.
+#[derive(Default)]
+struct ProjectRows {
+    rows: Vec<Listed>,
+    /// A ledger has more records than were read.
+    more: bool,
+    /// Work of at least one project could not be read.
+    unread: bool,
+}
+
+impl<'a> JobsView<'a> {
+    /// As [`Overview::jobs_list`].
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] when the profile's store cannot be read.
+    pub fn jobs_list(
+        &self,
+        tenant: Option<&TenantId>,
+        params: &JobsListParams,
+    ) -> Result<JobsSeen<JobsListResult>, HostError> {
+        let seen = self.job_table(tenant, params, ContentDigest::of(b"local overview"))?;
+        Ok(JobsSeen {
+            answer: seen.answer.snapshot,
+            projects_unread: seen.projects_unread,
+        })
+    }
+
+    /// As [`Overview::job_table`]. A project ledger that cannot be read never
+    /// fails the table; [`JobsSeen::projects_unread`] reports it.
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] when the profile's store cannot be read.
+    pub fn job_table(
+        &self,
+        tenant: Option<&TenantId>,
+        params: &JobsListParams,
+        audience: ContentDigest,
+    ) -> Result<JobsSeen<JobTable>, HostError> {
+        let limit = params
+            .limit
+            .map_or(MAX_OVERVIEW_ROWS, |limit| limit.clamp(1, MAX_OVERVIEW_ROWS))
+            as usize;
+        let mut rows = match &self.overview.jobs {
+            Some(store) => read_ledger(store, None, tenant, &params.states, audience, MAX_SCAN)?.0,
+            None => Vec::new(),
+        };
+        let projects = self
+            .projects
+            .map(|source| read_projects(source, tenant, &params.states, audience));
+        let projects_unread = projects.as_ref().map(|projects| projects.unread);
+        let projects = projects.unwrap_or_default();
+        rows.extend(projects.rows);
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.work_id.cmp(&b.1.work_id)));
+        let truncated = projects.more || rows.len() > limit;
+        rows.truncate(limit);
+        let (jobs, cursors) = rows
+            .into_iter()
+            .map(|(_, row, cursor)| (row, cursor))
+            .unzip();
+        Ok(JobsSeen {
+            answer: JobTable {
+                snapshot: JobsListResult {
+                    jobs,
+                    truncated,
+                    projects_unread,
+                },
+                cursors,
+            },
+            projects_unread,
+        })
+    }
+
+    /// As [`Overview::jobs_get`].
+    ///
+    /// # Errors
+    /// [`HostError::NotFound`] for an unknown or foreign job,
+    /// [`HostError::Busy`] when the project of the job cannot be read.
+    pub fn jobs_get(
+        &self,
+        tenant: Option<&TenantId>,
+        work_id: &str,
+    ) -> Result<JobDetail, HostError> {
+        let found = self.find(tenant, work_id)?;
+        Ok(events::detail(found.ledger.as_ref(), &found.record))
+    }
+
+    /// As [`Overview::jobs_cancel`], in the ledger the id names.
+    ///
+    /// # Errors
+    /// As for [`Self::jobs_get`].
+    pub fn jobs_cancel(
+        &self,
+        tenant: Option<&TenantId>,
+        actor: &ApprovalActor,
+        work_id: &str,
+    ) -> Result<CommandRunResult, HostError> {
+        let found = self.find_target(tenant, work_id)?;
+        let outcome = found.store.cancel(
+            &found.record.job.id,
+            &CancelRequest {
+                cancelled_at: Timestamp::now(),
+                cancelled_by: actor.clone(),
+                reason: "abgebrochen über die Übersicht".to_owned(),
+            },
+        );
+        Ok(match outcome {
+            Ok(transition) => applied(format!(
+                "Job {} abgebrochen (war {:?}, Revision {}).",
+                found.wire_id(),
+                transition.previous_state,
+                transition.revision
+            )),
+            Err(error) => found.refused(&error),
+        })
+    }
+
+    /// As [`Overview::jobs_retry`], in the ledger the id names.
+    ///
+    /// # Errors
+    /// As for [`Self::jobs_get`].
+    pub fn jobs_retry(
+        &self,
+        tenant: Option<&TenantId>,
+        actor: &ApprovalActor,
+        work_id: &str,
+    ) -> Result<CommandRunResult, HostError> {
+        let found = self.find_target(tenant, work_id)?;
+        let outcome = found.store.retry(
+            &found.record.job.id,
             &RetryRequest {
                 retried_at: Timestamp::now(),
                 retried_by: actor.clone(),
@@ -341,29 +500,48 @@ impl Overview {
         Ok(match outcome {
             Ok(event) => applied(format!(
                 "Job {} erneut angefordert (jetzt {:?}, Revision {}).",
-                event.work_id, event.state, event.revision
+                found.wire_id(),
+                event.state,
+                event.revision
             )),
-            Err(error) => refused(&error),
+            Err(error) => found.refused(&error),
         })
     }
 
-    fn store(&self) -> Result<&Arc<JobStore>, HostError> {
-        self.jobs
-            .as_ref()
-            .ok_or_else(|| HostError::Denied("no job store on this host".into()))
+    /// Ledger source, ledger and stored id, if this view has projects and
+    /// `work_id` names one of their jobs.
+    fn project_job<'w>(
+        &self,
+        work_id: &'w str,
+    ) -> Option<(&'a dyn ProjectJobLedgers, LedgerId, &'w str)> {
+        let source = self.projects?;
+        let (ledger, id) = projects::split(work_id)?;
+        Some((source, ledger, id))
     }
 
-    fn visible_job(
-        &self,
-        tenant: Option<&TenantId>,
-        work_id: &str,
-    ) -> Result<StoredJob, HostError> {
-        if work_id.is_empty() || work_id.len() > 200 {
-            return Err(HostError::Protocol("invalid work_id".into()));
+    /// As [`Self::find`]. For a job of the profile a missing store is reported
+    /// before an invalid id.
+    fn find_target(&self, tenant: Option<&TenantId>, work_id: &str) -> Result<Found, HostError> {
+        if self.project_job(work_id).is_none() {
+            self.overview.store()?;
         }
-        let store = self.store()?;
+        self.find(tenant, work_id)
+    }
+
+    /// The visible job behind `work_id`. An id that names a project ledger is
+    /// looked up there and nowhere else.
+    fn find(&self, tenant: Option<&TenantId>, work_id: &str) -> Result<Found, HostError> {
+        if let Some((source, ledger, id)) = self.project_job(work_id) {
+            return find_in_project(source, ledger, tenant, id);
+        }
+        check_work_id(work_id)?;
+        let store = self.overview.store()?;
         match store.get(&WorkId::from_str(work_id)) {
-            Ok(record) if visible(store, tenant, &record) => Ok(record),
+            Ok(record) if visible(store, tenant, &record) => Ok(Found {
+                ledger: None,
+                store: Arc::clone(store),
+                record,
+            }),
             Ok(_)
             | Err(SessionStoreError::JobNotFound { .. } | SessionStoreError::CorruptJob { .. }) => {
                 Err(HostError::NotFound)
@@ -371,6 +549,115 @@ impl Overview {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn check_work_id(work_id: &str) -> Result<(), HostError> {
+    if work_id.is_empty() || work_id.len() > 200 {
+        return Err(HostError::Protocol("invalid work_id".into()));
+    }
+    Ok(())
+}
+
+/// Never falls back to another ledger, and never passes on a store error, which
+/// can name the directory of the part.
+fn find_in_project(
+    source: &dyn ProjectJobLedgers,
+    ledger: LedgerId,
+    tenant: Option<&TenantId>,
+    id: &str,
+) -> Result<Found, HostError> {
+    check_work_id(id)?;
+    let store = match source.open(&ledger) {
+        ProjectLedger::Open(store) => store,
+        ProjectLedger::Unread => return Err(HostError::Busy(PROJECT_WORK_UNREAD.into())),
+        ProjectLedger::Empty | ProjectLedger::Unknown => return Err(HostError::NotFound),
+    };
+    match store.get(&WorkId::from_str(id)) {
+        Ok(record) if visible(&store, tenant, &record) => Ok(Found {
+            ledger: Some(ledger),
+            store,
+            record,
+        }),
+        Ok(_)
+        | Err(SessionStoreError::JobNotFound { .. } | SessionStoreError::CorruptJob { .. }) => {
+            Err(HostError::NotFound)
+        }
+        Err(_) => Err(HostError::Busy(PROJECT_WORK_UNREAD.into())),
+    }
+}
+
+/// The visible jobs of one ledger in `states` (empty: all), and whether it has
+/// more than the `budget` records read here.
+fn read_ledger(
+    store: &JobStore,
+    ledger: Option<&LedgerId>,
+    tenant: Option<&TenantId>,
+    states: &[String],
+    audience: ContentDigest,
+    budget: usize,
+) -> Result<(Vec<Listed>, bool), HostError> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    let mut scanned = 0usize;
+    loop {
+        let page = store.list(&JobListQuery {
+            states: None,
+            holder: None,
+            limit: PAGE.min(budget.saturating_sub(scanned)),
+            cursor: cursor.clone(),
+        })?;
+        scanned += page.jobs.len();
+        for record in &page.jobs {
+            if !visible(store, tenant, record) {
+                continue;
+            }
+            let row = listed_row(ledger, record, Timestamp::now());
+            if states.is_empty() || states.contains(&row.state) {
+                rows.push((
+                    record.submitted_at,
+                    row,
+                    events::cursor(ledger, record, audience)?,
+                ));
+            }
+        }
+        match page.next_cursor {
+            Some(next) if scanned < budget && !page.jobs.is_empty() => cursor = Some(next),
+            rest => return Ok((rows, rest.is_some())),
+        }
+    }
+}
+
+/// The visible jobs of the open project ledgers, within one common budget.
+fn read_projects(
+    source: &dyn ProjectJobLedgers,
+    tenant: Option<&TenantId>,
+    states: &[String],
+    audience: ContentDigest,
+) -> ProjectRows {
+    let ProjectLedgerList { mut open, unread } = source.list();
+    let mut found = ProjectRows {
+        unread: unread || open.len() > MAX_PROJECT_LEDGERS,
+        ..ProjectRows::default()
+    };
+    open.truncate(MAX_PROJECT_LEDGERS);
+    let budget = (MAX_PROJECT_SCAN / open.len().max(1)).max(1);
+    for (ledger, store) in &open {
+        let read = read_ledger(store, Some(ledger), tenant, states, audience, budget);
+        let Ok((rows, more)) = read else {
+            found.unread = true;
+            continue;
+        };
+        // The project may have been locked or deleted while it was read.
+        match source.open(ledger) {
+            ProjectLedger::Open(_) => {
+                found.rows.extend(rows);
+                found.more |= more;
+            }
+            ProjectLedger::Unread => found.unread = true,
+            ProjectLedger::Empty | ProjectLedger::Unknown => {}
+        }
+    }
+    found
 }
 
 fn visible(store: &JobStore, caller: Option<&TenantId>, record: &StoredJob) -> bool {
@@ -511,10 +798,10 @@ fn applied(text: String) -> CommandRunResult {
     }
 }
 
-fn refused(error: &SessionStoreError) -> CommandRunResult {
+fn refused(text: &str) -> CommandRunResult {
     CommandRunResult {
         ok: false,
-        text: error.to_string().chars().take(300).collect(),
+        text: text.chars().take(300).collect(),
         data: None,
         effect: CommandEffect::Refused,
         reason_code: Some(harw_protocol::session_wire::refusal_codes::OP_FAILED.to_owned()),
@@ -650,6 +937,14 @@ fn row_of(record: &StoredJob, now: Timestamp) -> JobRow {
         ),
         can_retry: matches!(state, JobState::Failed | JobState::Cancelled)
             && record.job.attempts < record.job.retry.max_attempts,
+    }
+}
+
+/// The row of a record under the id clients see.
+fn listed_row(ledger: Option<&LedgerId>, record: &StoredJob, now: Timestamp) -> JobRow {
+    JobRow {
+        work_id: projects::wire_id(ledger, &record.job.id).to_string(),
+        ..row_of(record, now)
     }
 }
 
@@ -800,7 +1095,6 @@ pub(crate) mod tests {
     fn private_and_inconsistent_jobs_are_absent_before_projection_or_control() -> TestResult {
         use harw_session_store::CompleteRequest;
         use harw_session_store::job_store::{WORK_DRIVER_LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES};
-        use harw_types::ContentDigest;
         use serde_json::json;
 
         let root = tempfile::tempdir()?;

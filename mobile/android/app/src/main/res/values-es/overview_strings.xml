@@ -39,6 +39,7 @@
     <string name="overview_jobs_load_failed">No se pudieron cargar las tareas.</string>
     <string name="overview_jobs_empty">No hay tareas en este perfil.</string>
     <string name="overview_jobs_empty_filtered">No hay tareas en este estado.</string>
+    <string name="overview_jobs_projects_unread">El trabajo de al menos un proyecto con memoria propia no se puede leer ahora.</string>
     <string name="overview_jobs_truncated">Hay más tareas; acota el filtro.</string>
     <string name="overview_card_submitted">Creada %1$s (hace %2$s)</string>
     <string name="overview_card_duration">duración %1$s</string>

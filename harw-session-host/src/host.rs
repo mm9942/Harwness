@@ -7103,12 +7103,31 @@ impl HostConnection {
 
     async fn jobs_list_inner(&self, params: JobsListParams) -> Result<JobsListResult, HostError> {
         let (overview, tenant) = self.overview_admit(METHOD_JOBS_LIST, NEED_OBSERVE)?;
-        overview.jobs_list(tenant.as_ref(), &params)
+        let ledgers = self.job_ledgers()?;
+        if ledgers == crate::overview::JobLedgers::Profile {
+            return overview.jobs_list(tenant.as_ref(), &params);
+        }
+        // More files are read here.
+        let overview = Arc::clone(overview);
+        let listed = client_domains::run(&client_domains::JOB_READS, move || {
+            overview
+                .jobs_view(ledgers)
+                .jobs_list(tenant.as_ref(), &params)
+                .map(|seen| seen.answer)
+        })
+        .await?;
+        self.overview_admit(METHOD_JOBS_LIST, NEED_OBSERVE)?;
+        if self.job_ledgers()? != ledgers {
+            return Err(HostError::Revoked);
+        }
+        Ok(listed)
     }
 
     async fn jobs_get_inner(&self, params: JobTargetParams) -> Result<JobDetail, HostError> {
         let (overview, tenant) = self.overview_admit(METHOD_JOBS_GET, NEED_OBSERVE)?;
-        overview.jobs_get(tenant.as_ref(), &params.work_id)
+        overview
+            .jobs_view(self.job_ledgers()?)
+            .jobs_get(tenant.as_ref(), &params.work_id)
     }
 
     async fn jobs_cancel_inner(
@@ -7116,7 +7135,11 @@ impl HostConnection {
         params: JobTargetParams,
     ) -> Result<CommandRunResult, HostError> {
         let (overview, tenant) = self.overview_admit(METHOD_JOBS_CANCEL, NEED_STEER)?;
-        overview.jobs_cancel(tenant.as_ref(), &self.identity.actor, &params.work_id)
+        overview.jobs_view(self.job_ledgers()?).jobs_cancel(
+            tenant.as_ref(),
+            &self.identity.actor,
+            &params.work_id,
+        )
     }
 
     async fn jobs_retry_inner(
@@ -7124,7 +7147,11 @@ impl HostConnection {
         params: JobTargetParams,
     ) -> Result<CommandRunResult, HostError> {
         let (overview, tenant) = self.overview_admit(METHOD_JOBS_RETRY, NEED_STEER)?;
-        overview.jobs_retry(tenant.as_ref(), &self.identity.actor, &params.work_id)
+        overview.jobs_view(self.job_ledgers()?).jobs_retry(
+            tenant.as_ref(),
+            &self.identity.actor,
+            &params.work_id,
+        )
     }
 
     async fn agents_list_inner(

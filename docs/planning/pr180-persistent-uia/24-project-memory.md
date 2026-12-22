@@ -102,6 +102,8 @@ An isolated project has exactly one write root. `--global`, promotion, agent, UI
 
 **Jobs** of an isolated project live in the part's own ledger. The worker service opens one worker context per active part with that part's ledger, transcripts, knowledge store and plan services and the registered project folder. Existing limits on parallel work apply across all contexts. Other projects' job lists and older workers do not see these jobs. A worker resolves the context again and refuses a job whose part does not match.
 
+Only the owner sees and controls these jobs. They are listed as `<ledger>:<id>`, so a cancel or retry reaches only the ledger in which the job was seen. If a project is closed or cannot be read, the list says so instead of showing no work. The agent graph does not show them.
+
 Children receive the context from trusted admission, never from model arguments, and can only narrow it. Policy is rechecked before start, each model call and each write. Children still get no automatic facts (`assembly.rs:4045`).
 
 **Reading a released part.** Before the first delivery, the reading session is recorded in the source part.

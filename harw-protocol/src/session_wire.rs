@@ -2329,6 +2329,10 @@ pub struct JobsListResult {
     /// More jobs matched than were returned.
     #[serde(default)]
     pub truncated: bool,
+    /// Whether work of a project with its own memory could not be read. Absent:
+    /// the answer says nothing about such projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_unread: Option<bool>,
 }
 
 /// `jobs.get`, `jobs.cancel`, `jobs.retry` parameters.

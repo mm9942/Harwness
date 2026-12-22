@@ -21,7 +21,7 @@ use super::{
 type DecisionGate =
     Arc<dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync>;
 
-static JOB_READS: Semaphore = Semaphore::const_new(4);
+pub(super) static JOB_READS: Semaphore = Semaphore::const_new(4);
 static JOB_WRITES: Semaphore = Semaphore::const_new(2);
 
 pub(super) struct Visit {
@@ -218,13 +218,20 @@ impl HostConnection {
             return Err(HostError::Protocol("invalid jobs filter".into()));
         }
         let (backend, tenant) = self.overview_admit(METHOD_JOB_TABLE, NEED_OBSERVE)?;
+        let ledgers = self.job_ledgers()?;
         let backend = Arc::clone(backend);
         let audience = self.audience()?;
         let result = run(&JOB_READS, move || {
-            backend.job_table(tenant.as_ref(), &input, audience)
+            backend
+                .jobs_view(ledgers)
+                .job_table(tenant.as_ref(), &input, audience)
+                .map(|seen| seen.answer)
         })
         .await?;
         self.visit(ClientChannel::JobEvents)?;
+        if self.job_ledgers()? != ledgers {
+            return Err(HostError::Revoked);
+        }
         Ok(result)
     }
 
@@ -234,13 +241,19 @@ impl HostConnection {
     ) -> Result<JobObservation, HostError> {
         self.visit(ClientChannel::JobEvents)?;
         let (backend, tenant) = self.overview_admit(METHOD_JOB_EVENTS, NEED_OBSERVE)?;
+        let ledgers = self.job_ledgers()?;
         let backend = Arc::clone(backend);
         let audience = self.audience()?;
         let result = run(&JOB_READS, move || {
-            backend.job_events(tenant.as_ref(), audience, &input)
+            backend
+                .jobs_view(ledgers)
+                .job_events(tenant.as_ref(), audience, &input)
         })
         .await?;
         self.visit(ClientChannel::JobEvents)?;
+        if self.job_ledgers()? != ledgers {
+            return Err(HostError::Revoked);
+        }
         Ok(result)
     }
 
@@ -256,13 +269,19 @@ impl HostConnection {
             return Err(HostError::Protocol("invalid job decision ID".into()));
         }
         let (backend, tenant) = self.overview_admit(METHOD_JOB_CONTROL, NEED_STEER)?;
+        let ledgers = self.job_ledgers()?;
         let backend = Arc::clone(backend);
         let audience = self.audience()?;
         let host = Arc::clone(&self.host);
         let identity = self.identity.clone();
         let result = run(&JOB_WRITES, move || {
             visit.commit(&host, &identity, || {
-                backend.job_control(tenant.as_ref(), audience, &identity.actor, &input)
+                backend.jobs_view(ledgers).job_control(
+                    tenant.as_ref(),
+                    audience,
+                    &identity.actor,
+                    &input,
+                )
             })
         })
         .await?;
@@ -271,7 +290,7 @@ impl HostConnection {
     }
 }
 
-async fn run<T: Send + 'static>(
+pub(super) async fn run<T: Send + 'static>(
     slots: &'static Semaphore,
     op: impl FnOnce() -> Result<T, HostError> + Send + 'static,
 ) -> Result<T, HostError> {

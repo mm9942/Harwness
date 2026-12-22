@@ -2010,6 +2010,7 @@ async fn start_remote_composed(
     } else {
         crate::personal_uia_local_access::claim_gateway(&remote_dir).await
     };
+    let project_jobs = share.as_ref().map(|shared| Arc::clone(&shared.index));
     let host = SessionHost::open_with_journals(
         HostConfig::new(host_dir),
         driver,
@@ -2106,11 +2107,15 @@ async fn start_remote_composed(
         let layers = vec![config.home.clone(), profile_dir.clone()];
         let library: harw_session_host::overview::AgentLibrary =
             Arc::new(move || harw_local_host::agent_library(&layers));
-        host.install_overview(Arc::new(harw_session_host::overview::Overview::new(
+        let mut overview = harw_session_host::overview::Overview::new(
             Some(Arc::new(harw_session_store::JobStore::new(&profile_dir))),
             Some(library),
-        )))
-        .map_err(|error| format!("remote overview: {error}"))?;
+        );
+        if let Some(index) = project_jobs {
+            overview = overview.with_project_jobs(index);
+        }
+        host.install_overview(Arc::new(overview))
+            .map_err(|error| format!("remote overview: {error}"))?;
     }
     // The private writer runs only what its owner placed there.
     if !config.private_remote_writer {

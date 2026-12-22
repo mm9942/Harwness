@@ -283,6 +283,10 @@ internal fun JobsOverviewScreen(
                 }
                 loadError?.let { StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
                 val data = jobs
+                if (data?.projectsUnread == true) StatusMessage(
+                    stringResource(R.string.overview_jobs_projects_unread),
+                    Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
                 when {
                     data == null && loadError == null -> StatusMessage(
                         stringResource(R.string.overview_jobs_loading),

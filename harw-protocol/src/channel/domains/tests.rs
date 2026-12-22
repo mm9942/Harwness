@@ -209,7 +209,7 @@ fn closed_visits_never_carry_the_history_feature() {
 
 /// Reading has its own name, so an older host never meets it unannounced.
 #[test]
-fn project_memory_is_readable_on_two_visits_and_managed_on_none() {
+fn project_memory_is_readable_on_four_visits_and_managed_on_none() {
     use features::*;
     assert_eq!(PROJECT_MEMORY_VISITS_V1, "project_memory_visits_v1");
     for channel in CLIENT_DOMAINS {
@@ -218,7 +218,10 @@ fn project_memory_is_readable_on_two_visits_and_managed_on_none() {
             names.contains(&PROJECT_MEMORY_VISITS_V1),
             matches!(
                 channel,
-                ClientChannel::SessionQuery | ClientChannel::Attachments
+                ClientChannel::SessionQuery
+                    | ClientChannel::Attachments
+                    | ClientChannel::JobEvents
+                    | ClientChannel::JobControl
             )
         );
         assert!(!names.contains(&PROJECT_MEMORY_V1));
@@ -252,6 +255,13 @@ fn project_memory_is_readable_on_two_visits_and_managed_on_none() {
     assert!(hello(files, steer, &readable));
     assert!(!hello(files, observe, &readable));
     assert!(hello(files, observe, &[SESSION_FILES_V1]));
+
+    let jobs = [OVERVIEW, PROJECT_MEMORY_VISITS_V1];
+    assert!(hello(ClientChannel::JobEvents, observe, &jobs));
+    assert!(!hello(ClientChannel::JobEvents, observe, &jobs[1..]));
+    let control = ClientChannel::JobControl;
+    assert!(hello(control, control.domain_caps(), &jobs));
+    assert!(!hello(control, observe, &jobs));
 
     // The name negotiates no method of its own.
     let ack = |names: &[&str]| HelloAck {

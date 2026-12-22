@@ -21,7 +21,8 @@
 //! wenn [`FsProfileIndex::with_project_memory`] das Home kennt. Ohne diese Angabe gibt es
 //! solche Projekte hier nicht, und ein Ordner mit ihrer Marke wird nie geöffnet.
 //! Geschrieben wird allein in [`ProjectMemoryAuthority`], beim Binden einer neuen Session
-//! und in [`FsProfileIndex::resume_project_memory`].
+//! und in [`FsProfileIndex::resume_project_memory`]. Ihre Jobs liest die Übersicht über
+//! [`ProjectJobLedgers`], ebenfalls nur aus dem eigenen Teil dieses Hosts.
 
 // Wird erst von der Verdrahtung (S4a) benutzt.
 #![allow(dead_code)]
@@ -60,9 +61,10 @@ use harw_session_host::index::{
     ProfileSessionSelection, ProjectMemoryAuthority, ProjectMemoryOutcome, ProjectPage,
     ResolvedProject, ThreadOrigin, decode_cursor, encode_cursor,
 };
+use harw_session_host::overview::{LedgerId, ProjectJobLedgers, ProjectLedger, ProjectLedgerList};
 use harw_session_store::part_chats::{check_part_chats_idle, delete_part_chats};
 use harw_session_store::{
-    PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta,
+    JobStore, PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta,
     part_sessions_root, session_part,
 };
 use harw_types::SessionId;
@@ -1099,6 +1101,38 @@ impl ProjectScope {
         }
     }
 
+    /// Der Name, unter dem ein Client die Jobs von `record` kennt.
+    fn ledger_id(&self, record: &ProjectRecord) -> LedgerId {
+        LedgerId::of_part(record.part_id(&self.principal).as_str())
+    }
+
+    /// Die Jobs von `record` in dem Teil, der diesem Host gehört. Legt nichts an; was sich
+    /// nicht sicher prüfen lässt, ist [`ProjectLedger::Unread`].
+    fn part_ledger(&self, record: &ProjectRecord) -> ProjectLedger {
+        match self.state_of(record) {
+            ProjectMemoryState::Isolated => {}
+            ProjectMemoryState::Deleted => return ProjectLedger::Empty,
+            _ => return ProjectLedger::Unread,
+        }
+        let Ok(part) = harw_memory::PartId::parse(record.part_id(&self.principal).as_str()) else {
+            return ProjectLedger::Unread;
+        };
+        let store = self.part_store();
+        match store.load(&part) {
+            Ok(None) => return ProjectLedger::Empty,
+            Ok(Some(stored))
+                if stored.state() == harw_memory::PartState::Active
+                    && stored.project().as_str() == record.id.as_str() => {}
+            _ => return ProjectLedger::Unread,
+        }
+        let part_dir = store.part_dir(&part);
+        match std::fs::symlink_metadata(part_dir.join("jobs")) {
+            Ok(found) if found.is_dir() => ProjectLedger::Open(Arc::new(JobStore::new(&part_dir))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectLedger::Empty,
+            _ => ProjectLedger::Unread,
+        }
+    }
+
     /// Nur für ein isoliertes Projekt.
     fn badge(&self, record: &ProjectRecord) -> ProjectMemoryBadge {
         let state = self.state_of(record);
@@ -1411,6 +1445,11 @@ impl FsProfileIndex {
                 None
             }
         }
+    }
+
+    /// Ein Projekt außerhalb der geteilten Wurzeln gibt es hier nicht, wie in den Listen.
+    fn shows_jobs_of(&self, record: &ProjectRecord) -> bool {
+        record.is_isolated() && self.within_share_roots(&record.canonical_root)
     }
 
     fn isolated_projects(&self) -> Vec<IsolatedProject> {
@@ -2639,6 +2678,44 @@ impl ProjectMemoryAuthority for FsProfileIndex {
             )?;
             Ok(Self::record_view(scope, deleted))
         })())
+    }
+}
+
+// Übersicht und Entscheidungen rufen dies auf, während der Host seine Entscheidungssperre
+// hält; Änderungen an Projekten nehmen erst `ProjectScope::lock` und dann diese. Darum nimmt
+// hier nichts `ProjectScope::lock`.
+impl ProjectJobLedgers for FsProfileIndex {
+    fn list(&self) -> ProjectLedgerList {
+        let mut ledgers = ProjectLedgerList::default();
+        let Some(scope) = &self.memory else {
+            return ledgers;
+        };
+        let Ok(records) = scope.records() else {
+            tracing::warn!("profile index: project registry is not readable");
+            ledgers.unread = true;
+            return ledgers;
+        };
+        for record in records.iter().filter(|record| self.shows_jobs_of(record)) {
+            match scope.part_ledger(record) {
+                ProjectLedger::Open(store) => ledgers.open.push((scope.ledger_id(record), store)),
+                ProjectLedger::Unread => ledgers.unread = true,
+                ProjectLedger::Empty | ProjectLedger::Unknown => {}
+            }
+        }
+        ledgers
+    }
+
+    fn open(&self, id: &LedgerId) -> ProjectLedger {
+        let Some(scope) = &self.memory else {
+            return ProjectLedger::Unknown;
+        };
+        let Ok(records) = scope.records() else {
+            return ProjectLedger::Unread;
+        };
+        records
+            .iter()
+            .find(|record| self.shows_jobs_of(record) && scope.ledger_id(record) == *id)
+            .map_or(ProjectLedger::Unknown, |record| scope.part_ledger(record))
     }
 }
 
@@ -5117,6 +5194,172 @@ mod tests {
             )?,
             ProjectCreateRefusal::Unavailable
         ));
+        Ok(())
+    }
+
+    impl Shared {
+        /// Der Teil des Hosts im Projekt `view` und der Name seiner Jobs.
+        fn part(&self, view: &ProjectMemoryView) -> Result<(PathBuf, LedgerId), Box<dyn Error>> {
+            let part = view.part_id.as_ref().ok_or("part id missing")?.as_str();
+            self.part_named(part)
+        }
+
+        fn part_named(&self, part: &str) -> Result<(PathBuf, LedgerId), Box<dyn Error>> {
+            let dir = self
+                .index
+                .scope()?
+                .part_store()
+                .part_dir(&harw_memory::PartId::parse(part)?);
+            Ok((dir, LedgerId::of_part(part)))
+        }
+
+        /// Ein benutztes Projekt, dessen Teil ein leeres Job-Verzeichnis hat.
+        fn working(
+            &self,
+            name: &str,
+        ) -> Result<(ProjectMemoryView, PathBuf, LedgerId), Box<dyn Error>> {
+            let view = self.isolated(name)?;
+            let slug = folder_slug(name);
+            self.session(&self.parent.join(&slug), &format!("sess-{slug}"))?;
+            let (dir, id) = self.part(&view)?;
+            std::fs::create_dir(dir.join("jobs"))?;
+            Ok((view, dir, id))
+        }
+
+        fn ledgers(&self) -> &dyn ProjectJobLedgers {
+            &self.index
+        }
+    }
+
+    /// Nichts gelistet, und ob Arbeit eines Projekts fehlt.
+    fn nothing_listed(ledgers: &dyn ProjectJobLedgers, unread: bool) -> bool {
+        let list = ledgers.list();
+        list.open.is_empty() && list.unread == unread
+    }
+
+    #[test]
+    fn the_jobs_of_active_projects_are_found_without_creating_anything() -> TestResult {
+        let shared = Shared::new()?;
+        let ledgers = shared.ledgers();
+        assert!(nothing_listed(ledgers, false));
+        let (_, garden_dir, garden) = shared.working("Garden")?;
+        let empty = shared.isolated("Empty")?;
+        shared.session(&shared.parent.join("empty"), "sess-empty")?;
+        let (empty_dir, empty) = shared.part(&empty)?;
+        assert!(empty_dir.is_dir());
+
+        let list = ledgers.list();
+        assert!(!list.unread);
+        assert_eq!(list.open.len(), 1);
+        assert!(list.open[0].0 == garden);
+        assert_eq!(list.open[0].1.root(), garden_dir.join("jobs"));
+        assert!(matches!(
+            ledgers.open(&garden),
+            ProjectLedger::Open(store) if store.root() == garden_dir.join("jobs")
+        ));
+        assert!(matches!(ledgers.open(&empty), ProjectLedger::Empty));
+        assert!(!empty_dir.join("jobs").exists());
+
+        // Jeder Name führt nur zu seinem eigenen Projekt.
+        let (_, orchard_dir, orchard) = shared.working("Orchard")?;
+        assert_eq!(ledgers.list().open.len(), 2);
+        assert!(matches!(
+            ledgers.open(&orchard),
+            ProjectLedger::Open(store) if store.root() == orchard_dir.join("jobs")
+        ));
+        assert!(matches!(
+            ledgers.open(&LedgerId::of_part("nowhere")),
+            ProjectLedger::Unknown
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_or_deleted_project_opens_no_jobs() -> TestResult {
+        let shared = Shared::new()?;
+        let ledgers = shared.ledgers();
+        let (garden_view, _, garden) = shared.working("Garden")?;
+        let (_, _, orchard) = shared.working("Orchard")?;
+        let params = deletion_with_chats(&garden_view)?;
+        applied(shared.index.delete(&params, true, &admit)?)?;
+        assert!(matches!(ledgers.open(&garden), ProjectLedger::Empty));
+        let list = ledgers.list();
+        assert!(!list.unread);
+        assert_eq!(list.open.len(), 1);
+        assert!(list.open[0].0 == orchard);
+
+        std::fs::rename(
+            shared.parent.join("orchard"),
+            shared.parent.join("elsewhere"),
+        )?;
+        assert!(nothing_listed(ledgers, true));
+        assert!(matches!(ledgers.open(&orchard), ProjectLedger::Unread));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_reports_unread_work() -> TestResult {
+        let shared = Shared::new()?;
+        let (_, _, garden) = shared.working("Garden")?;
+        shared.world.damage_registry()?;
+        assert!(nothing_listed(shared.ledgers(), true));
+        assert!(matches!(
+            shared.ledgers().open(&garden),
+            ProjectLedger::Unread
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_job_directory_is_never_followed() -> TestResult {
+        let shared = Shared::new()?;
+        let (_, dir, garden) = shared.working("Garden")?;
+        let target = shared.world.folder("elsewhere")?;
+        std::fs::remove_dir(dir.join("jobs"))?;
+        std::os::unix::fs::symlink(target, dir.join("jobs"))?;
+        assert!(nothing_listed(shared.ledgers(), true));
+        assert!(matches!(
+            shared.ledgers().open(&garden),
+            ProjectLedger::Unread
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_jobs_of_another_assistant_do_not_exist_here() -> TestResult {
+        let shared = Shared::new()?;
+        shared.isolated("Garden")?;
+        let foreign = shared
+            .world
+            .session(&shared.parent.join("garden"), "sess-foreign")?;
+        let part = session_part(&shared.sessions, &foreign)?.ok_or("part missing")?;
+        let (dir, id) = shared.part_named(part.as_str())?;
+        std::fs::create_dir_all(dir.join("jobs"))?;
+        assert!(nothing_listed(shared.ledgers(), false));
+        assert!(matches!(shared.ledgers().open(&id), ProjectLedger::Unknown));
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_without_the_project_knows_no_jobs() -> TestResult {
+        let shared = Shared::new()?;
+        let (_, _, garden) = shared.working("Garden")?;
+        // Einer kennt das Home nicht, der andere teilt nur einen anderen Ordner.
+        let plain = Shared::plain(&shared.sessions, &shared.parent);
+        let elsewhere = FsProfileIndex::open(
+            shared.sessions.clone(),
+            IndexOptions {
+                share_roots: vec![shared.world.folder("elsewhere")?],
+                ..IndexOptions::default()
+            },
+        )
+        .with_project_memory(&shared.world.home, Vec::new());
+        for index in [&plain, &elsewhere] {
+            let ledgers: &dyn ProjectJobLedgers = index;
+            assert!(nothing_listed(ledgers, false));
+            assert!(matches!(ledgers.open(&garden), ProjectLedger::Unknown));
+        }
         Ok(())
     }
 

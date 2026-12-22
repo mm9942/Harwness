@@ -39,6 +39,7 @@
     <string name="overview_jobs_load_failed">Impossible de charger les tâches.</string>
     <string name="overview_jobs_empty">Aucune tâche dans ce profil.</string>
     <string name="overview_jobs_empty_filtered">Aucune tâche dans cet état.</string>
+    <string name="overview_jobs_projects_unread">Le travail d’au moins un projet ayant sa propre mémoire n’est pas lisible pour le moment.</string>
     <string name="overview_jobs_truncated">D’autres tâches existent ; affinez le filtre.</string>
     <string name="overview_card_submitted">Créé %1$s (il y a %2$s)</string>
     <string name="overview_card_duration">durée %1$s</string>

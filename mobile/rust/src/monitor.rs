@@ -272,6 +272,7 @@ mod tests {
                 can_retry: false,
             }],
             truncated,
+            projects_unread: None,
         }
     }
 
