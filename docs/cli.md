@@ -373,6 +373,14 @@ withdraw its own. It needs `--instance`, `--read-conversation` and
 `--send-messages`, lasts until you revoke it and cannot be combined with
 `--expires-at`.
 
+`--allow-session-access observe,history,follow,approval-notices` lets the device
+ask this assistant about your other sessions. Name the rights you want, and
+choose the sessions with `--allow-session ID` (up to 32 times) or
+`--allow-all-sessions`. This needs an Owner device with `approve`, `--instance`,
+`--read-conversation`, `--send-messages` and `--observe-activity`. It lasts until
+you revoke it, and the next grant replaces it. An approval notice never permits
+an answer. Steering or cancelling other sessions cannot be granted yet.
+
 To end access, preview and confirm `revoke-personal` for the same device and
 instance. A grant until revocation gives no access while the device is neither
 an active Owner device nor has a permanent approval for its present role.

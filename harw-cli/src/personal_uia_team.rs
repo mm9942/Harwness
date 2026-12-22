@@ -6,7 +6,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Read,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -20,22 +20,30 @@ use harw_fsutil::{
 };
 use harw_job_store::StoreError;
 use harw_plan::{
-    FilePlanStore, Plan, PlanId, PlanNodeKind, PlanNodeStatus, PlanToolConfig, RevisionId, TaskId,
+    FilePlanStore, Plan, PlanAction, PlanError, PlanId, PlanNode, PlanNodeKind, PlanNodeStatus,
+    PlanResult, PlanStore as _, PlanToolConfig, RevisionId, TaskId,
 };
 use harw_plan_bridge::team_contribution::{
     ApprovedArtifact, ApprovedArtifactReader, ArtifactRead, ContributionReceipt,
-    ContributionRequest, ContributionStatus, MAX_ARTIFACT_BYTES, PeerReadGrant, TeamAuthority,
-    TeamContributionStore, TeamError, TeamLimit, TeamPeer, TeamResult,
+    ContributionRequest, ContributionSpec, ContributionStatus, INCIDENT_PLAN, INCIDENT_STEP,
+    INCIDENT_TEAM, IncidentEvidence, MAX_ARTIFACT_BYTES, MAX_INCIDENT_REVIEWS, MAX_TEAM_BYTES,
+    PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow, TeamContributionStore,
+    TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer, TeamResult, WorkTerms,
+    incident_owner, incident_project, incident_review,
 };
-use harw_protocol::uia::AssistantScope;
+use harw_protocol::uia::{
+    AssistantContributionKind, AssistantInstanceRef, AssistantScope, CoordinatorRef,
+};
 use harw_session_host::{HostError, record::RecordStore, uia_catalog::PersonalUiaRecord};
-use harw_types::{ApprovalActor, Clock, ContentDigest, DeviceId, SystemClock};
+use harw_types::{ApprovalActor, Clock, ContentDigest, DeviceId, SystemClock, TenantId};
+use jiff::Timestamp;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     cli::GlobalArgs,
     output::Printer,
+    personal_uia_defense::reviewer::{self, ReviewUse},
     personal_uia_grant::Target,
     personal_uia_provision::{open_private, private_child},
 };
@@ -44,6 +52,8 @@ const MAX_SPEC_BYTES: u32 = 24 * 1024;
 const WORK_PAUSED: &str = "New work is paused for one of the selected assistants, or its state is unreadable. Nothing was started.";
 /// Pause between attempts while another process holds the owner's locks.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// The plan store for incident reviews, beside the ledger of the owner.
+const INCIDENT_PLANS: &str = "incidents";
 
 mod compare;
 pub(crate) mod contribution;
@@ -290,7 +300,14 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
                     .parse()
                     .map_err(|_| "Invalid contribution handle.")?,
             };
-            return contribution::execute(&home, &profile, &device, &selected);
+            contribution::execute(&home, &profile, &device, &selected)?;
+            // The result stays in the ledger. Showing the review stores it later.
+            if team == INCIDENT_TEAM
+                && reviewer::settle(&home, &device, &instance, selected.contribution).is_err()
+            {
+                tracing::warn!("incident review result was not stored");
+            }
+            return Ok(());
         }
         command => {
             let worker_spec = match &command {
@@ -447,8 +464,31 @@ fn open_team_plan(
     profile: &str,
     required_project: &str,
 ) -> Result<FilePlanStore, String> {
+    // The review of an incident belongs to no project directory.
+    if let Some(owner) = incident_owner(required_project) {
+        return open_incident_plan(home, profile, owner);
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     open_plan_at(home, profile, &cwd, required_project)
+}
+
+/// The private plan for incident reviews of this owner. It is never created
+/// here.
+fn open_incident_plan(
+    home: &Path,
+    profile: &str,
+    owner: ContentDigest,
+) -> Result<FilePlanStore, String> {
+    let path = harw_home::profile_dir(home, profile)
+        .map_err(|error| error.to_string())?
+        .join(crate::session_serve::STATE_DIR_NAME)
+        .join("remote")
+        .join("personal-uia-teams")
+        .join(owner.to_string())
+        .join(INCIDENT_PLANS);
+    open_private(&path).map_err(|_| "There is no plan for incident reviews.")?;
+    FilePlanStore::open_existing(&path, PlanToolConfig::enabled_defaults())
+        .map_err(|error| error.to_string())
 }
 
 /// The durable team plans of the project around `root`, which must have
@@ -551,6 +591,69 @@ impl LocalOwner<'_> {
             })
             .map_err(|_| TeamError::Denied)?
     }
+
+    /// Reserved work also needs the live approval of the incident's owner. Only
+    /// called under every lock of [`Self::with_epoch`]. A pure receipt and a
+    /// settlement start and show nothing new, so they stay possible.
+    fn require_review(&self, project: &str, usage: Option<ReviewUse<'_>>) -> TeamResult<()> {
+        let Some(usage) = usage.filter(|_| !self.receipt_only) else {
+            return Ok(());
+        };
+        if incident_owner(project) != Some(owner_digest(&usage.issuer.scope)?)
+            || !reviewer::approved(self.issuer, &usage)
+        {
+            return Err(TeamError::Denied);
+        }
+        Ok(())
+    }
+}
+
+/// What the grant would use of an incident approval. None for ordinary work.
+fn granted_review(grant: &PeerReadGrant) -> TeamResult<Option<ReviewUse<'_>>> {
+    if !incident_review(&grant.team_id, &grant.project)? {
+        return Ok(None);
+    }
+    let terms = grant
+        .work
+        .as_ref()
+        .filter(|terms| {
+            terms.kind == AssistantContributionKind::Review && terms.artifacts.is_empty()
+        })
+        .ok_or(TeamError::Denied)?;
+    Ok(Some(ReviewUse {
+        occurrence: grant.occurrence,
+        issuer: &grant.issuer.instance.key,
+        recipient: &grant.recipient.instance.key,
+        artifact: grant.artifact.digest,
+        max_tokens: terms.max_tokens,
+        wall_secs: terms.wall_secs,
+        deadline: grant.expires_at,
+    }))
+}
+
+/// The same for a request.
+fn requested_review(request: &ContributionRequest) -> TeamResult<Option<ReviewUse<'_>>> {
+    if !incident_review(&request.team_id, &request.project)? {
+        return Ok(None);
+    }
+    let spec = request
+        .work
+        .as_deref()
+        .filter(|spec| {
+            spec.kind == AssistantContributionKind::Review
+                && spec.artifacts.is_empty()
+                && spec.dependencies.is_empty()
+        })
+        .ok_or(TeamError::Denied)?;
+    Ok(Some(ReviewUse {
+        occurrence: request.occurrence,
+        issuer: &request.issuer.instance.key,
+        recipient: &request.recipient.instance.key,
+        artifact: request.artifact.digest,
+        max_tokens: spec.max_tokens,
+        wall_secs: spec.wall_secs,
+        deadline: spec.deadline,
+    }))
 }
 
 impl TeamAuthority for LocalOwner<'_> {
@@ -562,7 +665,11 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(grant) {
             return Err(TeamError::Denied);
         }
-        self.with_current(false, || operation(&SystemClock))
+        let review = granted_review(grant)?;
+        self.with_current(false, || {
+            self.require_review(&grant.project, review)?;
+            operation(&SystemClock)
+        })
     }
 
     fn with_current_peer<T>(
@@ -573,8 +680,12 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(request) {
             return Err(TeamError::Denied);
         }
+        let review = requested_review(request)?;
         // This is the authenticated local owner acting for the selected pair.
-        self.with_current(self.starting, || operation(&SystemClock))
+        self.with_current(self.starting, || {
+            self.require_review(&request.project, review)?;
+            operation(&SystemClock)
+        })
     }
 
     fn with_settling_owner<T>(
@@ -598,9 +709,13 @@ impl TeamAuthority for LocalOwner<'_> {
         if self.selection != TeamSelection::from(request) {
             return Err(TeamError::Denied);
         }
+        let review = requested_review(request)?;
         // The lease proves the attempt. A restarted gateway or a plan step
         // that moved on meanwhile does not void it, a changed plan does.
-        self.with_epoch(false, true, || operation(&SystemClock))
+        self.with_epoch(false, true, || {
+            self.require_review(&request.project, review)?;
+            operation(&SystemClock)
+        })
     }
 }
 
@@ -758,6 +873,11 @@ fn owner_storage(
     })
 }
 
+fn owner_digest(scope: &AssistantScope) -> TeamResult<ContentDigest> {
+    let scope = serde_json::to_vec(&("harw.team.owner/v1", scope))?;
+    Ok(ContentDigest::of(&scope))
+}
+
 /// The private directory of one owner's teams. None if it was never created.
 fn owner_root(
     remote_dir: &Path,
@@ -765,8 +885,7 @@ fn owner_root(
     scope: &AssistantScope,
     create: bool,
 ) -> TeamResult<Option<(File, PathBuf)>> {
-    let scope = serde_json::to_vec(&("harw.team.owner/v1", scope))?;
-    let owner = ContentDigest::of(&scope).to_string();
+    let owner = owner_digest(scope)?.to_string();
     let mut directory = open_private(remote_dir).map_err(|_| TeamError::Evidence)?;
     let meta = directory.metadata().map_err(|_| TeamError::Evidence)?;
     if (meta.dev(), meta.ino()) != identity {
@@ -801,6 +920,322 @@ fn team_child(parent: &File, name: &str, create: bool) -> std::io::Result<File> 
         private_child(parent, name)
     } else {
         open_team_directory(parent, name)
+    }
+}
+
+/// The ledgers of this owner without creating anything. None if there are none.
+fn existing_ledger(target: &Target) -> TeamResult<Option<TeamContributionStore>> {
+    let identity = target
+        .directory_identity()
+        .map_err(|_| TeamError::Evidence)?;
+    let scope = &target.record().instance.scope;
+    let Some((root, path)) = owner_root(target.remote_dir(), identity, scope, false)? else {
+        return Ok(None);
+    };
+    let directory = match open_team_directory(&root, "ledger") {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(TeamError::Evidence),
+    };
+    let path = path.join("ledger");
+    require_pinned(&directory, &path)?;
+    TeamContributionStore::open_existing(&path).map(Some)
+}
+
+fn incident_view(
+    store: &TeamContributionStore,
+    scope: &AssistantScope,
+) -> TeamResult<Option<TeamLedgerView>> {
+    Ok(store
+        .ledgers(scope, Timestamp::now())?
+        .into_iter()
+        .find(|view| view.team_id == INCIDENT_TEAM))
+}
+
+/// All second opinions on incidents of this owner, with the state of their
+/// jobs. This creates and starts nothing.
+pub(crate) fn incident_reviews(target: &Target) -> TeamResult<Vec<TeamContributionRow>> {
+    let Some(store) = existing_ledger(target)? else {
+        return Ok(Vec::new());
+    };
+    let view = incident_view(&store, &target.record().instance.scope)?;
+    Ok(view.map(|view| view.contributions).unwrap_or_default())
+}
+
+/// The first number which no grant and no contribution has used yet.
+pub(crate) fn next_incident_occurrence(target: &Target) -> TeamResult<NonZeroU64> {
+    let view = existing_ledger(target)?
+        .map(|store| incident_view(&store, &target.record().instance.scope))
+        .transpose()?
+        .flatten();
+    free_occurrence(view.as_ref())
+}
+
+fn free_occurrence(view: Option<&TeamLedgerView>) -> TeamResult<NonZeroU64> {
+    let Some(view) = view else {
+        return Ok(NonZeroU64::MIN);
+    };
+    if view.grants.len().max(view.contributions.len()) >= MAX_INCIDENT_REVIEWS {
+        return Err(TeamError::Budget);
+    }
+    let used = |number: NonZeroU64| {
+        view.grants.iter().any(|row| row.grant.occurrence == number)
+            || view
+                .contributions
+                .iter()
+                .any(|row| row.receipt.request.occurrence == number)
+    };
+    // Every number is used at most once by a grant and once by its work.
+    (1..=2 * MAX_INCIDENT_REVIEWS as u64)
+        .filter_map(NonZeroU64::new)
+        .find(|number| !used(*number))
+        .ok_or(TeamError::Budget)
+}
+
+/// One second opinion which the owner has approved in the state of the
+/// assignment. Both assistants belong to the same profile.
+pub(crate) struct IncidentTask<'a> {
+    pub(crate) home: &'a Path,
+    pub(crate) profile: &'a str,
+    pub(crate) device: &'a DeviceId,
+    pub(crate) issuer: &'a Target,
+    pub(crate) reviewer: &'a Target,
+    pub(crate) epoch: NonZeroU64,
+    pub(crate) occurrence: NonZeroU64,
+    pub(crate) evidence: &'a IncidentEvidence,
+    pub(crate) brief: &'a str,
+    pub(crate) criteria: &'a [String],
+    pub(crate) max_tokens: NonZeroU64,
+    pub(crate) wall_secs: NonZeroU32,
+    pub(crate) expires_at: Timestamp,
+}
+
+/// Grants, publishes, admits and starts the approved review through the same
+/// path as every other contribution. The caller holds no lock. After an error
+/// nothing is tried again under another number.
+pub(crate) fn start_incident_review(task: &IncidentTask<'_>) -> TeamResult<&'static str> {
+    let (issuer, recipient) = (task.issuer, task.reviewer);
+    let storage = team_storage(issuer, true)?;
+    let (plans, plan_revision) = incident_plan(issuer)?;
+    let peer = |record: &PersonalUiaRecord| TeamPeer {
+        instance: AssistantInstanceRef {
+            key: record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: record.coordinator_node.clone(),
+                key_fingerprint: record.coordinator_key,
+                epoch: task.epoch,
+            },
+        },
+        config_revision: record.config_revision,
+    };
+    let terms = WorkTerms {
+        kind: AssistantContributionKind::Review,
+        artifacts: Vec::new(),
+        max_tokens: task.max_tokens,
+        wall_secs: task.wall_secs,
+    };
+    let spec = ContributionSpec {
+        request_id: format!("review-{}", task.occurrence),
+        kind: terms.kind,
+        return_schema: ReturnSchema::FindingsV1,
+        brief: task.brief.to_owned(),
+        criteria: task.criteria.to_vec(),
+        dependencies: Vec::new(),
+        artifacts: Vec::new(),
+        max_tokens: terms.max_tokens,
+        wall_secs: terms.wall_secs,
+        deadline: task.expires_at,
+    };
+    let grant = PeerReadGrant {
+        team_id: INCIDENT_TEAM.to_owned(),
+        project: incident_project(owner_digest(&issuer.record().instance.scope)?),
+        plan_id: PlanId::new(INCIDENT_PLAN),
+        plan_revision,
+        step: TaskId::new(INCIDENT_STEP),
+        contribution_revision: NonZeroU64::MIN,
+        occurrence: task.occurrence,
+        issuer: peer(issuer.record()),
+        recipient: peer(recipient.record()),
+        artifact: task.evidence.artifact(),
+        revision: NonZeroU64::MIN,
+        expires_at: task.expires_at,
+        // Fixed, because a ledger never changes its limit.
+        team_bytes: NonZeroU64::new(MAX_TEAM_BYTES).ok_or(TeamError::Budget)?,
+        revoked: false,
+        work: Some(terms),
+    };
+    let request = ContributionRequest::for_grant(&grant, Some(Box::new(spec)));
+    let authority = LocalOwner {
+        issuer,
+        recipient,
+        records: RecordStore::new(&issuer.remote_dir().join("host")),
+        plans: &plans,
+        selection: TeamSelection::from(&grant),
+        starting: true,
+        receipt_only: false,
+    };
+    let store = &storage.store;
+    // Each step on its own, because a second grant of the same number would
+    // be a conflict.
+    with_retry(5, || store.replace_grant(&authority, None, &grant))?;
+    let reader = EvidenceDirectory::new(&storage.evidence)?;
+    with_retry(5, || {
+        store.with_granted_artifact_checked(
+            &authority,
+            &grant,
+            &grant.artifact.digest,
+            |artifact, current| reader.publish_bytes(artifact, task.evidence.bytes(), current),
+        )
+    })?;
+    // Only called while the authority holds the catalog lock on both records.
+    let open = || issuer.require_new_work().is_ok() && recipient.require_new_work().is_ok();
+    let submission = contribution::Submission {
+        authority: &authority,
+        storage: &storage,
+        open: &open,
+        limit: groups::team_limit(issuer, INCIDENT_TEAM).map_err(|_| TeamError::Denied)?,
+    };
+    with_retry(5, || {
+        contribution::submit_contribution(&submission, &request)
+    })?;
+    let place = contribution::Launch {
+        home: task.home,
+        remote_dir: issuer.remote_dir(),
+        profile: task.profile,
+        device: task.device,
+        project_root: issuer.remote_dir(),
+    };
+    Ok(contribution::launch(&place, store, &request))
+}
+
+/// Withdraws the grant of one review and stops its work. A result which was
+/// finished first stays. The caller holds the owner's catalog lock.
+pub(crate) fn end_incident_review(
+    target: &Target,
+    occurrence: NonZeroU64,
+    actor: ApprovalActor,
+) -> TeamResult<()> {
+    let scope = &target.record().instance.scope;
+    let Some(store) = existing_ledger(target)? else {
+        return Ok(());
+    };
+    with_retry(5, || {
+        end_review(&store, scope, occurrence, actor.clone(), &|| true)
+    })
+}
+
+fn end_review(
+    store: &TeamContributionStore,
+    scope: &AssistantScope,
+    occurrence: NonZeroU64,
+    actor: ApprovalActor,
+    current: &dyn Fn() -> bool,
+) -> TeamResult<()> {
+    let Some(view) = incident_view(store, scope)? else {
+        return Ok(());
+    };
+    let handle = |id, expected| TeamHandle {
+        owner: scope,
+        team_id: INCIDENT_TEAM,
+        id,
+        expected,
+    };
+    for row in &view.grants {
+        if row.grant.occurrence == occurrence && !row.grant.revoked {
+            store.revoke_grant(&handle(row.id, row.grant.revision), current)?;
+        }
+    }
+    for row in &view.contributions {
+        if row.receipt.request.occurrence == occurrence
+            && matches!(
+                row.receipt.status,
+                ContributionStatus::Admitted | ContributionStatus::Pending
+            )
+        {
+            store.stop_contribution(
+                &handle(row.id, row.revision),
+                actor.clone(),
+                &SystemClock,
+                current,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The one plan for incident reviews of this owner, created on first use.
+fn incident_plan(target: &Target) -> TeamResult<(FilePlanStore, RevisionId)> {
+    let identity = target
+        .directory_identity()
+        .map_err(|_| TeamError::Evidence)?;
+    let scope = &target.record().instance.scope;
+    let (root, path) =
+        owner_root(target.remote_dir(), identity, scope, true)?.ok_or(TeamError::Evidence)?;
+    let directory = private_child(&root, INCIDENT_PLANS).map_err(|_| TeamError::Evidence)?;
+    let path = path.join(INCIDENT_PLANS);
+    require_pinned(&directory, &path)?;
+    FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())
+        .and_then(|plans| {
+            let revision = ensure_review_step(&plans, &scope.tenant)?;
+            Ok((plans, revision))
+        })
+        .map_err(|_| TeamError::Denied)
+}
+
+/// Creates what is missing after a first or interrupted start. A finished plan
+/// is never changed again, so its revision stays the one of the ledger.
+fn ensure_review_step(plans: &FilePlanStore, tenant: &TenantId) -> PlanResult<RevisionId> {
+    let id = PlanId::new(INCIDENT_PLAN);
+    let step = TaskId::new(INCIDENT_STEP);
+    let plan = match plans.plan_by_id(&id) {
+        Err(PlanError::PlanUnknown { .. }) => {
+            let goal = "Zweitprüfung von Vorfällen".to_owned();
+            plans.create_for_tenant(id.clone(), goal, Some(tenant.clone()), "harw")?;
+            plans.plan_by_id(&id)?
+        }
+        found => found?,
+    };
+    let ready = PlanAction::SetStatus {
+        id: step.clone(),
+        status: PlanNodeStatus::Ready,
+        reason: None,
+    };
+    let actions = match plan.nodes.iter().find(|node| node.id == step) {
+        None => vec![
+            PlanAction::AddNode {
+                node: review_step(step),
+            },
+            ready,
+        ],
+        Some(node) if node.status == PlanNodeStatus::Draft => vec![ready],
+        Some(_) => return Ok(plan.revision),
+    };
+    plans
+        .apply_batch(&id, actions, "harw", plan.revision)
+        .map(|applied| applied.revision)
+}
+
+fn review_step(id: TaskId) -> PlanNode {
+    let now = time::OffsetDateTime::now_utc();
+    PlanNode {
+        id,
+        objective: "Freigegebene Belege eines Vorfalls unabhängig prüfen".to_owned(),
+        dependencies: Vec::new(),
+        input_contracts: Vec::new(),
+        output_contracts: Vec::new(),
+        read_scope: Vec::new(),
+        write_scope: Vec::new(),
+        forbidden_scope: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        invalidation_conditions: Vec::new(),
+        status: PlanNodeStatus::Draft,
+        evidence: Vec::new(),
+        kind: PlanNodeKind::Verification,
+        wave: None,
+        assignment: None,
+        parent: None,
+        created_at: now,
+        updated_at: now,
     }
 }
 
@@ -973,7 +1408,18 @@ impl<'a> EvidenceDirectory<'a> {
         current: impl Fn() -> bool,
     ) -> TeamResult<ArtifactRead> {
         let input = open_nofollow(from, OpenMode::read_only()).map_err(|_| TeamError::Evidence)?;
-        let (bytes, read) = checked_bytes(input, evidence)?;
+        let (bytes, _) = checked_bytes(input, evidence)?;
+        self.publish_bytes(evidence, &bytes, current)
+    }
+
+    /// Writes only bytes which are exactly the approved artifact.
+    fn publish_bytes(
+        &self,
+        evidence: &ApprovedArtifact,
+        bytes: &[u8],
+        current: impl Fn() -> bool,
+    ) -> TeamResult<ArtifactRead> {
+        let read = approved_bytes(bytes, evidence)?;
         if !current() {
             return Err(TeamError::Denied);
         }
@@ -981,7 +1427,7 @@ impl<'a> EvidenceDirectory<'a> {
         let outcome = write_atomic_at_checked(
             self.0.as_fd(),
             OsStr::new(&name),
-            &bytes,
+            bytes,
             AtomicWriteOptions::private(),
             || {
                 if current() {
@@ -1038,29 +1484,36 @@ fn checked_bytes(input: File, evidence: &ApprovedArtifact) -> TeamResult<(Vec<u8
         return Err(TeamError::Evidence);
     }
     let bytes = bounded_read(input, ceiling)?;
-    let digest = ContentDigest::of(&bytes);
-    if digest != evidence.digest {
+    let read = approved_bytes(&bytes, evidence)?;
+    Ok((bytes, read))
+}
+
+/// Refuses other content and more than the approved size.
+fn approved_bytes(bytes: &[u8], evidence: &ApprovedArtifact) -> TeamResult<ArtifactRead> {
+    let ceiling = evidence.max_bytes.get().min(MAX_ARTIFACT_BYTES);
+    let size = u32::try_from(bytes.len()).map_err(|_| TeamError::Evidence)?;
+    let digest = ContentDigest::of(bytes);
+    if size > ceiling || digest != evidence.digest {
         return Err(TeamError::Evidence);
     }
-    let read = ArtifactRead {
+    Ok(ArtifactRead {
         digest,
-        bytes: u32::try_from(bytes.len()).map_err(|_| TeamError::Evidence)?,
-    };
-    Ok((bytes, read))
+        bytes: size,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, num::NonZeroU32, os::unix::fs::PermissionsExt as _};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
+    };
 
     use harw_fsutil::open_dir_nofollow;
-    use harw_plan_bridge::team_contribution::{ContributionSpec, ReturnSchema, WorkTerms};
-    use harw_protocol::uia::{
-        AssistantContributionKind, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        CoordinatorRef,
-    };
-    use harw_types::{NodeId, TenantId};
-    use jiff::{SignedDuration, Timestamp};
+    use harw_plan_bridge::team_contribution::TeamGrantRow;
+    use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey};
+    use harw_types::NodeId;
+    use jiff::SignedDuration;
 
     use super::*;
 
@@ -1533,6 +1986,189 @@ mod tests {
         fs::remove_file(&published_path)?;
         std::os::unix::fs::symlink(&source, &published_path)?;
         assert!(directory.verify(&evidence).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_approved_bytes_are_published() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        let root = File::from(open_dir_nofollow(temp.path())?);
+        let directory = EvidenceDirectory::new(&root)?;
+        let evidence = IncidentEvidence::new(&json!({"withheld": []}))?;
+        let artifact = evidence.artifact();
+        let mut longer = evidence.bytes().to_vec();
+        longer.push(b' ');
+        for other in [&b"{}"[..], &longer] {
+            assert!(matches!(
+                directory.publish_bytes(&artifact, other, || true),
+                Err(TeamError::Evidence)
+            ));
+        }
+        assert!(matches!(
+            directory.publish_bytes(&artifact, evidence.bytes(), || false),
+            Err(TeamError::Denied)
+        ));
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        let read = directory.publish_bytes(&artifact, evidence.bytes(), || true)?;
+        assert_eq!(read.bytes, artifact.max_bytes.get());
+        assert_eq!(directory.read(&artifact)?, evidence.bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn an_incident_review_uses_its_own_plan_and_no_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let owner = ContentDigest::of(b"owner");
+        let project = incident_project(owner);
+        // The test runs inside a project, which is not used instead.
+        assert!(open_team_plan(home.path(), "owner", &project).is_err());
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+
+        let path = home
+            .path()
+            .join("profiles/owner/session-host/remote/personal-uia-teams")
+            .join(owner.to_string())
+            .join(INCIDENT_PLANS);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)?;
+        assert!(open_team_plan(home.path(), "owner", &project).is_err());
+        assert_eq!(fs::read_dir(&path)?.count(), 0);
+
+        let plans = FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())?;
+        let tenant = TenantId::try_from_str("tenant")?;
+        let revision = ensure_review_step(&plans, &tenant)?;
+        let found = open_team_plan(home.path(), "owner", &project)?;
+        let plan = found.plan_by_id(&PlanId::new(INCIDENT_PLAN))?;
+        assert_eq!(plan.revision, revision);
+        Ok(())
+    }
+
+    #[test]
+    fn the_review_step_is_created_once_also_after_an_interruption()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::try_from_str("tenant")?;
+        let id = PlanId::new(INCIDENT_PLAN);
+        let (mut grant, _) = occurrence(1, b"evidence", Timestamp::now())?;
+        grant.plan_id = id.clone();
+        grant.step = TaskId::new(INCIDENT_STEP);
+        let selection = TeamSelection::from(&grant);
+        let draft = || PlanAction::AddNode {
+            node: review_step(TaskId::new(INCIDENT_STEP)),
+        };
+        for (created, added) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir()?;
+            let plans =
+                FilePlanStore::with_config(temp.path(), PlanToolConfig::enabled_defaults())?;
+            if created {
+                plans.create_for_tenant(id.clone(), "goal".into(), Some(tenant.clone()), "harw")?;
+            }
+            if added {
+                let revision = plans.plan_by_id(&id)?.revision;
+                plans.apply_batch(&id, vec![draft()], "harw", revision)?;
+            }
+            let revision = ensure_review_step(&plans, &tenant)?;
+            assert_eq!(ensure_review_step(&plans, &tenant)?, revision);
+            let plan = plans.plan_by_id(&id)?;
+            assert_eq!((plan.revision, plan.nodes.len()), (revision, 1));
+            check_plan_step(&plan, &selection, true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_team_needs_its_project_and_exactly_a_review()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut grant, mut request) = review(b"first note", b"second note")?;
+        assert!(granted_review(&grant)?.is_none());
+        assert!(requested_review(&request)?.is_none());
+
+        // The reserved team in an ordinary project, and the reverse.
+        let project = incident_project(owner_digest(&grant.issuer.instance.key.scope)?);
+        grant.team_id = INCIDENT_TEAM.into();
+        request.project.clone_from(&project);
+        assert!(matches!(granted_review(&grant), Err(TeamError::Denied)));
+        assert!(matches!(requested_review(&request), Err(TeamError::Denied)));
+
+        // Further artifacts, dependencies and a mere check stay refused.
+        grant.project = project;
+        request.team_id = INCIDENT_TEAM.into();
+        assert!(matches!(granted_review(&grant), Err(TeamError::Denied)));
+        assert!(matches!(requested_review(&request), Err(TeamError::Denied)));
+        if let (Some(terms), Some(spec)) = (&mut grant.work, &mut request.work) {
+            terms.artifacts.clear();
+            spec.artifacts.clear();
+        }
+        let usage = granted_review(&grant)?.ok_or("grant")?;
+        assert_eq!(usage.artifact, grant.artifact.digest);
+        assert_eq!(usage.max_tokens.get(), 5000);
+        assert!(usage.deadline == grant.expires_at);
+        let usage = requested_review(&request)?.ok_or("request")?;
+        assert_eq!(usage.occurrence, request.occurrence);
+        grant.work = None;
+        request.work = None;
+        assert!(granted_review(&grant).is_err() && requested_review(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_occurrence_is_never_used_twice() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(free_occurrence(None)?, NonZeroU64::MIN);
+        let mut view = TeamLedgerView {
+            team_id: INCIDENT_TEAM.into(),
+            grants: Vec::new(),
+            contributions: Vec::new(),
+        };
+        for number in 1..=MAX_INCIDENT_REVIEWS as u64 {
+            assert_eq!(free_occurrence(Some(&view))?.get(), number);
+            let (grant, _) = occurrence(number, b"evidence", Timestamp::now())?;
+            view.grants.push(TeamGrantRow {
+                id: grant.artifact.digest,
+                grant,
+            });
+        }
+        assert!(matches!(
+            free_occurrence(Some(&view)),
+            Err(TeamError::Budget)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_review_loses_its_grant_and_its_work() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = TeamContributionStore::open(&temp.path().join("ledger"))?;
+        let workspace = temp.path().join("evidence");
+        fs::create_dir(&workspace)?;
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+        let (mut grant, mut request) = review(b"first note", b"second note")?;
+        grant.team_id = INCIDENT_TEAM.into();
+        request.team_id = INCIDENT_TEAM.into();
+        let scope = grant.issuer.instance.key.scope.clone();
+        let actor = ApprovalActor::Operator {
+            id: "owner-device".into(),
+        };
+        let end = |number| end_review(&store, &scope, number, actor.clone(), &|| true);
+        // Without a ledger there is nothing to end.
+        end(NonZeroU64::MIN)?;
+        store.replace_grant(&CurrentOwner, None, &grant)?;
+        store.submit_work(&CurrentOwner, &workspace, &request, None)?;
+
+        end(NonZeroU64::new(2).ok_or("number")?)?;
+        let view = incident_view(&store, &scope)?.ok_or("ledger")?;
+        assert!(!view.grants[0].grant.revoked);
+        for _ in 0..2 {
+            end(NonZeroU64::MIN)?;
+            let view = incident_view(&store, &scope)?.ok_or("ledger")?;
+            assert!(view.grants[0].grant.revoked);
+            assert!(matches!(
+                view.contributions[0].receipt.status,
+                ContributionStatus::Cancelled { started: false }
+            ));
+        }
         Ok(())
     }
 }

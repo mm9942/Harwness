@@ -362,6 +362,7 @@ pub fn record_incident(owner: &IncidentOwner, facts: IncidentFacts) -> Result<Ow
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,
+            reviews: Vec::new(),
             absorbed: Vec::new(),
         };
         observe(&mut record, facts)?;

@@ -92,6 +92,10 @@ pub const ASSISTANT_SETUP_FEATURE: &str = "assistant.setup.v1";
 /// General Session and other dedicated carriers retain their own minors.
 pub const ASSISTANT_SETUP_PROPOSAL_MINOR: u32 = 6;
 pub const ASSISTANT_SETUP_PROPOSAL_FEATURE: &str = "assistant.setup.proposal.v1";
+/// The shared setup plan on the same carrier. Only an ACK with this minor and
+/// all three ordered features enables `include_steps` and `recheck`.
+pub const ASSISTANT_SETUP_STEPS_MINOR: u32 = 7;
+pub const ASSISTANT_SETUP_STEPS_FEATURE: &str = "assistant.setup.steps.v1";
 /// A separate human notebook read or exact revision edit.
 pub const ASSISTANT_WORKBENCH_FEATURE: &str = "assistant.workbench.v1";
 pub const MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES: usize = 64 * 1024;

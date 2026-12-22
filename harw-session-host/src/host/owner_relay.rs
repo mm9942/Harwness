@@ -152,6 +152,8 @@ impl HostConnection {
     ) -> Result<OwnerObservationStatus, HostError> {
         let check_connection = || {
             let caps = self.granted().map_err(|_| unavailable())?;
+            self.check_session_memory(session)
+                .map_err(|_| unavailable())?;
             let identity = &self.identity;
             if self.host.is_draining()
                 || self.host.epoch != expected_owner_epoch.get()

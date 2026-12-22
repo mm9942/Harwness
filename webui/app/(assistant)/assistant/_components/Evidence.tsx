@@ -2,8 +2,10 @@ import { useEffect, useState, type JSX } from "react";
 
 import {
   actions, advice, answers, approvals, checks, consequences, effects, operations, preferences, progress,
-  reversibilities, sources, uncertainties,
+  reversibilities, setupPlans, setupTopologies, sources, stepActions, stepDetails, stepReasons, stepStates,
+  stepTargets, stepTitles, uncertainties,
   type Candidate, type Detail, type Incidents, type Operation, type Prior, type Proposal, type Reference, type Setup,
+  type SetupStep, type SetupSteps,
 } from "@/lib/assistantEvidence";
 import type { Run } from "./useAssistant";
 
@@ -16,9 +18,21 @@ function Time({ value }: { value: string | number }) {
   })}</time>;
 }
 
+/** Copies fixed text for the operator. It starts nothing. */
+function Copy({ label, text }: { label: string; text: string }) {
+  const [status, setStatus] = useState("");
+  return <>
+    <button onClick={() => void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(
+      () => setStatus("Kopiert."),
+      () => setStatus("Kopieren ist nicht möglich. Markiere den Text und kopiere ihn selbst."),
+    )}>{label}</button>
+    {status && <span role="status">{status}</span>}
+  </>;
+}
+
 /** Comparison values for the local operator. There is no action here, and the
  * identifier is never interpolated into the command. */
-function SetupProposal({ value }: { value: Proposal }) {
+function SetupProposal({ value, copy }: { value: Proposal; copy: boolean }) {
   const [expired, setExpired] = useState<Proposal>();
   useEffect(() => {
     const timer = window.setTimeout(() => setExpired(value), value.valid_ms);
@@ -38,7 +52,48 @@ function SetupProposal({ value }: { value: Proposal }) {
       <div><dt><code>--definition</code></dt><dd><code><bdi>{value.definition}</bdi></code></dd></div>
       <div><dt><code>--expect-proposal</code></dt><dd><code>{value.review_key}</code></dd></div>
     </dl>
+    {copy && <div className="assistant-bar"><Copy label="Vergleichswert kopieren" text={value.review_key} /></div>}
   </>;
+}
+
+function StepCard({ step, busy, run }: Props & { step: SetupStep }) {
+  const title = stepTitles[step.id];
+  const drift = step.reason === "drift";
+  // A changed step is open again, never ready or confirmed.
+  const reopened = drift && (step.state === "ready" || step.state === "verified");
+  return <article>
+    <h5>{title}</h5>
+    <p>{stepDetails[step.id]}</p>
+    <dl className="assistant-facts">
+      <div><dt>Bedarf</dt><dd>{step.required ? "Erforderlich" : "Optional"}</dd></div>
+      <div><dt>Betrifft</dt><dd>{stepTargets[step.target]}</dd></div>
+      <div><dt>Stand</dt><dd>{reopened ? "Wieder offen" : stepStates[step.state]}</dd></div>
+      {step.reason && <div><dt>Grund</dt><dd>{stepReasons[step.reason]}</dd></div>}
+      {step.observed_at && <div><dt>Beleg vom</dt><dd><Time value={step.observed_at} /></dd></div>}
+    </dl>
+    <p>{stepActions[step.action]}</p>
+    {step.command && <p><code>{step.command}</code></p>}
+    {(step.command || step.recheckable) && <div className="assistant-bar">
+      {step.command && <Copy label="Befehl kopieren" text={step.command} />}
+      {step.recheckable && <button disabled={busy} aria-label={`${title}: Erneut prüfen`}
+        onClick={() => void run({ action: "setup", recheck: step.id })}>Erneut prüfen</button>}
+    </div>}
+    {!step.recheckable && <p>Eine neue Prüfung braucht das Netzwerk oder Zugangsdaten und läuft nur auf dem Rechner.</p>}
+  </article>;
+}
+
+/** The plan of the assistant's computer. Every change stays with its operator. */
+function Steps({ value, busy, run }: Props & { value: SetupSteps }) {
+  return <section>
+    <h4>Einrichtungsplan</h4>
+    <p>{value.topology && `${setupTopologies[value.topology]} · `}{setupPlans[value.state]}</p>
+    {value.state === "not_started" && <p><code>harw setup start --topology TOPOLOGY</code></p>}
+    {value.done !== null && value.total !== null
+      && <p>{value.done} von {value.total} erforderlichen Schritten bestätigt</p>}
+    <p>Auf dem Rechner gelesen am <Time value={value.observed_at} /></p>
+    {value.steps.length > 0 && <p>Jeder Plan wird auf dem Rechner geprüft und bestätigt. Diese Ansicht führt nichts aus.</p>}
+    {value.steps.map(step => <StepCard key={step.id} step={step} busy={busy} run={run} />)}
+  </section>;
 }
 
 export function SetupEvidence({ setup, busy, run }: Props & { setup?: Setup }): JSX.Element {
@@ -52,7 +107,8 @@ export function SetupEvidence({ setup, busy, run }: Props & { setup?: Setup }): 
       {handoff === null && <p>Keine Einrichtung geteilt.</p>}
       {handoff && <article>
         <p>Übergeben am <Time value={handoff.handed_off_at} /></p>
-        {handoff.proposal && <SetupProposal value={handoff.proposal} />}
+        {handoff.proposal && <SetupProposal value={handoff.proposal} copy={handoff.steps !== undefined} />}
+        {handoff.steps && <Steps value={handoff.steps} busy={busy} run={run} />}
         {health ? <>
           <h4>Lokale Momentaufnahme vom <Time value={health.observed_at} /></h4>
           <dl className="assistant-facts">
@@ -126,9 +182,9 @@ function References({ title, rows = [], withheld = false }: {
 }
 
 function PriorDecisions({ value }: { value: Prior }) {
-  if (value.state === "not_granted") return <p>Frühere Entscheidungen: nicht freigegeben</p>;
-  if (value.state === "not_comparable") {
-    return <p>Frühere Entscheidungen: mit den aktuellen Belegen nicht vergleichbar</p>;
+  if (value.state !== "compared") {
+    return <p>{value.state === "not_granted" ? "Frühere Entscheidungen: nicht freigegeben"
+      : "Frühere Entscheidungen: mit den aktuellen Belegen nicht vergleichbar"}</p>;
   }
   const { decisions = [], omitted = 0, preferences: reviewed = [] } = value;
   return <>

@@ -21,8 +21,8 @@ use crate::{
     personal_uia_workbench::{RECORDED_AGE, Recorded, RecordedContent},
 };
 
-/// Second topics read for one topic in one search.
-const MAX_PARTNERS: usize = 4;
+/// Second topics offered for one topic in one search.
+pub(super) const MAX_PARTNERS: usize = 4;
 const MAX_SOURCE_LINE: usize = 600;
 /// An older conversation is no reason for a follow-up. This limits only the
 /// evidence of an optional message, never an access.
@@ -68,7 +68,8 @@ pub(super) fn partner(
 }
 
 /// Topics that may form a new pair with `row`. Each pair is looked at once,
-/// because only the topics after `row` are given.
+/// because only the topics after `row` are given. Their rights are not checked
+/// here, so the caller applies [`MAX_PARTNERS`] to those it could read.
 pub(super) fn pairs<'a>(
     store: &Outbox,
     row: &AllowedTopic,
@@ -86,7 +87,6 @@ pub(super) fn pairs<'a>(
                 && !muted(&store.muted, &other.topic)
                 && !paired(store, &row.topic, &other.topic)
         })
-        .take(MAX_PARTNERS)
         .collect()
 }
 
@@ -153,8 +153,9 @@ impl Grounds<'_> {
     }
 
     /// The published opening which the next follow-up continues. A follow-up
-    /// is never continued itself. That the owner answered is shown by a free
-    /// conversation horizon, which the caller checks.
+    /// is never continued itself. Neither is a finding, because its text holds
+    /// the source line, which the model never gets. That the owner answered is
+    /// shown by a free conversation horizon, which the caller checks.
     fn follow_up(&self) -> Option<(&Opening, &AssistantInteractionReceipt)> {
         let (row, receipt) = self
             .store
@@ -166,8 +167,10 @@ impl Grounds<'_> {
                 _ => None,
             })
             .max_by_key(|(_, receipt)| receipt.sequence)?;
-        (row.kind() != OutreachKind::FollowUp
-            && receipt.recorded_at <= self.now
+        (!matches!(
+            row.kind(),
+            OutreachKind::FollowUp | OutreachKind::ResearchFinding
+        ) && receipt.recorded_at <= self.now
             && self.now.duration_since(receipt.recorded_at) <= FOLLOW_UP_AGE)
             .then_some((row, receipt))
     }
@@ -245,10 +248,7 @@ impl Grounds<'_> {
         self.unused(found)
     }
 
-    fn unused(
-        &self,
-        found: Vec<(Basis, Timestamp)>,
-    ) -> Result<Vec<(Basis, Timestamp)>, HostError> {
+    fn unused(&self, found: Vec<(Basis, Timestamp)>) -> Result<Vec<(Basis, Timestamp)>, HostError> {
         let mut open = Vec::new();
         for (basis, until) in found {
             if !self.store.open_to(basis.kind()) {
@@ -376,7 +376,7 @@ mod tests {
     use harw_types::WorkId;
 
     use super::super::{
-        policy::{Quiet, Update},
+        policy::{Quiet, Rule, Update},
         tests::{approved, fixture, timing},
     };
     use super::*;
@@ -481,7 +481,10 @@ mod tests {
         assert_eq!(until, now.checked_add(RECORDED_AGE)?);
         let support = here.support(&basis, None, &rows)?;
         let text = support.text.ok_or("no support")?;
-        assert_eq!(text.as_str(), "Watched source: a match appeared, observed 2026-05-01");
+        assert_eq!(
+            text.as_str(),
+            "Watched source: a match appeared, observed 2026-05-01"
+        );
         let source = support.source.ok_or("no source")?;
         assert!(source.contains("docs.example.org, https://docs.example.org/page"));
 
@@ -509,7 +512,10 @@ mod tests {
         let here = grounds(&store, &auth, now);
         let (basis, _) = here.recorded(&both)?.remove(0);
         let support = here.support(&basis, None, &both)?;
-        assert_eq!(support.text.ok_or("no support")?.as_str(), "Two offers remain.");
+        assert_eq!(
+            support.text.ok_or("no support")?.as_str(),
+            "Two offers remain."
+        );
         assert!(support.source.is_none());
         assert!(here.recorded(&[row(vec![memory(&other)])?])?.is_empty());
         assert!(here.recorded(&[row(Vec::new())?])?.is_empty());
@@ -552,10 +558,28 @@ mod tests {
         assert!(grounds(&store, &auth, end).follow_up().is_some());
         let later = end.checked_add(SignedDuration::from_secs(1))?;
         assert!(grounds(&store, &auth, later).follow_up().is_none());
-        assert!(grounds(&store, &approved("garden", now)?, now).follow_up().is_none());
+        assert!(
+            grounds(&store, &approved("garden", now)?, now)
+                .follow_up()
+                .is_none()
+        );
 
         store.events[0].basis = basis;
         assert!(grounds(&store, &auth, now).follow_up().is_none());
+
+        // The text of a finding names its source.
+        store.events[0].rule = Some(Rule::ResearchInitiative);
+        store.events[0].basis = Basis::ResearchFinding {
+            schedule: WorkId::try_from_str("check")?,
+            work: WorkId::try_from_str("run")?,
+            evidence: ContentDigest::of(b"evidence"),
+        };
+        let here = grounds(&store, &auth, now);
+        assert!(here.follow_up().is_none());
+        assert!(
+            here.support(&Basis::FollowUp { previous }, None, &[])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -576,7 +600,8 @@ mod tests {
                 .map(|row| row.topic.fact.clone())
                 .collect()
         };
-        assert_eq!(names(&store), ["a", "b", "c", "d"]);
+        // All of them, because the first ones may have no right any more.
+        assert_eq!(names(&store), ["a", "b", "c", "d", "e"]);
         store.mute(&others[0].topic)?;
         store.issue(auth.clone(), timing(now)?, now)?;
         store.events[0].basis = Basis::Connection {
@@ -613,9 +638,8 @@ mod tests {
     #[test]
     fn a_source_line_is_one_short_line_with_name_address_time_and_doubt() -> TestResult {
         let at = now()?;
-        let line = |zone, url: &str| {
-            source_line(UiLanguage::English, zone, "docs.example.org", url, at)
-        };
+        let line =
+            |zone, url: &str| source_line(UiLanguage::English, zone, "docs.example.org", url, at);
         let text = line("Europe/Berlin", "https://docs.example.org/page").ok_or("no line")?;
         for part in [
             "docs.example.org",

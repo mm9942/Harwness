@@ -306,7 +306,7 @@ impl SessionHost {
         id: &SessionId,
         read: impl FnOnce(&super::SlotState) -> T,
     ) -> Option<T> {
-        if self.is_draining() {
+        if self.is_draining() || !self.inner.is_ordinary_session(id) {
             return None;
         }
         let slot = self.inner.slots.try_lock().ok()?.get(id)?.clone();
@@ -406,9 +406,8 @@ mod tests {
     #[test]
     fn a_waiting_input_does_not_hide_the_stage_of_the_turn_before_it() {
         let mut state = queued();
-        let stage = |state: &super::super::SlotState| {
-            state.endpoint_stage(Instant::now()).value().copied()
-        };
+        let stage =
+            |state: &super::super::SlotState| state.endpoint_stage(Instant::now()).value().copied();
         assert_eq!(stage(&state), Some(DiagnosticStage::Queued));
         let turn_id = harw_types::TurnId::new();
         state.ring.begin_turn(turn_id.clone());

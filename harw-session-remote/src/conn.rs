@@ -1577,9 +1577,10 @@ where
         requested_caps: options.requested_caps,
     };
     // Older setup carriers reject a second offered name before negotiation.
-    // Encode just this exact pair as the setup-specific minor offer.
+    // Encode just this exact pair or triple as the setup-specific minor offer.
     use harw_protocol::channel::{
         ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_PROPOSAL_MINOR,
+        ASSISTANT_SETUP_STEPS_FEATURE, ASSISTANT_SETUP_STEPS_MINOR,
     };
     if matches!(options.features.as_slice(), [base, extra]
         if base == ASSISTANT_SETUP_FEATURE && extra == ASSISTANT_SETUP_PROPOSAL_FEATURE)
@@ -1587,6 +1588,15 @@ where
     {
         params.features.truncate(1);
         params.wire_minor = ASSISTANT_SETUP_PROPOSAL_MINOR;
+    }
+    if matches!(options.features.as_slice(), [base, proposal, steps]
+        if base == ASSISTANT_SETUP_FEATURE
+            && proposal == ASSISTANT_SETUP_PROPOSAL_FEATURE
+            && steps == ASSISTANT_SETUP_STEPS_FEATURE)
+        && params.requested_caps == Some(ClientCaps::OBSERVE)
+    {
+        params.features.truncate(1);
+        params.wire_minor = ASSISTANT_SETUP_STEPS_MINOR;
     }
     // Endpoint hosts refuse a second name as well. Offer v2 by its own minor.
     if matches!(options.features.as_slice(), [base, extra]

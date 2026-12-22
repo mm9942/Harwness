@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_turn_purpose">Purpose: %1$s</string>
+    <string name="uia_turn_restriction">Restriction: %1$s</string>
+    <string name="uia_turn_applied">Applied: %1$s</string>
+    <string name="uia_turn_unsupported">This connection does not apply a purpose or restriction. Set both back to send.</string>
+    <string name="uia_turn_purpose_research">Research</string>
+    <string name="uia_turn_purpose_recall">Recall earlier things</string>
+    <string name="uia_turn_purpose_execute">Get something done</string>
+    <string name="uia_turn_purpose_follow_up">Continue a topic</string>
+</resources>

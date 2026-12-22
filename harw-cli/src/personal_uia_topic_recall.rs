@@ -166,7 +166,7 @@ fn is_noun(word: &str) -> bool {
     has(IDEA, word) || has(GENERAL, word)
 }
 
-fn is_stop(word: &str) -> bool {
+pub(crate) fn is_stop(word: &str) -> bool {
     [IDEA, GENERAL, PERSON, RETURN, STOP]
         .into_iter()
         .any(|list| has(list, word))
@@ -267,7 +267,7 @@ fn search_terms(words: &[String]) -> Vec<String> {
 
 /// Whether both are forms of one word, as in "reise" and "reisen" or "garten"
 /// and "gartenhaus", but not "hand" and "handlungsbedarf".
-fn same_word(one: &str, other: &str) -> bool {
+pub(crate) fn same_word(one: &str, other: &str) -> bool {
     let (short, long) = if one.len() <= other.len() {
         (one, other)
     } else {

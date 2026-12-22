@@ -929,7 +929,8 @@ impl Binding {
         &self,
         request: context::Request,
     ) -> Result<PrivateResponse<context::Reply>, PortError> {
-        if !request.valid() {
+        // The owner allows an assistant no read of a session's context.
+        if !request.valid() || self.requester.get().is_some() {
             return Err(PortError::NotFound);
         }
         let member = self.carrier.member()?;

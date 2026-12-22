@@ -48,6 +48,20 @@ const PENDING_LOCK: &str = "enrollment-pending.lock";
 const PENDING_VERSION: u32 = 1;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
+/// Changes with every write of the waiting requests. None without a file.
+#[cfg(unix)]
+pub(crate) fn pending_mark(home: &std::path::Path) -> Option<(u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = super::account::admin_dir(home).join(PENDING_FILE);
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    Some((
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.len(),
+    ))
+}
+
 fn unix_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -693,10 +707,7 @@ pub(crate) fn require_exact_pin<'a>(
     {
         let (node, key) = line.split_once('|').ok_or_else(invalid)?;
         let (node, key) = (node.trim(), key.trim().to_ascii_lowercase());
-        if (node == new.node_id) != (key == expected)
-            || !nodes.insert(node)
-            || !keys.insert(key)
-        {
+        if (node == new.node_id) != (key == expected) || !nodes.insert(node) || !keys.insert(key) {
             return Err(invalid());
         }
         found |= node == new.node_id;

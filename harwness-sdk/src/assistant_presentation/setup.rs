@@ -7,7 +7,8 @@ use harw_session_remote::ConnectCancellation;
 
 use super::AssistantPresentationClient;
 use crate::{
-    AssistantSetupReply, PersonalUiaSelection, RemoteCallErrorKind, RemoteConnectError, SdkError,
+    AssistantSetupReply, AssistantSetupStepId, PersonalUiaSelection, RemoteCallErrorKind,
+    RemoteConnectError, SdkError,
 };
 
 impl AssistantPresentationClient {
@@ -21,7 +22,7 @@ impl AssistantPresentationClient {
         &self,
         selection: &PersonalUiaSelection,
     ) -> crate::Result<AssistantSetupReply> {
-        self.read_setup(selection, false).await
+        self.read_setup(selection, false, false, None).await
     }
 
     /// Include the operator-reviewed next step if negotiated and this
@@ -35,13 +36,46 @@ impl AssistantPresentationClient {
         &self,
         selection: &PersonalUiaSelection,
     ) -> crate::Result<AssistantSetupReply> {
-        self.read_setup(selection, true).await
+        self.read_setup(selection, true, false, None).await
+    }
+
+    /// Include the shared setup plan as well, if negotiated and approved for
+    /// this enrollment. An older host answers without it. No row can approve
+    /// or execute a step.
+    ///
+    /// # Errors
+    /// Refuses an unsupported setup carrier, stale epochs, changed grants
+    /// and foreign selections.
+    pub async fn setup_with_steps(
+        &self,
+        selection: &PersonalUiaSelection,
+    ) -> crate::Result<AssistantSetupReply> {
+        self.read_setup(selection, true, true, None).await
+    }
+
+    /// Ask the host for a fresh local observation because of one step. It
+    /// returns the whole reply and changes nothing. Use it once per tap.
+    ///
+    /// # Errors
+    /// Refuses a step whose check needs the network or a credential, and a
+    /// host without setup steps. It never falls back to an ordinary read.
+    pub async fn recheck_setup_step(
+        &self,
+        selection: &PersonalUiaSelection,
+        step: AssistantSetupStepId,
+    ) -> crate::Result<AssistantSetupReply> {
+        if !step.rechecks_locally() {
+            return Err(SdkError::invalid("step", "not a local setup check"));
+        }
+        self.read_setup(selection, true, true, Some(step)).await
     }
 
     async fn read_setup(
         &self,
         selection: &PersonalUiaSelection,
         include_proposal: bool,
+        include_steps: bool,
+        recheck: Option<AssistantSetupStepId>,
     ) -> crate::Result<AssistantSetupReply> {
         let view = selection
             .presentation()
@@ -52,6 +86,8 @@ impl AssistantPresentationClient {
             definition: view.definition.clone(),
             config_revision: view.config_revision,
             include_proposal,
+            include_steps,
+            recheck,
         };
         let cancellation = ConnectCancellation::new();
         let _stop = cancellation.clone().drop_guard();

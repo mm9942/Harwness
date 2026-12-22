@@ -5288,6 +5288,11 @@ impl HostConnection {
         if self.host.share().is_none() {
             return Ok(false);
         }
+        // A hidden chat takes the path of an unknown one; `adopt_inner`
+        // refuses both with the same answer and adopts nothing.
+        if self.check_session_memory(id).is_err() {
+            return Ok(true);
+        }
         if let Some(slot) = self.host.loaded_slot(id) {
             return Ok(slot.lock()?.ephemeral);
         }
@@ -7520,6 +7525,19 @@ impl SessionPort for HostConnection {
         selection: harw_protocol::owner_placement::FencedDirectOwnerStatus,
     ) -> PortFuture<'_, harw_protocol::session_wire::OwnerObservationStatus> {
         Box::pin(async move {
+            // The one refusal of this seam, also for a hidden chat. It spends
+            // no reservation.
+            let selection = selection
+                .into_selection()
+                .filter(|(expected, ..)| self.check_session_memory(&expected.session_id).is_ok())
+                .and_then(|(expected, pair, reservation)| {
+                    harw_protocol::owner_placement::FencedDirectOwnerStatus::new(
+                        expected,
+                        pair,
+                        reservation,
+                    )
+                })
+                .ok_or_else(|| HostError::Denied("owner observation unavailable".into()))?;
             self.fenced_direct_owner_status_for(selection)
                 .await
                 .map_err(PortError::from)
@@ -8060,7 +8078,12 @@ impl SessionPort for HostConnection {
         &self,
         request: harw_protocol::plan_status::PlanStatusRequest,
     ) -> PortFuture<'_, harw_protocol::plan_status::PlanStatusReply> {
-        Box::pin(async move { self.read_plan_status(&request) })
+        Box::pin(async move {
+            // An attachment may outlive the active state of its project.
+            self.check_session_memory(&request.session_id)
+                .map_err(|_| PortError::Revoked)?;
+            self.read_plan_status(&request)
+        })
     }
 
     fn while_plan_status_current(
@@ -8069,6 +8092,8 @@ impl SessionPort for HostConnection {
         reply: &harw_protocol::plan_status::PlanStatusReply,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
+        self.check_session_memory(&request.session_id)
+            .map_err(|_| PortError::Revoked)?;
         self.publish_plan_status(request, reply, transmit)
     }
 

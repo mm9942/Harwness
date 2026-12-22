@@ -550,7 +550,7 @@ pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPT
 use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
 use persistence::*;
-pub use personal::PersonalTurnPurpose;
+pub use personal::{PersonalTurnContext, PersonalTurnPurpose};
 pub use round_context::compact_session_now;
 use round_context::*;
 

@@ -1399,6 +1399,7 @@ mod tests {
             hypotheses: Vec::new(),
             candidates: Vec::new(),
             assessments: Vec::new(),
+            reviews: Vec::new(),
             receipts: Vec::new(),
             omitted_receipts: 0,
             recovery: None,

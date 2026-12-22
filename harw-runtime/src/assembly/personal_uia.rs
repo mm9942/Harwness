@@ -7,7 +7,7 @@ use harw_context::SectionName;
 use harw_core::cancel::{CancelReason, CancelToken};
 use harw_core::compaction::{estimate_history_bytes, is_pinned_summary};
 use harw_core::state_store::{StateStoreError, StateStoreResult};
-use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
+use harw_core::turn_loop::{PersonalTurnContext, PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
 use harw_core::{
     AgentSession, AutoCompactPolicy, CompactDecision, ConversationHistory, CoreError, CoreResult,
     ModelError, ModelFuture, ModelProvider, ModelRequest, ModelStreamEvent, SessionActivation,
@@ -189,6 +189,8 @@ pub struct PersonalUiaComposer {
     next_reply: Option<OpenReply>,
     /// Consumed like the name, so no tool reaches a later turn.
     next_tools: Option<Arc<dyn PersonalToolAuthority>>,
+    /// Consumed like the name, so no limit or purpose reaches a later turn.
+    next_context: Option<PersonalTurnContext>,
     view: PersonalView,
     meter: std::sync::Mutex<PersonalTurnMeter>,
     /// The most tokens which one reply and its summaries can use together.
@@ -424,6 +426,7 @@ impl RuntimeAssembly {
             next_name: None,
             next_reply: None,
             next_tools: None,
+            next_context: None,
             view: PersonalView {
                 policy,
                 history_bytes,
@@ -528,6 +531,12 @@ impl PersonalUiaComposer {
     /// call replaces the previous value, also with `None`.
     pub fn name_next_turn(&mut self, name: Option<&str>) {
         self.next_name = name.map(str::to_owned);
+    }
+
+    /// Guidance for the next composed turn. Every call replaces the previous
+    /// value, also with `None`.
+    pub fn guide_next_turn(&mut self, context: Option<PersonalTurnContext>) {
+        self.next_context = context;
     }
 
     /// Show the reply text of the next composed turn while it is written.
@@ -784,7 +793,12 @@ impl PersonalUiaComposer {
     ) -> CoreResult<TurnOutcome> {
         let name = self.next_name.take();
         let live = self.next_reply.take();
-        let tools = self.next_tools.take();
+        let context = self.next_context.take();
+        // A restricted turn never gets tools, whoever offered them.
+        let tools = self
+            .next_tools
+            .take()
+            .filter(|_| context.as_ref().is_none_or(|context| context.restriction().is_none()));
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"
@@ -796,6 +810,9 @@ impl PersonalUiaComposer {
             .with_personal_message(&self.session, purpose, message.id.clone())?;
         if let Some(name) = &name {
             control = control.with_personal_name(name)?;
+        }
+        if let Some(context) = context {
+            control = control.with_personal_context(context)?;
         }
         let message_digest = ContentDigest::of(message.text.as_bytes());
         let check = PersonalTurnCheck {

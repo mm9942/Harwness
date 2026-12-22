@@ -170,6 +170,7 @@ internal fun AssistantLandingScreen(
     onChoosePhone: (() -> Unit)?,
     onStartHome: () -> Unit,
     onBack: () -> Unit,
+    accessEnded: Long? = null,
 ) {
     Column(Modifier.fillMaxSize()) {
         HarwHeader(stringResource(R.string.personal_uia_title), onBack) {}
@@ -178,7 +179,12 @@ internal fun AssistantLandingScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                stringResource(status.text),
+                // A role that only ended was not withdrawn.
+                if (status == AssistantLandingStatus.Withdrawn && accessEnded != null) {
+                    stringResource(R.string.device_access_ended, accessTime(accessEnded))
+                } else {
+                    stringResource(status.text)
+                },
                 Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium,
             )

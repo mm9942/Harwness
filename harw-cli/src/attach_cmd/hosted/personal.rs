@@ -1170,6 +1170,7 @@ impl Chat {
             Command::EditNote(_)
             | Command::PickFact(_)
             | Command::SubmitWithFacts { .. }
+            | Command::SubmitChosen { .. }
             | Command::Servers
             | Command::Server { .. } => {
                 return Err(CHANGED.into());

@@ -14,6 +14,127 @@ export const effects = {
   personal_context_on_next_start: "Persönlichen Kontext beim nächsten Start laden",
 };
 
+export const setupPlans = {
+  not_started: "Es wurde noch kein Einrichtungsplan begonnen.",
+  active: "In Arbeit",
+  complete: "Abgeschlossen",
+  cancelled: "Abgebrochen",
+  stale: "Für ein anderes Profil oder einen anderen Datenordner erstellt",
+  unknown: "Der Einrichtungsplan konnte nicht gelesen werden.",
+};
+
+export const setupTopologies = {
+  this_computer: "Dieser Rechner",
+  this_computer_with_gateway: "Dieser Rechner mit Gateway",
+  personal_assistant: "Persönlicher Assistent",
+  personal_assistant_with_devices: "Persönlicher Assistent mit Geräten",
+};
+
+export const stepTitles = {
+  protect_home: "Datenordner schützen",
+  bootstrap: "Grundeinrichtung anlegen",
+  select_model: "Modell wählen",
+  select_uia: "Assistenten wählen",
+  check_provider: "Modellanbieter testen",
+  check_gateway: "Gateway testen",
+  check_device: "Gerät testen",
+  handoff: "Einrichtungsstand teilen",
+  gateway_service: "Gateway als Dienst betreiben",
+  onion_identity: "Private Adresse anlegen",
+  enroll_device: "Gerät registrieren",
+  device_membership: "Mitgliedschaft des Geräts bestätigen",
+  provision_assistant: "Persönlichen Assistenten einrichten",
+  memory_space: "Gedächtnisbereich einrichten",
+  trust_project: "Projekt vertrauen",
+  tools_mcp: "Werkzeugserver prüfen",
+  web_access: "Browserzugang prüfen",
+};
+
+// Why the step exists and what its reviewed plan changes.
+export const stepDetails = {
+  protect_home: "Nur dein Konto darf die Daten von harw lesen. Schränkt die Rechte des Ordners ein.",
+  bootstrap: "harw braucht sein Profil und seine Konfiguration. Legt die fehlenden Dateien an.",
+  select_model: "Für Antworten ist ein Modell nötig. Ändert das Standardmodell des Profils ab dem nächsten Start.",
+  select_uia: "Legt fest, welcher Assistent startet. Ändert den Standardassistenten des Profils ab dem nächsten Start.",
+  check_provider: "Bestätigt, dass der Anbieter das Modell anbietet. Nutzt die Zugangsdaten und ändert nichts.",
+  check_gateway: "Bestätigt, dass das Gateway auf dem Rechner antwortet. Ändert nichts.",
+  check_device: "Bestätigt, dass ein registriertes Gerät berechtigt ist. Ändert nichts.",
+  handoff: "Lässt registrierte Geräte diesen Stand lesen. Speichert eine Notiz im Notizbuch des Assistenten.",
+  gateway_service: "Hält den Assistenten erreichbar. Installiert und startet einen Dienst nur für dein Konto.",
+  onion_identity: "Geräte brauchen sie zum Verbinden. Legt die Identität des Gateways einmalig an und veröffentlicht nichts.",
+  enroll_device: "Nur registrierte Geräte dürfen sich verbinden. Lässt ein wartendes Gerät mit den geringsten Rechten zu.",
+  device_membership: "Das Gateway muss das Gerät als deines kennen. Stellt die Mitgliedschaft aus, aber keinen Zugriff auf einen Assistenten.",
+  provision_assistant: "Gibt dir einen dauerhaften Assistenten. Legt seine Instanz an, aber keinen Zugriff für ein Gerät.",
+  memory_space: "Der Assistent kann damit Wissen behalten. Legt einen privaten Bereich an und wählt ihn für ein Gerät aus.",
+  trust_project: "Projekteinstellungen werden nur aus vertrauten Ordnern geladen. Vertraut genau dem geprüften Inhalt eines Ordners.",
+  tools_mcp: "Zeigt, ob eingetragene Werkzeugserver nutzbar sind. Kann einen Server aktivieren, startet aber keinen.",
+  web_access: "Bestätigt, dass die Verwaltungsseite eingerichtet ist und auf dem Rechner antwortet. Ändert nichts.",
+};
+
+export const stepStates = {
+  draft: "Noch nicht offen",
+  preflight: "Noch nicht geprüft",
+  awaiting_input: "Braucht eine Auswahl",
+  awaiting_approval: "Braucht eine Freigabe",
+  ready: "Kann geplant werden",
+  running: "Läuft",
+  verifying: "Ergebnis noch nicht bestätigt",
+  verified: "Bestätigt",
+  blocked: "Blockiert",
+  failed: "Fehlgeschlagen",
+  uncertain: "Ergebnis unbekannt",
+  skipped: "Übersprungen",
+  unsupported: "Dort nicht verfügbar",
+};
+
+export const stepReasons = {
+  dependency_open: "Ein anderer Schritt kommt zuerst.",
+  dependency_skipped: "Ein benötigter Schritt wurde übersprungen.",
+  dependency_unsupported: "Ein benötigter Schritt ist auf dem Rechner nicht verfügbar.",
+  platform_unsupported: "Der Rechner kann diesen Schritt nicht ausführen.",
+  input_required: "Der Operator muss das Ziel auswählen.",
+  local_check_pending: "Die lokale Prüfung fehlt noch.",
+  local_check_failed: "Die lokale Prüfung ist fehlgeschlagen.",
+  already_satisfied: "Das war bereits eingerichtet.",
+  receipt_only: "Nur der gespeicherte Beleg bestätigt das. Der aktuelle Zustand ist nicht vergleichbar.",
+  drift: "Seit der letzten Prüfung geändert.",
+  probe_negative: "Der letzte Test ist fehlgeschlagen.",
+  effect_observed: "Die Änderung ist sichtbar, ihr Ergebnis aber noch nicht bestätigt.",
+  outcome_unknown: "Das Ergebnis ist unbekannt. Prüfe es auf dem Rechner, bevor du es erneut versuchst.",
+  receipt_unavailable: "Der Beleg ist nicht lesbar. Prüfe es auf dem Rechner, bevor du es erneut versuchst.",
+};
+
+export const stepActions = {
+  nothing: "Nichts zu tun.",
+  wait: "Noch nichts zu tun.",
+  operator: "Plane und bestätige diesen Schritt auf dem Rechner.",
+  reconcile: "Kläre das offene Ergebnis auf dem Rechner. Starte den Schritt nicht erneut.",
+  repair: "Behebe die Ursache auf dem Rechner und prüfe dann erneut.",
+};
+
+export const stepTargets = {
+  this_computer: "Rechner",
+  gateway: "Gateway",
+  device: "Gerät",
+  assistant: "Assistent",
+  memory: "Gedächtnis",
+  project: "Projekt",
+  web: "Browserzugang",
+};
+
+type StepId = keyof typeof stepTitles;
+export type SetupStep = {
+  id: StepId; required: boolean; state: keyof typeof stepStates; reason: keyof typeof stepReasons | null;
+  observed_at: string | null; target: keyof typeof stepTargets; action: keyof typeof stepActions;
+  // Text for the operator of that computer. The browser cannot run it.
+  command: string | null; recheckable: boolean;
+};
+// The counts are null when nothing is planned or known, never zero.
+export type SetupSteps = {
+  observed_at: string; state: keyof typeof setupPlans; topology: keyof typeof setupTopologies | null;
+  done: number | null; total: number | null; steps: SetupStep[];
+};
+
 type Health = Record<keyof typeof checks, boolean> & { observed_at: string };
 // A comparison for the local operator. The browser can neither approve nor apply it.
 export type Proposal = Record<keyof typeof effects, boolean> & {
@@ -21,7 +142,10 @@ export type Proposal = Record<keyof typeof effects, boolean> & {
 };
 export type Setup = { status: "unavailable" } | {
   status: "ready";
-  handoff: { handed_off_at: string; health: Health | null; proposal?: Proposal | null } | null;
+  // Without `steps` the host is older or does not share its plan here.
+  handoff: {
+    handed_off_at: string; health: Health | null; proposal?: Proposal | null; steps?: SetupSteps;
+  } | null;
 };
 
 export const advice = {
@@ -170,6 +294,29 @@ function validProposal(value: Proposal, start: number) {
     && (Object.keys(effects) as (keyof typeof effects)[]).every(key => typeof value[key] === "boolean");
 }
 
+function validStep(value: SetupStep, observed: number) {
+  return known(stepTitles, value.id) && typeof value.required === "boolean"
+    && known(stepStates, value.state) && (value.reason === null || known(stepReasons, value.reason))
+    && (value.observed_at === null || timestamp(value.observed_at) <= observed)
+    && known(stepTargets, value.target) && known(stepActions, value.action)
+    && (value.command === null || (label(value.command) && value.command.length <= 256))
+    && typeof value.recheckable === "boolean";
+}
+
+function validSteps(value: SetupSteps) {
+  const observed = timestamp(value.observed_at);
+  if (!known(setupPlans, value.state) || !Array.isArray(value.steps)) return false;
+  if (value.state === "unknown" || value.state === "not_started") {
+    return value.steps.length === 0 && value.topology === null && value.done === null && value.total === null;
+  }
+  const required = value.steps.filter(step => step.required);
+  return value.steps.length > 0 && value.steps.length <= 24 && known(setupTopologies, value.topology)
+    && value.steps.every(step => validStep(step, observed))
+    && new Set(value.steps.map(step => step.id)).size === value.steps.length
+    && value.total === required.length
+    && value.done === required.filter(step => step.state === "verified" && step.reason !== "drift").length;
+}
+
 export function readSetup(data: unknown): Setup {
   const view = data as Setup;
   if (view.status === "unavailable") return { status: "unavailable" };
@@ -182,6 +329,8 @@ export function readSetup(data: unknown): Setup {
     // An older gateway omits the field.
     const proposal = view.handoff.proposal;
     if (proposal != null && !validProposal(proposal, start)) throw Error();
+    const steps = view.handoff.steps;
+    if (steps !== undefined && !validSteps(steps)) throw Error();
   }
   return view;
 }

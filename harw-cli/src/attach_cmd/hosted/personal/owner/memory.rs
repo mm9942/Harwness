@@ -10,20 +10,28 @@ use harw_protocol::uia::{
     AssistantSharedMemoryResult as SharedView, AssistantSharedMemoryRight as SharedRight,
     AssistantSharedMemoryState as SharedState,
 };
-use harw_tui::hosted::personal::{FactPick, View};
+use harw_tui::hosted::personal::{FactPick, View, slots::memory_profile};
 use harwness_sdk::{
-    AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
+    AssistantMemoryNarrowing as Narrowing, AssistantMemoryProfileAction as ProfileAction,
+    AssistantMemoryProfileView as ProfileView, AssistantMemoryReply as Reply, AssistantMemoryRequest, AssistantMemoryResult as Outcome,
     AssistantMemoryRow, AssistantRecallSelection, MAX_ASSISTANT_RECALL_FACTS,
 };
+use std::time::Duration;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 /// More rows of new grants than this belong into the command line.
 const MAX_GRANT_OFFERS: usize = 48;
+/// The presence line never delays a command for longer.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const INSPECT: Fact = Fact::Profile {
+    action: ProfileAction::Inspect,
+};
 
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
-        // Every shared change also names an exact revision or preview proof.
+        // Every change of these two also names an exact revision or preview
+        // proof.
         Fact::Overview | Fact::Search { .. } | Fact::Shared { .. } | Fact::Profile { .. } => {
             Scope::Memory
         }
@@ -49,6 +57,16 @@ fn target_scope(action: &Fact) -> Scope<'_> {
             expected,
             right,
         } => Scope::MemoryRight(space, fact, *expected, *right),
+    }
+}
+
+/// The choice of a profile change. None inside follows the device.
+fn profile_change(action: &Fact) -> Option<Option<&Narrowing>> {
+    match action {
+        Fact::Profile {
+            action: ProfileAction::Select { narrowed, .. },
+        } => Some(narrowed.as_ref()),
+        _ => None,
     }
 }
 
@@ -93,6 +111,9 @@ impl Chat {
         arguments: Memory,
     ) -> Result<Report, String> {
         let (action, token, confirm) = arguments.command()?;
+        if token.is_none() && action == INSPECT {
+            return self.open_memory_profile().await;
+        }
         self.memory_call(action, token.as_deref(), Approval::Cli(confirm.as_deref()))
             .await
     }
@@ -105,6 +126,76 @@ impl Chat {
         self.memory_call(action, token, Approval::Displayed).await
     }
 
+    /// Reads the overview first, because it works on every host and shows
+    /// whether this one knows the profile. A refusal would not tell.
+    pub(in super::super) async fn open_memory_profile(&mut self) -> Result<Report, String> {
+        let mut overview = self.memory(Fact::Overview, None).await?;
+        let data = &overview.json["data"];
+        if data["profile_review"].is_null() {
+            let older = memory_profile::older(self.language);
+            overview.view.rows.insert(0, older.to_owned());
+            overview.json["data"]["profile_supported"] = json!(false);
+            return Ok(overview);
+        }
+        let sharing = data["sharing_revision"].as_u64().and_then(NonZeroU64::new);
+        // The token of the overview needs newer permissions than this visit
+        // has. Its release is bound directly instead.
+        let mut access = self.review_authority(None, Scope::Memory)?;
+        access.sharing = Some(sharing.ok_or(CHANGED)?);
+        self.memory_visit(INSPECT, access, None, Approval::Displayed)
+            .await
+    }
+
+    /// Learns the text of the presence line, once for each selection. Without
+    /// an answer the line stays as it is.
+    pub(in super::super) async fn probe_memory_profile(&mut self) {
+        if !self.enrolled_owner_candidate() || !self.memory_profile.first_try() {
+            return;
+        }
+        if let Some((text, until)) = self.memory_profile_line().await {
+            self.memory_profile.show(text, until);
+        }
+    }
+
+    /// Unlike a displayed review it does not shorten the selection.
+    async fn memory_profile_line(&self) -> Option<(String, Instant)> {
+        let selected = self.require(Capability::ReadConversation).ok()?;
+        let request = AssistantMemoryRequest {
+            instance: selected.instance.clone(),
+            definition: selected.definition.clone(),
+            config_revision: selected.config_revision,
+            grant_revision: self.permissions.as_ref()?.grant_revision,
+            sharing_revision: None,
+            action: INSPECT,
+        };
+        let start = Instant::now();
+        let deadline = self.valid_until?.min(start + PROBE_TIMEOUT);
+        let call = async {
+            self.verify().await.ok()?;
+            let call = self.client.memory_if_current(
+                &self.selection,
+                request.grant_revision,
+                None,
+                INSPECT,
+                || self.store.check().is_ok() && Instant::now() < deadline,
+            );
+            let (reply, _) = call.await.ok()?;
+            self.verify().await.ok()?;
+            Some(reply)
+        };
+        let reply = tokio::time::timeout_at(deadline.into(), call).await.ok()??;
+        reply.validate_for(&request).ok()?;
+        self.require_grant(reply.grant_revision).ok()?;
+        let until = projection_deadline(start, reply.checked_at, reply.expires_at).ok()?;
+        match &reply.result {
+            Outcome::Profile { profile } => Some((
+                memory_profile::header(self.language, profile, reply.partial),
+                until,
+            )),
+            _ => None,
+        }
+    }
+
     async fn memory_call(
         &mut self,
         action: Fact,
@@ -112,6 +203,16 @@ impl Chat {
         approval: Approval<'_>,
     ) -> Result<Report, String> {
         let access = self.review_authority(token, target_scope(&action))?;
+        self.memory_visit(action, access, token, approval).await
+    }
+
+    async fn memory_visit(
+        &mut self,
+        action: Fact,
+        access: Authority,
+        token: Option<&str>,
+        approval: Approval<'_>,
+    ) -> Result<Report, String> {
         let selected = self.selected()?;
         let request = AssistantMemoryRequest {
             instance: selected.instance.clone(),
@@ -150,6 +251,10 @@ impl Chat {
                             report.json["data"]["until_revoked"] = json!(expires_at.is_none());
                         }
                     }
+                    if let Some(narrowed) = profile_change(&request.action) {
+                        let effect = memory_profile::effect(self.language, narrowed);
+                        report.view.rows.extend(effect);
+                    }
                     report.cli_notes.push(format!(
                         "Nach Prüfung mit --confirm {checksum} und denselben Daten bestätigen."
                     ));
@@ -160,7 +265,21 @@ impl Chat {
                 Some(_) => {}
             }
         }
-        let failure = self.review_failure(writes);
+        let lost = self.review_failure(writes);
+        let failure = if profile_change(&request.action).is_some() {
+            self.label(
+                "uia_memory_profile.uncertain",
+                "The change is not confirmed. Load the profile before you change anything.",
+            )
+        } else {
+            lost
+        };
+        // Before sending, so that a lost answer leaves no outdated line.
+        if matches!(&request.action, Fact::Select { .. })
+            || profile_change(&request.action).is_some()
+        {
+            self.memory_profile.forget();
+        }
         let call = self.client.memory_if_current(
             &self.selection,
             access.grant,
@@ -170,7 +289,8 @@ impl Chat {
         );
         let ((reply, shared_spaces), start) = self
             .review_reply(&access, request.action.writes(), call)
-            .await?;
+            .await
+            .map_err(|error| if error == lost { failure.into() } else { error })?;
         reply.validate_for(&request).map_err(|_| failure)?;
         // A picked fact may wait for its message as long as the host allows.
         let until =
@@ -188,9 +308,13 @@ impl Chat {
         {
             return self.shared_report(&reply, &access.context, review);
         }
+        if let Outcome::Profile { profile } = &reply.result {
+            let text = memory_profile::header(self.language, profile, reply.partial);
+            self.memory_profile.show(text, until);
+        }
         let mut report =
             self.memory_report(&request.action, &reply, &access.context, review, until)?;
-        // An older host never sees or offers the shared view.
+        // An older host never sees or offers the profile or the shared view.
         if shared_spaces && matches!(&request.action, Fact::Overview) {
             let token = review.token(&access.context, Scope::Memory)?;
             report.json["data"]["shared_review"] = json!(token);
@@ -201,6 +325,19 @@ impl Chat {
                 &mut report,
                 self.label("personal.shared_memories", "Shared by assistants"),
                 shared(Shared::Spaces, &token),
+                None,
+            );
+            report.json["data"]["profile_review"] = json!(token);
+            report
+                .cli_notes
+                .push(format!("profile show --review {token}"));
+            offer(
+                &mut report,
+                memory_profile::title(self.language),
+                Command::Memory {
+                    action: INSPECT,
+                    review: Some(token),
+                },
                 None,
             );
         }

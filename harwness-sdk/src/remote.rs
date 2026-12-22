@@ -73,12 +73,20 @@ use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRe
 mod attachments;
 mod control;
 mod plan_status;
+mod project_memory;
 mod renewal;
 mod views;
 pub use attachments::{OutgoingAttachment, RemoteAttachment};
 pub use plan_status::{ObservedGoalV1, ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1};
+pub use project_memory::{
+    IsolatedMemoryV1, NewProjectV1, PendingProjectCreationV1, PendingProjectMemoryChangeV1,
+    ProjectCreateRefusalV1, ProjectCreationV1, ProjectFolderDecisionV1, ProjectMemoryChangeV1,
+    ProjectMemorySettingsV1, ProjectMemorySourceV1, ProjectMemoryUpdateV1, ProjectMemoryV1,
+    ProjectNameV1, ProjectSourcePinV1,
+};
 pub use views::{
-    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, SessionRowV1, WorkspaceV1,
+    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, ProjectMemoryStateV1,
+    SessionRowV1, WorkspaceV1,
 };
 
 /// Eine Sitzung des Hosts, wie `sessions` sie auflistet.
@@ -118,6 +126,7 @@ pub struct RemoteBuilder {
     plan_status: bool,
     session_views: bool,
     session_management: bool,
+    project_memory: bool,
     attachments: bool,
     target: Option<RemoteTarget>,
     transport: Option<crate::TransportProfile>,
@@ -362,6 +371,11 @@ impl RemoteBuilder {
                 .features
                 .push(features::EXISTING_PROJECT_ASSIGNMENT_V1.to_owned());
         }
+        if self.project_memory {
+            options
+                .features
+                .push(harw_protocol::session_wire::features::PROJECT_MEMORY_V1.to_owned());
+        }
         if self.attachments {
             for feature in harw_session_client::attachment_features() {
                 if !options.features.iter().any(|name| name == feature) {
@@ -395,6 +409,10 @@ impl RemoteBuilder {
             self.session_management,
             port.connection().hello_ack(),
         );
+        let project_memory = project_memory::ProjectMemoryGrant::negotiated(
+            self.project_memory,
+            port.connection().hello_ack(),
+        );
         let attachment_rights = attachments::AttachmentRights::negotiated(
             self.attachments,
             port.connection().hello_ack(),
@@ -405,6 +423,7 @@ impl RemoteBuilder {
         Ok(RemoteHarwness {
             views,
             manage,
+            project_memory,
             attachment_rights,
             link,
             origin,
@@ -421,6 +440,7 @@ impl RemoteBuilder {
 pub struct RemoteHarwness {
     views: views::ViewGrants,
     manage: control::ManageGrants,
+    project_memory: project_memory::ProjectMemoryGrant,
     attachment_rights: attachments::AttachmentRights,
     link: renewal::Link,
     origin: RemoteSource,
@@ -446,6 +466,7 @@ impl RemoteHarwness {
             plan_status: false,
             session_views: false,
             session_management: false,
+            project_memory: false,
             attachments: false,
             target: None,
             transport: None,
@@ -2193,6 +2214,7 @@ mod tests {
         let client = RemoteHarwness {
             views: views::ViewGrants::negotiated(false, &hello),
             manage: control::ManageGrants::negotiated(false, &hello),
+            project_memory: project_memory::ProjectMemoryGrant::default(),
             attachment_rights: attachments::AttachmentRights::default(),
             link: renewal::fixed(port),
             origin: RemoteSource::local(),

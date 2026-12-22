@@ -53,6 +53,40 @@ fn action_surface_never_accepts_capture_approval_or_arbitrary_processing() {
 }
 
 #[test]
+fn the_requester_role_needs_fixed_sources_and_separate_approvals() {
+    let parse = |line: &str| {
+        Parse::try_parse_from(["diagnose", "requester"].into_iter().chain(line.split(' '))).is_ok()
+    };
+    for line in [
+        "allow --source studio=0123 --status",
+        "allow --source studio=0123 --source studio=4567 --progress --max-queries 100",
+        "allow --source studio=0123 --session one --inspect-session --expires-at 2030-01-01T10:00:00Z",
+        "approve-capture --seconds 30 --purpose stalled",
+        "withdraw --confirm 0123",
+        "show",
+    ] {
+        assert!(parse(line), "{line}");
+    }
+    for line in [
+        "allow --status",
+        "allow --source studio --status",
+        "allow --source studio= --status",
+        "allow --source studio=0123 --session one --status",
+        "allow --source studio=0123 --inspect-session",
+        "allow --source studio=0123 --status --max-queries 0",
+        "allow --source studio=0123 --status --max-queries 101",
+        "allow --source studio=0123 --status --capture",
+        "allow --source studio=0123 --status --expires-at tomorrow",
+        "approve-capture --seconds 31 --purpose stalled",
+        "approve-capture --seconds 4 --purpose stalled",
+        "approve-capture --seconds 30",
+        "approve-capture --seconds 30 --purpose anything",
+    ] {
+        assert!(!parse(line), "{line}");
+    }
+}
+
+#[test]
 fn observed_silence_is_never_an_outage_or_automatic_recovery() -> TestResult {
     for age in [None, Some(0), Some(59_999), Some(300_000), Some(u64::MAX)] {
         let summary = Summary::read(DiagnosticResult::Status {

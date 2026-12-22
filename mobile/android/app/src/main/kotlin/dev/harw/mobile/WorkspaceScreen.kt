@@ -362,6 +362,13 @@ private fun offlineMessage(state: WorkspaceState, hasSessions: Boolean): String 
     }
     val detail = state.detail?.takeUnless { it.isBlank() }
     val tail = if (hasSessions) R.string.workspace_sessions_cached else R.string.workspace_connect_to_load
+    val context = LocalContext.current
+    val ended = remember(state.phase, state.stopping, state.deviceNodeId) {
+        if (state.stopping) null else knownAccessEnd(context, state)
+    }
+    if (ended != null) {
+        return listOf(stringResource(R.string.device_access_ended, accessTime(ended)), stringResource(tail)).joinToString(" ")
+    }
     return listOfNotNull(stringResource(base), detail, stringResource(tail)).joinToString(" ")
 }
 

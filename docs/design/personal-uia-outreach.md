@@ -37,7 +37,8 @@ Alle folgenden Aktionen stehen nach `harw uia outreach --device "$DEVICE" --inst
 | --- | --- |
 | `mode` | Kontaktart, eigene Recherche, Abstand, Wochenlimit und dauerhafte Ruhezeiten anzeigen |
 | `mode off`, `mode follow-ups` oder `mode personal` | Kein Kontakt ohne Anfrage, nur einzeln freigegebene Anlässe oder zusätzlich Anlässe, die die UIA unter den erlaubten Themen selbst wählt |
-| `mode --research on` oder `off` | Erlauben oder verbieten, Ergebnisse eigener Recherche ohne Anfrage zu teilen. Bisher erzeugt die UIA aus dieser Erlaubnis noch keinen Kontakt |
+| `mode --research on` oder `off` | Erlauben oder verbieten, Ergebnisse eigener Recherche ohne Anfrage zu teilen. Passt eine geänderte Quelle zu einem erlaubten Thema, meldet die UIA sie im Chat mit Quelle, Adresse und Abrufzeit. Ohne diese Erlaubnis bleibt das Ergebnis in der Inbox |
+| `mode --allow-kind suggestion,connection` oder `--stop-kind suggestion` | Einzelne Anlässe erlauben oder abschalten: `topic-question`, `follow-up`, `connection`, `suggestion` und `reflection-summary`. Am Anfang ist nur `topic-question` erlaubt |
 | `mode --interval-hours 48 --weekly-limit 2` | Mindestabstand von 24 bis 720 Stunden und Wochenlimit von 1 bis 7 festlegen |
 | `mode --time-zone Europe/Berlin --quiet-from 22:00 --quiet-until 08:00` | Dauerhafte Ruhezeiten festlegen. Alle drei Angaben gehören zusammen |
 | `allow --space ideas --fact sketch --low-risk --allow-canonical-readership` | Ein Thema für `mode personal` erlauben. Der Befehl startet keinen Kontakt und braucht dieselben Quellfreigaben wie `enable` |

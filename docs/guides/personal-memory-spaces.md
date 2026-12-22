@@ -8,7 +8,7 @@ and cleanup remain available while the local instance is paused.
 
 | `--memory-mode` | Residence | Model use |
 | --- | --- | --- |
-| `hosted` (default) | Current instance directory | Explicit hosted recall, independently granted to this processor and canonical conversation |
+| `hosted` (default) | Current instance directory | Hosted recall, explicit or switched on for the pinned conversation, independently granted to this processor and canonical conversation |
 | `local` | Device-specific encrypted state outside the transferable profile | Direct API call with one-use consent or in-process GGUF |
 | `private` | Separate device-specific encrypted state outside the transferable profile | In-process GGUF only |
 
@@ -350,6 +350,10 @@ harw uia memory spaces profile pin --preset PRESET --expected-revision N \
 
 - `default` exists for local and private memory only and counts for new conversations.
 - `--reads` lists the spaces that stay selected. `--no-memory` selects none and stands alone.
+- `--automatic-recall` exists for hosted memory only and is off by default. The assistant then also
+  uses matching entries that you did not name, at most 8 per message. Each entry needs the same read
+  and model grants as an explicit recall. A new pin without the switch turns it off. A message with
+  `/recall` or `/recall-spaces` uses only the entries it names.
 - Spaces shared between assistants are not affected.
 - The first local question pins its thread. Existing threads keep the built-in preset.
 - A store holds at most 128 pins, and a pin you chose cannot be removed. When only chosen or used

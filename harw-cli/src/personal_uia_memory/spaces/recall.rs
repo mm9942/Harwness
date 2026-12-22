@@ -683,7 +683,7 @@ mod tests {
         for (revision, (space, body, approved)) in (0_u64..).zip(rows) {
             f.select(&names, space, revision)?;
             f.allow(&format!("write-{space}"), Right::Write, space)?;
-            f.change(&format!("seed-{space}"), write(space, 0, None), Some(body))?;
+            f.change(&format!("seed-{space}"), write(space, 0, None), Some(*body))?;
             f.allow(&format!("read-{space}"), Right::Read, space)?;
             if *approved {
                 f.allow(&format!("model-{space}"), Right::Inference, space)?;
@@ -808,7 +808,7 @@ mod tests {
         let long = format!("Tomatoes {}\n", "and basil ".repeat(60));
         let f = seeded(&[
             ("garden", "Tomatoes want water twice a week.\n", true),
-            ("recipes", &long, true),
+            ("recipes", long.as_str(), true),
         ])?;
         pin(&f, 0, &[], true)?;
         // The latest record comes first if both match equally.
@@ -826,8 +826,7 @@ mod tests {
         pin(&f, 0, &[], true)?;
         let context = f.context(false);
         let choice = context.home.join(".personal-conversation-memory.json");
-        let excluded =
-            |session: &str| json!({"version": 1, "excluded": [session]}).to_string();
+        let excluded = |session: &str| json!({"version": 1, "excluded": [session]}).to_string();
         for (bytes, allowed) in [
             (excluded("another-session"), true),
             (excluded(context.catalog.canonical_session.as_str()), false),

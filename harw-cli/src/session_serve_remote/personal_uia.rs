@@ -760,12 +760,13 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
             let defaults = submission.turn_defaults().await?;
             let purpose =
                 live::selected_purpose(&request.text, &[], defaults.purpose).unwrap_or(purpose);
+            let context = live::turn_context(&request.text, purpose, &[], defaults, None);
             let message = submission::Message {
                 request_id: request.request_id,
                 text: request.text,
                 config_revision: request.config_revision,
                 purpose,
-                learn: defaults.restriction.is_none(),
+                context,
             };
             let end = submission
                 .compose(

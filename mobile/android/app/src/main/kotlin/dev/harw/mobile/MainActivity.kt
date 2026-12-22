@@ -1593,6 +1593,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     status = assistantLandingStatus(
                         startVisit, cloudState, readAutoConnect(this) && !readManualDisconnect(this),
                     ),
+                    accessEnded = remember(cloudState.phase, cloudState.deviceNodeId) {
+                        knownAccessEnd(this, cloudState)
+                    },
                     onSessions = { openSettings(null) },
                     // Leads to the Local tab with its private chats. It opens no room by itself.
                     onPrivateChats = if (BuildConfig.LOCAL_UIA) ({

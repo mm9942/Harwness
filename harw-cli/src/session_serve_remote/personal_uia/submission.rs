@@ -6,7 +6,8 @@ use std::{
 };
 
 use harw_core::{
-    CoreError, CoreResult, ModelError, TurnOutcome, cancel::CancelToken,
+    CoreError, CoreResult, ModelError, TurnOutcome,
+    cancel::CancelToken,
     turn_loop::{PersonalTurnContext, PersonalTurnPurpose},
 };
 use harw_local_host::{

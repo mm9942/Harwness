@@ -1,6 +1,7 @@
 //! Explicit owner review of instance-local descriptive Persona changes.
 
 pub(crate) mod calendar;
+pub(crate) mod evaluation;
 pub(crate) mod learning;
 pub(crate) mod remote_editor;
 mod store;

@@ -194,6 +194,10 @@ pub(super) struct State {
     /// contiguous prefix of revisions up to and including this one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub retired: u64,
+    /// Set only by a restore: revision of the state it replaced. The store
+    /// clears it on reading, so the next change is an ordinary successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u64>,
     #[serde(default)]
     pub remote: remote::Federation,
     #[serde(default)]
@@ -204,6 +208,13 @@ pub(super) struct State {
     /// Profile of one conversation of one device, by conversation digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, profile::Pin>,
+}
+
+/// What ended together with the rights of a state.
+#[derive(Default)]
+pub(super) struct Withdrawn {
+    pub derived: usize,
+    pub turns: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -434,6 +445,7 @@ impl State {
             instance_grants: BTreeMap::new(),
             receipts: BTreeMap::new(),
             retired: 0,
+            follows: None,
             remote: remote::Federation::default(),
             turns: BTreeMap::new(),
             presets: BTreeMap::new(),
@@ -498,10 +510,56 @@ impl State {
         true
     }
 
+    /// End every right, enrollment, release, open request and receipt. Facts
+    /// that were derived under such a right and turns that quote a record go
+    /// with it, exactly as after a withdrawal. A later field that gives a
+    /// right must be ended here as well. Profiles and pins only narrow and
+    /// therefore stay.
+    pub(super) fn withdraw_all(&mut self, now: Timestamp) -> Result<Withdrawn, HostError> {
+        let turns = self.turns.len();
+        let mut derived = Vec::new();
+        let mut selectors = Vec::new();
+        for (space, row) in &self.spaces {
+            for (fact, record) in &row.records {
+                let selector = RecordSelector {
+                    space: space.clone(),
+                    fact: fact.clone(),
+                };
+                if record
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| !value.origins.is_empty())
+                {
+                    derived.push(selector.clone());
+                }
+                selectors.push(selector);
+            }
+        }
+        for selector in &selectors {
+            self.clear_record_grants(selector);
+        }
+        for selector in &derived {
+            self.tombstone(selector, now)?;
+        }
+        self.grants.clear();
+        self.clients.clear();
+        self.instance_grants.clear();
+        self.receipts.clear();
+        self.remote = remote::Federation::default();
+        self.retired = self.revision;
+        self.previous = None;
+        self.follows = None;
+        Ok(Withdrawn {
+            derived: derived.len(),
+            turns: turns - self.turns.len(),
+        })
+    }
+
     pub(super) fn valid(&self, namespace: &Namespace) -> bool {
         self.version == 1
             && self.namespace == *namespace
             && self.revision > 0
+            && self.follows.is_none_or(|old| old < self.revision)
             && self.retired.checked_add(self.receipts.len() as u64) == Some(self.revision)
             && self
                 .receipts

@@ -124,6 +124,17 @@ The current revision is selected by a private, scope-bound head containing its r
 A valid journal from the previous single-file format is anchored on its first read with its existing revision. This upgrade cannot verify backups restored before the first anchor. The local head detects independent loss or rollback of a journal while the head remains trusted. A coordinated rollback of all of the relevant trust data, including the head and matching journal, is outside this protection.
 
 
+## Compare a proposal before you adopt it
+
+```sh
+harw uia persona --device DEVICE --instance UIA evaluate add --purpose explain --max-chars 600 < question.txt
+harw uia persona --device DEVICE --instance UIA evaluate examples
+harw uia persona --device DEVICE --instance UIA evaluate run --patch persona.json
+harw uia persona --device DEVICE --instance UIA evaluate run --patch persona.json --confirm TOKEN
+```
+
+The first `run` sends nothing. It shows the model, the provider, the examples, both versions of the Persona and the upper limits. The confirmed run asks each example once with the current and once with the proposed Persona. Use `--revision N` or the import options instead of `--patch` to compare another proposal. The answers are only printed. They never enter the conversation, memory or learning. The checks compare fixed rules and do not judge style. Adopt a proposal separately with `edit`, `import` or `restore`.
+
 ## Review a single anniversary reminder
 
 A dated Persona can have one owner-requested reminder for a given local year. A fixed or unspecified age has no annual event. Read `calendar.next_anniversary` with `harw uia persona --device DEVICE --instance UIA show`. For an anchored age, an optional `birthday` such as `{"month":6,"day":15}` selects the day of the annual change. Use `"leap_day":"march1"` to move February 29 to March 1 in non-leap years.

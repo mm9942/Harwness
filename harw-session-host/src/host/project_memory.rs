@@ -676,7 +676,9 @@ mod tests {
         SessionMediaModeV1, SessionMediaPreviewV1, SessionMediaSourceV1, SetModelParams,
         SetProjectParams, StreamProfile, SubmitParams, features,
     };
-    use harw_protocol::{ApprovalRequest, GatewayPort as _, ImageFormat, MediaRef, SessionPort as _};
+    use harw_protocol::{
+        ApprovalRequest, GatewayPort as _, ImageFormat, MediaRef, SessionPort as _,
+    };
     use harw_session_store::meta;
     use harw_types::{
         ApprovalId, ContentDigest, ItemId, ReviewDecision, RiskLevel, TenantId, TurnId, WorkId,
@@ -689,9 +691,9 @@ mod tests {
         TurnInput, TurnOutcome,
     };
     use crate::host::{HostConfig, SessionHost, count};
-    use crate::identity::ClientIdentity;
     use crate::identity::test_identity::{scoped, uia};
-    use crate::index::{ProfileIndex, ShareSettings, ThreadOrigin};
+    use crate::identity::{ClientIdentity, gateway_caps_for_tier};
+    use crate::index::{DENIED_READ_ONLY, ProfileIndex, ShareSettings, ThreadOrigin};
     use crate::overview::Overview;
     use crate::replay::MemoryTranscripts;
 
@@ -818,7 +820,11 @@ mod tests {
             }
             admitted()?;
             self.writes.fetch_add(1, Ordering::SeqCst);
-            let revision = if self.stale.load(Ordering::SeqCst) { 1 } else { 2 };
+            let revision = if self.stale.load(Ordering::SeqCst) {
+                1
+            } else {
+                2
+            };
             Ok(ProjectMemoryOutcome::Done(ProjectMemoryChange::Applied {
                 memory: Box::new(view(revision)?),
             }))
@@ -1019,7 +1025,11 @@ mod tests {
 
     impl Fixture {
         fn owner(&self) -> ClientIdentity {
-            scoped(1, PermissionTier::Owner, &self.tenant)
+            let mut identity = scoped(1, PermissionTier::Owner, &self.tenant);
+            identity.caps = identity
+                .caps
+                .with(gateway_caps_for_tier(PermissionTier::Owner));
+            identity
         }
 
         async fn connect(&self, identity: ClientIdentity) -> TestResult<HostConnection> {
@@ -1325,6 +1335,29 @@ mod tests {
         }
     }
 
+    fn prompt_to(id: &SessionId) -> SubmitParams {
+        SubmitParams {
+            session_id: id.clone(),
+            text: "hello".into(),
+            expect_head: Cursor::start(0),
+            client_msg_id: "msg-1".into(),
+            force: true,
+            images: Vec::new(),
+            files: Vec::new(),
+            rewind_before: None,
+        }
+    }
+
+    fn file_for(id: &SessionId) -> FileBeginParams {
+        FileBeginParams {
+            session_id: id.clone(),
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            size_bytes: 1,
+            sha256: "a".repeat(64),
+        }
+    }
+
     fn move_to(id: &SessionId, project_key: &str) -> SetProjectParams {
         SetProjectParams {
             session_id: id.clone(),
@@ -1398,21 +1431,7 @@ mod tests {
 
         not_found("attach", hidden.attach(attach_to(&id)).await);
         not_found("history", hidden.history(history_of(&id)).await);
-        not_found(
-            "submit",
-            hidden
-                .submit(SubmitParams {
-                    session_id: id.clone(),
-                    text: "hello".into(),
-                    expect_head: Cursor::start(0),
-                    client_msg_id: "msg-1".into(),
-                    force: true,
-                    images: Vec::new(),
-                    files: Vec::new(),
-                    rewind_before: None,
-                })
-                .await,
-        );
+        not_found("submit", hidden.submit(prompt_to(&id)).await);
         not_found(
             "interrupt",
             hidden
@@ -1459,18 +1478,7 @@ mod tests {
         );
         not_found("adopt", hidden.adopt(id.clone()).await);
         not_found("fork", hidden.create(fork_of(&id)).await);
-        not_found(
-            "file_begin",
-            hidden
-                .file_begin(FileBeginParams {
-                    session_id: id.clone(),
-                    name: "notes.txt".into(),
-                    mime: "text/plain".into(),
-                    size_bytes: 1,
-                    sha256: "a".repeat(64),
-                })
-                .await,
-        );
+        not_found("file_begin", hidden.file_begin(file_for(&id)).await);
         not_found(
             "media preview",
             hidden
@@ -1524,6 +1532,25 @@ mod tests {
         let state = fx.host.inner.slot(&id)?;
         assert_eq!(state.lock()?.record.state, HostedState::Idle);
         assert!(state.lock()?.attachments.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hidden_chat_answers_like_an_unknown_one_in_read_mode() -> TestResult {
+        let fx = fixture(ShareMode::Read)?;
+        let owner = fx.connect(fx.owner()).await?;
+        owner.session_files.store(true, Ordering::Release);
+        let hidden = owner.create(CreateParams::default()).await?.session_id;
+        harw_session_store::bind_session(&fx.index.root, &hidden, &part()?)?;
+
+        for id in [hidden, SessionId::new()] {
+            for refusal in [
+                owner.submit(prompt_to(&id)).await.err(),
+                owner.file_begin(file_for(&id)).await.err(),
+            ] {
+                assert_eq!(refusal, Some(PortError::Denied(DENIED_READ_ONLY.into())));
+            }
+        }
         Ok(())
     }
 

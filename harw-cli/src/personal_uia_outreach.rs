@@ -48,7 +48,9 @@ pub(crate) use feedback::{Outlook as ContactOutlook, Signal as ContactFeedback};
 use inbox::Kind;
 pub(crate) use inbox::{enqueue_reminder, withdraw_reminder};
 pub(crate) use local::install_proactive;
-use policy::{AllowedTopic, Outbox, Quiet, Rule, State, Suppression, Timing, Topic, Update};
+use policy::{
+    AllowedTopic, Outbox, OutreachKind, Quiet, Rule, State, Suppression, Timing, Topic, Update,
+};
 pub(crate) use remote::{install, install_contact};
 use storage::{Transaction, invalid};
 
@@ -160,6 +162,12 @@ struct ModeArgs {
     quiet_from: Option<String>,
     #[arg(long, requires = "time_zone")]
     quiet_until: Option<String>,
+    /// Reasons for which the assistant may write on its own, for example suggestion.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    allow_kind: Vec<OutreachKind>,
+    /// Reasons for which it may no longer write on its own.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    stop_kind: Vec<OutreachKind>,
     /// Confirmation returned for exactly this preview and current policy revision.
     #[arg(long)]
     confirm: Option<String>,
@@ -191,6 +199,14 @@ impl ModeArgs {
             self.research
                 .map(|value| Update::Research(matches!(value, Switch::On))),
         );
+        let kinds = |kinds: &[OutreachKind], on: bool| {
+            kinds
+                .iter()
+                .map(|kind| Update::Kind(*kind, on))
+                .collect::<Vec<_>>()
+        };
+        updates.extend(kinds(&self.stop_kind, false));
+        updates.extend(kinds(&self.allow_kind, true));
         Ok(updates)
     }
 }
@@ -489,7 +505,7 @@ fn run_json(home: &Path, target: &Target, command: &Command) -> Result<Value, Ho
                 })?;
                 let auth = &row.authorization;
                 let report = |reveal: bool| json!({
-                    "event": event, "reason": match row.rule {
+                    "event": event, "kind": row.kind(), "reason": match row.rule {
                         None => "owner_approved_remembered_topic",
                         Some(Rule::Personal) => "owner_allowed_standing_topic",
                         Some(Rule::ResearchInitiative) => "owner_allowed_research_initiative",
@@ -639,13 +655,14 @@ fn status(store: &Outbox, record: &PersonalUiaRecord) -> Value {
             state => json!(state),
         };
         recent.push(json!({
-            "occurrence": row.occurrence, "timing": readable(&row.timing), "outcome": outcome,
+            "occurrence": row.occurrence, "kind": row.kind(), "timing": readable(&row.timing), "outcome": outcome,
             "policy_revision": row.policy_revision, "attempted_at": row.attempted_at,
         }));
     }
     let standing = store.standing.clone().unwrap_or_default();
     json!({
         "mode": store.mode(), "research_initiative": standing.research_initiative,
+        "kinds": standing.kinds.clone().unwrap_or_else(|| [OutreachKind::TopicQuestion].into()),
         "interval_hours": standing.interval_hours, "weekly_limit": standing.weekly_limit,
         "quiet": standing.quiet, "allowed_topics": standing.topics.len(),
         "instance": record.instance.instance_id, "enabled": store.enabled,

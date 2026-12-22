@@ -563,6 +563,18 @@
     "vi": "Mối liên hệ giữa các chủ đề",
     "hi": "विषयों के बीच संबंध"
   },
+  "uia_contact.finding_line": {
+    "en": "Source: {name}, {url}, observed {date}. This is one automatically read source and not independently confirmed.",
+    "de": "Quelle: {name}, {url}, abgerufen {date}. Das ist eine einzelne automatisch gelesene Quelle und nicht unabhängig bestätigt.",
+    "es": "Fuente: {name}, {url}, consultada {date}. Es una sola fuente leída automáticamente y no está confirmada de forma independiente.",
+    "fr": "Source : {name}, {url}, consultée {date}. Il s’agit d’une seule source lue automatiquement, sans confirmation indépendante.",
+    "pt": "Fonte: {name}, {url}, consultada em {date}. É uma única fonte lida automaticamente e sem confirmação independente.",
+    "ja": "情報源: {name}、{url}、取得日時 {date}。自動で読み取った単一の情報源で、独立した確認は取れていません。",
+    "zh-CN": "来源：{name}，{url}，读取时间 {date}。这是自动读取的单一来源，未经独立证实。",
+    "ko": "출처: {name}, {url}, 확인 시각 {date}. 자동으로 읽은 단일 출처이며 독립적으로 확인되지 않았습니다.",
+    "vi": "Nguồn: {name}, {url}, đọc lúc {date}. Đây là một nguồn duy nhất được đọc tự động và chưa được xác nhận độc lập.",
+    "hi": "स्रोत: {name}, {url}, देखा गया {date}। यह अपने आप पढ़ा गया एक ही स्रोत है और इसकी स्वतंत्र पुष्टि नहीं हुई है।"
+  },
   "uia_contact.kind_research_finding": {
     "en": "Research finding",
     "de": "Rechercheergebnis",

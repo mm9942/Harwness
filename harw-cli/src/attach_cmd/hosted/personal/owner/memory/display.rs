@@ -2,6 +2,7 @@
 //! reviews separate. A right has its own revision independent of the fact.
 
 use super::*;
+use harw_tui::hosted::personal::slots::Domain;
 use harwness_sdk::{
     AssistantMemoryAccess as Access, AssistantMemoryRow as Row, AssistantMemorySource as Source,
 };
@@ -17,6 +18,58 @@ struct Menu<'a> {
     /// End of this page on the host. It is later than the end of the review.
     until: Instant,
     targets: Vec<Value>,
+}
+
+/// One offered change of the profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Choice<'a> {
+    Follow,
+    Without(&'a str),
+    /// Keeps every source, but new entries go nowhere.
+    NoTarget(&'a str),
+    Nothing,
+}
+
+/// Every choice that differs from the current profile. Only the spaces in use
+/// can stay, because the host lists approved spaces that this device never
+/// selected. Leaving out the last one is the choice of no memory.
+fn choices(profile: &ProfileView) -> Vec<(Choice<'_>, Option<Narrowing>)> {
+    let mut choices = Vec::new();
+    if profile.narrowed.is_some() {
+        choices.push((Choice::Follow, None));
+    }
+    let limit = |read: Vec<String>, write: Option<String>| Some(Narrowing { read, write });
+    for space in &profile.read {
+        let rest = profile.read.iter().filter(|name| *name != space);
+        let rest: Vec<String> = rest.cloned().collect();
+        if !rest.is_empty() || profile.write.is_some() {
+            choices.push((Choice::Without(space), limit(rest, profile.write.clone())));
+        }
+    }
+    if let Some(space) = &profile.write
+        && !profile.read.is_empty()
+    {
+        choices.push((Choice::NoTarget(space), limit(profile.read.clone(), None)));
+    }
+    if memory_profile::reach(profile.narrowed.as_ref(), false) != memory_profile::Reach::Nothing {
+        choices.push((Choice::Nothing, limit(Vec::new(), None)));
+    }
+    choices
+}
+
+/// The same choice for the command line.
+fn flags(narrowed: Option<&Narrowing>) -> String {
+    let Some(limit) = narrowed else {
+        return "--follow".into();
+    };
+    let read = limit.read.iter().map(|space| format!("--read {space}"));
+    let write = limit.write.iter().map(|space| format!("--write {space}"));
+    let flags: Vec<String> = read.chain(write).collect();
+    if flags.is_empty() {
+        "--no-memory".into()
+    } else {
+        flags.join(" ")
+    }
 }
 
 impl Chat {
@@ -37,7 +90,13 @@ impl Chat {
             until,
             targets: Vec::new(),
         };
-        let mut report = self.report(self.label("personal.memories","Memories"),json!({
+        let inspected = matches!(&reply.result, Outcome::Profile { .. });
+        let title = if inspected {
+            memory_profile::title(self.language)
+        } else {
+            self.label("personal.memories", "Memories")
+        };
+        let mut report = self.report(title,json!({
             "result":reply.result,"grant_revision":reply.grant_revision,"sharing_revision":reply.sharing_revision,
             "checked_at":reply.checked_at,"expires_at":reply.expires_at,"writable":reply.writable,"access":reply.access,"partial":reply.partial,
         }))?;
@@ -45,7 +104,8 @@ impl Chat {
             "v{} · {}",
             reply.sharing_revision, reply.expires_at
         ));
-        if reply.partial {
+        // The profile has its own words for it.
+        if reply.partial && !inspected {
             report.view.rows.push(
                 self.label(
                     "personal.fact_partial",
@@ -106,6 +166,13 @@ impl Chat {
                 };
                 report.view.rows.push(format!("{state} · v{revision}"));
             }
+            Outcome::Conflict { .. } if profile_change(action).is_some() => report.view.rows.push(
+                self.label(
+                    "uia_memory_profile.conflict",
+                    "The profile was changed meanwhile. Load it again.",
+                )
+                .into(),
+            ),
             Outcome::Conflict { .. } => report.view.rows.push(
                 self.label(
                     "personal.review_changed",
@@ -113,10 +180,19 @@ impl Chat {
                 )
                 .into(),
             ),
-            // Neither of them answers a request of this report.
-            Outcome::Shared { .. } | Outcome::Profile { .. } => return Err(CHANGED.into()),
+            Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
+            // The shared view has its own report.
+            Outcome::Shared { .. } => return Err(CHANGED.into()),
         }
         report.json["data"]["targets"] = json!(menu.targets);
+        if profile_change(action).is_some() {
+            offer(
+                &mut report,
+                memory_profile::title(self.language),
+                Command::Domain(Domain::MemoryProfile(memory_profile::Action::Open)),
+                None,
+            );
+        }
         if !matches!(&reply.result, Outcome::Overview { .. }) {
             offer(
                 &mut report,
@@ -264,6 +340,96 @@ impl Menu<'_> {
                     Some(space.clone()),
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// The profile and every change this device can make to it.
+    fn profile(
+        &self,
+        report: &mut Report,
+        profile: &ProfileView,
+        partial: bool,
+    ) -> Result<(), String> {
+        let chat = self.chat;
+        let rows = memory_profile::summary(chat.language, profile, partial);
+        report.view.rows.extend(rows);
+        if !profile.can_change || !self.access.select {
+            report.view.rows.push(
+                chat.label(
+                    "uia_memory_profile.read_only",
+                    "This device can only view the profile.",
+                )
+                .to_owned(),
+            );
+            return Ok(());
+        }
+        let revision = profile.revision;
+        let token = self.token(Scope::Memory)?;
+        report.json["data"]["select_review"] = json!(token);
+        if profile.narrowed.is_some() {
+            let hint = memory_profile::add_again(chat.language);
+            report.view.rows.push(hint.to_owned());
+        }
+        let named = |key: &str, english: &'static str, space: &str| {
+            chat.translated(key, english, &[("space", space)])
+        };
+        for (choice, narrowed) in choices(profile) {
+            let label = match choice {
+                Choice::Follow => chat
+                    .label(
+                        "uia_memory_profile.choose_follow",
+                        "Follow the device selection",
+                    )
+                    .to_owned(),
+                Choice::Without(space) => {
+                    named("uia_memory_profile.choose_without", "Without {space}", space)
+                }
+                Choice::NoTarget(space) => named(
+                    "uia_memory_profile.choose_no_target",
+                    "No new entries in {space}",
+                    space,
+                ),
+                Choice::Nothing => chat
+                    .label("uia_memory_profile.choose_none", "No memory")
+                    .to_owned(),
+            };
+            let mut prompt = vec![format!("{label} · v{revision}")];
+            if let Some(limit) = &narrowed {
+                prompt.push(format!(
+                    "{} · {}\n{} · {}",
+                    chat.label("personal.fact_read", "Read"),
+                    if limit.read.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        limit.read.join(", ")
+                    },
+                    chat.label("personal.fact_write", "Write"),
+                    limit.write.as_deref().unwrap_or("—")
+                ));
+            }
+            prompt.extend(memory_profile::effect(chat.language, narrowed.as_ref()));
+            report.cli_notes.push(format!(
+                "profile select --revision {revision} --review {token} {}",
+                flags(narrowed.as_ref())
+            ));
+            offer(
+                report,
+                label,
+                Command::Memory {
+                    action: Fact::Profile {
+                        action: ProfileAction::Select {
+                            expected: revision,
+                            // Both go back exactly as the host showed them.
+                            preset: profile.preset,
+                            automatic_recall: profile.automatic_recall,
+                            narrowed,
+                        },
+                    },
+                    review: Some(token.clone()),
+                },
+                Some(prompt.join("\n")),
+            );
         }
         Ok(())
     }
@@ -424,5 +590,97 @@ impl Menu<'_> {
         }
         self.targets.push(target);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_protocol::uia::{
+        AssistantConversationClass, AssistantMemoryDisclosure, AssistantMemoryPreset,
+        AssistantMemoryProfileSource, AssistantMemoryRetention, AssistantMemorySourceKind,
+        AssistantMemorySourceResidence, AssistantMemoryTranscript, AssistantTranscriptResidence,
+    };
+
+    fn limit(read: &[&str], write: Option<&str>) -> Option<Narrowing> {
+        Some(Narrowing {
+            read: read.iter().map(|name| (*name).to_owned()).collect(),
+            write: write.map(str::to_owned),
+        })
+    }
+
+    fn view(read: &[&str], write: Option<&str>, narrowed: Option<Narrowing>) -> ProfileView {
+        let source = |name: &str| AssistantMemoryProfileSource {
+            space: name.to_owned(),
+            kind: AssistantMemorySourceKind::Personal,
+            residence: AssistantMemorySourceResidence::Host,
+            online: true,
+            writable: true,
+            locked: None,
+            verified_at: None,
+        };
+        ProfileView {
+            preset: AssistantMemoryPreset::CloudPersonal,
+            class: AssistantConversationClass::Cloud,
+            revision: 4,
+            pinned: true,
+            automatic_recall: false,
+            automatic_recall_available: false,
+            narrowed,
+            selection_revision: 2,
+            read: read.iter().map(|name| (*name).to_owned()).collect(),
+            write: write.map(str::to_owned),
+            // Approved, but not selected by the device.
+            sources: ["a", "b", "other"].map(source).to_vec(),
+            runtime_node: "gateway".into(),
+            processor: None,
+            transcript: AssistantMemoryTranscript {
+                residence: AssistantTranscriptResidence::Host,
+                synced: true,
+            },
+            disclosure: AssistantMemoryDisclosure::PerApproval,
+            retention: AssistantMemoryRetention::Unknown,
+            capture: None,
+            allowed_presets: vec![AssistantMemoryPreset::CloudPersonal],
+            can_change: true,
+        }
+    }
+
+    #[test]
+    fn only_spaces_in_use_and_real_changes_are_offered() {
+        // Following the device already applies.
+        let open = view(&["a", "b"], Some("b"), None);
+        assert_eq!(
+            choices(&open),
+            [
+                (Choice::Without("a"), limit(&["b"], Some("b"))),
+                (Choice::Without("b"), limit(&["a"], Some("b"))),
+                (Choice::NoTarget("b"), limit(&["a", "b"], None)),
+                (Choice::Nothing, limit(&[], None)),
+            ]
+        );
+        // The last source is given up only as the choice of no memory.
+        let one = view(&["a"], None, limit(&["a"], None));
+        assert_eq!(
+            choices(&one),
+            [(Choice::Follow, None), (Choice::Nothing, limit(&[], None))]
+        );
+        let target = view(&[], Some("b"), limit(&[], Some("b")));
+        assert_eq!(
+            choices(&target),
+            [(Choice::Follow, None), (Choice::Nothing, limit(&[], None))]
+        );
+        let nothing = view(&[], None, limit(&[], None));
+        assert_eq!(choices(&nothing), [(Choice::Follow, None)]);
+    }
+
+    #[test]
+    fn the_command_line_names_the_same_choice() {
+        assert_eq!(flags(None), "--follow");
+        assert_eq!(flags(limit(&[], None).as_ref()), "--no-memory");
+        assert_eq!(
+            flags(limit(&["a", "b"], Some("b")).as_ref()),
+            "--read a --read b --write b"
+        );
     }
 }

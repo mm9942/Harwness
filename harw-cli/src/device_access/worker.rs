@@ -24,9 +24,9 @@ use jiff::Timestamp;
 use tokio::{sync::watch, task::JoinHandle};
 
 use super::{
-    Desk, Device, Draft, IDENTITY_TAKEN, Mounted, RESTART_REQUIRED, Standing, World, WorkerLock,
-    audit, changed, enrolled_key, grant_matches, grant_now, inadmissible, join_draft,
-    role_applied, set_failure, standing, take_worker_lock, unix_now,
+    Desk, Device, Draft, IDENTITY_TAKEN, Mounted, RESTART_REQUIRED, Standing, WorkerLock, World,
+    audit, changed, enrolled_key, grant_matches, grant_now, inadmissible, join_draft, role_applied,
+    set_failure, standing, take_worker_lock, unix_now,
 };
 use super::{
     ledger::{Book, Identity, MAX_OPEN, Stored, has_assistant},
@@ -40,6 +40,8 @@ const TICK: Duration = Duration::from_secs(2);
 const PERIOD: Duration = Duration::from_secs(300);
 const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+type Seen = (Option<Identity>, Option<(u64, i64, i64, u64)>);
 
 /// Growing pauses of approved rows that could not be applied yet.
 pub(super) type Pauses = HashMap<RequestId, Pause>;
@@ -69,7 +71,8 @@ impl Worker {
     async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut lock: Option<Arc<WorkerLock>> = None;
         let mut pauses = Pauses::new();
-        let mut last: Option<(Instant, Option<Identity>)> = None;
+        // The list of requests, and the new devices waiting for one.
+        let mut last: Option<(Instant, Seen)> = None;
         let mut warned = false;
         while !*stop.borrow() {
             if lock.is_none() {
@@ -85,7 +88,10 @@ impl Worker {
             }
             if let Some(held) = &lock {
                 // Sampled before the pass, so that no later change is missed.
-                let identity = self.desk.ledger.identity();
+                let identity = (
+                    self.desk.ledger.identity(),
+                    crate::admin::enroll::pending_mark(&self.desk.home),
+                );
                 let now = Instant::now();
                 let due = last.is_none_or(|(at, seen)| {
                     now.saturating_duration_since(at) >= PERIOD || seen != identity
@@ -155,8 +161,7 @@ impl Desk {
             tracing::warn!("device access requests could not be updated");
         }
         let applied = self.apply_all(pauses);
-        !matches!(refreshed, Err(HostError::Busy(_)))
-            && !matches!(applied, Err(HostError::Busy(_)))
+        !matches!(refreshed, Err(HostError::Busy(_))) && !matches!(applied, Err(HostError::Busy(_)))
     }
 
     /// Close outdated requests and create the due ones, in one write.

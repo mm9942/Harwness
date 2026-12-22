@@ -22,7 +22,8 @@ use std::{
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
@@ -31,12 +32,16 @@ use harw_ops::workbench::agenda::{Action, Binding, Observation, Status};
 use harw_protocol::{
     PortError,
     uia::{
-        AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupProposal,
+        AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupPlanState,
+        AssistantSetupProposal, AssistantSetupStep, AssistantSetupStepId, AssistantSetupStepReason,
+        AssistantSetupStepState, AssistantSetupSteps, AssistantSetupTopology,
+        MAX_ASSISTANT_SETUP_STEPS,
     },
 };
 use harw_session_host::{
     AssistantAdmission, AssistantNotebookWitness, AssistantSetupProjection, AssistantSetupProvider,
-    HostError, SessionHost, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+    AssistantSetupStepsSource, HostError, SessionHost, membership::VerifiedUserMembership,
+    uia_catalog::PersonalUiaRecord,
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -45,6 +50,7 @@ use crate::{
     personal_uia_grant::require_delegate_owner,
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::personal_uia::load_profile,
+    setup_cmd::graph::{self, PlanState, Reason, StepId, StepState, Topology},
 };
 
 use super::{
@@ -82,12 +88,14 @@ fn authority(
     digest(&("harw.setup.proposal.owner/v1", binding, record, epoch))
 }
 
+/// The last field shares the step list with this enrollment, until the
+/// enrollment is revoked.
 #[derive(Clone, Copy)]
-pub(crate) struct Transfer(pub ContentDigest, pub Option<AssistantSetupProposal>);
+pub(crate) struct Transfer(pub ContentDigest, pub Option<AssistantSetupProposal>, pub bool);
 
 impl From<ContentDigest> for Transfer {
     fn from(source: ContentDigest) -> Self {
-        Self(source, None)
+        Self(source, None, false)
     }
 }
 
@@ -98,17 +106,190 @@ impl Transfer {
         owner: &Owner<'_>,
         binding: &Binding,
     ) -> Result<(ContentDigest, Option<Pending>), HostError> {
-        let Some(proposal) = self.1 else {
-            return Ok((note_proof, None));
+        let (proof, pending) = match self.1 {
+            None => (note_proof, None),
+            Some(proposal) => {
+                let pending = Pending {
+                    source: self.0,
+                    enrollment: binding.digest,
+                    authority: authority(binding, owner.record, owner.epoch)?,
+                    proposal,
+                };
+                let proof = digest(&("harw.setup.handoff.approval/v1", note_proof, pending))?;
+                (proof, Some(pending))
+            }
         };
-        let pending = Pending {
-            source: self.0,
-            enrollment: binding.digest,
-            authority: authority(binding, owner.record, owner.epoch)?,
-            proposal,
+        if !self.2 {
+            return Ok((proof, pending));
+        }
+        let proof = digest(&("harw.setup.handoff.steps/v1", proof, binding.digest))?;
+        Ok((proof, pending))
+    }
+}
+
+/// How long one observation answers. This also limits how often a remote
+/// device can cause a local read.
+const STEPS_REUSE: Duration = Duration::from_secs(15);
+const RECHECK_REUSE: Duration = Duration::from_secs(5);
+
+/// The local setup plan for the devices which may read it. Every read covers
+/// the whole plan, because a step depends on the steps before it.
+#[derive(Clone)]
+struct StepReads {
+    home: PathBuf,
+    cache: Arc<Mutex<Option<(Instant, AssistantSetupSteps)>>>,
+}
+
+impl StepReads {
+    fn new(home: &Path) -> Self {
+        Self {
+            home: home.to_owned(),
+            cache: Arc::default(),
+        }
+    }
+}
+
+impl AssistantSetupStepsSource for StepReads {
+    fn observe(&self, recheck: Option<AssistantSetupStepId>) -> AssistantSetupSteps {
+        // Held during the read, so that parallel readers share its result.
+        let Ok(mut cache) = self.cache.lock() else {
+            return unknown_steps();
         };
-        let proof = digest(&("harw.setup.handoff.approval/v1", note_proof, pending))?;
-        Ok((proof, Some(pending)))
+        if let Some((read, steps)) = &*cache
+            && reusable(read.elapsed(), recheck.is_some())
+        {
+            return steps.clone();
+        }
+        // The error text may name a path, so it is dropped.
+        let steps = crate::setup_cmd::progress(&self.home)
+            .ok()
+            .and_then(|progress| shared_steps(&progress))
+            .unwrap_or_else(unknown_steps);
+        *cache = Some((Instant::now(), steps.clone()));
+        steps
+    }
+}
+
+fn reusable(age: Duration, recheck: bool) -> bool {
+    age <= if recheck { RECHECK_REUSE } else { STEPS_REUSE }
+}
+
+fn unknown_steps() -> AssistantSetupSteps {
+    AssistantSetupSteps {
+        observed_at: Timestamp::now(),
+        state: AssistantSetupPlanState::Unknown,
+        topology: None,
+        steps: Vec::new(),
+    }
+}
+
+/// Codes and times only. The plan, its receipts and the native target stay
+/// on this computer. None when the plan cannot be told apart from an error.
+fn shared_steps(progress: &graph::Progress) -> Option<AssistantSetupSteps> {
+    let observed_at = Timestamp::from_second(progress.observed_at_unix).ok()?;
+    let state = match progress.state {
+        PlanState::NotStarted => {
+            return Some(AssistantSetupSteps {
+                observed_at,
+                state: AssistantSetupPlanState::NotStarted,
+                topology: None,
+                steps: Vec::new(),
+            });
+        }
+        PlanState::Active => AssistantSetupPlanState::Active,
+        PlanState::Complete => AssistantSetupPlanState::Complete,
+        PlanState::Cancelled => AssistantSetupPlanState::Cancelled,
+        PlanState::Stale => AssistantSetupPlanState::Stale,
+    };
+    if progress.steps.is_empty() || progress.steps.len() > MAX_ASSISTANT_SETUP_STEPS {
+        return None;
+    }
+    let topology = match progress.topology? {
+        Topology::ThisComputer => AssistantSetupTopology::ThisComputer,
+        Topology::ThisComputerWithGateway => AssistantSetupTopology::ThisComputerWithGateway,
+        Topology::PersonalAssistant => AssistantSetupTopology::PersonalAssistant,
+        Topology::PersonalAssistantWithDevices => {
+            AssistantSetupTopology::PersonalAssistantWithDevices
+        }
+    };
+    Some(AssistantSetupSteps {
+        observed_at,
+        state,
+        topology: Some(topology),
+        steps: progress
+            .steps
+            .iter()
+            .map(|step| AssistantSetupStep {
+                id: step_id(step.id),
+                required: step.required,
+                state: step_state(step.state),
+                reason: step.reason.map(step_reason),
+                // A time which cannot be right is unknown.
+                observed_at: step
+                    .observed_at_unix
+                    .and_then(|at| Timestamp::from_second(at).ok())
+                    .filter(|at| *at <= observed_at),
+            })
+            .collect(),
+    })
+}
+
+fn step_id(id: StepId) -> AssistantSetupStepId {
+    match id {
+        StepId::ProtectHome => AssistantSetupStepId::ProtectHome,
+        StepId::Bootstrap => AssistantSetupStepId::Bootstrap,
+        StepId::SelectModel => AssistantSetupStepId::SelectModel,
+        StepId::SelectUia => AssistantSetupStepId::SelectUia,
+        StepId::CheckProvider => AssistantSetupStepId::CheckProvider,
+        StepId::CheckGateway => AssistantSetupStepId::CheckGateway,
+        StepId::CheckDevice => AssistantSetupStepId::CheckDevice,
+        StepId::Handoff => AssistantSetupStepId::Handoff,
+        StepId::GatewayService => AssistantSetupStepId::GatewayService,
+        StepId::OnionIdentity => AssistantSetupStepId::OnionIdentity,
+        StepId::EnrollDevice => AssistantSetupStepId::EnrollDevice,
+        StepId::DeviceMembership => AssistantSetupStepId::DeviceMembership,
+        StepId::ProvisionAssistant => AssistantSetupStepId::ProvisionAssistant,
+        StepId::MemorySpace => AssistantSetupStepId::MemorySpace,
+        StepId::TrustProject => AssistantSetupStepId::TrustProject,
+        StepId::ToolsMcp => AssistantSetupStepId::ToolsMcp,
+        StepId::WebAccess => AssistantSetupStepId::WebAccess,
+    }
+}
+
+fn step_state(state: StepState) -> AssistantSetupStepState {
+    match state {
+        StepState::Draft => AssistantSetupStepState::Draft,
+        StepState::Preflight => AssistantSetupStepState::Preflight,
+        StepState::AwaitingInput => AssistantSetupStepState::AwaitingInput,
+        StepState::AwaitingApproval => AssistantSetupStepState::AwaitingApproval,
+        StepState::Ready => AssistantSetupStepState::Ready,
+        StepState::Running => AssistantSetupStepState::Running,
+        StepState::Verifying => AssistantSetupStepState::Verifying,
+        StepState::Verified => AssistantSetupStepState::Verified,
+        StepState::Blocked => AssistantSetupStepState::Blocked,
+        StepState::Failed => AssistantSetupStepState::Failed,
+        StepState::Uncertain => AssistantSetupStepState::Uncertain,
+        StepState::Skipped => AssistantSetupStepState::Skipped,
+        StepState::Unsupported => AssistantSetupStepState::Unsupported,
+    }
+}
+
+fn step_reason(reason: Reason) -> AssistantSetupStepReason {
+    match reason {
+        Reason::DependencyOpen => AssistantSetupStepReason::DependencyOpen,
+        Reason::DependencySkipped => AssistantSetupStepReason::DependencySkipped,
+        Reason::DependencyUnsupported => AssistantSetupStepReason::DependencyUnsupported,
+        Reason::PlatformUnsupported => AssistantSetupStepReason::PlatformUnsupported,
+        Reason::InputRequired => AssistantSetupStepReason::InputRequired,
+        Reason::LocalCheckPending => AssistantSetupStepReason::LocalCheckPending,
+        Reason::LocalCheckFailed => AssistantSetupStepReason::LocalCheckFailed,
+        Reason::AlreadySatisfied => AssistantSetupStepReason::AlreadySatisfied,
+        Reason::ReceiptOnly => AssistantSetupStepReason::ReceiptOnly,
+        Reason::Drift => AssistantSetupStepReason::Drift,
+        Reason::ProbeNegative => AssistantSetupStepReason::ProbeNegative,
+        Reason::EffectObserved => AssistantSetupStepReason::EffectObserved,
+        Reason::OutcomeUnknown => AssistantSetupStepReason::OutcomeUnknown,
+        Reason::ReceiptUnavailable => AssistantSetupStepReason::ReceiptUnavailable,
     }
 }
 
@@ -210,6 +391,7 @@ impl Source {
         member: &VerifiedUserMembership,
         revision: NonZeroU64,
         expires_at: Timestamp,
+        reads: &StepReads,
     ) -> Result<AssistantSetupProjection, HostError> {
         let Opened {
             scope,
@@ -219,12 +401,17 @@ impl Source {
         } = self.open(record, member, revision, expires_at)?;
         let current = authority(&binding, record, self.instance.coordinator.epoch)?;
         let (handoff, until) = project(&session.state, scope, &binding, expires_at, current)?;
+        // Only the approval is read under the notebook lock. The host asks
+        // for the plan itself after it has released every lock.
+        let steps = (handoff.is_some() && session.state.setup_steps.contains(&binding.digest))
+            .then(|| Box::new(reads.clone()) as Box<dyn AssistantSetupStepsSource>);
         snapshot.confirm(&self.directory)?;
         if Timestamp::now() >= until {
             return Err(HostError::Revoked);
         }
         Ok(AssistantSetupProjection {
             handoff,
+            steps,
             witness: Box::new(Witness {
                 source: self.clone(),
                 snapshot,
@@ -328,6 +515,7 @@ fn project(
             handed_off_at: note.current.at,
             health,
             proposal,
+            steps: None,
         }),
         until,
     ))
@@ -356,7 +544,7 @@ impl AssistantNotebookWitness for Witness {
     }
 }
 
-struct Fleet(HashMap<AssistantInstanceRef, Source>);
+struct Fleet(HashMap<AssistantInstanceRef, Source>, StepReads);
 
 impl AssistantSetupProvider for Fleet {
     fn read_setup(
@@ -372,6 +560,7 @@ impl AssistantSetupProvider for Fleet {
                 admission.member(),
                 admission.grant_revision(),
                 admission.expires_at(),
+                &self.1,
             )
     }
 }
@@ -398,7 +587,7 @@ fn fleet(
             return Err(HostError::Revoked);
         }
     }
-    Ok(Fleet(sources))
+    Ok(Fleet(sources, StepReads::new(home)))
 }
 
 pub(crate) fn install(
@@ -456,9 +645,129 @@ pub(crate) fn fixture(
             target.member(),
             owner.grant.revision,
             owner.grant.expires_at,
+            &StepReads::new(home),
         )
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn row(id: StepId, state: StepState, reason: Option<Reason>) -> graph::StepProgress {
+        graph::StepProgress {
+            id,
+            required: true,
+            state,
+            reason,
+            depends_on: &[],
+            native_target: "private native target",
+            receipt_id: Some(ContentDigest::of(b"private receipt")),
+            observed_at_unix: None,
+            evidence: None,
+        }
+    }
+
+    fn progress(state: PlanState, steps: Vec<graph::StepProgress>) -> graph::Progress {
+        graph::Progress {
+            version: 1,
+            state,
+            observed_at_unix: 20,
+            plan: Some(ContentDigest::of(b"private plan")),
+            topology: Some(Topology::ThisComputer),
+            revision: Some(3),
+            created_at_unix: Some(10),
+            counts: None,
+            next: None,
+            steps,
+        }
+    }
+
+    #[test]
+    fn only_codes_and_plausible_times_leave_this_computer() -> TestResult {
+        let mut past = row(StepId::ProtectHome, StepState::Verified, None);
+        past.observed_at_unix = Some(15);
+        let mut future = row(StepId::Bootstrap, StepState::Ready, Some(Reason::Drift));
+        future.observed_at_unix = Some(21);
+        let shared =
+            shared_steps(&progress(PlanState::Active, vec![past, future])).ok_or("steps")?;
+        assert_eq!(shared.required_done(), Some((1, 2)));
+        assert_eq!(
+            serde_json::to_value(&shared)?,
+            serde_json::json!({
+                "observed_at":"1970-01-01T00:00:20Z", "state":"active", "topology":"this_computer",
+                "steps":[
+                    {"id":"protect_home", "required":true, "state":"verified",
+                     "observed_at":"1970-01-01T00:00:15Z"},
+                    {"id":"bootstrap", "required":true, "state":"ready", "reason":"drift"},
+                ],
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_plan_and_an_unreadable_plan_stay_distinct() {
+        let empty =
+            shared_steps(&progress(PlanState::NotStarted, Vec::new())).map(|steps| steps.state);
+        assert_eq!(empty, Some(AssistantSetupPlanState::NotStarted));
+        assert!(shared_steps(&progress(PlanState::Active, Vec::new())).is_none());
+        let mut unplaced = progress(
+            PlanState::Active,
+            vec![row(StepId::Bootstrap, StepState::Ready, None)],
+        );
+        unplaced.topology = None;
+        assert!(shared_steps(&unplaced).is_none());
+        let unknown = unknown_steps();
+        assert_eq!(unknown.state, AssistantSetupPlanState::Unknown);
+        assert!(unknown.required_done().is_none() && unknown.steps.is_empty());
+    }
+
+    #[test]
+    fn a_recheck_reads_again_sooner_but_not_at_once() {
+        for (seconds, plain, recheck) in [(0, true, true), (5, true, true), (6, true, false)] {
+            let age = Duration::from_secs(seconds);
+            assert_eq!(reusable(age, false), plain);
+            assert_eq!(reusable(age, true), recheck);
+        }
+        assert!(!reusable(Duration::from_secs(16), false));
+    }
+
+    #[test]
+    fn a_reused_result_keeps_its_own_observation_time() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let reads = StepReads::new(home.path());
+        let mut kept = unknown_steps();
+        kept.observed_at = Timestamp::UNIX_EPOCH;
+        *reads.cache.lock().map_err(|_| "cache")? = Some((Instant::now(), kept));
+        let again = reads
+            .clone()
+            .observe(Some(AssistantSetupStepId::ProtectHome));
+        assert_eq!(again.observed_at, Timestamp::UNIX_EPOCH);
+        Ok(())
+    }
+
+    #[test]
+    fn every_shown_command_is_one_the_operator_can_enter() -> TestResult {
+        use clap::{Parser as _, ValueEnum as _};
+        let receipt = ContentDigest::of(b"receipt").to_string();
+        for id in StepId::value_variants() {
+            let step = AssistantSetupStep {
+                id: step_id(*id),
+                required: true,
+                state: AssistantSetupStepState::Ready,
+                reason: None,
+                observed_at: None,
+            };
+            let command = step.operator_command().ok_or("operator command")?;
+            let command = command.replace("BOOTSTRAP", &receipt);
+            crate::cli::Cli::try_parse_from(command.split(' '))?;
+        }
+        Ok(())
+    }
+}

@@ -326,7 +326,10 @@ pub use harw_protocol::uia::{
     AssistantSessionGrant, AssistantSessionMessage, AssistantSessionReceipt, AssistantSessionReply,
     AssistantSessionRequest, AssistantSessionResult, AssistantSessionRight, AssistantSessionRow,
     AssistantSessionScope, AssistantSessionState, AssistantSettingsReply, AssistantSetupHandoff,
-    AssistantSetupHealth, AssistantSetupProposal, AssistantSetupReply, AssistantSubmitV2Outcome,
+    AssistantSetupHealth, AssistantSetupPlanState, AssistantSetupProposal, AssistantSetupReply,
+    AssistantSetupStep, AssistantSetupStepAction, AssistantSetupStepId, AssistantSetupStepReason,
+    AssistantSetupStepState, AssistantSetupStepTarget, AssistantSetupSteps,
+    AssistantSetupTopology, AssistantSubmitV2Outcome,
     AssistantSubmitV2Reply, AssistantSubmitV2Request, AssistantTaskRow, AssistantThreadChange,
     AssistantThreadId, AssistantThreadRefusal, AssistantThreadRow, AssistantThreadsAction,
     AssistantThreadsReply, AssistantThreadsRequest, AssistantThreadsResult, AssistantToolAccess,
@@ -397,9 +400,13 @@ pub use agent_tools::{
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
 pub use remote::{
-    AgentGraphV1, AgentNodeV1, ObservationCursorV1, ObservationPageV1, ObservedGoalV1,
-    ObservedKanbanV1, ObservedPlanV1, OutgoingAttachment, PlanStatusSnapshotV1, RemoteAttachment,
-    RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
+    AgentGraphV1, AgentNodeV1, IsolatedMemoryV1, NewProjectV1, ObservationCursorV1,
+    ObservationPageV1, ObservedGoalV1, ObservedKanbanV1, ObservedPlanV1, OutgoingAttachment,
+    PendingProjectCreationV1, PendingProjectMemoryChangeV1, PlanStatusSnapshotV1,
+    ProjectCreateRefusalV1, ProjectCreationV1, ProjectFolderDecisionV1, ProjectMemoryChangeV1,
+    ProjectMemorySettingsV1, ProjectMemorySourceV1, ProjectMemoryStateV1, ProjectMemoryUpdateV1,
+    ProjectMemoryV1, ProjectNameV1, ProjectSourcePinV1, RemoteAttachment, RemoteBuilder,
+    RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
 };
 #[cfg(feature = "remote")]
 pub use remote_error::{

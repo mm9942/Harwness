@@ -54,7 +54,7 @@ fn a_change_is_exact_receipted_and_only_narrows() -> TestResult {
     assert_eq!(first.read, ["a"]);
     assert_eq!(first.write.as_deref(), Some("a"));
     assert_eq!(first.sources.len(), 2);
-    assert!(!first.automatic_recall && !first.automatic_recall_available);
+    assert!(!first.automatic_recall && first.automatic_recall_available);
     // This host has no readable policy, which is not the same as no limit.
     assert!(first.retention == AssistantMemoryRetention::Unknown && first.capture.is_none());
 
@@ -64,7 +64,6 @@ fn a_change_is_exact_receipted_and_only_narrows() -> TestResult {
     for (preset, automatic_recall) in [
         (AssistantMemoryPreset::LocalShared, false),
         (AssistantMemoryPreset::Temporary, false),
-        (AssistantMemoryPreset::CloudPersonal, true),
     ] {
         let action = Request::Profile {
             action: ProfileRequest::Select {

@@ -386,7 +386,13 @@ internal class HarwVpnService : VpnService() {
                             chatVisit, state.profileVisit(), readManualDisconnect(this), readAutoConnect(this),
                             requested, state.phase == uniffi.harw_mobile_ffi.ConnectionPhase.REVOKED,
                         )
-                    ) chatVisit?.let { connection.connect(expected = it) }
+                    ) chatVisit?.let { visit ->
+                        jobs.launch {
+                            // The periodic check may still close its own connection.
+                            accessCheckLease.closing.first { !it }
+                            if (chatVisit == visit) connection.connect(expected = visit)
+                        }
+                    }
                     HarwConnectionService.observeVpnHub(this)
                 }
                 5 -> if (!stoppingWorker) publish(VpnPhase.Retrying)

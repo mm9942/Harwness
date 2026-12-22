@@ -3,6 +3,7 @@
 //! profile is reachable from a gateway, and only by exact record selector.
 //! Memory for several assistants of the owner is a further store of its own.
 
+mod backup;
 mod clients;
 pub(crate) use clients::install_memory;
 pub(crate) mod ending;
@@ -192,6 +193,12 @@ enum Action {
         #[arg(long, action = clap::ArgAction::Set)]
         online: bool,
     },
+    /// Schlüssel eines Speichers anzeigen oder erneuern.
+    #[command(subcommand)]
+    Custody(backup::CustodyCommand),
+    /// Verschlüsselte Sicherung anlegen, prüfen oder wiederherstellen.
+    #[command(subcommand)]
+    Backup(backup::Command),
 }
 
 #[derive(Debug, Args, Serialize)]
@@ -273,7 +280,24 @@ impl Action {
                 | Self::Sources
                 | Self::ShowTurn { .. }
                 | Self::History { .. }
+                | Self::Custody(backup::CustodyCommand::Status { .. })
+                | Self::Backup(backup::Command::Verify { .. })
         )
+    }
+
+    /// Whether this works on the store of all own assistants.
+    fn on_shared_store(&self) -> bool {
+        match self {
+            Self::Shared(_) => true,
+            Self::Custody(command) => command.shared_store(),
+            Self::Backup(command) => command.shared_store(),
+            _ => false,
+        }
+    }
+
+    /// Writing a backup only reads the store.
+    fn changes_store(&self) -> bool {
+        !matches!(self, Self::Backup(command) if !command.restores())
     }
 
     fn permitted_while_paused(&self) -> bool {
@@ -298,6 +322,12 @@ impl Action {
                 | Self::Revoke(_)
                 | Self::Forget { .. }
                 | Self::ForgetTurn { .. }
+                | Self::Custody(backup::CustodyCommand::Status { .. })
+                | Self::Backup(
+                    backup::Command::Verify { .. }
+                        | backup::Command::CreateRecoveryKey { .. }
+                        | backup::Command::Create { .. }
+                )
         )
     }
 
@@ -413,7 +443,7 @@ pub(super) fn run(
     if args.mode != Mode::Hosted && matches!(args.action, Action::Clients(_)) {
         return Err("Für lokale und private Speicher gibt es keine Gerätefreigabe.".into());
     }
-    if args.mode != Mode::Hosted && matches!(args.action, Action::Shared(_)) {
+    if args.mode != Mode::Hosted && args.action.on_shared_store() {
         return Err("Gemeinsame Speicher gibt es nur im gehosteten Modus.".into());
     }
     if args.mode != Mode::Hosted && args.action.discloses() {
@@ -519,7 +549,9 @@ pub(super) fn run(
         };
         let held = send.as_ref().or(device.as_ref());
         // The shared store belongs to no assistant. The selected one only acts.
-        let shared = matches!(args.action, Action::Shared(_))
+        let shared = args
+            .action
+            .on_shared_store()
             .then(|| shared::root(target.remote_dir()))
             .transpose()?;
         let directory = shared.as_ref().unwrap_or(directory);
@@ -636,9 +668,24 @@ fn execute(
     confirmation_scope: ContentDigest,
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Value, HostError> {
+    // These work even if the local store itself cannot be read.
+    if let Action::Backup(command) = &args.action
+        && !command.uses_store()
+    {
+        return backup::detached(context, namespace, args, confirmation_scope, recheck);
+    }
     let commit = args.confirm.is_some();
-    let mut store = store::Store::open(context.instance, namespace, commit)?;
-    let mut state = store.read()?;
+    let mut store = store::Store::open(
+        context.instance,
+        namespace,
+        commit && args.action.changes_store(),
+    )?;
+    let mut state = match store.read() {
+        Err(error) if matches!(&args.action, Action::Backup(c) if c.restores()) => {
+            return Err(backup::unreadable(error));
+        }
+        result => result?,
+    };
     if args.action.readonly() {
         let reply = match &args.action {
             Action::Clients(clients::Command::Status) => state.client_status(context)?,
@@ -648,11 +695,23 @@ fn execute(
             Action::Sources => mounts::sources(context, namespace.mode)?,
             Action::Shared(command) => state.view_shared(context, command)?,
             Action::Profile(command) => state.view_profile(context, command)?,
+            Action::Custody(_) => backup::custody_status(context, namespace, &state)?,
             _ => state.read_command(context, &args.action)?,
         };
         store.current()?;
         recheck()?;
         return Ok(reply);
+    }
+    if !args.action.changes_store() {
+        return backup::create(
+            context,
+            namespace,
+            &store,
+            state,
+            args,
+            confirmation_scope,
+            recheck,
+        );
     }
     let id = args
         .mutation_id
@@ -670,7 +729,7 @@ fn execute(
     ))?;
     // Several assistants use one shared store. The same mutation of another
     // one is a different request and never a replay.
-    let request = if matches!(args.action, Action::Shared(_)) {
+    let request = if namespace.shared {
         digest(&("uia-shared-request/v1", request, &context.catalog.instance))?
     } else {
         request
@@ -688,10 +747,14 @@ fn execute(
         }
         // Return only the original receipt. Never re-release content or
         // reconstruct an approval that may already have been withdrawn.
-        return Ok(
-            json!({"state": "replayed", "mutation_id": id, "revision": receipt.revision,
-            "record_revision": receipt.record_revision, "receipt": receipt.request }),
-        );
+        let mut reply = json!({"state": "replayed", "mutation_id": id, "revision": receipt.revision,
+            "record_revision": receipt.record_revision, "receipt": receipt.request });
+        // The change of the key is done. Only its clean-up may still be open.
+        if commit && matches!(args.action, Action::Custody(_)) {
+            recheck()?;
+            reply["previous_key_removed"] = json!(store.retire_keys().unwrap_or(false));
+        }
+        return Ok(reply);
     }
     let mounted = match &args.action {
         Action::Mount(mount) => Some(mount.probe(context, namespace.mode)?),
@@ -703,6 +766,14 @@ fn execute(
     };
     let recipient = match &args.action {
         Action::Shared(command) => command.recipient(context)?,
+        _ => None,
+    };
+    let rotation = match &args.action {
+        Action::Custody(_) => Some(store.review_rotation(&state)?),
+        _ => None,
+    };
+    let restore = match &args.action {
+        Action::Backup(command) => Some(backup::load(context, namespace, command)?),
         _ => None,
     };
     // Preview and confirmation of a bound grant name the same device grant. A
@@ -743,28 +814,41 @@ fn execute(
         }
         _ => token,
     };
+    // The token already names the exact head that a restore replaces.
+    let token = if let Some((_, target, _)) = &rotation {
+        digest(&("uia-space-rotation-review/v1", token, target))?.to_string()
+    } else if let Some(loaded) = &restore {
+        digest(&("uia-space-restore-review/v1", token, loaded.section.digest))?.to_string()
+    } else {
+        token
+    };
     if args.confirm.as_ref().is_some_and(|value| value != &token) {
         return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
     }
-    if !state.make_room(
-        1 + projects.len(),
-        matches!(&args.action, Action::Remote(c) if c.cleanup())
-            || matches!(&args.action, Action::Shared(c) if c.cleanup())
-            || matches!(
-                args.action,
-                Action::Revoke(_)
-                    | Action::Forget { .. }
-                    | Action::ForgetTurn { .. }
-                    | Action::Clients(clients::Command::Revoke | clients::Command::Unproject(_))
-            ),
-    ) {
+    // A restore drops every receipt and needs no room for its own.
+    if restore.is_none()
+        && !state.make_room(
+            1 + projects.len(),
+            matches!(&args.action, Action::Remote(c) if c.cleanup())
+                || matches!(&args.action, Action::Shared(c) if c.cleanup())
+                || matches!(
+                    args.action,
+                    Action::Revoke(_)
+                        | Action::Forget { .. }
+                        | Action::ForgetTurn { .. }
+                        | Action::Clients(clients::Command::Revoke | clients::Command::Unproject(_))
+                ),
+        )
+    {
         return Err(HostError::Busy(
             "Belegspeicher voll. Widerrufe oder lösche zuerst nicht mehr benötigte Freigaben."
                 .into(),
         ));
     }
-    let next = state
-        .revision
+    let next = restore
+        .as_ref()
+        .map_or(0, |loaded| loaded.section.revision)
+        .max(state.revision)
         .checked_add(1)
         .and_then(NonZeroU64::new)
         .ok_or_else(unavailable)?;
@@ -774,6 +858,14 @@ fn execute(
         }
         Action::Shared(command) => {
             state.change_shared(context, command, body, next, commit, recipient.as_ref())?
+        }
+        Action::Custody(_) => backup::review(rotation.ok_or_else(unavailable)?),
+        Action::Backup(_) => {
+            let loaded = restore.ok_or_else(unavailable)?;
+            let (merged, outcome) =
+                backup::merge(context, namespace, state, loaded, next, commit)?;
+            state = merged;
+            outcome
         }
         _ => state.apply(context, &args.action, body, next, commit, mounted.as_ref())?,
     };
@@ -803,7 +895,7 @@ fn execute(
             record_revision: outcome.record_revision,
         },
     );
-    store.commit(&state, outcome.deadline, || {
+    let check = || {
         if projects
             .iter()
             .any(|pin| !pin.current(&state, context, outcome.deadline))
@@ -821,6 +913,14 @@ fn execute(
             return Err(HostError::Revoked);
         }
         recheck()
-    })?;
+    };
+    match &args.action {
+        Action::Custody(_) => {
+            let removed = store.rotate(&state, outcome.deadline, check)?;
+            report["details"]["previous_key_removed"] = json!(removed);
+        }
+        Action::Backup(_) => store.install_restored(&state, outcome.deadline, check)?,
+        _ => store.commit(&state, outcome.deadline, check)?,
+    }
     Ok(report)
 }

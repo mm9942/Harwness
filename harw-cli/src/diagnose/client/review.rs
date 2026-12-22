@@ -892,3 +892,190 @@ struct Recording<'a> {
     until: Instant,
     still_allowed: &'a dyn Fn() -> bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use harw_protocol::endpoint::{EndpointFeature, StandingGrant, StandingRow};
+    use harw_types::{DeviceId, TenantId};
+
+    use super::{
+        super::{merge, standing_handle},
+        *,
+    };
+
+    const BINDING: &str = "source";
+
+    fn node(name: &str) -> Result<NodeId, String> {
+        NodeId::try_from_str(name).map_err(|_| DISABLED.into())
+    }
+
+    fn viewer() -> Result<DiagnosticViewer, String> {
+        Ok(DiagnosticViewer {
+            tenant: TenantId::try_from_str("tenant").map_err(|_| DISABLED)?,
+            device: DeviceId::try_from_str("laptop").map_err(|_| DISABLED)?,
+            node: node("laptop-node")?,
+            key_fingerprint: [1; 32],
+            membership_revision: 3,
+        })
+    }
+
+    fn detail(kind: EndpointKind, domain: DiagnosticDomain, epoch: u64) -> Result<Detail, String> {
+        let server = kind == EndpointKind::Server;
+        let phone = DeviceId::try_from_str("phone-device").map_err(|_| DISABLED)?;
+        Ok(Detail {
+            target: EndpointRef {
+                node: node(if server { "server" } else { "phone" })?,
+                runtime_epoch: epoch,
+                grant_revision: 1,
+                route_epoch: 3,
+            },
+            kind,
+            domain,
+            tenant: TenantId::try_from_str("tenant").map_err(|_| DISABLED)?,
+            issuer: node("server")?,
+            owner: "owner".into(),
+            device: (!server).then_some(phone),
+            protocol: 2,
+            features: vec![EndpointFeature::Presence],
+            presence: EndpointPresence::Reachable,
+            observed_at: epoch,
+            remaining_secs: 600,
+            rights: StandingGrant::terms(true, true).rights,
+        })
+    }
+
+    fn standing(connected: Option<&Detail>) -> Result<StandingRow, String> {
+        Ok(StandingRow {
+            id: 7,
+            node: node("phone")?,
+            device: DeviceId::try_from_str("phone-device").map_err(|_| DISABLED)?,
+            domain: DiagnosticDomain::Ui,
+            terms: StandingGrant::terms(true, true),
+            since: 5,
+            target: connected.map(|detail| detail.target.clone()),
+        })
+    }
+
+    fn listed(grants: Option<Vec<StandingRow>>, details: Vec<Detail>) -> Result<Listing, String> {
+        let found = details
+            .into_iter()
+            .map(|detail| (detail.to_v1(), Some(detail)))
+            .collect();
+        merge(BINDING, &viewer()?, grants, found, false)
+    }
+
+    fn handle_of(listing: &Listing) -> Result<String, String> {
+        let row = listing.rows.first().ok_or("row")?;
+        row.handle.clone().ok_or_else(|| "handle".into())
+    }
+
+    #[test]
+    fn a_failure_is_a_closed_name_and_never_the_text() -> Result<(), String> {
+        for (text, failure) in [
+            (LOST.to_owned(), Failure::Lost),
+            (CHANGED.to_owned(), Failure::NotShared),
+            (UNSUPPORTED.to_owned(), Failure::Unsupported),
+            (INVALID.to_owned(), Failure::Refused),
+            (DISABLED.to_owned(), Failure::Refused),
+            (message(SdkError::RemoteCall(Call::Busy)), Failure::Busy),
+            ("studio.onion: secret".to_owned(), Failure::Unknown),
+        ] {
+            assert_eq!(Failure::of(&text), failure);
+        }
+        assert_eq!(Failure::answered(&Reply::Busy), Some(Failure::Busy));
+        assert_eq!(
+            Failure::answered(&Reply::Unavailable),
+            Some(Failure::Refused)
+        );
+        assert_eq!(Failure::answered(&Reply::Conflict), Some(Failure::Refused));
+        assert_eq!(Failure::answered(&Reply::Unsubscribed { id: 1 }), None);
+        let names = serde_json::to_string(&[Failure::NotShared, Failure::TimedOut])
+            .map_err(|_| DISABLED)?;
+        assert_eq!(names, r#"["not_shared","timed_out"]"#);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_standing_phone_grant_can_be_pinned() -> Result<(), String> {
+        let phone = detail(EndpointKind::Android, DiagnosticDomain::Ui, 2)?;
+        let timed = listed(Some(Vec::new()), vec![phone.clone()])?;
+        assert!(pin_of(BINDING, &timed, &handle_of(&timed)?).is_err());
+
+        let grant = standing(Some(&phone))?;
+        let handle = standing_handle(BINDING, &viewer()?, &grant)?;
+        let connected = listed(Some(vec![grant]), vec![phone.clone()])?;
+        let away = listed(Some(vec![standing(None)?]), Vec::new())?;
+        let pin = EndpointPin::Phone { handle };
+        assert!(pin.valid());
+        for listing in [&connected, &away] {
+            let EndpointPin::Phone { handle } = &pin else {
+                return Err("pin".into());
+            };
+            assert_eq!(pin_of(BINDING, listing, handle)?, pin);
+        }
+        assert!(find(BINDING, &connected, &pin).is_ok());
+        assert_eq!(
+            find(BINDING, &away, &pin).err(),
+            Some(Failure::NotConnected)
+        );
+        // The same phone under a timed grant is not the pinned source.
+        assert_eq!(find(BINDING, &timed, &pin).err(), Some(Failure::NotShared));
+        // Without the list of all standing grants nothing is known to be gone.
+        let silent = listed(None, Vec::new())?;
+        assert_eq!(find(BINDING, &silent, &pin).err(), Some(Failure::Unknown));
+        assert!(pin_of(BINDING, &silent, "0123").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_keeps_its_pin_over_a_new_share_but_is_never_ambiguous() -> Result<(), String> {
+        let server = |epoch| detail(EndpointKind::Server, DiagnosticDomain::Chat, epoch);
+        let first = listed(None, vec![server(1)?])?;
+        let pin = pin_of(BINDING, &first, &handle_of(&first)?)?;
+        assert!(pin.valid() && pin.kind() == EndpointKind::Server);
+        let renewed = listed(None, vec![server(2)?])?;
+        assert_ne!(handle_of(&first)?, handle_of(&renewed)?);
+        assert!(find(BINDING, &renewed, &pin).is_ok());
+
+        let twice = listed(None, vec![server(1)?, server(2)?])?;
+        assert_eq!(find(BINDING, &twice, &pin).err(), Some(Failure::Refused));
+        assert_eq!(
+            find("other gateway", &first, &pin).err(),
+            Some(Failure::NotShared)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_compares_only_two_recordable_sources() -> Result<(), String> {
+        let server = detail(EndpointKind::Server, DiagnosticDomain::Chat, 1)?;
+        let phone = detail(EndpointKind::Android, DiagnosticDomain::Ui, 1)?;
+        let grant = standing(Some(&phone))?;
+        let both = listed(Some(vec![grant]), vec![phone, server.clone()])?;
+        let rows: Vec<_> = both.rows.iter().enumerate().collect();
+        let pair = comparable(&rows).ok_or("pair")?;
+        assert_eq!(pair.map(|(place, ..)| place), [1, 0]);
+        assert_eq!(recordable(&rows).map(|(place, _)| place), Some(1));
+        assert!(comparable(&rows[..1]).is_none());
+        assert_eq!(recordable(&rows[..1]).map(|(place, _)| place), Some(0));
+
+        let mut read_only = server;
+        read_only.rights = StandingGrant::terms(false, true).rights;
+        let closed = listed(None, vec![read_only])?;
+        let rows: Vec<_> = closed.rows.iter().enumerate().collect();
+        assert!(comparable(&rows).is_none() && recordable(&rows).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_is_never_longer_than_approved_or_shared() -> Result<(), String> {
+        let mut server = detail(EndpointKind::Server, DiagnosticDomain::Chat, 1)?;
+        server.remaining_secs = 20;
+        let short = listed(None, vec![server])?;
+        let row = short.rows.first().ok_or("row")?;
+        assert_eq!(capture_secs(row, 30, Duration::from_secs(60)), 15);
+        assert_eq!(capture_secs(row, 10, Duration::from_secs(60)), 10);
+        assert_eq!(capture_secs(row, 30, Duration::from_secs(7)), 7);
+        Ok(())
+    }
+}

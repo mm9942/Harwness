@@ -94,6 +94,9 @@ impl SessionHost {
         if self.inner.is_draining() || mount.owner.tenant != tenant {
             return Err(unavailable());
         }
+        if !self.inner.is_ordinary_session(session) {
+            return Err(unavailable());
+        }
         let slot = self.inner.slot(session)?;
         let state = slot.lock()?;
         if state.ephemeral

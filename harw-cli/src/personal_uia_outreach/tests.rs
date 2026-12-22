@@ -789,6 +789,8 @@ fn one_call_may_set_quiet_hours_and_raise_but_needs_a_review() -> TestResult {
         time_zone: Some("Europe/Berlin".into()),
         quiet_from: Some("22:00".into()),
         quiet_until: Some("08:00".into()),
+        allow_kind: Vec::new(),
+        stop_kind: Vec::new(),
         confirm: None,
     };
     let mut outbox = Outbox::default();

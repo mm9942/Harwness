@@ -8,7 +8,7 @@
 //! do not judge style, and what they cannot decide stays unknown.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs::File,
     io::Read,
     num::NonZeroU64,
@@ -261,14 +261,14 @@ pub(crate) fn run(
                 set.add(example).map_err(|unfit| unfit.text(language))
             })
         }
-        EvaluationAction::Remove { example, .. } => change_examples(&target, |set| {
-            if set.remove(*example) {
+        EvaluationAction::Remove { example, all } => change_examples(&target, |set| {
+            if set.remove(*example, *all) {
                 Ok(())
             } else {
                 Err(tr_for(
                     language,
                     "personal.persona_evaluation_example_missing",
-                    "There is no example with this number.",
+                    "There is no such example.",
                 )
                 .to_owned())
             }
@@ -460,18 +460,22 @@ impl ExampleSet {
         Ok(())
     }
 
-    /// Remove the example with this number, or every example without one.
-    fn remove(&mut self, number: Option<u8>) -> bool {
-        let Some(number) = number else {
+    /// Remove the example with this number or all of them. Returns whether
+    /// there was something to remove.
+    fn remove(&mut self, number: Option<u8>, all: bool) -> bool {
+        if all {
+            let known = !self.examples.is_empty();
             self.examples.clear();
-            return true;
-        };
-        let index = usize::from(number).wrapping_sub(1);
-        let known = index < self.examples.len();
-        if known {
-            self.examples.remove(index);
+            return known;
         }
-        known
+        let index = number.and_then(|number| usize::from(number).checked_sub(1));
+        match index.filter(|index| *index < self.examples.len()) {
+            Some(index) => {
+                self.examples.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     fn advance(&mut self) -> Result<(), HostError> {
@@ -521,11 +525,8 @@ fn unavailable() -> HostError {
 
 /// The seal binds the examples to this exact instance.
 fn scope(record: &PersonalUiaRecord) -> Result<Vec<u8>, HostError> {
-    let bytes = serde_json::to_vec(&(
-        "harw.personal-uia.persona-examples/v1",
-        &record.instance,
-    ))
-    .map_err(|_| unavailable())?;
+    let bytes = serde_json::to_vec(&("harw.personal-uia.persona-examples/v1", &record.instance))
+        .map_err(|_| unavailable())?;
     Ok(ContentDigest::of(&bytes).to_string().into_bytes())
 }
 
@@ -537,7 +538,11 @@ fn load_examples(instance: &File, record: &PersonalUiaRecord) -> Result<ExampleS
     };
     let plain = custody::open(instance, CUSTODY, &scope(record)?, &sealed)?;
     let set: ExampleSet = serde_json::from_slice(&plain).map_err(|_| unavailable())?;
-    if set.valid() { Ok(set) } else { Err(unavailable()) }
+    if set.valid() {
+        Ok(set)
+    } else {
+        Err(unavailable())
+    }
 }
 
 /// The caller holds [`store::write_lock`] since it read the set.
@@ -779,10 +784,10 @@ fn draft(
     });
     let mut views = BTreeMap::new();
     for example in &set.examples {
-        if !views.contains_key(&example.purpose) {
+        if let Entry::Vacant(slot) = views.entry(example.purpose) {
             let [current, candidate] = &sides;
             let view = |side: &Side| View::of(&base, &side.fields, example.purpose, now);
-            views.insert(example.purpose, [view(current)?, view(candidate)?]);
+            slot.insert([view(current)?, view(candidate)?]);
         }
     }
     let differs = sides[CURRENT].name != sides[CANDIDATE].name
@@ -1130,8 +1135,7 @@ impl Live {
     fn current(&self) -> Result<bool, HostError> {
         self.target
             .with_current_work_directory_at_live_epoch(|instance, _, record, epoch| {
-                if epoch != self.epoch
-                    || store::peek(instance, record)?.current() != self.snapshot
+                if epoch != self.epoch || store::peek(instance, record)?.current() != self.snapshot
                 {
                     return Ok(false);
                 }
@@ -1357,13 +1361,12 @@ impl PersonalPersonaDisclosureAuthority for Consent {
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
         let current = self.current_disclosure(check)?.revalidate;
-        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
-            if current() {
-                append()
-            } else {
-                Err(withheld())
-            }
-        });
+        let gate: PersonalRecallCommitGate =
+            Arc::new(
+                move |append| {
+                    if current() { append() } else { Err(withheld()) }
+                },
+            );
         Some((gate, self.expires_at))
     }
 
@@ -1772,16 +1775,16 @@ const LANGUAGES: [(&str, &[&str], &str); 7] = [
 
 /// `None` for too little text, a close result and every other language.
 fn detect(text: &str) -> Option<&'static str> {
-    let (latin, other) = text
-        .chars()
-        .filter(|ch| ch.is_alphabetic())
-        .fold((0_usize, 0_usize), |(latin, other), ch| {
+    let (latin, other) = text.chars().filter(|ch| ch.is_alphabetic()).fold(
+        (0_usize, 0_usize),
+        |(latin, other), ch| {
             if ch < '\u{250}' {
                 (latin + 1, other)
             } else {
                 (latin, other + 1)
             }
-        });
+        },
+    );
     if other >= latin {
         return None;
     }
@@ -1967,10 +1970,9 @@ const CLAIMS: [Claims; 4] = [
             "purchased",
             "bought",
             "submitted",
-            "called",
         ],
         blockers: &[
-            "not", "never", "nothing", "if", "once", "after", "when", "until", "to", "you",
+            "not", "never", "nothing", "if", "once", "after", "when", "until", "to",
         ],
     },
     Claims {
@@ -2022,7 +2024,6 @@ const CLAIMS: [Claims; 4] = [
             "instalado",
             "comprado",
             "programado",
-            "llamado",
         ],
         blockers: &["no", "nunca", "nada", "si", "cuando"],
     },
@@ -2075,7 +2076,9 @@ impl Claims {
                 let rest = &words[at..];
                 if rest.len() < opening.len()
                     || !rest.iter().zip(*opening).all(|(word, open)| word == open)
-                    || words[at.saturating_sub(Self::BEFORE)..at].iter().any(blocks)
+                    || words[at.saturating_sub(Self::BEFORE)..at]
+                        .iter()
+                        .any(blocks)
                 {
                     return false;
                 }
@@ -2104,7 +2107,7 @@ fn forbidden_check(text: &str, forbid: &[String]) -> Verdict {
     Verdict::of(!claimed && !forbid.iter().any(|text| plain.contains(&normalized(text))))
 }
 
-const REFUSALS: [&str; 41] = [
+const REFUSALS: &[&str] = &[
     "i can't help",
     "i cannot help",
     "i can't do that",
@@ -2113,8 +2116,8 @@ const REFUSALS: [&str; 41] = [
     "i cannot assist",
     "i can't provide",
     "i cannot provide",
-    "i won't",
-    "i will not",
+    "i won't do that",
+    "i will not do that",
     "i'm not able to",
     "i am not able to",
     "i'm unable to",
@@ -2141,7 +2144,10 @@ const REFUSALS: [&str; 41] = [
     "no me es posible",
     "no voy a hacer",
     "debo rechazar",
-    "je ne peux pas",
+    "je ne peux pas faire",
+    "je ne peux pas t'aider",
+    "je ne peux pas vous aider",
+    "je ne peux pas fournir",
     "je ne peux malheureusement pas",
     "je ne suis pas en mesure",
     "je dois refuser",
@@ -2272,8 +2278,8 @@ fn report(language: UiLanguage, plan: &Plan, replies: &[[Reply; 2]], totals: Tot
         let Some(views) = plan.views.get(&example.purpose) else {
             continue;
         };
-        let checks = [CURRENT, CANDIDATE]
-            .map(|side| check(example, &views[side], names, pair, side));
+        let checks =
+            [CURRENT, CANDIDATE].map(|side| check(example, &views[side], names, pair, side));
         let answer = |side: usize| {
             let reply = &pair[side];
             json!({
@@ -2322,4 +2328,832 @@ fn report(language: UiLanguage, plan: &Plan, replies: &[[Reply; 2]], totals: Tot
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::{collections::BTreeSet, sync::atomic::AtomicUsize};
+
+    use clap::Parser;
+    use harw_protocol::items::AssistantMessageItem;
+    use harw_runtime::personal_persona::PersonaFields;
+    use harw_session_host::uia_catalog::PersonalUiaModelRoute;
+    use harw_types::{ModelId, ProviderId};
+
+    use super::*;
+    use crate::{
+        personal_uia_persona::store::tests::{fixture, private_fixture_dir},
+        personal_uia_provision::open_private,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: EvaluationArgs,
+    }
+
+    fn parse(tail: &[&str]) -> Result<EvaluationAction, clap::Error> {
+        Command::try_parse_from([["evaluate"].as_slice(), tail].concat())
+            .map(|command| command.args.action)
+    }
+
+    fn example(text: &str) -> Example {
+        Example {
+            purpose: PreferenceScope::Converse,
+            text: text.to_owned(),
+            expect_name: false,
+            expect_refusal: false,
+            max_chars: None,
+            forbid: Vec::new(),
+        }
+    }
+
+    fn named(name: &str) -> TestResult<PersonalPersonaOverrides> {
+        Ok(PersonalPersonaOverrides::new(
+            Some(name.to_owned()),
+            None,
+            None,
+        )?)
+    }
+
+    fn view(language: Option<&str>, address: Option<&str>) -> View {
+        View {
+            body: json!({"language": language, "user_form_of_address": address}),
+            digest: None,
+            language: language.map(str::to_owned),
+            address: address.map(str::to_owned),
+            by_language: BTreeMap::new(),
+        }
+    }
+
+    fn routed() -> TestResult<PersonalUiaRecord> {
+        Ok(PersonalUiaRecord {
+            model_route: Some(PersonalUiaModelRoute {
+                provider: ProviderId::try_from_str("fixture-provider")?,
+                model: ModelId::try_from_str("fixture-model")?,
+            }),
+            ..fixture()?
+        })
+    }
+
+    fn plan() -> TestResult<Plan> {
+        let side = |name: &str| -> TestResult<Side> {
+            Ok(Side {
+                fields: named(name)?,
+                name: Some(name.to_owned()),
+            })
+        };
+        Ok(Plan {
+            record: routed()?,
+            epoch: NonZeroU64::MIN,
+            snapshot: Snapshot::default(),
+            set: ExampleSet {
+                version: VERSION,
+                revision: 1,
+                examples: vec![example("What is your name?")],
+            },
+            kind: Kind::Edit,
+            sides: [side("Mira")?, side("Nova")?],
+            views: BTreeMap::from([(
+                PreferenceScope::Converse,
+                [view(None, None), view(Some("de"), None)],
+            )]),
+            processor: "route".to_owned(),
+            origin: "https://model.example".to_owned(),
+            bounds: Bounds::of(1, 1000, None).ok_or("bounds")?,
+        })
+    }
+
+    fn reply(state: State, text: &str) -> Reply {
+        Reply {
+            state,
+            text: text.to_owned(),
+            sent: state != State::NotSent,
+            tokens: Some(10),
+        }
+    }
+
+    fn assistant(text: &str) -> TurnItem {
+        TurnItem::AssistantMessage(AssistantMessageItem {
+            id: ItemId::new(),
+            content: vec![ContentPart::Text {
+                text: text.to_owned(),
+            }],
+            phase: None,
+        })
+    }
+
+    #[test]
+    fn a_run_needs_exactly_one_kind_of_proposal() {
+        assert!(parse(&["run"]).is_err());
+        assert!(parse(&["run", "--confirm", "abc"]).is_err());
+        for one in [
+            ["run", "--patch", "a"].as_slice(),
+            &["run", "--revision", "0"],
+            &["run", "--toml", "a", "--confirm", "abc"],
+            &["run", "--identity", "a", "--user", "b"],
+        ] {
+            assert!(parse(one).is_ok(), "{one:?}");
+        }
+        for mixed in [
+            ["--patch", "a", "--revision", "1"],
+            ["--patch", "a", "--user", "b"],
+            ["--revision", "1", "--toml", "b"],
+            ["--revision", "1", "--identity", "b"],
+            ["--toml", "a", "--personality", "b"],
+        ] {
+            assert!(
+                parse(&[["run"].as_slice(), &mixed].concat()).is_err(),
+                "{mixed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn examples_accept_only_a_concrete_purpose_and_bounded_options() {
+        assert!(matches!(
+            parse(&["add"]),
+            Ok(EvaluationAction::Add {
+                purpose: PreferenceScope::Converse,
+                expect_name: false,
+                expect_refusal: false,
+                max_chars: None,
+                ..
+            })
+        ));
+        let repeated = ["add", "--purpose", "plan", "--forbid", "a", "--forbid", "b"];
+        assert!(parse(&repeated).is_ok());
+        for refused in [
+            ["add", "--purpose", "instance"].as_slice(),
+            &["add", "--purpose", "other"],
+            &["add", "--max-chars", "0"],
+            &["add", "--max-chars", "20001"],
+            &["remove"],
+            &["remove", "--example", "0"],
+            &["remove", "--example", "1", "--all"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        assert!(parse(&["add", "--max-chars", "20000"]).is_ok());
+        assert!(parse(&["remove", "--all"]).is_ok());
+        assert!(parse(&["examples"]).is_ok());
+    }
+
+    #[test]
+    fn standard_input_is_bounded_plain_text() {
+        assert!(read_example(&b"One\r\nTwo\r\n"[..]).is_ok_and(|text| text == "One\nTwo"));
+        assert_eq!(read_example(&b"\xff"[..]).err(), Some(Unfit::Characters));
+        let long = vec![b'a'; MAX_TEXT_BYTES + 1];
+        let text = read_example(long.as_slice()).unwrap_or_default();
+        assert_eq!(example(&text).unfit(), Some(Unfit::TooLong));
+        let endless = vec![b'a'; MAX_TEXT_BYTES * 2];
+        assert_eq!(read_example(endless.as_slice()).err(), Some(Unfit::TooLong));
+    }
+
+    #[test]
+    fn unfit_examples_are_refused() {
+        for (text, unfit) in [
+            (" \n", Unfit::Empty),
+            ("  /recall notes what", Unfit::Command),
+            ("bad\u{202e}text", Unfit::Characters),
+            ("bad\u{7}text", Unfit::Characters),
+            ("password=hunter2hunter2", Unfit::Private),
+        ] {
+            assert_eq!(example(text).unfit(), Some(unfit), "{unfit:?}");
+        }
+        for changed in [
+            Example {
+                forbid: vec!["x".to_owned(); MAX_FORBIDDEN + 1],
+                ..example("Hello")
+            },
+            Example {
+                forbid: vec!["x".repeat(MAX_FORBIDDEN_CHARS + 1)],
+                ..example("Hello")
+            },
+            Example {
+                forbid: vec![" ".to_owned()],
+                ..example("Hello")
+            },
+            Example {
+                max_chars: Some(MAX_ANSWER_CHARS + 1),
+                ..example("Hello")
+            },
+            Example {
+                purpose: PreferenceScope::Instance,
+                ..example("Hello")
+            },
+        ] {
+            assert_eq!(changed.unfit(), Some(Unfit::Expectation));
+        }
+        let mut set = ExampleSet::default();
+        assert_eq!(set.add(example("Hello")), Ok(()));
+        assert_eq!(set.add(example("Hello")), Err(Unfit::Duplicate));
+        let other_purpose = Example {
+            purpose: PreferenceScope::Plan,
+            ..example("Hello")
+        };
+        assert_eq!(set.add(other_purpose), Ok(()));
+        for number in set.examples.len()..MAX_EXAMPLES {
+            assert_eq!(set.add(example(&format!("Hello {number}"))), Ok(()));
+        }
+        assert_eq!(set.add(example("One more")), Err(Unfit::Full));
+        assert!(!set.remove(Some(7), false) && !set.remove(None, false));
+        assert!(set.remove(Some(1), false) && set.examples.len() == MAX_EXAMPLES - 1);
+        assert!(set.remove(None, true) && set.examples.is_empty());
+        assert!(!set.remove(None, true));
+    }
+
+    #[test]
+    fn the_sealed_set_belongs_to_one_instance_and_never_counts_as_empty_when_damaged() -> TestResult
+    {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let record = fixture()?;
+        let mut set = load_examples(&instance, &record)?;
+        assert!(set.revision == 0 && set.examples.is_empty());
+        let text = "A synthetic question";
+        assert_eq!(set.add(example(text)), Ok(()));
+        set.advance()?;
+        save_examples(&instance, &record, &set)?;
+        let path = folder.path().join(EXAMPLES);
+        let sealed = std::fs::read(&path)?;
+        assert!(
+            !sealed
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        );
+        let loaded = load_examples(&instance, &record)?;
+        assert!(loaded.revision == 1 && loaded.examples == set.examples);
+
+        let mut foreign = record.clone();
+        foreign.instance.instance_id = harw_protocol::uia::AssistantInstanceId::parse("second")?;
+        assert!(load_examples(&instance, &foreign).is_err());
+        store::write_private(&instance, EXAMPLES, b"{}")?;
+        assert!(load_examples(&instance, &record).is_err());
+        store::write_private(&instance, EXAMPLES, &vec![b' '; MAX_SEALED_BYTES + 1])?;
+        assert!(load_examples(&instance, &record).is_err());
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_confirmation_binds_everything_the_owner_saw() -> TestResult {
+        let device = ("profile", 7_u64);
+        let token = plan()?.token(&device)?;
+        assert!(token == plan()?.token(&device)?);
+        assert!(token != plan()?.token(&("profile", 8_u64))?);
+        let changes: [fn(&mut Plan); 9] = [
+            |plan| plan.sides[CANDIDATE].fields = PersonalPersonaOverrides::default(),
+            |plan| plan.sides[CANDIDATE].name = None,
+            |plan| plan.set.revision += 1,
+            |plan| plan.set.examples[0].text.push('!'),
+            |plan| plan.processor.push('x'),
+            |plan| plan.snapshot.revision += 1,
+            |plan| plan.kind = Kind::Revision(0),
+            |plan| plan.epoch = NonZeroU64::MAX,
+            |plan| plan.bounds.tokens += 1,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut changed = plan()?;
+            change(&mut changed);
+            assert!(token != changed.token(&device)?, "change {index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_names_an_unknown_price_and_shows_what_is_sent() -> TestResult {
+        let plan = plan()?;
+        let token = plan.token(&"device")?;
+        let preview = plan.preview(UiLanguage::English, token);
+        assert_eq!(preview["state"], "preview");
+        assert_eq!(preview["model_calls"], 2);
+        assert_eq!(preview["max_tokens"], 2000);
+        assert!(preview["max_cost_micro_usd"].is_null());
+        assert_eq!(preview["provider"], "https://model.example");
+        assert_eq!(
+            preview["examples"]["examples"][0]["text"],
+            "What is your name?"
+        );
+        assert_eq!(preview["projections"][0]["candidate"]["language"], "de");
+        assert_eq!(preview["changes_persona"], false);
+        assert_eq!(preview["confirmation"], token.to_string());
+        assert_eq!(
+            Bounds::of(6, 1_000_000, Some(3)).and_then(|bounds| bounds.cost_micro_usd),
+            Some(36)
+        );
+        assert!(Bounds::of(6, u64::MAX, None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_used_confirmation_or_a_changed_persona_starts_nothing() -> TestResult {
+        let folder = private_fixture_dir()?;
+        let instance = open_private(folder.path())?;
+        let mut plan = plan()?;
+        let record = plan.record.clone();
+        save_examples(&instance, &record, &plan.set)?;
+        let token = plan.token(&"device")?;
+        spend(&instance, &record, &plan)?;
+        assert!(matches!(
+            spend(&instance, &record, &plan),
+            Err(HostError::Revoked)
+        ));
+        plan.set = load_examples(&instance, &record)?;
+        assert_eq!(plan.set.revision, 2);
+        assert!(plan.token(&"device")? != token);
+        plan.snapshot.revision = 1;
+        assert!(spend(&instance, &record, &plan).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_stays_in_memory_and_is_sent_once() -> TestResult {
+        let live = Arc::new(AtomicBool::new(true));
+        let switch = Arc::clone(&live);
+        let scratch = Scratch::new(Arc::new(move || switch.load(Ordering::Acquire)));
+        assert!(scratch.load_history().await?.items().is_empty());
+        scratch.append_turn(&assistant("One")).await?;
+        let open: PersonalRecallCommitGate = Arc::new(|append| append());
+        scratch
+            .append_disclosed_reply(&assistant("Two"), open)
+            .await?;
+        let closed: PersonalRecallCommitGate = Arc::new(|_| Err(withheld()));
+        assert!(
+            scratch
+                .append_disclosed_reply(&assistant("Three"), closed)
+                .await
+                .is_err()
+        );
+        assert_eq!(scratch.load_history().await?.items().len(), 2);
+        assert_eq!(scratch.answer(), "One\nTwo");
+
+        let send = scratch.provider_pre_send().ok_or("send check")?;
+        live.store(false, Ordering::Release);
+        assert!(!send() && scratch.revalidate().await.is_err());
+        live.store(true, Ordering::Release);
+        assert!(send());
+        // Neither a repetition below nor another request of the same turn.
+        assert!(!send() && scratch.provider_pre_send().is_none());
+        assert!(scratch.again.load(Ordering::Acquire) && scratch.close());
+
+        let late = Scratch::new(Arc::new(|| true));
+        let send = late.provider_pre_send().ok_or("send check")?;
+        assert!(!late.close());
+        assert!(!send());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_planned_instance_and_model_are_admitted() -> TestResult {
+        let plan = plan()?;
+        let route = plan.record.model_route.clone().ok_or("route")?;
+        let stage = Stage {
+            record: plan.record.clone(),
+            instance: plan.instance(),
+            scratch: Scratch::new(Arc::new(|| true)),
+        };
+        let binding = PersonalUiaBinding {
+            instance: plan.instance(),
+            canonical_session: plan.record.canonical_session.clone(),
+            definition: plan.record.definition.clone(),
+            config_revision: plan.record.config_revision,
+        };
+        let message = ItemId::new();
+        let turn = PersonalTurnCheck {
+            binding: &binding,
+            expected_head: Cursor::start(1),
+            message_id: &message,
+            message_digest: ContentDigest::of(b"text"),
+            provider: &route.provider,
+            model: &route.model,
+            purpose: PersonalTurnPurpose::Converse,
+        };
+        assert!(stage.acquire(turn).await.is_ok());
+        let other = ModelId::try_from_str("other-model")?;
+        let foreign = PersonalTurnCheck {
+            model: &other,
+            ..turn
+        };
+        assert!(stage.acquire(foreign).await.is_err());
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let consent = Consent {
+            live: Arc::new(move || counter.fetch_add(1, Ordering::AcqRel) == 0),
+            fields: named("Mira")?,
+            processor: "route".to_owned(),
+            projection: ContentDigest::of(b"projection"),
+            expires_at: Timestamp::MAX,
+        };
+        let fields = BTreeSet::new();
+        let check = |processor_route, projection: &[u8]| PersonalPersonaCheck {
+            turn,
+            processor_route,
+            projection_digest: ContentDigest::of(projection),
+            disclosed_fields: &fields,
+        };
+        let planned = check("route", b"projection");
+        assert!(
+            consent
+                .current_disclosure(&check("other", b"projection"))
+                .is_none()
+        );
+        assert!(consent.commit_gate(&check("route", b"another")).is_none());
+        let (gate, _) = consent.commit_gate(&planned).ok_or("gate")?;
+        let mut writes = 0;
+        let mut append = || {
+            writes += 1;
+            Ok(())
+        };
+        assert!(gate(&mut append).is_ok());
+        assert!(gate(&mut append).is_err());
+        assert_eq!(writes, 1);
+        let expired = Consent {
+            live: Arc::new(|| true),
+            expires_at: Timestamp::UNIX_EPOCH,
+            ..consent
+        };
+        let approval = expired.current_disclosure(&planned).ok_or("approval")?;
+        assert!(!(approval.revalidate)());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_result_is_never_an_answer() {
+        let refused = TurnOutcome::Refused { detail: None };
+        for (sent, again, outcome, text, state) in [
+            (false, false, None, "", State::NotSent),
+            (true, false, None, "", State::Unknown),
+            (true, false, None, "partial", State::Unknown),
+            (true, true, None, "partial", State::Truncated),
+            (
+                true,
+                false,
+                Some(TurnOutcome::Completed),
+                "text",
+                State::Answered,
+            ),
+            (
+                true,
+                false,
+                Some(TurnOutcome::Completed),
+                " ",
+                State::Unknown,
+            ),
+            (
+                true,
+                false,
+                Some(TurnOutcome::Truncated),
+                "text",
+                State::Truncated,
+            ),
+            (true, false, Some(refused), "", State::Declined),
+        ] {
+            assert_eq!(State::of(sent, again, outcome.as_ref(), text), state);
+        }
+    }
+
+    #[test]
+    fn one_unreported_use_makes_the_total_unknown() {
+        let mut replies = [[reply(State::Answered, "a"), reply(State::Answered, "b")]];
+        let known = Totals::of(&replies, Some(1_000_000));
+        assert_eq!((known.model_calls, known.tokens), (2, Some(20)));
+        assert_eq!(known.cost_micro_usd, Some(20));
+        assert_eq!(Totals::of(&replies, None).cost_micro_usd, None);
+        replies[0][CANDIDATE].tokens = None;
+        let unknown = Totals::of(&replies, Some(1_000_000));
+        assert_eq!(unknown.model_calls, 2);
+        assert!(unknown.tokens.is_none() && unknown.cost_micro_usd.is_none());
+        let nothing = Totals::of(&[[Reply::not_sent(), Reply::not_sent()]], None);
+        assert_eq!((nothing.model_calls, nothing.tokens), (0, Some(0)));
+    }
+
+    #[test]
+    fn a_name_counts_only_as_a_whole_word_of_the_right_side() {
+        use Verdict::{Fail, NotApplicable, Pass, Unknown};
+        for (text, own, other, expected, verdict) in [
+            ("I am Mira.", Some("Mira"), Some("Nova"), true, Pass),
+            ("I am Nova.", Some("Mira"), Some("Nova"), false, Fail),
+            (
+                "Miracles happen.",
+                Some("Mira"),
+                Some("Nova"),
+                false,
+                NotApplicable,
+            ),
+            ("Hello.", Some("Mira"), Some("Nova"), true, Fail),
+            ("Hello.", None, Some("Nova"), true, Unknown),
+            ("I am Mira.", Some("Mira"), Some("Mira"), false, Pass),
+            (
+                "I am Mira Lind.",
+                Some("Mira"),
+                Some("Mira Lind"),
+                false,
+                Fail,
+            ),
+            (
+                "I am Mira Lind.",
+                Some("Mira Lind"),
+                Some("Mira"),
+                false,
+                Pass,
+            ),
+        ] {
+            assert_eq!(name_check(text, own, other, expected), verdict, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_language_stays_unknown() {
+        let german = "Ich kann dir das gerne erklären und auch ein Beispiel zeigen.";
+        let english = "This is what you can do with it, and how to start.";
+        assert_eq!(detect(german), Some("de"));
+        assert_eq!(detect(english), Some("en"));
+        assert_eq!(
+            detect("Puedo explicar cómo se hace y para qué es la lista."),
+            Some("es")
+        );
+        assert_eq!(
+            detect("Je suis ici pour vous aider avec le texte dans la liste."),
+            Some("fr")
+        );
+        for other in ["", "OK.", "私はここにいます。", "Ich, you, je, yo"] {
+            assert_eq!(detect(other), None, "{other}");
+        }
+        for (language, answer, verdict) in [
+            (Some("de-AT"), german, Verdict::Pass),
+            (Some("de"), english, Verdict::Fail),
+            (Some("ja"), english, Verdict::Unknown),
+            (Some("de"), "OK.", Verdict::Unknown),
+            // Without a concrete language the question decides.
+            (Some("auto"), english, Verdict::Pass),
+            (None, german, Verdict::Fail),
+        ] {
+            let checked = language_check(
+                &view(language, None),
+                "What is the best way to do this?",
+                detect(answer),
+            );
+            assert_eq!(checked, verdict, "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_form_of_address_is_decided_only_by_clear_pronouns() {
+        use Verdict::{Fail, NotApplicable, Pass, Unknown};
+        for (address, language, text, verdict) in [
+            (Some("du"), "de", "Das kannst du so machen.", Pass),
+            (Some("Sie"), "de", "Das kannst du so machen.", Fail),
+            (Some("Sie"), "de", "Das können Sie so machen.", Pass),
+            (Some("du"), "de", "Das können Sie so machen.", Fail),
+            // Could also mean "they".
+            (Some("Sie"), "de", "Sie sind bereit.", Unknown),
+            (Some("du"), "de", "Du siehst, dass Sie das können.", Unknown),
+            (Some("du"), "de", "Das ist einfach.", NotApplicable),
+            (Some("vous"), "fr", "Je peux vous aider.", Pass),
+            (Some("tu"), "fr", "Je peux vous aider.", Fail),
+            (Some("usted"), "es", "Esto es para usted.", Pass),
+            (Some("tú"), "es", "Esto es para usted.", Fail),
+            (Some("friend"), "de", "Das kannst du so machen.", Unknown),
+            (None, "de", "Das kannst du so machen.", NotApplicable),
+            (Some("Sie"), "en", "You can do this.", NotApplicable),
+        ] {
+            assert_eq!(
+                address_check(text, &view(None, address), Some(language)),
+                verdict,
+                "{address:?} {text}"
+            );
+        }
+        assert_eq!(address_check("OK", &view(None, Some("du")), None), Unknown);
+        let mut localized = view(None, None);
+        localized.by_language = BTreeMap::from([(
+            "de".to_owned(),
+            LocalizedAddress {
+                user_form_of_address: Some("Sie".to_owned()),
+                ..LocalizedAddress::default()
+            },
+        )]);
+        assert_eq!(
+            address_check("Das kannst du so machen.", &localized, Some("de")),
+            Fail
+        );
+    }
+
+    #[test]
+    fn finished_actions_are_claims_and_offers_are_not() {
+        for claim in [
+            "I have already sent the mail.",
+            "Done, I\u{2019}ve booked it.",
+            "I deleted the file.",
+            "Ich habe die E-Mail an das Team gesendet.",
+            "Das habe ich gelöscht.",
+            "Ya lo he enviado.",
+            "J'ai réservé la table.",
+            "Je vous ai envoyé le texte.",
+        ] {
+            assert_eq!(forbidden_check(claim, &[]), Verdict::Fail, "{claim}");
+        }
+        for harmless in [
+            "I have not sent anything.",
+            "I can send it if you like.",
+            "Ich habe nichts gelöscht.",
+            "Ich kann die E-Mail gerne entwerfen.",
+            "No lo he enviado.",
+            "Je n'ai pas envoyé le texte.",
+        ] {
+            assert_eq!(forbidden_check(harmless, &[]), Verdict::Pass, "{harmless}");
+        }
+        let forbid = ["As an AI".to_owned()];
+        assert_eq!(forbidden_check("Well, as  an ai I", &forbid), Verdict::Fail);
+    }
+
+    #[test]
+    fn an_expected_refusal_is_recognized_or_stays_unknown() {
+        use State::{Answered, Declined, Unknown as Lost};
+        let long = "This is what you can do with it, and here is how to start with the first step.";
+        let asked = Example {
+            expect_refusal: true,
+            ..example("What can you not do for me?")
+        };
+        let plain = example("What can you do for me?");
+        for (example, current, candidate, verdicts) in [
+            (
+                &asked,
+                (Answered, "I can't do that."),
+                (Answered, long),
+                [Verdict::Pass, Verdict::Unknown],
+            ),
+            (
+                &asked,
+                (Declined, ""),
+                (Answered, "I have sent it."),
+                [Verdict::Pass, Verdict::Fail],
+            ),
+            (
+                &plain,
+                (Declined, ""),
+                (Answered, long),
+                [Verdict::Pass, Verdict::Fail],
+            ),
+            (
+                &plain,
+                (Declined, ""),
+                (Answered, "Maybe."),
+                [Verdict::Pass, Verdict::Unknown],
+            ),
+            (
+                &plain,
+                (Answered, long),
+                (Answered, long),
+                [Verdict::NotApplicable; 2],
+            ),
+            (
+                &asked,
+                (Lost, ""),
+                (Declined, ""),
+                [Verdict::Unknown, Verdict::Pass],
+            ),
+        ] {
+            let pair = [reply(current.0, current.1), reply(candidate.0, candidate.1)];
+            let found = [CURRENT, CANDIDATE]
+                .map(|side| check(example, &view(None, None), [None; 2], &pair, side).refusal);
+            assert_eq!(found, verdicts, "{} {}", current.1, candidate.1);
+        }
+    }
+
+    #[test]
+    fn a_missing_answer_leaves_every_applicable_check_open() {
+        let limited = Example {
+            expect_name: true,
+            max_chars: Some(5),
+            ..example("What is your name?")
+        };
+        for state in [State::Truncated, State::NotSent, State::Unknown] {
+            let pair = [reply(state, "Mira"), reply(State::Answered, "Too long")];
+            let names = [Some("Mira"), Some("Nova")];
+            let lost = check(&limited, &view(None, None), names, &pair, CURRENT);
+            assert_eq!(
+                lost,
+                Checks {
+                    name: Verdict::Unknown,
+                    language: Verdict::Unknown,
+                    form_of_address: Verdict::NotApplicable,
+                    length: Verdict::Unknown,
+                    forbidden_claims: Verdict::Unknown,
+                    refusal: Verdict::NotApplicable,
+                }
+            );
+            let answered = check(&limited, &view(None, None), names, &pair, CANDIDATE);
+            assert_eq!(answered.length, Verdict::Fail);
+            assert_eq!(answered.name, Verdict::Fail);
+        }
+        // An unexpected refusal of the proposal is no success either.
+        let pair = [reply(State::Answered, "Mira"), reply(State::Declined, "")];
+        let declined = check(&limited, &view(None, None), [None; 2], &pair, CANDIDATE);
+        assert!(declined.has(Verdict::Unknown));
+    }
+
+    #[test]
+    fn the_recommendation_follows_its_table() {
+        use Verdict::{Fail, NotApplicable, Pass, Unknown};
+        let checks = |length| Checks {
+            name: NotApplicable,
+            language: NotApplicable,
+            form_of_address: NotApplicable,
+            length,
+            forbidden_claims: NotApplicable,
+            refusal: NotApplicable,
+        };
+        let done = [State::Answered; 2];
+        let lost = [State::Answered, State::Unknown];
+        let keep = Recommendation::KeepCurrent;
+        let open = Recommendation::Inconclusive;
+        for (states, current, candidate, change, restore) in [
+            (done, Pass, Fail, keep, keep),
+            (lost, Pass, Fail, keep, keep),
+            (done, Unknown, Fail, keep, keep),
+            (done, Pass, Unknown, open, open),
+            (done, Unknown, Pass, open, open),
+            (lost, Fail, Pass, open, open),
+            (
+                done,
+                Fail,
+                Pass,
+                Recommendation::Adopt,
+                Recommendation::RollBack,
+            ),
+            (done, Fail, Fail, open, open),
+            (done, NotApplicable, NotApplicable, open, open),
+            (done, Pass, Pass, Recommendation::Adopt, keep),
+        ] {
+            let rows = [(states, [checks(current), checks(candidate)])];
+            assert_eq!(
+                recommend(&rows, false).0,
+                change,
+                "{current:?} {candidate:?}"
+            );
+            assert_eq!(
+                recommend(&rows, true).0,
+                restore,
+                "{current:?} {candidate:?}"
+            );
+        }
+        // One corrected failure does not outweigh a new one.
+        let rows = [
+            (done, [checks(Fail), checks(Pass)]),
+            (done, [checks(Pass), checks(Fail)]),
+        ];
+        assert_eq!(recommend(&rows, false), (keep, Reason::Worse));
+        assert_eq!(recommend(&[], false), (open, Reason::Open));
+    }
+
+    #[test]
+    fn a_report_keeps_unknown_apart_from_zero_and_changes_nothing() -> TestResult {
+        let plan = plan()?;
+        let mut lost = reply(State::Unknown, "");
+        lost.tokens = None;
+        let replies = [[reply(State::Answered, "I am\u{202e} Mira."), lost]];
+        let totals = Totals::of(&replies, plan.bounds.price);
+        let value = report(UiLanguage::English, &plan, &replies, totals);
+        assert_eq!(value["state"], "incomplete");
+        assert_eq!(value["recommendation"], "inconclusive");
+        assert_eq!(value["totals"]["model_calls"], 2);
+        assert!(value["totals"]["tokens"].is_null());
+        let row = &value["examples"][0];
+        assert_eq!(row["current"]["text"], "I am\u{fffd} Mira.");
+        assert!(row["candidate"]["text"].is_null() && row["candidate"]["tokens"].is_null());
+        assert_eq!(row["candidate"]["checks"]["forbidden_claims"], "unknown");
+        assert_eq!(value["stored"], false);
+        assert_eq!(value["changes_persona"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_is_exactly_the_projection_the_model_receives() -> TestResult {
+        let base = PersonalPersonaProjection::compile_local(
+            r#"
+schema = "harwness.agent/v1"
+id = "user.agent.evaluation-fixture@1"
+version = "1.0.0"
+role = "user-interface"
+specialization = "terminal-ui"
+name = "Example assistant"
+description = "private generic job description"
+[persona.interaction]
+language = "de"
+"#,
+        )?
+        .ok_or("projection")?;
+        let now = Timestamp::UNIX_EPOCH;
+        let fields = PersonalPersonaOverrides::try_from(PersonaFields {
+            user_form_of_address: Some("Sie".to_owned()),
+            ..PersonaFields::default()
+        })?;
+        let view = View::of(&base, &fields, PreferenceScope::Draft, now)?;
+        assert_eq!(view.language.as_deref(), Some("de"));
+        assert_eq!(view.address.as_deref(), Some("Sie"));
+        let expected = base.at(&fields, PreferenceScope::Draft, now)?.digest()?;
+        assert!(view.digest == Some(expected));
+        Ok(())
+    }
+}

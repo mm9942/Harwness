@@ -47,7 +47,7 @@ pub(crate) use commands::NotebookArgs;
 pub(crate) use commands::fixture;
 #[cfg(test)]
 pub(crate) use jobs::reserve_for_restart;
-pub(crate) use scheduler::tick;
+pub(crate) use scheduler::{RECORDED_AGE, Recorded, RecordedContent, tick, with_recorded};
 use store::Session;
 
 enum RejectedChange {

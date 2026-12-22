@@ -19,6 +19,7 @@
 
 mod lifecycle;
 mod sessions;
+pub(crate) use sessions::all_session_roots;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -436,10 +437,7 @@ impl Target {
     /// Die Ausgabe von `harw project memory show`.
     fn show(&self) -> Result<String, String> {
         let policy = self.policy();
-        let isolated = self
-            .record
-            .as_ref()
-            .is_some_and(ProjectRecord::is_isolated);
+        let isolated = self.record.as_ref().is_some_and(ProjectRecord::is_isolated);
         let folder = self
             .record
             .as_ref()

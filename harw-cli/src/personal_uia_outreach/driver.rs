@@ -615,14 +615,14 @@ impl Mount<'_> {
                 if self.require(dir, record, epoch)? != row.owner || !allows(&policy, &row.topic) {
                     return Err(HostError::Revoked);
                 }
-                let mut partners = Vec::new();
-                for other in others.iter().filter(|other| allows(&policy, &other.topic)) {
-                    match kinds::partner(self.home, self.target, dir, record, &other.topic) {
-                        Ok(partner) => partners.push(partner),
-                        Err(error) if gone(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
+                // A topic without its right takes no place from a later one.
+                let partners = others
+                    .iter()
+                    .filter(|other| allows(&policy, &other.topic))
+                    .map(|other| kinds::partner(self.home, self.target, dir, record, &other.topic))
+                    .filter(|found| !found.as_ref().is_err_and(gone))
+                    .take(kinds::MAX_PARTNERS)
+                    .collect::<Result<Vec<_>, _>>()?;
                 authority::with_evidence(self.home, self.target, dir, record, &row.topic, |input| {
                     let wanted = pass == Pass::Recorded;
                     self.with_records(wanted, (dir, catalog), record, epoch, |records| {
@@ -1421,7 +1421,10 @@ impl Expiry<'_> {
         let key = &self.record.instance;
         let now = Timestamp::now();
         let expired = |rows: &Reminders| {
-            let rows = rows.events.iter().filter(|row| over_age(row, self.before, now));
+            let rows = rows
+                .events
+                .iter()
+                .filter(|row| over_age(row, self.before, now));
             u32::try_from(rows.count()).unwrap_or(u32::MAX)
         };
         // Reading first creates no lock without an inbox.
@@ -1557,7 +1560,9 @@ mod tests {
         let now = Timestamp::now();
         let epoch = NonZeroU64::MIN;
         let mut store = Transaction::<Outbox>::begin(&dir, &record.instance)?;
-        store.data.issue(approved("sketch", now)?, timing(now)?, now)?;
+        store
+            .data
+            .issue(approved("sketch", now)?, timing(now)?, now)?;
         let row = &mut store.data.events[0];
         row.state = State::Composing { epoch };
         row.attempted_at = Some(now);

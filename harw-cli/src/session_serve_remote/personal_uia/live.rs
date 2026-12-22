@@ -13,7 +13,7 @@ use std::{
 use harw_core::{
     ModelStreamEvent, StreamSink,
     cancel::{CancelReason, CancelToken},
-    turn_loop::PersonalTurnPurpose,
+    turn_loop::{PersonalTurnContext, PersonalTurnPurpose},
 };
 use harw_protocol::{
     PortError, PortFuture,
@@ -24,7 +24,7 @@ use harw_protocol::{
         AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError, AssistantQueueChoice,
         AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
         AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
-        AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
+        AssistantTurnRestriction, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
         MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
         MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
     },
@@ -39,6 +39,7 @@ use harw_types::{ContentDigest, ItemId};
 use tokio::{sync::watch, time::Instant};
 
 use super::{FleetSubmissions, submission::Message};
+use crate::personal_uia_chat_settings::TurnDefaults;
 
 /// Ended turns a reader can still catch up on.
 const MAX_ENDED: usize = 16;
@@ -931,14 +932,38 @@ const fn supported_purpose(purpose: AssistantTurnPurpose) -> Option<PersonalTurn
     }
 }
 
-const fn applied_purpose(purpose: PersonalTurnPurpose) -> AssistantTurnPurpose {
-    match purpose {
-        PersonalTurnPurpose::Converse => AssistantTurnPurpose::Converse,
-        PersonalTurnPurpose::Explain => AssistantTurnPurpose::Explain,
-        PersonalTurnPurpose::ExploreIdea => AssistantTurnPurpose::ExploreIdea,
-        PersonalTurnPurpose::Draft => AssistantTurnPurpose::Draft,
-        PersonalTurnPurpose::Plan => AssistantTurnPurpose::Plan,
-    }
+fn first_word(text: &str) -> &str {
+    text.split_once(char::is_whitespace)
+        .map_or(text, |(word, _)| word)
+}
+
+fn names_purpose(text: &str) -> bool {
+    matches!(
+        first_word(text),
+        "/persona" | "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona"
+    )
+}
+
+/// Guidance for one message. `primary` alone binds the approvals. Clients write
+/// `/recall-spaces` themselves for attached memories, so a requested purpose
+/// goes along there. Every other directive speaks for itself.
+pub(super) fn turn_context(
+    text: &str,
+    primary: PersonalTurnPurpose,
+    requested: &[AssistantTurnPurpose],
+    defaults: TurnDefaults,
+    restriction: Option<AssistantTurnRestriction>,
+) -> PersonalTurnContext {
+    let asked: &[AssistantTurnPurpose] = if first_word(text) == "/recall-spaces" {
+        requested
+    } else if names_purpose(text) {
+        &[]
+    } else if requested.is_empty() {
+        defaults.purpose.as_slice()
+    } else {
+        requested
+    };
+    PersonalTurnContext::resolve(primary, asked, defaults.restricted(restriction))
 }
 
 /// A message that opens with a disclosure directive carries its purpose
@@ -951,13 +976,7 @@ pub(super) fn selected_purpose(
     requested: &[AssistantTurnPurpose],
     stored: Option<AssistantTurnPurpose>,
 ) -> Option<PersonalTurnPurpose> {
-    let directive = text
-        .split_once(char::is_whitespace)
-        .map_or(text, |(directive, _)| directive);
-    if matches!(
-        directive,
-        "/persona" | "/recall" | "/recall+persona" | "/recall-spaces" | "/recall-spaces+persona"
-    ) {
+    if names_purpose(text) {
         return crate::personal_uia_persona::checked_purpose(text);
     }
     Some(
@@ -1169,7 +1188,17 @@ impl AssistantSubmitV2Provider for Provider {
             let defaults = submission.turn_defaults().await?;
             let purpose = selected_purpose(&request.text, &request.purposes, defaults.purpose)
                 .unwrap_or(purpose);
-            let restriction = defaults.restricted(request.restriction);
+            let context = turn_context(
+                &request.text,
+                purpose,
+                &request.purposes,
+                defaults,
+                request.restriction,
+            );
+            let applied = AssistantEffectiveTurn {
+                purposes: context.purposes().to_vec(),
+                restriction: context.restriction(),
+            };
             // A restricted message gets no tools, teaches nothing and starts no
             // follow-up.
             let message = Message {
@@ -1177,7 +1206,7 @@ impl AssistantSubmitV2Provider for Provider {
                 text: request.text,
                 config_revision: request.config_revision,
                 purpose,
-                learn: restriction.is_none(),
+                context,
             };
             let end = submission
                 .compose(connection, admission, horizon, turn, message, cancel)
@@ -1189,10 +1218,7 @@ impl AssistantSubmitV2Provider for Provider {
                 } => AssistantSubmitV2Outcome::Completed {
                     user_message,
                     assistant_message,
-                    turn: AssistantEffectiveTurn {
-                        purposes: vec![applied_purpose(purpose)],
-                        restriction,
-                    },
+                    turn: applied,
                 },
                 TurnEnd::Stopped { user_message } => {
                     AssistantSubmitV2Outcome::Stopped { user_message }
@@ -1750,10 +1776,63 @@ mod tests {
             );
         }
         for purpose in [Wire::Converse, Wire::Explain, Wire::ExploreIdea] {
+            assert_eq!(supported_purpose(purpose).map(Wire::from), Some(purpose));
+        }
+    }
+
+    #[test]
+    fn a_requested_purpose_guides_and_a_restriction_only_narrows() {
+        use AssistantTurnPurpose as Wire;
+        use AssistantTurnRestriction as Limit;
+        let stored = |purpose, restriction| TurnDefaults {
+            purpose,
+            restriction,
+        };
+        let none = stored(None, None);
+        let turn = |text: &str, asked: &[Wire], defaults, limit| {
+            let context = turn_context(text, PersonalTurnPurpose::Converse, asked, defaults, limit);
+            (context.purposes().to_vec(), context.restriction())
+        };
+        assert_eq!(
+            turn("hi", &[Wire::Execute], none, None),
+            (vec![Wire::Converse, Wire::Execute], None)
+        );
+        assert_eq!(
+            turn("hi", &[Wire::Execute], none, Some(Limit::DiscussOnly)),
+            (vec![Wire::Converse], Some(Limit::DiscussOnly))
+        );
+        assert_eq!(
+            turn(
+                "hi",
+                &[],
+                stored(None, Some(Limit::DiscussOnly)),
+                Some(Limit::ReadOnly)
+            )
+            .1,
+            Some(Limit::DiscussOnly)
+        );
+        let research = stored(Some(Wire::Research), None);
+        let both = vec![Wire::Converse, Wire::Research];
+        assert_eq!(turn("hi", &[], research, None), (both.clone(), None));
+        for text in ["/recall tea hi", "/recall-spaces+persona one:x hi"] {
             assert_eq!(
-                supported_purpose(purpose).map(applied_purpose),
-                Some(purpose)
+                turn(text, &[Wire::Research], none, Some(Limit::ReadOnly)),
+                (vec![Wire::Converse], Some(Limit::ReadOnly)),
+                "{text}"
             );
         }
+        assert_eq!(
+            turn(
+                "/recall-spaces one:x hi",
+                &[Wire::Research],
+                none,
+                Some(Limit::ReadOnly)
+            ),
+            (both, Some(Limit::ReadOnly))
+        );
+        assert_eq!(
+            turn("/recall-spaces one:x hi", &[], research, None),
+            (vec![Wire::Converse], None)
+        );
     }
 }

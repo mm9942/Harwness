@@ -504,6 +504,27 @@ impl TurnControl {
         Ok(self)
     }
 
+    /// Guidance for all purposes and the limit of this message. It grants
+    /// nothing.
+    ///
+    /// # Errors
+    /// Rejects unbound or repeated contexts.
+    pub fn with_personal_context(
+        mut self,
+        context: super::PersonalTurnContext,
+    ) -> CoreResult<Self> {
+        let personal = self.personal_turn.as_mut().ok_or_else(|| {
+            CoreError::TurnRejected("a personal context requires a personal turn".to_owned())
+        })?;
+        if personal.message_id.is_none() || personal.context.is_some() {
+            return Err(CoreError::TurnRejected(
+                "invalid personal context".to_owned(),
+            ));
+        }
+        personal.context = Some(context);
+        Ok(self)
+    }
+
     /// Mark the origin of an actual hosted user input. The durable store still
     /// refuses legacy, imported, forked, and otherwise uninitialized sessions.
     #[must_use]

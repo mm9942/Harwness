@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use harw_protocol::{
     PortError,
     channel::{
-        ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE,
+        ASSISTANT_SETUP_FEATURE, ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_STEPS_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
     },
     methods::METHOD_ASSISTANT_SETUP,
@@ -25,6 +25,7 @@ pub(crate) fn connect_options() -> ConnectOptions {
     options
         .features
         .push(ASSISTANT_SETUP_PROPOSAL_FEATURE.into());
+    options.features.push(ASSISTANT_SETUP_STEPS_FEATURE.into());
     options
 }
 
@@ -51,6 +52,7 @@ impl AssistantSetupConnection {
     /// Read a redacted historical setup handoff for exactly the selected binding.
     ///
     /// # Errors
+    /// Refuses a recheck before any call if the host lacks the setup steps.
     /// A failed or cancelled attempt also consumes the visit. A different
     /// coordinator, instance, configuration or definition cannot be substituted.
     pub async fn setup(
@@ -69,6 +71,12 @@ impl AssistantSetupConnection {
         // Adapt before the only query. A refusal or a malformed response
         // never opens a second connection or triggers a historical retry.
         request.include_proposal &= channel.has_feature(ASSISTANT_SETUP_PROPOSAL_FEATURE);
+        let steps = channel.has_feature(ASSISTANT_SETUP_STEPS_FEATURE);
+        // A requested recheck never silently becomes an ordinary read.
+        if request.recheck.is_some() && !steps {
+            return Err(PortError::Denied("setup recheck unsupported".into()));
+        }
+        request.include_steps &= steps;
         request
             .validate()
             .map_err(|error| PortError::Protocol(error.to_string()))?;

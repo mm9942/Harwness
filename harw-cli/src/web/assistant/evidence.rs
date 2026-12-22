@@ -1,7 +1,10 @@
 //! Explicitly requested owner setup observations and separately authenticated
 //! DoD assignments. Neither surface offers a write or an answer operation.
 use harw_protocol::dod::AssignedIncidentDetail;
-use harwness_sdk::{AssignedIncident, AssistantSetupProposal, DodError, DodQuestion};
+use harwness_sdk::{
+    AssignedIncident, AssistantSetupProposal, AssistantSetupStepId, AssistantSetupSteps, DodError,
+    DodQuestion,
+};
 
 use super::*;
 
@@ -84,6 +87,31 @@ fn proposal_view(
     }))
 }
 
+/// Only a step whose check stays local can be asked for again.
+fn recheck_step(name: String) -> Result<AssistantSetupStepId> {
+    serde_json::from_value::<AssistantSetupStepId>(Value::String(name))
+        .ok()
+        .filter(|step| step.rechecks_locally())
+        .ok_or(Failure::Invalid)
+}
+
+/// The setup plan of that computer. Every command is text for its operator.
+/// Null counts mean that nothing is planned or known, never zero.
+fn steps_view(steps: &AssistantSetupSteps) -> Value {
+    let counts = steps.required_done();
+    json!({
+        "observed_at":steps.observed_at.to_string(), "state":steps.state,
+        "topology":steps.topology, "done":counts.map(|(done, _)| done),
+        "total":counts.map(|(_, total)| total),
+        "steps":steps.steps.iter().map(|step| json!({
+            "id":step.id, "required":step.required, "state":step.state, "reason":step.reason,
+            "observed_at":step.observed_at.map(|at| at.to_string()),
+            "target":step.id.target().as_str(), "action":step.action().as_str(),
+            "command":step.operator_command(), "recheckable":step.id.rechecks_locally(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// One row of the overview. `detail` is None when the host does not offer it,
 /// and null in the result when it released or confirmed nothing.
 fn assignment_view(
@@ -115,7 +143,10 @@ fn changed() -> Value {
 }
 
 impl Session {
-    pub(super) async fn setup_evidence(&mut self) -> Result<Value> {
+    /// A recheck is one new read of the whole reply. It is never repeated and
+    /// never turned into an ordinary read.
+    pub(super) async fn setup_evidence(&mut self, recheck: Option<String>) -> Result<Value> {
+        let recheck = recheck.map(recheck_step).transpose()?;
         let Some(grant) = &self.permissions else {
             return Ok(unavailable());
         };
@@ -126,7 +157,11 @@ impl Session {
             return Ok(unavailable());
         }
         let start = Instant::now();
-        let reply = match self.client.setup_with_proposal(&self.selection).await {
+        let reply = match recheck {
+            Some(step) => self.client.recheck_setup_step(&self.selection, step).await,
+            None => self.client.setup_with_steps(&self.selection).await,
+        };
+        let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 match Failure::from(error) {
@@ -158,18 +193,25 @@ impl Session {
         });
         Ok(json!({
             "status":"ready",
-            "handoff":reply.handoff.map(|handoff| json!({
-                "handed_off_at":handoff.handed_off_at.to_string(),
-                "proposal":proposal,
-                "health":handoff.health.map(|h| json!({
-                    "observed_at":h.observed_at.to_string(),
-                    "local_configuration_valid":h.local_configuration_valid,
-                    "auth_file_private":h.auth_file_private,
-                    "local_storage_ready":h.local_storage_ready,
-                    "configured_model_available":h.configured_model_available,
-                    "configured_uia_installed":h.configured_uia_installed,
-                }))
-            }))
+            "handoff":reply.handoff.map(|handoff| {
+                let mut view = json!({
+                    "handed_off_at":handoff.handed_off_at.to_string(),
+                    "proposal":proposal,
+                    "health":handoff.health.map(|h| json!({
+                        "observed_at":h.observed_at.to_string(),
+                        "local_configuration_valid":h.local_configuration_valid,
+                        "auth_file_private":h.auth_file_private,
+                        "local_storage_ready":h.local_storage_ready,
+                        "configured_model_available":h.configured_model_available,
+                        "configured_uia_installed":h.configured_uia_installed,
+                    }))
+                });
+                // Left out for an older host and where they are not shared.
+                if let Some(steps) = &handoff.steps {
+                    view["steps"] = steps_view(steps);
+                }
+                view
+            })
         }))
     }
 
@@ -322,6 +364,47 @@ mod tests {
                 proposal_view(proposal(expires)?, "personal", Instant::now(), checked).is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_known_local_step_can_be_checked_again() {
+        assert_eq!(
+            recheck_step("select_uia".into()).ok(),
+            Some(AssistantSetupStepId::SelectUia)
+        );
+        for name in ["check_provider", "web_access", "SelectUia", "other", ""] {
+            assert!(matches!(recheck_step(name.into()), Err(Failure::Invalid)));
+        }
+    }
+
+    #[test]
+    fn steps_view_derives_the_action_and_keeps_unknown_apart_from_zero()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let steps: AssistantSetupSteps = serde_json::from_value(json!({
+            "observed_at":"2026-03-01T12:00:00Z", "state":"active", "topology":"this_computer",
+            "steps":[
+                {"id":"protect_home", "required":true, "state":"verified"},
+                {"id":"check_provider", "required":false, "state":"uncertain",
+                 "reason":"outcome_unknown", "observed_at":"2026-03-01T11:00:00Z"},
+            ],
+        }))?;
+        let view = steps_view(&steps);
+        assert_eq!((&view["done"], &view["total"]), (&json!(1), &json!(1)));
+        assert_eq!(
+            view["steps"][1],
+            json!({
+                "id":"check_provider", "required":false, "state":"uncertain",
+                "reason":"outcome_unknown", "observed_at":"2026-03-01T11:00:00Z",
+                "target":"this_computer", "action":"reconcile", "command":"harw setup next",
+                "recheckable":false,
+            })
+        );
+        let unknown: AssistantSetupSteps = serde_json::from_value(
+            json!({"observed_at":"2026-03-01T12:00:00Z", "state":"unknown", "steps":[]}),
+        )?;
+        let view = steps_view(&unknown);
+        assert!(view["done"].is_null() && view["total"].is_null() && view["topology"].is_null());
         Ok(())
     }
 

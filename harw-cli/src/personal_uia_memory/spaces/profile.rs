@@ -184,13 +184,7 @@ impl<'a> Conversation<'a> {
 
     fn key(self, namespace: &Namespace, identity: &Identity) -> Result<String, HostError> {
         let thread = self.thread();
-        Ok(digest(&(
-            "uia-space-conversation/v1",
-            namespace,
-            identity,
-            thread,
-        ))?
-        .to_string())
+        Ok(digest(&("uia-space-conversation/v1", namespace, identity, thread))?.to_string())
     }
 }
 
@@ -327,9 +321,7 @@ impl State {
         identity: &Identity,
         conversation: Conversation<'_>,
     ) -> Result<Option<&Pin>, HostError> {
-        Ok(self
-            .pins
-            .get(&conversation.key(&self.namespace, identity)?))
+        Ok(self.pins.get(&conversation.key(&self.namespace, identity)?))
     }
 
     /// The pin, or the device's default for a new thread. A thread that
@@ -849,7 +841,7 @@ pub(super) mod tests {
             {
                 *automatic_recall = on;
             }
-            // Without a pin, and after each change, the switch is what it says.
+            // Off without a pin, then on until the second one.
             assert_eq!(shown()?.0, !on);
             let done = f.change(step, action, None)?;
             assert_eq!(done["details"]["automatic_recall"], on);

@@ -2,7 +2,7 @@
 //! The wire vocabulary has no text fields for local paths, credentials,
 //! receipt IDs, model choices, notebook contents or service URLs.
 
-use std::num::NonZeroU64;
+use std::{collections::HashSet, num::NonZeroU64};
 
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -19,6 +19,13 @@ pub struct AssistantSetupRequest {
     /// Old readers only receive historical observations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_proposal: bool,
+    /// Sent only after the steps feature was acknowledged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_steps: bool,
+    /// Ask for a fresh local observation because of this step. The answer is
+    /// the whole reply. Nothing is executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<AssistantSetupStepId>,
 }
 
 /// An exact comparison with a new local plan. The selected instance's
@@ -56,7 +63,344 @@ impl AssistantSetupProposal {
 impl AssistantSetupRequest {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
-        self.definition.validate()
+        self.definition.validate()?;
+        if self
+            .recheck
+            .is_some_and(|step| !self.include_steps || !step.rechecks_locally())
+        {
+            return Err(UiaProtocolError::Capabilities);
+        }
+        Ok(())
+    }
+}
+
+/// The most rows one reply may carry.
+pub const MAX_ASSISTANT_SETUP_STEPS: usize = 24;
+
+/// The fixed steps of a local setup plan.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupStepId {
+    ProtectHome,
+    Bootstrap,
+    SelectModel,
+    SelectUia,
+    CheckProvider,
+    CheckGateway,
+    CheckDevice,
+    Handoff,
+    GatewayService,
+    OnionIdentity,
+    EnrollDevice,
+    DeviceMembership,
+    ProvisionAssistant,
+    MemorySpace,
+    TrustProject,
+    ToolsMcp,
+    WebAccess,
+}
+
+/// What a step concerns. Derived from its ID and never sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssistantSetupStepTarget {
+    ThisComputer,
+    Gateway,
+    Device,
+    Assistant,
+    Memory,
+    Project,
+    Web,
+}
+
+impl AssistantSetupStepTarget {
+    /// The stable code for the views of a client.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisComputer => "this_computer",
+            Self::Gateway => "gateway",
+            Self::Device => "device",
+            Self::Assistant => "assistant",
+            Self::Memory => "memory",
+            Self::Project => "project",
+            Self::Web => "web",
+        }
+    }
+}
+
+impl AssistantSetupStepId {
+    #[must_use]
+    pub fn target(self) -> AssistantSetupStepTarget {
+        use AssistantSetupStepTarget as Target;
+        match self {
+            Self::ProtectHome
+            | Self::Bootstrap
+            | Self::SelectModel
+            | Self::SelectUia
+            | Self::CheckProvider
+            | Self::ToolsMcp => Target::ThisComputer,
+            Self::CheckGateway | Self::GatewayService | Self::OnionIdentity => Target::Gateway,
+            Self::CheckDevice | Self::EnrollDevice | Self::DeviceMembership | Self::Handoff => {
+                Target::Device
+            }
+            Self::ProvisionAssistant => Target::Assistant,
+            Self::MemorySpace => Target::Memory,
+            Self::TrustProject => Target::Project,
+            Self::WebAccess => Target::Web,
+        }
+    }
+
+    /// Whether a local read alone can answer again. The other steps need the
+    /// network or a credential and stay with the operator.
+    #[must_use]
+    pub fn rechecks_locally(self) -> bool {
+        match self {
+            Self::CheckProvider
+            | Self::CheckGateway
+            | Self::CheckDevice
+            | Self::Handoff
+            | Self::MemorySpace
+            | Self::WebAccess => false,
+            Self::ProtectHome
+            | Self::Bootstrap
+            | Self::SelectModel
+            | Self::SelectUia
+            | Self::GatewayService
+            | Self::OnionIdentity
+            | Self::EnrollDevice
+            | Self::DeviceMembership
+            | Self::ProvisionAssistant
+            | Self::TrustProject
+            | Self::ToolsMcp => true,
+        }
+    }
+
+    /// The preview of this step. Placeholders only, the operator supplies the
+    /// identifiers.
+    fn plan_command(self) -> &'static str {
+        match self {
+            Self::ProtectHome => "harw setup plan --in-plan --step protect-home",
+            Self::Bootstrap => "harw setup plan --in-plan --step bootstrap",
+            Self::SelectModel => {
+                "harw setup plan --in-plan --step select-model --provider PROVIDER --model-id MODEL"
+            }
+            Self::SelectUia => {
+                "harw setup plan --in-plan --step select-uia --definition DEFINITION"
+            }
+            Self::CheckProvider => {
+                "harw setup plan --in-plan --step check-provider --provider PROVIDER --model-id MODEL"
+            }
+            Self::CheckGateway => "harw setup plan --in-plan --step check-gateway",
+            Self::CheckDevice => {
+                "harw setup plan --in-plan --step check-device --instance INSTANCE --device DEVICE"
+            }
+            Self::Handoff => {
+                "harw setup plan --in-plan --step handoff --instance INSTANCE --device DEVICE --source-receipt BOOTSTRAP"
+            }
+            Self::GatewayService => "harw setup plan --in-plan --step gateway-service",
+            Self::OnionIdentity => "harw setup plan --in-plan --step onion-identity",
+            Self::EnrollDevice => "harw setup plan --in-plan --step enroll-device --device DEVICE",
+            Self::DeviceMembership => {
+                "harw setup plan --in-plan --step device-membership --device DEVICE"
+            }
+            Self::ProvisionAssistant => {
+                "harw setup plan --in-plan --step provision-assistant --definition DEFINITION --device DEVICE"
+            }
+            Self::MemorySpace => {
+                "harw setup plan --in-plan --step memory-space --instance INSTANCE --device DEVICE --space SPACE"
+            }
+            Self::TrustProject => {
+                "harw setup plan --in-plan --step trust-project --project PROJECT"
+            }
+            Self::ToolsMcp => "harw setup plan --in-plan --step tools-mcp",
+            Self::WebAccess => "harw setup plan --in-plan --step web-access",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupTopology {
+    ThisComputer,
+    ThisComputerWithGateway,
+    PersonalAssistant,
+    PersonalAssistantWithDevices,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupPlanState {
+    NotStarted,
+    Active,
+    Complete,
+    Cancelled,
+    Stale,
+    /// The host could not read its plan now. Distinct from `NotStarted`.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupStepState {
+    Draft,
+    Preflight,
+    AwaitingInput,
+    AwaitingApproval,
+    Ready,
+    Running,
+    Verifying,
+    Verified,
+    Blocked,
+    Failed,
+    Uncertain,
+    Skipped,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantSetupStepReason {
+    DependencyOpen,
+    DependencySkipped,
+    DependencyUnsupported,
+    PlatformUnsupported,
+    InputRequired,
+    LocalCheckPending,
+    LocalCheckFailed,
+    AlreadySatisfied,
+    ReceiptOnly,
+    Drift,
+    ProbeNegative,
+    EffectObserved,
+    OutcomeUnknown,
+    ReceiptUnavailable,
+}
+
+/// What a person has to do. Derived, so that it cannot contradict the state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssistantSetupStepAction {
+    Nothing,
+    /// Another step comes first.
+    Wait,
+    /// Plan and confirm the step on that computer.
+    Operator,
+    /// Settle an unknown outcome before any new attempt.
+    Reconcile,
+    Repair,
+}
+
+impl AssistantSetupStepAction {
+    /// The stable code for the views of a client.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Wait => "wait",
+            Self::Operator => "operator",
+            Self::Reconcile => "reconcile",
+            Self::Repair => "repair",
+        }
+    }
+}
+
+/// One redacted row. It has no name, path, address or receipt reference.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSetupStep {
+    pub id: AssistantSetupStepId,
+    pub required: bool,
+    pub state: AssistantSetupStepState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AssistantSetupStepReason>,
+    /// The time of the local receipt, never the time of this read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<Timestamp>,
+}
+
+impl AssistantSetupStep {
+    /// Verified and still matching. Nothing else counts as done.
+    #[must_use]
+    pub fn done(&self) -> bool {
+        self.state == AssistantSetupStepState::Verified
+            && self.reason != Some(AssistantSetupStepReason::Drift)
+    }
+
+    #[must_use]
+    pub fn action(&self) -> AssistantSetupStepAction {
+        use AssistantSetupStepAction as Action;
+        use AssistantSetupStepState as State;
+        match self.state {
+            // An admitted effect is settled first, whatever else changed.
+            State::Running | State::Verifying | State::Uncertain => Action::Reconcile,
+            _ if self.reason == Some(AssistantSetupStepReason::Drift) => Action::Repair,
+            State::Verified | State::Skipped | State::Unsupported => Action::Nothing,
+            State::Draft | State::Preflight => Action::Wait,
+            State::Blocked | State::Failed => Action::Repair,
+            State::AwaitingInput | State::AwaitingApproval | State::Ready => Action::Operator,
+        }
+    }
+
+    /// A command for the operator of that computer. No client runs it.
+    #[must_use]
+    pub fn operator_command(&self) -> Option<&'static str> {
+        match self.action() {
+            AssistantSetupStepAction::Nothing | AssistantSetupStepAction::Wait => None,
+            AssistantSetupStepAction::Reconcile => Some("harw setup next"),
+            AssistantSetupStepAction::Repair if self.state == AssistantSetupStepState::Blocked => {
+                Some("harw setup progress")
+            }
+            AssistantSetupStepAction::Operator | AssistantSetupStepAction::Repair => {
+                Some(self.id.plan_command())
+            }
+        }
+    }
+}
+
+/// The setup plan of that computer at one local observation. Absent on an
+/// older host and where this enrollment does not share it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantSetupSteps {
+    pub observed_at: Timestamp,
+    pub state: AssistantSetupPlanState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<AssistantSetupTopology>,
+    pub steps: Vec<AssistantSetupStep>,
+}
+
+impl AssistantSetupSteps {
+    /// Done and total of the required steps. None where nothing is known or
+    /// planned, which is not the same as zero.
+    #[must_use]
+    pub fn required_done(&self) -> Option<(usize, usize)> {
+        match self.state {
+            AssistantSetupPlanState::NotStarted | AssistantSetupPlanState::Unknown => None,
+            AssistantSetupPlanState::Active
+            | AssistantSetupPlanState::Complete
+            | AssistantSetupPlanState::Cancelled
+            | AssistantSetupPlanState::Stale => {
+                let required = self.steps.iter().filter(|step| step.required);
+                Some((
+                    required.clone().filter(|step| step.done()).count(),
+                    required.count(),
+                ))
+            }
+        }
+    }
+
+    fn valid(&self, checked_at: Timestamp) -> bool {
+        let mut seen = HashSet::new();
+        let planned = !matches!(
+            self.state,
+            AssistantSetupPlanState::NotStarted | AssistantSetupPlanState::Unknown
+        );
+        self.topology.is_some() == planned
+            && self.steps.is_empty() != planned
+            && self.steps.len() <= MAX_ASSISTANT_SETUP_STEPS
+            && self.observed_at <= checked_at
+            && self.steps.iter().all(|step| {
+                seen.insert(step.id) && step.observed_at.is_none_or(|at| at <= self.observed_at)
+            })
     }
 }
 
@@ -80,6 +424,9 @@ pub struct AssistantSetupHandoff {
     pub health: Option<AssistantSetupHealth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<AssistantSetupProposal>,
+    /// Needs its own approval for this enrollment. Absent means not shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<AssistantSetupSteps>,
 }
 
 /// Only the latest intact setup handoff. Each optional observation or
@@ -117,9 +464,272 @@ impl AssistantSetupReply {
                         health.observed_at < handoff.handed_off_at
                             || health.observed_at > self.checked_at
                     })
+                    || handoff
+                        .steps
+                        .as_ref()
+                        .is_some_and(|steps| !request.include_steps || !steps.valid(self.checked_at))
             })
         {
             return Err(UiaProtocolError::Capabilities);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const STEPS: [AssistantSetupStepId; 17] = {
+        use AssistantSetupStepId::*;
+        [
+            ProtectHome,
+            Bootstrap,
+            SelectModel,
+            SelectUia,
+            CheckProvider,
+            CheckGateway,
+            CheckDevice,
+            Handoff,
+            GatewayService,
+            OnionIdentity,
+            EnrollDevice,
+            DeviceMembership,
+            ProvisionAssistant,
+            MemorySpace,
+            TrustProject,
+            ToolsMcp,
+            WebAccess,
+        ]
+    };
+
+    fn request() -> Value {
+        json!({
+            "instance": {
+                "key":{"scope":{"issuer":"issuer", "issuer_key_fingerprint":vec![1u8;32],"tenant":"t","user_id":"account"},"instance_id":"one"},
+                "coordinator":{"node":"host","key_fingerprint":vec![2u8;32],"epoch":1}
+            },
+            "definition":{"id":"fixture","revision":1,"digest":"ab".repeat(32)},
+            "config_revision":5,
+        })
+    }
+
+    fn step(id: AssistantSetupStepId, state: AssistantSetupStepState) -> AssistantSetupStep {
+        AssistantSetupStep {
+            id,
+            required: true,
+            state,
+            reason: None,
+            observed_at: None,
+        }
+    }
+
+    fn plan(steps: Vec<AssistantSetupStep>) -> AssistantSetupSteps {
+        AssistantSetupSteps {
+            observed_at: Timestamp::UNIX_EPOCH,
+            state: AssistantSetupPlanState::Active,
+            topology: Some(AssistantSetupTopology::PersonalAssistantWithDevices),
+            steps,
+        }
+    }
+
+    #[test]
+    fn older_messages_parse_and_keep_their_exact_form() -> TestResult {
+        let raw = request();
+        let parsed: AssistantSetupRequest = serde_json::from_value(raw.clone())?;
+        assert!(!parsed.include_steps && parsed.recheck.is_none());
+        assert_eq!(serde_json::to_value(&parsed)?, raw);
+        let raw = json!({"handed_off_at":"2026-01-01T00:00:00Z", "health":null});
+        let parsed: AssistantSetupHandoff = serde_json::from_value(raw.clone())?;
+        assert!(parsed.steps.is_none());
+        assert_eq!(serde_json::to_value(&parsed)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recheck_needs_the_steps_and_a_purely_local_check() -> TestResult {
+        let local = STEPS.into_iter().filter(|step| step.rechecks_locally());
+        assert_eq!(local.count(), 11);
+        for step in STEPS {
+            let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+            request.recheck = Some(step);
+            assert!(request.validate().is_err());
+            request.include_steps = true;
+            assert_eq!(request.validate().is_ok(), step.rechecks_locally());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn steps_are_bounded_requested_and_never_from_the_future() -> TestResult {
+        let mut request: AssistantSetupRequest = serde_json::from_value(request())?;
+        let reply = |steps| AssistantSetupReply {
+            instance: request.instance.clone(),
+            definition: request.definition.clone(),
+            config_revision: request.config_revision,
+            grant_revision: NonZeroU64::MIN,
+            checked_at: Timestamp::UNIX_EPOCH,
+            expires_at: Timestamp::MAX,
+            handoff: Some(AssistantSetupHandoff {
+                handed_off_at: Timestamp::UNIX_EPOCH,
+                health: None,
+                proposal: None,
+                steps,
+            }),
+        };
+        let row = || {
+            step(
+                AssistantSetupStepId::Bootstrap,
+                AssistantSetupStepState::Ready,
+            )
+        };
+        let later = Timestamp::from_second(1)?;
+        let empty = |state| AssistantSetupSteps {
+            state,
+            topology: None,
+            ..plan(Vec::new())
+        };
+        let absent = reply(None);
+        let valid = [
+            reply(Some(plan(vec![row()]))),
+            reply(Some(empty(AssistantSetupPlanState::NotStarted))),
+            reply(Some(empty(AssistantSetupPlanState::Unknown))),
+        ];
+        let invalid = [
+            reply(Some(plan(vec![row(), row()]))),
+            reply(Some(plan(Vec::new()))),
+            reply(Some(empty(AssistantSetupPlanState::Active))),
+            reply(Some(AssistantSetupSteps {
+                state: AssistantSetupPlanState::Unknown,
+                ..plan(vec![row()])
+            })),
+            reply(Some(AssistantSetupSteps {
+                observed_at: later,
+                ..plan(vec![row()])
+            })),
+            reply(Some(plan(vec![AssistantSetupStep {
+                observed_at: Some(later),
+                ..row()
+            }]))),
+        ];
+        absent.validate_for(&request)?;
+        assert!(
+            valid
+                .iter()
+                .all(|reply| reply.validate_for(&request).is_err())
+        );
+        request.include_steps = true;
+        absent.validate_for(&request)?;
+        for reply in &valid {
+            reply.validate_for(&request)?;
+        }
+        assert!(
+            invalid
+                .iter()
+                .all(|reply| reply.validate_for(&request).is_err())
+        );
+        let mut named = serde_json::to_value(plan(vec![row()]))?;
+        named["steps"][0]["name"] = json!("phone");
+        assert!(serde_json::from_value::<AssistantSetupSteps>(named).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_list_stays_below_the_setup_message_limit() -> TestResult {
+        let rows = (0..MAX_ASSISTANT_SETUP_STEPS)
+            .map(|_| AssistantSetupStep {
+                required: false,
+                reason: Some(AssistantSetupStepReason::DependencyUnsupported),
+                observed_at: Some(Timestamp::MAX),
+                ..step(
+                    AssistantSetupStepId::ProvisionAssistant,
+                    AssistantSetupStepState::AwaitingApproval,
+                )
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&plan(rows))?;
+        assert!(bytes.len() < crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_verification_is_done_and_unknown_is_not_zero() {
+        use AssistantSetupStepId::{Bootstrap, CheckGateway, ProtectHome, SelectModel};
+        let mut steps = plan(vec![
+            step(ProtectHome, AssistantSetupStepState::Verified),
+            AssistantSetupStep {
+                reason: Some(AssistantSetupStepReason::Drift),
+                ..step(Bootstrap, AssistantSetupStepState::Verified)
+            },
+            step(CheckGateway, AssistantSetupStepState::Uncertain),
+            AssistantSetupStep {
+                required: false,
+                ..step(SelectModel, AssistantSetupStepState::Verified)
+            },
+        ]);
+        assert_eq!(steps.required_done(), Some((1, 3)));
+        for state in [
+            AssistantSetupPlanState::NotStarted,
+            AssistantSetupPlanState::Unknown,
+        ] {
+            steps.state = state;
+            assert_eq!(steps.required_done(), None);
+        }
+    }
+
+    #[test]
+    fn commands_follow_the_state_and_hold_placeholders_only() -> TestResult {
+        use AssistantSetupStepState as State;
+        let command = |state, reason| {
+            AssistantSetupStep {
+                reason,
+                ..step(AssistantSetupStepId::SelectUia, state)
+            }
+            .operator_command()
+        };
+        let plan = "harw setup plan --in-plan --step select-uia --definition DEFINITION";
+        for state in [
+            State::Verified,
+            State::Skipped,
+            State::Unsupported,
+            State::Draft,
+            State::Preflight,
+        ] {
+            assert_eq!(command(state, None), None);
+        }
+        for state in [State::Running, State::Verifying, State::Uncertain] {
+            assert_eq!(command(state, None), Some("harw setup next"));
+        }
+        assert_eq!(command(State::Blocked, None), Some("harw setup progress"));
+        for state in [
+            State::Failed,
+            State::AwaitingInput,
+            State::AwaitingApproval,
+            State::Ready,
+        ] {
+            assert_eq!(command(state, None), Some(plan));
+        }
+        let drift = Some(AssistantSetupStepReason::Drift);
+        assert_eq!(command(State::Verified, drift), Some(plan));
+        for id in STEPS {
+            let command = step(id, State::Ready)
+                .operator_command()
+                .ok_or("operator command")?;
+            let name = serde_json::to_value(id)?;
+            let name = name.as_str().ok_or("step name")?.replace('_', "-");
+            let mut words = command.split(' ').skip(5);
+            assert_eq!(words.next(), Some(name.as_str()));
+            for (index, word) in words.enumerate() {
+                assert!(if index % 2 == 0 {
+                    word.starts_with("--")
+                } else {
+                    word.bytes().all(|byte| byte.is_ascii_uppercase())
+                });
+            }
         }
         Ok(())
     }

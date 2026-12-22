@@ -145,6 +145,16 @@ mod hosted {
                 "grants_access":false,"requires_existing_notebook":source.is_some(),
             }),
         );
+        if args.share_steps {
+            if args.goal != Goal::Handoff || source.is_none() {
+                return Err(CHANGED.into());
+            }
+            change.preview["shares_setup_steps"] = json!(true);
+            change.preview["setup_steps_shared_with"] =
+                json!("this_enrollment_only_until_revoked");
+            change.preview["setup_steps_contents"] =
+                json!("step_kinds_states_and_times_without_names_paths_or_addresses");
+        }
         let Some(definition) = &args.definition else {
             return Ok((change, None));
         };
@@ -248,7 +258,7 @@ mod hosted {
             return personal_uia_workbench::setup_handoff(
                 &site.home,
                 &target,
-                Transfer(source, proposal),
+                Transfer(source, proposal, args.share_steps),
                 None,
                 || true,
             )
@@ -272,7 +282,7 @@ mod hosted {
             personal_uia_workbench::setup_handoff(
                 &site.home,
                 &target,
-                Transfer(source, proposal),
+                Transfer(source, proposal, args.share_steps),
                 Some((approved, until)),
                 || exact(site, args, review, deadline).is_ok(),
             )
@@ -299,7 +309,7 @@ mod hosted {
         personal_uia_workbench::verify_setup_handoff(
             &site.home,
             &target,
-            Transfer(source, proposal),
+            Transfer(source, proposal, args.share_steps),
             approved,
             until,
         )

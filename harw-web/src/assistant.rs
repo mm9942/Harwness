@@ -83,7 +83,12 @@ pub enum AssistantCommand {
         choice: u8,
     },
     Persona {},
-    Setup {},
+    /// `recheck` names one shown setup step. The bridge refuses every other
+    /// value. An older page omits it.
+    Setup {
+        #[serde(default)]
+        recheck: Option<String>,
+    },
     AssignedIncidents {},
     Notebook {
         operation: NotebookCommand,

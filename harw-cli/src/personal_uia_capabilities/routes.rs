@@ -215,6 +215,8 @@ pub(super) fn inventory(
     );
     for command in [
         "harw uia notebook diagnose inspect",
+        "harw uia notebook diagnose requester allow",
+        "harw uia notebook diagnose requester approve-capture",
         "harw uia notebook anniversary",
         "harw uia notebook research",
     ] {

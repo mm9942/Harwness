@@ -6,10 +6,9 @@
 use harw_ops::proactive::ContactMode;
 use harw_protocol::uia::{
     ASSISTANT_CONTACT_MIN_HOURS, ASSISTANT_CONTACT_TOPICS, AssistantContactAction,
-    AssistantContactChange, AssistantContactKind, AssistantContactMode, AssistantContactQuiet,
-    AssistantContactReason, AssistantContactReply, AssistantContactRequest, AssistantContactResult,
-    AssistantContactRule, AssistantContactSource, AssistantContactTarget, AssistantContactTopic,
-    AssistantContactView,
+    AssistantContactChange, AssistantContactMode, AssistantContactQuiet, AssistantContactReason,
+    AssistantContactReply, AssistantContactRequest, AssistantContactResult, AssistantContactRule,
+    AssistantContactSource, AssistantContactTarget, AssistantContactTopic, AssistantContactView,
 };
 use harw_session_host::AssistantContactProvider;
 use harw_types::ItemId;
@@ -297,10 +296,7 @@ fn reason(store: &Outbox, message: &ItemId, now: Timestamp) -> Option<AssistantC
     };
     (receipt.recorded_at <= now).then(|| AssistantContactReason {
         message: receipt.id.clone(),
-        contact: match event.rule {
-            Some(Rule::ResearchInitiative) => AssistantContactKind::ResearchFinding,
-            None | Some(Rule::Personal) => AssistantContactKind::TopicQuestion,
-        },
+        contact: event.kind().wire(),
         topic: None,
         source: AssistantContactSource::Unavailable,
         rule: match event.rule {
@@ -458,6 +454,7 @@ pub(super) fn evaluate(
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::uia::AssistantContactKind;
     use harw_session_host::AssistantInteractionReceipt;
     use serde_json::json;
 
@@ -611,8 +608,18 @@ mod tests {
         let end = policy.events[1].timing.expires_at;
         let action = preview(change.clone(), expected);
         assert!(ask(&mut policy, 1, &action, end)? == AssistantContactResult::Protected);
-        assert!(listed(&mut policy, 1, now)?.topics.iter().any(|row| row.can_unmute));
-        assert!(!listed(&mut policy, 1, end)?.topics.iter().any(|row| row.can_unmute));
+        assert!(
+            listed(&mut policy, 1, now)?
+                .topics
+                .iter()
+                .any(|row| row.can_unmute)
+        );
+        assert!(
+            !listed(&mut policy, 1, end)?
+                .topics
+                .iter()
+                .any(|row| row.can_unmute)
+        );
 
         let AssistantContactResult::Review {
             review,
@@ -630,7 +637,10 @@ mod tests {
         };
         assert!(matches!(
             ask(&mut policy, 1, &apply, now)?,
-            AssistantContactResult::Applied { withdrawn: Some(0), .. }
+            AssistantContactResult::Applied {
+                withdrawn: Some(0),
+                ..
+            }
         ));
         assert!(policy.muted.is_empty());
         assert!(!policy.events[1].state.cancellable());

@@ -100,8 +100,8 @@ pub(super) fn hosted_bases(home: &Path) -> Scan<Vec<PathBuf>> {
 /// Konfigurationsfehler.
 pub(super) fn profile_roots(home: &Path, profile: &str) -> Scan<Vec<PathBuf>> {
     let dir = profile_dir(home, profile).map_err(|_| UNREADABLE)?;
-    let config = harw_config::discover_config(&[home.to_path_buf(), dir.clone()])
-        .map_err(|_| UNREADABLE)?;
+    let config =
+        harw_config::discover_config(&[home.to_path_buf(), dir.clone()]).map_err(|_| UNREADABLE)?;
     let configured = match config.harness.session.store_dir.trim() {
         "" => SESSIONS,
         configured => configured,
@@ -119,6 +119,20 @@ pub(super) fn profile_roots(home: &Path, profile: &str) -> Scan<Vec<PathBuf>> {
         }
     }
     Ok(roots)
+}
+
+/// Alle Sitzungswurzeln aller Profile und gehosteten UIAs; `None`, wenn sich
+/// eine nicht bestimmen lässt.
+pub(crate) fn all_session_roots(home: &Path) -> Option<Vec<PathBuf>> {
+    let mut roots: Vec<PathBuf> = hosted_bases(home)
+        .ok()?
+        .iter()
+        .map(|base| base.join(HOSTED_TRANSCRIPTS))
+        .collect();
+    for profile in profiles(home).ok()? {
+        roots.extend(profile_roots(home, &profile).ok()?);
+    }
+    Some(roots)
 }
 
 /// Alle Teile unter `base`, auch gelöschte.

@@ -1,7 +1,10 @@
 //! One exact setup query on an independently negotiated read carrier.
 
 use harw_protocol::{
-    channel::{ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_PROPOSAL_MINOR},
+    channel::{
+        ASSISTANT_SETUP_PROPOSAL_FEATURE, ASSISTANT_SETUP_PROPOSAL_MINOR,
+        ASSISTANT_SETUP_STEPS_FEATURE, ASSISTANT_SETUP_STEPS_MINOR,
+    },
     session_wire::{HelloAck, SESSION_WIRE_MINOR},
 };
 
@@ -35,17 +38,20 @@ pub(super) async fn hello(
     }
     params.features.clear();
     let offered = params.wire_minor >= ASSISTANT_SETUP_PROPOSAL_MINOR;
+    let offered_steps = params.wire_minor >= ASSISTANT_SETUP_STEPS_MINOR;
     params.wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
     let mut ack = session.hello(params).await?;
     if ack.granted != ClientCaps::OBSERVE || !carrier.reader.setup_available() {
         return Err(denied());
     }
     let setup_proposal = offered && ack.wire_minor == SESSION_WIRE_MINOR;
+    let setup_steps = offered_steps && setup_proposal;
     carrier
         .features
         .set(AssistantFeatures {
             setup: true,
             setup_proposal,
+            setup_steps,
             ..AssistantFeatures::default()
         })
         .map_err(|_| denied())?;
@@ -54,6 +60,10 @@ pub(super) async fn hello(
         ack.wire_minor = ASSISTANT_SETUP_PROPOSAL_MINOR;
         ack.features
             .push(ASSISTANT_SETUP_PROPOSAL_FEATURE.to_owned());
+    }
+    if setup_steps {
+        ack.wire_minor = ASSISTANT_SETUP_STEPS_MINOR;
+        ack.features.push(ASSISTANT_SETUP_STEPS_FEATURE.to_owned());
     }
     Ok(ack)
 }
@@ -76,6 +86,14 @@ pub(super) async fn read(carrier: &AssistantCarrier, id: String, params: Value) 
             .features
             .get()
             .is_some_and(|features| features.setup_proposal)
+    {
+        return invalid(id);
+    }
+    if (params.get("include_steps").is_some() || params.get("recheck").is_some())
+        && !carrier
+            .features
+            .get()
+            .is_some_and(|features| features.setup_steps)
     {
         return invalid(id);
     }

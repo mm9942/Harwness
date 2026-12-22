@@ -1,12 +1,22 @@
-//! Optional, explicit owner-mediated diagnostics. The owner performs one
-//! authorized read. Only a reviewed closed projection enters the selected
-//! assistant's encrypted compartment. No diagnostic viewer is delegated.
+//! Optional, explicit owner-mediated diagnostics. With `inspect` the owner
+//! performs one confirmed, authorized read. Only a reviewed closed projection
+//! enters the selected assistant's encrypted compartment.
+//!
+//! The separate `requester` role is off by default. It lets one assistant
+//! start bounded reads of fixed sources by itself. The viewer stays the
+//! owner's own enrolled device, and no diagnostic viewer is delegated.
 
 mod history;
+mod investigate;
+mod investigator;
 mod report;
+mod requester;
 pub(super) use history::History;
+pub(crate) use investigate::InvestigationRequest;
+pub(crate) use investigator::{InvestigationOffer, Investigator, Refused};
+pub(crate) use report::Symptom;
 
-use super::{Binding, HostError, Owner, Target, denied, digest, with_owner};
+use super::{Binding, HostError, Owner, Session, Target, denied, digest, with_owner};
 use crate::diagnose::{AuthorizedEndpoint, OwnerRead, ReviewVisit};
 use clap::{Subcommand, ValueEnum};
 use harw_protocol::endpoint::{DiagnosticViewer, MAX_LEASE_SECS, MAX_PAGE_EVENTS};
@@ -117,6 +127,24 @@ enum Action {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Eigene, rein lesende Prüfungen dieses Assistenten. Ohne Erlaubnis aus.
+    Requester(requester::Args),
+}
+
+/// As [`with_owner`], for a caller that can wait for another short change of
+/// the notebook.
+async fn enrolled<R>(
+    home: &Path,
+    target: &Target,
+    mut operation: impl FnMut(&Owner<'_>, &mut Session<'_>) -> Result<R>,
+) -> Result<R> {
+    for _ in 0..20 {
+        match with_owner(home, target, None, &mut operation) {
+            Err(HostError::Busy(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+            result => return result,
+        }
+    }
+    with_owner(home, target, None, operation)
 }
 
 fn matches_viewer(target: &Target, viewer: &DiagnosticViewer) -> bool {
@@ -376,6 +404,7 @@ async fn historical(
 
 pub(super) async fn run(home: &Path, target: &Target, args: &Args) -> Result<Value> {
     match &args.action {
+        Action::Requester(request) => requester::run(home, target, request).await,
         Action::Inspect(request) => inspect(home, target, request).await,
         Action::Show { source, receipt } => historical(home, target, source, receipt, None).await,
         Action::Lesson {

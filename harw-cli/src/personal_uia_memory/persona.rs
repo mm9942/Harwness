@@ -49,6 +49,9 @@ enum PersonaAction {
     },
     /// Review preferences, approved work evidence and per-field learning policy.
     Learning(personal_uia_persona::learning::LearningArgs),
+    /// Compare answers of the current and a proposed Persona on approved examples.
+    /// Changes no Persona. Needs --instance.
+    Evaluate(personal_uia_persona::evaluation::EvaluationArgs),
     /// Preview or confirm a bounded JSON edit to the current Persona.
     Edit {
         #[arg(long)]
@@ -319,6 +322,22 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 &home,
                 std::sync::Arc::new(target),
                 learning,
+                &runtime,
+            );
+        }
+        PersonaAction::Evaluate(evaluation) => {
+            if args.instance.is_none() {
+                return Err(tr_for(
+                    language(&home),
+                    "personal.persona_evaluation_instance",
+                    "Comparing Personas needs an exact --instance.",
+                )
+                .into());
+            }
+            return personal_uia_persona::evaluation::run(
+                &home,
+                std::sync::Arc::new(target),
+                evaluation,
                 &runtime,
             );
         }
@@ -742,14 +761,8 @@ fn grant_context(
                 fields,
                 next_standing_revision(current.as_ref().map(|row| row.revision))?,
             )?;
-            let token = standing_token(
-                CONTEXT_TOKEN,
-                target,
-                catalog,
-                current.as_ref(),
-                &next,
-                &(),
-            )?;
+            let token =
+                standing_token(CONTEXT_TOKEN, target, catalog, current.as_ref(), &next, &())?;
             if let Some(confirmation) = confirmation {
                 if confirmation != token {
                     return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
@@ -800,14 +813,7 @@ fn revoke_context(target: &Target, confirmation: Option<&str>) -> Result<Value, 
                 .filter(|row| !row.revoked)
                 .ok_or(HostError::NotFound)?;
             let next = current.revoke(next_standing_revision(Some(current.revision))?);
-            let token = standing_token(
-                CONTEXT_TOKEN,
-                target,
-                catalog,
-                Some(&current),
-                &next,
-                &(),
-            )?;
+            let token = standing_token(CONTEXT_TOKEN, target, catalog, Some(&current), &next, &())?;
             if let Some(confirmation) = confirmation {
                 if confirmation != token {
                     return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
@@ -1020,6 +1026,16 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_names_its_proposal() {
+        assert!(matches!(
+            parse(&["evaluate", "run", "--revision", "2"]),
+            Ok(PersonaAction::Evaluate(_))
+        ));
+        assert!(parse(&["evaluate", "run"]).is_err());
+        assert!(parse(&["evaluate"]).is_err());
+    }
+
+    #[test]
     fn export_import_and_the_remote_right_parse() {
         assert!(matches!(
             parse(&["export"]),
@@ -1156,7 +1172,9 @@ mod tests {
         let readership = "--allow-canonical-readership";
         assert!(matches!(
             parse(&["context", "show"]),
-            Ok(PersonaAction::Context { action: ContextAction::Show })
+            Ok(PersonaAction::Context {
+                action: ContextAction::Show
+            })
         ));
         assert!(matches!(
             parse(&["context", "grant", "--fields", "goals,work", readership]),
@@ -1177,7 +1195,13 @@ mod tests {
         for rejected in [
             vec!["context"],
             vec!["context", "grant", readership],
-            vec!["context", "grant", "--fields", "goals,everything", readership],
+            vec![
+                "context",
+                "grant",
+                "--fields",
+                "goals,everything",
+                readership,
+            ],
             vec!["context", "grant", "--fields", "", readership],
         ] {
             assert!(parse(&rejected).is_err());

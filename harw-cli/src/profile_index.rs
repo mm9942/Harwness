@@ -1935,17 +1935,8 @@ impl FsProfileIndex {
     fn session_roots(&self, scope: &ProjectScope) -> Option<Vec<PathBuf>> {
         let mut roots = vec![self.sessions_root.clone()];
         roots.extend(scope.other_session_roots.iter().cloned());
-        for profile in scope.profile_dirs()? {
-            // Nicht mit Vorgaben weiterrechnen: ein unlesbares Profil kann Sessions haben.
-            let config =
-                harw_config::discover_config(&[scope.home.clone(), profile.clone()]).ok()?;
-            let configured = config.harness.session.store_dir.trim();
-            roots.push(if configured.is_empty() {
-                profile.join("sessions")
-            } else {
-                profile.join(configured)
-            });
-        }
+        // Ein unlesbares Profil kann Sessions haben, darum gibt es dafür keine Vorgabe.
+        roots.extend(crate::project_trust::all_session_roots(&scope.home)?);
         let mut seen = HashSet::new();
         roots.retain(|root| {
             seen.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
