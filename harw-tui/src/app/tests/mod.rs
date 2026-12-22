@@ -7254,6 +7254,215 @@ fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> T
     Ok(())
 }
 
+// ────────────────────────────────────────────────────────────────────
+// Turn-Ende: Sitzungszustand sichern und die Turn-Lease freigeben.
+// ────────────────────────────────────────────────────────────────────
+
+/// Speicher, der die Zustands-Schreibversuche zählt und den nächsten auf
+/// Wunsch einmal scheitern lässt.
+#[derive(Clone, Default)]
+struct StateWriteStore {
+    attempts: Arc<AtomicUsize>,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl harw_core::StateStore for StateWriteStore {
+    fn save_turn<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+        _item: &'a TurnItem,
+    ) -> harw_extension_api::ExtFuture<'a, harw_core::state_store::StateStoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn load_history<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+    ) -> harw_extension_api::ExtFuture<
+        'a,
+        harw_core::state_store::StateStoreResult<ConversationHistory>,
+    > {
+        Box::pin(async { Ok(ConversationHistory::new()) })
+    }
+
+    fn save_session_state<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+        _state: &'a harw_core::state_store::SessionStateSnapshot,
+    ) -> harw_extension_api::ExtFuture<'a, harw_core::state_store::StateStoreResult<()>> {
+        Box::pin(async move {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(harw_core::state_store::StateStoreError::PoisonedMutex {
+                    operation: "state write fixture",
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Lokales Gateway über `store`; mit `user_turn` steht schon eine
+/// Nutzernachricht im Verlauf.
+fn state_write_gateway(store: &StateWriteStore, user_turn: bool) -> crate::gateway::LocalGateway {
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = AgentSession::new(
+        AgentRole::Assistant,
+        None,
+        ExtensionRegistry::builder().build(),
+        event_tx,
+    );
+    if user_turn {
+        session.history_mut().push_user_text("hallo");
+    }
+    crate::gateway::LocalGateway::new(
+        session,
+        Box::new(store.clone()),
+        Box::new(ScriptedModel::new(Vec::new())),
+    )
+}
+
+/// Wie oft der Hinweis auf ungesicherte Einstellungen im Verlauf steht.
+fn unsaved_notices(app: &ChatApp) -> usize {
+    app.session_ui
+        .export_entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                ExportEntry::System(text)
+                    if text == "Session settings could not be saved. They will be saved again at the next turn."
+            )
+        })
+        .count()
+}
+
+/// Jedes Turn-Ende schreibt genau einmal, auch ohne Controller-Änderung —
+/// nur dabei gibt der Speicher die Lease frei.
+#[tokio::test]
+async fn settling_a_turn_persists_once_without_a_controller_change() -> TestResult {
+    let mut app = test_chat_app()?;
+    let store = StateWriteStore::default();
+    let mut gateway = state_write_gateway(&store, true);
+    let mut state = TurnEventState::default();
+
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 2);
+    assert!(!state.state_unsaved);
+    Ok(())
+}
+
+/// Eine Sitzung ohne Nutzernachricht bekommt kein Transcript (`/mode` direkt
+/// nach dem Start).
+#[tokio::test]
+async fn settling_a_fresh_session_writes_nothing() -> TestResult {
+    let mut app = test_chat_app()?;
+    let store = StateWriteStore::default();
+    let mut gateway = state_write_gateway(&store, false);
+    let mut state = TurnEventState::default();
+
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
+    assert!(!state.state_unsaved);
+    Ok(())
+}
+
+/// Nach einem vom Speicher abgelehnten Turn wird nichts geschrieben; der
+/// nächste zugelassene Turn holt es nach.
+#[tokio::test]
+async fn refused_turn_blocks_the_state_write_until_a_turn_is_admitted() -> TestResult {
+    let mut app = test_chat_app()?;
+    app.language = harw_config::UiLanguage::English;
+    let store = StateWriteStore::default();
+    let mut gateway = state_write_gateway(&store, true);
+    let mut state = TurnEventState {
+        state_write_refused: true,
+        ..TurnEventState::default()
+    };
+
+    assert!(!settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
+    assert!(state.state_unsaved);
+    assert_eq!(unsaved_notices(&app), 0);
+
+    state.state_write_refused = false;
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+    assert!(!state.state_unsaved);
+    Ok(())
+}
+
+/// Ein Schreibfehler beendet den Chat nicht: genau ein Hinweis, und die
+/// Änderung bleibt vorgemerkt, bis ein späteres Schreiben gelingt.
+#[tokio::test]
+async fn failed_state_write_is_reported_once_and_retried() -> TestResult {
+    let mut app = test_chat_app()?;
+    app.language = harw_config::UiLanguage::English;
+    let store = StateWriteStore::default();
+    let mut gateway = state_write_gateway(&store, true);
+    let mut state = TurnEventState::default();
+
+    for _ in 0..2 {
+        store.fail_next.store(true, Ordering::SeqCst);
+        assert!(!settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+        assert!(state.state_unsaved);
+        assert_eq!(unsaved_notices(&app), 1);
+    }
+
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert!(!state.state_unsaved);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(unsaved_notices(&app), 1);
+    Ok(())
+}
+
+/// Ein verweigertes Schreiben zeigt keine Zeile und darf den Hinweis auf den
+/// ersten echten Schreibfehler danach nicht unterdrücken.
+#[tokio::test]
+async fn a_refused_write_does_not_hide_the_first_real_failure() -> TestResult {
+    let mut app = test_chat_app()?;
+    app.language = harw_config::UiLanguage::English;
+    let store = StateWriteStore::default();
+    let mut gateway = state_write_gateway(&store, true);
+    let mut state = TurnEventState {
+        state_write_refused: true,
+        ..TurnEventState::default()
+    };
+    assert!(!settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(unsaved_notices(&app), 0);
+
+    state.state_write_refused = false;
+    store.fail_next.store(true, Ordering::SeqCst);
+    assert!(!settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(unsaved_notices(&app), 1);
+
+    // Nach einem gelungenen Schreiben ist ein neuer Fehler wieder sichtbar.
+    assert!(settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    store.fail_next.store(true, Ordering::SeqCst);
+    assert!(!settle_turn_boundary(&mut app, &mut gateway, &mut state).await);
+    assert_eq!(unsaved_notices(&app), 2);
+    Ok(())
+}
+
+/// Nur Fehler des Sitzungsspeichers sperren das Schreiben; ein Modellfehler
+/// oder eine Ablehnung des Kerns nach der Zulassung lässt den Besitz am
+/// Transcript unberührt.
+#[test]
+fn only_store_errors_count_as_a_store_refusal() {
+    let lease_held = harw_session_store::SessionStoreError::Io(std::io::Error::other("held"));
+    let poisoned = CoreError::TurnRejected("state store failed".to_owned());
+    assert!(is_store_refusal(&CoreError::SessionStore(lease_held)));
+    assert!(is_store_refusal(&poisoned));
+    let stale_context = CoreError::TurnRejected(
+        "Context source changed before model dispatch. Submit a new turn to read it again."
+            .to_owned(),
+    );
+    assert!(!is_store_refusal(&stale_context));
+    assert!(!is_store_refusal(&CoreError::Model(ModelError::Cancelled)));
+}
+
 #[cfg(all(unix, feature = "onion-terminal"))]
 mod terminal_input;
 

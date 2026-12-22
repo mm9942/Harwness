@@ -13,8 +13,8 @@ use harw_knowledge::workbench::{
 };
 use harw_memory::facts::redact;
 use harw_ops::workbench::agenda::{
-    Action, Binding, Control, MAX_WEB_BYTES, MAX_WEB_PER_DAY, Notification, Observation, Plan,
-    Status, WEB_TIMEOUT_SECS,
+    Action, Binding, Control, Entry, MAX_ACTIVE, MAX_WEB_BYTES, MAX_WEB_PER_DAY, Notification,
+    Observation, Plan, Status, WEB_TIMEOUT_SECS,
 };
 use harw_protocol::uia::{AssistantOwnerWorkReference, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
 use harw_session_host::{
@@ -22,7 +22,7 @@ use harw_session_host::{
 };
 use harw_session_store::TranscriptStore;
 use harw_types::{ContentDigest, WorkId};
-use jiff::Timestamp;
+use jiff::{Span, Timestamp};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -80,7 +80,8 @@ struct Schedule {
     /// Absoluter Zeitpunkt mit UTC-Offset (RFC 3339).
     #[arg(long)]
     due_at: String,
-    /// IANA-Zeitzone für die Anzeige. Wiederholungen haben festen Sekundenabstand.
+    /// IANA-Zeitzone für die Anzeige. Prüfungen wiederholen sich in festem Sekundenabstand,
+    /// eine Erinnerungsserie behält die lokale Uhrzeit.
     #[arg(long, default_value = "UTC")]
     time_zone: String,
     /// Ausschließliche Freigabegrenze (RFC 3339), spätestens zum Ende der Gerätefreigabe.
@@ -175,6 +176,28 @@ enum Command {
     Delete(Exact),
     /// Prüft oder bestätigt eine einmalige Erinnerung mit dem Text der angegebenen Notiz.
     Remind(Schedule),
+    /// Prüft oder bestätigt eine begrenzte Erinnerungsserie zur gleichen Ortszeit.
+    ///
+    /// --due-at ist der erste Termin, --expires-at das ausschließliche Ende des letzten.
+    /// Ein verpasster Termin verfällt, sobald der nächste fällig ist.
+    RemindSeries {
+        #[command(flatten)]
+        schedule: Schedule,
+        /// Abstand der Termine in Kalendertagen (1 bis 90).
+        #[arg(long)]
+        every_days: u16,
+        /// Anzahl der Termine (2 bis 30).
+        #[arg(long)]
+        count: u8,
+    },
+    /// Beendet nach Prüfung alle noch offenen Termine einer Erinnerungsserie.
+    CancelSeries {
+        /// ID der Serie ohne die angehängte Terminnummer.
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Genau einen Jahrestag der Persona mit einer eigenen Notiz vormerken.
     Anniversary {
         #[command(flatten)]
@@ -532,6 +555,14 @@ fn dispatch(
             NoteChange::Delete,
         ),
         Command::Remind(input) => schedule(owner, session, binding, input, Action::Reminder),
+        Command::RemindSeries {
+            schedule: input,
+            every_days,
+            count,
+        } => remind_series(owner, session, binding, input, every_days, count),
+        Command::CancelSeries { id, confirm } => {
+            cancel_series(owner, session, &binding, &id, confirm.as_deref())
+        }
         Command::Anniversary {
             schedule: input,
             quiet_from,
@@ -895,13 +926,29 @@ pub(super) fn confirmed(supplied: Option<&str>, token: ContentDigest) -> Result<
     }
 }
 
-fn schedule(
-    owner: &Owner<'_>,
-    session: &mut Session<'_>,
-    binding: Binding,
-    input: Schedule,
+/// Fence expired work first, then let the state drop settled rows. One
+/// damaged job keeps its own row but cannot block new appointments.
+fn make_room(owner: &Owner<'_>, session: &mut Session<'_>, incoming: usize, now: Timestamp) {
+    if session.state.crowded(incoming) {
+        for row in &mut session.state.agenda.entries {
+            if now >= row.plan.expires_at
+                && (row.status.active() || row.reservation.is_some() || row.wake().is_some())
+            {
+                // An unfenced row stays unchanged and keeps its slot.
+                let _ = scheduler::invalidate(owner, row, Status::Expired);
+            }
+        }
+    }
+    session.state.make_room(incoming, now);
+}
+
+/// Resolve the exact active note revision. Shared by single schedules and
+/// series so that both review the same source and instants.
+fn reviewed_plan(
+    session: &Session<'_>,
+    input: &Schedule,
     action: Action,
-) -> Result<Value, HostError> {
+) -> Result<Plan, HostError> {
     let source = session
         .state
         .notes
@@ -909,19 +956,28 @@ fn schedule(
         .and_then(|note| note.source())
         .filter(|source| source.revision == input.revision)
         .ok_or_else(|| denied("Aktive Notizrevision prüfen."))?;
-    let plan = Plan {
+    Ok(Plan {
         id: id(&input.id)?,
         source,
         action,
         due_at: instant(&input.due_at)?,
-        timezone: input.time_zone,
+        timezone: input.time_zone.clone(),
         expires_at: instant(&input.expires_at)?,
-    };
+    })
+}
+
+fn schedule(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: Binding,
+    input: Schedule,
+    action: Action,
+) -> Result<Value, HostError> {
+    let plan = reviewed_plan(session, &input, action)?;
     let now = Timestamp::now();
     let approval = owner.approval(&binding, &plan)?;
     let is_confirmed = confirmed(input.confirm.as_deref(), approval)?;
-    let agenda = &mut session.state.agenda;
-    if let Some(existing) = agenda.find(&plan.id) {
+    if let Some(existing) = session.state.agenda.find(&plan.id) {
         if existing.plan != plan || existing.binding != binding || existing.approval != approval {
             return Err(denied("Diese Termin-ID ist bereits vergeben."));
         }
@@ -931,7 +987,7 @@ fn schedule(
         );
     }
     if let Action::PersonaAnniversary { calendar_year, .. } = &plan.action
-        && agenda.has_anniversary(*calendar_year)
+        && session.state.agenda.has_anniversary(*calendar_year)
     {
         return Err(denied(
             "Für diesen Jahrestag besteht bereits ein Termin oder ein Ergebnis.",
@@ -987,7 +1043,10 @@ fn schedule(
         }
         return Ok(preview);
     }
-    agenda
+    make_room(owner, session, 1, now);
+    session
+        .state
+        .agenda
         .register(
             plan.clone(),
             &session.state.notes,
@@ -1003,11 +1062,245 @@ fn schedule(
     )
 }
 
+/// Expand a reviewed first occurrence into ordinary one-shot reminders at
+/// the same local time. Each date is counted from the original anchor, so a
+/// shifted DST day never moves later ones. A skipped local time resolves to
+/// the later valid instant, an ambiguous one to its first occurrence. An
+/// occurrence expires when the next is due, so an outage never causes a burst.
+fn occurrences(first: Plan, every_days: u16, count: u8) -> Result<Vec<Plan>, HostError> {
+    if !(1..=90).contains(&every_days) || !(2..=30).contains(&count) {
+        return Err(denied(
+            "Eine Erinnerungsserie umfasst 2 bis 30 Termine im Abstand von 1 bis 90 Tagen.",
+        ));
+    }
+    let anchor = first
+        .due_at
+        .in_tz(&first.timezone)
+        .map_err(|_| denied("Ungültige Zeitzone."))?;
+    let due = (0..i64::from(count))
+        .map(|index| {
+            Span::new()
+                .try_days(index * i64::from(every_days))
+                .and_then(|days| anchor.checked_add(days))
+                .map(|local| local.timestamp())
+                .map_err(|_| denied("Die Termine der Serie sind nicht darstellbar."))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if due.last().is_none_or(|last| *last >= first.expires_at) {
+        return Err(denied(
+            "Das geprüfte Ende muss nach dem letzten Termin der Serie liegen.",
+        ));
+    }
+    let ends = due.iter().skip(1).copied().chain([first.expires_at]);
+    due.iter()
+        .zip(ends)
+        .enumerate()
+        .map(|(index, (due_at, expires_at))| {
+            Ok(Plan {
+                id: id(&format!("{}-{:02}", first.id.as_str(), index + 1))?,
+                due_at: *due_at,
+                expires_at,
+                ..first.clone()
+            })
+        })
+        .collect()
+}
+
+fn remind_series(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: Binding,
+    input: Schedule,
+    every_days: u16,
+    count: u8,
+) -> Result<Value, HostError> {
+    let first = reviewed_plan(session, &input, Action::Reminder)?;
+    let source = first.source.clone();
+    let plans = occurrences(first, every_days, count)?;
+    let now = Timestamp::now();
+    // The scheduler recomputes exactly this approval for every single row.
+    let approvals = plans
+        .iter()
+        .map(|plan| owner.approval(&binding, plan))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = plans.iter().map(|plan| &plan.id).collect::<Vec<_>>();
+    let existing = plans
+        .iter()
+        .filter_map(|plan| session.state.agenda.find(&plan.id))
+        .collect::<Vec<_>>();
+    if !existing.is_empty() {
+        let same = existing.len() == plans.len()
+            && existing
+                .iter()
+                .zip(plans.iter().zip(&approvals))
+                .all(|(row, (plan, approval))| {
+                    row.plan == *plan && row.binding == binding && row.approval == *approval
+                });
+        if !same {
+            return Err(denied("Eine Termin-ID dieser Serie ist bereits vergeben."));
+        }
+        let open = existing.iter().filter(|row| row.status.active()).count();
+        return Ok(json!({"state": "scheduled", "replay": true, "ids": ids, "open": open}));
+    }
+    for plan in &plans {
+        plan.validate(&session.state.notes, now, owner.grant.expires_at)
+            .map_err(denied)?;
+    }
+    let open = session
+        .state
+        .agenda
+        .entries
+        .iter()
+        .filter(|row| row.status.active() && now < row.plan.expires_at)
+        .count();
+    if open.saturating_add(plans.len()) > MAX_ACTIVE {
+        return Err(denied(&format!(
+            "Die Serie überschreitet die Grenze von {MAX_ACTIVE} offenen Terminen dieses Notizbuchs."
+        )));
+    }
+    // The notebook revision keeps a cancelled and later removed series from
+    // being revived by its old command.
+    let token = digest(&(
+        "harw.personal-uia.notebook.reminder-series/v1",
+        &binding,
+        session.next_revision()?,
+        &approvals,
+    ))?;
+    if !confirmed(input.confirm.as_deref(), token)? {
+        let rows = plans
+            .iter()
+            .map(|plan| {
+                let local = plan
+                    .due_at
+                    .in_tz(&plan.timezone)
+                    .map_err(|_| denied("Ungültige Zeitzone."))?;
+                Ok(json!({"id": plan.id, "due_at": plan.due_at,
+                    "due_local": local.to_string(), "expires_at": plan.expires_at}))
+            })
+            .collect::<Result<Vec<_>, HostError>>()?;
+        return Ok(json!({
+            "state": "preview", "confirmation": token, "occurrences": rows,
+            "approved_message": session.state.notes.resolve(&source).map(|note| &note.text),
+            "repeats": true, "every_days": every_days, "count": count,
+            "time_zone": input.time_zone, "missed": "expire_when_the_next_is_due",
+            "model_calls": 0, "notification_destination": "this_device_reminder_inbox",
+        }));
+    }
+    make_room(owner, session, plans.len(), now);
+    for (plan, approval) in plans.iter().zip(&approvals) {
+        let added = session
+            .state
+            .agenda
+            .register(
+                plan.clone(),
+                &session.state.notes,
+                binding.clone(),
+                *approval,
+                now,
+                owner.grant.expires_at,
+            )
+            .map_err(denied)?;
+        if !added {
+            return Err(denied("Eine Termin-ID dieser Serie ist bereits vergeben."));
+        }
+    }
+    // The first occurrence ends first. One save publishes all rows or none.
+    let deadline = plans
+        .iter()
+        .map(|plan| plan.expires_at)
+        .fold(owner.grant.expires_at, Ord::min);
+    session.save(deadline)?;
+    Ok(json!({"state": "scheduled", "replay": false, "ids": ids, "open": ids.len()}))
+}
+
+/// Exactly the ID form created by [`occurrences`].
+fn in_series(base: &WorkId, member: &WorkId) -> bool {
+    member
+        .as_str()
+        .strip_prefix(base.as_str())
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|number| number.len() == 2 && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn cancel_series(
+    owner: &Owner<'_>,
+    session: &mut Session<'_>,
+    binding: &Binding,
+    base: &str,
+    confirmation: Option<&str>,
+) -> Result<Value, HostError> {
+    let base = id(base)?;
+    let open = |row: &Entry| {
+        &row.binding == binding
+            && matches!(row.plan.action, Action::Reminder)
+            && row.status.active()
+            && in_series(&base, &row.plan.id)
+    };
+    let selected = session
+        .state
+        .agenda
+        .entries
+        .iter()
+        .filter(|row| open(row))
+        .map(|row| (row.plan.id.clone(), row.revision))
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Err(HostError::NotFound);
+    }
+    let token = digest(&(
+        "harw.personal-uia.notebook.reminder-series-cancel/v1",
+        binding,
+        &base,
+        &selected,
+    ))?;
+    if !confirmed(confirmation, token)? {
+        let rows = session
+            .state
+            .agenda
+            .entries
+            .iter()
+            .filter(|row| open(row))
+            .map(|row| {
+                json!({"id": row.plan.id, "revision": row.revision,
+                    "source": row.plan.source, "next_due": row.next_due})
+            })
+            .collect::<Vec<_>>();
+        return Ok(json!({"state": "preview", "confirmation": token, "schedules": rows}));
+    }
+    // One series registers all its rows at the same instant. A separately
+    // confirmed reminder with a matching ID keeps the ordinary cancelled
+    // state, because its own command is not bound to the notebook revision.
+    let approved = session
+        .state
+        .agenda
+        .entries
+        .iter()
+        .filter(|row| &row.binding == binding && in_series(&base, &row.plan.id))
+        .map(|row| row.approved_at)
+        .collect::<Vec<_>>();
+    // The common approval is withdrawn. Fencing is idempotent, so a repeated
+    // command can continue after an error without a partial calendar write.
+    for row in &mut session.state.agenda.entries {
+        if open(row) {
+            let together = approved.iter().filter(|at| **at == row.approved_at).count();
+            let status = if together > 1 {
+                Status::Revoked
+            } else {
+                Status::Cancelled
+            };
+            scheduler::invalidate(owner, row, status)?;
+        }
+    }
+    session.save(owner.grant.expires_at)?;
+    let ids = selected.iter().map(|(key, _)| key).collect::<Vec<_>>();
+    Ok(json!({"state": "cancelled", "ids": ids}))
+}
+
 fn owned<'a>(
     session: &'a mut Session<'_>,
     binding: &Binding,
     name: &str,
-) -> Result<&'a mut harw_ops::workbench::agenda::Entry, HostError> {
+) -> Result<&'a mut Entry, HostError> {
     session
         .state
         .agenda

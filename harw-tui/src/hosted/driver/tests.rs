@@ -23,6 +23,8 @@ struct ScriptPort {
     attaches: AtomicUsize,
     detaches: AtomicUsize,
     submits: Mutex<Vec<SubmitParams>>,
+    /// Typed reply for the next submit; without one the reply is lost.
+    submit_reply: Mutex<Option<SubmitResult>>,
     revoke_submit: AtomicBool,
     pending: Arc<Mutex<Option<String>>>,
     board: Board,
@@ -149,7 +151,14 @@ impl SessionPort for ScriptPort {
                 .lock()
                 .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
                 .push(params);
-            if self.revoke_submit.load(Ordering::SeqCst) {
+            let reply = self
+                .submit_reply
+                .lock()
+                .map_err(|_| PortError::Protocol("test reply poisoned".into()))?
+                .take();
+            if let Some(reply) = reply {
+                Ok(reply)
+            } else if self.revoke_submit.load(Ordering::SeqCst) {
                 Err(PortError::Revoked)
             } else {
                 Err(PortError::Transport("reply lost".into()))
@@ -278,6 +287,7 @@ fn source_with_id(session_id: SessionId) -> Arc<ScriptPort> {
         attaches: AtomicUsize::new(0),
         detaches: AtomicUsize::new(0),
         submits: Mutex::new(Vec::new()),
+        submit_reply: Mutex::new(None),
         revoke_submit: AtomicBool::new(false),
         pending: Arc::default(),
         board: Board::default(),
@@ -464,6 +474,11 @@ async fn lost_submit_ack_redials_without_repeating_a_mutation() -> TestResult {
             DriverEvent::Notice(message) if message.contains("Submit outcome unknown") => {
                 unknown = Some(message)
             }
+            DriverEvent::SubmitRefused(..) => {
+                return Err(TestError::Unexpected(
+                    "an uncertain submission was reported as refused".into(),
+                ));
+            }
             DriverEvent::Attached(attachment) => break attachment,
             _ => {}
         }
@@ -477,12 +492,8 @@ async fn lost_submit_ack_redials_without_repeating_a_mutation() -> TestResult {
             Action::Submit(prior.reference, head, "old attachment".into()),
         )
         .map_err(|_| TestError::Missing("hosted request queue after redial"))?;
-    loop {
-        if matches!(event(&mut driver).await?, DriverEvent::Notice(message) if message.contains("selected session changed"))
-        {
-            break;
-        }
-    }
+    let refused = refused_until(&mut driver, "selected session changed").await?;
+    assert_eq!(refused, ["old attachment"]);
     driver.finish().await;
     let records = port
         .submits
@@ -517,11 +528,14 @@ async fn revocation_after_submit_preserves_the_original_unknown_receipt() -> Tes
         Action::Submit(observed.reference, head, "one mutation".into()),
     )?;
     loop {
-        if matches!(
-            event(&mut driver).await?,
-            DriverEvent::Connection("access revoked")
-        ) {
-            break;
+        match event(&mut driver).await? {
+            DriverEvent::Connection("access revoked") => break,
+            DriverEvent::SubmitRefused(..) => {
+                return Err(TestError::Unexpected(
+                    "an uncertain submission was reported as refused".into(),
+                ));
+            }
+            _ => {}
         }
     }
     {
@@ -535,6 +549,176 @@ async fn revocation_after_submit_preserves_the_original_unknown_receipt() -> Tes
             .map_err(ctx("pending recovery receipt"))?;
         assert_eq!(pending.as_deref(), Some(sent.client_msg_id.as_str()));
     }
+    driver.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_refusal_returns_the_whole_draft_once_and_settles_the_receipt() -> TestResult {
+    let draft = "first line\nsecond line";
+    for reply in [
+        SubmitResult::QueueFull,
+        SubmitResult::Denied {
+            reason: "steering is closed".into(),
+        },
+    ] {
+        let port = source();
+        *port.submit_reply.lock().map_err(ctx("scripted reply"))? = Some(reply);
+        let mut driver = Driver::start(
+            Arc::new(ScriptSource(port.clone(), "worker")),
+            Some(port.row.session_id.as_str().into()),
+        );
+        let observed = attached(&mut driver).await?;
+        let head = observed
+            .ready_head
+            .ok_or(TestError::Missing("observed durable head"))?;
+        send(
+            &driver,
+            &driver.initial_visit,
+            Action::Submit(observed.reference, head, draft.into()),
+        )?;
+        send(&driver, &driver.initial_visit, Action::Receipts)?;
+        let refused = refused_until(&mut driver, "No pending hosted receipts.").await?;
+        assert_eq!(refused, [draft]);
+        assert!(port.pending.lock().map_err(ctx("receipt"))?.is_none());
+        assert_eq!(port.submits.lock().map_err(ctx("submits"))?.len(), 1);
+        assert_eq!(port.attaches.load(Ordering::SeqCst), 1);
+        driver.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_accepted_submission_is_not_returned_as_a_draft() -> TestResult {
+    let port = source();
+    *port.submit_reply.lock().map_err(ctx("scripted reply"))? =
+        Some(SubmitResult::Accepted { position: 0 });
+    let mut driver = Driver::start(
+        Arc::new(ScriptSource(port.clone(), "worker")),
+        Some(port.row.session_id.as_str().into()),
+    );
+    let observed = attached(&mut driver).await?;
+    let head = observed
+        .ready_head
+        .ok_or(TestError::Missing("observed durable head"))?;
+    send(
+        &driver,
+        &driver.initial_visit,
+        Action::Submit(observed.reference, head, "accepted".into()),
+    )?;
+    send(&driver, &driver.initial_visit, Action::Receipts)?;
+    let refused = refused_until(&mut driver, "No pending hosted receipts.").await?;
+    assert!(refused.is_empty());
+    assert_eq!(port.submits.lock().map_err(ctx("submits"))?.len(), 1);
+    driver.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_submit_returns_the_draft_and_resubscribes_without_resending() -> TestResult {
+    let port = source();
+    *port.submit_reply.lock().map_err(ctx("scripted reply"))? = Some(SubmitResult::Stale {
+        head: Cursor {
+            durable: 4,
+            ..Cursor::start(0)
+        },
+    });
+    let mut driver = Driver::start(
+        Arc::new(ScriptSource(port.clone(), "worker")),
+        Some(port.row.session_id.as_str().into()),
+    );
+    let prior = attached(&mut driver).await?;
+    let head = prior
+        .ready_head
+        .ok_or(TestError::Missing("observed durable head"))?;
+    send(
+        &driver,
+        &driver.initial_visit,
+        Action::Submit(prior.reference.clone(), head, "stale draft".into()),
+    )?;
+    let current = attached(&mut driver).await?;
+    assert_eq!(current.reference.session, prior.reference.session);
+    assert!(!current.reference.same(&prior.reference));
+    // The reported head was never delivered and must not become ready.
+    assert_eq!(current.ready_head, Some(head));
+    send(&driver, &driver.initial_visit, Action::Receipts)?;
+    let refused = refused_until(&mut driver, "No pending hosted receipts.").await?;
+    assert_eq!(refused, ["stale draft"]);
+    assert_eq!(port.attaches.load(Ordering::SeqCst), 2);
+    assert_eq!(port.submits.lock().map_err(ctx("submits"))?.len(), 1);
+    driver.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submit_behind_the_ready_head_is_refused_before_any_effect() -> TestResult {
+    let port = source();
+    let source: Arc<dyn HostedConnector> = Arc::new(ScriptSource(port.clone(), "worker"));
+    let (updates, mut events) = mpsc::channel(8);
+    let mut ops = RemoteSessionOps::new(source.clone(), Visit::new(), updates);
+    ops.connection = Some(connect(source).await.map_err(ctx("connect"))?);
+    let target = AttachmentRef::new(ops.reference(port.row.session_id.clone()));
+    let head = Cursor {
+        generation: 3,
+        durable: 10,
+        live: 0,
+    };
+    ops.selected = Some(Selection {
+        reference: target.clone(),
+        replay: Replay::new(7, head, head),
+        status_head: head,
+        caps: ClientCaps::OPERATE,
+        state: HostedState::Idle,
+        active: None,
+        approvals: BTreeMap::new(),
+        frames: Some(Box::new(OpenStream)),
+    });
+    let older = Cursor { durable: 9, ..head };
+    ops.on_action(Action::Submit(target.clone(), older, "early draft".into()))
+        .await;
+    let Ok(DriverEvent::SubmitRefused(reference, text)) = events.try_recv() else {
+        return Err(TestError::Missing("refused draft"));
+    };
+    assert!(reference.same(&target));
+    assert_eq!(text, "early draft");
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::Notice(message)) if message.contains("transcript advanced")
+    ));
+    assert!(events.try_recv().is_err());
+    assert!(port.submits.lock().map_err(ctx("submits"))?.is_empty());
+    assert!(port.pending.lock().map_err(ctx("receipt"))?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submit_queued_behind_a_worker_switch_returns_its_draft() -> TestResult {
+    let a = source();
+    let b = source();
+    let mut driver = Driver::start(
+        Arc::new(ScriptSource(a.clone(), "first")),
+        Some(a.row.session_id.as_str().into()),
+    );
+    let initial = driver.initial_visit.clone();
+    let observed = attached(&mut driver).await?;
+    let head = observed
+        .ready_head
+        .ok_or(TestError::Missing("observed durable head"))?;
+    send(
+        &driver,
+        &initial,
+        Action::Switch(Arc::new(ScriptSource(b.clone(), "second"))),
+    )?;
+    send(
+        &driver,
+        &initial,
+        Action::Submit(observed.reference, head, "queued draft".into()),
+    )?;
+    let _ = switched(&mut driver).await?;
+    let refused = refused_until(&mut driver, "The worker changed").await?;
+    assert_eq!(refused, ["queued draft"]);
+    assert!(a.submits.lock().map_err(ctx("first recorder"))?.is_empty());
+    assert!(b.submits.lock().map_err(ctx("second recorder"))?.is_empty());
     driver.finish().await;
     Ok(())
 }
@@ -617,6 +801,18 @@ fn send(driver: &Driver, visit: &Visit, action: Action) -> TestResult {
     driver
         .send(visit, action)
         .map_err(|_| TestError::Missing("hosted request queue"))
+}
+
+/// Drafts returned before the first notice containing `end`.
+async fn refused_until(driver: &mut Driver, end: &str) -> TestResult<Vec<String>> {
+    let mut refused = Vec::new();
+    loop {
+        match event(driver).await? {
+            DriverEvent::SubmitRefused(_, text) => refused.push(text),
+            DriverEvent::Notice(message) if message.contains(end) => return Ok(refused),
+            _ => {}
+        }
+    }
 }
 
 async fn switched(driver: &mut Driver) -> TestResult<Visit> {

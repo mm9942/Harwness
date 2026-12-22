@@ -57,12 +57,26 @@ internal fun finishedSummary(categories: List<FinishedCategory>): String =
         }
     }
 
-internal fun agentStatus(agent: MobileAgent): String =
-    agent.currentTool ?: when (agent.state) {
-        MobileAgentState.RUNNING -> "thinking"
-        MobileAgentState.WAITING -> "waiting"
-        MobileAgentState.DONE -> "done"
-        MobileAgentState.FAILED -> "failed"
+internal fun agentStateLabelResource(state: MobileAgentState): Int =
+    when (state) {
+        MobileAgentState.RUNNING -> R.string.session_work_agent_thinking
+        MobileAgentState.WAITING -> R.string.session_work_agent_waiting
+        MobileAgentState.DONE -> R.string.session_work_agent_done
+        MobileAgentState.FAILED -> R.string.session_work_agent_failed
+    }
+
+/** Null for an unknown state code, which the caller shows as it is. */
+internal fun jobStateLabelResource(state: String): Int? =
+    when (state.lowercase()) {
+        "queued" -> R.string.session_work_job_queued
+        "running" -> R.string.session_work_job_running
+        "suspended" -> R.string.session_work_job_suspended
+        "blocked" -> R.string.session_work_job_blocked
+        "completed", "complete", "done", "succeeded", "success", "ok" -> R.string.session_work_job_done
+        "failed", "error" -> R.string.session_work_job_failed
+        "timed_out", "timeout" -> R.string.session_work_job_timed_out
+        "cancelled", "canceled" -> R.string.session_work_job_cancelled
+        else -> null
     }
 
 private fun agentActive(agent: MobileAgent): Boolean =
@@ -109,10 +123,5 @@ internal fun approvalRemainingMs(timeoutAt: String, nowMs: Long): Long? {
 internal fun formatRemaining(remainingMs: Long): String =
     if (remainingMs <= 0L) "expired" else formatElapsed(0L, remainingMs)
 
-internal fun missionSummary(activeAgents: Int, activeJobs: Int): String {
-    val parts = buildList {
-        if (activeAgents > 0) add(if (activeAgents == 1) "1 agent" else "$activeAgents agents")
-        if (activeJobs > 0) add(if (activeJobs == 1) "1 job" else "$activeJobs jobs")
-    }
-    return if (parts.isEmpty()) "idle" else parts.joinToString(" · ")
-}
+internal fun missionSummary(agents: String?, jobs: String?, idle: String): String =
+    listOfNotNull(agents, jobs).joinToString(" · ").ifEmpty { idle }

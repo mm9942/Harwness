@@ -28,6 +28,22 @@
 //! wire shape of `ApprovalRequest` is unchanged. Surfaces that render
 //! `summary` show the reason; `harw_session_client::ApprovalSummary` does not
 //! carry `summary` yet, so remote SDK hosts miss it.
+//!
+//! # Settings
+//! [`HarwCoreRuntime`] records an operator's model, mode or effort selection
+//! and applies it at the start of the next `run_turn`, never to a running or
+//! parked turn. An idle selection writes nothing: only the holder of the turn
+//! may append to the transcript. Selections outlive the cached session, so a
+//! rehydration before that turn does not lose them.
+//!
+//! - The mode is part of the durable session state. It is written when it
+//!   differs from the last durable one: before the turn, or after it when the
+//!   transcript has no user message yet or the turn rewrites the transcript.
+//!   If it is still not durable when the turn is over, the selection is
+//!   recorded again for the next turn.
+//! - Model and effort are **not** part of the durable snapshot. They hold for
+//!   the life of the process and fall back to the factory's values after a
+//!   restart.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,10 +58,11 @@ use harw_core::turn_loop::{
     TurnControl, resume_after_resolved_approval, resume_after_resolved_question,
 };
 use harw_core::{
-    AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, ModelProvider, StateStore,
-    TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, run_turn_durable,
+    AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, CoreError, ModelProvider,
+    StateStore, TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, run_turn_durable,
 };
 use harw_protocol::approvals::ApprovalKind;
+use harw_protocol::items::TurnItem;
 use harw_protocol::{AgentOrchestrationStatus, ApprovalRequest, SessionEvent, TurnEvent};
 use harw_session_host::HostError;
 use harw_session_host::driver::{
@@ -1112,6 +1129,22 @@ struct Slot {
     session_events: mpsc::UnboundedReceiver<SessionEvent>,
     turn_events: mpsc::UnboundedReceiver<TurnEvent>,
     _live: Option<LiveForwarder>,
+    /// Mode of the last durable session state (as hydrated or persisted).
+    persisted_mode: InteractionMode,
+    /// Mode selection taken by the current turn, until that turn ends.
+    taken_mode: Option<InteractionMode>,
+    /// Model selection this core already received.
+    applied_model: Option<ModelId>,
+    /// Effort selection this core already received.
+    applied_effort: Option<ReasoningEffort>,
+}
+
+/// Operator selections of this process, waiting for the next turn start.
+#[derive(Default)]
+struct Selection {
+    model: Option<ModelId>,
+    effort: Option<ReasoningEffort>,
+    mode: Option<InteractionMode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1131,6 +1164,8 @@ pub struct HarwCoreRuntime {
     live_sinks: Mutex<HashMap<SessionId, LiveSink>>,
     /// Child-agent spawner of every built session (global agent views).
     spawners: Mutex<HashMap<SessionId, Arc<harw_core::ManagedAgentSpawner>>>,
+    /// Settings for the next turn start; they outlive the cached slot.
+    selections: Mutex<HashMap<SessionId, Selection>>,
 }
 
 impl std::fmt::Debug for HarwCoreRuntime {
@@ -1151,6 +1186,7 @@ impl HarwCoreRuntime {
             models: Mutex::new(HashMap::new()),
             live_sinks: Mutex::new(HashMap::new()),
             spawners: Mutex::new(HashMap::new()),
+            selections: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1275,6 +1311,137 @@ impl HarwCoreRuntime {
         }
     }
 
+    fn selections(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<SessionId, Selection>>, DriverBridgeError> {
+        self.selections
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("selection table poisoned".into()))
+    }
+
+    /// Record one setting of `session` for its next turn start.
+    fn select(
+        &self,
+        session: &SessionId,
+        record: impl FnOnce(&mut Selection),
+    ) -> Result<(), DriverBridgeError> {
+        record(self.selections()?.entry(session.clone()).or_default());
+        Ok(())
+    }
+
+    /// The selections for a turn that starts now. Model and effort stay
+    /// recorded for a later rehydrated slot; the mode is handed out once.
+    fn take_selection(&self, session: &SessionId) -> Result<Selection, DriverBridgeError> {
+        Ok(self
+            .selections()?
+            .get_mut(session)
+            .map(|selection| Selection {
+                model: selection.model.clone(),
+                effort: selection.effort,
+                mode: selection.mode.take(),
+            })
+            .unwrap_or_default())
+    }
+
+    /// Give back a mode that did not become durable, unless a newer one was
+    /// selected meanwhile.
+    fn return_mode(&self, session: &SessionId, mode: InteractionMode) {
+        if let Ok(mut selections) = self.selections()
+            && let Some(selection) = selections.get_mut(session)
+        {
+            selection.mode.get_or_insert(mode);
+        }
+    }
+
+    /// Bring the recorded selections into `slot` before a turn starts and make
+    /// a changed mode durable. Only for `run_turn`: a parked turn is not a
+    /// turn boundary.
+    ///
+    /// # Errors
+    /// [`DriverBridgeError::Core`] when the mode could not be persisted. The
+    /// turn must not start then; the next one tries again.
+    async fn start_turn(
+        &self,
+        session_id: &SessionId,
+        slot: &mut Slot,
+        rewrites_history: bool,
+    ) -> Result<(), DriverBridgeError> {
+        let Selection {
+            model,
+            effort,
+            mode,
+        } = self.take_selection(session_id)?;
+        // Only a new selection is applied: repeating the old one every turn
+        // would overwrite a change made inside the session.
+        if model.is_some() && model != slot.applied_model {
+            slot.core.session.set_active_model(model.clone());
+            slot.applied_model = model;
+        }
+        if effort.is_some() && effort != slot.applied_effort {
+            slot.core.session.set_reasoning_effort(effort);
+            slot.applied_effort = effort;
+        }
+        if let Some(mode) = mode
+            && mode != slot.core.session.mode()
+        {
+            slot.core.session.set_mode(mode);
+        }
+        slot.taken_mode = mode;
+        let current = slot.core.session.mode();
+        // A transcript must not start with a state record, and an exact
+        // rewrite owns the transcript shape: both wait for the turn's end.
+        let has_user_message = slot
+            .core
+            .session
+            .history()
+            .items()
+            .iter()
+            .any(|item| matches!(item, TurnItem::UserMessage(_)));
+        if current == slot.persisted_mode || rewrites_history || !has_user_message {
+            return Ok(());
+        }
+        if let Err(error) = slot
+            .core
+            .session
+            .persist_state(slot.core.store.as_ref())
+            .await
+        {
+            // The slot keeps the mode, but may be forgotten before the retry.
+            if let Some(mode) = slot.taken_mode.take() {
+                self.return_mode(session_id, mode);
+            }
+            return Err(DriverBridgeError::Core(format!(
+                "could not persist session state: {error}"
+            )));
+        }
+        slot.persisted_mode = current;
+        Ok(())
+    }
+
+    /// End a leg with [`finish_leg`]. When the turn is over but its selected
+    /// mode is still not durable, only the slot knows that mode: record it
+    /// again, so that a rehydrated core does not start in an older one.
+    async fn end_leg(
+        &self,
+        session_id: &SessionId,
+        slot: &mut Slot,
+        result: Result<CoreOutcome, CoreError>,
+    ) -> Result<CoreOutcome, DriverBridgeError> {
+        let result = finish_leg(&slot.core, &mut slot.persisted_mode, result).await;
+        let parked = matches!(
+            result,
+            Ok(CoreOutcome::AwaitingApproval { .. } | CoreOutcome::AwaitingChild { .. })
+        );
+        if !parked
+            && let Some(mode) = slot.taken_mode.take()
+            && slot.core.session.mode() == mode
+            && slot.persisted_mode != mode
+        {
+            self.return_mode(session_id, mode);
+        }
+        result
+    }
+
     /// The slot of `session_id`, built and hydrated on first use (also after
     /// a host restart, when only the durable transcript survived).
     async fn slot(
@@ -1324,7 +1491,17 @@ impl HarwCoreRuntime {
             .hydrate_from_store(core.store.as_ref())
             .await
             .map_err(|error| DriverBridgeError::Core(format!("hydrate: {error}")))?;
-        self.note_model(session_id, core.session.active_model());
+        let persisted_mode = core.session.mode();
+        // A selection still waiting for its turn is newer than the default
+        // the factory put into the rebuilt session.
+        let selected_model = self
+            .selections()?
+            .get(session_id)
+            .and_then(|selection| selection.model.clone());
+        self.note_model(
+            session_id,
+            selected_model.as_ref().or(core.session.active_model()),
+        );
         self.note_spawner(session_id, core.spawner.clone());
         let live = core.session.agent_events().map(|hub| {
             LiveForwarder(
@@ -1341,6 +1518,10 @@ impl HarwCoreRuntime {
             session_events,
             turn_events,
             _live: live,
+            persisted_mode,
+            taken_mode: None,
+            applied_model: None,
+            applied_effort: None,
         }));
         // Hydration awaits external storage. Admission may have changed while
         // it ran; never publish a legacy/wider core under a newer admission.
@@ -1400,6 +1581,42 @@ where
         let _ = events.send(CoreEvent::Session(event));
     }
     output
+}
+
+/// Map the end of a leg and persist a mode the finished turn left behind.
+///
+/// A parked leg is not a turn end. After a store error or a rejected turn the
+/// ownership of the transcript is uncertain, so nothing is written either. A
+/// failed write is only logged: the turn already happened, and an error here
+/// would invite a second submission.
+async fn finish_leg(
+    core: &CoreSession,
+    persisted_mode: &mut InteractionMode,
+    result: Result<CoreOutcome, CoreError>,
+) -> Result<CoreOutcome, DriverBridgeError> {
+    let settled = match &result {
+        Ok(outcome) => !matches!(
+            outcome,
+            CoreOutcome::AwaitingApproval { .. } | CoreOutcome::AwaitingChild { .. }
+        ),
+        Err(error) => !matches!(
+            error,
+            CoreError::SessionStore(_) | CoreError::TurnRejected(_)
+        ),
+    };
+    let result = result.map_err(|error| DriverBridgeError::Core(error.to_string()));
+    let mode = core.session.mode();
+    if settled && mode != *persisted_mode {
+        match core.session.persist_state(core.store.as_ref()).await {
+            Ok(()) => *persisted_mode = mode,
+            Err(error) => tracing::warn!(
+                session = %core.session.id().as_str(),
+                %error,
+                "session driver: session mode not persisted after the turn"
+            ),
+        }
+    }
+    result
 }
 
 impl CoreRuntime for HarwCoreRuntime {
@@ -1477,6 +1694,8 @@ impl CoreRuntime for HarwCoreRuntime {
         if let Ok(mut sinks) = self.live_sinks.lock() {
             sinks.remove(session_id);
         }
+        drop(admissions);
+        self.selections()?.remove(session_id);
         Ok(())
     }
 
@@ -1495,6 +1714,8 @@ impl CoreRuntime for HarwCoreRuntime {
         }
         self.slots()?.remove(session_id);
         self.note_spawner(session_id, None);
+        // `selections` stays: the operator chose those settings for the next
+        // turn, which runs on the rehydrated core.
         Ok(())
     }
 
@@ -1577,6 +1798,8 @@ impl CoreRuntime for HarwCoreRuntime {
         Box::pin(async move {
             let slot = self.existing_slot(session_id).await?;
             let mut guard = slot.lock().await;
+            self.start_turn(session_id, &mut guard, input.rewind_before.is_some())
+                .await?;
             let Slot {
                 core,
                 session_events,
@@ -1590,9 +1813,8 @@ impl CoreRuntime for HarwCoreRuntime {
                 &self.approvals,
                 input,
             );
-            drive(leg, session_events, turn_events, &events)
-                .await
-                .map_err(|error| DriverBridgeError::Core(error.to_string()))
+            let result = drive(leg, session_events, turn_events, &events).await;
+            self.end_leg(session_id, &mut guard, result).await
         })
     }
 
@@ -1622,9 +1844,8 @@ impl CoreRuntime for HarwCoreRuntime {
                 actor,
                 resolution,
             );
-            drive(leg, session_events, turn_events, &events)
-                .await
-                .map_err(|error| DriverBridgeError::Core(error.to_string()))
+            let result = drive(leg, session_events, turn_events, &events).await;
+            self.end_leg(session_id, &mut guard, result).await
         })
     }
 
@@ -1655,9 +1876,8 @@ impl CoreRuntime for HarwCoreRuntime {
                 &decision.call_id,
                 result,
             );
-            drive(leg, session_events, turn_events, &events)
-                .await
-                .map_err(|error| DriverBridgeError::Core(error.to_string()))
+            let result = drive(leg, session_events, turn_events, &events).await;
+            self.end_leg(session_id, &mut guard, result).await
         })
     }
 
@@ -1705,27 +1925,29 @@ impl CoreRuntime for HarwCoreRuntime {
         setting: Setting,
     ) -> CoreFuture<'a, ()> {
         Box::pin(async move {
-            let slot = self.existing_slot(session_id).await?;
-            let mut guard = slot.lock().await;
-            let session = &mut guard.core.session;
+            // Refuses an unknown or discarded session. The core itself stays
+            // untouched: the setting belongs to the next turn start.
+            self.existing_slot(session_id).await?;
             match setting {
                 Setting::Model(name) => {
                     let model = ModelId::try_from_str(name.as_str())
                         .map_err(|error| DriverBridgeError::InvalidSetting(error.to_string()))?;
-                    session.set_active_model(Some(model.clone()));
+                    self.select(session_id, |selection| {
+                        selection.model = Some(model.clone());
+                    })?;
                     self.note_model(session_id, Some(&model));
                 }
                 Setting::Mode(name) => {
                     let mode = InteractionMode::parse(&name).ok_or_else(|| {
                         DriverBridgeError::InvalidSetting(format!("unknown mode '{name}'"))
                     })?;
-                    session.set_mode(mode);
+                    self.select(session_id, |selection| selection.mode = Some(mode))?;
                 }
                 Setting::Effort(name) => {
                     let effort = name.parse::<ReasoningEffort>().map_err(|_| {
                         DriverBridgeError::InvalidSetting(format!("unknown effort '{name}'"))
                     })?;
-                    session.set_reasoning_effort(Some(effort));
+                    self.select(session_id, |selection| selection.effort = Some(effort))?;
                 }
             }
             Ok(())
@@ -1827,7 +2049,6 @@ mod admission_races {
     use super::*;
     use harw_core::ConversationHistory;
     use harw_core::state_store::StateStoreResult;
-    use harw_protocol::items::TurnItem;
     use tokio::sync::Notify;
 
     struct DelayedHistory {
@@ -1922,11 +2143,11 @@ mod admission_races {
 #[cfg(test)]
 mod live_events {
     use super::*;
-    use harw_core::state_store::StateStoreResult;
+    use harw_core::state_store::{SessionStateSnapshot, StateStoreError, StateStoreResult};
     use harw_core::{AgentEventHub, ConversationHistory};
     use harw_protocol::AgentOrchestrationEvent;
-    use harw_protocol::items::TurnItem;
     use harw_session_host::identity::ConnectionId;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -2201,6 +2422,424 @@ mod live_events {
             .ok_or("admission state vanished")?;
         assert_eq!(after.admission, seeded.admission);
         assert!(after.generation > seeded.generation);
+        Ok(())
+    }
+
+    /// Shared durable store: transcript items plus every written state.
+    #[derive(Default)]
+    struct StateRecorder {
+        items: Mutex<Vec<TurnItem>>,
+        states: Mutex<Vec<SessionStateSnapshot>>,
+        fail_next_state: AtomicBool,
+    }
+
+    impl StateRecorder {
+        fn item_count(&self) -> usize {
+            self.items.lock().map_or(0, |items| items.len())
+        }
+
+        fn modes(&self) -> Vec<InteractionMode> {
+            self.states.lock().map_or_else(
+                |_| Vec::new(),
+                |states| states.iter().map(|state| state.mode).collect(),
+            )
+        }
+    }
+
+    impl StateStore for StateRecorder {
+        fn save_turn<'a>(
+            &'a self,
+            _: &'a SessionId,
+            item: &'a TurnItem,
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.items
+                    .lock()
+                    .map_err(|_| StateStoreError::PoisonedMutex {
+                        operation: "save_turn",
+                    })?
+                    .push(item.clone());
+                Ok(())
+            })
+        }
+
+        fn load_history<'a>(
+            &'a self,
+            _: &'a SessionId,
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<ConversationHistory>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let items = self
+                    .items
+                    .lock()
+                    .map_err(|_| StateStoreError::PoisonedMutex {
+                        operation: "load_history",
+                    })?
+                    .clone();
+                Ok(ConversationHistory::from_items(items))
+            })
+        }
+
+        fn save_session_state<'a>(
+            &'a self,
+            _: &'a SessionId,
+            state: &'a SessionStateSnapshot,
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let failed = StateStoreError::PoisonedMutex {
+                    operation: "save_session_state",
+                };
+                if self.fail_next_state.swap(false, Ordering::SeqCst) {
+                    return Err(failed);
+                }
+                self.states.lock().map_err(|_| failed)?.push(state.clone());
+                Ok(())
+            })
+        }
+
+        fn load_session_state<'a>(
+            &'a self,
+            _: &'a SessionId,
+        ) -> Pin<
+            Box<dyn Future<Output = StateStoreResult<Option<SessionStateSnapshot>>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                Ok(self
+                    .states
+                    .lock()
+                    .map_err(|_| StateStoreError::PoisonedMutex {
+                        operation: "load_session_state",
+                    })?
+                    .last()
+                    .cloned())
+            })
+        }
+    }
+
+    /// Every built session shares one store, as after a rehydration.
+    struct SharedStoreFactory(Arc<StateRecorder>);
+
+    impl CoreSessionFactory for SharedStoreFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            _: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            Ok(CoreSession {
+                session: AgentSession::new_with_id(
+                    session_id.clone(),
+                    harw_types::roles::AgentRole::Assistant,
+                    None,
+                    harw_extension_api::ExtensionRegistryBuilder::default().build(),
+                    wiring.event_tx,
+                ),
+                model: Arc::new(harw_core::EchoModelProvider::new("ok")),
+                store: Arc::clone(&self.0) as Arc<dyn StateStore>,
+                spawner: None,
+            })
+        }
+    }
+
+    fn runtime_over(store: &Arc<StateRecorder>, root: &std::path::Path) -> HarwCoreRuntime {
+        HarwCoreRuntime::new(Arc::new(SharedStoreFactory(Arc::clone(store))), root)
+    }
+
+    async fn turn(
+        runtime: &HarwCoreRuntime,
+        session: &SessionId,
+    ) -> Result<CoreOutcome, DriverBridgeError> {
+        let (events, _received) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(session, CoreTurnInput::user("hello"), events)
+            .await
+    }
+
+    async fn set_mode(
+        runtime: &HarwCoreRuntime,
+        session: &SessionId,
+        mode: InteractionMode,
+    ) -> Result<(), DriverBridgeError> {
+        runtime
+            .apply_setting(session, Setting::Mode(mode.as_str().to_owned()))
+            .await
+    }
+
+    /// Mode, model and effort the cached core uses right now.
+    async fn in_effect(
+        runtime: &HarwCoreRuntime,
+        session: &SessionId,
+    ) -> Result<(InteractionMode, Option<String>, Option<ReasoningEffort>), DriverBridgeError> {
+        let slot = runtime.existing_slot(session).await?;
+        let guard = slot.lock().await;
+        let core = &guard.core.session;
+        Ok((
+            core.mode(),
+            core.active_model().map(|model| model.as_str().to_owned()),
+            core.reasoning_effort(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_idle_mode_waits_for_the_turn_and_is_persisted_once() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+
+        // Fresh session: the record follows the first turn.
+        set_mode(&runtime, &sid, InteractionMode::Explore).await?;
+        assert!(store.modes().is_empty());
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Chat);
+        assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Explore);
+        assert_eq!(store.modes(), vec![InteractionMode::Explore]);
+
+        // Session with history: still nothing before the next turn.
+        set_mode(&runtime, &sid, InteractionMode::Plan).await?;
+        assert_eq!(store.modes(), vec![InteractionMode::Explore]);
+        turn(&runtime, &sid).await?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Plan);
+        assert_eq!(
+            store.modes(),
+            vec![InteractionMode::Explore, InteractionMode::Plan]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selections_survive_a_forgotten_slot() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        turn(&runtime, &sid).await?;
+
+        set_mode(&runtime, &sid, InteractionMode::Plan).await?;
+        runtime
+            .apply_setting(&sid, Setting::Model("model-b".to_owned()))
+            .await?;
+        runtime
+            .apply_setting(&sid, Setting::Effort("high".to_owned()))
+            .await?;
+        let selected = (
+            InteractionMode::Plan,
+            Some("model-b".to_owned()),
+            Some(ReasoningEffort::High),
+        );
+        runtime.forget_session(&sid)?;
+        runtime.open_session(&sid, None).await?;
+        assert_eq!(runtime.model_name(&sid).as_deref(), Some("model-b"));
+        turn(&runtime, &sid).await?;
+        assert_eq!(in_effect(&runtime, &sid).await?, selected);
+        assert_eq!(store.modes(), vec![InteractionMode::Plan]);
+
+        // Model and effort are sticky: a later rehydrated core gets them too.
+        runtime.forget_session(&sid)?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(in_effect(&runtime, &sid).await?, selected);
+        assert_eq!(store.modes(), vec![InteractionMode::Plan]);
+
+        runtime.discard_unpublished_session(&sid)?;
+        assert!(runtime.selections()?.get(&sid).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_state_write_stops_the_turn_and_is_retried() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        turn(&runtime, &sid).await?;
+
+        // Retried on the same core, then on a core rebuilt after the failure.
+        for (mode, forget) in [
+            (InteractionMode::Plan, false),
+            (InteractionMode::Explore, true),
+        ] {
+            let items = store.item_count();
+            let written = store.modes().len();
+            set_mode(&runtime, &sid, mode).await?;
+            store.fail_next_state.store(true, Ordering::SeqCst);
+            match turn(&runtime, &sid).await {
+                Err(DriverBridgeError::Core(reason)) => {
+                    assert!(
+                        reason.starts_with("could not persist session state"),
+                        "{reason}"
+                    );
+                }
+                other => return Err(format!("the turn must not start: {other:?}").into()),
+            }
+            assert_eq!(store.item_count(), items);
+            assert_eq!(store.modes().len(), written);
+            if forget {
+                runtime.forget_session(&sid)?;
+            }
+            assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+            assert_eq!(in_effect(&runtime, &sid).await?.0, mode);
+            assert_eq!(store.modes().len(), written + 1);
+            assert_eq!(store.modes().last(), Some(&mode));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_after_the_turn_keeps_its_outcome() -> TestResult {
+        // Retried on the same core, then on a core rebuilt after the failure.
+        for forget in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = Arc::new(StateRecorder::default());
+            let runtime = runtime_over(&store, dir.path());
+            let sid = SessionId::new();
+            set_mode(&runtime, &sid, InteractionMode::Plan).await?;
+            store.fail_next_state.store(true, Ordering::SeqCst);
+            assert!(matches!(turn(&runtime, &sid).await?, CoreOutcome::Completed));
+            assert!(store.modes().is_empty());
+            if forget {
+                runtime.forget_session(&sid)?;
+            }
+            turn(&runtime, &sid).await?;
+            assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Plan);
+            assert_eq!(store.modes(), vec![InteractionMode::Plan]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_resume_gives_the_selected_mode_back() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        let recorded = || -> Result<Option<InteractionMode>, DriverBridgeError> {
+            Ok(runtime
+                .selections()?
+                .get(&sid)
+                .and_then(|selection| selection.mode))
+        };
+        set_mode(&runtime, &sid, InteractionMode::Plan).await?;
+        {
+            let slot = runtime.existing_slot(&sid).await?;
+            let mut guard = slot.lock().await;
+            // Without a user message the write waits for the turn's end.
+            runtime.start_turn(&sid, &mut guard, false).await?;
+            let parked = CoreOutcome::AwaitingApproval {
+                call_id: ToolCallId::new(),
+                request: ItemId::new(),
+            };
+            assert!(runtime.end_leg(&sid, &mut guard, Ok(parked)).await.is_ok());
+            assert_eq!(recorded()?, None);
+            let rejected = CoreError::TurnRejected("busy".to_owned());
+            assert!(
+                runtime
+                    .end_leg(&sid, &mut guard, Err(rejected))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(recorded()?, Some(InteractionMode::Plan));
+        }
+        assert!(store.modes().is_empty());
+
+        runtime.forget_session(&sid)?;
+        turn(&runtime, &sid).await?;
+        assert_eq!(in_effect(&runtime, &sid).await?.0, InteractionMode::Plan);
+        assert_eq!(store.modes(), vec![InteractionMode::Plan]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_runtime_hydrates_the_persisted_mode() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let sid = SessionId::new();
+        let before = runtime_over(&store, dir.path());
+        set_mode(&before, &sid, InteractionMode::Explore).await?;
+        turn(&before, &sid).await?;
+        drop(before);
+
+        let after = runtime_over(&store, dir.path());
+        assert_eq!(in_effect(&after, &sid).await?.0, InteractionMode::Explore);
+        turn(&after, &sid).await?;
+        assert_eq!(store.modes(), vec![InteractionMode::Explore]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turns_without_a_mode_change_write_no_state() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        turn(&runtime, &sid).await?;
+        runtime
+            .apply_setting(&sid, Setting::Effort("low".to_owned()))
+            .await?;
+        set_mode(&runtime, &sid, InteractionMode::Chat).await?;
+        turn(&runtime, &sid).await?;
+        assert!(store.modes().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parked_and_uncertain_legs_write_no_state() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        turn(&runtime, &sid).await?;
+        let slot = runtime.existing_slot(&sid).await?;
+        let mut guard = slot.lock().await;
+        guard.core.session.set_mode(InteractionMode::Plan);
+        let Slot {
+            core,
+            persisted_mode,
+            ..
+        } = &mut *guard;
+
+        let parked = CoreOutcome::AwaitingApproval {
+            call_id: ToolCallId::new(),
+            request: ItemId::new(),
+        };
+        assert!(finish_leg(core, persisted_mode, Ok(parked)).await.is_ok());
+        let rejected = CoreError::TurnRejected("busy".to_owned());
+        assert!(
+            finish_leg(core, persisted_mode, Err(rejected))
+                .await
+                .is_err()
+        );
+        assert!(store.modes().is_empty());
+
+        // The resumed leg ends the turn and writes the pending mode.
+        assert!(
+            finish_leg(core, persisted_mode, Ok(CoreOutcome::Completed))
+                .await
+                .is_ok()
+        );
+        assert_eq!(store.modes(), vec![InteractionMode::Plan]);
+        assert_eq!(*persisted_mode, InteractionMode::Plan);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_settings_are_refused_and_not_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(StateRecorder::default());
+        let runtime = runtime_over(&store, dir.path());
+        let sid = SessionId::new();
+        for setting in [
+            Setting::Mode("bogus".to_owned()),
+            Setting::Effort("bogus".to_owned()),
+            Setting::Model(String::new()),
+        ] {
+            assert!(matches!(
+                runtime.apply_setting(&sid, setting).await,
+                Err(DriverBridgeError::InvalidSetting(_))
+            ));
+        }
+        assert!(runtime.selections()?.get(&sid).is_none());
+        assert_eq!(runtime.model_name(&sid), None);
         Ok(())
     }
 

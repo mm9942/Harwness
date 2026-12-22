@@ -27,10 +27,16 @@ pub enum RolloverFailure {
     Storage,
     /// Reconcile the original journal before attempting further work.
     OutcomeUncertain,
-    /// The bounded retained history is full.
+    /// A signed recovery is durable but waits for proof on its final candidate.
+    RecoveryPending,
+    /// The bounded retained history is full, or a recovery bundle exceeds its limits.
     Capacity,
     /// The exact authenticated candidate publication was not proven.
     Probe,
+    /// The controller did not confirm the durable stage receipt.
+    StageUnconfirmed,
+    /// The commit is durable locally, but its controller acknowledgment is unconfirmed.
+    CommitUnconfirmed,
     /// This transport does not support verified rollover.
     Unsupported,
     /// The independently retained checkpoint could not be verified.
@@ -53,8 +59,11 @@ impl From<harw_session_remote::rollover::RolloverError> for RolloverFailure {
             Source::Conflict => Self::Conflict,
             Source::Storage => Self::Storage,
             Source::OutcomeUncertain => Self::OutcomeUncertain,
+            Source::RecoveryPending => Self::RecoveryPending,
             Source::Capacity => Self::Capacity,
             Source::Probe => Self::Probe,
+            Source::StageUnconfirmed => Self::StageUnconfirmed,
+            Source::CommitUnconfirmed => Self::CommitUnconfirmed,
             Source::Unsupported => Self::Unsupported,
             Source::Checkpoint => Self::Checkpoint,
             Source::Connect(error) => Self::Connect(RemoteConnectError::from_failure(error)),
@@ -74,8 +83,13 @@ impl fmt::Display for RolloverFailure {
             Self::Conflict => "rollover reservation is already owned",
             Self::Storage => "rollover storage unavailable",
             Self::OutcomeUncertain => "rollover outcome uncertain; reconcile the original journal",
-            Self::Capacity => "rollover retained history is full",
+            Self::RecoveryPending => "rollover recovery waits for proof on its final candidate",
+            Self::Capacity => "rollover history or recovery bundle exceeds its limit",
             Self::Probe => "candidate publication was not proven",
+            Self::StageUnconfirmed => "controller did not confirm the durable stage receipt",
+            Self::CommitUnconfirmed => {
+                "commit is durable locally but its controller acknowledgment is unconfirmed"
+            }
             Self::Unsupported => "verified rollover is unsupported",
             Self::Checkpoint => "independent rollover checkpoint did not verify",
             Self::Connect(error) => return write!(f, "{error}"),
@@ -86,3 +100,34 @@ impl fmt::Display for RolloverFailure {
 }
 
 impl std::error::Error for RolloverFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_session_remote::rollover::{ManagedStatusStage, RolloverError as Source};
+
+    #[test]
+    fn unconfirmed_transitions_keep_distinct_classes() {
+        let mut texts = std::collections::BTreeSet::new();
+        for (source, expected) in [
+            (Source::RecoveryPending, RolloverFailure::RecoveryPending),
+            (Source::StageUnconfirmed, RolloverFailure::StageUnconfirmed),
+            (
+                Source::CommitUnconfirmed,
+                RolloverFailure::CommitUnconfirmed,
+            ),
+            (Source::OutcomeUncertain, RolloverFailure::OutcomeUncertain),
+            // Owner-only stages stay outside the SDK vocabulary.
+            (
+                Source::ManagedStatus(ManagedStatusStage::OwnerRead),
+                RolloverFailure::Unknown,
+            ),
+        ] {
+            let failure = RolloverFailure::from(source);
+            assert_eq!(failure, expected);
+            let text = failure.to_string();
+            assert!(!text.is_empty());
+            assert!(texts.insert(text));
+        }
+    }
+}

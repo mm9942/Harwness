@@ -11,6 +11,9 @@ use harw_types::NodeId;
 use super::*;
 
 pub(super) const MAX_RECEIPTS: usize = 2048;
+// The newest receipts always remain, so a lost acknowledgement can still be
+// reconciled under the same mutation ID.
+const MIN_RECEIPTS: usize = 256;
 pub(super) const MAX_SPACES: usize = 32;
 pub(super) const MAX_RECORDS: usize = 256;
 pub(super) const MAX_GRANTS: usize = 1024;
@@ -101,6 +104,11 @@ impl Namespace {
     }
 }
 
+// Serde passes the field by reference.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
@@ -114,6 +122,10 @@ pub(super) struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clients: BTreeMap<String, clients::Enrollment>,
     pub receipts: BTreeMap<String, Receipt>,
+    /// Number of oldest receipts already dropped. They are always the
+    /// contiguous prefix of revisions up to and including this one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retired: u64,
     #[serde(default)]
     pub remote: remote::Federation,
     #[serde(default)]
@@ -235,6 +247,7 @@ impl State {
             profiles: BTreeMap::new(),
             clients: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            retired: 0,
             remote: remote::Federation::default(),
             turns: BTreeMap::new(),
         }
@@ -259,20 +272,49 @@ impl State {
                 .count()
     }
 
-    pub(super) fn has_room(&self, count: usize, cleaning: bool) -> bool {
-        let reserved = if cleaning {
+    fn reserve(&self, cleaning: bool) -> usize {
+        if cleaning {
             0
         } else {
             self.cleanup_slots() + 1
-        };
-        self.receipts.len() + count + reserved <= MAX_RECEIPTS
+        }
+    }
+
+    pub(super) fn has_room(&self, count: usize, cleaning: bool) -> bool {
+        self.receipts.len() + count + self.reserve(cleaning) <= MAX_RECEIPTS
+    }
+
+    /// Drop only the oldest receipts, and only when this mutation would not
+    /// fit. A retired receipt can never let its effect happen twice:
+    /// a CLI or model confirmation commits to `state.revision` and
+    /// `store.head()`, so an old --confirm cannot match after a later commit
+    /// and a retired ID yields at most a fresh preview. A device request is
+    /// also fenced by its sharing revision and the expected record, profile
+    /// or grant revision. Record tombstones persist, so replaying it gives a
+    /// conflict and never a second effect.
+    pub(super) fn make_room(&mut self, count: usize, cleaning: bool) -> bool {
+        if self.has_room(count, cleaning) {
+            return true;
+        }
+        let excess =
+            (self.receipts.len() + count + self.reserve(cleaning)).saturating_sub(MAX_RECEIPTS);
+        if self.receipts.len().saturating_sub(excess) < MIN_RECEIPTS {
+            return false;
+        }
+        let floor = self.retired + excess as u64;
+        self.receipts.retain(|_, row| row.revision.get() > floor);
+        self.retired = floor;
+        true
     }
 
     pub(super) fn valid(&self, namespace: &Namespace) -> bool {
         self.version == 1
             && self.namespace == *namespace
             && self.revision > 0
-            && self.revision == self.receipts.len() as u64
+            && self.retired.checked_add(self.receipts.len() as u64) == Some(self.revision)
+            && self.receipts.values().all(|row| {
+                row.revision.get() > self.retired && row.revision.get() <= self.revision
+            })
             && self.receipts.len() <= MAX_RECEIPTS
             && self.clients.len() <= clients::MAX_CLIENTS
             && (namespace.mode == Mode::Hosted || self.clients.is_empty())

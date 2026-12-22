@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -57,7 +58,7 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
         finish(request, if (result.resultCode == Activity.RESULT_OK) null else STEPUP_CANCELED_TEXT)
     }
 
-    /** Starts a NEW prompt; `result(null)` means success, otherwise a German error text. */
+    /** Starts a NEW prompt; `result(null)` means success, [STEPUP_CANCELED_TEXT] a cancellation, otherwise a localized error text. */
     fun confirm(stepUp: ManageStepUp, result: (String?) -> Unit) {
         if (busy) return
         val request = Request(result)
@@ -70,7 +71,7 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
             }
         } catch (_: Exception) {
             awaitingCredential = false
-            finish(request, "Android konnte die Geräte-Authentifizierung nicht starten.")
+            finish(request, activity.getString(R.string.consent_step_up_start_failed))
         }
     }
 
@@ -88,11 +89,11 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val biometrics = activity.getSystemService(BiometricManager::class.java)
         if (biometrics?.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            finish(request, NO_SECURE_LOCK_TEXT)
+            finish(request, activity.getString(R.string.consent_step_up_no_secure_lock))
             return
         }
         val prompt = BiometricPrompt.Builder(activity)
-            .setTitle(STEPUP_PROMPT_TITLE)
+            .setTitle(activity.getString(R.string.consent_step_up_prompt_title))
             .setSubtitle(stepUp.action)
             .setDescription(stepUpPromptDescription(stepUp))
             .setAllowedAuthenticators(authenticators)
@@ -104,7 +105,10 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                finish(request, stepUpAuthError(errorCode, errString.toString()))
+                finish(
+                    request,
+                    stepUpAuthError(errorCode, errString.toString()) { activity.getString(R.string.consent_step_up_auth_error, it) },
+                )
             }
         })
     }
@@ -113,9 +117,12 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
     private fun useDeviceCredential(request: Request, stepUp: ManageStepUp) {
         val lock = activity.getSystemService(KeyguardManager::class.java)
         val intent = lock?.takeIf { it.isDeviceSecure }
-            ?.createConfirmDeviceCredentialIntent(STEPUP_PROMPT_TITLE, stepUp.uiaReviewText() ?: stepUp.action)
+            ?.createConfirmDeviceCredentialIntent(
+                activity.getString(R.string.consent_step_up_prompt_title),
+                stepUp.uiaReviewText() ?: stepUp.action,
+            )
         if (intent == null) {
-            finish(request, NO_SECURE_LOCK_TEXT)
+            finish(request, activity.getString(R.string.consent_step_up_no_secure_lock))
         } else {
             awaitingCredential = true
             credential.launch(intent)
@@ -129,14 +136,12 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
     }
 }
 
-internal const val STEPUP_PROMPT_TITLE = "Harw-Änderung bestätigen"
-internal const val STEPUP_CANCELED_TEXT = "Bestätigung abgebrochen."
-internal const val NO_SECURE_LOCK_TEXT =
-    "Biometrie oder sichere Displaysperre einrichten, um Änderungen zu bestätigen."
+/** Sentinel for a cancelled prompt; callers only compare it and never display it. */
+internal const val STEPUP_CANCELED_TEXT = "stepup.cancelled"
 
 /** BiometricPrompt error codes ERROR_CANCELED (5), ERROR_USER_CANCELED (10), ERROR_NEGATIVE_BUTTON (13). */
-internal fun stepUpAuthError(code: Int, message: String): String =
-    if (code == 5 || code == 10 || code == 13) STEPUP_CANCELED_TEXT else "Geräte-Authentifizierung: $message"
+internal fun stepUpAuthError(code: Int, message: String, describe: (String) -> String): String =
+    if (code == 5 || code == 10 || code == 13) STEPUP_CANCELED_TEXT else describe(message)
 
 private fun ManageStepUp.uiaReviewText(): String? = text.takeIf { action == "models.set" && target == "uia" }
 
@@ -152,10 +157,10 @@ internal fun stepUpRemainingMs(validForMs: Long, receivedAt: Long, now: Long): L
 internal fun stepUpCountdownSeconds(remainingMs: Long): Long =
     if (remainingMs <= 0L) 0L else (remainingMs + 999L) / 1000L
 
-/** The highlighted lines. Full values, never shortened. */
-internal fun stepUpHighlights(stepUp: ManageStepUp): List<String> = buildList {
-    stepUp.address?.let { add("Adresse: $it") }
-    stepUp.keyName?.let { add("Schlüssel: $it (nur schreiben)") }
+/** The highlighted lines as string resource and its argument. Full values, never shortened. */
+internal fun stepUpHighlights(stepUp: ManageStepUp): List<Pair<Int, String>> = buildList {
+    stepUp.address?.let { add(R.string.consent_step_up_address to it) }
+    stepUp.keyName?.let { add(R.string.consent_step_up_key to it) }
 }
 
 @Composable
@@ -186,7 +191,7 @@ internal fun StepUpDialog(
         properties = DialogProperties(dismissOnClickOutside = false),
         title = {
             Column {
-                Text("Änderung bestätigen")
+                Text(stringResource(R.string.consent_step_up_title))
                 Text(
                     listOf(stepUp.action, stepUp.target).filter { it.isNotBlank() }.joinToString(" "),
                     style = MaterialTheme.typography.bodyMedium,
@@ -198,8 +203,12 @@ internal fun StepUpDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SelectionContainer {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (line in stepUpHighlights(stepUp)) {
-                            Text(line, style = MaterialTheme.typography.titleSmall, fontFamily = FontFamily.Monospace)
+                        for ((label, value) in stepUpHighlights(stepUp)) {
+                            Text(
+                                stringResource(label, value),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
                         }
                     }
                 }
@@ -214,7 +223,8 @@ internal fun StepUpDialog(
                     }
                 }
                 Text(
-                    if (expired) "abgelaufen" else "noch ${stepUpCountdownSeconds(remaining)} s",
+                    if (expired) stringResource(R.string.consent_step_up_expired)
+                    else stringResource(R.string.consent_step_up_remaining, stepUpCountdownSeconds(remaining)),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -222,10 +232,12 @@ internal fun StepUpDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm, enabled = !authorizing && !expired) { Text("Bestätigen") }
+            TextButton(onClick = onConfirm, enabled = !authorizing && !expired) {
+                Text(stringResource(R.string.consent_step_up_confirm))
+            }
         },
         dismissButton = {
-            TextButton(onClick = { onCancel(null) }, enabled = !authorizing) { Text("Abbrechen") }
+            TextButton(onClick = { onCancel(null) }, enabled = !authorizing) { Text(stringResource(android.R.string.cancel)) }
         },
     )
 }

@@ -61,6 +61,7 @@ use crate::remote_error::call_error;
 use crate::session::{TurnReport, TurnStatus};
 use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRef, RemoteSource};
 
+mod control;
 mod plan_status;
 mod views;
 pub use plan_status::{ObservedGoalV1, ObservedKanbanV1, ObservedPlanV1, PlanStatusSnapshotV1};
@@ -104,6 +105,7 @@ fn session_error(error: PortError) -> SdkError {
 pub struct RemoteBuilder {
     plan_status: bool,
     session_views: bool,
+    session_management: bool,
     target: Option<RemoteTarget>,
     transport: Option<crate::TransportProfile>,
     label: String,
@@ -185,6 +187,15 @@ impl RemoteBuilder {
     #[must_use]
     pub fn with_session_views(mut self) -> Self {
         self.session_views = true;
+        self
+    }
+
+    /// Opt in to renaming and moving sessions on this connection. This only
+    /// offers existing features; the host decides on every call. It does not
+    /// enable the views of [`Self::with_session_views`].
+    #[must_use]
+    pub fn with_session_management(mut self) -> Self {
+        self.session_management = true;
         self
     }
 
@@ -290,6 +301,20 @@ impl RemoteBuilder {
                 .features
                 .extend([features::PROJECTS.to_owned(), features::OVERVIEW.to_owned()]);
         }
+        if self.session_management {
+            use harw_protocol::session_wire::features;
+            // The host grants the assignment feature only together with projects.
+            if !options
+                .features
+                .iter()
+                .any(|name| name == features::PROJECTS)
+            {
+                options.features.push(features::PROJECTS.to_owned());
+            }
+            options
+                .features
+                .push(features::EXISTING_PROJECT_ASSIGNMENT_V1.to_owned());
+        }
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
@@ -331,6 +356,10 @@ impl RemoteBuilder {
         };
         Ok(RemoteHarwness {
             views: views::ViewGrants::negotiated(self.session_views, port.connection().hello_ack()),
+            manage: control::ManageGrants::negotiated(
+                self.session_management,
+                port.connection().hello_ack(),
+            ),
             port: Arc::new(port),
             origin,
             approvals: self.approvals,
@@ -345,6 +374,7 @@ impl RemoteBuilder {
 #[derive(Clone)]
 pub struct RemoteHarwness {
     views: views::ViewGrants,
+    manage: control::ManageGrants,
     port: Arc<dyn SessionPort>,
     origin: RemoteSource,
     approvals: Arc<dyn ApprovalHandler>,
@@ -368,6 +398,7 @@ impl RemoteHarwness {
         RemoteBuilder {
             plan_status: false,
             session_views: false,
+            session_management: false,
             target: None,
             transport: None,
             label: "harwness-sdk".to_owned(),
@@ -498,6 +529,7 @@ impl RemoteHarwness {
             tracker: StreamTracker::new(ack.head),
             resume: None,
             may_approve: ack.granted.approve,
+            may_control: ack.granted.control,
             answered: AnsweredSet::new(),
             keys: IdempotencyKeys::new(&self.label),
             stash: VecDeque::new(),
@@ -532,6 +564,7 @@ pub struct RemoteSession {
     /// Wohin neu angehängt wird, solange keine Quelle da ist.
     resume: Option<Cursor>,
     may_approve: bool,
+    may_control: bool,
     answered: AnsweredSet,
     keys: IdempotencyKeys,
     /// Frames, die beim Leeren des Stroms auftauchten und beachtet werden
@@ -832,6 +865,7 @@ impl RemoteSession {
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
         self.may_approve = ack.granted.approve;
+        self.may_control = ack.granted.control;
         self.tracker.reattached(from, ack.head);
         self.source = Some(source);
         self.resume = None;
@@ -1230,6 +1264,7 @@ mod tests {
             tracker: StreamTracker::new(head),
             resume: None,
             may_approve: true,
+            may_control: false,
             answered: AnsweredSet::new(),
             keys: IdempotencyKeys::with_epoch("test", "e"),
             stash: VecDeque::new(),

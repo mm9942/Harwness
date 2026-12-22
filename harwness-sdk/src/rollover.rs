@@ -7,17 +7,20 @@ use harw_node_transport::node_key_fingerprint;
 use harw_protocol::channel::ClientChannel;
 use harw_session_remote::{
     ConnectCancellation, ConnectOptions, RemotePort,
-    rollover::{MountedRollover, RolloverEnrollment},
+    rollover::{MountedRollover, RecoveryBundle, RolloverEnrollment},
 };
 
 pub use harw_protocol::onion_rollover::RolloverPlane;
 pub use harw_protocol::onion_rollover::RouteScope as RolloverScope;
 pub use harw_session_remote::rollover::{
-    CheckpointOwner, LocatorAuthority, LocatorGeneration, PinCheckpoint, PinMount, RolloverError,
-    RolloverPhase, RolloverStatus,
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, MAX_RECOVERY_BUNDLE_BYTES, PinCheckpoint,
+    PinMount, RolloverError, RolloverPhase, RolloverStatus,
 };
 
 use crate::{ConnectionProfile, NodeContext, RemoteSource, Result, SdkError};
+
+/// Total budget for one managed connection or offline recovery attempt.
+const ROLLOVER_BUDGET: Duration = Duration::from_secs(120);
 
 /// An exact, explicitly enrolled Onion target with a private pin journal.
 /// Clones share the caller's existing Arti and single-flight channel manager.
@@ -180,6 +183,52 @@ impl ManagedRolloverTarget {
         self.owner.status().await.map_err(SdkError::from_rollover)
     }
 
+    /// Read the enrolled controller's current progress. This does not stage,
+    /// commit, probe a candidate or acknowledge anything. While a signed
+    /// recovery awaits its final proof, only the local state is reported.
+    ///
+    /// # Errors
+    /// Refuses a changed pin or checkpoint and reports an unavailable or
+    /// unverifiable controller. Dropping the future cancels the read.
+    pub async fn preflight(&self) -> Result<RolloverStatus> {
+        let cancellation = ConnectCancellation::new();
+        let _cancel = cancellation.clone().drop_guard();
+        self.owner
+            .preflight(&cancellation)
+            .await
+            .map_err(SdkError::from_rollover)
+    }
+
+    /// Recover this enrollment from signed transitions exported by its
+    /// controller. Obtain the JSON bundle, at most
+    /// [`MAX_RECOVERY_BUNDLE_BYTES`] long, through an independently trusted
+    /// channel. Every signature and scope is checked against the mounted
+    /// enrollment, and the final committed locator must still answer a fresh
+    /// authenticated probe. The bundle cannot change the enrollment, pin
+    /// authority or mount mode.
+    ///
+    /// One attempt is bounded to 120 seconds and is never retried
+    /// automatically. Dropping the future cancels the attempt, but a verified
+    /// plan that is already durable remains in the journal.
+    ///
+    /// # Errors
+    /// Malformed input is [`crate::RolloverFailure::Invalid`]; input above the
+    /// byte or history limit is [`crate::RolloverFailure::Capacity`]. Both are
+    /// refused before any network work. After
+    /// [`crate::RolloverFailure::RecoveryPending`] or
+    /// [`crate::RolloverFailure::OutcomeUncertain`], read [`Self::status`] and
+    /// decide explicitly how to continue.
+    pub async fn recover(&self, signed_bundle: &[u8]) -> Result<RolloverStatus> {
+        let bundle = recovery_bundle(signed_bundle)?;
+        let deadline = tokio::time::Instant::now() + ROLLOVER_BUDGET;
+        let cancellation = ConnectCancellation::new();
+        let _cancel = cancellation.clone().drop_guard();
+        self.owner
+            .recover_from_chain(bundle.transitions(), deadline, &cancellation)
+            .await
+            .map_err(SdkError::from_rollover)
+    }
+
     /// Check for the enrolled controller's exact handover, preserving the
     /// original business-operation receipts and session identity.
     pub async fn synchronize(&self) -> Result<RolloverStatus> {
@@ -194,7 +243,7 @@ impl ManagedRolloverTarget {
         options: ConnectOptions,
     ) -> Result<(RemotePort, RemoteSource)> {
         let cancellation = ConnectCancellation::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let deadline = tokio::time::Instant::now() + ROLLOVER_BUDGET;
         self.owner
             .synchronize_before(deadline, &cancellation)
             .await
@@ -217,6 +266,11 @@ impl ManagedRolloverTarget {
     }
 }
 
+/// Decode bounded recovery input. Trust is decided by the mounted target.
+fn recovery_bundle(bytes: &[u8]) -> Result<RecoveryBundle> {
+    RecoveryBundle::from_json(bytes).map_err(SdkError::from_rollover)
+}
+
 pub(crate) fn unique_purpose() -> std::result::Result<[u8; 8], RolloverError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -224,4 +278,36 @@ pub(crate) fn unique_purpose() -> std::result::Result<[u8; 8], RolloverError> {
     })
     .map(u64::to_be_bytes)
     .map_err(|_| RolloverError::Capacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RolloverFailure;
+
+    #[test]
+    fn recovery_bundle_refuses_malformed_and_oversized_input() {
+        for malformed in [
+            b"".as_slice(),
+            b"not json",
+            b"{}",
+            br#"{"version":1,"transitions":[]}"#,
+            br#"{"version":1,"transitions":[],"authority":"new"}"#,
+        ] {
+            assert!(matches!(
+                recovery_bundle(malformed),
+                Err(SdkError::Rollover(RolloverFailure::Invalid))
+            ));
+        }
+        // The byte limit is checked before parsing and has its own class.
+        let oversized = vec![b' '; MAX_RECOVERY_BUNDLE_BYTES + 1];
+        assert!(matches!(
+            recovery_bundle(&oversized),
+            Err(SdkError::Rollover(RolloverFailure::Capacity))
+        ));
+        assert!(matches!(
+            recovery_bundle(&oversized[1..]),
+            Err(SdkError::Rollover(RolloverFailure::Invalid))
+        ));
+    }
 }

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_delivery_title">Letzte Benachrichtigungen</string>
+    <string name="dod_delivery_empty">Für dieses Profil wurden während dieser Verbindung noch keine Live-Meldungen erfasst.</string>
+    <string name="dod_delivery_scope">Bis zu 32 Live-Meldungen für dieses Profil während der aktuellen Verbindung. Eine Übergabe an Android bestätigt weder die Anzeige noch das Lesen.</string>
+    <string name="dod_delivery_totals">An Android übergeben · %1$d\nÜber Benachrichtigungen geöffnet · %2$d</string>
+    <string name="dod_delivery_issues">Blockiert · %1$d   Fehlgeschlagen · %2$d</string>
+    <string name="dod_delivery_grouped">Übergaben mit gebündelten Meldungen · %1$d</string>
+    <string name="dod_delivery_event">%1$s · %2$s</string>
+    <string name="dod_delivery_submitted">An Android übergeben</string>
+    <string name="dod_delivery_blocked">Android hat Benachrichtigungen für die App oder den Kanal blockiert.</string>
+    <string name="dod_delivery_failed">Übergabe an Android fehlgeschlagen.</string>
+    <string name="dod_delivery_opened">Ansicht über Benachrichtigung geöffnet · %1$s</string>
+    <string name="dod_delivery_less">Nur die neuesten anzeigen</string>
+    <string name="dod_delivery_all">Alle Einträge anzeigen (%1$d)</string>
+    <plurals name="dod_delivery_batch">
+        <item quantity="one">Mit %1$d weiterem Befund an Android übergeben.</item>
+        <item quantity="other">Mit %1$d weiteren Befunden an Android übergeben.</item>
+    </plurals>
+    <plurals name="dod_delivery_burst">
+        <item quantity="one">Stille Aktualisierung an Android übergeben · %1$d Wiederholung in dieser Serie</item>
+        <item quantity="other">Stille Aktualisierung an Android übergeben · %1$d Wiederholungen in dieser Serie</item>
+    </plurals>
+</resources>

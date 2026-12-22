@@ -17,10 +17,12 @@ use harw_fsutil::{
     ensure_private_regular, entry_type_at, open_beneath, same_file_at,
 };
 use harw_knowledge::workbench::assistant::{AssistantScope, Notebook};
-use harw_ops::workbench::agenda::{Action, Agenda, Binding};
+use harw_ops::workbench::agenda::{
+    Action, Agenda, Binding, Entry, MAX_ACTIVE, MAX_SCHEDULES, Notification, Status,
+};
 use harw_session_host::HostError;
-use harw_types::{ContentDigest, DeviceId};
-use jiff::Timestamp;
+use harw_types::{ContentDigest, DeviceId, WorkId};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -35,6 +37,8 @@ const MAX_ROUTING: usize = 8192;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_FILE: usize = 4 * MAX_BODY + 64 * 1024;
 pub(super) const MAX_DEVICES: usize = 8;
+const RETAINED_SCHEDULES: usize = 64;
+const SETTLED_AFTER: SignedDuration = SignedDuration::from_secs(48 * 60 * 60);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +134,81 @@ impl State {
                 .fold(0usize, usize::saturating_add);
         MAX_BODY.saturating_sub(reserve)
     }
+
+    /// Whether further active schedules would exceed a calendar limit.
+    pub(super) fn crowded(&self, incoming: usize) -> bool {
+        let entries = &self.agenda.entries;
+        let active = entries.iter().filter(|row| row.status.active()).count();
+        entries.len().saturating_add(incoming) > MAX_SCHEDULES
+            || active.saturating_add(incoming) > MAX_ACTIVE
+    }
+
+    /// Called only for a reviewed new schedule that would exceed a limit.
+    /// Rows with a reservation need a job fence and are left to the local
+    /// operator path. Without settled rows the calendar stays full.
+    pub(super) fn make_room(&mut self, incoming: usize, now: Timestamp) {
+        if !self.crowded(incoming) {
+            return;
+        }
+        for row in &mut self.agenda.entries {
+            if row.status.active()
+                && now >= row.plan.expires_at
+                && row.reservation.is_none()
+                && !row
+                    .runs
+                    .iter()
+                    .any(|run| run.inbox == Notification::Pending)
+            {
+                row.stop(Status::Expired);
+            }
+        }
+        let total = self.agenda.entries.len().saturating_add(incoming);
+        if total <= MAX_SCHEDULES {
+            return;
+        }
+        let mut excess = total.saturating_sub(RETAINED_SCHEDULES);
+        let mut removed: Vec<WorkId> = Vec::new();
+        self.agenda.entries.retain(|row| {
+            if excess == 0 || !settled(row, now) {
+                return true;
+            }
+            excess -= 1;
+            removed.push(row.plan.id.clone());
+            false
+        });
+        // A scheduling grant may only list reminders that still exist.
+        for grant in &mut self.scheduling {
+            grant.reminders.retain(|id| !removed.contains(id));
+        }
+    }
+}
+
+/// Whether nothing can execute, publish, replay or display this row again.
+/// Plan validation refuses a due time older than 24 hours, so after 48 hours
+/// the same reviewed command cannot revive a cancelled or finished schedule.
+/// A cancelled future row is kept until then. A changed source or withdrawn
+/// approval that was never due is already dead. Once due, it may have left a
+/// stopped trigger under the same occurrence key and waits like the others.
+fn settled(row: &Entry, now: Timestamp) -> bool {
+    if row.status.active() || row.reservation.is_some() || row.wake().is_some() {
+        return false;
+    }
+    let replaceable = match &row.plan.action {
+        // A consumed calendar year must stay visible to has_anniversary.
+        Action::PersonaAnniversary { .. } => row.runs.is_empty(),
+        // The setup projection still shows a finished current observation.
+        Action::SetupHealth { .. } => now >= row.plan.expires_at,
+        Action::Reminder | Action::Research { .. } => true,
+    };
+    let last = row.runs.last().map(|run| run.completed_at);
+    let boundary = match row.status {
+        Status::SourceChanged | Status::Revoked => {
+            last.or_else(|| (row.plan.due_at <= now).then_some(row.plan.due_at))
+        }
+        _ => Some(last.map_or(row.plan.due_at, |at| at.max(row.plan.due_at))),
+    };
+    replaceable
+        && boundary.is_none_or(|at| at.checked_add(SETTLED_AFTER).is_ok_and(|end| end <= now))
 }
 
 fn routing(file: &mut File) -> Result<(Header, Vec<u8>), HostError> {

@@ -433,14 +433,15 @@ impl<T: HistoryCell> HistoryCell for SharedHistoryCell<T> {
 /// egal in welcher Reihenfolge beide beim Renderer ankommen (siehe
 /// [`ensure_tool_cell`]).
 ///
-/// `last_commentary_text` ist der einzige Turn-gebundene Wert hier: er wird
+/// `last_commentary_text` ist ein Turn-gebundener Wert: er wird
 /// von [`drive_turn_animated`] zu Turn-Beginn auf `None` zurückgesetzt (im
 /// Gegensatz zu den obigen Feldern, die absichtlich über Turns hinweg
 /// bestehen bleiben) und im `TurnEvent::ItemAdded(AssistantMessage)`-Zweig
 /// von [`handle_turn_event`] gesetzt, sobald eine `Commentary`-Nachricht live
 /// über [`ChatApp::push_line`] gezeigt wird. `drive_turn_animated` nutzt ihn
 /// als zweite Verteidigungslinie gegen eine doppelte Anzeige derselben
-/// Antwort (siehe dortige Doku).
+/// Antwort (siehe dortige Doku). Ebenfalls je Turn zurückgesetzt werden
+/// `final_reply` und `state_write_refused`.
 #[derive(Debug, Default)]
 struct TurnEventState {
     /// `call_id` → die eine geteilte Werkzeugzelle dieses Aufrufs.
@@ -468,6 +469,19 @@ struct TurnEventState {
     /// Runde 6, Teil C: die zuletzt enthüllte Schlussantwort; der Rückfall
     /// nach einer Verdichtung zeigt sie nie ein zweites Mal.
     last_revealed_reply: Option<String>,
+    /// Der letzte Turn wurde vom Sitzungsspeicher abgelehnt oder ist an ihm
+    /// gescheitert. Das Transcript kann einem anderen Prozess gehören, deshalb
+    /// wird kein Zustand geschrieben, bis ein späterer Turn zugelassen ist
+    /// (zu Turn-Beginn zurückgesetzt, siehe [`persist_turn_boundary`]).
+    state_write_refused: bool,
+    /// Eine Änderung des Sitzungszustands ist noch nicht geschrieben und muss
+    /// an der nächsten Turn-Grenze erneut versucht werden. Der Controller
+    /// zählt sie bereits als angewandt und meldet sie nicht noch einmal.
+    state_unsaved: bool,
+    /// Der Nutzer hat den Hinweis auf den ungesicherten Zustand schon gesehen.
+    /// Getrennt von `state_unsaved`, weil ein verweigertes Schreiben keine
+    /// Zeile zeigt; gilt bis zum nächsten erfolgreichen Schreiben.
+    unsaved_reported: bool,
 }
 
 impl TurnEventState {
@@ -2491,6 +2505,29 @@ pub(crate) fn tui_error_from_approval_driver(error: ApprovalDriverError) -> TuiE
     TuiError::Core(message)
 }
 
+/// Ob ein Turn-Fehler des Kerns bedeutet, dass der Sitzungsspeicher den Turn
+/// abgelehnt hat oder an ihm gescheitert ist.
+///
+/// # Beschreibung
+/// Der Kern bildet Speicherfehler auf [`CoreError::SessionStore`] und (für
+/// vergiftete Sperren und erschöpfte Sequenzen) auf
+/// [`CoreError::TurnRejected`] ab. Eine vom Speicher verweigerte Lease kommt
+/// als `SessionStore` an. In beiden Fällen ist nicht belegt, dass dieser
+/// Prozess das Transcript noch besitzt.
+///
+/// `TurnRejected` meldet auch Ablehnungen des Kerns selbst, etwa einen vor dem
+/// Modellaufruf veralteten Kontext. Dann hält dieser Prozess die Lease schon,
+/// und erst das Schreiben gibt sie frei. Speicherfehler erkennt man dort nur
+/// am festen Textanfang aus `state_store_error` in
+/// `harw-core/src/turn_loop/persistence/mod.rs`.
+fn is_store_refusal(error: &CoreError) -> bool {
+    match error {
+        CoreError::SessionStore(_) => true,
+        CoreError::TurnRejected(reason) => reason.starts_with("state store "),
+        _ => false,
+    }
+}
+
 /// Zeitfenster, in dem ein zweites Ctrl+C/Ctrl+D den Chat beendet.
 ///
 /// Dasselbe Fenster nutzt der Not-Aus im Eingabe-Thread
@@ -3222,9 +3259,13 @@ pub(crate) async fn run_loop(
                                 // Turns. Das ist eine gültige Turn-Grenze, also darf
                                 // ein soeben angefordertes `/mode` sofort wirken —
                                 // sonst zeigte die Statuszeile bis zur nächsten
-                                // Nachricht weiter den alten Modus.
+                                // Nachricht weiter den alten Modus. Das Schreiben
+                                // beendet für den Speicher zugleich den Turn (gibt
+                                // eine noch gehaltene Lease frei). Scheitert es,
+                                // bleibt der Chat offen: `settle_turn_boundary`
+                                // meldet es, der nächste Turn versucht es erneut.
                                 if app.apply_pending_controller_state(gateway.session_mut()) {
-                                    persist_gateway_state(gateway).await?;
+                                    settle_turn_boundary(app, gateway, &mut turn_state).await;
                                 }
                                 // AP W5-10b: Zielstand nach `/goal check` sichtbar
                                 // machen, sofern die Composition-Root Plan-/Ziel-
@@ -3441,13 +3482,30 @@ pub(crate) async fn run_loop(
             return Ok(TuiRunOutcome::Quit);
         }
 
-        if let Some((review_context, proposal)) =
-            plan_mode::settle_work_driver(app, matches!(&turn_result, Ok(true)))
-        {
-            if app.apply_pending_controller_state(gateway.session_mut()) {
-                persist_gateway_state(gateway).await?;
+        // Zuerst die WorkDriver-Prüfung: sie liest den noch aktiven Modus und
+        // kann einen neuen vormerken, der unten mit angewandt wird.
+        let reviewed = plan_mode::settle_work_driver(app, matches!(&turn_result, Ok(true)));
+        // Turn-Ende, gleich ob abgeschlossen, abgebrochen, gescheitert oder
+        // rate-limitiert: Vorgemerktes anwenden und den Zustand immer
+        // schreiben. Das Schreiben beendet den Turn auch für den
+        // Speicher-Dekorator und gibt die Session-Lease frei; ohne es sähen
+        // andere Clients die Sitzung im Leerlauf weiter als belegt.
+        app.apply_pending_controller_state(gateway.session_mut());
+        let state_saved = settle_turn_boundary(app, gateway, &mut turn_state).await;
+        // Eine Freigabe startet nie auf einem unbestätigten Modus.
+        if let Some((review_context, proposal)) = reviewed {
+            if state_saved {
+                work_driver_start.queue_reviewed(review_context, proposal);
+            } else {
+                app.push_line(
+                    Role::System,
+                    tr_for(
+                        app.language,
+                        "app_notices.work_driver_state_unsaved",
+                        "WorkDriver approval did not start because the session state could not be saved.",
+                    ),
+                );
             }
-            work_driver_start.queue_reviewed(review_context, proposal);
         }
 
         if let Err(error) = turn_result {
@@ -3575,6 +3633,96 @@ pub(crate) async fn frame_scheduler(
     }
 }
 
+/// Schreibt die nicht im Transcript enthaltene Session-Projektion an einer
+/// sicheren TUI-Turn-Grenze.
+///
+/// # Beschreibung
+/// Das Schreiben beendet zugleich den Turn für den Speicher-Dekorator der
+/// Composition-Root (`save_session_state`): er gibt dabei die Session-Lease
+/// frei, die er mit der Nutzernachricht genommen hat. Eine Sitzung ohne
+/// Nutzer-Turn wird nicht geschrieben ([`crate::session_lifecycle::should_persist`]),
+/// sonst entstünde ein leeres Transcript; ihr Zustand folgt am Ende des ersten
+/// Turns.
+///
+/// Aufrufer gehen über [`persist_turn_boundary`] oder [`settle_turn_boundary`].
+///
+/// # Fehler
+/// [`TuiError::Core`], wenn der Speicher das Schreiben ablehnt.
+async fn persist_gateway_state(
+    gateway: &mut dyn crate::gateway::ChatGateway,
+) -> Result<(), TuiError> {
+    let (session, store, _) = gateway.borrow_turn_ctx();
+    if !crate::session_lifecycle::should_persist(session) {
+        return Ok(());
+    }
+    session
+        .persist_state(store)
+        .await
+        .map_err(|error| TuiError::Core(format!("could not persist session state: {error}")))
+}
+
+/// Einziger Schreibweg für den Sitzungszustand dieses Moduls.
+///
+/// # Beschreibung
+/// Hat der Speicher den letzten Turn abgelehnt
+/// ([`TurnEventState::state_write_refused`]), wird nichts geschrieben, sondern
+/// nur [`TurnEventState::state_unsaved`] gesetzt. Sonst schreibt
+/// [`persist_gateway_state`] (und gibt damit die Session-Lease frei);
+/// `state_unsaved` hält fest, ob ein erneuter Versuch nötig ist. Ein
+/// gelungenes Schreiben setzt auch [`TurnEventState::unsaved_reported`] zurück.
+///
+/// # Fehler
+/// [`TuiError::Core`] aus [`persist_gateway_state`].
+async fn persist_turn_boundary(
+    gateway: &mut dyn crate::gateway::ChatGateway,
+    turn_state: &mut TurnEventState,
+) -> Result<(), TuiError> {
+    if turn_state.state_write_refused {
+        turn_state.state_unsaved = true;
+        return Ok(());
+    }
+    let written = persist_gateway_state(gateway).await;
+    turn_state.state_unsaved = written.is_err();
+    if written.is_ok() {
+        turn_state.unsaved_reported = false;
+    }
+    written
+}
+
+/// Schließt eine Turn-Grenze ab, ohne den Chat bei einem Schreibfehler zu
+/// beenden.
+///
+/// # Beschreibung
+/// Ruft [`persist_turn_boundary`]. Ein Fehler wird protokolliert und als eine
+/// feste Systemzeile gezeigt (ohne Fehlertext), aber nur einmal bis zum
+/// nächsten gelungenen Schreiben ([`TurnEventState::unsaved_reported`]): ein
+/// dauerhaft gestörter Speicher wiederholt die Zeile sonst nach jedem Turn.
+///
+/// # Rückgabe
+/// `true`, wenn der Zustand gesichert ist (oder es nichts zu sichern gibt);
+/// `false` bei einem Fehler oder solange der Speicher Schreiben verweigert.
+async fn settle_turn_boundary(
+    app: &mut ChatApp,
+    gateway: &mut dyn crate::gateway::ChatGateway,
+    turn_state: &mut TurnEventState,
+) -> bool {
+    if let Err(error) = persist_turn_boundary(gateway, turn_state).await {
+        tracing::warn!(error = %error, "tui.turn.persist_state_failed");
+        if !turn_state.unsaved_reported {
+            turn_state.unsaved_reported = true;
+            app.push_line(
+                Role::System,
+                tr_for(
+                    app.language,
+                    "app_notices.session_state_unsaved",
+                    "Session settings could not be saved. They will be saved again at the next turn.",
+                ),
+            );
+        }
+    }
+    !turn_state.state_unsaved
+}
+
 /// Treibt genau einen Turn (Spinner animiert) und streamt die Antwort simuliert.
 ///
 /// # Beschreibung
@@ -3589,22 +3737,6 @@ pub(crate) async fn frame_scheduler(
 ///
 /// # Fehler
 /// [`TuiError`] bei Turn-Fehler oder Terminal-I/O.
-///
-/// Persistiert die nicht im Transcript enthaltene Session-Projektion an einer
-/// sicheren TUI-Turn-Grenze. Ein Fehler wird nicht in einen flüchtigen
-/// Weiterlauf umgewandelt: der Aufrufer erhält ihn als [`TuiError::Core`],
-/// damit ein anschließendes Resume keine unbestätigte Modus- oder
-/// Aktivierungsänderung sieht.
-async fn persist_gateway_state(
-    gateway: &mut dyn crate::gateway::ChatGateway,
-) -> Result<(), TuiError> {
-    let (session, store, _) = gateway.borrow_turn_ctx();
-    session
-        .persist_state(store)
-        .await
-        .map_err(|error| TuiError::Core(format!("could not persist session state: {error}")))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_turn_streaming(
     guard: &mut TerminalGuard,
@@ -3628,8 +3760,16 @@ async fn run_turn_streaming(
     // yet started. `AgentSession::set_mode` re-cuts tool activation and the
     // sandbox ceiling, so it must never happen inside a running turn.
     // See harw-tui Design §session_controller — apply_to_session, AP W5-05.
-    if app.apply_pending_controller_state(gateway.session_mut()) {
-        persist_gateway_state(gateway).await?;
+    // A change left unsaved by an earlier boundary is retried here. The write
+    // also ends the previous turn for the store decorator (it releases a lease
+    // that is still held); a failure fails this turn before it starts, and
+    // the caller shows that error, so the boundary notice need not repeat it.
+    let changed = app.apply_pending_controller_state(gateway.session_mut());
+    if (changed || turn_state.state_unsaved)
+        && let Err(error) = persist_turn_boundary(gateway, turn_state).await
+    {
+        turn_state.unsaved_reported = true;
+        return Err(error);
     }
     if review_work_driver {
         plan_mode::enable_work_driver_review(app, gateway.session_mut());
@@ -3863,6 +4003,8 @@ async fn drive_turn_animated(
     // `turn_state` sonst über Turns hinweg unverändert lässt.
     let history_len_before = gateway.session_mut().history().len();
     turn_state.last_commentary_text = None;
+    // Dieser Turn fragt den Speicher neu; eine frühere Ablehnung gilt nicht mehr.
+    turn_state.state_write_refused = false;
     // Runde 6, Teil C: Schlussantwort/Verdichtung gelten je Turn.
     turn_state.final_reply = final_reply::FinalReplyCapture::default();
 
@@ -4098,10 +4240,11 @@ async fn drive_turn_animated(
                 retry_after_secs,
                 ..
             })) => (None, Some(retry_after_secs)),
-            other => (
-                Some(other.map_err(|error| TuiError::Core(error.to_string()))?),
-                None,
-            ),
+            Err(error) => {
+                turn_state.state_write_refused = is_store_refusal(&error);
+                return Err(TuiError::Core(error.to_string()));
+            }
+            Ok(outcome) => (Some(outcome), None),
         }
     };
 
@@ -5009,7 +5152,15 @@ async fn drive_pauses_to_completion(
     loop {
         tokio::select! {
             result = &mut drive => {
-                let finished = result.map_err(tui_error_from_approval_driver)?;
+                let finished = match result {
+                    Ok(finished) => finished,
+                    Err(error) => {
+                        if let ApprovalDriverError::Resume { source, .. } = &error {
+                            turn_state.state_write_refused = is_store_refusal(source);
+                        }
+                        return Err(tui_error_from_approval_driver(error));
+                    }
+                };
                 // Runde 5, Teil O: `drive_to_completion` reicht terminale
                 // Ausgänge (Abbruch, Kürzung, Ablehnung, Fehler) unverändert
                 // durch — nur eine Pause darf hier nie mehr ankommen. Vorher

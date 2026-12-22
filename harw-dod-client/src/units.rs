@@ -1,7 +1,8 @@
 //! systemd state of the Harw-DoD units.
 //!
 //! One read-only `systemctl show -p ActiveState,SubState,UnitFileState`
-//! query for the units of the suite. `systemctl` is looked up in the
+//! query for the units of the suite ([`DOD_UNITS`]), or for a list the
+//! caller names ([`unit_states_for`]). `systemctl` is looked up in the
 //! given search path (absolute entries only); when it is absent, every unit
 //! is [`UnitStatus::NotAvailable`] — a host without systemd is a normal
 //! state, not an error. The query is bounded in time and output size.
@@ -120,19 +121,35 @@ pub fn unit_states() -> Result<Vec<UnitState>, DodClientError> {
 /// (a `PATH`-style list; relative entries are ignored).
 ///
 /// # Errors
+/// See [`unit_states_for`].
+pub fn unit_states_in(search_path: Option<&OsStr>) -> Result<Vec<UnitState>, DodClientError> {
+    unit_states_for(&DOD_UNITS, search_path)
+}
+
+/// Queries `units`, in the given order, looking `systemctl` up in
+/// `search_path` (a `PATH`-style list; relative entries are ignored). An
+/// empty list yields an empty result without starting `systemctl`.
+///
+/// # Errors
 /// [`DodClientError::Systemctl`] when `systemctl` exists but cannot be
 /// started or waited for (e.g. permission denied). Absence yields
 /// [`UnitStatus::NotAvailable`]; a non-zero exit, a timeout or unparsable
 /// output yield [`UnitStatus::Unknown`].
-pub fn unit_states_in(search_path: Option<&OsStr>) -> Result<Vec<UnitState>, DodClientError> {
+pub fn unit_states_for(
+    units: &[&str],
+    search_path: Option<&OsStr>,
+) -> Result<Vec<UnitState>, DodClientError> {
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(systemctl) = search_path.and_then(|path| find_executable("systemctl", path)) else {
-        return Ok(all(&UnitStatus::NotAvailable));
+        return Ok(all(units, &UnitStatus::NotAvailable));
     };
     let mut child = Command::new(&systemctl)
         .arg("show")
         .arg("-p")
         .arg(SHOW_PROPERTIES)
-        .args(DOD_UNITS)
+        .args(units)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -148,7 +165,7 @@ pub fn unit_states_in(search_path: Option<&OsStr>) -> Result<Vec<UnitState>, Dod
                 // Best effort: the child is ours and is reaped right after.
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(all(&unknown("systemctl show timed out")));
+                return Ok(all(units, &unknown("systemctl show timed out")));
             }
             Ok(None) => std::thread::sleep(POLL_INTERVAL),
             Err(error) => {
@@ -162,29 +179,37 @@ pub fn unit_states_in(search_path: Option<&OsStr>) -> Result<Vec<UnitState>, Dod
         let code = status
             .code()
             .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
-        return Ok(all(&unknown(&format!("systemctl show exited with {code}"))));
+        return Ok(all(
+            units,
+            &unknown(&format!("systemctl show exited with {code}")),
+        ));
     }
     let mut output = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         // A read error leaves `output` short; the parser then reports Unknown.
         let _ = stdout.take(MAX_OUTPUT_BYTES).read_to_end(&mut output);
     }
-    Ok(parse_show_output(&String::from_utf8_lossy(&output)))
+    Ok(parse_show_output_for(units, &String::from_utf8_lossy(&output)))
 }
 
 /// Parses `systemctl show` output for [`DOD_UNITS`]: one block of
 /// `Key=Value` lines per unit, in argument order, separated by blank lines.
 #[must_use]
 pub fn parse_show_output(text: &str) -> Vec<UnitState> {
+    parse_show_output_for(&DOD_UNITS, text)
+}
+
+/// [`parse_show_output`] for the queried `units`.
+fn parse_show_output_for(units: &[&str], text: &str) -> Vec<UnitState> {
     let blocks: Vec<&str> = text
         .split("\n\n")
         .map(str::trim)
         .filter(|block| !block.is_empty())
         .collect();
-    if blocks.len() != DOD_UNITS.len() {
-        return all(&unknown("unexpected systemctl show output"));
+    if blocks.len() != units.len() {
+        return all(units, &unknown("unexpected systemctl show output"));
     }
-    DOD_UNITS
+    units
         .iter()
         .zip(blocks)
         .map(|(unit, block)| UnitState {
@@ -240,8 +265,8 @@ fn unknown(reason: &str) -> UnitStatus {
     }
 }
 
-fn all(status: &UnitStatus) -> Vec<UnitState> {
-    DOD_UNITS
+fn all(units: &[&str], status: &UnitStatus) -> Vec<UnitState> {
+    units
         .iter()
         .map(|unit| UnitState {
             unit: (*unit).to_owned(),
@@ -350,6 +375,35 @@ UnitFileState=disabled
     }
 
     #[test]
+    fn a_caller_named_list_sets_the_block_count() -> TestResult {
+        let units = ["a.service", "b.socket"];
+        let states = parse_show_output_for(
+            &units,
+            "ActiveState=active\nSubState=running\n\nActiveState=inactive\nSubState=dead\n",
+        );
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].unit, "a.service");
+        assert!(states[0].is_active());
+        assert_eq!(states[1].unit, "b.socket");
+        assert!(!states[1].is_active());
+        assert!(
+            parse_show_output_for(&units, SHOW_OUTPUT)
+                .iter()
+                .all(|state| matches!(state.status, UnitStatus::Unknown { .. }))
+        );
+
+        let absent = unit_states_for(&units, None)?;
+        assert_eq!(absent.len(), 2);
+        assert!(
+            absent
+                .iter()
+                .all(|state| state.status == UnitStatus::NotAvailable)
+        );
+        assert!(unit_states_for(&[], None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn hostile_values_are_neutralized() {
         let block = "ActiveState=active\u{1b}[2J\nSubState=running\nUnitFileState=enabled";
         assert_eq!(
@@ -415,6 +469,22 @@ UnitFileState=disabled
             &state.status,
             UnitStatus::Unknown { reason } if reason.contains("status 1")
         )));
+
+        // A caller-named list is passed as given and parsed by its length.
+        let named = tempfile::tempdir()?;
+        write_script(
+            &named.path().join("systemctl"),
+            "#!/bin/sh\n\
+             [ \"$#\" = 5 ] && [ \"$4\" = a.service ] && [ \"$5\" = b.socket ] || exit 7\n\
+             printf 'ActiveState=active\\nSubState=running\\n\\nActiveState=inactive\\nSubState=dead\\n'\n",
+        )?;
+        let states = unit_states_for(&["a.service", "b.socket"], Some(named.path().as_os_str()))?;
+        assert_eq!(states.len(), 2);
+        assert!(states[0].is_active());
+        assert_eq!(states[1].unit, "b.socket");
+        assert!(matches!(states[1].status, UnitStatus::Reported { .. }));
+        // An empty list never starts systemctl, even a failing one.
+        assert!(unit_states_for(&[], Some(failing.path().as_os_str()))?.is_empty());
 
         // A non-executable file named systemctl does not count.
         let plain = tempfile::tempdir()?;

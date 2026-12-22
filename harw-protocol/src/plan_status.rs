@@ -24,7 +24,7 @@
 
 use crate::{
     Cursor, PortError,
-    session_wire::{HelloAck, features::PLAN_STATUS_V1},
+    session_wire::{HelloAck, SESSION_WIRE_MINOR, features::PLAN_STATUS_V1},
 };
 use harw_types::SessionId;
 use jiff::Timestamp;
@@ -36,7 +36,10 @@ pub const PLAN_STATUS_MAX_SECONDS: i64 = 60;
 /// Check the peer's acknowledgement in addition to the local opt-in.
 #[must_use]
 pub fn negotiated(ack: &HelloAck) -> bool {
-    ack.wire_minor >= PLAN_STATUS_WIRE_MINOR
+    // The setup-only minor is never offered on the ordinary Session route.
+    // Matching zero epochs on hello and attach cannot establish a live grant.
+    ack.host_epoch != 0
+        && (PLAN_STATUS_WIRE_MINOR..=SESSION_WIRE_MINOR).contains(&ack.wire_minor)
         && ack.granted.observe
         && ack
             .features

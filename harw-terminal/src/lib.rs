@@ -27,6 +27,23 @@ impl ExecutionScope {
     }
 }
 
+/// Counts from a read-only look at the launchers behind one gateway startup file.
+///
+/// Diagnosis only: an inspection creates no session, receipt or grant, and
+/// callers must not derive any authority from it. A ready launcher does not
+/// imply an admitted device, and a grant does not imply a ready launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LauncherInspection {
+    /// Profiles in the validated startup file.
+    pub profiles: usize,
+    /// Profiles whose launcher answered the readiness probe.
+    pub ready_profiles: usize,
+    /// Profiles with at least one unexpired grant for the configured node.
+    /// Current device enrollment is not checked. `None` means the grant
+    /// publication could not be read or validated, which is not zero.
+    pub granted_profiles: Option<usize>,
+}
+
 mod broker;
 pub mod launcher;
 mod local;

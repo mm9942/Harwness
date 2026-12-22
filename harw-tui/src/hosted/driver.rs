@@ -136,6 +136,9 @@ pub(crate) enum DriverEvent {
     PlanStatus(std::sync::Weak<()>, Option<Box<PlanSnapshot>>),
     ApprovalDone(AttachmentRef, ApprovalId),
     ApprovalRefused(AttachmentRef, ApprovalId),
+    /// The host definitely did not take this draft (the complete original
+    /// text). Never sent for an accepted submission or an uncertain outcome.
+    SubmitRefused(AttachmentRef, String),
 }
 
 pub(crate) struct Driver {
@@ -314,7 +317,12 @@ impl RemoteSessionOps {
                 action = actions.recv() => match action {
                     None => break,
                     Some((visit, action)) if self.scope.same(&visit) => self.on_action(action).await,
-                    Some(_) => self.notice("The worker changed before this request could run.").await,
+                    Some((_, action)) => {
+                        if let Action::Submit(reference, _, text) = action {
+                            self.emit(DriverEvent::SubmitRefused(reference, text)).await;
+                        }
+                        self.notice("The worker changed before this request could run.").await;
+                    }
                 },
                 () = wake => {
                     self.recover_at = None;
@@ -770,7 +778,17 @@ impl RemoteSessionOps {
             }
             _ => None,
         };
-        let result = self.perform(action).await;
+        let draft = match &action {
+            Action::Submit(reference, _, text) => Some((reference.clone(), text.clone())),
+            _ => None,
+        };
+        let mut submit_taken = false;
+        let result = self.perform(action, &mut submit_taken).await;
+        if let Some((reference, text)) = draft
+            && !submit_taken
+        {
+            self.emit(DriverEvent::SubmitRefused(reference, text)).await;
+        }
         if let Err(error) = result {
             if let Some((target, id)) = decision
                 && !matches!(error, PortError::Transport(_) | PortError::Revoked)
@@ -810,7 +828,9 @@ impl RemoteSessionOps {
         .await;
     }
 
-    async fn perform(&mut self, action: Action) -> Result<(), PortError> {
+    /// `submit_taken` reports whether a submit RPC was started and the host did
+    /// not definitely refuse it. A lost reply therefore leaves it set.
+    async fn perform(&mut self, action: Action, submit_taken: &mut bool) -> Result<(), PortError> {
         let port = self.port()?;
         match action {
             Action::Discover => self.discover(false).await?,
@@ -864,12 +884,13 @@ impl RemoteSessionOps {
                     ));
                 }
                 let client_msg_id = self.keys.next_key();
-                match self
+                let reply = self
                     .mutation(
                         &client_msg_id,
                         "Submit",
                         Some(&reference.session.id),
                         || {
+                            *submit_taken = true;
                             port.submit(SubmitParams {
                                 session_id: reference.session.id.clone(),
                                 text,
@@ -882,15 +903,20 @@ impl RemoteSessionOps {
                             })
                         },
                     )
-                    .await?
-                {
+                    .await?;
+                *submit_taken = matches!(&reply, SubmitResult::Accepted { .. });
+                match reply {
                     SubmitResult::Accepted { position } if position > 0 => {
                         self.notice(format!("Queued at position {position}.")).await
                     }
                     SubmitResult::Accepted { .. } => {}
                     SubmitResult::Stale { .. } => {
                         self.notice("Session advanced. Review the new output before sending again.")
-                            .await
+                            .await;
+                        // A finished turn can advance the durable head without
+                        // a frame. Replay from the delivered position: adopting
+                        // the reported head would steer past unseen output.
+                        self.open(reference.session.clone(), true, None).await?;
                     }
                     SubmitResult::QueueFull => self.notice("The worker's queue is full.").await,
                     SubmitResult::Denied { reason } => self.notice(reason).await,

@@ -30,7 +30,8 @@ use harw_core_bridge::security_verdict::{
 use harw_dod_client::{FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail};
 use harw_dod_dispatch::{
     AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding, DispatchState,
-    Dispatcher, Hardness, Severity, TriageFingerprint, TriageJob, TriageOutcome,
+    Dispatcher, Hardness, MAX_PARALLEL_LIMIT, Severity, TriageFingerprint, TriageJob, TriageJobId,
+    TriageOutcome,
 };
 use harw_fsutil::{
     AtomicWriteOptions, OpenMode, ensure_owned_directory, ensure_private_regular, mkdir_at,
@@ -667,6 +668,51 @@ fn project(line: &FindingLine) -> Option<DispatchFinding> {
     })
 }
 
+/// End restored jobs as failed, so a new occurrence of their findings is triaged.
+///
+/// Only a handed-out job can fail. Jobs are therefore handed out here, without
+/// running any, until the given ones are reached; the others return to the
+/// queue as after a restart. A job behind [`MAX_PARALLEL_LIMIT`] more urgent
+/// ones cannot be reached. It is closed as well, but its findings stay known.
+fn fail_restored(
+    dispatcher: Dispatcher,
+    config: DispatchConfig,
+    jobs: impl Iterator<Item = TriageJobId>,
+    now: i64,
+) -> io::Result<Dispatcher> {
+    let mut open: std::collections::BTreeSet<_> = jobs.collect();
+    if open.is_empty() {
+        return Ok(dispatcher);
+    }
+    let wide = DispatchConfig {
+        max_parallel: MAX_PARALLEL_LIMIT,
+        ..config
+    };
+    let mut drained = Dispatcher::restore(wide, dispatcher.snapshot()).map_err(|_| invalid())?;
+    while !open.is_empty() {
+        let Some(job) = drained.next_triage(now) else {
+            break;
+        };
+        if open.remove(&job.job_id()) {
+            drained.complete(&job.job_id(), TriageOutcome::Failed, now);
+        }
+    }
+    let mut dispatcher = Dispatcher::restore(config, drained.snapshot()).map_err(|_| invalid())?;
+    for job in open {
+        dispatcher.complete_restored(job, now);
+    }
+    Ok(dispatcher)
+}
+
+/// Load the owner state, or create it once, optionally from a legacy home owner.
+///
+/// Migration only reads the legacy namespace. It keeps the epoch, receipts,
+/// journal, committed positions, and open questions. It refuses a staged
+/// answer, a source recorded for another installation, an unstable export, and
+/// a cursor or question that the export cannot confirm. An attempt in flight
+/// ends as failed and is never run again: no verdict was accepted here, which
+/// does not mean that none was written. Only a new occurrence can be triaged.
+/// The coverage gap is always marked.
 fn initialize(
     ns: &Namespace,
     created: bool,
@@ -683,7 +729,25 @@ fn initialize(
         return Ok((header, dispatcher));
     }
     let (mut header, dispatcher) = if let Some(legacy) = legacy {
-        let (mut header, dispatcher) = legacy.load(uid, config)?;
+        // The effect of a staged answer is undecided, so neither commit nor drop it.
+        if owner::has_prepared_answer(legacy)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy DoD answer is still staged",
+            ));
+        }
+        let (mut header, mut dispatcher) = legacy.load(uid, config)?;
+        // Older headers recorded no source; the cursor and questions bind them below.
+        if header
+            .source
+            .as_ref()
+            .is_some_and(|recorded| *recorded != source.identity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy DoD source belongs to another installation",
+            ));
+        }
         let now = OffsetDateTime::now_utc();
         let capture = source.tail(now)?.unwrap_or_default();
         if capture.unstable {
@@ -724,7 +788,25 @@ fn initialize(
                 "legacy DoD questions cannot be bound to this installation",
             ));
         }
-        header.mark_gap(now.unix_timestamp(), "legacy-terminal-coverage");
+        let now_unix = now.unix_timestamp();
+        // The new verdict store lacks legacy verdicts, so an attempt kept here
+        // would look unanswered to `recover` and could run again.
+        let attempts = header.progress.attempts.clone();
+        dispatcher = fail_restored(dispatcher, config, attempts.keys().copied(), now_unix)?;
+        for (job, attempt) in attempts {
+            header.progress.finish(job, &attempt.finding, None);
+            header.record(
+                now_unix,
+                JournalEvent {
+                    finding: Some(attempt.finding.as_str()),
+                    job: Some(job.as_u64()),
+                    detail: Some("legacy-attempt-unresolved"),
+                    severity: Some("info"),
+                    ..JournalEvent::new(wire::DispatchEventKind::Notice)
+                },
+            );
+        }
+        header.mark_gap(now_unix, "legacy-terminal-coverage");
         (header, dispatcher)
     } else {
         (
@@ -3000,6 +3082,294 @@ mod tests {
         let live = owner.live.lock().map_err(|_| invalid())?;
         assert!(live.header.progress.committed.is_none());
         assert_eq!(live.header.progress.attempts.len(), 1);
+        Ok(())
+    }
+
+    /// Separate legacy home, provisioned host root, and Sentinel export.
+    struct Migration {
+        home: tempfile::TempDir,
+        host: tempfile::TempDir,
+        export: tempfile::TempDir,
+        uid: u32,
+        now: i64,
+    }
+
+    impl Migration {
+        fn new() -> io::Result<Self> {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let host = tempfile::tempdir()?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(host.path().join(HOST_OWNER))?;
+            let export = tempfile::tempdir()?;
+            Ok(Self {
+                home: tempfile::tempdir()?,
+                host,
+                uid: export.path().metadata()?.uid(),
+                export,
+                now: OffsetDateTime::now_utc().unix_timestamp(),
+            })
+        }
+
+        /// A row that `initialize` accepts under the real clock.
+        fn row(&self, seq: u64) -> io::Result<FindingLine> {
+            let mut row = line(seq, 4)?;
+            row.observed_at =
+                OffsetDateTime::from_unix_timestamp(self.now).map_err(io::Error::other)?;
+            Ok(row)
+        }
+
+        fn write_export(dir: &Path, rows: &[FindingLine]) -> io::Result<()> {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut bytes = Vec::new();
+            for row in rows {
+                serde_json::to_writer(&mut bytes, row)?;
+                bytes.push(b'\n');
+            }
+            let path = dir.join("findings.jsonl");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        }
+
+        fn source(&self, dir: &Path, host: &str) -> io::Result<DodSystemSource> {
+            let host = harw_types::HostId::try_from_str(host).map_err(|_| invalid())?;
+            DodSystemSource::open_verified(dir, self.uid, host)
+        }
+
+        /// The legacy owner under the uid of the export, unlike `fixture`.
+        fn legacy(&self) -> io::Result<DodWatch> {
+            let (ns, created) = Namespace::claim(self.home.path())?;
+            DodWatch::open_claimed(ns, created, self.uid, self.uid)
+        }
+
+        /// Leave one open question for the first row in the legacy namespace.
+        fn legacy_question(&self) -> io::Result<()> {
+            let owner = self.legacy()?;
+            owner.ingest(tail(Vec::new()), self.now)?;
+            owner.ingest(tail(vec![self.row(1)?]), self.now)
+        }
+
+        fn legacy_state(&self) -> PathBuf {
+            self.home.path().join("dod").join(ROOT).join(STATE)
+        }
+
+        fn claim_host(&self) -> io::Result<(Namespace, bool)> {
+            Namespace::claim_root(
+                self.host.path().to_path_buf(),
+                File::from(open_dir_nofollow(self.host.path())?),
+                HOST_OWNER,
+                Some(self.host.path().metadata()?.uid()),
+            )
+        }
+
+        fn migrate(&self, source: &DodSystemSource) -> io::Result<(Header, Dispatcher)> {
+            let (legacy, _) = Namespace::claim(self.home.path())?;
+            let (ns, created) = self.claim_host()?;
+            initialize(&ns, created, Some(&legacy), source, config())
+        }
+
+        fn assert_refused(&self, source: &DodSystemSource, reason: &str) -> io::Result<()> {
+            let before = fs::read(self.legacy_state())?;
+            let error = self.migrate(source).err().ok_or_else(invalid)?;
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), reason);
+            let state = self.host.path().join(HOST_OWNER).join(ROOT).join(STATE);
+            assert!(!state.try_exists()?);
+            assert_eq!(fs::read(self.legacy_state())?, before);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_migration_keeps_history_and_marks_the_coverage_gap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let setup = Migration::new()?;
+        let first = setup.row(1)?;
+        let mut second = setup.row(2)?;
+        second.finding_id = FindingId::new();
+        second.record_digest = Some("cd".repeat(32));
+        second.dedup_key = Some("cd".repeat(16));
+        let owner = setup.legacy()?;
+        owner.ingest(tail(Vec::new()), setup.now)?;
+        owner.ingest(tail(vec![first.clone()]), setup.now)?;
+        let page = owner.inbox(setup.now)?;
+        let request = wire::AnswerRequest {
+            request_id: FindingId::new().to_string(),
+            ticket: page.questions.first().ok_or_else(invalid)?.ticket.clone(),
+            answer: wire::TriageAnswer::AllowCurrent,
+        };
+        {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            owner.commit_answer(&mut live, ACTOR, request.clone(), setup.now, &|| true)?;
+        }
+        let rows = vec![first, second];
+        owner.ingest(tail(rows.clone()), setup.now)?;
+        let (before, questions) = {
+            let live = owner.live.lock().map_err(|_| invalid())?;
+            (
+                live.header.clone(),
+                live.dispatcher.pending_questions(setup.now),
+            )
+        };
+        assert_eq!(questions.len(), 1);
+        assert!(!before.coverage_gap && before.source.is_none());
+        assert_eq!(before.ingest.as_ref().map(|cursor| cursor.seq), Some(2));
+        assert_eq!(
+            before.progress.committed.as_ref().map(|cursor| cursor.seq),
+            Some(1)
+        );
+        drop(owner);
+
+        Migration::write_export(setup.export.path(), &rows)?;
+        let source = setup.source(setup.export.path(), "host-a")?;
+        let legacy_bytes = fs::read(setup.legacy_state())?;
+        let (header, dispatcher) = setup.migrate(&source)?;
+        assert_eq!(header.epoch, before.epoch);
+        assert_eq!(header.ingest, before.ingest);
+        assert_eq!(header.progress.committed, before.progress.committed);
+        assert_eq!(header.source.as_ref(), Some(&source.identity));
+        assert_eq!(dispatcher.pending_questions(setup.now), questions);
+        assert_eq!(header.receipts.len(), 1);
+        assert_eq!(header.receipts[0].actor, ACTOR);
+        assert_eq!(header.receipts[0].result.request, request);
+        assert!(header.coverage_gap);
+        assert!(header.journal.starts_with(&before.journal));
+        assert_eq!(header.journal.len(), before.journal.len() + 1);
+        let last = header.journal.last().ok_or_else(invalid)?;
+        assert_eq!(last.kind, wire::DispatchEventKind::SourceGap);
+        assert_eq!(last.detail.as_deref(), Some("legacy-terminal-coverage"));
+        assert_eq!(fs::read(setup.legacy_state())?, legacy_bytes);
+
+        // The next start loads the migrated state instead of migrating again.
+        let (legacy, _) = Namespace::claim(setup.home.path())?;
+        let (ns, created) = setup.claim_host()?;
+        assert!(!created);
+        let (again, _) = initialize(&ns, created, Some(&legacy), &source, config())?;
+        assert_eq!(again.epoch, before.epoch);
+        assert_eq!(again.journal_head, header.journal_head);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_migration_refuses_an_unconfirmed_cursor_or_question()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let setup = Migration::new()?;
+        setup.legacy_question()?;
+        let source = setup.source(setup.export.path(), "host-a")?;
+        Migration::write_export(setup.export.path(), &[setup.row(2)?])?;
+        setup.assert_refused(
+            &source,
+            "legacy DoD cursor cannot be bound to this installation",
+        )?;
+        // The position matches, but the question was asked about another record.
+        let mut changed = setup.row(1)?;
+        changed.record_digest = Some("cd".repeat(32));
+        Migration::write_export(setup.export.path(), &[changed])?;
+        setup.assert_refused(
+            &source,
+            "legacy DoD questions cannot be bound to this installation",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_migration_refuses_a_recorded_foreign_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let setup = Migration::new()?;
+        setup.legacy_question()?;
+        let replaced = tempfile::tempdir()?;
+        for dir in [setup.export.path(), replaced.path()] {
+            Migration::write_export(dir, &[setup.row(1)?])?;
+        }
+        let source = setup.source(setup.export.path(), "host-a")?;
+        {
+            let owner = setup.legacy()?;
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            live.header.source = Some(source.identity.clone());
+            owner.persist(&mut live)?;
+        }
+        let reason = "legacy DoD source belongs to another installation";
+        setup.assert_refused(&setup.source(setup.export.path(), "host-b")?, reason)?;
+        // The same rows in another export directory are still another source.
+        setup.assert_refused(&setup.source(replaced.path(), "host-a")?, reason)?;
+        let (header, _) = setup.migrate(&source)?;
+        assert_eq!(header.source.as_ref(), Some(&source.identity));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_migration_closes_an_attempt_in_flight_without_running_it_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let setup = Migration::new()?;
+        let mut owner = setup.legacy()?;
+        owner.route = DodRoute::Triage(DodTriageSpawner::test_provider(
+            setup.home.path(),
+            Arc::new(harw_core::EchoModelProvider::default()),
+        )?);
+        let attempt = prepared_work(&owner, setup.home.path())?.attempt;
+        drop(owner);
+
+        Migration::write_export(setup.export.path(), &[setup.row(1)?])?;
+        let source = setup.source(setup.export.path(), "host-a")?;
+        let (header, mut dispatcher) = setup.migrate(&source)?;
+        assert!(header.progress.attempts.is_empty());
+        assert_eq!(dispatcher.queue_len(), 0);
+        assert_eq!(dispatcher.in_flight_len(), 0);
+        let terminal = header.progress.recent_terminal.back().ok_or_else(invalid)?;
+        assert_eq!(terminal.finding, attempt.finding);
+        assert!(matches!(terminal.disposition, Disposition::Failed));
+        assert!(header.journal.iter().any(|row| {
+            row.kind == wire::DispatchEventKind::Notice
+                && row.detail.as_deref() == Some("legacy-attempt-unresolved")
+                && row.finding_id.as_deref() == Some(attempt.finding.as_str())
+        }));
+        assert!(header.coverage_gap);
+        assert_eq!(dispatcher.counters().failed, 1);
+        assert_eq!(dispatcher.counters().completed, 0);
+
+        // The same dedup key without a material change is triaged as a new job.
+        let mut again = setup.row(2)?;
+        again.finding_id = FindingId::new();
+        again.dispatch.as_mut().ok_or_else(invalid)?.loopback = false;
+        let actions = dispatcher.offer(project(&again).ok_or_else(invalid)?, setup.now);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, DispatchAction::EnqueuedTriage { .. }))
+        );
+        assert_eq!(dispatcher.queue_len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failing_a_restored_job_keeps_the_more_urgent_queued_job()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut dispatcher = Dispatcher::new(config())?;
+        let mut target = line(1, 4)?;
+        target.dispatch.as_mut().ok_or_else(invalid)?.loopback = false;
+        let mut other = target.clone();
+        other.finding_id = FindingId::new();
+        other.severity = ImpactSeverity::High;
+        other.record_digest = Some("cd".repeat(32));
+        other.dedup_key = Some("cd".repeat(16));
+        for row in [&target, &other] {
+            dispatcher.offer(project(row).ok_or_else(invalid)?, 100);
+        }
+        let job_of = |dispatcher: &Dispatcher, row: &FindingLine| {
+            let digest = row.record_digest.as_deref()?;
+            dispatcher.job_for_member(row.finding_id.as_str(), digest)
+        };
+        let failed = job_of(&dispatcher, &target).ok_or_else(invalid)?;
+        let kept = job_of(&dispatcher, &other).ok_or_else(invalid)?;
+        assert_ne!(failed, kept);
+        let mut dispatcher = fail_restored(dispatcher, config(), std::iter::once(failed), 100)?;
+        assert_eq!(dispatcher.config(), &config());
+        assert_eq!(job_of(&dispatcher, &target), None);
+        assert_eq!(dispatcher.queue_len(), 1);
+        assert_eq!(dispatcher.in_flight_len(), 0);
+        assert_eq!(dispatcher.counters().failed, 1);
+        let next = dispatcher.next_triage(100).ok_or_else(invalid)?;
+        assert_eq!(next.job_id(), kept);
         Ok(())
     }
 

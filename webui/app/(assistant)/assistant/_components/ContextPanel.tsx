@@ -5,6 +5,14 @@ function number(value?: bigint | null) {
   return value == null ? "Nicht gemeldet" : value.toLocaleString("de-DE");
 }
 
+// Tenths of a percent in bigint arithmetic; null while either side is unknown.
+function share(part?: bigint | null, whole?: bigint | null): string | null {
+  if (part == null || whole == null || whole === 0n) return null;
+  const tenths = part * 1000n / whole;
+  if (part > 0n && tenths === 0n) return "unter 0,1 %";
+  return (Number(tenths) / 10).toLocaleString("de-DE", { maximumFractionDigits: 1 }) + " %";
+}
+
 function Counts({ rows }: { rows: readonly (readonly [string, bigint | null | undefined])[] }) {
   return <dl className="context-counts">{rows.map(([label, amount]) => (
     <div key={label}><dt>{label}</dt><dd>{number(amount)}</dd></div>
@@ -18,6 +26,8 @@ export function ContextPanel({ context, busy, onRead }: {
   const request = round?.request;
   const inspector = request?.inspector;
   const compact = context?.compact;
+  const filled = share(round?.used, round?.window);
+  const spent = share(inspector?.ceiling?.spent, inspector?.ceiling?.limit);
   return <section className="context-panel" aria-label="Sitzungskontext">
     <h2>Kontext der Sitzung</h2>
     <p>Diese Freigabe zeigt nur Messwerte der laufenden Sitzung. Die Ansicht erlischt nach spätestens 30 Sekunden.</p>
@@ -31,6 +41,8 @@ export function ContextPanel({ context, busy, onRead }: {
         ["Schwelle für Verdichtung", round.threshold], ["Ausgabe reserviert", round.reserve],
         ["Ausgelassene Verlaufseinträge", round.dropped],
       ]} />
+      {filled !== null && <p>Das Kontextfenster ist zu {filled} belegt.</p>}
+      <p>Die Werte gelten für die letzte Modellrunde. Gesamtsummen der Sitzung sind in dieser Freigabe nicht enthalten.</p>
       {!request && <p>Eine Aufschlüsselung dieser Modellrunde ist nicht verfügbar.</p>}
     </>}
     {request && <>
@@ -61,6 +73,7 @@ export function ContextPanel({ context, busy, onRead }: {
       <h3>Kontextbudget und Auslassungen</h3>
       {inspector.ceiling
         ? <p>{number(inspector.ceiling.spent)} von {number(inspector.ceiling.limit)} Kosteneinheiten verbraucht.
+            {spent !== null && <> Das entspricht {spent}.</>}{" "}
             Gewährt wurden {number(inspector.ceiling.granted)}.</p>
         : <p>Keine Budgetgrenze gemeldet.</p>}
       <Counts rows={inspector.omissions} />

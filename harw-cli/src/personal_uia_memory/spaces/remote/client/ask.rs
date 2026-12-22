@@ -54,7 +54,7 @@ impl Access {
                     "reserved_revision":receipt.revision,"sent_again":false,"answer_cached":false}),
                 ));
             }
-            if !state.has_room(1, false) {
+            if !state.make_room(1, false) {
                 return Err(unavailable());
             }
             let rows = state.selected(context, names, Some(&route.destination))?;

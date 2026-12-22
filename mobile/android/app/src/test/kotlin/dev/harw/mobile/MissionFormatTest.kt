@@ -1,6 +1,8 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 import uniffi.harw_mobile_ffi.FinishedCategory
 import uniffi.harw_mobile_ffi.MobileAgent
@@ -8,14 +10,14 @@ import uniffi.harw_mobile_ffi.MobileAgentState
 import uniffi.harw_mobile_ffi.MobileJob
 
 class MissionFormatTest {
-    private fun agent(state: MobileAgentState, currentTool: String? = null) =
+    private fun agent(state: MobileAgentState) =
         MobileAgent(
             id = "a",
             parent = null,
             role = "worker",
             model = null,
             state = state,
-            currentTool = currentTool,
+            currentTool = null,
             startedMs = 0uL,
             toolCalls = 0u,
         )
@@ -88,16 +90,37 @@ class MissionFormatTest {
     }
 
     @Test
-    fun prefersCurrentToolInAgentStatus() {
-        assertEquals("grep", agentStatus(agent(MobileAgentState.RUNNING, currentTool = "grep")))
+    fun everyAgentStateHasItsOwnLabel() {
+        val labels = MobileAgentState.entries.map(::agentStateLabelResource)
+        assertEquals(4, labels.toSet().size)
     }
 
     @Test
-    fun describesAgentStateWhenNoToolIsRunning() {
-        assertEquals("thinking", agentStatus(agent(MobileAgentState.RUNNING)))
-        assertEquals("waiting", agentStatus(agent(MobileAgentState.WAITING)))
-        assertEquals("done", agentStatus(agent(MobileAgentState.DONE)))
-        assertEquals("failed", agentStatus(agent(MobileAgentState.FAILED)))
+    fun jobStateSynonymsShareALabelIgnoringCase() {
+        val groups = listOf(
+            listOf("queued"),
+            listOf("running"),
+            listOf("suspended"),
+            listOf("blocked"),
+            listOf("completed", "complete", "done", "succeeded", "success", "ok"),
+            listOf("failed", "error"),
+            listOf("timed_out", "timeout"),
+            listOf("cancelled", "canceled"),
+        )
+        val labels = groups.map { synonyms ->
+            val found = (synonyms + synonyms.map { it.uppercase() }).map(::jobStateLabelResource).toSet()
+            assertEquals(synonyms.toString(), 1, found.size)
+            assertNotNull(synonyms.toString(), found.single())
+            found.single()
+        }
+        assertEquals(groups.size, labels.toSet().size)
+    }
+
+    @Test
+    fun unknownJobStatesHaveNoLabel() {
+        listOf("dead", "aborted", "stopped", "admitted", "").forEach {
+            assertNull(it, jobStateLabelResource(it))
+        }
     }
 
     @Test
@@ -286,15 +309,13 @@ class MissionFormatTest {
 
     @Test
     fun summarisesIdleMissionWhenNothingIsActive() {
-        assertEquals("idle", missionSummary(0, 0))
+        assertEquals("idle", missionSummary(null, null, "idle"))
     }
 
     @Test
-    fun summarisesMissionWithSingularAndPlural() {
-        assertEquals("1 agent", missionSummary(1, 0))
-        assertEquals("3 jobs", missionSummary(0, 3))
-        assertEquals("1 job", missionSummary(0, 1))
-        assertEquals("2 agents · 1 job", missionSummary(2, 1))
-        assertEquals("1 agent · 2 jobs", missionSummary(1, 2))
+    fun summarisesOnlyTheActiveParts() {
+        assertEquals("1 agent", missionSummary("1 agent", null, "idle"))
+        assertEquals("3 jobs", missionSummary(null, "3 jobs", "idle"))
+        assertEquals("2 agents · 1 job", missionSummary("2 agents", "1 job", "idle"))
     }
 }

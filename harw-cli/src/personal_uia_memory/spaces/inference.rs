@@ -176,7 +176,21 @@ impl Turn {
     }
 }
 
+fn answer_key(namespace: &Namespace, id: &str) -> Result<String, HostError> {
+    Ok(digest(&("uia-local-answer/v1", namespace, id))?.to_string())
+}
+
 impl State {
+    /// Turns outlive their receipts, and an answer receipt can outlive the
+    /// question receipt before it. Neither may be overwritten by reusing the
+    /// ID once the question receipt was retired.
+    fn turn_id_used(&self, id: &str) -> Result<bool, HostError> {
+        Ok(self.turns.contains_key(id)
+            || self
+                .receipts
+                .contains_key(&answer_key(&self.namespace, id)?))
+    }
+
     fn source(
         &self,
         context: &Context<'_>,
@@ -415,7 +429,7 @@ impl Attempt {
                         Some(serde_json::from_slice(&ciphertext).map_err(|_| unavailable())?);
                     state.previous = store.head();
                     state.revision = revision.get();
-                    let key = digest(&("uia-local-answer/v1", namespace, &self.id))?.to_string();
+                    let key = answer_key(namespace, &self.id)?;
                     state.receipts.insert(
                         key,
                         model::Receipt {
@@ -566,7 +580,13 @@ pub(super) fn run(
                     "reserved_revision":receipt.revision, "answered":state.turns.get(id).is_some_and(|t| t.answer.is_some()),
                     "sent_again":false})));
             }
-            if state.turns.len() >= MAX_TURNS || !state.has_room(2, false) {
+            if state.turn_id_used(id)? {
+                return Err(HostError::Denied(
+                    "Die Änderungs-ID ist bereits anders belegt.".into(),
+                ));
+            }
+            // Both the reservation and its later answer need a slot.
+            if state.turns.len() >= MAX_TURNS || !state.make_room(2, false) {
                 return Err(HostError::Busy(
                     "Lokales Gesprächskontingent ausgeschöpft.".into(),
                 ));
@@ -750,5 +770,54 @@ communication_style = "Calm and clear"
     let unstylized = state.payload(&context, &ask, "Hello")?;
     assert!(unstylized.persona.is_none());
     assert!(!unstylized.rendered.contains("persona"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn turn_id_stays_taken_without_its_question_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = super::tests::Fixture::new(Mode::Private)?;
+    let mut state = State::new(&fixture.namespace()?);
+    let now = fixture.context(false).now;
+    let mark = ContentDigest::of(b"fixture");
+    assert!(!state.turn_id_used("first")?);
+    state.turns.insert(
+        "first".into(),
+        Turn {
+            thread: "private".into(),
+            previous: None,
+            persona: None,
+            destination: serde_json::from_value(json!({
+                "provider":"local-gguf", "model":"fixture", "endpoint":"in-process",
+                "api":"local-gguf", "binding":mark,
+            }))?,
+            sources: Vec::new(),
+            question: mark,
+            payload: mark,
+            confirmation: mark,
+            requested: now,
+            expires_at: now.checked_add(jiff::SignedDuration::from_secs(300))?,
+            reserved: NonZeroU64::MIN,
+            answer: None,
+        },
+    );
+    // No receipt names this turn any more, but the stored row still does.
+    assert!(state.receipts.is_empty());
+    assert!(state.turn_id_used("first")?);
+    assert!(!state.turn_id_used("second")?);
+    state.forget_turn("first")?;
+    assert!(!state.turn_id_used("first")?);
+    // The retired prefix can end between a question and its answer.
+    let key = answer_key(&state.namespace, "first")?;
+    state.receipts.insert(
+        key,
+        model::Receipt {
+            request: mark,
+            confirmation: mark.to_string(),
+            revision: NonZeroU64::MIN,
+            record_revision: None,
+        },
+    );
+    assert!(state.turn_id_used("first")?);
     Ok(())
 }

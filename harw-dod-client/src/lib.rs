@@ -29,12 +29,16 @@
 //!   `harw_dod_config`: valid (profile) / missing / invalid (reason) /
 //!   untrusted / unreadable; symlinks never followed.
 //! - [`unit_states`] — `systemctl show` for the suite's units; no `systemctl`
-//!   ⇒ [`UnitStatus::NotAvailable`].
+//!   ⇒ [`UnitStatus::NotAvailable`]. [`unit_states_for`] asks the same for a
+//!   caller-named list.
 //! - [`status()`] — one [`DodStatus`] snapshot from a [`DodClientContext`].
 //! - [`correlate()`] — jobs ↔ findings by cgroup path-component prefix (E4).
 //! - [`ExecutionChainReport`] — the Installed/Configured/Running/Ready
 //!   readiness of the job execution chain from plain host, cgroup-root and
 //!   DoD facts (E5; pure, see [`chain`]).
+//! - [`ServiceReport`] — one row per service with the five independent facts
+//!   installed/configured/running/ready/admitted; unread evidence stays
+//!   unknown (pure, display only, see [`services`]).
 //!
 //! # Trust boundary
 //! Everything read here is evidence produced from attacker-influenced
@@ -58,6 +62,7 @@ pub mod findings;
 mod fsio;
 pub mod health;
 pub mod paths;
+pub mod services;
 pub mod status;
 pub mod units;
 
@@ -86,8 +91,12 @@ pub use paths::{
     ExportPaths, ExportSource, FINDINGS_FILE, HEALTH_FILE, SYSTEM_EXPORT_DIR, resolve_export_paths,
     resolve_export_paths_with,
 };
+pub use services::{
+    FilePresence, OwnerServiceInputs, SERVICE_UNITS, ServiceInputs, ServiceProbe, ServiceReport,
+    ServiceRow, ServiceStage, StageFact, StageState,
+};
 pub use status::{
     DodClientContext, DodStatus, ExportState, InstallState, WardenState, install_state, status,
     warden_state,
 };
-pub use units::{DOD_UNITS, UnitState, UnitStatus, unit_states, unit_states_in};
+pub use units::{DOD_UNITS, UnitState, UnitStatus, unit_states, unit_states_for, unit_states_in};

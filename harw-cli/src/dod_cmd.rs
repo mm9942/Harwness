@@ -31,6 +31,11 @@
 //! runner share. The table is informational: it never changes the exit
 //! code of `doctor`.
 //!
+//! Below it `doctor` prints the per-service readiness table (and
+//! `service_readiness` in `--json`): installed, configured, running, ready
+//! and admitted as separate facts for every Harw-DoD service. Evidence the caller cannot read is
+//! `unknown`; like the chain table it never changes the exit code.
+//!
 //! # Triage model (PL-100 WP 1.9)
 //! `model show|set <provider>/<model>|clear` (a bare `model` is `show`)
 //! reads or changes `[dod.triage] model` in the home layer
@@ -132,6 +137,7 @@ use crate::output::Printer;
 mod assigned;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod overview_binding;
+mod services;
 mod withdrawal;
 
 /// Exit code: success.
@@ -263,6 +269,9 @@ pub(crate) struct DodEnv {
     /// PL-97 E5: collects the execution chain facts around the root
     /// `doctor` reports; `None` leaves the chain table out.
     pub(crate) chain: Option<ChainCollector>,
+    /// Collects the per-service readiness report for `doctor`; `None` leaves
+    /// the table out.
+    pub(crate) services: Option<ServiceCollector>,
     /// PL-97 E4: the job records of the project in the working directory
     /// (`<project>/.harw/state/jobs`) for `findings --job`; `None` outside a
     /// project.
@@ -272,6 +281,11 @@ pub(crate) struct DodEnv {
 /// Collects the execution chain facts for a given cgroup root (production:
 /// [`chain_inputs`]; tests inject fixed facts).
 pub(crate) type ChainCollector = Box<dyn Fn(Result<ChainRoot, String>) -> ChainInputs>;
+
+/// Collects the per-service readiness report (production:
+/// [`services::collect`]; tests inject a fixed report).
+pub(crate) type ServiceCollector =
+    Box<dyn Fn(&DodClientContext, &DodStatus) -> harw_dod_client::ServiceReport>;
 
 /// Runs `harw dod …`: prints the outcome and exits with its code.
 ///
@@ -401,6 +415,7 @@ fn host_env(home_override: Option<PathBuf>) -> DodEnv {
         chain: Some(Box::new(move |root| {
             chain_inputs(&home, ChainScope::Full, Some(root))
         })),
+        services: Some(Box::new(services::collect)),
         jobs_dir: project_jobs_dir(),
     }
 }
@@ -517,6 +532,17 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
                     object.insert(
                         "execution_chain".to_owned(),
                         serde_json::to_value(&chain).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            if let Some(collect) = &env.services {
+                let report = collect(&env.client, &snapshot.status);
+                text.push_str("\n\n");
+                text.push_str(&report.table());
+                if let Some(object) = view.as_object_mut() {
+                    object.insert(
+                        "service_readiness".to_owned(),
+                        serde_json::to_value(&report).unwrap_or(Value::Null),
                     );
                 }
             }
@@ -2065,6 +2091,7 @@ mod tests {
             root_candidates: Vec::new(),
             service_root: Ok(None),
             chain: None,
+            services: None,
             jobs_dir: None,
         }
     }
@@ -3570,6 +3597,27 @@ egress_allow_cidrs = []
             .filter(|line| line.contains("harw-control.service (source: service-unit)"))
             .count();
         assert_eq!(service_rows, 2, "{}", doctor.text);
+        Ok(())
+    }
+
+    #[test]
+    fn dod_doctor_appends_service_readiness_without_changing_the_exit_code() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let mut system = FakeSystem::new(1000);
+        let plain = execute(DodAction::Doctor, &env_in(dir.path()), &mut system);
+        assert!(plain.json.get("service_readiness").is_none());
+        assert!(!plain.text.contains("service readiness:"));
+
+        let mut env = env_in(dir.path());
+        env.services = Some(Box::new(|_: &DodClientContext, _: &DodStatus| {
+            harw_dod_client::ServiceReport {
+                services: Vec::new(),
+            }
+        }));
+        let doctor = execute(DodAction::Doctor, &env, &mut system);
+        assert_eq!(doctor.code, plain.code, "{}", doctor.text);
+        assert_eq!(doctor.text, format!("{}\n\nservice readiness:", plain.text));
+        assert_eq!(doctor.json["service_readiness"], json!({"services": []}));
         Ok(())
     }
 

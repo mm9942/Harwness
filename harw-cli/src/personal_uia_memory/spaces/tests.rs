@@ -683,3 +683,138 @@ fn private_spaces_never_activate_profile_facts_and_denied_hits_cannot_displace_a
     assert!(!found.to_string().contains("navy"));
     Ok(())
 }
+
+fn receipt(revision: u64) -> TestResult<(String, model::Receipt)> {
+    let request = digest(&("receipt", revision))?;
+    Ok((
+        request.to_string(),
+        model::Receipt {
+            request,
+            confirmation: request.to_string(),
+            revision: NonZeroU64::new(revision).ok_or("zero revision")?,
+            record_revision: None,
+        },
+    ))
+}
+
+fn journal(namespace: &Namespace, count: u64) -> TestResult<State> {
+    let mut state = State::new(namespace);
+    for revision in 1..=count {
+        let (key, row) = receipt(revision)?;
+        state.receipts.insert(key, row);
+    }
+    state.revision = count;
+    Ok(state)
+}
+
+#[test]
+fn full_receipt_journal_retires_only_its_oldest_prefix() -> TestResult {
+    let namespace = Fixture::new(Mode::Hosted)?.namespace()?;
+    let full = model::MAX_RECEIPTS as u64;
+    let mut state = journal(&namespace, full)?;
+    assert!(state.valid(&namespace));
+    assert!(!state.has_room(1, false));
+    assert!(state.make_room(1, false));
+    assert!(state.valid(&namespace));
+    // One slot for the mutation and one that always stays free for cleanup.
+    assert_eq!(state.retired, 2);
+    assert_eq!(state.revision, full);
+    assert!(!state.receipts.contains_key(&receipt(1)?.0));
+    assert!(!state.receipts.contains_key(&receipt(2)?.0));
+    assert!(state.receipts.contains_key(&receipt(3)?.0));
+    assert!(state.receipts.contains_key(&receipt(full)?.0));
+    let kept = state.receipts.len();
+    assert!(state.make_room(1, false));
+    assert_eq!((state.retired, state.receipts.len()), (2, kept));
+
+    // Cleanup needs no reserve and must fit even into a full journal.
+    let mut state = journal(&namespace, full)?;
+    assert!(state.make_room(1, true));
+    assert_eq!(state.retired, 1);
+    assert!(state.valid(&namespace));
+    Ok(())
+}
+
+#[test]
+fn retired_receipts_keep_old_files_readable_and_revisions_exact() -> TestResult {
+    let namespace = Fixture::new(Mode::Hosted)?.namespace()?;
+    let encoded = serde_json::to_string(&journal(&namespace, 3)?)?;
+    let plain: Value = serde_json::from_str(&encoded)?;
+    assert!(plain.get("retired").is_none());
+    let reloaded: State = serde_json::from_str(&encoded)?;
+    assert_eq!(reloaded.retired, 0);
+    assert!(reloaded.valid(&namespace));
+
+    let mut state = journal(&namespace, model::MAX_RECEIPTS as u64)?;
+    assert!(state.make_room(1, false));
+    let encoded = serde_json::to_string(&state)?;
+    let plain: Value = serde_json::from_str(&encoded)?;
+    assert_eq!(plain["retired"], 2);
+    let mut reloaded: State = serde_json::from_str(&encoded)?;
+    assert!(reloaded.valid(&namespace));
+    reloaded.retired += 1;
+    assert!(!reloaded.valid(&namespace));
+    // A matching sum is not enough, every receipt must be past the prefix.
+    reloaded.revision += 1;
+    assert!(!reloaded.valid(&namespace));
+    Ok(())
+}
+
+#[test]
+fn newest_receipts_are_never_retired_for_a_large_reserve() -> TestResult {
+    let namespace = Fixture::new(Mode::Hosted)?.namespace()?;
+    let mut state = journal(&namespace, model::MAX_RECEIPTS as u64)?;
+    assert!(!state.make_room(model::MAX_RECEIPTS, false));
+    assert_eq!(state.retired, 0);
+    assert_eq!(state.receipts.len(), model::MAX_RECEIPTS);
+    assert!(state.valid(&namespace));
+    Ok(())
+}
+
+#[test]
+fn retired_mutation_id_cannot_repeat_its_effect() -> TestResult {
+    let fixture = Fixture::new(Mode::Local)?;
+    let namespace = fixture.namespace()?;
+    let mut args = SpaceArgs {
+        mode: Mode::Local,
+        mutation_id: Some("create-once".into()),
+        confirm: None,
+        action: Action::Create {
+            space: "a".into(),
+            shared: false,
+        },
+    };
+    let preview = fixture.call(&args, None)?;
+    args.confirm = Some(
+        preview["confirmation"]
+            .as_str()
+            .ok_or("missing token")?
+            .to_owned(),
+    );
+    assert_eq!(fixture.call(&args, None)?["state"], "applied");
+    assert_eq!(fixture.call(&args, None)?["state"], "replayed");
+    {
+        // Publish the successor that a full journal would have produced.
+        let mut store = store::Store::open(&fixture.instance, &namespace, true)?;
+        let mut state = store.read()?;
+        state.receipts.clear();
+        state.retired = state.revision;
+        state.revision += 1;
+        state.previous = store.head();
+        let (key, row) = receipt(state.revision)?;
+        state.receipts.insert(key, row);
+        store.commit(&state, Timestamp::MAX, || Ok(()))?;
+    }
+    assert!(matches!(
+        fixture.call(&args, None),
+        Err(HostError::Denied(text)) if text == INVALID_CONFIRMATION
+    ));
+    args.confirm = None;
+    assert!(fixture.call(&args, None).is_err());
+    // The store stays writable and carries the retired prefix forward.
+    fixture.create("b")?;
+    let state = fixture.state()?;
+    assert_eq!((state.retired, state.revision), (1, 3));
+    assert_eq!(state.spaces.len(), 2);
+    Ok(())
+}

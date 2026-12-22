@@ -575,7 +575,7 @@ fn execute(
     if args.confirm.as_ref().is_some_and(|value| value != &token) {
         return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
     }
-    if !state.has_room(
+    if !state.make_room(
         1 + projects.len(),
         matches!(&args.action, Action::Remote(c) if c.cleanup())
             || matches!(
@@ -587,7 +587,8 @@ fn execute(
             ),
     ) {
         return Err(HostError::Busy(
-            "Belegspeicher voll. Bestehende Belege bleiben erhalten.".into(),
+            "Belegspeicher voll. Widerrufe oder lösche zuerst nicht mehr benötigte Freigaben."
+                .into(),
         ));
     }
     let next = state

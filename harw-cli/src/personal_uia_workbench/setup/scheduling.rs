@@ -141,6 +141,8 @@ fn stage(
             };
             let approval =
                 standing_approval(scope, binding, &plan).map_err(|_| RejectedChange::Protected)?;
+            // Only after every protection check has seen the unchanged agenda.
+            state.make_room(1, now);
             if !state
                 .agenda
                 .register(

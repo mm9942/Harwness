@@ -234,6 +234,15 @@ impl RoundContext {
         {
             return Err(CoreError::TurnRejected(retrieval::STALE_CONTEXT.to_owned()));
         }
+        // The final revision check can itself cancel the turn. The caller
+        // turns that into a cancelled round, so nothing was offered.
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.reason().is_some())
+        {
+            return Ok(attempt);
+        }
         if let (Some(ledger), Some(facts)) =
             (session.context_ledger(), self.gathered_facts.as_deref())
         {

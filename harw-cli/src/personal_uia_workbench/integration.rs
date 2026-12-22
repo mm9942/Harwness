@@ -234,3 +234,109 @@ fn explicit_notebook_membership_one_reminder_and_one_inbox_event_after_restart()
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
     Ok(())
 }
+
+#[test]
+fn a_reminder_series_needs_one_review_ends_with_the_grant_and_cannot_be_revived() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, _, _) = enroll(root.path())?;
+    let call = |tail: &[&str]| invoke(&owner, &origin, tail, b"");
+    invoke(&owner, &origin, &["create", "--id", "trip"], b"owner text")?;
+    let now = Timestamp::now();
+    let at = |seconds: i64| -> TestResult<String> {
+        Ok(now
+            .checked_add(SignedDuration::from_secs(seconds))?
+            .to_string())
+    };
+    let (upcoming, too_late) = (at(60)?, at(2 * 86400)?);
+    let outliving = [
+        "remind-series",
+        "--id",
+        "water",
+        "--note",
+        "trip",
+        "--revision",
+        "1",
+        "--due-at",
+        &upcoming,
+        "--every-days",
+        "1",
+        "--count",
+        "2",
+        "--expires-at",
+        &too_late,
+    ];
+    assert!(call(&outliving).is_err());
+    assert_eq!(call(&["scheduled"])?["schedules"], json!([]));
+
+    // The first occurrence is already due, so both fit the one hour grant.
+    let (due, end) = (at(1800 - 86400)?, at(2700)?);
+    let command = [
+        "remind-series",
+        "--id",
+        "water",
+        "--note",
+        "trip",
+        "--revision",
+        "1",
+        "--due-at",
+        &due,
+        "--every-days",
+        "1",
+        "--count",
+        "2",
+        "--expires-at",
+        &end,
+    ];
+    let preview = call(&command)?;
+    assert_eq!(
+        preview["occurrences"]
+            .as_array()
+            .ok_or("missing occurrences")?
+            .len(),
+        2
+    );
+    assert_eq!(preview["approved_message"], "owner text");
+    assert_eq!(call(&["scheduled"])?["schedules"], json!([]));
+    let token = preview["confirmation"].as_str().ok_or("missing review")?;
+    let commit = [command.as_slice(), &["--confirm", token]].concat();
+    let ids = json!(["water-01", "water-02"]);
+    let scheduled = call(&commit)?;
+    assert_eq!(scheduled["ids"], ids);
+    assert_eq!(scheduled["replay"], false);
+    let replay = call(&command)?;
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["open"], 2);
+
+    // A separately confirmed reminder may carry an ID of the same form.
+    let single = [
+        "remind",
+        "--id",
+        "water-07",
+        "--note",
+        "trip",
+        "--revision",
+        "1",
+        "--due-at",
+        &upcoming,
+        "--expires-at",
+        &end,
+    ];
+    assert_eq!(confirm(&owner, &origin, &single)?["state"], "scheduled");
+
+    assert!(call(&["cancel-series", "--id", "wat"]).is_err());
+    let cancelled = confirm(&owner, &origin, &["cancel-series", "--id", "water"])?;
+    assert_eq!(
+        cancelled["ids"],
+        json!(["water-01", "water-02", "water-07"])
+    );
+    assert_eq!(call(&commit)?["open"], 0);
+    let rows = call(&["scheduled"])?;
+    let rows = rows["schedules"].as_array().ok_or("missing schedules")?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows[..2].iter().all(|row| row["status"] == "revoked"));
+    // Its own command stays valid, so the row must not be dropped early.
+    assert_eq!(rows[2]["status"], "cancelled");
+    assert_eq!(call(&single)?["state"], "cancelled");
+    assert!(call(&["cancel-series", "--id", "water"]).is_err());
+    Ok(())
+}

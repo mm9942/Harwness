@@ -240,6 +240,9 @@ struct View {
     approval_shown: Option<Instant>,
     question: Option<question::Question>,
     deciding: Option<ApprovalId>,
+    /// Drafts refused while a worker switch is pending. The switch replaces
+    /// both the composer and the transcript, so they are placed afterwards.
+    refused: Vec<(AttachmentRef, String)>,
 }
 
 impl View {
@@ -276,6 +279,7 @@ impl View {
             approval_shown: None,
             question: None,
             deciding: None,
+            refused: Vec::new(),
         }
     }
 
@@ -328,6 +332,16 @@ impl View {
             DriverEvent::SwitchRefused(reason) => {
                 self.switching = false;
                 Self::notice(app, &reason);
+                for (reference, text) in std::mem::take(&mut self.refused) {
+                    self.submit_refused(app, &reference, &text);
+                }
+            }
+            DriverEvent::SubmitRefused(reference, text) => {
+                if self.switching {
+                    self.refused.push((reference, text));
+                } else {
+                    self.submit_refused(app, &reference, &text);
+                }
             }
             DriverEvent::Attached(attached)
                 if attached.reference.belongs_to(&self.visit)
@@ -567,6 +581,7 @@ impl View {
 
     fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: Arc<dyn HostedConnector>) {
         let notes = std::mem::take(&mut self.retired_aux);
+        let refused = std::mem::take(&mut self.refused);
         *self = Self::new(source_label(source.as_ref()), visit);
         #[cfg(any(
             feature = "onion-dod",
@@ -594,6 +609,9 @@ impl View {
             app,
             "Choose a session, or enter /new to create one. Review pending outcomes with /receipts.",
         );
+        for (reference, text) in refused {
+            self.submit_refused(app, &reference, &text);
+        }
     }
 
     fn open_picker(&mut self, app: &mut ChatApp, sessions: Vec<(SessionRef, SessionSummary)>) {
@@ -1191,7 +1209,23 @@ impl View {
         if app.interaction.input.text().is_empty() {
             app.interaction.input.insert_str(text);
             app.sync_popup();
+        } else {
+            Self::unsent(app, text);
         }
+    }
+
+    /// Returns a draft the host did not take. A redial issues a new attachment
+    /// for the same session, so only the session decides where it belongs.
+    fn submit_refused(&self, app: &mut ChatApp, reference: &AttachmentRef, text: &str) {
+        if self.selected.as_ref() == Some(&reference.session) {
+            self.restore_draft(app, text);
+        } else {
+            Self::unsent(app, text);
+        }
+    }
+
+    fn unsent(app: &mut ChatApp, text: &str) {
+        Self::notice(app, &format!("Not sent: {text}"));
     }
 
     fn request_interrupt(&self, app: &mut ChatApp, driver: &Driver) -> bool {
@@ -1682,6 +1716,84 @@ mod tests {
             [ExportEntry::Notice("root only".into())]
         );
         Ok(())
+    }
+
+    fn system_lines(app: &ChatApp) -> Vec<&str> {
+        app.session_ui
+            .export_entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ExportEntry::System(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_submission_returns_to_its_own_composer_or_stays_visible() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let sent = AttachmentRef::for_test(visit.clone(), SessionId::new());
+        // A redial gives the same session a new attachment.
+        let current = AttachmentRef::for_test(visit.clone(), sent.session.id.clone());
+        assert!(!sent.same(&current));
+        view.apply(
+            &mut app,
+            DriverEvent::Attached(attachment_for_test(&current, true)),
+        );
+        app.session_ui.export_entries.clear();
+
+        view.apply(
+            &mut app,
+            DriverEvent::SubmitRefused(sent.clone(), "first\nsecond".into()),
+        );
+        assert_eq!(app.interaction.input.text(), "first\nsecond");
+        assert!(system_lines(&app).is_empty());
+
+        view.apply(
+            &mut app,
+            DriverEvent::SubmitRefused(sent.clone(), "later\ndraft".into()),
+        );
+        assert_eq!(app.interaction.input.text(), "first\nsecond");
+        assert_eq!(system_lines(&app), ["Not sent: later", "draft"]);
+
+        let other = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(
+            &mut app,
+            DriverEvent::Attached(attachment_for_test(&other, true)),
+        );
+        app.session_ui.export_entries.clear();
+        view.apply(
+            &mut app,
+            DriverEvent::SubmitRefused(sent, "for the previous session".into()),
+        );
+        assert!(app.interaction.input.text().is_empty());
+        assert_eq!(system_lines(&app), ["Not sent: for the previous session"]);
+    }
+
+    #[test]
+    fn a_draft_refused_during_a_worker_switch_waits_for_its_outcome() {
+        let visit = Visit::new();
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let target = AttachmentRef::for_test(visit, SessionId::new());
+        view.apply(
+            &mut app,
+            DriverEvent::Attached(attachment_for_test(&target, true)),
+        );
+        view.switching = true;
+        view.apply(
+            &mut app,
+            DriverEvent::SubmitRefused(target, "kept draft".into()),
+        );
+        assert!(app.interaction.input.text().is_empty());
+        view.apply(
+            &mut app,
+            DriverEvent::SwitchRefused("worker unavailable".into()),
+        );
+        assert_eq!(app.interaction.input.text(), "kept draft");
+        assert!(view.refused.is_empty());
     }
 
     #[test]

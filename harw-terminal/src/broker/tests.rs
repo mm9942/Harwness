@@ -9,22 +9,18 @@ const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
-#[test]
-fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
-    if !rustix::process::geteuid().is_root() {
-        return Ok(());
-    }
-    let dir = tempfile::tempdir_in("/root")?;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-    let journal = dir.path().join("journal");
+/// Write an Owner host startup file and its empty grant file. Needs root.
+fn owner_host_files(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let journal = dir.join("journal");
     std::fs::create_dir(&journal)?;
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
-    let grants = dir.path().join("grants.json");
+    let grants = dir.join("grants.json");
     std::fs::write(
         &grants,
         r#"{"execution_scope":"owner_host","revision":1,"grants":[]}"#,
     )?;
-    let config = dir.path().join("config.json");
+    let config = dir.join("config.json");
     std::fs::write(
         &config,
         serde_json::to_vec(&serde_json::json!({
@@ -37,10 +33,20 @@ fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
                 "id": "owner-root",
                 "account": "root",
                 "launcher_uid": 0,
-                "socket": dir.path().join("launcher.sock"),
+                "socket": dir.join("launcher.sock"),
             }],
         }))?,
     )?;
+    Ok((config, grants))
+}
+
+#[test]
+fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let (config, grants) = owner_host_files(dir.path())?;
     let service = TerminalService::from_file(&config)?;
     assert_eq!(service.node().as_str(), "node-a");
     assert!(service.requires_owner());
@@ -78,6 +84,99 @@ fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
         .remove("execution_scope");
     std::fs::write(config, serde_json::to_vec(&implicit)?)?;
     assert!(TerminalService::from_file(&dir.path().join("config.json")).is_err());
+    Ok(())
+}
+
+#[test]
+fn inspection_keeps_readiness_grants_and_unknown_apart_without_the_state_lock() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let (config, grants) = owner_host_files(dir.path())?;
+    let publish = |policy: serde_json::Value| -> Test {
+        let next = dir.path().join("grants.next");
+        std::fs::write(&next, serde_json::to_vec(&policy)?)?;
+        std::fs::rename(next, &grants)?;
+        Ok(())
+    };
+    let expect = |ready_profiles, granted_profiles| LauncherInspection {
+        profiles: 1,
+        ready_profiles,
+        granted_profiles,
+    };
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, Some(0)));
+    // Not even the lock file appears in the state directory.
+    assert_eq!(std::fs::read_dir(dir.path().join("journal"))?.count(), 0);
+
+    let service = TerminalService::from_file(&config)?;
+    let owner = owner()?;
+    publish(serde_json::json!({
+        "execution_scope": "owner_host", "revision": 2,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?;
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, Some(1)));
+
+    let socket = dir.path().join("launcher.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let launcher = std::thread::spawn(move || -> io::Result<()> {
+        let mut ready = vec![local::READY];
+        ready.extend_from_slice(&[1; 32]);
+        // A listening launcher whose startup probe failed is not ready.
+        for reply in [vec![local::FAILED], ready] {
+            let (mut stream, _) = listener.accept()?;
+            let mut opcode = [0];
+            stream.read_exact(&mut opcode)?;
+            assert_eq!(opcode, [local::probe_opcode(ExecutionScope::OwnerHost)]);
+            stream.write_all(&reply)?;
+        }
+        Ok(())
+    });
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, Some(1)));
+    assert_eq!(TerminalService::inspect(&config)?, expect(1, Some(1)));
+    launcher.join().expect("launcher fixture")?;
+    drop(service);
+
+    publish(serde_json::json!({
+        "execution_scope": "owner_host", "revision": 3,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": 1}],
+    }))?;
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, Some(0)));
+    // Command grants never count as terminal grants.
+    publish(serde_json::json!({
+        "capability": "operator_command", "execution_scope": "owner_host", "revision": 4,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?;
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, None));
+    publish(serde_json::json!({}))?;
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, None));
+    std::fs::remove_file(&grants)?;
+    assert_eq!(TerminalService::inspect(&config)?, expect(0, None));
+
+    let mut isolated: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    isolated["execution_scope"] = "isolated".into();
+    std::fs::write(&config, serde_json::to_vec(&isolated)?)?;
+    assert!(TerminalService::inspect(&config).is_err());
+    Ok(())
+}
+
+#[test]
+fn current_grant_summary_binds_node_profile_and_expiry() -> Test {
+    let owner = owner()?;
+    let grants = TerminalGrantTable::new(1, vec![grant(&owner)])?;
+    assert!(grants.has_current_grant(&owner.node, PROFILE));
+    let other_node = NodeId::try_from_str("node-b")?;
+    assert!(!grants.has_current_grant(&other_node, PROFILE));
+    assert!(!grants.has_current_grant(&owner.node, "other"));
+    grants.replace(
+        2,
+        vec![TerminalGrant {
+            expires_unix_secs: 1,
+            ..grant(&owner)
+        }],
+    )?;
+    assert!(!grants.has_current_grant(&owner.node, PROFILE));
     Ok(())
 }
 

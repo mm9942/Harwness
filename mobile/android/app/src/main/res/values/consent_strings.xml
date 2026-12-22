@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="consent_device_title">Run command in Termux?</string>
+    <string name="consent_device_intro">The agent on this phone wants to run this command in Termux:</string>
+    <string name="consent_device_folder">Folder:</string>
+    <string name="consent_device_allow">Allow</string>
+    <string name="consent_device_deny">Deny</string>
+    <string name="consent_step_up_prompt_title">Confirm Harw change</string>
+    <string name="consent_step_up_title">Confirm change</string>
+    <string name="consent_step_up_no_secure_lock">Set up biometrics or a secure screen lock to confirm changes.</string>
+    <string name="consent_step_up_start_failed">Android could not start device authentication.</string>
+    <string name="consent_step_up_auth_error">Device authentication: %1$s</string>
+    <string name="consent_step_up_address">Address: %1$s</string>
+    <string name="consent_step_up_key">Key: %1$s (write only)</string>
+    <string name="consent_step_up_remaining">%1$d s left</string>
+    <string name="consent_step_up_expired">expired</string>
+    <string name="consent_step_up_confirm">Confirm</string>
+    <string name="consent_update_channel">App updates</string>
+    <string name="consent_update_notification_title">Harw %1$s is available</string>
+    <string name="consent_update_notification_text">Tap to see what’s new and install it.</string>
+    <string name="consent_update_title">Update available</string>
+    <string name="consent_update_version">Version %1$s has been released (installed: %2$s).</string>
+    <string name="consent_update_size">Size: %1$d MB</string>
+    <string name="consent_update_notes_show">Show release notes</string>
+    <string name="consent_update_notes_hide">Hide release notes</string>
+    <string name="consent_update_progress">Downloading… %1$d%%</string>
+    <string name="consent_update_progress_sized">Downloading… %1$d%% of %2$d MB</string>
+    <string name="consent_update_install">Install now</string>
+    <string name="consent_update_later">Later</string>
+    <string name="consent_update_download_failed">Download failed or checksum incorrect.</string>
+    <string name="consent_update_verified">The APK has been verified. Tap “%1$s” again.</string>
+    <string name="consent_update_permission_needed">Allow the installation, then tap “%1$s” again. The verified APK stays saved.</string>
+    <string name="consent_update_installer_missing">No package installer is available on this device.</string>
+    <string name="consent_update_blocked">Android blocked the installation.</string>
+</resources>

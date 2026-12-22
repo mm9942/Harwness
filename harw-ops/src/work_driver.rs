@@ -2849,6 +2849,41 @@ fn terminal_reason(record: &StoredJob) -> Option<&'static str> {
     }
 }
 
+/// The limits a run actually works under, with the budget defaults applied.
+/// One value feeds the status text and `data`, so the two cannot differ.
+#[derive(Serialize)]
+struct EffectiveLimits {
+    max_iterations: u32,
+    max_parallel_workers: u32,
+    max_attempts_per_worker: u32,
+    stall_iterations: u32,
+    token_budget: u64,
+    wall_budget_secs: u64,
+}
+
+fn effective_limits(spec: &WorkDriverSpec) -> EffectiveLimits {
+    let (token_budget, wall_budget_secs) = effective_run_budgets(spec);
+    EffectiveLimits {
+        max_iterations: spec.max_iterations,
+        max_parallel_workers: spec.max_parallel_workers,
+        max_attempts_per_worker: spec.max_attempts_per_worker,
+        stall_iterations: spec.stall_iterations,
+        token_budget,
+        wall_budget_secs,
+    }
+}
+
+/// Label of a worker without a result. The checkpoint alone does not show that
+/// it still runs: only a job with a live lease can have a running worker.
+fn unreported_worker_label(job_state: JobState, lease_state: &str) -> String {
+    match (job_state, lease_state) {
+        (JobState::Running, "unexpired") => "running".to_owned(),
+        (JobState::Running, "expired") => "state unknown (lease expired)".to_owned(),
+        (JobState::Running, _) => "state unknown (lease unknown)".to_owned(),
+        _ => format!("no result recorded (job {job_state:?})"),
+    }
+}
+
 fn render_status(
     record: &StoredJob,
     input: Option<&WorkDriverRunInput>,
@@ -2873,8 +2908,15 @@ fn render_status(
     if let Some(reason) = lifecycle.terminal_reason {
         lines.push(format!("terminal reason: {reason}"));
     }
-    if let Some(input) = input {
-        let (target, role, spec) = match input {
+    // Undecodable input means unknown limits, never the defaults.
+    let limits = input
+        .map(|input| match input {
+            WorkDriverRunInput::Goal(input) => &input.spec,
+            WorkDriverRunInput::Plan(input) => &input.spec,
+        })
+        .map(effective_limits);
+    if let (Some(input), Some(limits)) = (input, &limits) {
+        let (target, role) = match input {
             WorkDriverRunInput::Goal(input) => (
                 format!(
                     "goal `{}`{}",
@@ -2886,7 +2928,6 @@ fn render_status(
                         .unwrap_or_default()
                 ),
                 &input.orchestrator_role,
-                &input.spec,
             ),
             WorkDriverRunInput::Plan(input) => (
                 format!(
@@ -2894,15 +2935,19 @@ fn render_status(
                     input.target.plan_id, input.target.plan_revision
                 ),
                 &input.orchestrator_role,
-                &input.spec,
             ),
         };
         lines.push(format!(
-            "{target}, orchestrator `{role}`, limits: {} rounds, {} parallel, {} attempts/worker",
-            spec.max_iterations, spec.max_parallel_workers, spec.max_attempts_per_worker,
+            "{target}, orchestrator `{role}`, limits: {} rounds, {} parallel, {} attempts/worker, stall after {} rounds",
+            limits.max_iterations,
+            limits.max_parallel_workers,
+            limits.max_attempts_per_worker,
+            limits.stall_iterations,
         ));
-        let (tokens, seconds) = effective_run_budgets(spec);
-        lines.push(format!("run budgets: {tokens} tokens, {seconds} seconds"));
+        lines.push(format!(
+            "run budgets: {} tokens, {} seconds",
+            limits.token_budget, limits.wall_budget_secs
+        ));
     }
     let cache_hit_ratio = state.and_then(|state| {
         state
@@ -2923,15 +2968,20 @@ fn render_status(
             lines.push(format!("workers ({}):", state.workers.len()));
             for worker in &state.workers {
                 let outcome = worker.last_result.as_ref().map_or_else(
-                    || "running".to_owned(),
+                    || unreported_worker_label(record.job.state, lifecycle.lease_state),
                     |result| outcome_label(&result.outcome),
                 );
+                // Continuation chain of this worker inside the run, not the
+                // failed claims of the durable job reported above.
+                let attempts = limits.as_ref().map_or_else(
+                    || worker.attempts.to_string(),
+                    |limits| format!("{}/{}", worker.attempts, limits.max_attempts_per_worker),
+                );
                 lines.push(format!(
-                    "  {} scope `{}` [{}] attempts {} — {outcome}",
+                    "  {} scope `{}` [{}] worker attempts {attempts} — {outcome}",
                     worker.worker_id,
                     worker.scope.id,
                     worker.scope.owned_paths.join(", "),
-                    worker.attempts,
                 ));
             }
             lines.push(format!(
@@ -2968,6 +3018,7 @@ fn render_status(
         "job_state": record.job.state,
         "lifecycle": lifecycle,
         "input": input,
+        "effective_limits": limits,
         "iteration": state.map(|state| state.iteration),
         "workers": state.map(|state| &state.workers),
         "verification": state.map(|state| &state.verification),
@@ -4593,6 +4644,17 @@ judge_role = "critic"
         let data = ready.data.ok_or(TestError::Missing("status"))?;
         assert_eq!(data["input"]["target"]["plan_revision"], 7);
         assert_eq!(
+            data["effective_limits"],
+            serde_json::json!({
+                "max_iterations": 8,
+                "max_parallel_workers": 4,
+                "max_attempts_per_worker": 4,
+                "stall_iterations": 2,
+                "token_budget": 1_000_000,
+                "wall_budget_secs": 14400,
+            })
+        );
+        assert_eq!(
             data["lifecycle"]["startup_recovery"],
             "requires_launcher_check"
         );
@@ -4615,6 +4677,14 @@ judge_role = "critic"
         assert_eq!(expired.terminal_reason, None);
         assert_eq!(expired.startup_recovery, "ineligible");
         assert_eq!(running.job.state, JobState::Running);
+        assert_eq!(
+            unreported_worker_label(running.job.state, expired.lease_state),
+            "state unknown (lease expired)"
+        );
+        let undecoded = render_status(&running, None, None);
+        assert!(!undecoded.text.contains("limits:"));
+        let data = undecoded.data.ok_or(TestError::Missing("status"))?;
+        assert!(data["effective_limits"].is_null());
 
         let mut stale = running;
         stale.lease_epoch += 1;
@@ -4681,25 +4751,40 @@ judge_role = "critic"
             schema_version: WORK_DRIVER_STATE_SCHEMA_VERSION,
             work_id: work_id.clone(),
             iteration: 2,
-            workers: vec![WorkerState {
-                worker_id: "w-1".to_owned(),
-                scope: WorkScope {
-                    id: "scope-a".to_owned(),
-                    summary: "a".to_owned(),
-                    owned_paths: vec!["src/a.rs".to_owned()],
-                    criteria: vec![0],
+            workers: vec![
+                WorkerState {
+                    worker_id: "w-1".to_owned(),
+                    scope: WorkScope {
+                        id: "scope-a".to_owned(),
+                        summary: "a".to_owned(),
+                        owned_paths: vec!["src/a.rs".to_owned()],
+                        criteria: vec![0],
+                    },
+                    attempts: 1,
+                    last_result: Some(WorkerResultSummary {
+                        outcome: WorkerOutcome::Done,
+                        summary: "done".to_owned(),
+                        artifacts: Vec::new(),
+                        suggested_next: None,
+                        criteria_addressed: Vec::new(),
+                    }),
+                    context_tokens_used: 1000,
+                    cache_hit_ratio: Some(0.5),
                 },
-                attempts: 1,
-                last_result: Some(WorkerResultSummary {
-                    outcome: WorkerOutcome::Done,
-                    summary: "done".to_owned(),
-                    artifacts: Vec::new(),
-                    suggested_next: None,
-                    criteria_addressed: Vec::new(),
-                }),
-                context_tokens_used: 1000,
-                cache_hit_ratio: Some(0.5),
-            }],
+                WorkerState {
+                    worker_id: "w-2".to_owned(),
+                    scope: WorkScope {
+                        id: "scope-b".to_owned(),
+                        summary: "b".to_owned(),
+                        owned_paths: vec!["src/b.rs".to_owned()],
+                        criteria: vec![1],
+                    },
+                    attempts: 1,
+                    last_result: None,
+                    context_tokens_used: 0,
+                    cache_hit_ratio: None,
+                },
+            ],
             verification: VerificationState::Failed {
                 failing: vec!["test a".to_owned()],
             },
@@ -4776,6 +4861,12 @@ judge_role = "critic"
                 after.text
             );
         }
+        let pending = after.text.lines().find(|line| line.contains("w-2 scope"));
+        assert!(
+            pending.is_some_and(|line| line.ends_with("worker attempts 1/4 — running")),
+            "unexpected w-2 line in:\n{}",
+            after.text
+        );
 
         let stopped = run_model(
             &WorkDriverStopOperation,
@@ -4799,6 +4890,12 @@ judge_role = "critic"
         assert_eq!(data["lifecycle"]["startup_recovery"], "ineligible");
         assert!(!data.to_string().contains("private stop note"));
         assert!(!status.text.contains("private stop note"));
+        let pending = status.text.lines().find(|line| line.contains("w-2 scope"));
+        assert!(
+            pending.is_some_and(|line| line.ends_with("— no result recorded (job Cancelled)")),
+            "unexpected w-2 line in:\n{}",
+            status.text
+        );
 
         // A detached worker can miss any in-process cancellation signal.
         // Its old token must remain fenced even after reopening the store.

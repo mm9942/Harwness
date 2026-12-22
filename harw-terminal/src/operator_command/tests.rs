@@ -789,6 +789,120 @@ fn known_command_metadata_and_cancel_recheck_revocation_after_waiting_for_the_ru
 }
 
 #[test]
+fn inspection_keeps_readiness_grants_and_unknown_apart_without_the_state_lock() -> io::Result<()> {
+    use std::io::Write as _;
+
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let grants = dir.path().join("grants.json");
+    let publish = |policy: serde_json::Value| -> io::Result<()> {
+        let next = dir.path().join("grants.next");
+        std::fs::write(&next, serde_json::to_vec(&policy)?)?;
+        std::fs::rename(next, &grants)
+    };
+    publish(serde_json::json!({
+        "capability": "operator_command", "execution_scope": "owner_host",
+        "revision": 1, "grants": [],
+    }))?;
+    let owner = owner("operator-device", 4);
+    let pinned = [7_u8; 32];
+    let socket = dir.path().join("launcher.sock");
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "node": owner.node,
+            "execution_scope": "owner_host",
+            "state_dir": journal,
+            "state_dir_identity": TerminalDirectoryIdentity::from_fd(File::open(&journal)?)?,
+            "grant_file": grants,
+            "profiles": [{
+                "info": {
+                    "id": "owner-root",
+                    "account": "root",
+                    "cwd": "/root",
+                    "argv": ["/usr/bin/printf", "%s", "result"],
+                },
+                "launcher_uid": 0,
+                "socket": socket,
+                "custody": pinned,
+            }],
+        }))?,
+    )?;
+    let expect = |ready_profiles, granted_profiles| LauncherInspection {
+        profiles: 1,
+        ready_profiles,
+        granted_profiles,
+    };
+    assert_eq!(
+        OperatorCommandService::inspect(&config)?,
+        expect(0, Some(0))
+    );
+    // Not even the lock file appears in the state directory.
+    assert_eq!(std::fs::read_dir(&journal)?.count(), 0);
+
+    let service = OperatorCommandService::from_file(&config)?;
+    publish(serde_json::json!({
+        "capability": "operator_command", "execution_scope": "owner_host", "revision": 2,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?;
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let launcher = std::thread::spawn(move || -> io::Result<()> {
+        // Only the pinned custody counts as this profile's ready launcher.
+        for custody in [[8; 32], pinned] {
+            let (mut stream, _) = listener.accept()?;
+            let mut request = [0; 36];
+            stream.read_exact(&mut request)?;
+            assert_eq!(&request[..3], local::MAGIC);
+            assert_eq!(request[3], local::PROBE);
+            stream.write_all(&[local::READY])?;
+            stream.write_all(&custody)?;
+        }
+        Ok(())
+    });
+    assert_eq!(
+        OperatorCommandService::inspect(&config)?,
+        expect(0, Some(1))
+    );
+    assert_eq!(
+        OperatorCommandService::inspect(&config)?,
+        expect(1, Some(1))
+    );
+    launcher.join().expect("launcher fixture")?;
+    drop(service);
+
+    publish(serde_json::json!({
+        "capability": "operator_command", "execution_scope": "owner_host", "revision": 3,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": 1}],
+    }))?;
+    assert_eq!(
+        OperatorCommandService::inspect(&config)?,
+        expect(0, Some(0))
+    );
+    // Terminal grants never count as command grants.
+    publish(serde_json::json!({
+        "execution_scope": "owner_host", "revision": 4,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?;
+    assert_eq!(OperatorCommandService::inspect(&config)?, expect(0, None));
+    std::fs::remove_file(&grants)?;
+    assert_eq!(OperatorCommandService::inspect(&config)?, expect(0, None));
+
+    let mut isolated: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    isolated["execution_scope"] = "isolated".into();
+    std::fs::write(&config, serde_json::to_vec(&isolated)?)?;
+    assert!(OperatorCommandService::inspect(&config).is_err());
+    Ok(())
+}
+
+#[test]
 fn command_profiles_require_distinct_launcher_accounts_even_with_distinct_sockets() -> io::Result<()>
 {
     let gateway = Gateway::new()?;

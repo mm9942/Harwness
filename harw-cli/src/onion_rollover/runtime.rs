@@ -83,6 +83,10 @@ struct Proposal {
     /// Operator opt-in to a signed cutover once the exact enrolled member
     /// has proved this candidate. Without it this run remains probe-only.
     commit_on_staged: bool,
+    /// The operator accepts in advance that the predecessor is retired at the
+    /// signed deadline although required confirmations are missing.
+    #[serde(default)]
+    retire_unconfirmed: bool,
 }
 
 pub(crate) struct ConfiguredRollover {
@@ -498,7 +502,15 @@ impl ConfiguredRollover {
         } else {
             None
         };
-        let (predecessor, offer, reservation, turn, drain_ms, auto_commit) = loop {
+        let (
+            predecessor,
+            offer,
+            reservation,
+            turn,
+            drain_ms,
+            auto_commit,
+            retire_unconfirmed,
+        ) = loop {
             if let Some(op) = &operator {
                 let wait = op.wait_until_ready();
                 tokio::pin!(wait);
@@ -581,6 +593,8 @@ impl ConfiguredRollover {
                     None,
                     op.drain_ms(),
                     false,
+                    // Its own retire command decides.
+                    false,
                 );
             } else {
                 let proposal = fixed.as_ref().ok_or("no candidate proposal")?;
@@ -613,6 +627,7 @@ impl ConfiguredRollover {
                     Some(turn),
                     proposal.drain_ms,
                     proposal.commit_on_staged,
+                    proposal.retire_unconfirmed,
                 );
             }
         };
@@ -850,16 +865,19 @@ impl ConfiguredRollover {
                 }
             }
         }
-        let confirmed = self
+        let handover = self
             .journal
             .current()?
             .active_handover()
-            .is_some_and(|state| state.progress.committed == state.progress.required);
+            .map(|state| state.progress);
+        let confirmed = handover.is_some_and(|progress| progress.committed == progress.required);
         let additional = self.recipients.progress()?;
+        let required = 1 + additional.0;
+        let committed = u16::from(confirmed) + additional.2;
         tracing::info!(
-            required = 1 + additional.0,
+            required,
             staged = 1 + additional.1,
-            committed = u16::from(confirmed) + additional.2,
+            committed,
             "signed Onion drain deadline reached"
         );
         self.recipients.publish(false, false)?;
@@ -874,6 +892,51 @@ impl ConfiguredRollover {
                     request = receipts.recv() => {
                         let Some(request) = request else { return Err("receipt channel closed"); };
                         self.receipt(request, owner, false, false).await;
+                    }
+                }
+            }
+        } else if !confirmations_complete(handover, additional) {
+            if retire_unconfirmed {
+                tracing::warn!(
+                    required,
+                    committed,
+                    "retiring the predecessor with missing confirmations by explicit configuration"
+                );
+            } else {
+                // The signed deadline still ends old admission. Only the
+                // publisher teardown and the promotion wait.
+                owner.replace_durable_routes(routes(&self.journal.current()?, false, false));
+                tracing::warn!(
+                    required,
+                    committed,
+                    "holding the predecessor because required confirmations are missing"
+                );
+                // A recipient that missed the commit may need the exported
+                // bundle to confirm, so a failed export is retried here too.
+                let mut export_retry = tokio::time::interval_at(
+                    tokio::time::Instant::now() + RECOVERY_EXPORT_RETRY,
+                    RECOVERY_EXPORT_RETRY,
+                );
+                export_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let handover = self
+                        .journal
+                        .current()?
+                        .active_handover()
+                        .map(|state| state.progress);
+                    if confirmations_complete(handover, self.recipients.progress()?) {
+                        break;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(operator::TICK) => {},
+                        _ = export_retry.tick(), if self.recovery_export_pending => {
+                            let view = self.journal.current()?;
+                            self.publish_recovery(&view);
+                        }
+                        request = receipts.recv() => {
+                            let Some(request) = request else { return Err("receipt channel closed"); };
+                            self.receipt(request, owner, false, false).await;
+                        }
                     }
                 }
             }
@@ -1115,6 +1178,13 @@ impl Drop for RunningRollover {
     }
 }
 
+/// `additional` counts (required, staged, committed) recipients. A missing
+/// active handover is unknown, never an empty requirement.
+fn confirmations_complete(primary: Option<HandoverProgress>, additional: (u16, u16, u16)) -> bool {
+    primary.is_some_and(|progress| progress.committed == progress.required)
+        && additional.2 == additional.0
+}
+
 async fn wait_for_shutdown(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|requested| *requested).await);
 }
@@ -1199,5 +1269,45 @@ fn listener(
                 .await;
             drop(fence);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(committed: u16) -> Option<HandoverProgress> {
+        Some(HandoverProgress {
+            required: 1,
+            staged: 1,
+            committed,
+        })
+    }
+
+    #[test]
+    fn retirement_needs_every_required_confirmation() {
+        assert!(!confirmations_complete(None, (0, 0, 0)));
+        assert!(!confirmations_complete(None, (2, 2, 2)));
+        assert!(!confirmations_complete(progress(0), (0, 0, 0)));
+        assert!(!confirmations_complete(progress(0), (2, 2, 2)));
+        assert!(!confirmations_complete(progress(1), (2, 2, 1)));
+        assert!(confirmations_complete(progress(1), (0, 0, 0)));
+        assert!(confirmations_complete(progress(1), (2, 2, 2)));
+    }
+
+    #[test]
+    fn unconfirmed_retirement_is_an_explicit_choice() -> serde_json::Result<()> {
+        let mut raw = serde_json::json!({
+            "locator": "candidate",
+            "offer_lifetime_ms": 1,
+            "drain_ms": 1,
+            "commit_on_staged": true,
+        });
+        assert!(!serde_json::from_value::<Proposal>(raw.clone())?.retire_unconfirmed);
+        raw["retire_unconfirmed"] = true.into();
+        assert!(serde_json::from_value::<Proposal>(raw.clone())?.retire_unconfirmed);
+        raw["retire_unconfirmed_after_ms"] = true.into();
+        assert!(serde_json::from_value::<Proposal>(raw).is_err());
+        Ok(())
     }
 }

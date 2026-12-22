@@ -16,6 +16,7 @@ struct VersionedContext {
     probes: AtomicUsize,
     revoked: AtomicBool,
     revoke_at_probe: AtomicUsize,
+    cancel_at_probe: Mutex<Option<(usize, crate::cancel::CancelToken)>>,
     generation: AtomicUsize,
     across_turns: bool,
     block_read: AtomicBool,
@@ -47,6 +48,17 @@ impl ContextProvider for VersionedContext {
         let probes = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
         if probes == self.revoke_at_probe.load(Ordering::SeqCst) {
             self.revoked.store(true, Ordering::SeqCst);
+        }
+        {
+            let cancel_at_probe = self
+                .cancel_at_probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, token)) = cancel_at_probe.as_ref()
+                && *at == probes
+            {
+                token.cancel(crate::cancel::CancelReason::User);
+            }
         }
         self.revision()
     }
@@ -180,6 +192,45 @@ async fn cached_context_revoked_after_assembly_never_reaches_model_or_ledger() -
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     assert_eq!(wire.0.lock().map_err(ctx("read sent requests"))?.len(), 1);
     assert_eq!(ledger.entries().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_at_the_final_revision_check_writes_no_ledger_entry() -> TestResult {
+    let token = crate::cancel::CancelToken::new();
+    let source = Arc::new(VersionedContext::default());
+    // Probes of one turn: before the read, after the read, dispatch check.
+    *source
+        .cancel_at_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((3, token.clone()));
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let ledger = Arc::new(MemoryLedger::new());
+    session = session.with_context_ledger(Some(ledger.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    let control = TurnControl::new().with_cancel(token);
+    let outcome = run_turn(
+        &mut session,
+        &wire,
+        &store,
+        TurnInput::user("cancel at dispatch").with_control(control),
+    )
+    .await?;
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: crate::cancel::CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(source.probes.load(Ordering::SeqCst), 3);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert!(wire.0.lock().map_err(ctx("read requests"))?.is_empty());
+    assert!(ledger.entries().is_empty());
     Ok(())
 }
 

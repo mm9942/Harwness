@@ -4109,7 +4109,8 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     /**
      * Globale Jobs-/Agenten-Uebersicht (Wire-Feature `overview`): fuehrt `call` auf einem IO-Thread gegen den
-     * nativen Kern dieser Verbindung aus. Fehler kommen als `Result.failure` mit deutschem Text zurueck.
+     * nativen Kern dieser Verbindung aus. Fehler kommen als `Result.failure` mit Anzeigetext zurueck; `cause` ist der
+     * Fehler des Kerns und fehlt, wenn die Ansicht nicht mehr zur Verbindung passt.
      */
     suspend fun <T> overviewCall(visit: OverviewVisit, call: (MobileCore, String) -> T): Result<T> {
         fun unavailable() = Result.failure<T>(
@@ -4124,7 +4125,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 Result.success(call(native, visit.link))
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                Result.failure(IllegalStateException(error.displayMessage()))
+                Result.failure(IllegalStateException(error.displayMessage(), error))
             }
         }
         return if (current()) result else unavailable()

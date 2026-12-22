@@ -3,6 +3,10 @@ package dev.harw.mobile
 import java.util.UUID
 import uniffi.harw_mobile_ffi.MobileDodCursor
 import uniffi.harw_mobile_ffi.MobileDodDefenseAuditRow
+import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
+import uniffi.harw_mobile_ffi.MobileDodInbox
+import uniffi.harw_mobile_ffi.MobileDodJournalCursor
+import uniffi.harw_mobile_ffi.MobileDodSensor
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodTicket
 import uniffi.harw_mobile_ffi.MobileSessionState
@@ -73,8 +77,10 @@ internal sealed interface DodAlertDestination {
         override val section = DodSection.Inbox
         override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean {
             val inbox = snapshot.inbox ?: return false
-            return snapshot.source == "system" && inbox.sourceCurrent && inbox.ownerEpoch == ticket.ownerEpoch &&
-                inbox.questions.singleOrNull { it.ticket == ticket }?.let { it.expiresUnix > inbox.asOfUnix } == true
+            return snapshot.currentHealth(0L) && inbox.sourceCurrent && !inbox.questionGap &&
+                inbox.ownerEpoch == ticket.ownerEpoch && inbox.questions.singleOrNull {
+                    it.ticket.revision == ticket.revision
+                }?.let { it.ticket == ticket && it.expiresUnix > maxOf(snapshot.asOfUnix, inbox.asOfUnix) } == true
         }
     }
 
@@ -94,14 +100,120 @@ internal sealed interface DodAlertDestination {
             snapshot.source == "system" && audit.history?.rows?.singleOrNull { it == row } != null
     }
 
-    data class Dispatch(val epoch: String?) : DodAlertDestination {
+    data class Dispatch(val epoch: String?, val row: MobileDodDispatchEvent? = null) : DodAlertDestination {
         override val section = DodSection.Decisions
-        override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean =
-            epoch == null || snapshot.inbox?.ownerEpoch == epoch
+        val after: MobileDodJournalCursor?
+            get() = if (epoch != null && row != null && row.sequence > 0uL) {
+                MobileDodJournalCursor(epoch, row.sequence - 1uL)
+            } else null
+
+        override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean {
+            val inbox = snapshot.inbox
+            if (snapshot.source != "system" || (epoch != null && inbox?.ownerEpoch != epoch)) return false
+            if (row == null) return true // Source loss or a gap has no specific journal event.
+            if (after == null || inbox?.sourceCurrent != true) return false
+            val journal = inbox.journal ?: return false
+            return !journal.gap && journal.headSequence >= row.sequence &&
+                journal.rows.firstOrNull() == row && journal.rows.count { it.sequence == row.sequence } == 1
+        }
     }
 
-    data object Coverage : DodAlertDestination {
-        override val section = DodSection.Sensors
-        override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView) = true
+    data class Coverage(val target: DodCoverageTarget? = null) : DodAlertDestination {
+        val sensorId: String? get() = (target as? DodCoverageTarget.Sensor)?.id
+        override val section = if (target is DodCoverageTarget.Gap) DodSection.Findings else DodSection.Sensors
+        override fun available(snapshot: MobileDodSnapshot, audit: DodDefenseAuditView): Boolean =
+            snapshot.source == "system" && (target == null || target.current(snapshot))
+    }
+}
+
+/** The observer only supplies a specific destination for an unambiguous event.
+ * The ordinary authenticated query reloads the relevant section otherwise. */
+internal fun dodDispatchDestination(
+    inbox: MobileDodInbox?, notices: Set<DodJournalNotice>, sourceLost: Boolean,
+): DodAlertDestination.Dispatch {
+    val reload = DodAlertDestination.Dispatch(inbox?.ownerEpoch)
+    if (sourceLost || inbox?.sourceCurrent != true || inbox.ownerEpoch.isBlank()) return reload
+    val journal = inbox.journal?.takeUnless { it.gap } ?: return reload
+    val kind = when (notices.singleOrNull()) {
+        DodJournalNotice.Starved -> "starved"
+        DodJournalNotice.SourceGap -> "source-gap"
+        else -> return reload
+    }
+    val row = journal.rows.singleOrNull { it.kind == kind } ?: return reload
+    if (row.sequence == 0uL || row.sequence > journal.headSequence) return reload
+    return DodAlertDestination.Dispatch(inbox.ownerEpoch, row.copy())
+}
+
+internal sealed interface DodCoverageTarget {
+    fun current(snapshot: MobileDodSnapshot): Boolean
+
+    data class Sensor(val written: Long, val id: String, val row: MobileDodSensor?) : DodCoverageTarget {
+        override fun current(snapshot: MobileDodSnapshot) =
+            snapshot.healthWrittenUnix == written && snapshot.singleCoverageSensor() == this
+    }
+
+    data class Drops(val written: Long, val count: ULong) : DodCoverageTarget {
+        override fun current(snapshot: MobileDodSnapshot) = snapshot.currentHealth(0L) &&
+            snapshot.healthWrittenUnix == written && snapshot.probes?.dropped == count
+    }
+
+    data class Gap(val after: MobileDodCursor, val next: MobileDodCursor?) : DodCoverageTarget {
+        override fun current(snapshot: MobileDodSnapshot) =
+            snapshot.feed?.let { it.gap && it.next == next } == true
+    }
+}
+
+private fun MobileDodSnapshot.singleCoverageSensor(): DodCoverageTarget.Sensor? {
+    val written = healthWrittenUnix ?: return null
+    if (!currentHealth(0L)) return null
+    val inventory = dodSensorInventory(source, health, healthStale, sensorsTruncated, expectedSensors, sensors)
+        ?: return null
+    val degraded = sensors.filter { it.state != "bound" || it.readings == null || it.errors == null }
+    if (inventory.missing.size + degraded.size != 1) return null
+    val row = degraded.singleOrNull()
+    val id = row?.id ?: inventory.missing.single()
+    return if (id.isBlank()) null else DodCoverageTarget.Sensor(written, id, row?.copy())
+}
+
+internal fun dodCoverageDestination(
+    snapshot: MobileDodSnapshot?, after: MobileDodCursor?, oldDrops: ULong?,
+): DodAlertDestination.Coverage {
+    val reload = DodAlertDestination.Coverage()
+    if (snapshot?.source != "system") return reload
+    val page = snapshot.feed
+    if (page?.gap == true) {
+        if (after == null) return reload
+        return DodAlertDestination.Coverage(DodCoverageTarget.Gap(after.copy(), page.next?.copy()))
+    }
+    val written = snapshot.healthWrittenUnix ?: return reload
+    if (!snapshot.currentHealth(0L)) return reload
+    val drops = snapshot.probes?.dropped
+    if (oldDrops != null && drops != null && drops > oldDrops) {
+        return DodAlertDestination.Coverage(DodCoverageTarget.Drops(written, drops))
+    }
+    if (snapshot.findingsState != "readable" && !snapshot.verifiedEmpty) return reload
+    return DodAlertDestination.Coverage(snapshot.singleCoverageSensor())
+}
+
+/** Recheck the new read including time spent waiting for the authenticated response.
+ * The journal carries no ticket revision and cannot itself authorize a question. */
+internal fun DodAlertDestination.availableAt(
+    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView, elapsed: Long,
+): Boolean {
+    if (elapsed !in 0L..30_000L || !available(snapshot, audit)) return false
+    if (this is DodAlertDestination.Coverage) {
+        return target == null || target is DodCoverageTarget.Gap || snapshot.currentHealth(elapsed)
+    }
+    val ticket = (this as? DodAlertDestination.Question)?.ticket
+    if (ticket == null && this !is DodPendingPage && (this as? DodAlertDestination.Dispatch)?.row == null) {
+        return true
+    }
+    val inbox = snapshot.inbox ?: return false
+    val observed = maxOf(snapshot.asOfUnix, inbox.asOfUnix)
+    val sampled = minOf(snapshot.asOfUnix, inbox.asOfUnix)
+    if (this is DodAlertDestination.Dispatch) return dodSampleRemaining(observed, sampled, elapsed) > 0L
+    return snapshot.currentHealth(elapsed) && inbox.questions.all {
+        (ticket != null && it.ticket != ticket) ||
+            dodSampleRemaining(observed, sampled, elapsed, plannedEnd = it.expiresUnix) > 0L
     }
 }

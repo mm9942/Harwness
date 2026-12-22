@@ -203,7 +203,9 @@
 //! `[sentinel] finding_cooldown_secs`, Vorgabe 10 min; Zustand
 //! `<home>/finding-throttle.json`): Wiederholungen desselben `dedup_key`
 //! werden innerhalb der Abklingzeit nur gezählt, auch über einen Neustart
-//! hinweg (der Zustand wird beim Bau geladen). Ereignisinhalte (Pfade,
+//! hinweg (der Zustand wird beim Bau geladen). Eine Cgroup-ID gilt im
+//! Schlüssel nur für den Boot, den [`run`] vor Landlock liest; ist er
+//! unbekannt, gilt sie nur für diesen Prozess. Ereignisinhalte (Pfade,
 //! Ziele, Erzeugertext) erscheinen nie im Journal; [`poll_once`] loggt nur
 //! die Anzahl je Ereignisart auf `debug`, und ein Befund steht auf `warn`
 //! nur mit Regel, Schwere und Zähler (siehe [`findings`]-Moduldoku).
@@ -1126,6 +1128,17 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
         Path::new(peer_allow::PASSWD_PATH),
         &cli.proc_root,
     );
+    // Boot-ID für den `dedup_key`, ebenfalls vor Landlock. Unbekannt heißt
+    // eine frische Kennung nur für diesen Prozess: sie trifft nie einen
+    // Schlüssel eines früheren Laufs, es wird also erneut gemeldet statt
+    // unterdrückt.
+    let boot = export::read_boot_id().unwrap_or_else(|| {
+        tracing::warn!(
+            "kernel boot id unavailable; findings with a cgroup id are deduplicated \
+             within this process only"
+        );
+        uuid::Uuid::new_v4().to_string()
+    });
     // PL-100 WP1.8: Container-Laufzeiten ebenfalls vor Landlock erkennen
     // (ihre Sockets liegen unter `/run`, keiner Landlock-Wurzel).
     let (containers, _container_source) = plan_container_sensors(
@@ -1252,7 +1265,8 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
 
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
-    let mut rules = build_rule_cycle(&cli, &settings, &home, host_rule_config, spool);
+    let mut rules =
+        build_rule_cycle(&cli, &settings, &home, host_rule_config, spool).with_boot(boot);
     rules.observe_listeners(listener, approval);
     if let Some(escalator_spool) = spool_writer::EscalatorSpoolWriter::open(&home) {
         rules = rules.with_escalator_spool(escalator_spool);

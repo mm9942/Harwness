@@ -111,6 +111,10 @@ impl ProbePolicy {
 struct CommitConfig {
     candidate_generation: NonZeroU64,
     drain_ms: u64,
+    /// The operator accepts in advance that the predecessor is retired at the
+    /// signed deadline although the required confirmation is missing.
+    #[serde(default)]
+    retire_unconfirmed: bool,
 }
 
 #[derive(Deserialize)]
@@ -945,6 +949,26 @@ impl AgentProbeTrial {
                 )
                 .await?;
             }
+        } else if !confirmation_complete(self.handover_progress()?) {
+            if self.commit.is_some_and(|commit| commit.retire_unconfirmed) {
+                tracing::warn!(
+                    "retiring the Agent Onion predecessor without the required confirmation by explicit configuration"
+                );
+            } else {
+                // Application admission ended at commit. Only the publisher
+                // teardown and the promotion wait.
+                tracing::warn!(
+                    "holding the Agent Onion predecessor because the required confirmation is missing"
+                );
+                while !confirmation_complete(self.handover_progress()?) {
+                    self.drive_confirmations(
+                        tokio::time::sleep(operator::TICK),
+                        primary_control,
+                        candidate_owner,
+                    )
+                    .await?;
+                }
+            }
         }
         if let Some(old) = primary_owner.as_mut() {
             let result = self
@@ -964,6 +988,11 @@ impl AgentProbeTrial {
             op.record(operator::Phase::Retired, &self.journal.current()?)?;
         }
         Ok(())
+    }
+
+    fn handover_progress(&self) -> Result<Option<HandoverProgress>> {
+        let view = self.journal.current()?;
+        Ok(view.active_handover().map(|state| state.progress))
     }
 
     async fn drive_confirmations<T>(
@@ -1097,6 +1126,11 @@ impl AgentProbeTrial {
             );
         }
     }
+}
+
+/// A missing active handover is unknown, never confirmed.
+fn confirmation_complete(progress: Option<HandoverProgress>) -> bool {
+    progress.is_some_and(|progress| progress.committed == progress.required)
 }
 
 fn write_decided_exchange(
@@ -1261,6 +1295,31 @@ mod tests {
         assert!(next.is_none());
         assert!(select_storage(&committed, Some(storage(B)), None).is_err());
         assert!(select_storage(&committed, None, Some(storage(C))).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_needs_the_required_confirmation() {
+        let progress = |committed| {
+            Some(HandoverProgress {
+                required: 1,
+                staged: 1,
+                committed,
+            })
+        };
+        assert!(!confirmation_complete(None));
+        assert!(!confirmation_complete(progress(0)));
+        assert!(confirmation_complete(progress(1)));
+    }
+
+    #[test]
+    fn unconfirmed_retirement_is_an_explicit_choice() -> serde_json::Result<()> {
+        let mut raw = serde_json::json!({"candidate_generation": 2, "drain_ms": 1});
+        assert!(!serde_json::from_value::<CommitConfig>(raw.clone())?.retire_unconfirmed);
+        raw["retire_unconfirmed"] = true.into();
+        assert!(serde_json::from_value::<CommitConfig>(raw.clone())?.retire_unconfirmed);
+        raw["retire_unconfirmed_after_ms"] = true.into();
+        assert!(serde_json::from_value::<CommitConfig>(raw).is_err());
         Ok(())
     }
 

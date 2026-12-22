@@ -97,13 +97,18 @@ export function readSessionContext(value: unknown) {
   const data = row(payload.observation);
   const round = data.round === null ? null : row(data.round);
   const compact = data.compaction === null ? null : row(data.compaction);
+  const diagnosed = round?.diagnostics == null ? null : request(round.diagnostics, data);
+  // Hosts send zero when a provider reported no usage or no window is known.
+  const used = round && counter(round.used_tokens);
+  const capacity = round && counter(round.window_tokens);
   return {
     session, valid,
     round: round && {
-      used: counter(round.used_tokens), window: counter(round.window_tokens),
+      used: used !== null && (diagnosed ? diagnosed.usage !== null : used > 0n) ? used : null,
+      window: capacity !== null && capacity > 0n ? capacity : null,
       dropped: counter(round.history_items_dropped, true), next: optional(round.estimated_next_tokens),
       threshold: optional(round.threshold_tokens), reserve: optional(round.reserve_tokens),
-      request: round.diagnostics == null ? null : request(round.diagnostics, data),
+      request: diagnosed,
     },
     compact: compact && {
       before: counter(compact.items_before, true), after: counter(compact.items_after, true),

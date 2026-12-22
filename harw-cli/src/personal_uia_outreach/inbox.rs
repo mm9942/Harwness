@@ -21,9 +21,10 @@ use harw_session_host::{
 };
 use harw_session_store::{RecordKind, TranscriptReader, TranscriptStore};
 use harw_types::{ContentDigest, MessagePhase, WorkId};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::{
     owner,
@@ -36,6 +37,15 @@ use crate::{personal_uia_grant::Target, personal_uia_provision::open_private};
 mod tests;
 
 const MAX_REMINDERS: usize = 512;
+/// Making room stops here, so recent history normally stays readable.
+const RETAINED_REMINDERS: usize = 128;
+/// An anniversary's contact deadline lasts at most a minute, but its plan can
+/// be retried until the end of the same civil day.
+const RETRY_MARGIN: SignedDuration = SignedDuration::from_hours(48);
+/// No approved plan lasts longer than this (366 days).
+const MAX_PLAN: SignedDuration = SignedDuration::from_hours(24 * 366);
+/// Plaintext kept free so that later acknowledgements can still be saved.
+const ACK_RESERVE: usize = 128 * 1024;
 const MAX_DEVICES: usize = 32;
 const MAX_PAGE: usize = 16;
 
@@ -85,6 +95,45 @@ struct Reminders {
     events: Vec<Reminder>,
 }
 
+impl Reminders {
+    fn fits(&self, incoming: &str) -> Result<bool, HostError> {
+        let clear = Zeroizing::new(serde_json::to_vec(self).map_err(|_| invalid())?);
+        // JSON escaping at most doubles a valid message.
+        let needed = clear.len() + 2 * incoming.len() + 1024 + ACK_RESERVE;
+        Ok(self.events.len() < MAX_REMINDERS && needed <= storage::MAX_PLAINTEXT)
+    }
+
+    /// Retire the oldest settled rows, but only when the next row would not
+    /// fit. The caller has already looked up the incoming event ID.
+    fn make_room(
+        &mut self,
+        incoming: &str,
+        who: ContentDigest,
+        grant_revision: Option<NonZeroU64>,
+        now: Timestamp,
+    ) -> Result<(), HostError> {
+        if self.fits(incoming)? {
+            return Ok(());
+        }
+        let mut excess = self.events.len().saturating_sub(RETAINED_REMINDERS);
+        self.events.retain(|row| {
+            let retire = excess > 0 && row.settled(who, grant_revision, now);
+            if retire {
+                excess -= 1;
+            }
+            !retire
+        });
+        if self.fits(incoming)? {
+            return Ok(());
+        }
+        // Not Busy: the gateway sweep would silently ignore that.
+        Err(HostError::Storage(
+            "Die Erinnerungsablage ist voll. Lies oder ziehe zuerst ältere Erinnerungen zurück."
+                .into(),
+        ))
+    }
+}
+
 impl Journal for Reminders {
     const PURPOSE: &'static str = "requested-reminders";
     const FILE: &'static str = "requested-reminders-v1.sealed";
@@ -112,6 +161,36 @@ struct Reminder {
     // None is a durable tombstone, including cancellation before delivery.
     body: Option<Body>,
     delivery: ReadState,
+    /// Last instant at which the scheduler may still retry this publication.
+    /// Unknown for rows written before retention existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_until: Option<Timestamp>,
+}
+
+impl Reminder {
+    /// Whether dropping this row can neither lose an unread reminder nor let
+    /// a retry publish it again.
+    fn settled(
+        &self,
+        who: ContentDigest,
+        grant_revision: Option<NonZeroU64>,
+        now: Timestamp,
+    ) -> bool {
+        // Reading and publishing both require the exact grant revision, and
+        // revisions only increase.
+        let unreachable = self.owner == who
+            && self
+                .body
+                .as_ref()
+                .zip(grant_revision)
+                .is_some_and(|(body, current)| body.grant_revision < current);
+        // An unknown or unrepresentable deadline never counts as over.
+        let retry_over = self
+            .retry_until
+            .and_then(|until| until.checked_add(RETRY_MARGIN).ok())
+            .is_some_and(|until| until <= now);
+        unreachable || (retry_over && (self.body.is_none() || !self.delivery.is_empty()))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,6 +266,9 @@ pub(crate) fn enqueue_reminder(
             _ => Err(HostError::Revoked),
         };
     }
+    store
+        .data
+        .make_room(message, who, Some(grant_revision), Timestamp::now())?;
     let body = Body {
         grant_revision,
         message: message.to_owned(),
@@ -198,6 +280,7 @@ pub(crate) fn enqueue_reminder(
         owner: who,
         body: Some(body),
         delivery: ReadState::default(),
+        retry_until: Some(deadline),
     });
     store.save_between(created_at, deadline)
 }
@@ -223,11 +306,14 @@ pub(crate) fn withdraw_reminder(
         }
         previous.delivery = ReadState::default();
     } else {
+        let now = Timestamp::now();
+        store.data.make_room("", who, None, now)?;
         store.data.events.push(Reminder {
             id: event_id.clone(),
             owner: who,
             body: None,
             delivery: ReadState::default(),
+            retry_until: now.checked_add(MAX_PLAN).ok(),
         });
     }
     store.save()
@@ -356,6 +442,8 @@ pub(super) fn page(
             rows = read_canonical(target, dir, record, &selected, who)?;
         }
     }
+    // The cursor row may have been retired to make room: the client restarts
+    // without a cursor, only settled rows can disappear.
     if !found {
         return Err(HostError::NotFound);
     }

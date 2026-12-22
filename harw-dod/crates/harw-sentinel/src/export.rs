@@ -1178,7 +1178,12 @@ struct Revisions {
     listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
 }
 
-fn read_boot_id() -> Option<String> {
+/// Die Boot-ID des Kernels (UUIDv4, kanonische Schreibweise), für
+/// `scope_boot` und den `dedup_key` (`crate::run`). Nur vor Landlock lesen.
+///
+/// # Returns
+/// `None`, wenn sie nicht lesbar oder keine UUIDv4 ist.
+pub(crate) fn read_boot_id() -> Option<String> {
     let mut text = String::new();
     File::open("/proc/sys/kernel/random/boot_id")
         .ok()?
@@ -1672,6 +1677,7 @@ mod tests {
         ThrottleStamp {
             dedup_key: DedupKey::derive(
                 "structure-drift",
+                None,
                 None,
                 None,
                 &CoarseSubject::of_summary("s"),

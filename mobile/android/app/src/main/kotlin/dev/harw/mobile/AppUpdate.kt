@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
@@ -203,7 +204,10 @@ internal object AppUpdates {
         val p = prefs(context)
         if (p.getInt("${info.channel.wire}_notified_code", 0) >= info.versionCode) return
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        nm.createNotificationChannel(NotificationChannel(UpdateChannel, "App-Updates", NotificationManager.IMPORTANCE_DEFAULT))
+        val display = context.harwDisplayContext()
+        nm.createNotificationChannel(
+            NotificationChannel(UpdateChannel, display.getString(R.string.consent_update_channel), NotificationManager.IMPORTANCE_DEFAULT),
+        )
         if (!nm.areNotificationsEnabled() ||
             nm.getNotificationChannel(UpdateChannel)?.importance == NotificationManager.IMPORTANCE_NONE
         ) return
@@ -216,8 +220,8 @@ internal object AppUpdates {
         )
         val n = Notification.Builder(context, UpdateChannel)
             .setSmallIcon(R.drawable.ic_harw_notification)
-            .setContentTitle("Harw ${info.versionName} ist verfügbar")
-            .setContentText("Tippe, um Neuerungen zu sehen und zu installieren.")
+            .setContentTitle(display.getString(R.string.consent_update_notification_title, info.versionName))
+            .setContentText(display.getString(R.string.consent_update_notification_text))
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
@@ -337,15 +341,26 @@ private fun UpdateDialog(context: Context, offer: UpdateInfo) {
     var progress by remember(offer.versionCode) { mutableFloatStateOf(-1f) }
     var message by remember(offer.versionCode) { mutableStateOf<String?>(null) }
     val busy = progress >= 0f
+    // The messages quote the button by its own label.
+    val installLabel = stringResource(R.string.consent_update_install)
+    val downloadFailed = stringResource(R.string.consent_update_download_failed)
+    val verified = stringResource(R.string.consent_update_verified, installLabel)
+    val permissionNeeded = stringResource(R.string.consent_update_permission_needed, installLabel)
+    val installerMissing = stringResource(R.string.consent_update_installer_missing)
+    val installBlocked = stringResource(R.string.consent_update_blocked)
     AlertDialog(
         onDismissRequest = { if (!busy) AppUpdates.snooze(context, offer) },
-        title = { Text("Update verfügbar") },
+        title = { Text(stringResource(R.string.consent_update_title)) },
         text = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
-                Text("Version ${offer.versionName} ist erschienen (installiert: ${AppUpdates.installedName(context)}).")
-                if (offer.size > 0) Text("Größe: ${offer.size / 1_000_000} MB", style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.consent_update_version, offer.versionName, AppUpdates.installedName(context)))
+                if (offer.size > 0) {
+                    Text(stringResource(R.string.consent_update_size, offer.size / 1_000_000), style = MaterialTheme.typography.labelMedium)
+                }
                 if (offer.notes.isNotBlank()) {
-                    TextButton(onClick = { showNotes = !showNotes }) { Text(if (showNotes) "Release Notes ausblenden" else "Release Notes anzeigen") }
+                    TextButton(onClick = { showNotes = !showNotes }) {
+                        Text(stringResource(if (showNotes) R.string.consent_update_notes_hide else R.string.consent_update_notes_show))
+                    }
                     if (showNotes) {
                         Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
                             Text(offer.notes, style = MaterialTheme.typography.bodyMedium)
@@ -354,8 +369,10 @@ private fun UpdateDialog(context: Context, offer: UpdateInfo) {
                 }
                 if (busy) {
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                    val percent = (progress * 100).toInt()
                     Text(
-                        "Lädt … ${(progress * 100).toInt()} %" + if (offer.size > 0) " von ${offer.size / 1_000_000} MB" else "",
+                        if (offer.size > 0) stringResource(R.string.consent_update_progress_sized, percent, offer.size / 1_000_000)
+                        else stringResource(R.string.consent_update_progress, percent),
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -374,28 +391,30 @@ private fun UpdateDialog(context: Context, offer: UpdateInfo) {
                         progress = -1f
                         if (!AppUpdates.current(offer)) return@launch
                         if (file == null) {
-                            message = "Download fehlgeschlagen oder Prüfsumme falsch."
+                            message = downloadFailed
                             return@launch
                         }
                         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                            message = "Die APK wurde geprüft. Tippe erneut auf Jetzt installieren."
+                            message = verified
                             return@launch
                         }
                         message = try {
                             synchronized(AppUpdates) {
                                 if (!AppUpdates.current(offer)) return@launch
                                 if (AppUpdates.install(context, file)) null
-                                else "Erlaube die Installation und tippe erneut auf Jetzt installieren. Die geprüfte APK bleibt gespeichert."
+                                else permissionNeeded
                             }
                         } catch (_: android.content.ActivityNotFoundException) {
-                            "Auf diesem Gerät ist kein Paket-Installer verfügbar."
+                            installerMissing
                         } catch (_: SecurityException) {
-                            "Android hat die Installation blockiert."
+                            installBlocked
                         }
                     }
                 },
-            ) { Text("Jetzt installieren") }
+            ) { Text(installLabel) }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = { AppUpdates.snooze(context, offer) }) { Text("Später") } },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { AppUpdates.snooze(context, offer) }) { Text(stringResource(R.string.consent_update_later)) }
+        },
     )
 }

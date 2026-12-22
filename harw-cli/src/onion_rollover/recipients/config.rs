@@ -55,6 +55,8 @@ struct Proposal {
     drain_ms: u64,
     #[serde(rename = "commit_on_staged")]
     _commit_on_staged: bool,
+    #[serde(default, rename = "retire_unconfirmed")]
+    _retire_unconfirmed: bool,
 }
 
 impl Participant {
@@ -176,6 +178,27 @@ impl Controller {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_reads_the_controller_retirement_choice() -> serde_json::Result<()> {
+        let mut raw = serde_json::json!({
+            "locator": "candidate",
+            "offer_lifetime_ms": 1,
+            "drain_ms": 1,
+            "commit_on_staged": true,
+        });
+        assert!(!serde_json::from_value::<Proposal>(raw.clone())?._retire_unconfirmed);
+        raw["retire_unconfirmed"] = true.into();
+        assert!(serde_json::from_value::<Proposal>(raw.clone())?._retire_unconfirmed);
+        raw["retire_unconfirmed_after_ms"] = true.into();
+        assert!(serde_json::from_value::<Proposal>(raw).is_err());
         Ok(())
     }
 }

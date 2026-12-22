@@ -186,6 +186,8 @@ internal fun DodScreen(
     val scope = dodAlertScope(state)
     val destination = route.destination
     val linkedFinding = destination as? DodAlertDestination.Finding
+    val linkedDispatch = destination as? DodAlertDestination.Dispatch
+    val linkedGap = (destination as? DodAlertDestination.Coverage)?.target as? DodCoverageTarget.Gap
     var linkedTicket by remember(scope, route.visit) {
         mutableStateOf((destination as? DodAlertDestination.Question)?.ticket)
     }
@@ -200,10 +202,10 @@ internal fun DodScreen(
         mutableStateOf(if (linkedTicket != null) DodInboxFilter.Open else DodInboxFilter.All)
     }
     var questionAfter by remember(scope, route.visit) { mutableStateOf<MobileDodQuestionCursor?>(null) }
-    var journalAfter by remember(scope, route.visit) { mutableStateOf<MobileDodJournalCursor?>(null) }
+    var journalAfter by remember(scope, route.visit) { mutableStateOf(linkedDispatch?.after) }
     var verdictBefore by remember(scope, route.visit) { mutableStateOf<MobileDodVerdictCursor?>(null) }
-    var history by remember(scope, route.visit) { mutableStateOf(linkedFinding != null) }
-    var findingAfter by remember(scope, route.visit) { mutableStateOf(linkedFinding?.after) }
+    var history by remember(scope, route.visit) { mutableStateOf(linkedFinding != null || linkedGap != null) }
+    var findingAfter by remember(scope, route.visit) { mutableStateOf(linkedFinding?.after ?: linkedGap?.after) }
     var preferredReceipt by remember(scope, route.visit) { mutableStateOf<String?>(null) }
     var refresh by remember(route.visit) { mutableStateOf(0) }
     val fence = remember(scope, route.visit, section, findingAfter, history, journalAfter, questionAfter, verdictBefore, refresh) {
@@ -219,6 +221,9 @@ internal fun DodScreen(
     val confirmationJobs = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val context = LocalContext.current
+    val keyguard = remember(context) { context.getSystemService(android.app.KeyguardManager::class.java) }
+    fun unlocked() = lifecycle.currentState == Lifecycle.State.RESUMED &&
+        keyguard?.isDeviceLocked == false && !keyguard.isKeyguardLocked
     var notificationMute by remember(context) { mutableStateOf<DodNotificationMute?>(null) }
     LaunchedEffect(context, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -263,7 +268,13 @@ internal fun DodScreen(
             verdictBefore = selectedVerdict.takeIf { selectedSection == DodSection.Decisions },
         )
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (destination != null && !entered) read = DodReadResult.Unavailable
             while (current()) {
+                if (destination != null && !entered && !unlocked()) {
+                    read = DodReadResult.Unavailable
+                    delay(1_000)
+                    continue
+                }
                 loading = true
                 val requestedAt = android.os.SystemClock.elapsedRealtime()
                 val result = try { connection.readDod(scope, query) } finally { loading = false }
@@ -280,11 +291,17 @@ internal fun DodScreen(
     }
 
     val notificationTicket = linkedTicket
+    fun matchesAlert(): Boolean = destination != null && scope != null && scope == route.scope &&
+        snapshot != null && ready != null && read === ready && current() &&
+        destination.availableAt(snapshot, audit, android.os.SystemClock.elapsedRealtime() - ready.observedAt)
     if (!entered && destination != null) {
-        val accepted = snapshot != null && ready != null && current() &&
-            destination.available(snapshot, audit) &&
-            (notificationTicket == null || dodQuestionStillOpen(ready, notificationTicket))
-        LaunchedEffect(fence, accepted) { if (accepted && current()) entered = true }
+        val accepted = unlocked() && matchesAlert()
+        LaunchedEffect(fence, ready, accepted) {
+            if (accepted && scope != null && unlocked() && matchesAlert()) {
+                entered = true
+                recordDodAlertOpened(context, scope, route)
+            }
+        }
         val text = if (loading || accepted) R.string.dod_status_loading else R.string.dod_alert_expired
         DodCard { Text(stringResource(text)) }
         return
@@ -419,6 +436,7 @@ internal fun DodScreen(
             item { DodUnavailable(state, read, loading) }
             if (allowOverview && scope == null) item { DodWakeControls(connection) }
         } else {
+            val focus = destination?.takeIf { matchesAlert() }
             val reportedSensors = dodReportedSensors(snapshot.health, snapshot.sensors, snapshot.sensorsTruncated)
                 .takeIf { snapshot.healthStale == false }
             item { DodSourceCard(snapshot, state.profile?.serverNodeId, reportedSensors) }
@@ -457,7 +475,7 @@ internal fun DodScreen(
                     }
                     overview(snapshot, reportedSensors, inboxCurrent)
                 }
-                DodSection.Sensors -> sensors(snapshot) { id ->
+                DodSection.Sensors -> sensors(snapshot, (focus as? DodAlertDestination.Coverage)?.target) { id ->
                     if (current()) {
                         sensorFilter = id
                         history = false
@@ -467,20 +485,21 @@ internal fun DodScreen(
                 }
                 DodSection.Findings -> findings(
                     snapshot, ready.value.feedSupported, history, findingAfter, sensorFilter,
-                    linkedFinding?.cursor, auditRequestedAt, { sensorFilter = null },
+                    (focus as? DodAlertDestination.Finding)?.cursor, auditRequestedAt, { sensorFilter = null },
                 ) { replay, after ->
                     history = replay
                     findingAfter = after
                 }
                 DodSection.Incidents -> incidents(snapshot, audit, inboxCurrent) { journalAfter = it }
                 DodSection.Decisions -> decisions(snapshot, audit, verdictBefore, { verdictBefore = it },
-                    (destination as? DodAlertDestination.Enforcement)?.row) { journalAfter = it }
+                    (focus as? DodAlertDestination.Enforcement)?.row,
+                    (focus as? DodAlertDestination.Dispatch)?.row) { journalAfter = it }
                 DodSection.Inbox -> operatorInbox(
                     inbox, ready.value.pagingSupported,
                     ready.value.answerSupported && inbox?.answerScope != null, answer,
                     confirmationError, lookup?.requestId, receiptNotice, !loading && !checkingAnswer && !authorization.busy && scope != null && snapshot.healthStale == false &&
                         snapshot.source == "system" && inboxCurrent, questionAfter, { questionAfter = it },
-                    focused = linkedTicket,
+                    focused = linkedTicket?.takeIf { dodQuestionStillOpen(ready, it) },
                     search = inboxSearch,
                     onSearch = { inboxSearch = it.take(160) },
                     filter = inboxFilter,
@@ -764,7 +783,22 @@ private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
 @Composable
 private fun dodValue(value: Any?): String = value?.toString() ?: stringResource(R.string.dod_status_unknown)
 
-private fun LazyListScope.sensors(snapshot: MobileDodSnapshot, onFindings: (String) -> Unit) {
+private fun LazyListScope.sensors(
+    snapshot: MobileDodSnapshot, focus: DodCoverageTarget?, onFindings: (String) -> Unit,
+) {
+    val selected = focus as? DodCoverageTarget.Sensor
+    val active = snapshot.sensors.singleOrNull { it == selected?.row }
+    if (active != null) item(key = active.id) {
+        DodSensorCard(active, snapshot.healthStale, snapshot.source == "system", onFindings)
+    } else if (selected != null && selected.row == null) item {
+        DodCard { Text(stringResource(R.string.dod_inventory_missing, selected.id), color = MaterialTheme.colorScheme.error) }
+    }
+    if (focus is DodCoverageTarget.Drops) snapshot.probes?.let { probes ->
+        item { DodCard {
+            DodHeading(stringResource(R.string.dod_status_ipc))
+            Text(stringResource(R.string.dod_status_events, dodValue(probes.events), dodValue(probes.dropped)))
+        } }
+    }
     item { DodCard {
         DodHeading(stringResource(R.string.dod_status_coverage))
         val coverage = snapshot.coverage.takeIf { snapshot.healthStale == false }
@@ -781,7 +815,7 @@ private fun LazyListScope.sensors(snapshot: MobileDodSnapshot, onFindings: (Stri
     } }
     if (snapshot.sensorsTruncated) item { DodCard { Text(stringResource(R.string.dod_status_sensor_limit)) } }
     if (snapshot.sensors.isEmpty()) item { DodCard { Text(stringResource(R.string.dod_status_no_sensors, dodStatus(snapshot.health))) } }
-    items(snapshot.sensors, key = { it.id }) { sensor ->
+    items(snapshot.sensors.filterNot { it == active }, key = { it.id }) { sensor ->
         DodSensorCard(sensor, snapshot.healthStale, snapshot.source == "system", onFindings)
     }
 }
@@ -912,10 +946,12 @@ private fun LazyListScope.incidents(
 private fun LazyListScope.decisions(
     snapshot: MobileDodSnapshot, audit: DodDefenseAuditView,
     verdictBefore: MobileDodVerdictCursor?, onVerdictPage: (MobileDodVerdictCursor?) -> Unit,
-    focused: MobileDodDefenseAuditRow?, onPage: (MobileDodJournalCursor?) -> Unit,
+    focused: MobileDodDefenseAuditRow?, dispatch: MobileDodDispatchEvent?, onPage: (MobileDodJournalCursor?) -> Unit,
 ) {
     val active = audit.history?.rows?.singleOrNull { it == focused }
     if (active != null) item { DodDefenseAuditRow(active) }
+    val event = snapshot.inbox?.journal?.rows?.singleOrNull { it == dispatch }
+    if (event != null) item(key = "dispatch:" + event.sequence) { DodDispatchCard(event) }
     item { DodCard {
         Text(stringResource(R.string.dod_status_warden, dodStatus(snapshot.warden)))
         Text(stringResource(R.string.dod_status_annotation))
@@ -930,7 +966,7 @@ private fun LazyListScope.decisions(
             DodHeading(stringResource(R.string.dod_status_dispatch_history))
             DodJournalPaging(inbox, onPage)
         } }
-        items(journal.rows.asReversed(), key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
+        items(journal.rows.asReversed().filterNot { it == event }, key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
     }
     inbox?.takeIf { it.terminalCommitted != null || it.terminal.isNotEmpty() }?.let { page ->
         item { DodCard {

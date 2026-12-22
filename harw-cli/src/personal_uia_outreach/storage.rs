@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::personal_uia_memory::custody;
 
 const MAX_CIPHERTEXT: u64 = 8 * 1024 * 1024;
-const MAX_PLAINTEXT: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PLAINTEXT: usize = 2 * 1024 * 1024;
 
 pub(super) trait Journal: Default + Serialize + DeserializeOwned {
     const PURPOSE: &'static str;

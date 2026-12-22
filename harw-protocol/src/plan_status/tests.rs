@@ -36,6 +36,12 @@ fn version_cap_and_feature_are_all_required_on_the_session_route() {
         granted: ClientCaps::OBSERVE,
     };
     assert!(negotiated(&ack));
+    ack.host_epoch = 0;
+    assert!(!negotiated(&ack));
+    ack.host_epoch = 7;
+    ack.wire_minor = crate::session_wire::SESSION_WIRE_MINOR + 1;
+    assert!(!negotiated(&ack));
+    ack.wire_minor = PLAN_STATUS_WIRE_MINOR;
     ack.granted = ClientCaps::NONE;
     assert!(!negotiated(&ack));
     ack.granted = ClientCaps::OBSERVE;

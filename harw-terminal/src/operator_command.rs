@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::broker::{TerminalGrantTable, TerminalIdentity, load_trusted};
 use crate::state::{self, State};
-use crate::{ExecutionScope, OwnerExecutionGate};
+use crate::{ExecutionScope, LauncherInspection, OwnerExecutionGate};
 
 pub(crate) mod local;
 
@@ -141,17 +141,8 @@ pub struct OperatorCommandService {
 impl OperatorCommandService {
     pub fn from_file(path: &std::path::Path) -> io::Result<Arc<Self>> {
         let config: Config = load_trusted(path)?;
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = check_catalog(&config.profiles, config.execution_scope)?;
         let owner_host = config.execution_scope == ExecutionScope::OwnerHost;
-        if owner_host != (uid == 0)
-            || rustix::process::getuid().as_raw() != uid
-            || config.profiles.is_empty()
-            || config.profiles.len() > MAX_PROFILES
-        {
-            return Err(io::Error::other(
-                "invalid operator command gateway identity or profiles",
-            ));
-        }
         if owner_host {
             if config.state_dir == std::path::Path::new(harw_job_exec::OWNER_HOST_CWD) {
                 return Err(io::Error::other(
@@ -179,6 +170,35 @@ impl OperatorCommandService {
                 ..Table::default()
             }),
         }))
+    }
+
+    /// Look at the launchers and grants behind a gateway startup file.
+    ///
+    /// This never opens or locks the state directory, so it works next to a
+    /// running gateway. It starts no service and creates no receipt or grant.
+    /// Callers must not derive authority from the result. The probes use a
+    /// normal launcher worker slot and block up to the launcher socket
+    /// timeouts per profile, so call this from a blocking context.
+    pub fn inspect(path: &std::path::Path) -> io::Result<LauncherInspection> {
+        let config: Config = load_trusted(path)?;
+        let scope = config.execution_scope;
+        let uid = check_catalog(&config.profiles, scope)?;
+        let profiles = indexed_profiles(config.profiles, uid, scope)?;
+        let grants = TerminalGrantTable::from_command_file(config.grant_file, scope).ok();
+        Ok(LauncherInspection {
+            profiles: profiles.len(),
+            // The probe also refuses a launcher whose custody differs from its pin.
+            ready_profiles: profiles
+                .values()
+                .filter(|profile| profile.probe().is_ok())
+                .count(),
+            granted_profiles: grants.map(|grants| {
+                profiles
+                    .keys()
+                    .filter(|id| grants.has_current_grant(&config.node, id))
+                    .count()
+            }),
+        })
     }
 
     fn check_journal(&self) -> Result<(), Refusal> {
@@ -272,6 +292,22 @@ impl OperatorCommandService {
             }),
         })
     }
+}
+
+/// Match this process account and the catalog size to the scope. Returns the gateway UID.
+fn check_catalog(profiles: &[Profile], execution_scope: ExecutionScope) -> io::Result<u32> {
+    let uid = rustix::process::geteuid().as_raw();
+    let owner_host = execution_scope == ExecutionScope::OwnerHost;
+    if owner_host != (uid == 0)
+        || rustix::process::getuid().as_raw() != uid
+        || profiles.is_empty()
+        || profiles.len() > MAX_PROFILES
+    {
+        return Err(io::Error::other(
+            "invalid operator command gateway identity or profiles",
+        ));
+    }
+    Ok(uid)
 }
 
 fn indexed_profiles(

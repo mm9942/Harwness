@@ -48,4 +48,17 @@ describe("authorized session context", () => {
     const clean = readSessionContext(mock({ round: { ...round, prompt: "must not survive" } }));
     expect(clean.round).not.toHaveProperty("prompt");
   });
+
+  it("keeps unmeasured usage and an unknown window distinct from zero", () => {
+    const read = (changes: object, observation: object = {}) =>
+      readSessionContext(mock({ round: { ...round, ...changes }, ...observation })).round;
+    const unmeasured = { measured: null, residual: null };
+    const silent = { ...diagnostics, observedUsage: null };
+    expect(read({ diagnostics: silent, used_tokens: "0" }, unmeasured)?.used).toBeNull();
+    expect(read({ used_tokens: "0" }, { measured: "0", residual: "-100" })?.used).toBe(0n);
+    expect(read({ diagnostics: null, used_tokens: "0" }, unmeasured)?.used).toBeNull();
+    expect(read({ diagnostics: null, used_tokens: "7" }, unmeasured)?.used).toBe(7n);
+    expect(read({ window_tokens: "0" })?.window).toBeNull();
+    expect(() => read({ used_tokens: "01" })).toThrow();
+  });
 });

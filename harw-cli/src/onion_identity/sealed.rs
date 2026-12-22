@@ -86,6 +86,16 @@ impl Authority {
         Self::new(node, &public)
     }
 
+    /// The owner policy holds the listener pin that startup has already
+    /// compared with AuthHub. It never supplies a new signing key.
+    #[cfg(feature = "onion-agent-tools")]
+    pub(crate) fn pinned(node: &NodeId, fingerprint: [u8; 32]) -> Self {
+        Self {
+            node: node.as_str().to_owned(),
+            fingerprint,
+        }
+    }
+
     #[cfg(feature = "onion-agent-tools")]
     pub(crate) fn matches(&self, pin: &[u8]) -> bool {
         self.fingerprint.as_slice() == pin
@@ -273,20 +283,7 @@ impl Custody {
         }
         let home = directory(home)?;
         let base = child(&home, Path::new(CUSTODY), initialize)?;
-        // The same service path spelled with duplicate separators or "."
-        // must never select a second generation floor. Ancestor traversal
-        // and symlinks are refused by the pinned directory opens as well.
-        if !live.is_absolute()
-            || live
-                .components()
-                .any(|entry| matches!(entry, std::path::Component::ParentDir))
-        {
-            return Err(STORAGE.into());
-        }
-        let canonical: std::path::PathBuf = live.components().collect();
-        let slot = blake3::hash(canonical.as_os_str().as_encoded_bytes())
-            .to_hex()
-            .to_string();
+        let slot = Self::slot_name(live)?;
         let bytes = serde_json::to_vec(&("harw.fixed-onion.v3", &slot, service, authority))
             .map_err(|_| INVALID)?;
         let custody = Self::open_slot(
@@ -301,6 +298,43 @@ impl Custody {
             let _current = custody.floor()?;
         }
         Ok(custody)
+    }
+
+    // The same service path spelled with duplicate separators or "."
+    // must never select a second generation floor. Ancestor traversal
+    // and symlinks are refused by the pinned directory opens as well.
+    fn slot_name(live: &Path) -> Result<String, String> {
+        if !live.is_absolute()
+            || live
+                .components()
+                .any(|entry| matches!(entry, std::path::Component::ParentDir))
+        {
+            return Err(STORAGE.into());
+        }
+        let canonical: std::path::PathBuf = live.components().collect();
+        Ok(blake3::hash(canonical.as_os_str().as_encoded_bytes())
+            .to_hex()
+            .to_string())
+    }
+
+    /// Whether a custody slot was ever created for this service path. Only
+    /// a truly absent entry counts as unused. An unsafe or unreadable one is
+    /// an error, and nothing is created.
+    #[cfg(feature = "onion-agent-tools")]
+    pub(crate) fn exists(home: &Path, live: &Path) -> Result<bool, String> {
+        let slot = Self::slot_name(live)?;
+        let mut current = directory(home)?;
+        for name in [CUSTODY, slot.as_str()] {
+            let name = Path::new(name);
+            if harw_fsutil::entry_type_at(current.as_fd(), name)
+                .map_err(|_| STORAGE)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            current = child(&current, name, false)?;
+        }
+        Ok(true)
     }
 
     fn open_slot(

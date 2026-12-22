@@ -33,7 +33,9 @@
 //! [`report_findings`] bestimmt deshalb je Befund seine Herkunft
 //! ([`FindingOrigin`]: `uid`, `cgroup_kid`, grobes Subjekt des auslösenden
 //! Ereignisses) und daraus den `dedup_key`
-//! ([`crate::throttle::DedupKey`]). Mit einem
+//! ([`crate::throttle::DedupKey`]); eine `cgroup_kid` zählt darin nur für
+//! den laufenden Boot ([`RuleInputs::boot`], im Betrieb über
+//! `RuleCycle::with_boot`). Mit einem
 //! [`crate::throttle::FindingThrottle`] (im Betrieb immer,
 //! [`RuleCycle::with_throttle`]) wird eine Wiederholung innerhalb der
 //! Abklingzeit nur gezählt (`occurrences`, Metrik
@@ -394,10 +396,11 @@ impl FindingOrigin {
     }
 
     /// Der `dedup_key` eines Befundes der Regel `rule_id` mit dieser
-    /// Herkunft.
+    /// Herkunft; `boot` ist der Boot, in dem `cgroup_kid` gilt
+    /// ([`DedupKey::derive`]).
     #[must_use]
-    pub fn dedup_key(&self, rule_id: &str) -> DedupKey {
-        DedupKey::derive(rule_id, self.uid, self.cgroup_kid, &self.subject)
+    pub fn dedup_key(&self, rule_id: &str, boot: Option<&str>) -> DedupKey {
+        DedupKey::derive(rule_id, self.uid, self.cgroup_kid, boot, &self.subject)
     }
 }
 
@@ -428,7 +431,7 @@ pub struct ReportOutputs<'a> {
     pub context: &'a [&'a SecurityEvent],
 }
 
-/// Was die Regeln eines Zyklus außer den Beobachtungen brauchen (PL-100
+/// Was die Auswertung eines Zyklus außer den Beobachtungen braucht (PL-100
 /// WP0.3/WP1.6).
 ///
 /// # Description
@@ -436,7 +439,8 @@ pub struct ReportOutputs<'a> {
 /// (`listener-new`) und die Regelkonfiguration des Hosts
 /// (`crate::rule_config`). [`report_findings`] gibt dieselben Werte an den
 /// vollen Regellauf **und** an die Einzel- und Cgroup-Läufe der
-/// Attribution, damit deren Signaturen übereinstimmen.
+/// Attribution, damit deren Signaturen übereinstimmen. Der Boot geht nicht
+/// an die Regeln, nur in den `dedup_key`.
 ///
 /// # Concurrency
 /// Geliehene Werte des Sammelthreads, `Copy`.
@@ -458,11 +462,14 @@ pub struct RuleInputs<'a> {
     pub listener_history: Option<&'a ListenerHistory>,
     /// Die Regelkonfiguration; `None` heißt Vorgaben.
     pub rule_config: Option<&'a RuleConfig>,
+    /// Der Boot, in dem die `cgroup_kid` dieses Zyklus gelten; `None`, wenn
+    /// unbekannt.
+    pub boot: Option<&'a str>,
 }
 
 impl<'a> RuleInputs<'a> {
-    /// Nur ein Netzbereich, ohne Listener-Historie und mit
-    /// Vorgabe-Konfiguration.
+    /// Nur ein Netzbereich, ohne Listener-Historie, mit
+    /// Vorgabe-Konfiguration und ohne bekannten Boot.
     ///
     /// # Arguments
     /// - `network_scope` (`&NetworkScope`): der erlaubte Netzbereich.
@@ -472,6 +479,7 @@ impl<'a> RuleInputs<'a> {
             network_scope,
             listener_history: None,
             rule_config: None,
+            boot: None,
         }
     }
 
@@ -581,6 +589,8 @@ pub struct RuleCycle {
     baseline: Option<harw_types::dod_health::ListenerBaseline>,
     /// Regelkonfiguration des Hosts (WP1.6); `None` heißt Vorgaben.
     rule_config: Option<RuleConfig>,
+    /// Der laufende Boot für den `dedup_key`; `None`, solange unbekannt.
+    boot: Option<String>,
 }
 
 impl RuleCycle {
@@ -604,6 +614,7 @@ impl RuleCycle {
             observer: None,
             baseline: None,
             rule_config: None,
+            boot: None,
         }
     }
 
@@ -659,6 +670,19 @@ impl RuleCycle {
     #[must_use]
     pub fn with_rule_config(mut self, rule_config: RuleConfig) -> Self {
         self.rule_config = Some(rule_config);
+        self
+    }
+
+    /// Bindet ab jetzt jede `cgroup_kid` im `dedup_key` an `boot`, damit eine
+    /// nach einem Neustart des Hosts neu vergebene Cgroup-ID keinen
+    /// gespeicherten Schlüssel trifft.
+    ///
+    /// # Arguments
+    /// - `boot` (`String`): im Betrieb die Boot-ID des Kernels, sonst eine
+    ///   frische Kennung dieses Prozesses (`crate::run`).
+    #[must_use]
+    pub(crate) fn with_boot(mut self, boot: String) -> Self {
+        self.boot = Some(boot);
         self
     }
 
@@ -813,6 +837,7 @@ impl RuleCycle {
                 let inputs = RuleInputs {
                     listener_history: self.listener.as_ref().map(ListenerState::history),
                     rule_config: self.rule_config.as_ref(),
+                    boot: self.boot.as_deref(),
                     ..RuleInputs::scope_only(&self.network_scope)
                 };
                 let reported = report_findings_with_coverage(
@@ -907,7 +932,7 @@ impl RuleCycle {
 /// - `inputs` ([`RuleInputs`]): erlaubter Netzbereich
 ///   ([`network_scope_from_profile`]), Listener-Historie vor diesem Zyklus
 ///   und Regelkonfiguration; dieselben Werte gehen an die Läufe der
-///   Attribution.
+///   Attribution. Dazu der Boot für den `dedup_key`.
 /// - `cgroup_kids` (`&CgroupKids`): Kernel-IDs der in diesem Zyklus
 ///   aufgelösten Cgroup-Pfade, für `cgroup_kid` der Herkunft.
 /// - `throttle` (`Option<&mut FindingThrottle>`): die Entprellung; `None`
@@ -1021,7 +1046,7 @@ fn report_findings_with_coverage(
                 ),
             ],
         );
-        let dedup_key = origin.dedup_key(finding.rule_id());
+        let dedup_key = origin.dedup_key(finding.rule_id(), inputs.boot);
         let decision = match throttle.as_deref_mut() {
             Some(throttle) => throttle.observe(
                 dedup_key,
@@ -2002,6 +2027,74 @@ mod tests {
         );
         assert_eq!(late, 1, "the cooldown elapsed");
         assert_eq!(exporter.written(), 2);
+        Ok(())
+    }
+
+    /// Ein Sentinel-Start über dem gespeicherten Zustand `state` im Boot
+    /// `boot`: ein Zyklus zur Zeit `second` mit einem Befund aus der rohen
+    /// Cgroup 42 (Port 443) und einem ohne Cgroup (Port 8443).
+    fn start_in_boot(
+        state: &std::path::Path,
+        export: &std::path::Path,
+        boot: &str,
+        second: i64,
+    ) -> TestResult<usize> {
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(export.to_path_buf(), host);
+        let mut rules = RuleCycle::new(NetworkScope::empty())
+            .with_throttle(FindingThrottle::open(
+                ThrottleConfig::with_cooldown_secs(600),
+                Some(state.to_path_buf()),
+            ))
+            .with_boot(boot.to_owned());
+        let mut in_cgroup = egress_from(Some(1000), "198.51.100.5", 443);
+        if let Some(actor) = in_cgroup.actor.as_mut() {
+            actor.cgroup = harw_dod_signals::Actor::raw_cgroup(42);
+        }
+        let without_cgroup = egress_from(Some(1000), "198.51.100.5", 8443);
+        let mut buffer = EvidenceBuffer::new(16, 16);
+        for mut event in [in_cgroup, without_cgroup] {
+            event.observed_at = at(second)?;
+            buffer.push_event(event);
+        }
+        Ok(rules.evaluate(
+            &buffer,
+            &harw_observe::NullSink,
+            at(second)?,
+            &CgroupKids::default(),
+            Some(&mut exporter),
+        ))
+    }
+
+    /// Eine nach einem Neustart des Hosts neu vergebene Cgroup-ID trifft
+    /// keinen gespeicherten Schlüssel; Befunde ohne Cgroup bleiben entprellt.
+    #[test]
+    fn test_a_reused_cgroup_id_is_reported_again_after_a_reboot() -> TestResult {
+        const BOOT_A: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        const BOOT_B: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let state = dir.path().join(crate::throttle::DEFAULT_STATE_FILE_NAME);
+        let export = |name: &str| dir.path().join(name);
+
+        // Gemeldet, also schreibt `persist_if_due` den Zustand sofort.
+        let first = start_in_boot(&state, &export("first.jsonl"), BOOT_A, 0)?;
+        assert_eq!(first, 2, "both findings are new");
+        assert!(state.exists(), "the state was persisted");
+
+        // Der erste Schreibversuch eines neuen Throttles ist immer fällig.
+        let same_boot = start_in_boot(&state, &export("same.jsonl"), BOOT_A, 100)?;
+        assert_eq!(same_boot, 0, "a process restart keeps both suppressed");
+
+        let after_reboot = export("reboot.jsonl");
+        let reported = start_in_boot(&state, &after_reboot, BOOT_B, 200)?;
+        assert_eq!(reported, 1, "only the finding with a cgroup id");
+        let line = only_line(&after_reboot)?;
+        assert_eq!(line["cgroup_kid"], 42);
+        assert_eq!(line["occurrences"], 1, "no inherited count");
+        assert_eq!(
+            line["first_seen"], line["observed_at"],
+            "no inherited first_seen"
+        );
         Ok(())
     }
 

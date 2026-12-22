@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::watch;
 
-use crate::{ExecutionScope, launcher, local, state};
+use crate::{ExecutionScope, LauncherInspection, launcher, local, state};
 
 const LIMITS: TerminalLimits = TerminalLimits {
     max_block_bytes: MAX_TERMINAL_BLOCK_BYTES as u32,
@@ -287,6 +287,22 @@ impl TerminalGrantTable {
     pub(crate) fn revision(&self, identity: &TerminalIdentity, profile: &str) -> Option<u64> {
         let mut policy = self.policy.lock().ok()?;
         self.revision_of(&mut policy, identity, profile)
+    }
+
+    /// Whether any identity holds an unexpired grant in the loaded publication.
+    /// Diagnosis only: it neither refreshes the file nor names the identity.
+    pub(crate) fn has_current_grant(&self, node: &NodeId, profile: &str) -> bool {
+        let Ok(publication) = self.policy.lock() else {
+            return false;
+        };
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        publication.policy.grants.iter().any(|grant| {
+            grant.identity.node == *node
+                && grant.profile == profile
+                && now.as_secs() < grant.expires_unix_secs
+        })
     }
 
     pub(crate) fn commit_at_revision<T>(
@@ -700,6 +716,36 @@ impl TerminalService {
         )
     }
 
+    /// Look at the launchers and grants behind a gateway startup file.
+    ///
+    /// This never opens or locks the state directory, so it works next to a
+    /// running gateway. It starts no broker and creates no session or grant.
+    /// Callers must not derive authority from the result. The probes use a
+    /// normal launcher worker slot and block up to the launcher socket
+    /// timeouts per profile, so call this from a blocking context.
+    pub fn inspect(path: &Path) -> io::Result<LauncherInspection> {
+        let config: FileConfig = load_trusted(path)?;
+        let scope = config.execution_scope;
+        let local_uid = check_catalog(&config.profiles, scope)?;
+        let profiles = indexed_profiles(config.profiles, local_uid, scope)?;
+        let grants = TerminalGrantTable::from_terminal_file(config.grant_file, scope).ok();
+        Ok(LauncherInspection {
+            profiles: profiles.len(),
+            ready_profiles: profiles
+                .values()
+                .filter(|profile| {
+                    local::probe(&profile.socket, profile.launcher_uid, scope).is_ok()
+                })
+                .count(),
+            granted_profiles: grants.map(|grants| {
+                profiles
+                    .keys()
+                    .filter(|id| grants.has_current_grant(&config.node, id))
+                    .count()
+            }),
+        })
+    }
+
     pub fn start(config: TerminalServiceConfig) -> io::Result<Arc<Self>> {
         Self::start_scoped(config, ExecutionScope::Isolated)
     }
@@ -708,18 +754,8 @@ impl TerminalService {
         config: TerminalServiceConfig,
         execution_scope: ExecutionScope,
     ) -> io::Result<Arc<Self>> {
-        let local_uid = rustix::process::geteuid().as_raw();
-        let owner_host = execution_scope == ExecutionScope::OwnerHost;
-        if owner_host != (local_uid == 0)
-            || owner_host && rustix::process::getuid().as_raw() != 0
-            || config.profiles.is_empty()
-            || config.profiles.len() > MAX_PROFILES
-        {
-            return Err(io::Error::other(
-                "terminal broker account and profile catalog do not match execution scope",
-            ));
-        }
-        if owner_host {
+        let local_uid = check_catalog(&config.profiles, execution_scope)?;
+        if execution_scope == ExecutionScope::OwnerHost {
             if config.state_dir == Path::new(harw_job_exec::OWNER_HOST_CWD) {
                 return Err(io::Error::other(
                     "owner terminal requires a separate journal directory",
@@ -727,29 +763,7 @@ impl TerminalService {
             }
             state::root_private_dir(&config.state_dir)?;
         }
-        let mut profiles = BTreeMap::new();
-        let mut launchers = BTreeSet::new();
-        for profile in config.profiles {
-            let label_matches_scope = if owner_host {
-                profile.id == OWNER_HOST_PROFILE && profile.account == "root"
-            } else {
-                !is_owner_host_profile(&profile.id) && profile.account != "root"
-            };
-            if !state::valid_profile(&profile.id)
-                || !state::valid_profile(&profile.account)
-                || !execution_scope.permits_uid_pair(local_uid, profile.launcher_uid)
-                || !label_matches_scope
-                || !profile.socket.is_absolute()
-                || profiles.contains_key(&profile.id)
-                || !launchers.insert(profile.launcher_uid)
-            {
-                return Err(io::Error::other("invalid or overlapping terminal profile"));
-            }
-            if owner_host {
-                local::check_owner_socket_path(&profile.socket)?;
-            }
-            profiles.insert(profile.id.clone(), profile);
-        }
+        let profiles = indexed_profiles(config.profiles, local_uid, execution_scope)?;
         let state = state::State::open(config.state_dir, config.state_dir_identity)?;
         let boot = state::boot_id()?;
         let mut sessions = BTreeMap::new();
@@ -956,6 +970,54 @@ impl TerminalService {
             );
         }
     }
+}
+
+/// Match this process account and the catalog size to the scope. Returns the gateway UID.
+fn check_catalog(profiles: &[TerminalProfile], scope: ExecutionScope) -> io::Result<u32> {
+    let local_uid = rustix::process::geteuid().as_raw();
+    let owner_host = scope == ExecutionScope::OwnerHost;
+    if owner_host != (local_uid == 0)
+        || owner_host && rustix::process::getuid().as_raw() != 0
+        || profiles.is_empty()
+        || profiles.len() > MAX_PROFILES
+    {
+        return Err(io::Error::other(
+            "terminal broker account and profile catalog do not match execution scope",
+        ));
+    }
+    Ok(local_uid)
+}
+
+fn indexed_profiles(
+    configured: Vec<TerminalProfile>,
+    local_uid: u32,
+    execution_scope: ExecutionScope,
+) -> io::Result<BTreeMap<String, TerminalProfile>> {
+    let owner_host = execution_scope == ExecutionScope::OwnerHost;
+    let mut profiles = BTreeMap::new();
+    let mut launchers = BTreeSet::new();
+    for profile in configured {
+        let label_matches_scope = if owner_host {
+            profile.id == OWNER_HOST_PROFILE && profile.account == "root"
+        } else {
+            !is_owner_host_profile(&profile.id) && profile.account != "root"
+        };
+        if !state::valid_profile(&profile.id)
+            || !state::valid_profile(&profile.account)
+            || !execution_scope.permits_uid_pair(local_uid, profile.launcher_uid)
+            || !label_matches_scope
+            || !profile.socket.is_absolute()
+            || profiles.contains_key(&profile.id)
+            || !launchers.insert(profile.launcher_uid)
+        {
+            return Err(io::Error::other("invalid or overlapping terminal profile"));
+        }
+        if owner_host {
+            local::check_owner_socket_path(&profile.socket)?;
+        }
+        profiles.insert(profile.id.clone(), profile);
+    }
+    Ok(profiles)
 }
 
 fn read_cpu_usage(file: &mut std::fs::File) -> Option<u64> {

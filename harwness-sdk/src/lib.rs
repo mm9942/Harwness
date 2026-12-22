@@ -253,8 +253,9 @@ pub use remote_workspace::{
 };
 #[cfg(feature = "onion")]
 pub use rollover::{
-    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint,
-    PinMount, RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, MAX_RECOVERY_BUNDLE_BYTES,
+    ManagedRolloverTarget, PinCheckpoint, PinMount, RolloverError, RolloverPhase, RolloverPlane,
+    RolloverScope, RolloverStatus,
 };
 #[cfg(feature = "onion")]
 pub use rollover_error::RolloverFailure;

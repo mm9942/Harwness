@@ -96,6 +96,7 @@ private class DodAlertObservation(
     private val questions = DodQuestionTracker()
     private var journal = DodJournalTracker(saved?.journal)
     private var ownerCurrent: Boolean? = null
+    private var previousDrops: ULong? = null
     private var defense = DodDefenseTracker(saved?.defense)
     private var activeQuestion: DodAlertDestination? = null
     private var questionDeadline = 0L
@@ -108,7 +109,7 @@ private class DodAlertObservation(
             withContext(Dispatchers.IO) { runCatching { store.readDodPolicy(key) }.getOrNull() }
         }
         if (!current() || revision != dodAlertPolicyRevision.value) return
-        notifications.bind(scope, policy, revision)
+        notifications.bind(scope, checkpointScope, policy, revision)
         if (policy?.allows(DodNotificationKind.Question) != true) {
             questions.invalidateDelivery()
             activeQuestion = null
@@ -169,19 +170,21 @@ private class DodAlertObservation(
                 val update = if (result.value.feedSupported) findings.update(dodAlertFrame(result.value.snapshot, transit))
                 else {
                     findings = DodAlertTracker()
+                    previousDrops = null
                     notifications.cancel(scope, DodNotificationKind.High)
                     notifications.cancel(scope, DodNotificationKind.Coverage)
                     DodAlertUpdate(emptySet())
                 }
                 val snapshot = result.value.snapshot
-                postFindings(update, snapshot, replay?.after)
+                if (result.value.feedSupported) postFindings(update, snapshot, replay?.after)
                 val audit = dodDefenseAuditView(
                     snapshot.defenseAuditState, snapshot.defenseAudit, snapshot.asOfUnix,
                     android.os.SystemClock.elapsedRealtime() - requestedAt,
                 )
                 val changed = defense.update(audit.history.takeIf { snapshot.source == "system" })
                 if (changed != null) {
-                    notifications.post(scope, DodNotificationKind.Enforcement, DodAlertDestination.Enforcement(changed))
+                    notifications.post(scope, DodNotificationKind.Enforcement, DodAlertDestination.Enforcement(changed),
+                        key = dodDeliveryKey("enforcement", changed.recordDigest, changed.action.name))
                 } else if (defense.active == null) notifications.cancel(scope, DodNotificationKind.Enforcement)
                 val inbox = snapshot.inbox
                 val remaining = if (inbox != null && snapshot.currentHealth(transit)) {
@@ -204,6 +207,7 @@ private class DodAlertObservation(
                 clearPendingQuestions()
                 questions.invalidateDelivery()
                 findings = DodAlertTracker()
+                previousDrops = null
                 journal = DodJournalTracker()
                 defense = DodDefenseTracker()
                 activeQuestion = null
@@ -235,16 +239,27 @@ private class DodAlertObservation(
         snapshot: MobileDodSnapshot? = null,
         after: MobileDodCursor? = null,
     ) {
+        val oldDrops = previousDrops
+        if (snapshot != null) previousDrops = snapshot.probes?.dropped
         for (notice in update.notices) {
             if (!current()) break
             when (notice) {
                 DodNotice.High -> {
-                    val finding = snapshot?.feed?.rows?.lastOrNull { it.isPriority() } ?: continue
-                    val cursor = MobileDodCursor(finding.instance ?: continue, finding.sequence ?: continue)
-                    notifications.post(scope, DodNotificationKind.High,
-                        DodAlertDestination.Finding(cursor, finding.recordDigest, after))
+                    val page = snapshot?.feed ?: continue
+                    for (batch in dodPriorityBatches(page.rows, snapshot.inbox)) {
+                        if (!current()) break
+                        val finding = batch.finding
+                        val cursor = MobileDodCursor(finding.instance ?: continue, finding.sequence ?: continue)
+                        notifications.post(scope, DodNotificationKind.High,
+                            DodAlertDestination.Finding(cursor, finding.recordDigest, after),
+                            key = batch.key, additional = batch.additional)
+                    }
                 }
-                DodNotice.Coverage -> notifications.post(scope, DodNotificationKind.Coverage, DodAlertDestination.Coverage)
+                DodNotice.Coverage -> {
+                    val target = dodCoverageDestination(snapshot, after, oldDrops)
+                    notifications.post(scope, DodNotificationKind.Coverage, target,
+                        key = dodDeliveryKey("coverage", target.sensorId))
+                }
             }
         }
     }
@@ -271,8 +286,12 @@ private class DodAlertObservation(
         }
         ownerCurrent = inbox?.sourceCurrent
         if (current() && (update.notices.isNotEmpty() || sourceLost)) {
-            notifications.post(scope, DodNotificationKind.Dispatch, DodAlertDestination.Dispatch(inbox?.ownerEpoch),
-                dispatchMessage(update.notices, sourceLost))
+            val target = dodDispatchDestination(inbox, update.notices, sourceLost)
+            val incident = target.row?.incidentId
+            val key = if (incident != null) dodDeliveryKey("incident", target.epoch, incident.toString())
+                else dodDeliveryKey("dispatch", target.epoch, target.row?.findingId, sourceLost.toString())
+            notifications.post(scope, DodNotificationKind.Dispatch, target, key,
+                message = dispatchMessage(update.notices, sourceLost))
         } else if (sourceRecovered) {
             notifications.cancel(scope, DodNotificationKind.Dispatch)
         }
@@ -306,8 +325,10 @@ private class DodAlertObservation(
             val timeout = if (destination is DodPendingPage) {
                 remaining
             } else minOf(seconds, Long.MAX_VALUE / 1_000L) * 1_000L - transit
+            val key = if (destination is DodPendingPage) dodDeliveryKey("pending", page.epoch)
+                else dodDeliveryKey("question", page.epoch, next.ticket.recordDigest)
             if (timeout > 0L && current() && notifications.post(scope, DodNotificationKind.Question,
-                    destination, timeout = timeout)) {
+                    destination, key, timeout = timeout)) {
                 activeQuestion = destination
             } else {
                 notifications.cancel(scope, DodNotificationKind.Question)
@@ -412,13 +433,20 @@ internal fun installDodChannel(context: Context, manager: NotificationManager, k
     manager.createNotificationChannel(NotificationChannel(kind.channel, context.getString(kind.channelName), kind.importance))
 }
 
+private fun cancelDodSlots(manager: NotificationManager, scope: DodAlertScope, kind: DodNotificationKind) {
+    for (slot in kind.deliveryIds()) {
+        dodAlertLinks.withdraw(scope to slot)
+        manager.cancel(scope.tag(), slot)
+    }
+}
+
 internal fun cancelDodAlert(manager: NotificationManager, scope: DodAlertScope, kind: DodNotificationKind) {
-    dodAlertLinks.withdraw(scope to kind.id)
-    manager.cancel(scope.tag(), kind.id)
+    cancelDodSlots(manager, scope, kind)
     manager.cancel(scope.testTag(), kind.id)
 }
 
 private class DodNotificationRenderer(private val service: Service, private val manager: NotificationManager) {
+    private var delivery: DodAlertDelivery? = null
     private var binding: DodAlertScope? = null
     private var policy: DodAlertPolicy? = null
     private var policyRevision = -1L
@@ -432,59 +460,79 @@ private class DodNotificationRenderer(private val service: Service, private val 
         }
     }
 
-    fun bind(scope: DodAlertScope, next: DodAlertPolicy?, revision: Long) {
+    /** Runs again for every policy revision and unreadable policy. The history and
+     * burst state of an unchanged scope must survive that. */
+    fun bind(scope: DodAlertScope, checkpoint: DodCheckpointScope?, next: DodAlertPolicy?, revision: Long) {
+        if (delivery == null || binding != scope) delivery = startDodAlertDelivery(scope, checkpoint)
         policy = next
         binding = scope
         policyRevision = revision
         for (kind in DodNotificationKind.entries) if (next?.allows(kind) != true) cancel(scope, kind)
     }
 
-    fun cancel(scope: DodAlertScope, kind: DodNotificationKind) {
-        dodAlertLinks.withdraw(scope to kind.id)
-        manager.cancel(scope.tag(), kind.id)
-    }
+    fun cancel(scope: DodAlertScope, kind: DodNotificationKind) = cancelDodSlots(manager, scope, kind)
 
     fun cancelAll(scope: DodAlertScope) {
         for (kind in DodNotificationKind.entries) cancelDodAlert(manager, scope, kind)
+        delivery?.retire()
+        delivery = null
         binding = null
         policy = null
+        policyRevision = -1L
     }
 
     fun post(
         scope: DodAlertScope,
         kind: DodNotificationKind,
         destination: DodAlertDestination,
+        key: String,
         message: Int = kind.message,
         timeout: Long = 0L,
+        additional: Int = 0,
     ): Boolean {
-        if (scope != binding || policyRevision != dodAlertPolicyRevision.value ||
-            policy?.allows(kind) != true || !manager.areNotificationsEnabled() || manager.blocks(kind)
-        ) return false
-        return runCatching {
-            val context = service.harwDisplayContext()
-            installDodChannel(context, manager, kind)
-            val notification = NotificationCompat.Builder(service, kind.channel)
-                .setSmallIcon(R.drawable.ic_harw_notification)
-                .setContentTitle(context.getString(kind.title))
-                .setContentText(context.getString(message))
-                .setContentIntent(openIntent(scope, kind, destination))
-                .setAutoCancel(true)
-                .setTimeoutAfter(timeout)
-                .setOnlyAlertOnce(kind == DodNotificationKind.High || kind == DodNotificationKind.Coverage)
-                .setCategory(NotificationCompat.CATEGORY_STATUS)
-                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-                .build()
-            manager.notify(scope.tag(), kind.id, notification)
-        }.onFailure { dodAlertLinks.withdraw(scope to kind.id) }.isSuccess
+        // A category disabled in the app or a stale binding is no refusal by Android.
+        val session = delivery ?: return false
+        if (scope != binding || policyRevision != dodAlertPolicyRevision.value || policy?.allows(kind) != true) return false
+        val route = DodRoute(scope, kind == DodNotificationKind.Question, destination = destination)
+        return session.submit(
+            kind, route.visit, key, android.os.SystemClock.elapsedRealtime(),
+            System.currentTimeMillis() / 1000L, additional,
+        ) { slot, silent ->
+            // Check before issuing a link: an older visible notification keeps its own.
+            if (!manager.areNotificationsEnabled() || manager.blocks(kind)) {
+                false
+            } else {
+                val context = service.harwDisplayContext()
+                installDodChannel(context, manager, kind)
+                try {
+                    val notification = NotificationCompat.Builder(service, kind.channel)
+                        .setSmallIcon(R.drawable.ic_harw_notification)
+                        .setContentTitle(context.getString(kind.title))
+                        .setContentText(context.getString(message))
+                        .setContentIntent(openIntent(scope, slot, route))
+                        .setAutoCancel(true)
+                        .setTimeoutAfter(timeout)
+                        // Alerting once per slot would also mute a distinct warning that reuses it.
+                        .setSilent(silent)
+                        .setCategory(NotificationCompat.CATEGORY_STATUS)
+                        .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                        .build()
+                    manager.notify(scope.tag(), slot, notification)
+                    true
+                } catch (failure: Exception) {
+                    dodAlertLinks.withdraw(scope to slot)
+                    throw failure
+                }
+            }
+        }
     }
 
-    private fun openIntent(scope: DodAlertScope, kind: DodNotificationKind, destination: DodAlertDestination): PendingIntent {
-        val route = DodRoute(scope, kind == DodNotificationKind.Question, destination = destination)
-        val uri = Uri.parse(dodAlertLinks.issue(scope to kind.id, route))
+    private fun openIntent(scope: DodAlertScope, slot: Int, route: DodRoute): PendingIntent {
+        val uri = Uri.parse(dodAlertLinks.issue(scope to slot, route))
         val intent = Intent(service, MainActivity::class.java)
             .setAction(OpenDodAction)
             .setData(uri)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        return PendingIntent.getActivity(service, kind.id, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
+        return PendingIntent.getActivity(service, slot, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
     }
 }

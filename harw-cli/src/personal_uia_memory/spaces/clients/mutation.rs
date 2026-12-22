@@ -180,7 +180,7 @@ impl Enrollment {
             ));
         }
         let cleaning = matches!(change.operation, Action::Forget { .. } | Action::Revoke(_));
-        if !state.has_room(1, cleaning) || Timestamp::now() >= *deadline {
+        if !state.make_room(1, cleaning) || Timestamp::now() >= *deadline {
             return Err(unavailable());
         }
         let next = state
