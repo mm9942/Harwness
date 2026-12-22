@@ -61,6 +61,7 @@ pub(crate) mod media_preview;
 pub(crate) mod operator_command;
 mod owner_status;
 pub(crate) mod personal_uia;
+pub(crate) mod project_memory;
 pub(crate) mod prompt_images;
 #[cfg(feature = "onion")]
 pub(crate) mod remote_terminal;
@@ -3891,6 +3892,7 @@ fn requested_features() -> Vec<String> {
         features::COMPACT_REASONING,
         features::JOB_FRAMES,
         features::PROJECTS,
+        features::PROJECT_MEMORY_V1,
         features::AUTO_TITLE_CAS_V1,
         features::AUTO_TITLE_SEED_V1,
         features::SESSION_DREAM_ROWS_V1,
@@ -3986,6 +3988,7 @@ fn legacy_project_page(sessions: &[MobileSession]) -> MobileProjectPage {
                 )
                 .unwrap_or(u32::MAX),
                 last_activity,
+                memory: None,
             }]
         })
         .unwrap_or_default();

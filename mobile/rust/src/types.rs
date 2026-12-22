@@ -618,6 +618,9 @@ pub struct MobileProject {
     pub active_count: u32,
     /// RFC 3339, like `MobileSession.updated_at`.
     pub last_activity: String,
+    /// `None` = the host makes no statement.
+    #[uniffi(default = None)]
+    pub memory: Option<crate::core::project_memory::MobileProjectMemoryBadge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -757,6 +760,7 @@ impl From<ProjectSummary> for MobileProject {
             session_count: project.session_count,
             active_count: project.active_count,
             last_activity: project.last_activity.to_string(),
+            memory: project.memory.map(Into::into),
         }
     }
 }

@@ -87,6 +87,7 @@ private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileC
 
 internal open class MainActivity : HarwLocaleActivity() {
     private val window by viewModels<HarwWindowModel>()
+    private val projectMemory by viewModels<ProjectMemoryModel>()
     private val terminalPresentation = Any()
     private val terminalService get() = (application as HarwApplication).terminalService
     private var terminalVolumeHandler: ((Int) -> Boolean)? = null
@@ -2267,7 +2268,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     onOpen = window::select,
                                     projectLinks = HomeProjectLinks(
                                         open = window::selectProject,
-                                        create = { if (currentProject()) newProjectOpen = true },
+                                        create = {
+                                            if (currentProject()) {
+                                                projectMemory.startCreate(connection, projectVisit) { if (currentProject()) newProjectOpen = true }
+                                            }
+                                        },
                                         newSession = create@{ key ->
                                             if (!currentProject()) return@create
                                             connection.createInProject(key) { id ->
@@ -2295,6 +2300,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                                             dismissSuggestion(this@MainActivity, projectOwner, selected.name)
                                             suggestion = null
                                         },
+                                        memory = if (projectMemory.supported(projectVisit)) ({ key ->
+                                            if (currentProject()) projectMemory.openProject(connection, projectVisit, key)
+                                        }) else null,
                                     ),
                                     modifier = Modifier.weight(1f),
                                 )
@@ -2351,6 +2359,13 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
             }
         }
+        ProjectMemoryHost(
+            model = projectMemory,
+            connection = connection,
+            visit = projectVisit,
+            onOpenChat = { key, id -> currentProject().also { if (it) window.openLink(DeepLink(key, id)) } },
+            onOpenProject = { key -> if (currentProject()) window.selectProject(key) },
+        )
         if (newProjectOpen) {
             NewProjectDialog(
                 busy = state.creating,

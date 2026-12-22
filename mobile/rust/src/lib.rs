@@ -238,6 +238,13 @@ pub use core::personal_uia::{
     MobileWorkControlRequest, MobileWorkControlResult, MobileWorkControlReview,
     MobileWorkControlRights,
 };
+pub use core::project_memory::{
+    MobileNewProject, MobileProjectConfirmation, MobileProjectCreateOutcome,
+    MobileProjectCreateRefusal, MobileProjectFolderDecision, MobileProjectMemory,
+    MobileProjectMemoryBadge, MobileProjectMemoryEdit, MobileProjectMemoryOutcome,
+    MobileProjectMemorySettings, MobileProjectMemorySource, MobileProjectMemoryState,
+    MobileProjectSourceSelection,
+};
 pub use core::prompt_images::PromptImageProgress;
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{

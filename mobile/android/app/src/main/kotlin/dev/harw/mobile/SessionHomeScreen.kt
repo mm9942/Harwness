@@ -67,6 +67,7 @@ internal data class HomeProjectLinks(
     val suggestion: ProjectSuggestion?,
     val acceptSuggestion: (ProjectSuggestion) -> Unit,
     val dismissSuggestion: (ProjectSuggestion) -> Unit,
+    val memory: ((String) -> Unit)? = null,
 )
 
 @Composable
@@ -351,6 +352,8 @@ internal fun SessionHomeScreen(
                         canCreate = state.online && state.canCreate && !state.creating,
                         onSelect = { projectLinks.open(project.projectKey) },
                         onNewSession = { projectLinks.newSession(project.projectKey) },
+                        onMemory = projectLinks.memory?.takeIf { project.projectKey != NoProjectKey }
+                            ?.let { open -> { open(project.projectKey) } },
                     )
                 }
                 if (orderedProjects.isEmpty() && state.projectsLoaded) item(key = "empty-projects") {

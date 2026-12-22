@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -383,6 +384,7 @@ internal fun ProjectRow(
     canCreate: Boolean,
     onSelect: () -> Unit,
     onNewSession: () -> Unit,
+    onMemory: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -410,6 +412,12 @@ internal fun ProjectRow(
                     localizedLastActivity(project.lastActivity, nowMillis),
                 )
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                projectMemoryBadgeText(project.memory)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onMemory != null) {
+                IconButton(onClick = onMemory) { Icon(Icons.Outlined.Settings, stringResource(R.string.project_memory_open, label), Modifier.size(18.dp)) }
             }
             if (onRename != null) {
                 IconButton(onClick = onRename) { Icon(Icons.Outlined.Edit, stringResource(R.string.directory_rename_project), Modifier.size(18.dp)) }
