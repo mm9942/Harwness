@@ -1,4 +1,4 @@
-# PR 181 — Simple settings and provider management in CLI and TUI
+# PR 181 — Simple settings, provider management and agent design
 
 > **Status: PLANNED. Do not start.** Work begins only after PR #180 is merged
 > into `dev`. Until then this branch holds this plan and nothing else.
@@ -14,6 +14,10 @@ Source for the current state: `dev` at `42b85317` (read, not run).
 The owner asked for this on 22 December 2026: settings must be easy to find and
 easy to change. Today the menu prints long lists and expects typed names, and
 adding a provider means knowing API dialects, URLs and secret references.
+
+On the same day the owner added a second part: a menu of its own for agents.
+Creating an orchestrator or a worker must be possible from everywhere: CLI,
+TUI and app, in the app both for the phone itself and for the cloud.
 
 ## Current state
 
@@ -46,6 +50,7 @@ Settings
 ├─ Providers      pick a provider → pick an action
 ├─ Models         default model, model per role
 ├─ Permissions    default mode, rules
+├─ Agents         orchestrators, workers, assistants: view, create, edit
 ├─ Devices        access and approvals from PR #180
 ├─ Interface      language, theme, display
 └─ Search         find any setting by name
@@ -99,12 +104,46 @@ cancelling at any point leaves the configuration unchanged.
   Without a terminal the menu does not open, and the command says which flags
   to use.
 
+### S6 — Agents
+
+**Status: idea agreed, design open.** The owner wants to think this through
+again after PR #180. The points below are fixed as wishes, not as a design.
+
+- An "Agents" area in the settings of the CLI, the TUI and the app. In the app
+  it exists for agents on the phone (local) and for agents on the server
+  (cloud), and it always says which of the two it changes.
+- It lists every agent by role (assistant, orchestrator, worker) with its
+  purpose, model, origin and state, and says why a definition was skipped.
+- New orchestrators and workers can be created there, and own ones can be
+  edited, copied, switched off and removed. Built-in agents can be copied, not
+  overwritten.
+- Tools are shown as two separate lists, because they are two separate rights:
+  **may use itself** and **may pass on to its children**. An orchestrator may
+  pass on a tool that it cannot run itself. A child never gets more than its
+  parent may use or pass on.
+- **Steward chat:** a chat with the agent-steward can be started from the menu,
+  from the TUI and from the app. The owner describes the agent they want, the
+  steward asks back and shows the definition as it develops. Nothing is saved
+  before the owner has seen the result with all its rights and confirmed it.
+- Menu and steward use the same definition files, the same checks and the same
+  confirmation as PR #180. There is no second format and no way around the
+  rights check.
+
+To decide before the work starts:
+
+- How much the form shows at once, and what belongs under "details".
+- Whether an agent made on the phone can be copied to the server and back, and
+  what happens to tools that only exist on one side.
+- Whether the steward may start a trial run of a new agent before it is saved.
+- Which devices may create or change server agents. Suggested: owner devices.
+
 ## Not included
 
 - Anything from PR #180, in particular approving, renewing and adding devices.
 - New provider protocols.
-- The Android settings, which PR #180 changes.
-- Changes to rights, sandboxing or the secret store.
+- The Android settings that PR #180 changes. Only the area "Agents" is new there.
+- Changes to the rights model, sandboxing or the secret store. S6 edits rights
+  inside the existing model only.
 
 ## Packages
 
@@ -115,6 +154,10 @@ cancelling at any point leaves the configuration unchanged.
 | C | S3: guided adding of a provider | A |
 | D | S4: models, permissions, link to devices | A |
 | E | S5: commands, TUI entry points, guides, all ten TUI catalogs | B, C, D |
+| F | S6: written design, decided with the owner | PR #180 merged |
+| G | S6: agent list and editor for CLI and TUI | A, F |
+| H | S6: steward chat for CLI and TUI | F |
+| I | S6: agent list, editor and steward chat in the app, local and cloud | G, H |
 
 Exact file lists are fixed after the rebase, so that packages do not overlap.
 
@@ -129,6 +172,10 @@ Exact file lists are fixed after the rebase, so that packages do not overlap.
 5. No key appears in the output, logs, config files or shell history.
 6. CLI and TUI show the same value and origin for the same setting.
 7. Existing scripts that use the current commands and flags still work.
+8. A new worker and a new orchestrator can be created from the CLI, the TUI and
+   the app without editing a file, once by form and once with the steward.
+9. No agent is saved with a right that its creator may not pass on, and every
+   right was shown before the confirmation.
 
 ## Open questions for the owner
 
