@@ -438,6 +438,9 @@ pub struct MobileDodQuery {
     /// Ignored when the server does not support it.
     #[uniffi(default = None)]
     pub history: Option<MobileDodHistoryRequest>,
+    /// Ignored without the inbox or when the server does not support it.
+    #[uniffi(default = true)]
+    pub include_assigned_details: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -580,17 +583,23 @@ impl From<MobileDodAnswerRequest> for dod::AnswerRequest {
     }
 }
 
+impl From<dod::TriageAnswer> for MobileDodAnswer {
+    fn from(answer: dod::TriageAnswer) -> Self {
+        match answer {
+            dod::TriageAnswer::AllowCurrent => Self::AllowCurrent,
+            dod::TriageAnswer::TreatAsLow => Self::TreatAsLow,
+            dod::TriageAnswer::TreatNormally => Self::TreatNormally,
+        }
+    }
+}
+
 impl From<dod::AnswerReceipt> for MobileDodAnswerReceipt {
     fn from(v: dod::AnswerReceipt) -> Self {
         Self {
             request: MobileDodAnswerRequest {
                 request_id: v.request.request_id,
                 ticket: v.request.ticket.into(),
-                answer: match v.request.answer {
-                    dod::TriageAnswer::AllowCurrent => MobileDodAnswer::AllowCurrent,
-                    dod::TriageAnswer::TreatAsLow => MobileDodAnswer::TreatAsLow,
-                    dod::TriageAnswer::TreatNormally => MobileDodAnswer::TreatNormally,
-                },
+                answer: v.request.answer.into(),
             },
             accepted_unix: v.accepted_unix,
             disposition: match v.disposition {
@@ -659,6 +668,19 @@ pub enum MobileDodDefenseAction {
     IsolateNetwork,
     LiftIsolation,
     KillProcessTree,
+}
+
+impl From<harw_types::dod_audit::DefenseAction> for MobileDodDefenseAction {
+    fn from(action: harw_types::dod_audit::DefenseAction) -> Self {
+        use harw_types::dod_audit::DefenseAction as Action;
+        match action {
+            Action::Freeze => Self::Freeze,
+            Action::Thaw => Self::Thaw,
+            Action::IsolateNetwork => Self::IsolateNetwork,
+            Action::LiftIsolation => Self::LiftIsolation,
+            Action::KillProcessTree => Self::KillProcessTree,
+        }
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -759,6 +781,346 @@ impl From<dod::AssignedIncident> for MobileDodAssignedIncident {
                 Advice::AwaitingOwner => MobileDodAssignmentAdvice::AwaitingOwner,
             },
             ticket: row.ticket.map(Into::into),
+        }
+    }
+}
+
+/// Context beside one assignment: the stored recommendation, its evidence and
+/// past decisions. Read-only and never an answer, an approval or a
+/// preselection.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodAssignmentDetail {
+    pub sentinel: String,
+    pub sequence: u64,
+    /// When the server checked this, equal to the time of the snapshot.
+    pub observed_unix: i64,
+    pub candidate: MobileDodCandidateState,
+    pub supporting: Vec<MobileDodEvidence>,
+    pub contradicting: Vec<MobileDodEvidence>,
+    /// Operator answers are not visible to this reader and are left out of
+    /// both lists. An empty list is then unknown, not zero.
+    pub answers_withheld: bool,
+    /// Current gaps. Empty means that no gap is known.
+    pub coverage: Vec<MobileDodUncertainty>,
+    pub prior: MobileDodPrior,
+}
+
+/// An unreadable record is not an empty one.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodCandidateState {
+    NotGranted,
+    Unreadable,
+    NoneStored,
+    Stored { candidate: MobileDodCandidate },
+}
+
+/// The stored recommendation. It has no effect by itself.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodCandidate {
+    pub operation: MobileDodCandidateOperation,
+    pub consequence: MobileDodConsequence,
+    pub reversibility: MobileDodReversibility,
+    pub approval: MobileDodRequiredApproval,
+    pub uncertainty: Vec<MobileDodUncertainty>,
+    pub created_unix: i64,
+    pub deadline_unix: i64,
+    pub progress: MobileDodCandidateProgress,
+    /// Its facts or its deadline have moved on.
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodCandidateOperation {
+    VerifyEvidence,
+    ReconcileReceipt { action: MobileDodDefenseAction },
+    Classification,
+    HumanQuestion,
+    EnforcementProposal { action: MobileDodDefenseAction },
+}
+
+/// One observation without its content or digest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodEvidence {
+    pub source: MobileDodEvidenceSource,
+    /// None is an unknown time.
+    pub observed_unix: Option<i64>,
+    pub incomplete: bool,
+    /// Only the stored recommendation relied on it. The current read does not
+    /// confirm it.
+    pub stale: bool,
+}
+
+/// Past decisions of the owner in comparable cases. Context only.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodPrior {
+    NotGranted,
+    NotComparable,
+    Compared {
+        decisions: Vec<MobileDodPriorDecision>,
+        /// Comparable decisions beyond the limit.
+        omitted: u32,
+        preferences: Vec<MobileDodPreference>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodPriorDecision {
+    pub answer: MobileDodAnswer,
+    pub decided_unix: i64,
+    pub pinned: bool,
+}
+
+/// Completed is not yet verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodCandidateProgress {
+    Open,
+    Underway,
+    Completed,
+    Verified,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodConsequence {
+    NoTargetChange,
+    TriageRoutingOnly,
+    PausesProcesses,
+    ResumesProcesses,
+    BlocksNetwork,
+    RestoresNetwork,
+    EndsProcesses,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodReversibility {
+    NotApplicable,
+    Reversible,
+    Irreversible,
+}
+
+/// What the recommendation still needs. Never the approval itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodRequiredApproval {
+    OwnerReview,
+    OperatorAnswer,
+    SignedOperatorAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodUncertainty {
+    SourceGap,
+    SensorUnbound,
+    CoverageIncomplete,
+    IndirectBasis,
+    TargetUnknown,
+    ReceiptUnresolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodEvidenceSource {
+    FindingRecord,
+    SensorCoverage,
+    LiveContainment,
+    DefenseReceipt,
+    TriageVerdict,
+    OperatorAnswer,
+}
+
+/// How the owner wants a case explained. None of these names an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodPreference {
+    EvidenceFirst,
+    SummaryFirst,
+    ExplainImpact,
+    ExplainUncertainty,
+}
+
+impl From<dod::AssignedIncidentDetail> for MobileDodAssignmentDetail {
+    fn from(detail: dod::AssignedIncidentDetail) -> Self {
+        let evidence = detail.evidence;
+        Self {
+            sentinel: detail.incident.instance,
+            sequence: detail.incident.sequence,
+            observed_unix: detail.observed_unix,
+            candidate: detail.candidate.into(),
+            supporting: evidence.supporting.into_iter().map(Into::into).collect(),
+            contradicting: evidence.contradicting.into_iter().map(Into::into).collect(),
+            answers_withheld: evidence.answers_withheld,
+            coverage: detail.coverage.into_iter().map(Into::into).collect(),
+            prior: detail.prior.into(),
+        }
+    }
+}
+
+impl From<dod::AssignedCandidateState> for MobileDodCandidateState {
+    fn from(state: dod::AssignedCandidateState) -> Self {
+        match state {
+            dod::AssignedCandidateState::NotGranted => Self::NotGranted,
+            dod::AssignedCandidateState::Unreadable => Self::Unreadable,
+            dod::AssignedCandidateState::NoneStored => Self::NoneStored,
+            dod::AssignedCandidateState::Stored(candidate) => Self::Stored {
+                candidate: (*candidate).into(),
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedCandidate> for MobileDodCandidate {
+    fn from(candidate: dod::AssignedCandidate) -> Self {
+        Self {
+            operation: candidate.operation.into(),
+            consequence: candidate.consequence.into(),
+            reversibility: candidate.reversibility.into(),
+            approval: candidate.approval.into(),
+            uncertainty: candidate.uncertainty.into_iter().map(Into::into).collect(),
+            created_unix: candidate.created_unix,
+            deadline_unix: candidate.deadline_unix,
+            progress: candidate.progress.into(),
+            stale: candidate.stale,
+        }
+    }
+}
+
+impl From<dod::AssignedOperation> for MobileDodCandidateOperation {
+    fn from(operation: dod::AssignedOperation) -> Self {
+        match operation {
+            dod::AssignedOperation::VerifyEvidence => Self::VerifyEvidence,
+            dod::AssignedOperation::ReconcileReceipt { action } => Self::ReconcileReceipt {
+                action: action.into(),
+            },
+            dod::AssignedOperation::Classification => Self::Classification,
+            dod::AssignedOperation::HumanQuestion => Self::HumanQuestion,
+            dod::AssignedOperation::EnforcementProposal { action } => Self::EnforcementProposal {
+                action: action.into(),
+            },
+        }
+    }
+}
+
+impl From<dod::AssignedReference> for MobileDodEvidence {
+    fn from(row: dod::AssignedReference) -> Self {
+        Self {
+            source: row.reference.source.into(),
+            observed_unix: row.reference.observed_unix,
+            incomplete: row.reference.incomplete,
+            stale: row.stale,
+        }
+    }
+}
+
+impl From<dod::AssignedPrior> for MobileDodPrior {
+    fn from(prior: dod::AssignedPrior) -> Self {
+        match prior {
+            dod::AssignedPrior::NotGranted => Self::NotGranted,
+            dod::AssignedPrior::NotComparable => Self::NotComparable,
+            dod::AssignedPrior::Compared {
+                decisions,
+                omitted,
+                preferences,
+            } => Self::Compared {
+                decisions: decisions
+                    .into_iter()
+                    .map(|row| MobileDodPriorDecision {
+                        answer: row.answer.into(),
+                        decided_unix: row.decided_unix,
+                        pinned: row.pinned,
+                    })
+                    .collect(),
+                omitted,
+                preferences: preferences.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+}
+
+impl From<dod::CandidateProgress> for MobileDodCandidateProgress {
+    fn from(progress: dod::CandidateProgress) -> Self {
+        use dod::CandidateProgress as Wire;
+        match progress {
+            Wire::Open => Self::Open,
+            Wire::Underway => Self::Underway,
+            Wire::Completed => Self::Completed,
+            Wire::Verified => Self::Verified,
+            Wire::Failed => Self::Failed,
+            Wire::Uncertain => Self::Uncertain,
+        }
+    }
+}
+
+impl From<dod::incident::Consequence> for MobileDodConsequence {
+    fn from(consequence: dod::incident::Consequence) -> Self {
+        use dod::incident::Consequence as Wire;
+        match consequence {
+            Wire::NoTargetChange => Self::NoTargetChange,
+            Wire::TriageRoutingOnly => Self::TriageRoutingOnly,
+            Wire::PausesProcesses => Self::PausesProcesses,
+            Wire::ResumesProcesses => Self::ResumesProcesses,
+            Wire::BlocksNetwork => Self::BlocksNetwork,
+            Wire::RestoresNetwork => Self::RestoresNetwork,
+            Wire::EndsProcesses => Self::EndsProcesses,
+        }
+    }
+}
+
+impl From<dod::incident::Reversibility> for MobileDodReversibility {
+    fn from(reversibility: dod::incident::Reversibility) -> Self {
+        use dod::incident::Reversibility as Wire;
+        match reversibility {
+            Wire::NotApplicable => Self::NotApplicable,
+            Wire::Reversible => Self::Reversible,
+            Wire::Irreversible => Self::Irreversible,
+        }
+    }
+}
+
+impl From<dod::incident::RequiredApproval> for MobileDodRequiredApproval {
+    fn from(approval: dod::incident::RequiredApproval) -> Self {
+        use dod::incident::RequiredApproval as Wire;
+        match approval {
+            Wire::OwnerReview => Self::OwnerReview,
+            Wire::OperatorAnswer => Self::OperatorAnswer,
+            Wire::SignedOperatorAction => Self::SignedOperatorAction,
+        }
+    }
+}
+
+impl From<dod::incident::Uncertainty> for MobileDodUncertainty {
+    fn from(uncertainty: dod::incident::Uncertainty) -> Self {
+        use dod::incident::Uncertainty as Wire;
+        match uncertainty {
+            Wire::SourceGap => Self::SourceGap,
+            Wire::SensorUnbound => Self::SensorUnbound,
+            Wire::CoverageIncomplete => Self::CoverageIncomplete,
+            Wire::IndirectBasis => Self::IndirectBasis,
+            Wire::TargetUnknown => Self::TargetUnknown,
+            Wire::ReceiptUnresolved => Self::ReceiptUnresolved,
+        }
+    }
+}
+
+impl From<dod::incident::EvidenceSource> for MobileDodEvidenceSource {
+    fn from(source: dod::incident::EvidenceSource) -> Self {
+        use dod::incident::EvidenceSource as Wire;
+        match source {
+            Wire::FindingRecord => Self::FindingRecord,
+            Wire::SensorCoverage => Self::SensorCoverage,
+            Wire::LiveContainment => Self::LiveContainment,
+            Wire::DefenseReceipt => Self::DefenseReceipt,
+            Wire::TriageVerdict => Self::TriageVerdict,
+            Wire::OperatorAnswer => Self::OperatorAnswer,
+        }
+    }
+}
+
+impl From<dod::ReviewedPreference> for MobileDodPreference {
+    fn from(preference: dod::ReviewedPreference) -> Self {
+        use dod::ReviewedPreference as Wire;
+        match preference {
+            Wire::EvidenceFirst => Self::EvidenceFirst,
+            Wire::SummaryFirst => Self::SummaryFirst,
+            Wire::ExplainImpact => Self::ExplainImpact,
+            Wire::ExplainUncertainty => Self::ExplainUncertainty,
         }
     }
 }
@@ -869,6 +1231,11 @@ pub struct MobileDodSnapshot {
     /// no history. That is not an empty history.
     #[uniffi(default = None)]
     pub history: Option<MobileDodHistoryPage>,
+    /// Context of the assignments, matched by sentinel and sequence. None when
+    /// this server does not offer it or it was not requested. An assignment
+    /// without an entry has no released or confirmed details.
+    #[uniffi(default = None)]
+    pub assignment_details: Option<Vec<MobileDodAssignmentDetail>>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -884,7 +1251,6 @@ fn read_state(state: dod::ReadState) -> String {
 impl From<dod::Snapshot> for MobileDodSnapshot {
     fn from(value: dod::Snapshot) -> Self {
         use dod::DefenseAuditState;
-        use harw_types::dod_audit::DefenseAction;
 
         // Use the same observation window as the authenticated DoD SDK view.
         let defense_audit_state =
@@ -911,15 +1277,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
                     .map(|row| MobileDodDefenseAuditRow {
                         record_digest: row.record_digest.to_string(),
                         issued_unix: row.issued_unix,
-                        action: match row.action {
-                            DefenseAction::Freeze => MobileDodDefenseAction::Freeze,
-                            DefenseAction::Thaw => MobileDodDefenseAction::Thaw,
-                            DefenseAction::IsolateNetwork => MobileDodDefenseAction::IsolateNetwork,
-                            DefenseAction::LiftIsolation => MobileDodDefenseAction::LiftIsolation,
-                            DefenseAction::KillProcessTree => {
-                                MobileDodDefenseAction::KillProcessTree
-                            }
-                        },
+                        action: row.action.into(),
                         outcome: row.outcome.into(),
                     })
                     .collect(),
@@ -1007,6 +1365,10 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             findings_retained_severity: value.findings_retained_severity.map(Into::into),
             expected_sensors: value.expected_sensors,
             assignments: Some(value.assignments.into_iter().map(Into::into).collect()),
+            // An empty list does not say whether the server offers details.
+            assignment_details: Some(value.assigned_details)
+                .filter(|details| !details.is_empty())
+                .map(|details| details.into_iter().map(Into::into).collect()),
             findings: value.findings.into_iter().map(finding).collect(),
             inbox: value.inbox.map(Into::into),
             feed_head: value.feed_head.map(cursor),
@@ -1221,6 +1583,10 @@ fn snapshot_request(
     let paging_supported = supports(features::DOD_INBOX_PAGES_V1);
     let history_supported = supports(features::DOD_HISTORY_V1);
     let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
+    let include_assigned_details = query.include_assigned_details
+        && include_inbox
+        && supports(features::DOD_ASSIGNED_V1)
+        && supports(features::DOD_ASSIGNED_DETAIL_V1);
     let include_verdicts = query.include_verdicts && supports(features::DOD_VERDICTS_V1);
     let history = query
         .history
@@ -1270,7 +1636,15 @@ fn snapshot_request(
         receipt_request_id: None,
         include_origin: history_supported,
         history,
+        include_assigned_details,
     })
+}
+
+/// Details follow their assignments. An empty list then means that they were
+/// offered and none was released or confirmed.
+fn keep_details(snapshot: &mut MobileDodSnapshot, requested: bool) {
+    let details = snapshot.assignment_details.take().unwrap_or_default();
+    snapshot.assignment_details = (requested && snapshot.assignments.is_some()).then_some(details);
 }
 
 // Re-check the recipient on the same socket as the answer or exact
@@ -1310,6 +1684,7 @@ impl MobileCore {
                 let history_supported = supports(features::DOD_HISTORY_V1);
                 let request = snapshot_request(query, supports)?;
                 let include_inbox = request.include_inbox;
+                let include_details = request.include_assigned_details;
                 let mut snapshot = MobileDodSnapshot::from(port.dod_snapshot(request).await?);
                 if !include_inbox
                     || !supports(features::DOD_ASSIGNED_V1)
@@ -1322,6 +1697,7 @@ impl MobileCore {
                 {
                     snapshot.assignments = None;
                 }
+                keep_details(&mut snapshot, include_details);
                 Ok(MobileDodRead {
                     snapshot,
                     feed_supported,
@@ -1646,6 +2022,7 @@ mod tests {
                     position: position.into(),
                 }),
             }),
+            include_assigned_details: true,
         }
     }
 
@@ -1670,6 +2047,39 @@ mod tests {
                 serde_json::json!({"include_verdicts": true, "include_inbox": true})
             );
         }
+    }
+
+    /// The request is read strictly, so an unknown field costs the whole read.
+    #[test]
+    fn details_are_only_requested_with_the_inbox_and_every_grant() {
+        let all = [
+            features::DOD_READ_V1,
+            features::DOD_INBOX_V1,
+            features::DOD_ASSIGNED_V1,
+            features::DOD_ASSIGNED_DETAIL_V1,
+        ];
+        let read = |granted: &[&str], include_inbox: bool, include_assigned_details: bool| {
+            let query = MobileDodQuery {
+                include_inbox,
+                history: None,
+                include_assigned_details,
+                ..history_query(None)
+            };
+            let request = request(query, granted).unwrap();
+            request.validate().unwrap();
+            serde_json::to_value(request).unwrap()
+        };
+        let inbox = serde_json::json!({"include_inbox": true});
+        assert_eq!(
+            read(&all, true, true),
+            serde_json::json!({"include_inbox": true, "include_assigned_details": true})
+        );
+        assert_eq!(read(&all, true, false), inbox);
+        assert_eq!(read(&all, false, true), serde_json::json!({}));
+        // A server which knows assignments but no details.
+        assert_eq!(read(&all[..3], true, true), inbox);
+        let without_assignments = [all[0], all[1], all[3]];
+        assert_eq!(read(&without_assignments, true, true), inbox);
     }
 
     #[test]
@@ -1954,5 +2364,271 @@ mod tests {
         .unwrap();
         let before = older.history.unwrap().before.unwrap();
         assert_eq!(before.as_str(), next.position);
+    }
+
+    const SENTINEL: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+
+    fn detail_wire(candidate: serde_json::Value, prior: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "incident": {"instance": SENTINEL, "sequence": 5},
+            "observed_unix": 30,
+            "candidate": candidate,
+            "evidence": {"answers_withheld": false},
+            "prior": prior,
+        })
+    }
+
+    /// The wire drops an entry it cannot read, so the count is checked first.
+    fn details(rows: Vec<serde_json::Value>) -> Vec<MobileDodAssignmentDetail> {
+        let count = rows.len();
+        let mut wire = serde_json::to_value(dod::Snapshot::no_assignments()).unwrap();
+        wire["assigned_details"] = rows.into();
+        let wire = serde_json::from_value::<dod::Snapshot>(wire).unwrap();
+        let details = MobileDodSnapshot::from(wire)
+            .assignment_details
+            .unwrap_or_default();
+        assert_eq!(details.len(), count);
+        details
+    }
+
+    #[test]
+    fn a_stored_recommendation_arrives_with_its_evidence_and_past_decisions() {
+        let digest = harw_types::ContentDigest::of(b"observation");
+        let mut wire = detail_wire(
+            serde_json::json!({
+                "state": "stored",
+                "operation": {"kind": "enforcement_proposal", "action": "isolate_network"},
+                "consequence": "blocks_network", "reversibility": "reversible",
+                "approval": "signed_operator_action", "uncertainty": ["target_unknown"],
+                "created_unix": 20, "deadline_unix": 40, "progress": "open", "stale": true,
+            }),
+            serde_json::json!({
+                "state": "compared",
+                "decisions": [{"answer": "treat_as_low", "decided_unix": 10, "pinned": true}],
+                "omitted": 2, "preferences": ["evidence_first"],
+            }),
+        );
+        wire["evidence"] = serde_json::json!({
+            "supporting": [
+                {"reference": {"source": "finding_record", "digest": digest,
+                               "incomplete": false}, "stale": false},
+                {"reference": {"source": "sensor_coverage", "digest": digest,
+                               "observed_unix": 28, "incomplete": true}, "stale": false},
+            ],
+            "contradicting": [
+                {"reference": {"source": "triage_verdict", "digest": digest,
+                               "observed_unix": 0, "incomplete": false}, "stale": true},
+            ],
+            "answers_withheld": true,
+        });
+        wire["coverage"] = serde_json::json!(["source_gap"]);
+        let evidence = |source, observed_unix, incomplete, stale| MobileDodEvidence {
+            source,
+            observed_unix,
+            incomplete,
+            stale,
+        };
+        assert_eq!(
+            details(vec![wire]),
+            vec![MobileDodAssignmentDetail {
+                sentinel: SENTINEL.into(),
+                sequence: 5,
+                observed_unix: 30,
+                candidate: MobileDodCandidateState::Stored {
+                    candidate: MobileDodCandidate {
+                        operation: MobileDodCandidateOperation::EnforcementProposal {
+                            action: MobileDodDefenseAction::IsolateNetwork,
+                        },
+                        consequence: MobileDodConsequence::BlocksNetwork,
+                        reversibility: MobileDodReversibility::Reversible,
+                        approval: MobileDodRequiredApproval::SignedOperatorAction,
+                        uncertainty: vec![MobileDodUncertainty::TargetUnknown],
+                        created_unix: 20,
+                        deadline_unix: 40,
+                        progress: MobileDodCandidateProgress::Open,
+                        stale: true,
+                    },
+                },
+                supporting: vec![
+                    evidence(MobileDodEvidenceSource::FindingRecord, None, false, false),
+                    evidence(
+                        MobileDodEvidenceSource::SensorCoverage,
+                        Some(28),
+                        true,
+                        false,
+                    ),
+                ],
+                contradicting: vec![evidence(
+                    MobileDodEvidenceSource::TriageVerdict,
+                    Some(0),
+                    false,
+                    true,
+                )],
+                answers_withheld: true,
+                coverage: vec![MobileDodUncertainty::SourceGap],
+                prior: MobileDodPrior::Compared {
+                    decisions: vec![MobileDodPriorDecision {
+                        answer: MobileDodAnswer::TreatAsLow,
+                        decided_unix: 10,
+                        pinned: true,
+                    }],
+                    omitted: 2,
+                    preferences: vec![MobileDodPreference::EvidenceFirst],
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_rights_unreadable_and_empty_context_stay_distinct() {
+        let state = |name: &str| serde_json::json!({"state": name});
+        let compared = MobileDodPrior::Compared {
+            decisions: Vec::new(),
+            omitted: 0,
+            preferences: Vec::new(),
+        };
+        for (candidate, prior, expected) in [
+            (
+                "not_granted",
+                "not_granted",
+                (
+                    MobileDodCandidateState::NotGranted,
+                    MobileDodPrior::NotGranted,
+                ),
+            ),
+            (
+                "unreadable",
+                "not_comparable",
+                (
+                    MobileDodCandidateState::Unreadable,
+                    MobileDodPrior::NotComparable,
+                ),
+            ),
+            (
+                "none_stored",
+                "compared",
+                (MobileDodCandidateState::NoneStored, compared),
+            ),
+        ] {
+            let detail = details(vec![detail_wire(state(candidate), state(prior))]).remove(0);
+            assert_eq!((detail.candidate, detail.prior), expected);
+        }
+    }
+
+    /// Both sides use the same names, so a swapped arm shows up here.
+    #[test]
+    fn every_detail_value_keeps_its_meaning() {
+        use dod::incident::{
+            Consequence, EvidenceSource, RequiredApproval, Reversibility, Uncertainty,
+        };
+        use dod::{AssignedOperation, CandidateProgress, ReviewedPreference, TriageAnswer};
+        use harw_types::dod_audit::DefenseAction;
+
+        fn same<W, M>(values: &[W])
+        where
+            W: Copy + std::fmt::Debug,
+            M: From<W> + std::fmt::Debug,
+        {
+            for value in values {
+                assert_eq!(format!("{:?}", M::from(*value)), format!("{value:?}"));
+            }
+        }
+        same::<_, MobileDodCandidateProgress>(&[
+            CandidateProgress::Open,
+            CandidateProgress::Underway,
+            CandidateProgress::Completed,
+            CandidateProgress::Verified,
+            CandidateProgress::Failed,
+            CandidateProgress::Uncertain,
+        ]);
+        same::<_, MobileDodConsequence>(&[
+            Consequence::NoTargetChange,
+            Consequence::TriageRoutingOnly,
+            Consequence::PausesProcesses,
+            Consequence::ResumesProcesses,
+            Consequence::BlocksNetwork,
+            Consequence::RestoresNetwork,
+            Consequence::EndsProcesses,
+        ]);
+        same::<_, MobileDodReversibility>(&[
+            Reversibility::NotApplicable,
+            Reversibility::Reversible,
+            Reversibility::Irreversible,
+        ]);
+        same::<_, MobileDodRequiredApproval>(&[
+            RequiredApproval::OwnerReview,
+            RequiredApproval::OperatorAnswer,
+            RequiredApproval::SignedOperatorAction,
+        ]);
+        same::<_, MobileDodUncertainty>(&[
+            Uncertainty::SourceGap,
+            Uncertainty::SensorUnbound,
+            Uncertainty::CoverageIncomplete,
+            Uncertainty::IndirectBasis,
+            Uncertainty::TargetUnknown,
+            Uncertainty::ReceiptUnresolved,
+        ]);
+        same::<_, MobileDodEvidenceSource>(&[
+            EvidenceSource::FindingRecord,
+            EvidenceSource::SensorCoverage,
+            EvidenceSource::LiveContainment,
+            EvidenceSource::DefenseReceipt,
+            EvidenceSource::TriageVerdict,
+            EvidenceSource::OperatorAnswer,
+        ]);
+        same::<_, MobileDodPreference>(&[
+            ReviewedPreference::EvidenceFirst,
+            ReviewedPreference::SummaryFirst,
+            ReviewedPreference::ExplainImpact,
+            ReviewedPreference::ExplainUncertainty,
+        ]);
+        same::<_, MobileDodAnswer>(&[
+            TriageAnswer::AllowCurrent,
+            TriageAnswer::TreatAsLow,
+            TriageAnswer::TreatNormally,
+        ]);
+        let actions = [
+            DefenseAction::Freeze,
+            DefenseAction::Thaw,
+            DefenseAction::IsolateNetwork,
+            DefenseAction::LiftIsolation,
+            DefenseAction::KillProcessTree,
+        ];
+        same::<_, MobileDodDefenseAction>(&actions);
+        same::<_, MobileDodCandidateOperation>(&[
+            AssignedOperation::VerifyEvidence,
+            AssignedOperation::Classification,
+            AssignedOperation::HumanQuestion,
+        ]);
+        for action in actions {
+            same::<_, MobileDodCandidateOperation>(&[
+                AssignedOperation::ReconcileReceipt { action },
+                AssignedOperation::EnforcementProposal { action },
+            ]);
+        }
+    }
+
+    #[test]
+    fn offered_but_not_released_details_differ_from_an_older_server() {
+        let plain = MobileDodSnapshot::from(dod::Snapshot::no_assignments());
+        assert_eq!(plain.assignment_details, None);
+        let known = details(vec![detail_wire(
+            serde_json::json!({"state": "none_stored"}),
+            serde_json::json!({"state": "not_granted"}),
+        )]);
+        let kept = |found: Option<&Vec<MobileDodAssignmentDetail>>, assigned: bool, requested| {
+            let mut snapshot = plain.clone();
+            snapshot.assignment_details = found.cloned();
+            if !assigned {
+                snapshot.assignments = None;
+            }
+            keep_details(&mut snapshot, requested);
+            snapshot.assignment_details
+        };
+        assert_eq!(kept(None, true, true), Some(Vec::new()));
+        assert_eq!(kept(Some(&known), true, true).as_ref(), Some(&known));
+        assert_eq!(kept(Some(&known), true, false), None);
+        assert_eq!(kept(Some(&known), false, true), None);
+        assert_eq!(kept(None, true, false), None);
     }
 }

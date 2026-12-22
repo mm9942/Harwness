@@ -30,6 +30,8 @@ pub(super) use contact::Arguments as ContactArguments;
 pub(super) use defense::State as DefenseState;
 pub(super) use result_decision::Arguments as ResultArguments;
 pub(super) use topics::{Arguments as TopicsArguments, State as TopicsState};
+pub(super) use watches::{Arguments as WatchesArguments, State as WatchesState};
+pub(super) use work_control::{Arguments as WorkArguments, State as WorkControlState};
 
 use std::pin::Pin;
 

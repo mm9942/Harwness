@@ -28,6 +28,8 @@ pub use worker::{MountedNetworkWorker, NetworkMountEvidence};
 mod gateway;
 #[cfg(feature = "eop-client-gateway")]
 pub(crate) use gateway::GatewayMountEvidence;
+#[cfg(feature = "eop-client-gateway")]
+pub use gateway::GatewayRoute;
 #[cfg(feature = "eop-dual-plane")]
 mod dispatch;
 #[cfg(feature = "eop-dual-plane")]

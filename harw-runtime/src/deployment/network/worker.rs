@@ -38,6 +38,7 @@ use crate::{EmbeddedAgent, RuntimeResult, embedded::EffectiveRights};
 mod identity;
 mod messages;
 mod model;
+mod pins;
 use identity::{Credentials, Settings, stores};
 #[cfg(feature = "eop-agent-peer")]
 mod peer;
@@ -62,6 +63,9 @@ struct Owner {
     credentials: Credentials,
     local: LocalNode,
     target: InternalProbeTarget,
+    /// The owner address of this launch, compared with the own peer inlet.
+    #[cfg(feature = "eop-agent-peer")]
+    destination: harw_onion::rotation::LocatorVersion,
     onion: OnionClient,
     scope: ContentDigest,
     stop: ConnectCancellation,
@@ -405,6 +409,10 @@ pub struct MountedNetworkWorker {
     pace: Mutex<messages::Pace>,
     /// Lookup of parent messages and its own stop, only with the grant.
     inbox: Mutex<Option<(CancelToken, JoinHandle<()>)>>,
+    pins: Option<Arc<tokio::sync::Mutex<pins::Pins>>>,
+    /// Lookup of signed address records and its own stop, only with the grant.
+    follow: Mutex<Option<(CancelToken, JoinHandle<()>)>>,
+    handed_off: AtomicBool,
     refresh: Option<JoinHandle<()>>,
     watch: Option<JoinHandle<()>>,
     #[cfg(feature = "eop-agent-peer")]
@@ -531,7 +539,8 @@ impl MountedNetworkWorker {
             publication: std::sync::OnceLock::new(),
         });
         let launch = Launch::reserve(&config.directory, scope, &lease)?;
-        let (local, target) = keys.transport(&config).await?;
+        let local = keys.local(&config).await?;
+        let mut pins = pins::Pins::open(&config, &keys, &local)?;
         let root = config.directory.clone();
         let onion = tokio::task::spawn_blocking(move || {
             OnionClient::launch(&OnionClientConfig::new(
@@ -542,11 +551,27 @@ impl MountedNetworkWorker {
         .await
         .ok()?
         .ok()?;
+        // The address is settled and chosen before the first attempt stream.
+        // It stays the same until the handoff.
+        if let Some(pins) = &mut pins {
+            let left = lease.deadline.saturating_duration_since(Instant::now());
+            pins.settle(&onion, &local, left, true, || {
+                lease.current_time().is_some()
+            })
+            .await;
+        }
+        let destination = match &pins {
+            Some(pins) => pins.destination(&config)?,
+            None => config.outbound.version()?.1,
+        };
+        let target = keys.target(&config, destination.clone())?;
         let owner = Arc::new(Owner {
             settings: config,
             credentials: keys,
             local,
             target,
+            #[cfg(feature = "eop-agent-peer")]
+            destination,
             onion,
             scope,
             stop: ConnectCancellation::new(),
@@ -575,6 +600,9 @@ impl MountedNetworkWorker {
             launch,
             pace: Mutex::default(),
             inbox: Mutex::new(None),
+            pins: pins.map(|pins| Arc::new(tokio::sync::Mutex::new(pins))),
+            follow: Mutex::new(None),
+            handed_off: AtomicBool::new(false),
             refresh: Some(refresh),
             watch: Some(watch),
             #[cfg(feature = "eop-agent-peer")]
@@ -610,6 +638,24 @@ impl MountedNetworkWorker {
                 stop.clone(),
             ));
             this.inbox = Mutex::new(Some((stop, task)));
+        }
+        if let Some(pins) = this.pins.clone()
+            && this
+                .owner
+                .settings
+                .policy
+                .grants
+                .contains(&Permit::WorkerAddress)
+        {
+            let stop = this.lease.stop.child();
+            let task = tokio::spawn(pins::follow(
+                this.owner.clone(),
+                this.lease.clone(),
+                this.launch.nonce,
+                pins,
+                stop.clone(),
+            ));
+            this.follow = Mutex::new(Some((stop, task)));
         }
         Some((this, agent, prompt))
     }
@@ -653,7 +699,7 @@ impl MountedNetworkWorker {
             return Err(refused());
         }
         // The owner serves one exchange at a time and the finish is never
-        // repeated, so no message lookup may still be open now.
+        // repeated, so no message or address lookup may still be open now.
         self.close_inbox().await;
         if completed {
             // Without the whole text the owner still settles the usage and
@@ -692,20 +738,27 @@ impl MountedNetworkWorker {
             .ok_or_else(refused)?;
         self.launch
             .note(&self.lease, "handed_off", Some(op))
-            .ok_or_else(refused)
+            .ok_or_else(refused)?;
+        self.handed_off.store(true, Ordering::Release);
+        Ok(())
     }
 
-    /// Ends the lookup of parent messages after its open exchange, which has
-    /// its own short limit.
+    /// Ends the lookups of parent messages and of signed address records
+    /// after their open exchange, which has its own short limit.
     async fn close_inbox(&self) {
-        let inbox = self.inbox.lock().ok().and_then(|mut inbox| inbox.take());
-        if let Some((stop, task)) = inbox {
+        let tasks = [&self.inbox, &self.follow]
+            .map(|slot| slot.lock().ok().and_then(|mut slot| slot.take()));
+        for (stop, _) in tasks.iter().flatten() {
             stop.cancel(CancelReason::Shutdown);
+        }
+        for (_, task) in tasks.into_iter().flatten() {
             let _ = task.await;
         }
     }
 
     /// Stop issuing credentials before draining the peer and refresh tasks.
+    /// After a successful handoff one bounded visit then settles the signed
+    /// address records for the next launch.
     pub async fn shutdown(mut self) {
         self.retire();
         self.close_inbox().await;
@@ -718,6 +771,26 @@ impl MountedNetworkWorker {
         #[cfg(feature = "eop-agent-peer")]
         if let Some(publisher) = self.publisher.take() {
             publisher.stop_and_join().await;
+        }
+        // The lease is already cancelled here. The deployment and its original
+        // end still have to hold.
+        if self.handed_off.load(Ordering::Acquire)
+            && let Some(pins) = &self.pins
+        {
+            let lease = &self.lease;
+            pins.lock()
+                .await
+                .settle(
+                    &self.owner.onion,
+                    &self.owner.local,
+                    FIRST_DIAL,
+                    false,
+                    || {
+                        lease.deployment.current()
+                            && now_ms().is_some_and(|now| now < lease.valid_until_ms)
+                    },
+                )
+                .await;
         }
     }
 
@@ -736,10 +809,12 @@ impl Drop for MountedNetworkWorker {
         if let Some(task) = &self.watch {
             task.abort();
         }
-        if let Ok(inbox) = self.inbox.get_mut()
-            && let Some((_, task)) = inbox
-        {
-            task.abort();
+        for slot in [&mut self.inbox, &mut self.follow] {
+            if let Ok(slot) = slot.get_mut()
+                && let Some((_, task)) = slot
+            {
+                task.abort();
+            }
         }
     }
 }

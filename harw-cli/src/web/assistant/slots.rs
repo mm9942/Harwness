@@ -30,6 +30,7 @@ pub(super) use defense::State as DefenseState;
 pub(super) use provisioning::State as ProvisioningState;
 pub(super) use result_decision::State as ResultDecisionState;
 pub(super) use teams::State as TeamsState;
+pub(super) use work_control::State as WorkControlState;
 
 use std::{path::Path, pin::Pin};
 

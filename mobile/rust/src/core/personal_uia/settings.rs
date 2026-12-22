@@ -482,6 +482,14 @@ reviewed_exchange!(
     connect_assistant_work_list,
     work_list
 );
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_work_control,
+    harw_protocol::uia::AssistantWorkControlRequest,
+    harw_protocol::uia::AssistantWorkControlReply,
+    connect_assistant_work_control,
+    work_control
+);
 
 #[cfg(feature = "onion")]
 reviewed_exchange!(
@@ -535,6 +543,14 @@ reviewed_exchange!(
     harw_protocol::uia::AssistantTopicsReply,
     connect_assistant_topics,
     topics
+);
+#[cfg(feature = "onion")]
+reviewed_exchange!(
+    exchange_watches,
+    harw_protocol::uia::AssistantWatchesRequest,
+    harw_protocol::uia::AssistantWatchesReply,
+    connect_assistant_watches,
+    watches
 );
 
 #[cfg(feature = "onion")]

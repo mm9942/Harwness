@@ -22,8 +22,9 @@ use harw_protocol::uia::{
     AssistantEvidenceStance, AssistantEvidenceState, AssistantHypothesis, AssistantHypothesisActor,
     AssistantHypothesisProposal, AssistantHypothesisStatus, AssistantHypothesisStep,
     AssistantInstanceRef, AssistantTopic, AssistantTopicChange, AssistantTopicEdit as Edit,
-    AssistantTopicEvidence, AssistantTopicRow, AssistantTopicState, AssistantTopicsAction as Action,
-    AssistantTopicsReply, AssistantTopicsRequest, AssistantTopicsResult as Reply, DefinitionRef,
+    AssistantTopicEvidence, AssistantTopicRow, AssistantTopicState,
+    AssistantTopicsAction as Action, AssistantTopicsReply, AssistantTopicsRequest,
+    AssistantTopicsResult as Reply, DefinitionRef,
 };
 use harw_session_host::{
     AssistantAdmission, AssistantNotebookWitness, AssistantTopicsProvider, HostError, SessionHost,
@@ -808,7 +809,12 @@ pub(super) fn manage(
         }
         Command::Get { id } => {
             let topic = find(&session.state, &id)?;
-            let rows = topic.evidence.iter().rev().map(evidence).collect::<Vec<_>>();
+            let rows = topic
+                .evidence
+                .iter()
+                .rev()
+                .map(evidence)
+                .collect::<Vec<_>>();
             return Ok(json!({"topic": detail(topic)?, "evidence": rows}));
         }
         Command::Create { id } => (
@@ -988,6 +994,7 @@ mod tests {
                     planning: Vec::new(),
                     scheduling: Vec::new(),
                     diagnosis: Default::default(),
+                    watches: Vec::new(),
                 },
                 scope,
                 binding: Binding {

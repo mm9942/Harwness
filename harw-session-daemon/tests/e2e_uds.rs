@@ -219,6 +219,7 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
                     health: wire::ReadState::Readable,
                     health_schema_version: Some(1),
                     assignments: Vec::new(),
+                    assigned_details: Vec::new(),
                     health_written_unix: Some(1),
                     health_stale: Some(false),
                     sensors: Vec::new(),

@@ -302,16 +302,21 @@ impl InternalProbeIntake {
                         self.local_key,
                     )
                 }),
-            child_info: route.is_none().then(|| {
-                child_info::Service::new(
-                    self.attempts.clone(),
-                    self.intake_limits.clone(),
-                    publication.clone(),
-                    draining.clone(),
-                    self.local_node_id().clone(),
-                    self.local_key,
-                )
-            }),
+            // Only a verified signed Commit opens the attempts here. They are the
+            // ones already registered by node, key and lease, never new ones.
+            child_info: route
+                .as_ref()
+                .is_none_or(|route| route.active(publication))
+                .then(|| {
+                    child_info::Service::new(
+                        self.attempts.clone(),
+                        self.intake_limits.clone(),
+                        publication.clone(),
+                        draining.clone(),
+                        self.local_node_id().clone(),
+                        self.local_key,
+                    )
+                }),
             #[cfg(feature = "onion-child-info-broker")]
             child_info_broker: (route.is_none() && !self.child_info_broker.is_empty())
                 .then(|| child_info_broker::Connection::new(self.child_info_broker.clone())),

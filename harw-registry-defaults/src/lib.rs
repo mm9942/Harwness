@@ -321,6 +321,11 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     // Bindung prüft der Spawner. Nur Wurzel, nur TUI (Composition-Root).
     // `agent.cancel` steht bewusst NICHT hier, sondern in `ALWAYS_ASK_TOOLS`.
     "agent.status",
+    // `agent.revoke_grant` nimmt nur befristete Rechte zurück oder lehnt eine
+    // Bitte darum ab, gewährt also nie etwas; nur die Wurzel hat es
+    // (`profile::AGENT_GRANT_TOOLS`). `agent.grant` steht dagegen in
+    // `ALWAYS_ASK_TOOLS`.
+    "agent.revoke_grant",
     // Runde 5, Teil M: `agent.message`/`parent.message`
     // (`harw-core-bridge::agent_messaging`, `model_tool(readonly,
     // approval = "none")`) transportieren nur Text zwischen direkt
@@ -520,6 +525,13 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
 /// Allow-Regel darf sie nie überspringen. Anders als `job.stop` (Modus-Logik,
 /// eine Allow-Regel greift) stehen deshalb beide hier. Unter `FullAccess`
 /// fragt — wie bei jedem Werkzeug dieser Liste — nichts.
+///
+/// # `agent.grant`
+/// Gibt einem laufenden Orchestrator befristet ein Recht zum Weitergeben. Unter
+/// `ask`/`auto` stimmt die Nutzerin jeder Gewährung einzeln zu, auch bei einer
+/// Allow- oder Deny-Regel. Unter `FullAccess` fragt nichts; die Prüfung der
+/// Laufzeit (`AgentSpawner::review_grant`) läuft trotzdem vorher, und eine
+/// Deny-Regel lehnt weiterhin ab.
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "agents.write_uia",
     "agents.commit_proposal",
@@ -531,6 +543,8 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     // Runde 5, Teil K: Abbruch eines eigenen Hintergrund-Agenten — nie
     // automatisch im Auto-Modus (im Voll-Modus fragt nichts).
     "agent.cancel",
+    // Befristetes Recht für einen Orchestrator — nur die Nutzerin stimmt zu.
+    "agent.grant",
     // Starts a container (isolation is read back from the engine, but the
     // image, command and workspace access are still the model's choice): an
     // allow rule never skips the question.
@@ -555,6 +569,38 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     // Android app: one Termux command on the phone (`mobile/rust/src/device_tools.rs`).
     // The owner confirms every call; an allow rule never skips the question.
     "termux_run",
+];
+
+/// Werkzeuge, die nie Teil eines befristeten Rechts sein dürfen, auch nicht
+/// unter `FullAccess` und auch nicht, wenn die Wurzel sie selbst hat.
+///
+/// # Beschreibung
+/// Die Composition-Root übergibt die Liste an
+/// `ManagedAgentSpawner::with_grant_policy`. Sie nennt die Gewährungswerkzeuge
+/// selbst, losgelöste Arbeit (überlebt den Worker), das Schreiben und
+/// Entscheiden von Definitionen und Skills, Gateway-Änderungen und
+/// Root-Befehle. Ein Werkzeug ohne bekannte Rechteklasse
+/// ([`tool_permission`] ist `None`) ist ohnehin nicht gewährbar; einige stehen
+/// trotzdem hier, damit eine spätere Rechteklasse sie nicht öffnet.
+pub const NEVER_GRANTABLE_TOOLS: &[&str] = &[
+    "agent.grant",
+    "agent.revoke_grant",
+    "job.start",
+    "job.resume",
+    "work_driver.enqueue",
+    "agents.write_definition",
+    "agents.write_uia",
+    "agents.commit_proposal",
+    "agents.reject_proposal",
+    "skills.propose",
+    "skills.commit_proposal",
+    "skills.reject_proposal",
+    "gateway.connections.revoke",
+    "gateway.drain",
+    "gateway.listeners.set",
+    "gateway.tools.grant",
+    "gateway.tools.narrow",
+    "host.sudo_exec",
 ];
 
 /// Werkzeug, dessen Remote-OCR-Versand eine eigene Freigabe braucht.
@@ -1298,6 +1344,9 @@ mod tests {
         read_only_surface.push(harw_tool_plan::PLAN_WRITE_TOOL);
         // Runde 5, Teil K: `agent.status` liest nur eigene Hintergrund-Läufe.
         read_only_surface.push("agent.status");
+        // `agent.revoke_grant` ist nicht lesend, nimmt aber nur befristete
+        // Rechte zurück — bewusste, dokumentierte Ausnahme.
+        read_only_surface.push("agent.revoke_grant");
         // Runde 5, Teil M: Nachrichten zwischen Elternteil und eigenem Kind
         // (reiner Text, ohne Schreibwirkung).
         read_only_surface.extend_from_slice(crate::profile::CHILD_MESSAGE_TOOLS);
@@ -1646,6 +1695,93 @@ mod tests {
         assert!(DefaultApprovalPolicy::requires_explicit_approval(&call(
             "agent.cancel"
         )));
+    }
+
+    /// Zurücknehmen verengt nur und fragt nie; Gewähren fragt immer.
+    #[test]
+    fn agent_revoke_grant_runs_without_a_question() -> TestResult {
+        assert!(AUTO_APPROVED_TOOLS.contains(&"agent.revoke_grant"));
+        assert!(!ALWAYS_ASK_TOOLS.contains(&"agent.revoke_grant"));
+        assert!(!AUTO_APPROVED_TOOLS.contains(&"agent.grant"));
+        let policy = DefaultApprovalPolicy::new(ApprovalModeCell::new(ApprovalMode::Delegated));
+        assert!(matches!(
+            block_on(policy.review(&call("agent.revoke_grant")))?,
+            ApprovalDecision::Allow
+        ));
+        Ok(())
+    }
+
+    /// Eine Deny-Regel für `agent.grant` fragt unter `ask`/`auto` und lehnt
+    /// unter `FullAccess` hart ab; ohne sie fragt `FullAccess` nichts.
+    #[test]
+    fn a_deny_rule_for_agent_grant_asks_or_blocks() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleDecision, RuleScope};
+
+        let grant = call("agent.grant");
+        let denied = |mode| {
+            let rules = AllowRuleSet::new();
+            rules.add(ApprovalRule {
+                tool: "agent.grant".to_owned(),
+                pattern: None,
+                decision: RuleDecision::Deny,
+                scope: RuleScope::Global,
+            });
+            DefaultApprovalPolicy::with_rules(ApprovalModeCell::new(mode), rules)
+        };
+        for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+            assert!(
+                matches!(
+                    block_on(denied(mode).review(&grant))?,
+                    ApprovalDecision::AskUser(_)
+                ),
+                "{mode:?}"
+            );
+        }
+        match block_on(denied(ApprovalMode::FullAccess).review(&grant))? {
+            ApprovalDecision::Deny(reason) => {
+                assert_eq!(reason, full_access_deny_reason(&grant));
+            }
+            other => {
+                return Err(TestError::Unexpected(format!(
+                    "Deny-Regel unter FullAccess muss hart ablehnen, war {other:?}"
+                )));
+            }
+        }
+        let full = DefaultApprovalPolicy::new(ApprovalModeCell::new(ApprovalMode::FullAccess));
+        assert!(matches!(
+            block_on(full.review(&grant))?,
+            ApprovalDecision::Allow
+        ));
+        Ok(())
+    }
+
+    /// Die Liste enthält jede der ausgeschlossenen Werkzeugfamilien ganz, und
+    /// nur Namen, die der Katalog kennt.
+    #[test]
+    fn never_grantable_tools_cover_their_families_and_exist() {
+        let listed: std::collections::BTreeSet<&str> =
+            NEVER_GRANTABLE_TOOLS.iter().copied().collect();
+        assert_eq!(listed.len(), NEVER_GRANTABLE_TOOLS.len(), "doppelter Name");
+        for family in [
+            crate::profile::AGENT_GRANT_TOOLS,
+            crate::profile::AGENT_DEFINITION_WRITE_TOOLS,
+            crate::skill_proposal_tools::SKILL_PROPOSAL_PROPOSE_TOOLS,
+            crate::skill_proposal_tools::SKILL_PROPOSAL_DECIDE_TOOLS,
+            crate::profile::GATEWAY_MUTATION_TOOLS,
+            crate::profile::SUDO_TOOLS,
+            &[
+                harw_tool_job::JOB_START_TOOL,
+                harw_tool_job::JOB_RESUME_TOOL,
+                crate::capability_catalog::WORK_DRIVER_ENQUEUE_TOOL,
+            ],
+        ] {
+            for tool in family {
+                assert!(listed.contains(tool), "{tool}");
+            }
+        }
+        for tool in NEVER_GRANTABLE_TOOLS {
+            assert!(crate::capability_catalog::lookup(tool).is_some(), "{tool}");
+        }
     }
 
     /// R18 (D-B, D-E): lesende `gateway.*`-Werkzeuge und `work_driver.report`

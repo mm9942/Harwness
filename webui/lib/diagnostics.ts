@@ -7,7 +7,11 @@ export type Operation =
   | { op: "snapshot"; reset: boolean }
   | { op: "subscribe" | "preview_capture"; seconds: number }
   | { op: "start_capture"; review: string }
-  | { op: "inspect"; session: string };
+  | { op: "inspect"; session: string }
+  // The target is the row of the phone.
+  | { op: "preview_compare"; server: string; seconds: number }
+  | { op: "start_compare"; review: string }
+  | { op: "stop_compare" };
 
 export const stages = {
   attached: "Angebunden", detached: "Getrennt", turn_started: "Runde begonnen",
@@ -20,9 +24,27 @@ export const stages = {
   waiting_for_child: "Wartet auf Teilaufgabe", queued: "In der Warteschlange", idle: "Bereit",
   provider_request_started: "Modellanfrage gesendet", provider_first_byte: "Erste Ausgabe erhalten",
   provider_stream_finished: "Modellantwort beendet",
+  reducer_applied: "Daten übernommen", frame_rendered: "Bild angezeigt", ui_stalled: "Anzeige steht",
 } as const;
 
 const milestones = ["provider_request_started", "provider_first_byte", "provider_stream_finished"] as const;
+
+const displays = ["reducer_applied", "frame_rendered", "ui_stalled"] as const;
+
+export const findings = {
+  phone: "Es hängt am Handy. Es hat Daten erhalten, zeigt sie aber nicht an.",
+  connection: "Es hängt an der Verbindung. Die Übertragung zum Handy ist unterbrochen oder Schritte des Servers kommen nicht an.",
+  server: "Der Server meldet seit mindestens 10 Sekunden keinen neuen Schritt.",
+  waiting: "Der Server arbeitet gerade nicht an einer Antwort. Er wartet oder ist fertig.",
+  moving: "Es hängt nicht. Neue Schritte kommen an und das Handy zeigt sie.",
+  other_chat: "Das Handy zeigt ein anderes Gespräch als das vom Server freigegebene.",
+  unknown: "Die Messwerte zeigen nicht, ob oder wo es hängt.",
+} as const;
+
+export const sourceStates = {
+  waiting: "wurde nicht gestartet", reading: "", stopped: "wurde vorzeitig beendet", expired: "ist abgelaufen",
+  exhausted: "hat das Limit der Freigabe erreicht", lost: "ist nicht mehr lesbar",
+} as const;
 
 export const sessionStates = {
   idle: "Bereit", running: "Läuft", waiting_for_approval: "Wartet auf Freigabe",
@@ -50,7 +72,8 @@ export type Target = {
   key: string;
   node: string;
   kind: "android" | "server";
-  domain: "stream" | "chat" | "onion";
+  // Only a phone which can be compared with a server offers "ui".
+  domain: "stream" | "chat" | "onion" | "ui";
   seconds: number;
   capture: boolean;
   // Verified by the host. Missing on an older host, which is not "offline".
@@ -102,11 +125,33 @@ export type Inspection = {
   session: { id: string; age: string | null; state: string; detail?: SessionDetail | null } | null;
 };
 
+export type Comparison = {
+  phone: string;
+  server: string;
+  running: boolean;
+  seconds: number;
+  proposal: string | null;
+  // Missing until both sources were asked.
+  finding: keyof typeof findings | null;
+  same: boolean | null;
+  ui: Observed<typeof displays[number]>;
+  stream: Observed<keyof typeof stages>;
+  work: Observed<keyof typeof stages>;
+  sources: { kind: Target["kind"]; state: keyof typeof sourceStates; gap: boolean }[];
+  // Signed milliseconds since the start. Without "from" the begin is unknown.
+  events: {
+    source: Target["kind"]; stage: keyof typeof stages;
+    from: string | null; to: string; certain: boolean; round: number | null;
+  }[];
+};
+
 export type Diagnostics = {
   endpoints: Target[];
   truncated?: boolean;
   invitation: { code: string; seconds: number } | null;
   inspection: Inspection | null;
+  // Missing on an older server.
+  compare?: Comparison | null;
 };
 
 function duration(value: number, min = 1, max = 600) {
@@ -115,6 +160,10 @@ function duration(value: number, min = 1, max = 600) {
 
 function counter(value: unknown): value is string {
   return typeof value === "string" && /^(?:0|[1-9]\d{0,19})$/.test(value);
+}
+
+function signed(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|-?[1-9]\d{0,18})$/.test(value);
 }
 
 function known(names: object, value: unknown): boolean {
@@ -183,17 +232,45 @@ function verified(target: Target): boolean {
     && (presence === "reachable" ? rights.read : !granted.includes(true));
 }
 
+/** Whether a phone or a server can take part in a comparison. */
+export function comparable(target: Target, kind: Target["kind"]): boolean {
+  return target.kind === kind && target.capture && target.presence === "reachable"
+    && (kind === "server" || target.domain === "ui");
+}
+
+function compared(value: Comparison, endpoints: Target[]): boolean {
+  const display = (stage: unknown) => (displays as readonly unknown[]).includes(stage);
+  const step = (stage: unknown) => known(stages, stage) && !display(stage);
+  const source = (kind: unknown) => kind === "android" || kind === "server";
+  const { sources, events, proposal, finding, running } = value;
+  return isToken(value.phone) && isToken(value.server) && value.phone !== value.server
+    && typeof running === "boolean" && duration(value.seconds)
+    // A row may vanish later. An open review needs both.
+    && (proposal === null || (isToken(proposal) && !running && finding === null
+      && [value.phone, value.server].every(key => endpoints.some(e => e.key === key && reachable(e)))))
+    && (finding === null ? !running : known(findings, finding))
+    && (value.same === null || typeof value.same === "boolean")
+    && seen(value.ui, display) && seen(value.stream, step) && seen(value.work, step)
+    && Array.isArray(sources) && sources.length <= 2
+    && sources.every(e => source(e.kind) && known(sourceStates, e.state) && typeof e.gap === "boolean")
+    && Array.isArray(events) && events.length <= 512
+    && events.every(e => source(e.source) && known(stages, e.stage)
+      && (e.from === null || signed(e.from)) && signed(e.to) && typeof e.certain === "boolean"
+      && (e.round === null || duration(e.round, 1, 65_535)));
+}
+
 export function readDiagnostics(value: unknown): Diagnostics {
   const data = value as Diagnostics;
   const { endpoints, invitation, inspection } = data;
   if (!Array.isArray(endpoints) || endpoints.length > 12
     || new Set(endpoints.map(e => e.key)).size !== endpoints.length
     || endpoints.some(e => !isToken(e.key) || !duration(e.seconds) || typeof e.capture !== "boolean"
-      || !["android", "server"].includes(e.kind) || !["stream", "chat", "onion"].includes(e.domain)
+      || !["android", "server"].includes(e.kind) || !["stream", "chat", "onion", "ui"].includes(e.domain)
       || typeof e.node !== "string" || !e.node || e.node.length > 128 || !verified(e))
     || (data.truncated !== undefined && typeof data.truncated !== "boolean")
     || (invitation !== null && (typeof invitation.code !== "string" || !/^[1-9]\d{15}$/.test(invitation.code)
-      || !duration(invitation.seconds, 0, 120)))) throw Error();
+      || !duration(invitation.seconds, 0, 120)))
+    || (data.compare != null && !compared(data.compare, endpoints))) throw Error();
   if (inspection === null) return data;
   const { events, receipt, proposal, cursor, dropped, state } = inspection;
   const row = endpoints.find(e => e.key === inspection.key);

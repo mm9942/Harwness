@@ -4,6 +4,7 @@ mod advisory;
 mod containment;
 mod defense_audit;
 mod handoff;
+mod history;
 mod incident;
 mod origin;
 mod owner;
@@ -1133,6 +1134,8 @@ pub struct DodWatch {
     route: DodRoute,
     metrics: Option<Arc<DispatchMetrics>>,
     live: Mutex<Live>,
+    /// Never locked together with `live`.
+    history: Mutex<history::History>,
 }
 
 impl std::fmt::Debug for DodWatch {
@@ -1212,6 +1215,7 @@ impl DodWatch {
                 followed_unix: None,
                 stop: None,
             }),
+            history: Mutex::new(history::History::new()),
         };
         owner.recover()?;
         if let Some(source) = &owner.source {
@@ -1252,6 +1256,7 @@ impl DodWatch {
                 followed_unix: None,
                 stop: None,
             }),
+            history: Mutex::new(history::History::new()),
         })
     }
 
@@ -1718,6 +1723,41 @@ impl DodWatch {
         }
     }
 
+    /// Journal rows that are on disk. The rows of a poisoned owner may not be,
+    /// and after a reload their numbers name other rows.
+    fn committed_journal(&self) -> Option<history::Journal> {
+        let live = self.live.lock().ok()?;
+        (!live.poisoned).then(|| history::Journal {
+            epoch: live.header.epoch.clone(),
+            rows: live.header.journal.clone(),
+        })
+    }
+
+    /// Bring the readable history up to date, also while the dispatcher is
+    /// stopped. A failure stays in the history. Only the worker may call this.
+    fn record_history(&self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        // Copied before the export is read, which then covers what it names.
+        let journal = self.committed_journal();
+        history::follow(
+            &self.history,
+            &self.ns,
+            source,
+            journal,
+            OffsetDateTime::now_utc(),
+        );
+    }
+
+    fn history_page(
+        &self,
+        request: &wire::HistoryRequest,
+        include_origin: bool,
+    ) -> Option<(wire::HistoryPage, Vec<wire::HistoryCursor>)> {
+        history::page(&self.history, request, include_origin)
+    }
+
     /// Drive source polling and bounded model runs until explicit cancellation.
     /// The caller must await this future before releasing the host lease or
     /// flushing its telemetry. Blocking commits are always joined.
@@ -1770,6 +1810,11 @@ impl DodWatch {
                                 while active.join_next().await.is_some() {}
                             }
                         }
+                    }
+                    // Also after a failure, and never ahead of the jobs above.
+                    if !cancel.is_cancelled() {
+                        let owner = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || owner.record_history()).await;
                     }
                     next.as_mut().reset(tokio::time::Instant::now() + delay);
                 }
@@ -2801,7 +2846,7 @@ mod tests {
     }
 
     /// A notice-only row with an identity of its own.
-    fn notice(seq: u64) -> io::Result<FindingLine> {
+    pub(super) fn notice(seq: u64) -> io::Result<FindingLine> {
         let mut row = line(seq, 4)?;
         row.finding_id = FindingId::new();
         row.dispatch = None;
@@ -2864,14 +2909,14 @@ mod tests {
     }
 
     /// A real export directory next to an owner that reads it like `poll`.
-    struct Export {
-        dir: tempfile::TempDir,
-        source: DodSystemSource,
-        now: OffsetDateTime,
+    pub(super) struct Export {
+        pub(super) dir: tempfile::TempDir,
+        pub(super) source: DodSystemSource,
+        pub(super) now: OffsetDateTime,
     }
 
     impl Export {
-        fn new() -> io::Result<Self> {
+        pub(super) fn new() -> io::Result<Self> {
             let dir = tempfile::tempdir()?;
             let host = harw_types::HostId::try_from_str("host-a").map_err(|_| invalid())?;
             let uid = dir.path().metadata()?.uid();
@@ -2883,14 +2928,14 @@ mod tests {
             Ok(Self { dir, source, now })
         }
 
-        fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        pub(super) fn write(&self, bytes: &[u8]) -> io::Result<()> {
             use std::os::unix::fs::PermissionsExt as _;
             let path = self.dir.path().join("findings.jsonl");
             fs::write(&path, bytes)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         }
 
-        fn poll(&self, owner: &DodWatch) -> io::Result<()> {
+        pub(super) fn poll(&self, owner: &DodWatch) -> io::Result<()> {
             let capture = self.source.tail(self.now)?.ok_or_else(invalid)?;
             assert!(!capture.unstable);
             owner.ingest_capture(capture, self.unix(), true)
@@ -2901,7 +2946,7 @@ mod tests {
         }
     }
 
-    fn sealed(rows: &[FindingLine]) -> io::Result<Vec<u8>> {
+    pub(super) fn sealed(rows: &[FindingLine]) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for row in rows {
             serde_json::to_writer(&mut bytes, row)?;
@@ -2911,14 +2956,14 @@ mod tests {
     }
 
     /// The start of one record glued to another whole record in one line.
-    fn glued(first: u64, second: u64) -> io::Result<Vec<u8>> {
+    pub(super) fn glued(first: u64, second: u64) -> io::Result<Vec<u8>> {
         let first = sealed(&[notice(first)?])?;
         let mut bytes = first.get(..200).ok_or_else(invalid)?.to_vec();
         bytes.extend(sealed(&[notice(second)?])?);
         Ok(bytes)
     }
 
-    fn notices(seqs: std::ops::RangeInclusive<u64>) -> io::Result<Vec<FindingLine>> {
+    pub(super) fn notices(seqs: std::ops::RangeInclusive<u64>) -> io::Result<Vec<FindingLine>> {
         seqs.map(notice).collect()
     }
 

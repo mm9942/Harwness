@@ -75,7 +75,8 @@ impl PersonalUiaCatalog {
 
     /// Gate for a new job, cycle or delegation. Reattaching to admitted work,
     /// observing it and conversation do not use this check. The locking
-    /// requirement of [`Self::work_intake`] applies.
+    /// requirement of [`Self::work_intake`] applies. The owner's background
+    /// policy applies as well.
     ///
     /// # Errors
     /// Denies paused work and refuses an unreadable state.
@@ -83,7 +84,10 @@ impl PersonalUiaCatalog {
         if self.work_intake(record)?.paused {
             return Err(HostError::Denied("Personal UIA new work is paused".into()));
         }
-        Ok(())
+        self.require_background(
+            record,
+            harw_protocol::uia::AssistantBackgroundMode::ApprovedWork,
+        )
     }
 
     /// Caller holds the exact owner membership, coordinator and durable

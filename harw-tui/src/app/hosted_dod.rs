@@ -5,6 +5,7 @@ mod audit;
 mod counts;
 mod detail;
 mod observations;
+pub use assignments::detail_lines;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -721,6 +722,10 @@ impl HostedDod {
         } else {
             (0, "")
         };
+        if offset > 0 {
+            // The action line can be out of view.
+            self.row_action.painted.set(false);
+        }
         frame.render_widget(paragraph.scroll((offset, 0)), body);
         let footer = Rect::new(inner.x, body.bottom(), inner.width, inner.height.min(2));
         frame.render_widget(

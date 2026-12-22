@@ -706,6 +706,21 @@ impl SessionPort for RemotePort {
                     "DoD assignments not negotiated".into(),
                 ));
             }
+            if request.include_assigned_details
+                && ![features::DOD_ASSIGNED_V1, features::DOD_ASSIGNED_DETAIL_V1]
+                    .iter()
+                    .all(|name| {
+                        self.connection
+                            .hello_ack()
+                            .features
+                            .iter()
+                            .any(|f| f == name)
+                    })
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD assignment details not negotiated".into(),
+                ));
+            }
             if request.include_inbox
                 && !self
                     .connection
@@ -814,11 +829,23 @@ impl SessionPort for RemotePort {
                     "unsolicited DoD assignment".into(),
                 ));
             }
-            snapshot.validate()?;
-            if request.assignments_only && snapshot.clone().into_assignment_view()? != snapshot {
+            if !snapshot.assigned_details.is_empty() && !request.include_assigned_details {
                 return Err(harw_protocol::PortError::Protocol(
-                    "unrequested DoD assignment data".into(),
+                    "unsolicited DoD assignment detail".into(),
                 ));
+            }
+            snapshot.validate()?;
+            if request.assignments_only {
+                let view = if request.include_assigned_details {
+                    snapshot.clone().into_assignment_detail_view()?
+                } else {
+                    snapshot.clone().into_assignment_view()?
+                };
+                if view != snapshot {
+                    return Err(harw_protocol::PortError::Protocol(
+                        "unrequested DoD assignment data".into(),
+                    ));
+                }
             }
             snapshot.validate_replay(request.feed.as_ref())?;
             snapshot.validate_verdict_page(request.verdict_before.as_ref())?;

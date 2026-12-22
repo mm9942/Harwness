@@ -367,6 +367,7 @@ fn ipc_stopped_owner_says_why_and_refuses_an_answer() -> TestResult {
         &Request::Snapshot {
             request: wire::SnapshotRequest {
                 include_inbox: true,
+                history: Some(wire::HistoryRequest::default()),
                 ..Default::default()
             },
             options: DodOwnerReadOptions::default(),
@@ -378,6 +379,9 @@ fn ipc_stopped_owner_says_why_and_refuses_an_answer() -> TestResult {
     };
     snapshot.validate()?;
     assert_eq!(snapshot.inbox, None);
+    // The history does not need the dispatcher. Without a source it stays empty.
+    let history = snapshot.history.ok_or("history")?;
+    assert!(history.rows.is_empty() && !history.complete);
     let dispatcher = snapshot.dispatcher.ok_or("dispatcher")?;
     assert_eq!(dispatcher.state, wire::DispatcherState::Stopped);
     assert_eq!(dispatcher.stop, Some(wire::DispatcherStop::RunUnsettled));
@@ -522,7 +526,9 @@ fn an_older_owner_service_is_asked_again_once_and_remembered() -> TestResult {
         &newer,
         vec![("first", Script::Close), ("first", answered())],
     );
-    assert_eq!(asked.result?, wire::Snapshot::no_assignments());
+    let snapshot = asked.result?;
+    assert_eq!(snapshot.history, None);
+    assert_eq!(snapshot, wire::Snapshot::no_assignments());
     assert_eq!(asked.opens, 2);
     assert_eq!(asked.reads, [newer.clone(), older.clone()]);
 

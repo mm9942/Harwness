@@ -296,7 +296,7 @@ impl Fixture {
     }
 
     async fn post(&self, path: &str, fields: &[(&str, &str)]) -> Test<Reply> {
-        let body = format!("csrf={}&{}", encode(&[("t", CSRF)]).replace("t=", ""), encode(fields));
+        let body = encode(&[&[("csrf", CSRF)][..], fields].concat());
         self.send(Method::POST, path, &body).await
     }
 

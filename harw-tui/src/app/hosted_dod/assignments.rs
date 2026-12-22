@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodPageCursor, DodSnapshot};
 
 use super::{HostedDod, Tab, clean};
-use crate::i18n::tr;
+use crate::i18n::{current_language, tr};
+
+mod advice;
+pub use advice::detail_lines;
 
 pub(super) const LOCATE: &str = "Enter Recheck and locate this question in Inbox";
 
@@ -121,7 +124,12 @@ impl Guide {
         if linked {
             self.painted.replace(Some(row.clone()));
         }
-        describe(row, index, current.len(), view.as_of_unix, linked)
+        let text = describe(row, index, current.len(), view.as_of_unix, linked);
+        // The question control stays above, so it never needs scrolling.
+        let details = view
+            .assignment_details_supported
+            .then(|| detail_lines(current_language(), view.assignment_detail(row)));
+        with_details(text, details)
     }
 }
 
@@ -251,6 +259,14 @@ fn describe(
     ));
     lines.push(choose_hint().into());
     lines.join("\n")
+}
+
+/// None for an older host, whose view stays exactly as it was.
+fn with_details(text: String, details: Option<Vec<String>>) -> String {
+    match details {
+        Some(lines) => format!("{text}\n\n{}", lines.join("\n")),
+        None => text,
+    }
 }
 
 /// This page only reads. The choice belongs to the owner's assistant view.

@@ -128,7 +128,13 @@ pub use slots::{
     MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
     MobileTopicEvidence, MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun,
     MobileTopicState, MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
-    MobileTopicsReview,
+    MobileTopicsReview, MobileWatchChange, MobileWatchEvent, MobileWatchField,
+    MobileWatchFreshness, MobileWatchGap, MobileWatchGapReason, MobileWatchPredicate,
+    MobileWatchRow, MobileWatchSource, MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage,
+    MobileWatchesResult, MobileWatchesReview, MobileWorkControlCommand, MobileWorkControlJob,
+    MobileWorkControlOperation, MobileWorkControlOutcome, MobileWorkControlPage,
+    MobileWorkControlRequest, MobileWorkControlResult, MobileWorkControlReview,
+    MobileWorkControlRights,
 };
 pub use workbench::{
     MobilePersonalUiaChecklistItem, MobilePersonalUiaFullNote, MobilePersonalUiaNote,

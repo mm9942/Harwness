@@ -47,7 +47,7 @@ Agents and knowledge
   uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
       | revoke-personal | export-personal-reference | capabilities
-      | budget | work | memory | persona | cycle-personal | team  (Linux with Onion)
+      | budget | policy | work | memory | persona | cycle-personal | team  (Linux with Onion)
   knowledge index [build [--source docs|knowledge] [--force] | status]
             | memory [ARGS…] | proposals [ARGS…]
             | diary today | diary show … | diary search … | diary agents | diary note
@@ -488,6 +488,36 @@ Team contributions are not covered yet. Work larger than a limit does not start.
 `status` shows today's use, `held` reservations and `waiting` jobs.
 `uncertain: true` marks a reservation whose process is gone. It stays charged
 until the job record settles it. Damaged budget state blocks new background work.
+
+### Limit one assistant
+
+A policy limits what one personal instance does on its own, in the background.
+Without a policy nothing changes. Conversation always works.
+
+```text
+harw uia policy --device DEVICE [--instance I] show
+harw uia policy --device DEVICE [--instance I] set [FIELDS] [--confirm TOKEN]
+harw uia policy --device DEVICE [--instance I] pause [--confirm]
+harw uia policy --device DEVICE [--instance I] resume [--confirm TOKEN]
+harw uia policy --device DEVICE [--instance I] share --access read|restrict|manage|off [--confirm TOKEN]
+```
+
+`set` changes only the fields you name, after a preview. A list option replaces
+its whole list. `none` removes a limit.
+
+| Option of `set` | Effect |
+|---|---|
+| `--background off\|observe\|approved-work` | `off` starts nothing. `observe` allows checks and conversation openings. `approved-work` also allows approved jobs. |
+| `--memory-capture on\|off` | Whether messages may store new preferences. |
+| `--research suggest-only\|authorized` | Whether recurring research may run. A single check that you ask for is always possible. |
+| `--topic`, `--source`, `--project`, `--session` | Allowed topics, host names, project paths and sessions. `--any-topic` and its siblings lift the limit, `--no-topic` and its siblings allow none. |
+| `--model-calls`, `--tokens`, `--cost-usd`, `--wall-secs` | Daily limits of this instance, in addition to the shared budget. |
+
+Topics limit research and conversation openings, not jobs, because a job has no
+topic. Conversation is not metered. Evidence of an active schedule stays until
+the schedule ends. `--memory-days` is not available yet. `pause` loses no work:
+it continues after `resume`. `share` lets one device show, narrow or manage the
+policy. It ends with the access of that device.
 
 ### Compare the answers of several assistants
 

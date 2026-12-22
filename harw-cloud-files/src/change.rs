@@ -178,10 +178,15 @@ fn renamed(path: &str, name: &str) -> String {
 }
 /// Over the complete request, so the same ID with other content is a conflict.
 fn request_digest(change: &Change) -> Result<[u8; 32]> {
-    let request = HostRequest::Change(change.clone())
+    let mut request = HostRequest::Change(change.clone())
         .encode()
         .map_err(|_| HostRefusal::Unsupported)?;
-    Ok(blake3::hash(&request).into())
+    let digest = blake3::hash(&request).into();
+    // The encoded request holds the text, so it is wiped (best effort).
+    // `black_box` keeps the optimizer from dropping writes that nobody reads.
+    request.fill(0);
+    let _ = std::hint::black_box(request.as_slice());
+    Ok(digest)
 }
 /// Audit words. They never contain anything from the client.
 fn action(op: &ChangeOp) -> &'static str {
@@ -532,7 +537,10 @@ impl<'a> Run<'a> {
         if !self.account.allowed(&self.prefix.join(path)) {
             return Err(HostRefusal::Changed);
         }
-        let folder = self.account.open_parent(&self.root, path).map_err(changed)?;
+        let folder = self
+            .account
+            .open_parent(&self.root, path)
+            .map_err(changed)?;
         let object = self.account.open_entry(&self.root, path).map_err(changed)?;
         let metadata = object.metadata().map_err(changed)?;
         if revision(&metadata) != *expected {
@@ -641,7 +649,10 @@ impl<'a> Run<'a> {
         let to = if replace {
             let path = Path::new(path);
             Place {
-                folder: self.account.open_parent(&self.root, path).map_err(changed)?,
+                folder: self
+                    .account
+                    .open_parent(&self.root, path)
+                    .map_err(changed)?,
                 name: leaf(path)?.to_owned(),
                 source: Source::Export(path.to_owned()),
             }
@@ -741,18 +752,10 @@ impl<'a> Run<'a> {
     }
     /// A row that cannot be deleted only makes `clean_up` look once more.
     fn forget(&self, leftover: &Path) {
-        let _ = self
-            .host
-            .policy
-            .forget_leftover(&self.export.id, leftover);
+        let _ = self.host.policy.forget_leftover(&self.export.id, leftover);
     }
     /// Commits a move of an existing object. `undo` runs only if nothing moved.
-    fn carry_out(
-        &self,
-        change: &Change,
-        step: &Step,
-        undo: impl FnOnce(),
-    ) -> Result<ChangeResult> {
+    fn carry_out(&self, change: &Change, step: &Step, undo: impl FnOnce()) -> Result<ChangeResult> {
         match self.commit(step) {
             Ok(done) => {
                 self.settle(change, &step.to, done.recorded);
@@ -877,11 +880,11 @@ impl<'a> Run<'a> {
     }
     /// Ends the change for good. It is never run again.
     fn give_up(&self) -> HostRefusal {
-        match self.host.policy.finish_change(
-            self.device,
-            self.change_id,
-            ChangeOutcome::Unknown,
-        ) {
+        match self
+            .host
+            .policy
+            .finish_change(self.device, self.change_id, ChangeOutcome::Unknown)
+        {
             Ok(()) => HostRefusal::OutcomeUnknown,
             Err(_) => HostRefusal::Unavailable,
         }
@@ -1017,9 +1020,8 @@ impl<'a> Run<'a> {
         let entry = |path: &Path| self.place(Source::Export(path.to_owned()), leaf(path)?);
         let beside = |mark| self.place(Source::Export(path.to_owned()), &self.hidden_name(mark));
         let trash = |name: &OsStr| self.place(Source::Trash(TRASH.into()), name);
-        let item = |id: &str, name: &OsStr| {
-            self.place(Source::Trash(Path::new(TRASH).join(id)), name)
-        };
+        let item =
+            |id: &str, name: &OsStr| self.place(Source::Trash(Path::new(TRASH).join(id)), name);
         Ok(match &change.op {
             ChangeOp::CreateFile { .. } | ChangeOp::CreateFolder | ChangeOp::EditText(_) => {
                 (beside(NEW)?, entry(path)?)
@@ -1047,10 +1049,7 @@ impl<'a> Run<'a> {
                         }
                     }
                 }
-                (
-                    from.filter(|place| !place.name.is_empty()),
-                    entry(path)?,
-                )
+                (from.filter(|place| !place.name.is_empty()), entry(path)?)
             }
             ChangeOp::Purge { trash_id } => (
                 trash(OsStr::new(trash_id))?,

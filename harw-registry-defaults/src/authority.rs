@@ -687,6 +687,10 @@ fn delegation_targets_of(tables: &toml::Table) -> Option<Vec<String>> {
 ///   `gateway.*`: lesende `harw-ops`-Operationen über den Harw-DoD-Export
 ///   außerhalb des Workspace, ohne Sandbox-Recht; ihre Zulassung regeln
 ///   [`crate::profile::dod_tools_for_role`] und die Operations-Registry.
+/// - `agent.grant`, `agent.revoke_grant`
+///   ([`crate::profile::AGENT_GRANT_TOOLS`]) → `None`: sie wirken in der
+///   Laufzeit auf das, was ein Orchestrator weitergeben darf, nicht auf ein
+///   Sandbox-Recht. `None` heißt auch: sie sind selbst nie gewährbar.
 ///
 /// Die Deps- und Lens-Zuordnung prüft ein Test zusätzlich gegen die
 /// `TOOL_PERMISSIONS`-Konstanten der Provider (andere Quelle als diese Tabelle).
@@ -1104,6 +1108,9 @@ mod tests {
         // eigene Hintergrund-Agenten; die Grenze zieht der Spawner.
         assert_eq!(tool_permission("agent.status"), None);
         assert_eq!(tool_permission("agent.cancel"), None);
+        // Befristete Rechte: Sache der Laufzeit, nie selbst gewährbar.
+        assert_eq!(tool_permission("agent.grant"), None);
+        assert_eq!(tool_permission("agent.revoke_grant"), None);
     }
 
     /// PL-100 WP 3.5 (Review 5816599222, Befund C): `job.suspend` und

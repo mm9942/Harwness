@@ -140,6 +140,22 @@ enum Action {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Vergleicht Handy und Server für dasselbe Gespräch und nennt die Stelle,
+    /// an der es steht. Endet mit Strg+C oder nach der gewählten Dauer.
+    Compare {
+        /// Kennung des Handys aus „harw diagnose list“.
+        #[arg(long)]
+        phone: String,
+        /// Kennung des Servers aus „harw diagnose list“.
+        #[arg(long)]
+        server: String,
+        /// Höchstdauer der Erfassung auf beiden Geräten.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(5..=600))]
+        seconds: u16,
+        /// Zweck der Erfassung. Ohne Angabe gilt „stalled“.
+        #[arg(long, value_enum)]
+        purpose: Option<Purpose>,
+    },
     /// Beendet eine dauerhafte Freigabe eines Handys für dieses Gerät.
     Withdraw {
         /// Nummer der dauerhaften Freigabe aus „harw diagnose list“.
@@ -189,6 +205,7 @@ impl Args {
                 | Action::Trace { .. }
                 | Action::Logs { follow: true, .. }
                 | Action::Tui { .. }
+                | Action::Compare { .. }
         )
     }
 }

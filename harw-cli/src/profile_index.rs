@@ -61,7 +61,8 @@ use harw_session_host::index::{
     ResolvedProject, ThreadOrigin, decode_cursor, encode_cursor,
 };
 use harw_session_store::{
-    PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta, session_part,
+    PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta,
+    part_sessions_root, session_part,
 };
 use harw_types::SessionId;
 use jiff::Timestamp;
@@ -1047,8 +1048,9 @@ impl ProjectScope {
     }
 
     fn is_ordinary(&self, folder: &Path) -> bool {
-        self.context(folder)
-            .is_some_and(|context| context.state() != MemoryState::Isolated && context.allows_turn())
+        self.context(folder).is_some_and(|context| {
+            context.state() != MemoryState::Isolated && context.allows_turn()
+        })
     }
 
     fn records(&self) -> ProjectMemoryResult<Vec<ProjectRecord>> {
@@ -1971,9 +1973,9 @@ impl FsProfileIndex {
         let folder = |path: Option<PathBuf>| path.filter(|path| !path.as_os_str().is_empty());
         let mut locations = Vec::new();
         for root in self.session_roots(scope)? {
-            let mut sessions = ordinary_sessions(&root)?;
+            let mut sessions = recorded_sessions(&root, None)?;
             for part in &parts {
-                sessions.extend(list_sessions(&root, Some(part)).ok()?);
+                sessions.extend(recorded_sessions(&root, Some(part))?);
             }
             for id in sessions {
                 let saved = match meta::load(&root, &id).ok()? {
@@ -2004,7 +2006,7 @@ impl FsProfileIndex {
         for sessions_root in self.session_roots(scope)? {
             for part in &parts {
                 let mut groups: BTreeMap<usize, Vec<SessionId>> = BTreeMap::new();
-                for id in list_sessions(&sessions_root, Some(part)).ok()? {
+                for id in recorded_sessions(&sessions_root, Some(part))? {
                     let stored = meta::load(&sessions_root, &id).ok()?;
                     let root = match stored.and_then(|saved| saved.project_root) {
                         Some(folder) => work
@@ -2308,8 +2310,11 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         }) else {
             return change_outcome(Err(Stop::Unavailable));
         };
-        if let Some(stop) = stale_target(&known, params.project_id.as_ref(), params.expected_revision)
-        {
+        if let Some(stop) = stale_target(
+            &known,
+            params.project_id.as_ref(),
+            params.expected_revision,
+        ) {
             return change_outcome(Err(stop));
         }
 
@@ -2713,7 +2718,8 @@ fn stored_epoch(wire: NonZeroU64) -> u64 {
 /// `label`, wenn die Leitung ihn annimmt, sonst `fallback`.
 fn wire_label(label: &str, fallback: &str) -> String {
     let valid = (1..=256).contains(&label.len()) && !label.chars().any(char::is_control);
-    if valid { label } else { fallback }.to_owned()
+    let text = if valid { label } else { fallback };
+    text.to_owned()
 }
 
 /// Ordnername für ein neues Projekt: `a-z0-9`, alles andere wird zu einem `-`.
@@ -2770,23 +2776,32 @@ fn folder_time(folder: &Path) -> Timestamp {
         .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
-/// Gewöhnliche Sessions in `root`, auch solche, die bisher nur einen Sidecar haben.
-fn ordinary_sessions(root: &Path) -> Option<HashSet<SessionId>> {
-    let mut sessions: HashSet<SessionId> = list_sessions(root, None).ok()?.into_iter().collect();
-    let entries = match std::fs::read_dir(root) {
+/// Sessions in `root`, gewöhnliche oder die eines Teils, auch solche, die bisher nur einen
+/// Sidecar haben. `None`, wenn eine Zuordnung nicht prüfbar ist.
+fn recorded_sessions(root: &Path, part: Option<&SessionPart>) -> Option<HashSet<SessionId>> {
+    let mut sessions: HashSet<SessionId> = list_sessions(root, part).ok()?.into_iter().collect();
+    let directory = match part {
+        None => root.to_path_buf(),
+        Some(part) => match part_sessions_root(root, part).ok()? {
+            Some(directory) => directory,
+            None => return Some(sessions),
+        },
+    };
+    let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(sessions),
         Err(_) => return None,
     };
     for entry in entries {
-        if let Some(id) = entry
-            .ok()?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_suffix(META_SUFFIX))
-        {
-            sessions.insert(SessionId::from_str(id));
+        let name = entry.ok()?.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(META_SUFFIX)) else {
+            continue;
+        };
+        let id = SessionId::from_str(id);
+        if part.is_some() && session_part(root, &id).ok()?.as_ref() != part {
+            return None;
         }
+        sessions.insert(id);
     }
     Some(sessions)
 }
@@ -3032,6 +3047,7 @@ mod tests {
     use harw_types::ThreadRef;
 
     use super::*;
+    use crate::runtime_entry::memory_fixture::World;
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -4264,5 +4280,679 @@ mod tests {
         assert!(all(&index)?.is_empty());
         assert!(index.newest(5)?.is_empty());
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Projekte mit eigenem Gedächtnis
+    // -----------------------------------------------------------------------
+
+    /// Ein Home, dessen Host den Ordner `projects` teilt.
+    struct Shared {
+        world: World,
+        parent: PathBuf,
+        sessions: PathBuf,
+        index: FsProfileIndex,
+    }
+
+    impl Shared {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let world = World::new()?;
+            let parent = world.folder("projects")?;
+            let sessions = world.sessions()?;
+            std::fs::create_dir_all(&sessions)?;
+            let index =
+                Self::plain(&sessions, &parent).with_project_memory(&world.home, Vec::new());
+            assert!(index.project_memory().is_some());
+            Ok(Self {
+                world,
+                parent,
+                sessions,
+                index,
+            })
+        }
+
+        /// Derselbe Ordner für einen Index, der das Home nicht kennt.
+        fn plain(sessions: &Path, parent: &Path) -> FsProfileIndex {
+            FsProfileIndex::open(
+                sessions.to_path_buf(),
+                IndexOptions {
+                    new_project_root: Some(parent.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+            )
+        }
+
+        fn create(
+            &self,
+            params: &wire::ProjectCreateParams,
+            confirmed: bool,
+        ) -> Result<ProjectMemoryOutcome<ProjectCreateResult>, HostError> {
+            self.index.create(params, confirmed, &admit)
+        }
+
+        /// Ein neues isoliertes Projekt, über den Host angelegt.
+        fn isolated(&self, name: &str) -> Result<ProjectMemoryView, Box<dyn Error>> {
+            let request = request(name, name, wire::ProjectMemoryChoice::Isolated);
+            created_view(self.create(&request, false)?)
+        }
+
+        fn view(&self, key: &str) -> Result<ProjectMemoryView, HostError> {
+            self.index.view(&target(key))
+        }
+
+        fn update(
+            &self,
+            view: &ProjectMemoryView,
+            change: PolicyChange,
+            sources: Option<Vec<wire::ProjectSourceSelection>>,
+            confirmed: bool,
+        ) -> Result<ProjectMemoryOutcome<ProjectMemoryChange>, HostError> {
+            let params = wire::ProjectMemoryUpdateParams {
+                target: target(&view.project_key),
+                project_id: view.project_id.clone(),
+                expected_revision: view.revision,
+                read_general: change.read_general,
+                include_unknown_origin: change.include_unknown_origin,
+                read_projects: change.read_projects,
+                released: change.released,
+                sources,
+                confirmation: None,
+            };
+            self.index.update(&params, confirmed, &admit)
+        }
+
+        /// Eine Session, wie der Host sie in `folder` anlegt.
+        fn session(&self, folder: &Path, id: &str) -> Result<SessionId, Box<dyn Error>> {
+            let session = SessionId::from_str(id);
+            let key = project_key(folder);
+            self.index.bind_new_session(
+                &session,
+                &ResolvedProject {
+                    project_key: key.clone(),
+                    label: String::new(),
+                    project_root: folder.to_path_buf(),
+                },
+            )?;
+            let transcript = TranscriptStore::new(&self.sessions).transcript_path(&session)?;
+            let directory = transcript.parent().ok_or("session directory missing")?;
+            let folder = folder.to_str().ok_or("folder is not UTF-8")?;
+            write_session(
+                directory,
+                id,
+                &Spec {
+                    project: Some((folder, &key)),
+                    cwd: Some(folder),
+                    ..visible_spec()
+                },
+            )?;
+            Ok(session)
+        }
+    }
+
+    fn admit() -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn request(
+        id: &str,
+        name: &str,
+        memory: wire::ProjectMemoryChoice,
+    ) -> wire::ProjectCreateParams {
+        wire::ProjectCreateParams {
+            request_id: id.to_owned(),
+            name: name.to_owned(),
+            memory,
+            read_general: false,
+            read_projects: false,
+            released: false,
+            instance_id: None,
+            confirmation: None,
+        }
+    }
+
+    fn target(key: &str) -> wire::ProjectMemoryTarget {
+        wire::ProjectMemoryTarget {
+            project_key: key.to_owned(),
+            instance_id: None,
+        }
+    }
+
+    fn created_view(
+        outcome: ProjectMemoryOutcome<ProjectCreateResult>,
+    ) -> Result<ProjectMemoryView, Box<dyn Error>> {
+        match outcome {
+            ProjectMemoryOutcome::Done(ProjectCreateResult::Created { memory, .. }) => Ok(*memory),
+            _ => Err("the project was not created".into()),
+        }
+    }
+
+    fn applied(
+        outcome: ProjectMemoryOutcome<ProjectMemoryChange>,
+    ) -> Result<ProjectMemoryView, Box<dyn Error>> {
+        match outcome {
+            ProjectMemoryOutcome::Done(ProjectMemoryChange::Applied { memory }) => Ok(*memory),
+            _ => Err("the change was not applied".into()),
+        }
+    }
+
+    fn is_refused(
+        outcome: &ProjectMemoryOutcome<ProjectCreateResult>,
+        expected: ProjectCreateRefusal,
+    ) -> bool {
+        matches!(
+            outcome,
+            ProjectMemoryOutcome::Done(ProjectCreateResult::Refused { reason, .. })
+                if *reason == expected
+        )
+    }
+
+    fn is_unavailable(outcome: &ProjectMemoryOutcome<ProjectMemoryChange>) -> bool {
+        matches!(
+            outcome,
+            ProjectMemoryOutcome::Done(ProjectMemoryChange::Unavailable)
+        )
+    }
+
+    fn release(on: bool) -> PolicyChange {
+        PolicyChange {
+            released: Some(on),
+            ..PolicyChange::default()
+        }
+    }
+
+    fn children(folder: &Path) -> Result<usize, Box<dyn Error>> {
+        Ok(std::fs::read_dir(folder)?.count())
+    }
+
+    #[test]
+    fn ordinary_methods_never_show_or_open_an_isolated_project() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let id = shared.session(&folder, "sess-garden")?;
+        let index = &shared.index;
+
+        assert!(all(index)?.is_empty());
+        assert!(index.newest(5)?.is_empty());
+        assert!(index.row(&id)?.is_none());
+        assert!(index.projects(&ProjectsParams::default())?.projects.is_empty());
+        for key in ["garden", view.project_key.as_str()] {
+            assert!(index.resolve_project(key)?.is_none());
+            assert!(index.resolve_existing_project(key)?.is_none());
+        }
+        assert_eq!(children(&shared.parent)?, 1);
+        assert_eq!(index.workdir(&id)?, Some(folder));
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_known_home_a_marker_alone_refuses_the_folder() -> TestResult {
+        let shared = Shared::new()?;
+        shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let id = shared.session(&folder, "sess-garden")?;
+        let index = Shared::plain(&shared.sessions, &shared.parent);
+
+        assert!(index.project_memory().is_none());
+        assert!(index.resolve_project("garden")?.is_none());
+        assert!(index.workdir(&id)?.is_none());
+        assert!(index.row_with_isolated(&id)?.is_none());
+        assert!(index.session_badge(&id)?.is_none());
+        let page = index.projects_with_isolated(&ProjectsParams::default())?;
+        assert!(page.projects.is_empty());
+        let project = ResolvedProject {
+            project_key: project_key(&folder),
+            label: String::new(),
+            project_root: folder,
+        };
+        assert!(matches!(
+            index.bind_new_session(&SessionId::from_str("sess-new"), &project),
+            Err(HostError::Denied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_projects_are_listed_and_paged_with_ordinary_ones() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let empty = shared.isolated("Empty")?;
+        let garden = shared.parent.join("garden");
+        let notes = shared.world.folder("projects/notes")?;
+        for number in 0..3 {
+            shared.session(&garden, &format!("sess-g{number}"))?;
+            shared.session(&notes, &format!("sess-n{number}"))?;
+        }
+
+        let projects = shared
+            .index
+            .projects_with_isolated(&ProjectsParams::default())?
+            .projects;
+        assert_eq!(projects.len(), 3);
+        let summary = |key: &str| projects.iter().find(|project| project.project_key == key);
+        let listed = summary(&view.project_key).ok_or("isolated project missing")?;
+        assert_eq!((listed.label.as_str(), listed.session_count), ("Garden", 3));
+        let badge = listed.memory.as_ref().ok_or("badge missing")?;
+        assert_eq!(badge.state, ProjectMemoryState::Isolated);
+        assert_eq!(badge.part_id, view.part_id);
+        let listed = summary(&empty.project_key).ok_or("empty project missing")?;
+        assert_eq!(listed.session_count, 0);
+        let listed = summary(&project_key(&notes)).ok_or("ordinary project missing")?;
+        assert!(listed.memory.is_none());
+
+        let mut params = PageParams {
+            limit: Some(2),
+            ..PageParams::default()
+        };
+        let mut rows = Vec::new();
+        loop {
+            let page = shared.index.page_with_isolated(&params)?;
+            rows.extend(page.rows);
+            params.cursor = page.next_cursor;
+            if params.cursor.is_none() {
+                break;
+            }
+        }
+        let distinct: HashSet<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
+        assert_eq!((rows.len(), distinct.len()), (6, 6));
+        assert!(rows.windows(2).all(|pair| {
+            pair[0].updated_at.as_millisecond() >= pair[1].updated_at.as_millisecond()
+        }));
+
+        let page = shared.index.page_with_isolated(&PageParams {
+            project_key: Some(view.project_key.clone()),
+            ..PageParams::default()
+        })?;
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0].project_label.as_deref(), Some("Garden"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_of_another_assistant_stays_hidden() -> TestResult {
+        let shared = Shared::new()?;
+        shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let foreign = shared.world.session(&folder, "sess-foreign")?;
+        let index = &shared.index;
+
+        assert!(index.row_with_isolated(&foreign)?.is_none());
+        assert!(index.session_badge(&foreign)?.is_none());
+        assert!(index.workdir(&foreign)?.is_none());
+        assert!(index.page_with_isolated(&PageParams::default())?.rows.is_empty());
+        assert!(matches!(
+            index.bind_fork(&foreign, &SessionId::from_str("sess-copy")),
+            Err(HostError::Denied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fork_stays_in_the_part_of_its_source() -> TestResult {
+        let shared = Shared::new()?;
+        shared.isolated("Garden")?;
+        let source = shared.session(&shared.parent.join("garden"), "sess-source")?;
+        let copy = SessionId::from_str("sess-copy");
+
+        shared.index.bind_fork(&source, &copy)?;
+        assert!(
+            session_part(&shared.sessions, &copy)? == session_part(&shared.sessions, &source)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_normal_project_is_created_once_and_can_be_opened() -> TestResult {
+        let shared = Shared::new()?;
+        let params = request("r1", "My Notes!", wire::ProjectMemoryChoice::Normal);
+        let view = created_view(shared.create(&params, false)?)?;
+        assert!(view.state == ProjectMemoryState::Ordinary && view.settings.is_none());
+        let opened = shared
+            .index
+            .resolve_project(&view.project_key)?
+            .ok_or("new project is not reachable")?;
+        assert_eq!(opened.project_root, shared.parent.join("my-notes"));
+
+        let again = created_view(shared.create(&params, false)?)?;
+        assert!(again.project_id == view.project_id);
+        let other = request("r1", "Other", wire::ProjectMemoryChoice::Normal);
+        assert!(is_refused(
+            &shared.create(&other, false)?,
+            ProjectCreateRefusal::RequestMismatch
+        ));
+        let known = request("r2", "My Notes!", wire::ProjectMemoryChoice::Normal);
+        assert!(is_refused(
+            &shared.create(&known, false)?,
+            ProjectCreateRefusal::KnownProject
+        ));
+        assert_eq!(children(&shared.parent)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_needs_consent_for_switches_and_is_created_once() -> TestResult {
+        let shared = Shared::new()?;
+        let params = wire::ProjectCreateParams {
+            released: true,
+            ..request("r1", "Garden", wire::ProjectMemoryChoice::Isolated)
+        };
+        assert!(matches!(
+            shared.create(&params, false)?,
+            ProjectMemoryOutcome::ConfirmFirst
+        ));
+        assert_eq!(children(&shared.parent)?, 0);
+        let view = created_view(shared.create(&params, true)?)?;
+        assert!(view.settings.is_some_and(|settings| settings.released));
+
+        // Eine Wiederholung ändert nichts und fragt nicht noch einmal.
+        let again = created_view(shared.create(&params, false)?)?;
+        assert!(again == view);
+        let other = request("r1", "Garden", wire::ProjectMemoryChoice::Isolated);
+        assert!(is_refused(
+            &shared.create(&other, false)?,
+            ProjectCreateRefusal::RequestMismatch
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_used_folder_never_becomes_an_isolated_project() -> TestResult {
+        let shared = Shared::new()?;
+        let notes = shared.world.folder("projects/notes")?;
+        shared.session(&notes, "sess-notes")?;
+        let params = request("r1", "Notes", wire::ProjectMemoryChoice::Isolated);
+        let ProjectMemoryOutcome::Done(ProjectCreateResult::Refused { reason, existing }) =
+            shared.create(&params, true)?
+        else {
+            return Err("a known folder was accepted".into());
+        };
+        assert_eq!(reason, ProjectCreateRefusal::KnownProject);
+        assert_eq!(
+            existing.map(|name| name.project_key),
+            Some(project_key(&notes))
+        );
+        assert!(shared.index.resolve_project(&project_key(&notes))?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_session_stops_the_creation_without_a_trace() -> TestResult {
+        let shared = Shared::new()?;
+        std::fs::write(shared.sessions.join("sess-broken.meta.json"), "{")?;
+        let params = request("r1", "Garden", wire::ProjectMemoryChoice::Isolated);
+        assert!(is_refused(
+            &shared.create(&params, true)?,
+            ProjectCreateRefusal::Unavailable
+        ));
+        assert_eq!(children(&shared.parent)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_creation_that_lost_its_admission_is_uncertain_and_can_be_repeated() -> TestResult {
+        let shared = Shared::new()?;
+        let params = request("r1", "Garden", wire::ProjectMemoryChoice::Isolated);
+        let steps = std::cell::Cell::new(0);
+        // Ordner und Eintrag entstehen noch, der nächste Schritt nicht mehr.
+        let admitted = || {
+            steps.set(steps.get() + 1);
+            if steps.get() > 2 {
+                Err(HostError::Revoked)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            shared.index.create(&params, false, &admitted)?,
+            ProjectMemoryOutcome::Done(ProjectCreateResult::Unknown)
+        ));
+        let key = project_key(&shared.parent.join("garden"));
+        assert!(shared.view(&key)?.state == ProjectMemoryState::Locked);
+        assert!(shared.index.resolve_isolated_project(&key)?.is_none());
+
+        let view = created_view(shared.create(&params, false)?)?;
+        assert_eq!(view.project_key, key);
+        assert!(shared.index.resolve_isolated_project(&key)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_is_pinned_to_the_release_the_owner_saw() -> TestResult {
+        let shared = Shared::new()?;
+        let source = shared.isolated("Source")?;
+        let reader = shared.isolated("Reader")?;
+        assert!(matches!(
+            shared.update(&source, release(true), None, false)?,
+            ProjectMemoryOutcome::ConfirmFirst
+        ));
+        assert!(shared.view(&source.project_key)? == source);
+        let source = applied(shared.update(&source, release(true), None, true)?)?;
+
+        let offered = shared.index.sources(&target(&reader.project_key))?.sources;
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].release_epoch.get(), 1);
+        assert!(
+            shared
+                .index
+                .sources(&target(&source.project_key))?
+                .sources
+                .is_empty()
+        );
+        let pin = wire::ProjectSourceSelection {
+            project_id: offered[0].project_id.clone(),
+            release_epoch: offered[0].release_epoch,
+        };
+        let select = PolicyChange::default();
+
+        // Beendet und neu freigegeben: die alte Zusage gilt nicht mehr.
+        let source = applied(shared.update(&source, release(false), None, false)?)?;
+        applied(shared.update(&source, release(true), None, true)?)?;
+        assert!(is_unavailable(&shared.update(
+            &reader,
+            select,
+            Some(vec![pin.clone()]),
+            true
+        )?));
+        assert!(shared.view(&reader.project_key)? == reader);
+
+        let current = shared.index.sources(&target(&reader.project_key))?.sources;
+        assert_eq!(current[0].release_epoch.get(), 2);
+        let pin = wire::ProjectSourceSelection {
+            release_epoch: current[0].release_epoch,
+            ..pin
+        };
+        assert!(matches!(
+            shared.update(&reader, select, Some(vec![pin.clone()]), false)?,
+            ProjectMemoryOutcome::ConfirmFirst
+        ));
+        let chosen = applied(shared.update(&reader, select, Some(vec![pin.clone()]), true)?)?;
+        assert!(chosen.selected == vec![pin.clone()] && chosen.revision > reader.revision);
+
+        // Veraltete Revision, dann eine Änderung ohne Inhalt.
+        assert!(matches!(
+            shared.update(&reader, select, Some(Vec::new()), true)?,
+            ProjectMemoryOutcome::Done(ProjectMemoryChange::Conflict { revision })
+                if revision == chosen.revision
+        ));
+        assert!(matches!(
+            shared.update(&chosen, select, Some(vec![pin]), false),
+            Err(HostError::Protocol(_))
+        ));
+        let cleared = applied(shared.update(&chosen, select, Some(Vec::new()), false)?)?;
+        assert!(cleared.selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_gets_a_source_but_never_a_switch() -> TestResult {
+        let shared = Shared::new()?;
+        let source = shared.isolated("Source")?;
+        applied(shared.update(&source, release(true), None, true)?)?;
+        let notes = shared.world.folder("projects/notes")?;
+        shared.session(&notes, "sess-notes")?;
+        let view = shared.view(&project_key(&notes))?;
+        assert!(view.revision == 0 && view.project_id.is_none());
+
+        assert!(matches!(
+            shared.update(&view, release(true), None, true),
+            Err(HostError::Protocol(_))
+        ));
+        let offered = shared.index.sources(&target(&view.project_key))?.sources;
+        let pins = offered
+            .iter()
+            .map(|source| wire::ProjectSourceSelection {
+                project_id: source.project_id.clone(),
+                release_epoch: source.release_epoch,
+            })
+            .collect();
+        let chosen = applied(shared.update(&view, PolicyChange::default(), Some(pins), true)?)?;
+        assert!(chosen.state == ProjectMemoryState::Ordinary);
+        assert!(chosen.selected.len() == 1 && chosen.part_id.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_needs_the_exact_name_and_closes_the_part() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let id = shared.session(&folder, "sess-garden")?;
+        let mut params = wire::ProjectMemoryDeleteParams {
+            target: target(&view.project_key),
+            project_id: view.project_id.clone().ok_or("project id missing")?,
+            part_id: view.part_id.clone().ok_or("part id missing")?,
+            expected_revision: view.revision,
+            name: "garden".to_owned(),
+            delete_chats: false,
+            confirmation: None,
+        };
+        assert!(is_unavailable(&shared.index.delete(&params, true, &admit)?));
+        params.name = "Garden".to_owned();
+        params.delete_chats = true;
+        assert!(is_unavailable(&shared.index.delete(&params, true, &admit)?));
+        params.delete_chats = false;
+        assert!(matches!(
+            shared.index.delete(&params, false, &admit)?,
+            ProjectMemoryOutcome::ConfirmFirst
+        ));
+        assert!(shared.view(&view.project_key)? == view);
+
+        let deleted = applied(shared.index.delete(&params, true, &admit)?)?;
+        assert!(deleted.state == ProjectMemoryState::Deleted);
+        assert!(deleted.revision > view.revision);
+        assert!(shared.index.workdir(&id)?.is_none());
+        assert!(shared.index.resolve_project("garden")?.is_none());
+        assert!(folder.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_project_takes_its_sessions_along() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let old = shared.parent.join("garden");
+        let new = shared.parent.join("orchard");
+        let id = shared.session(&old, "sess-garden")?;
+        std::fs::rename(&old, &new)?;
+        assert!(shared.index.workdir(&id)?.is_none());
+        assert!(shared.index.resolve_project("orchard")?.is_none());
+
+        let locked = shared.view(&project_key(&new))?;
+        assert!(locked.state == ProjectMemoryState::Locked);
+        assert!(locked.project_id == view.project_id);
+        let mut params = wire::ProjectMemoryRelinkParams {
+            project_key: view.project_key.clone(),
+            project_id: locked.project_id.clone().ok_or("project id missing")?,
+            expected_revision: locked.revision,
+            decision: ProjectFolderDecision::Moved,
+            confirmation: None,
+        };
+        // Nur ein gelisteter gesperrter Ordner ist ein Ziel.
+        assert!(is_unavailable(&shared.index.relink(&params, true, &admit)?));
+        params.project_key = locked.project_key.clone();
+        assert!(matches!(
+            shared.index.relink(&params, false, &admit)?,
+            ProjectMemoryOutcome::ConfirmFirst
+        ));
+        let moved = applied(shared.index.relink(&params, true, &admit)?)?;
+        assert!(moved.state == ProjectMemoryState::Isolated);
+        assert_eq!(moved.project_key, params.project_key);
+        assert_eq!(shared.index.workdir(&id)?, Some(new));
+        Ok(())
+    }
+
+    #[test]
+    fn a_nested_folder_can_join_the_project_around_it() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let nested = shared.parent.join("garden/tools");
+        std::fs::create_dir_all(nested.join(harw_home::project_dir_name()))?;
+        let key = project_key(&nested);
+        let locked = shared.view(&key)?;
+        assert!(locked.state == ProjectMemoryState::Locked);
+        let params = wire::ProjectMemoryRelinkParams {
+            project_key: key.clone(),
+            project_id: view.project_id.clone().ok_or("project id missing")?,
+            expected_revision: locked.revision,
+            decision: ProjectFolderDecision::PartOf,
+            confirmation: None,
+        };
+        let joined = applied(shared.index.relink(&params, true, &admit)?)?;
+        assert_eq!(joined.project_key, key);
+        assert!(joined.project_id == view.project_id);
+        assert_eq!(joined.label, "Garden");
+        Ok(())
+    }
+
+    #[test]
+    fn a_bound_session_without_its_folder_has_no_workdir() -> TestResult {
+        let shared = Shared::new()?;
+        shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let id = shared.session(&folder, "sess-garden")?;
+        std::fs::remove_dir_all(&folder)?;
+        assert!(shared.index.workdir(&id)?.is_none());
+        std::fs::create_dir(&folder)?;
+        assert!(shared.index.workdir(&id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_opens_nothing_isolated() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let folder = shared.parent.join("garden");
+        let id = shared.session(&folder, "sess-garden")?;
+        shared.world.damage_registry()?;
+        let index = &shared.index;
+
+        assert!(index.row_with_isolated(&id)?.is_none());
+        assert!(index.workdir(&id)?.is_none());
+        for key in ["garden", "brand-new", view.project_key.as_str()] {
+            assert!(index.resolve_project(key)?.is_none());
+        }
+        assert_eq!(children(&shared.parent)?, 1);
+        assert!(matches!(
+            shared.view(&view.project_key),
+            Err(HostError::Storage(_))
+        ));
+        assert!(is_refused(
+            &shared.create(
+                &request("r2", "Second", wire::ProjectMemoryChoice::Isolated),
+                true
+            )?,
+            ProjectCreateRefusal::Unavailable
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_names_are_plain_and_never_empty() {
+        assert_eq!(folder_slug("My  Garden!"), "my-garden");
+        assert_eq!(folder_slug("--A--"), "a");
+        assert!(folder_slug(&"x".repeat(80)).len() <= MAX_SLUG);
+        let fallback = folder_slug("\u{5ead}");
+        assert_eq!(fallback.len(), "project-".len() + 8);
+        assert_ne!(fallback, folder_slug("\u{82b1}"));
     }
 }

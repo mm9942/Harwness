@@ -103,6 +103,11 @@ impl Journal {
         locator(&self.genesis)
     }
 
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    pub(crate) fn genesis(&self) -> &RouteVersion {
+        &self.genesis
+    }
+
     pub(crate) fn open(
         path: &Path,
         signer: LocatorSigner,

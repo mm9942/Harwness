@@ -648,6 +648,28 @@ impl ManagedProbePair {
         (client, self.internal.initial_status())
     }
 
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    pub(crate) fn embedded_publications(
+        &self,
+    ) -> (
+        crate::session_serve_remote::EmbeddedPublication,
+        crate::session_serve_remote::EmbeddedPublication,
+    ) {
+        let fixed = |status| crate::session_serve_remote::EmbeddedPublication {
+            status,
+            managed: None,
+        };
+        let client = match &self.client {
+            PairedClient::Managed(owner) => owner.embedded_publication(),
+            PairedClient::Legacy(owner) => fixed(owner.status()),
+        };
+        let internal = match &self.internal {
+            PairedInternal::Managed(owner) => owner.embedded_publication(),
+            PairedInternal::Probe(owner) => fixed(owner.status()),
+        };
+        (client, internal)
+    }
+
     #[cfg(feature = "onion-fleet")]
     pub(crate) fn fleet_binding(
         &self,

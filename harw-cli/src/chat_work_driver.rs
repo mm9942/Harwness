@@ -1014,6 +1014,28 @@ fn launch_lock_id(work_id: &WorkId) -> String {
     format!("local-launch-{}", work_id.as_str())
 }
 
+/// Whether the locally launched worker of a finished job has ended. Call this
+/// only for a terminal job: the probe would make a starting worker give up.
+/// A job that was never launched here has no proof and answers false.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn worker_gone(jobs: &JobStore, work_id: &WorkId) -> Result<bool, String> {
+    if jobs
+        .read_sidecar(LAUNCHES, work_id.as_str())
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    match launch_store(jobs)?.lock(&launch_lock_id(work_id)) {
+        Ok(probe) => {
+            drop(probe);
+            Ok(true)
+        }
+        Err(StoreError::Contended { .. }) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub(crate) fn check_local_record(
     record: &StoredJob,
     cwd: &Path,
@@ -2102,9 +2124,8 @@ mod tests {
             "work-driver-{}",
             ContentDigest::of(b"isolated project work")
         ));
-        let launcher = |personal| {
-            super::scoped_launcher(&world.home, "default".to_owned(), &garden, personal)
-        };
+        let launcher =
+            |personal| super::scoped_launcher(&world.home, "default".to_owned(), &garden, personal);
         for phase in [Prepare, Launch] {
             let error = some_or(launcher(true)(&work, phase).err(), "personal refusal")?;
             assert!(error.starts_with("Der lokale Work-Driver ist"), "{error}");

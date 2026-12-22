@@ -191,6 +191,13 @@ fn project(a: &Assignment, policies: &Preferences, target: Holdout<'_>) -> (Valu
 }
 
 impl Preferences {
+    /// Whether the owner excluded this decision as a precedent.
+    pub(in crate::personal_uia_defense) fn is_one_off(&self, decision: &Decision, at: i64) -> bool {
+        self.fields
+            .iter()
+            .any(|policy| policy.expires_unix > at && one_off(policy, decision))
+    }
+
     /// Reviewed choices to explain in the chat, one entry per live field. A
     /// chat has no receipt of the current operator, so this only accepts
     /// decisions of one person and names none of them. None without such a

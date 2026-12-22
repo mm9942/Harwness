@@ -107,7 +107,8 @@ impl Journal {
         host.install_dod_owner_with_receipts(
             grant()?,
             Arc::new(|request, options| {
-                if request == SnapshotRequest::assigned()
+                if (request == SnapshotRequest::assigned()
+                    || request == SnapshotRequest::assigned_details())
                     && options.actor.is_none()
                     && options.assignment_reader.is_some()
                 {

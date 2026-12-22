@@ -659,6 +659,7 @@ pub struct TuiClientSources {
     work_driver: Option<WorkDriverLauncher>,
     work_driver_activity_filter: Option<WorkDriverActivityFilter>,
     pub(crate) assistant: Option<Arc<dyn crate::hosted::personal::AssistantConnector>>,
+    pub(crate) access: Option<Arc<dyn crate::AccessSource>>,
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -688,6 +689,14 @@ impl TuiClientSources {
         connector: Arc<dyn crate::hosted::personal::AssistantConnector>,
     ) -> Self {
         self.assistant = Some(connector);
+        self
+    }
+
+    /// Installs the local host's requests for device access. A connection
+    /// that offers them itself goes first.
+    #[must_use]
+    pub fn with_access_requests(mut self, source: Arc<dyn crate::AccessSource>) -> Self {
+        self.access = Some(source);
         self
     }
 
@@ -735,6 +744,7 @@ pub fn run_tui_with_sources(
     sources: TuiClientSources,
 ) -> Result<(), TuiError> {
     let mut work_driver_start = crate::app::WorkDriverStart::new(sources.work_driver.clone());
+    let mut access_prompt = crate::app::AccessPrompt::new(sources.access.clone());
     let work_driver_activity_filter = sources.work_driver_activity_filter.clone().or_else(|| {
         // A launcher without a custom visibility filter must still bind
         // exactly one ordinary local workspace. It can never inherit a
@@ -997,6 +1007,7 @@ pub fn run_tui_with_sources(
                     &mut approvals,
                     &mut host_permit_prompts,
                     &mut work_driver_start,
+                    &mut access_prompt,
                 ) => step,
             };
             match step? {
@@ -1086,6 +1097,8 @@ pub fn run_tui_with_sources(
                                 workspace.hide();
                                 workspace
                             });
+                            // The open question belongs to the screen that ends here.
+                            access_prompt.step_aside(&mut app);
                             let assistant = std::mem::take(&mut app.assistant);
                             app = next_runtime.app;
                             app.assistant = assistant;

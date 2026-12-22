@@ -645,14 +645,35 @@ pub fn child_message_tools_for_role(role: &str) -> &'static [&'static str] {
     }
 }
 
+/// Die Werkzeuge der befristeten Rechte: `agent.grant` gibt einem laufenden
+/// Orchestrator ein Recht, das er eine Zeit lang weitergeben (nie selbst
+/// nutzen) darf; `agent.revoke_grant` nimmt es zurück oder lehnt die Bitte ab.
+///
+/// # Nur die Hauptassistentin
+/// Die Composition-Root in `harw-runtime` hängt sie allein an die Wurzel.
+/// Deshalb gibt es bewusst **keine** `*_for_role`-Funktion, und sie stehen in
+/// keinem [`RegistryProfile`]: weder ein Orchestrator noch ein Worker bekommt
+/// sie je.
+///
+/// # Rechte
+/// Keine Sandbox-Rechteklasse (`tool_permission` liefert `None`).
+/// `agent.grant` fragt immer ([`crate::ALWAYS_ASK_TOOLS`]);
+/// `agent.revoke_grant` verengt nur ([`crate::AUTO_APPROVED_TOOLS`]). Beide
+/// sind selbst nie gewährbar ([`crate::NEVER_GRANTABLE_TOOLS`]).
+pub const AGENT_GRANT_TOOLS: &[&str] = &["agent.grant", "agent.revoke_grant"];
+
 /// Das Werkzeug `parent.message` (`harw_core_bridge::ParentMessageOperation`,
 /// Runde 5 Teil M): ein Kind meldet seinem **direkten** Elternteil einen
 /// Zwischenstand (`info`, höchstens einmal je 30 s) oder stellt eine Frage
-/// (`question`, wartet bis zu 10 min auf `agent.message`).
+/// (`question`, wartet bis zu 10 min auf `agent.message`). Mit
+/// `right_request` bittet ein Orchestrator die **Wurzel** um ein fehlendes
+/// Recht: verlangt die `request_id` des Laufzeit-Vermerks, wartet nicht und
+/// gewährt nichts.
 ///
 /// # Rechte
 /// Wie [`CHILD_MESSAGE_TOOLS`]: keine Rechteklasse, keine Freigabepflicht,
-/// Längendeckel 4 KiB, nur an den direkten Elternteil.
+/// Längendeckel 4 KiB, nur an den direkten Elternteil bzw. bei
+/// `right_request` an die Wurzel.
 pub const PARENT_MESSAGE_TOOLS: &[&str] = &["parent.message"];
 
 /// Die Rollen, die als Kind mit einem Elternteil laufen und

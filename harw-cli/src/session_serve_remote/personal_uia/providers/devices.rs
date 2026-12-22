@@ -299,10 +299,12 @@ impl Visit {
             device,
             expected,
         )?;
-        Ok(revoked.map_or(Outcome::Conflict, |revision| Outcome::Revoked {
-            device: device.clone(),
-            revision,
-        }))
+        Ok(
+            revoked.map_or(Outcome::Conflict, |revision| Outcome::Revoked {
+                device: device.clone(),
+                revision,
+            }),
+        )
     }
 
     /// One entry for each attempt, without a device, user or instance.
@@ -435,6 +437,8 @@ impl Visit {
             AssistantCapability::DelegateTasks,
             AssistantCapability::Configure,
             AssistantCapability::ManageLifecycle,
+            AssistantCapability::CancelTasks,
+            AssistantCapability::SteerTasks,
         ]
         .into_iter()
         .any(holds)
@@ -575,6 +579,14 @@ fn rights(grant: &PersonalUiaGrantState, binding: &Binding) -> Vec<Right> {
         (
             Right::ManageLifecycle,
             binding.delegate && holds(AssistantCapability::ManageLifecycle),
+        ),
+        (
+            Right::CancelTasks,
+            binding.delegate && holds(AssistantCapability::CancelTasks),
+        ),
+        (
+            Right::SteerTasks,
+            binding.delegate && holds(AssistantCapability::SteerTasks),
         ),
         (Right::ManageDevices, binding.manages),
     ]

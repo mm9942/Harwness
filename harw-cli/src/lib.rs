@@ -1559,6 +1559,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Budget(args) => personal_uia_budget::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Policy(args) => personal_uia_policy::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Notebook(args) => personal_uia_workbench::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Outreach(args) => personal_uia_outreach::run(&global, args),

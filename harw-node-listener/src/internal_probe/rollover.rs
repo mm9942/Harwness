@@ -633,7 +633,7 @@ impl InternalCandidateRoute {
             && key == Some(self.reservation.offer.offer.scope.recipient_fingerprint)
     }
 
-    fn active(&self, publication: &OnionPublication) -> bool {
+    pub(super) fn active(&self, publication: &OnionPublication) -> bool {
         if !self.reservation.matches(publication) {
             return false;
         }

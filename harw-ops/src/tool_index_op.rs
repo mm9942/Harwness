@@ -1018,6 +1018,8 @@ mod tests {
         ("agent.result", RUNTIME_TOOL),
         ("agent.message", RUNTIME_TOOL),
         ("agent.cancel", RUNTIME_TOOL),
+        ("agent.grant", RUNTIME_TOOL),
+        ("agent.revoke_grant", RUNTIME_TOOL),
         ("parent.message", RUNTIME_TOOL),
         ("work_driver.report", RUNTIME_TOOL),
         ("matrix.draft_scenario", RUNTIME_TOOL),

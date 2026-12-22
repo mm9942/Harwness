@@ -83,3 +83,47 @@ fn server_grant_and_visit_expiry_are_both_monotonic() -> TestResult {
     assert_eq!(snapshot.current_assignments().count(), 0);
     Ok(())
 }
+
+/// The same visit with the context of its row, as a newer host sends it.
+fn detailed() -> Result<DodSnapshot, Box<dyn std::error::Error>> {
+    let mut raw = evidence("ab")?;
+    let row = raw.assignments.first().ok_or("row absent")?;
+    let detail = serde_json::from_value(json!({
+        "incident": {"instance": row.sentinel, "sequence": row.sequence},
+        "observed_unix": raw.as_of_unix,
+        "candidate": {"state": "none_stored"},
+        "evidence": {"answers_withheld": true},
+        "prior": {"state": "not_granted"},
+    }))?;
+    raw.assigned_details.push(detail);
+    let visit = DodSourceIdentity(harw_types::SessionId::new());
+    let raw = raw.into_assignment_detail_view()?;
+    let mut snapshot = DodSnapshot::from_wire(raw, &visit, None, None, false);
+    snapshot.assignments_supported = true;
+    Ok(snapshot)
+}
+
+#[test]
+fn a_detail_belongs_to_a_current_row_of_a_read_which_asked_for_it() -> TestResult {
+    let mut snapshot = detailed()?;
+    let row = snapshot
+        .current_assignments()
+        .next()
+        .ok_or("row absent")?
+        .clone();
+    assert!(!snapshot.assignment_details_supported);
+    assert!(snapshot.assignment_detail(&row).is_none());
+    snapshot.assignment_details_supported = true;
+    let detail = snapshot.assignment_detail(&row).ok_or("detail absent")?;
+    assert!(detail.evidence.answers_withheld);
+
+    let mut changed = row.clone();
+    changed.grant_revision += 1;
+    assert!(snapshot.assignment_detail(&changed).is_none());
+    let mut expired = snapshot.clone();
+    expired.assignment_start = Instant::now() - Duration::from_secs(10);
+    assert!(expired.assignment_detail(&row).is_none());
+    snapshot.retirement.cancel();
+    assert!(snapshot.assignment_detail(&row).is_none());
+    Ok(())
+}

@@ -64,6 +64,7 @@ const domainReads: Record<string, readonly string[]> = {
   defense: ["open", "preview"],
   persona_editor: ["export", "history", "preview", "renew", "show"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],
+  watches: ["page", "preview"],
   work_list: ["detail", "page"],
 };
 

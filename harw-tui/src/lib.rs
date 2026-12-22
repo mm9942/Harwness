@@ -18,6 +18,7 @@ pub mod approval_dialog;
 pub mod attach;
 #[cfg(feature = "onion-dod")]
 pub mod hosted_dod {
+    pub use crate::app::hosted_dod::detail_lines;
     pub use crate::hosted::{DodFuture, HostedDodConnector, HostedDodSource};
 }
 // Runde 5, Teil F: Auswahlfenster für `ask_user`.
@@ -111,6 +112,7 @@ pub mod tools_command;
 pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;
 
+pub use app::access_prompt::AccessSource;
 pub use app::remote_workspace::{
     RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner,
 };

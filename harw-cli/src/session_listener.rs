@@ -770,9 +770,6 @@ pub async fn start_from_config(
     };
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     if let Some(probe) = &internal_probe {
-        if crate::embedded_uia::gateway_selected() && probe.has_trial() {
-            return Err("embedded gateway requires a fixed Internal enrollment".into());
-        }
         let client_candidate = match &rollover {
             Some(client) => client.has_candidate_proposal()?,
             None => false,
@@ -886,6 +883,9 @@ pub async fn start_from_config(
         &local.identity,
         &peers_text,
         fixed_client.as_ref(),
+        rollover
+            .as_ref()
+            .map(crate::onion_rollover::ConfiguredRollover::genesis),
     )?;
     let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
     // Before the publishers, so a slow first Tor start can be watched.

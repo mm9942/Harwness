@@ -485,9 +485,8 @@ impl AssignedSource {
             let source = source_digest(&principal, reader.epoch, &self.installation)?;
             if grant.orient
                 && let Some(details) = details.as_deref_mut()
-                && let Ok(detail) = self.detail(
-                    directory, &pin.state, &principal, &row.rule, &evidence, details,
-                )
+                && let Ok(detail) =
+                    self.detail(directory, &pin.state, &principal, &row.rule, &evidence, details)
             {
                 details.rows.push(detail);
             }
@@ -1195,16 +1194,17 @@ impl DetailContext<'_> {
         } else {
             Unreadable
         };
-        let (for_it, against_it) = entry.map_or((&[][..], &[][..]), |candidate| {
-            (&candidate.evidence[..], &candidate.counterevidence[..])
-        });
+        let (relied_on, against): (&[EvidenceRef], &[EvidenceRef]) =
+            entry.map_or_else(Default::default, |candidate| {
+                (&candidate.evidence[..], &candidate.counterevidence[..])
+            });
         Ok(dod::AssignedIncidentDetail {
             incident: evidence.position.clone(),
             observed_unix: as_of,
             candidate,
             evidence: dod::AssignedEvidence {
-                supporting: self.references(evidence.supporting(as_of)?, for_it),
-                contradicting: self.references(contradicting, against_it),
+                supporting: self.references(evidence.supporting(as_of)?, relied_on),
+                contradicting: self.references(contradicting, against),
                 answers_withheld: !self.answers,
             },
             prior: self.prior(),
@@ -1775,6 +1775,256 @@ mod tests {
             });
         }
         Ok(record)
+    }
+
+    /// What a stored incident and two readers make of `evidence()`.
+    fn detailed(
+        a: &Assignment,
+        evidence: &Evidence,
+        records: Option<&[IncidentRecord]>,
+        answers: bool,
+    ) -> TestResult<dod::AssignedIncidentDetail> {
+        let context = DetailContext {
+            assignment: a,
+            grant: a.grant.as_ref().ok_or("grant")?,
+            preferences: &Default::default(),
+            rule: "exec",
+            evidence,
+            answers,
+            at: 70,
+        };
+        Ok(context.detail(60, vec![reference(EvidenceSource::OperatorAnswer)], || records)?)
+    }
+
+    fn reference(source: EvidenceSource) -> EvidenceRef {
+        EvidenceRef {
+            source,
+            digest: ContentDigest::of(b"reference"),
+            observed_unix: Some(55),
+            incomplete: false,
+        }
+    }
+
+    fn stored(detail: &dod::AssignedIncidentDetail) -> TestResult<&dod::AssignedCandidate> {
+        match &detail.candidate {
+            dod::AssignedCandidateState::Stored(candidate) => Ok(candidate),
+            _ => Err("candidate".into()),
+        }
+    }
+
+    #[test]
+    fn a_missing_duty_an_unreadable_and_an_empty_store_stay_apart() -> TestResult {
+        use dod::{AssignedCandidateState as State, AssignedPrior as Prior};
+        let evidence = evidence();
+        let bare = assignment(&[Duty::Orient])?;
+        let detail = detailed(&bare, &evidence, Some(&[grouped()?]), true)?;
+        assert_eq!(detail.candidate, State::NotGranted);
+        assert_eq!(detail.prior, Prior::NotGranted);
+        assert_eq!(detail.incident, evidence.position);
+        assert_eq!(detail.observed_unix, 60);
+        assert!(detail.coverage.is_empty());
+        // Learning alone does not open past decisions either.
+        let learning = assignment(&[Duty::Orient, Duty::Learn])?;
+        let detail = detailed(&learning, &evidence, Some(&[]), true)?;
+        assert_eq!(detail.prior, Prior::NotGranted);
+
+        let a = assignment(&[Duty::Orient, Duty::Recommend])?;
+        let detail = detailed(&a, &evidence, None, true)?;
+        assert_eq!(detail.candidate, State::Unreadable);
+        let detail = detailed(&a, &evidence, Some(&[]), true)?;
+        assert_eq!(detail.candidate, State::NoneStored);
+        assert_eq!(detail.prior, Prior::NotGranted);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recommendation_belongs_to_this_assistant_and_occurrence() -> TestResult {
+        let a = assignment(&[Duty::Orient, Duty::Recommend])?;
+        let evidence = evidence();
+        let record = grouped()?;
+        let detail = detailed(&a, &evidence, Some(std::slice::from_ref(&record)), true)?;
+        let own = stored(&detail)?;
+        assert_eq!(own.operation, dod::AssignedOperation::Classification);
+        assert_eq!(own.progress, dod::CandidateProgress::Open);
+        assert_eq!((own.created_unix, own.deadline_unix), (60, 600));
+        assert!(!own.stale);
+        // The current read does not confirm what only the proposal names.
+        let earlier: Vec<_> = detail
+            .evidence
+            .supporting
+            .iter()
+            .filter(|row| row.stale)
+            .collect();
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(
+            earlier[0].reference.digest,
+            ContentDigest::of(b"own evidence")
+        );
+        assert_eq!(earlier[0].reference.observed_unix, None);
+        assert!(earlier[0].reference.incomplete);
+
+        let mut moved = record.clone();
+        moved.facts.record += 1;
+        assert!(stored(&detailed(&a, &evidence, Some(&[moved]), true)?)?.stale);
+
+        let mut foreign = record.clone();
+        foreign.candidates.remove(0);
+        let mut other = record;
+        for entry in &mut other.candidates {
+            entry.candidate.assistant = "assistant-b".into();
+        }
+        for record in [foreign, other] {
+            let detail = detailed(&a, &evidence, Some(&[record]), true)?;
+            assert_eq!(detail.candidate, dod::AssignedCandidateState::NoneStored);
+            assert!(detail.evidence.supporting.iter().all(|row| !row.stale));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_without_the_answer_right_learns_nothing_of_an_answer() -> TestResult {
+        let a = assignment(&[Duty::Orient, Duty::Recommend])?;
+        let mut evidence = evidence();
+        let ticket = dod::QuestionTicket {
+            owner_epoch: EPOCH.into(),
+            finding_id: evidence.finding.clone(),
+            record_digest: evidence.record.to_string(),
+            revision: 3,
+        };
+        let mut record = grouped()?;
+        let candidate = &mut record.candidates[0].candidate;
+        candidate.operation = CandidateOperation::HumanQuestion {
+            ticket: ticket.clone(),
+        };
+        candidate.counterevidence = vec![EvidenceRef {
+            digest: ContentDigest::of(b"earlier answer"),
+            ..reference(EvidenceSource::OperatorAnswer)
+        }];
+        let records = [record];
+
+        let full = detailed(&a, &evidence, Some(&records), true)?;
+        assert!(!full.evidence.answers_withheld);
+        let marks: Vec<_> = full
+            .evidence
+            .contradicting
+            .iter()
+            .map(|row| row.stale)
+            .collect();
+        assert_eq!(marks, [false, true]);
+        assert_eq!(stored(&full)?.progress, dod::CandidateProgress::Open);
+        assert_eq!(
+            stored(&full)?.operation,
+            dod::AssignedOperation::HumanQuestion
+        );
+        assert!(!serde_json::to_string(&full)?.contains(EPOCH));
+
+        // A question which is no longer on the page may have been answered.
+        let narrow = detailed(&a, &evidence, Some(&records), false)?;
+        assert!(narrow.evidence.answers_withheld);
+        assert!(narrow.evidence.contradicting.is_empty());
+        let shown = stored(&narrow)?;
+        assert_eq!(shown.progress, dod::CandidateProgress::Uncertain);
+        assert!(shown.stale);
+        evidence.ticket = Some(ticket);
+        let open = detailed(&a, &evidence, Some(&records), false)?;
+        assert_eq!(stored(&open)?.progress, dod::CandidateProgress::Open);
+        Ok(())
+    }
+
+    /// A past decision, comparable with a finding at sequence 90.
+    fn decision(index: u8, evidence: &Evidence) -> TestResult<assessment::Decision> {
+        let accepted = i64::from(index);
+        let receipt = serde_json::from_value(json!({
+            "request": {
+                "request_id": format!("01234567-89ab-4cde-afe1-{index:012}"),
+                "ticket": {
+                    "owner_epoch": EPOCH,
+                    "finding_id": format!("01234567-89ab-4cde-aed1-{index:012}"),
+                    "record_digest": ContentDigest::of(&[index]), "revision": 1,
+                },
+                "answer": "allow_current",
+            },
+            "accepted_unix": accepted, "disposition": "skipped_current_triage",
+        }))?;
+        Ok(assessment::Decision {
+            context: evidence.context()?,
+            position: dod::FeedCursor {
+                instance: evidence.position.instance.clone(),
+                sequence: index.into(),
+            },
+            receipt,
+            expires_unix: 80,
+            usage: DodDecisionUse::Normal,
+            actor: Some(ContentDigest::of(b"operator")),
+        })
+    }
+
+    fn compared(
+        a: &Assignment,
+        evidence: &Evidence,
+        decisions: Vec<assessment::Decision>,
+    ) -> TestResult<Option<(Vec<dod::PriorDecision>, u32)>> {
+        let mut a = a.clone();
+        a.decisions = decisions;
+        match detailed(&a, evidence, Some(&[]), true)?.prior {
+            dod::AssignedPrior::Compared {
+                decisions, omitted, ..
+            } => Ok(Some((decisions, omitted))),
+            dod::AssignedPrior::NotComparable => Ok(None),
+            dod::AssignedPrior::NotGranted => Err("granted".into()),
+        }
+    }
+
+    #[test]
+    fn only_comparable_decisions_of_one_person_are_context() -> TestResult {
+        let a = assignment(&[Duty::Orient, Duty::Recommend, Duty::Learn])?;
+        let mut evidence = evidence();
+        evidence.position.sequence = 90;
+        let make = |index| decision(index, &evidence);
+
+        let mut other = make(2)?;
+        other.actor = Some(ContentDigest::of(b"another operator"));
+        assert!(compared(&a, &evidence, vec![make(1)?, other.clone()])?.is_none());
+
+        // An ignored decision neither counts nor names a second person.
+        other.usage = DodDecisionUse::Ignore;
+        let mut expired = make(3)?;
+        expired.expires_unix = 70;
+        let mut same = make(4)?;
+        same.receipt.request.ticket.finding_id = evidence.finding.clone();
+        let mut later = make(5)?;
+        later.position.sequence = 91;
+        let mut elsewhere = make(6)?;
+        elsewhere.context = ContentDigest::of(b"other context");
+        let mut after = make(7)?;
+        after.receipt.accepted_unix = evidence.observed_unix + 1;
+        let left_out = vec![other, expired, same, later, elsewhere, after];
+        let (none, omitted) = compared(&a, &evidence, left_out.clone())?.ok_or("compared")?;
+        assert!(none.is_empty() && omitted == 0);
+        let mut rows = left_out;
+        rows.push(make(1)?);
+        let (one, _) = compared(&a, &evidence, rows)?.ok_or("compared")?;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].decided_unix, 1);
+
+        // Pinned first, then the newest, and the rest is counted.
+        let mut many = Vec::new();
+        for index in 1..=11 {
+            many.push(make(index)?);
+        }
+        many[2].usage = DodDecisionUse::Pin;
+        let (shown, omitted) = compared(&a, &evidence, many.clone())?.ok_or("compared")?;
+        assert_eq!(shown.len(), dod::MAX_PRIOR_DECISIONS);
+        assert_eq!(omitted, 3);
+        assert!(shown[0].pinned);
+        let times: Vec<_> = shown.iter().map(|row| row.decided_unix).collect();
+        assert_eq!(times, [3, 11, 10, 9, 8, 7, 6, 5]);
+
+        // An uncertain current finding has no comparable case at all.
+        let mut uncertain = evidence;
+        uncertain.coverage_incomplete = true;
+        assert!(compared(&a, &uncertain, many)?.is_none());
+        Ok(())
     }
 
     fn short(name: &str) -> String {

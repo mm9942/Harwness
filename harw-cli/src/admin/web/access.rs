@@ -784,12 +784,9 @@ impl Visit {
             add("admin_access.rights", &current, &new);
         }
         let approvals = self.text(yes_no(after.approvals));
-        add(
-            "admin_access.approvals",
-            // Only the addition of a device sets this value.
-            &if join { unstated() } else { approvals.clone() },
-            &approvals,
-        );
+        // Only the addition of a device sets this value.
+        let current = if join { unstated() } else { approvals.clone() };
+        add("admin_access.approvals", &current, &approvals);
         add(
             "admin_access.valid",
             &row.current_end

@@ -80,7 +80,11 @@ impl Tab {
     pub(super) fn scrollable(self) -> bool {
         matches!(
             self,
-            Self::Findings | Self::Sensors | Self::DefenseAudit | Self::Decisions
+            Self::Findings
+                | Self::Sensors
+                | Self::DefenseAudit
+                | Self::Decisions
+                | Self::Assignments
         )
     }
 }
@@ -137,7 +141,7 @@ mod tests {
         assert_eq!(scroll.draw(36, 4, 9), 5);
         assert_eq!(scroll.draw(42, 4, 9), 0);
         assert!(!Tab::Inbox.scrollable());
-        assert!(!Tab::Assignments.scrollable());
+        assert!(Tab::Assignments.scrollable());
         assert!(!Tab::Receipts.scrollable());
     }
 }

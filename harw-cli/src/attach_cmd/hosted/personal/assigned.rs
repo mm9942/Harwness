@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use harw_tui::hosted::HostedConnector as _;
+use harw_protocol::dod::{AssignedIncidentDetail, AssignedReference};
+use harw_tui::{hosted::HostedConnector as _, hosted_dod::detail_lines};
 use harwness_sdk::{AssignedIncident, AssignmentAdvice, DodSnapshot};
 use serde_json::json;
 
@@ -59,13 +60,47 @@ fn current<'a>(
     Ok(rows)
 }
 
-fn public_row(row: &AssignedIncident, index: usize, expiry: jiff::Timestamp) -> serde_json::Value {
+/// `detail` is None when the host does not offer it, and null in the result
+/// when it released or confirmed nothing.
+fn public_row(
+    row: &AssignedIncident,
+    index: usize,
+    expiry: jiff::Timestamp,
+    detail: Option<Option<&AssignedIncidentDetail>>,
+) -> serde_json::Value {
     // The local source letter is meaningful only on this one-host view.
     // Never publish the authority commitment as a correlation identifier.
-    json!({
+    let mut view = json!({
         "source": "A", "index": index,
         "rule": row.rule, "advice": row.advice, "expires_at":expiry,
         "assignment_revision": row.assignment_revision,
+    });
+    if let Some(detail) = detail {
+        view["detail"] = json!(detail.map(public_detail));
+    }
+    view
+}
+
+/// Neither the position nor a digest of the evidence.
+fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
+    let references = |rows: &[AssignedReference]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "source": row.reference.source, "observed_unix": row.reference.observed_unix,
+                    "incomplete": row.reference.incomplete, "stale": row.stale,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "observed_unix": detail.observed_unix, "candidate": detail.candidate,
+        "coverage": detail.coverage, "prior": detail.prior,
+        "evidence": {
+            "supporting": references(&detail.evidence.supporting),
+            "contradicting": references(&detail.evidence.contradicting),
+            "answers_withheld": detail.evidence.answers_withheld,
+        },
     })
 }
 
@@ -155,7 +190,13 @@ impl Chat {
                     ("expiry", &expiry.to_string()),
                 ],
             ));
-            output.push(public_row(row, index, expiry));
+            let detail = visit
+                .assignment_details_supported
+                .then(|| visit.assignment_detail(row));
+            if let Some(detail) = detail {
+                report.view.rows.extend(detail_lines(self.language, detail));
+            }
+            output.push(public_row(row, index, expiry, detail));
         }
         report.view.options.extend(self.defense_row());
         report.json["data"] = json!({
@@ -175,6 +216,9 @@ impl Chat {
         visit
             .assignments
             .retain(|row| row.assistant_instance == target.instance.key.instance_id.as_str());
+        visit
+            .assignment_details
+            .retain(|detail| visit.assignments.iter().any(|row| detail.describes(row)));
         let pinned = Arc::clone(&self.source);
         report.view.current_visit = Some(Box::new(move || {
             let _retained = &reader;
@@ -238,12 +282,42 @@ mod tests {
     fn operator_projection_never_exports_private_associations()
     -> Result<(), Box<dyn std::error::Error>> {
         let item = item("private-instance");
-        let output = public_row(&item, 1, jiff::Timestamp::from_second(item.expires_unix)?);
+        let expiry = jiff::Timestamp::from_second(item.expires_unix)?;
+        let output = public_row(&item, 1, expiry, None);
         assert_eq!(output["source"], "A");
         assert_eq!(output["advice"], "monitor_only");
         assert!(!output.to_string().contains("private-"));
         assert!(output.get("ticket").is_none());
         assert!(output.get("grant_revision").is_none());
+        // An older host, one without a confirmed detail and a detail differ.
+        assert!(output.get("detail").is_none());
+        let output = public_row(&item, 1, expiry, Some(None));
+        assert!(output["detail"].is_null() && output.get("detail").is_some());
+
+        let digest = harw_types::ContentDigest::of(b"observation").to_string();
+        let detail: AssignedIncidentDetail = serde_json::from_value(json!({
+            "incident": {"instance": item.sentinel, "sequence": item.sequence},
+            "observed_unix": 1_800_000_000,
+            "candidate": {"state": "none_stored"},
+            "evidence": {
+                "supporting": [{"stale": true, "reference": {
+                    "source": "triage_verdict", "digest": digest, "incomplete": false,
+                }}],
+                "answers_withheld": true,
+            },
+            "prior": {"state": "not_granted"},
+        }))?;
+        let output = public_row(&item, 1, expiry, Some(Some(&detail)));
+        let row = &output["detail"]["evidence"]["supporting"][0];
+        assert_eq!(row["source"], "triage_verdict");
+        assert_eq!(row["stale"], true);
+        // A source without a time stays unknown.
+        assert!(row["observed_unix"].is_null());
+        assert_eq!(output["detail"]["evidence"]["answers_withheld"], true);
+        let text = output.to_string();
+        for hidden in ["private-", &digest, "sequence", "instance"] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
         Ok(())
     }
 }

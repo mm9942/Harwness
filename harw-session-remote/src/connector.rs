@@ -2638,6 +2638,7 @@ async fn finish(
             features::DOD_ANSWER_RECEIPT_V1,
             features::DOD_INBOX_PAGES_V1,
             features::DOD_ASSIGNED_V1,
+            features::DOD_ASSIGNED_DETAIL_V1,
             features::DOD_OVERVIEW_V1,
         ];
         let overview = ack

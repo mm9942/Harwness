@@ -5,7 +5,10 @@
 mod overview;
 
 use harw_protocol::{
-    dod::{AssignedIncident, ExportSource, ReadState, Snapshot, SnapshotRequest},
+    dod::{
+        AssignedIncident, AssignedIncidentDetail, ExportSource, ReadState, Snapshot,
+        SnapshotRequest,
+    },
     uia::AssistantDefenseProcessor,
 };
 use harw_runtime::{dod_watch::DodOwnerHandle, personal_recall::processor_route_for_config};
@@ -47,19 +50,28 @@ impl AssignedRead {
         }
     }
 
+    /// `answers` is None when no details were requested. `Some(false)` withholds
+    /// operator answers from this reader.
     pub(in crate::session_serve_remote) fn append(
         &self,
         host: &SessionHost,
         member: &VerifiedUserMembership,
         snapshot: &mut Snapshot,
+        answers: Option<bool>,
     ) {
         snapshot.assignments.clear();
-        let Ok(rows) = self.project(host, member, snapshot) else {
+        snapshot.assigned_details.clear();
+        let Ok((rows, details)) = self.project(host, member, snapshot, answers) else {
             return;
         };
         snapshot.assignments = rows;
+        snapshot.assigned_details = details;
         if snapshot.validate().is_err() {
-            snapshot.assignments.clear();
+            // An optional detail never costs its row, nor a row the alert.
+            snapshot.assigned_details.clear();
+            if snapshot.validate().is_err() {
+                snapshot.assignments.clear();
+            }
         }
     }
 
@@ -110,7 +122,8 @@ impl AssignedRead {
         host: &SessionHost,
         member: &VerifiedUserMembership,
         snapshot: &Snapshot,
-    ) -> Result<Vec<AssignedIncident>, HostError> {
+        answers: Option<bool>,
+    ) -> Result<(Vec<AssignedIncident>, Vec<AssignedIncidentDetail>), HostError> {
         let directory = open_private(&self.remote)?;
         let _policy = lock_current_remote(&self.remote, &directory).map_err(HostError::Storage)?;
         if active_device(&self.remote, member)?.tier != PermissionTier::Owner {
@@ -118,6 +131,7 @@ impl AssignedRead {
         }
         let active = self.mount.active(host)?;
         let mut rows = Vec::new();
+        let mut details = answers.map(AssignedSource::details);
         let mut admitted = Vec::new();
         for instance in &active {
             let Some(grant) = self.discover(instance, member)? else {
@@ -127,7 +141,7 @@ impl AssignedRead {
         }
         let candidates: Vec<_> = admitted.iter().map(|(instance, _)| *instance).collect();
         let Some(source) = AssignedSource::open(snapshot, &directory, member, &candidates)? else {
-            return Ok(rows);
+            return Ok((rows, Vec::new()));
         };
         let mut readers = Vec::new();
         for (instance, grant) in admitted {
@@ -161,13 +175,14 @@ impl AssignedRead {
                     until: grant.expires_at.as_second(),
                 },
                 &mut rows,
+                details.as_mut(),
             )?;
             if rows.len() != prior {
                 readers.push((instance, grant, record, view.display_name));
             }
         }
         if rows.is_empty() {
-            return Ok(rows);
+            return Ok((rows, Vec::new()));
         }
         for (instance, grant, record, name) in readers {
             let current = self.discover(instance, member)?.ok_or(HostError::Revoked)?;
@@ -194,7 +209,8 @@ impl AssignedRead {
         {
             return Err(HostError::Revoked);
         }
-        Ok(rows)
+        let details = details.map_or_else(Vec::new, |details| details.into_rows());
+        Ok((rows, details))
     }
 }
 

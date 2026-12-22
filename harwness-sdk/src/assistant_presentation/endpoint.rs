@@ -421,6 +421,21 @@ pub enum SourceState {
     Lost,
 }
 
+impl SourceState {
+    /// The closed name for scripts and the browser.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Reading | Self::Ended(CaptureState::Active) => "reading",
+            Self::Ended(CaptureState::Stopped) => "stopped",
+            Self::Ended(CaptureState::Expired) => "expired",
+            Self::Ended(CaptureState::Exhausted) => "exhausted",
+            Self::Lost => "lost",
+        }
+    }
+}
+
 /// The distance from the source's clock to the viewer's clock in
 /// milliseconds, as a range. Each answer was given between its request and
 /// its receipt.
@@ -581,11 +596,9 @@ impl SourceView {
     }
 
     /// The last answer, unless the other source has answered much later.
-    fn current(&self, other: Option<&Self>) -> Option<&Answer> {
+    fn current(&self, other: &Self) -> Option<&Answer> {
         let answer = self.answer.as_ref()?;
-        let latest = other
-            .and_then(|other| other.answer.as_ref())
-            .map_or(0, |other| other.received_ms);
+        let latest = other.answer.as_ref().map_or(0, |other| other.received_ms);
         (latest.saturating_sub(answer.received_ms) < STILL_MS).then_some(answer)
     }
 
@@ -718,15 +731,17 @@ pub fn merge_sources(a: &SourceView, b: &SourceView) -> Comparison {
     let lane = |source: Option<(&SourceView, &SourceView)>,
                 pick: fn(&LastProgress) -> Observed<DiagnosticStage>| {
         source
-            .and_then(|(view, other)| view.current(Some(other)))
+            .and_then(|(view, other)| view.current(other))
             .map_or(Observed::Unknown, |answer| pick(&answer.last))
     };
     let ui = lane(phone, |last| last.ui);
     let stream = lane(phone, |last| last.stream);
     let work = lane(server, |last| last.server);
-    let session = |view: &SourceView| view.answer.as_ref().and_then(|answer| answer.session);
-    let same_chat = session(a)
-        .zip(session(b))
+    let session = |view: &SourceView, other: &SourceView| {
+        view.current(other).and_then(|answer| answer.session)
+    };
+    let same_chat = session(a, b)
+        .zip(session(b, a))
         .filter(|_| a.id == b.id)
         .map(|(first, second)| first == second);
     let missed = same_chat == Some(true)
@@ -881,9 +896,8 @@ fn merge_events(a: &SourceView, b: &SourceView) -> Vec<ComparedEvent> {
             (Some((x, _)), Some((y, _))) => y.latest_ms < x.latest_ms,
             (left, _) => left.is_none(),
         };
-        let Some(next) = (if later { right.next() } else { left.next() }) else {
-            break;
-        };
+        let next = if later { right.next() } else { left.next() };
+        let Some(next) = next else { break };
         merged.push(next);
     }
     let mut rounds: Vec<CaptureAlias> = Vec::new();

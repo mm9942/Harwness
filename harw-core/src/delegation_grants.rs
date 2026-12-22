@@ -1423,6 +1423,16 @@ impl GrantBook {
         }
     }
 
+    /// Whether `session` asked for a right that is still open, or was decided
+    /// less than `unseen` ago, so that it may not know the outcome yet.
+    pub(crate) fn awaits_right(&self, session: &SessionId, unseen: Duration, now: Instant) -> bool {
+        self.state_at(now).requests.iter().any(|entry| {
+            &entry.request.session == session
+                && entry.request.asked
+                && (entry.is_open() || now.saturating_duration_since(entry.changed) < unseen)
+        })
+    }
+
     /// Closes the open request `id` without a grant.
     pub(crate) fn refuse_request(&self, id: &str, now: Instant) -> bool {
         let mut state = self.state_at(now);
@@ -1986,7 +1996,14 @@ mod tests {
         let at = |minutes: u32| case.now + MINUTE * minutes;
         let record = |now: Instant| {
             case.book
-                .record(&case.receiver, "coding", None, None, missing_executor(), now)
+                .record(
+                    &case.receiver,
+                    "coding",
+                    None,
+                    None,
+                    missing_executor(),
+                    now,
+                )
                 .ok_or(TestError::Missing("a recorded request"))
         };
         let id = record(at(0))?;
@@ -2009,6 +2026,36 @@ mod tests {
         Ok(())
     }
 
+    /// A decided request still counts as awaited until its session had the
+    /// time to see the outcome; one that was never asked for does not count.
+    #[test]
+    fn a_right_is_awaited_until_its_outcome_can_be_seen() -> TestResult {
+        let case = Case::new()?;
+        let unseen = Duration::from_secs(5);
+        let awaits = |now: Instant| case.book.awaits_right(&case.receiver, unseen, now);
+        let id = case
+            .book
+            .record(
+                &case.receiver,
+                "coding",
+                None,
+                None,
+                missing_executor(),
+                case.now,
+            )
+            .ok_or(TestError::Missing("a recorded request"))?;
+        assert!(!awaits(case.now), "only recorded");
+        assert!(case.book.mark_asked(&case.receiver, &id, case.now));
+        assert!(awaits(case.now + MINUTE));
+        assert!(!case.book.awaits_right(&case.root, unseen, case.now + MINUTE));
+
+        let closed = case.now + MINUTE;
+        assert!(case.book.refuse_request(&id, closed));
+        assert!(awaits(closed + Duration::from_secs(4)));
+        assert!(!awaits(closed + unseen));
+        Ok(())
+    }
+
     /// A question nobody answers keeps its request open for a while, and then
     /// both end. A late approval grants nothing.
     #[test]
@@ -2027,9 +2074,7 @@ mod tests {
             )
             .ok_or(TestError::Missing("a recorded request"))?;
         let call = parse(json!({"request_id": id, "reason": "because"}))?;
-        let rights = call
-            .wanted(Some(&missing))
-            .map_err(TestError::Unexpected)?;
+        let rights = call.wanted(Some(&missing)).map_err(TestError::Unexpected)?;
         let checked = CheckedGrant {
             receiver: case.receiver.clone(),
             receiver_role: "coding".to_owned(),

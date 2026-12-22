@@ -30,6 +30,8 @@ impl AssistantPresentationClient {
 impl DodReader {
     /// Read only current advisory assignments for this independently
     /// authenticated operator visit. This cannot prepare a triage answer.
+    /// Like [`Self::read`], it carries the context of each assignment when
+    /// the host offers it.
     ///
     /// # Errors
     /// Returns an error when the narrow read is unsupported or access expired.

@@ -90,6 +90,17 @@ pub use topics::{
     MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
     MobileTopicsReview,
 };
+pub use watches::{
+    MobileWatchChange, MobileWatchEvent, MobileWatchField, MobileWatchFreshness, MobileWatchGap,
+    MobileWatchGapReason, MobileWatchPredicate, MobileWatchRow, MobileWatchSource,
+    MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult,
+    MobileWatchesReview,
+};
+pub use work_control::{
+    MobileWorkControlCommand, MobileWorkControlJob, MobileWorkControlOperation,
+    MobileWorkControlOutcome, MobileWorkControlPage, MobileWorkControlRequest,
+    MobileWorkControlResult, MobileWorkControlReview, MobileWorkControlRights,
+};
 pub use work_list::{
     MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason, MobilePersonalUiaPresenceState,
     MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail,

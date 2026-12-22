@@ -139,6 +139,9 @@ pub struct SnapshotRequest {
     pub feed: Option<FeedRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_inbox: bool,
+    /// Add the separately negotiated details of assigned incidents.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_assigned_details: bool,
     /// Owner-journal replay, not a Sentinel cursor. Zero means before the first event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_after: Option<DispatchJournalCursor>,
@@ -205,9 +208,16 @@ pub struct FeedPage {
 
 impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
-        if self.assignments_only && *self != Self::assigned() {
+        if self.assignments_only && *self != Self::assigned() && *self != Self::assigned_details() {
             return Err(crate::PortError::Protocol(
                 "invalid DoD assignment query".into(),
+            ));
+        }
+        if self.include_assigned_details
+            && (!self.include_inbox || self.receipt_request_id.is_some())
+        {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD assignment detail query".into(),
             ));
         }
         if self
@@ -929,7 +939,12 @@ mod overview;
 mod sensor;
 mod severity;
 mod wake;
-pub use assigned::{AssignedIncident, AssignmentAdvice, MAX_ASSIGNED_INCIDENTS};
+pub use assigned::{
+    AssignedCandidate, AssignedCandidateState, AssignedEvidence, AssignedIncident,
+    AssignedIncidentDetail, AssignedOperation, AssignedPrior, AssignedReference, AssignmentAdvice,
+    CandidateProgress, MAX_ASSIGNED_INCIDENTS, MAX_DETAIL_EVIDENCE, MAX_PRIOR_DECISIONS,
+    MAX_PRIOR_PREFERENCES, PriorDecision, ReviewedPreference,
+};
 pub use attribution::{FindingAttribution, FindingCgroup, FindingProcess};
 pub use dispatcher::{
     DispatcherGap, DispatcherGapReason, DispatcherState, DispatcherStop, DispatcherView,
@@ -956,6 +971,13 @@ pub struct Snapshot {
     /// Current incident guidance. Never grants answer or enforcement authority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<AssignedIncident>,
+    /// Read-only context of these assignments. An unreadable entry is left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "assigned::readable"
+    )]
+    pub assigned_details: Vec<AssignedIncidentDetail>,
     pub as_of_unix: i64,
     pub source: ExportSource,
     pub installed: bool,
@@ -1387,6 +1409,7 @@ mod tests {
             health: ReadState::Missing,
             health_schema_version: None,
             assignments: Vec::new(),
+            assigned_details: Vec::new(),
             health_written_unix: None,
             health_stale: None,
             sensors: Vec::new(),

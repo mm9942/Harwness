@@ -108,6 +108,9 @@ impl Signal {
                 return Err(HostError::Revoked);
             }
             target.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
+                if !catalog.policy(record)?.settings.memory_capture {
+                    return Ok(());
+                }
                 let (snapshot, state) = store::load_learning(directory, record)?;
                 let ctx = Context {
                     home: &home,
@@ -177,8 +180,7 @@ impl Signal {
                     policy: policy.code,
                     revision: ctx.snapshot.revision,
                     sensitivity: Sensitivity::default(),
-                    valid_until: (policy.expires_at != Timestamp::MAX)
-                        .then_some(policy.expires_at),
+                    valid_until: (policy.expires_at != Timestamp::MAX).then_some(policy.expires_at),
                 });
             }
             if next != ctx.state {

@@ -146,7 +146,7 @@ mod telegram_attachments;
 #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
 pub(crate) use embedded::children::{
     attach as attach_remote_child, prepare as prepare_remote_child,
-    worker_current as remote_worker_current,
+    worker_address as remote_worker_address, worker_current as remote_worker_current,
 };
 #[cfg(all(
     target_os = "linux",

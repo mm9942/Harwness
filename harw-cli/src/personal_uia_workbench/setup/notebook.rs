@@ -819,15 +819,15 @@ fn decide(
     now: Timestamp,
     expires_at: Timestamp,
 ) -> Result<(FullReply, Timestamp), HostError> {
-    let (applied, linked, current) =
-        match stage_full(state, seal.scope, seal.binding, change, now)? {
-            Staged::Answer(reply) => return Ok((reply, expires_at)),
-            Staged::Ready {
-                applied,
-                linked,
-                current,
-            } => (applied, linked, current),
-        };
+    let (applied, linked, current) = match stage_full(state, seal.scope, seal.binding, change, now)?
+    {
+        Staged::Answer(reply) => return Ok((reply, expires_at)),
+        Staged::Ready {
+            applied,
+            linked,
+            current,
+        } => (applied, linked, current),
+    };
     let latest = now
         .checked_add(SignedDuration::from_secs(ASSISTANT_DOMAIN_REVIEW_SECS))
         .map_err(|_| HostError::Revoked)?
@@ -990,6 +990,7 @@ mod full_tests {
                     planning: Vec::new(),
                     scheduling: Vec::new(),
                     diagnosis: Default::default(),
+                    watches: Vec::new(),
                 },
                 scope,
                 binding: Binding {
@@ -1342,11 +1343,7 @@ mod full_tests {
         assert!(fixture.call(FullAction::Get { id: id.clone() }).is_err());
         let mut edit = change(1, Edit::Pin { pinned: true }, None);
         edit.id = id;
-        assert!(
-            fixture
-                .call(FullAction::Preview { change: edit })
-                .is_err()
-        );
+        assert!(fixture.call(FullAction::Preview { change: edit }).is_err());
         Ok(())
     }
 }

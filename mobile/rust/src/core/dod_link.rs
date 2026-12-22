@@ -118,6 +118,7 @@ pub(super) const DOD_FEATURES: &[&str] = &[
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
     features::DOD_ASSIGNED_V1,
+    features::DOD_ASSIGNED_DETAIL_V1,
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_INBOX_PAGES_V1,

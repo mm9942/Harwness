@@ -638,6 +638,12 @@ impl AgentProbeTrial {
             )
             .map_err(|_| "Agent Onion primary could not reserve publication")?;
         let status = primary.status();
+        // Follows the publisher that serves the active generation.
+        let active: super::runtime::ActivePublisher =
+            Arc::new(std::sync::RwLock::new(primary.status()));
+        let active_status = active.clone();
+        #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+        let genesis = self.journal.genesis().clone();
         let wait_for_pair = !startup.is_open();
         let (shutdown, mut stop) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -672,7 +678,7 @@ impl AgentProbeTrial {
                 _ = operator::interrupted(operator.as_deref(), true) => Err("local operator cancelled rollover"),
                 result = self.probe(
                     &manager, &predecessor_intake, &guard, &mut primary, &mut recovered_owner, &mut candidate,
-                    &mut candidate_owner, &mut candidate_active,
+                    &mut candidate_owner, &mut candidate_active, &active_status,
                 ) => result,
             };
             if let Err(error) = result {
@@ -747,6 +753,10 @@ impl AgentProbeTrial {
             shutdown,
             status,
             task: Some(task),
+            #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+            active,
+            #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+            genesis,
         })
     }
 
@@ -761,6 +771,7 @@ impl AgentProbeTrial {
         candidate: &mut Option<OnionCandidatePublisher>,
         candidate_owner: &mut Option<InternalCandidateOwner>,
         candidate_active: &mut bool,
+        active: &super::runtime::ActivePublisher,
     ) -> Result<()> {
         let view = self.journal.current()?;
         if view.pending.is_some() {
@@ -1133,6 +1144,10 @@ impl AgentProbeTrial {
             .activate(&publication, &decision)
             .map_err(|_| "Agent Onion committed candidate could not be activated")?;
         *candidate_active = true;
+        // Before the predecessor stops, so that a reader never sees a gap.
+        *active
+            .write()
+            .map_err(|_| "Agent Onion publication status is unavailable")? = publisher.status();
         if let Some(state) = committed.active_handover() {
             self.archive_decision(state);
             self.archive_history(&committed.completed);
@@ -1564,9 +1579,24 @@ pub(crate) struct AgentProbeRun {
     shutdown: watch::Sender<bool>,
     status: crate::session_listener::OnionPublicationStatus,
     task: Option<JoinHandle<()>>,
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    active: super::runtime::ActivePublisher,
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    genesis: RouteVersion,
 }
 
 impl AgentProbeRun {
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    pub(crate) fn embedded_publication(&self) -> crate::session_serve_remote::EmbeddedPublication {
+        crate::session_serve_remote::EmbeddedPublication {
+            status: self.status.clone(),
+            managed: Some((
+                self.genesis.clone(),
+                super::runtime::embedded_source(&self.active, &self.shutdown),
+            )),
+        }
+    }
+
     pub(crate) fn initial_status(&self) -> crate::session_listener::OnionPublicationStatus {
         self.status.clone()
     }

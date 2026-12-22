@@ -3046,6 +3046,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                 .then(|| receipt.clone());
                 Ok(dod::Snapshot {
                     assignments: Vec::new(),
+                    assigned_details: Vec::new(),
                     as_of_unix: 2,
                     source: dod::ExportSource::System,
                     installed: true,

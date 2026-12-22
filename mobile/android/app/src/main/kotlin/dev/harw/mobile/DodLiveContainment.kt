@@ -92,7 +92,7 @@ internal fun DodLiveContainment(sample: MobileDodContainment?, asOf: Long, reque
     val network = currentSample(asOf, sample.networkObservedUnix, requestedAt)
     Text(stringResource(R.string.dod_live_title), style = MaterialTheme.typography.titleSmall)
     if (!freezer) {
-        Text(stringResource(R.string.dod_live_expired), color = MaterialTheme.colorScheme.error)
+        Text(stringResource(R.string.dod_live_expired), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
     Text(stringResource(R.string.dod_live_target, sample.targetDigest), style = MaterialTheme.typography.bodySmall)

@@ -1125,11 +1125,11 @@ fn role_text(language: UiLanguage, role: Option<PermissionTier>) -> &'static str
         None => ("device_access.role_none", "none"),
         Some(PermissionTier::Observer) => ("device_access.role_observer", "Observer (reads only)"),
         Some(PermissionTier::Operator) => {
-            ("device_access.role_operator", "Operator (works in chats)")
+            ("device_access.role_operator", "Operator (normal use)")
         }
         Some(PermissionTier::Maintainer) => (
             "device_access.role_maintainer",
-            "Maintainer (also manages the server)",
+            "Maintainer (also changes settings)",
         ),
         Some(PermissionTier::Owner) => ("device_access.role_owner", "Owner (all rights)"),
     };

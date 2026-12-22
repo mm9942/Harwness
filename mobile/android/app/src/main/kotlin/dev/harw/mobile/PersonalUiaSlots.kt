@@ -45,7 +45,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.NOTICES -> personalUiaNoticesSlot
     Function.APPROVALS -> null
     Function.WORK_LIST -> personalUiaWorkListSlot
-    Function.WORK_CONTROL -> null
+    Function.WORK_CONTROL -> personalUiaWorkControlSlot
     Function.POLICY -> null
     Function.CHAT_SETTINGS -> null
     Function.PERSONA_EDITOR -> personalUiaPersonaEditorSlot
@@ -55,7 +55,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.TRANSCRIPT -> null
     Function.ATTACHMENTS -> null
     Function.TOPICS -> personalUiaTopicsSlot
-    Function.WATCHES -> null
+    Function.WATCHES -> personalUiaWatchesSlot
     Function.CONTACT -> personalUiaContactSlot
     Function.DEVICES -> personalUiaDevicesSlot
     Function.MEMORY_PROFILE -> null

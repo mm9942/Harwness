@@ -137,6 +137,27 @@ pub(super) fn operation(
         };
         return native_worker::message(&store, &key, channel.commitment, slot.stop_at, op, &scoped);
     }
+    // A read of the next signed address step. It needs the recorded boot, ends
+    // with the first accepted handoff and writes no journal row.
+    #[cfg(feature = "eop-dual-plane")]
+    if let (Permit::WorkerAddress, Some(WorkerOperation::Address { nonce, after })) =
+        (policy, command.worker)
+    {
+        if !already_recorded || slot.result.is_some() || nonce != slot.nonce {
+            return None;
+        }
+        accepted()?;
+        let scoped = || {
+            current()
+                && Timestamp::now() < slot.stop_at
+                && native_worker::held(&store, &key, &parent, permit, Some(&lineage)).is_some()
+        };
+        if !scoped() {
+            return None;
+        }
+        let body = crate::gateway::remote_worker_address(&grant.root, permit, &lineage, after)?;
+        return scoped().then_some(body);
+    }
     let worker = match (policy, command.worker) {
         // A refresh may overlap the final signed handoff. Reading this
         // original receipt never creates or reopens a start slot.

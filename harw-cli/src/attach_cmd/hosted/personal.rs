@@ -118,6 +118,10 @@ enum Operation {
     Results(slots::ResultArguments),
     /// Liest Recherchethemen und ändert sie nach Vorschau.
     Topics(slots::TopicsArguments),
+    /// Zeigt Beobachtungen, legt sie nach Vorschau an oder beendet sie.
+    Watches(slots::WatchesArguments),
+    /// Startet, beendet, pausiert und steuert Aufträge nach Vorschau.
+    Work(slots::WorkArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
     History {
         #[arg(long, value_name = "MESSAGE", conflicts_with = "item")]
@@ -520,6 +524,8 @@ struct Chat {
     work: activity::WorkView,
     defense: slots::DefenseState,
     topics: slots::TopicsState,
+    watches: slots::WatchesState,
+    work_control: slots::WorkControlState,
     /// Live view of the selected conversation.
     live: submit::Live,
     /// The caller manages several servers and takes over a server change.
@@ -597,6 +603,8 @@ impl Chat {
             work: activity::WorkView::default(),
             defense: slots::DefenseState::default(),
             topics: slots::TopicsState::default(),
+            watches: slots::WatchesState::default(),
+            work_control: slots::WorkControlState::default(),
             live: submit::Live::default(),
             servers: false,
         })
@@ -667,6 +675,8 @@ impl Chat {
         self.work = activity::WorkView::default();
         self.defense = slots::DefenseState::default();
         self.topics = slots::TopicsState::default();
+        self.watches = slots::WatchesState::default();
+        self.work_control.retire();
         self.live = submit::Live::default();
     }
 
@@ -955,6 +965,12 @@ impl Chat {
                 self.domain(Domain::Contact(arguments.action()?)).await
             }
             Operation::Topics(arguments) => self.domain(Domain::Topics(arguments.action()?)).await,
+            Operation::Watches(arguments) => {
+                self.domain(Domain::Watches(arguments.action()?)).await
+            }
+            Operation::Work(arguments) => {
+                self.domain(Domain::WorkControl(arguments.action()?)).await
+            }
             Operation::Results(arguments) => {
                 self.domain(Domain::ResultDecision(arguments.action()?))
                     .await
@@ -1113,6 +1129,12 @@ impl Chat {
         // The list reads its own state. A slow probe would refuse the command.
         if !matches!(command, Command::Domain(Domain::WorkList(_))) {
             self.probe_work().await?;
+        }
+        if !matches!(
+            command,
+            Command::Domain(Domain::WorkList(_) | Domain::WorkControl(_))
+        ) {
+            self.probe_work_control().await?;
         }
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {

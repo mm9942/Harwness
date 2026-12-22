@@ -9,13 +9,14 @@ use std::{
 };
 
 use harw_protocol::endpoint::{
-    CaptureState, DiagnosticEvent, DiagnosticOperation as Op, DiagnosticResult as Reply,
-    EndpointDescriptor as Endpoint, EndpointDescriptorV2 as Detail, EndpointKind, EndpointPresence,
-    INVITATION_SECS, Observed, SessionInspect,
+    CapturePurpose, CaptureState, CorrelationId, DiagnosticEvent, DiagnosticOperation as Op,
+    DiagnosticResult as Reply, DiagnosticStage, EndpointDescriptor as Endpoint,
+    EndpointDescriptorV2 as Detail, EndpointKind, EndpointPresence, INVITATION_SECS,
+    MAX_EVENT_V2_BYTES, Observed, SessionInspect,
 };
 use harw_types::SessionId;
 use harw_web::assistant::EndpointCommand as Action;
-use harwness_sdk::EndpointVisit;
+use harwness_sdk::{Comparison, EndpointVisit, SourceState, SourceView, merge_sources};
 use tokio::sync::watch;
 
 use super::{
@@ -34,6 +35,7 @@ pub(super) struct Monitor {
     truncated: bool,
     invitation: Option<(String, Instant)>,
     selected: Option<Inspection>,
+    compare: Option<Comparing>,
 }
 
 struct Row {
@@ -56,6 +58,73 @@ struct Proposal {
     endpoint: Endpoint,
     review: String,
     seconds: u16,
+}
+
+/// A phone and a server for the same chat, from the preview until the result
+/// is closed.
+struct Comparing {
+    /// Keys of both rows.
+    phone: String,
+    server: String,
+    seconds: u16,
+    proposal: Option<Pair>,
+    run: Option<Run>,
+}
+
+/// Both endpoints exactly as reviewed.
+struct Pair {
+    review: String,
+    phone: Endpoint,
+    server: Endpoint,
+}
+
+struct Run {
+    id: CorrelationId,
+    phone: SourceView,
+    server: SourceView,
+    /// Both sources are related by this clock only.
+    origin: Instant,
+    deadline: Instant,
+    done: bool,
+}
+
+impl Run {
+    fn new(id: CorrelationId, seconds: u16) -> Self {
+        let origin = Instant::now();
+        Self {
+            id,
+            phone: SourceView::new(EndpointKind::Android, id),
+            server: SourceView::new(EndpointKind::Server, id),
+            origin,
+            deadline: origin + Duration::from_secs(u64::from(seconds)),
+            done: false,
+        }
+    }
+
+    fn over(&self) -> bool {
+        let states = [self.phone.state(), self.server.state()];
+        Instant::now() >= self.deadline
+            || !states.contains(&SourceState::Reading)
+            || states
+                .iter()
+                .any(|state| matches!(state, SourceState::Ended(_)))
+    }
+}
+
+/// Whether this row can be one side of a comparison for so many seconds.
+fn comparable(row: &Row, kind: EndpointKind, duration_secs: u16) -> bool {
+    row.detail.as_ref().is_some_and(|detail| {
+        detail.kind == kind
+            && CorrelationId::new(1).is_some_and(|id| {
+                detail.allows(&Op::StartCorrelated {
+                    id,
+                    purpose: CapturePurpose::Stalled,
+                    duration_secs,
+                    max_events: 1,
+                    max_bytes: MAX_EVENT_V2_BYTES,
+                })
+            })
+    })
 }
 
 #[derive(Default)]
@@ -182,6 +251,7 @@ impl Monitor {
             truncated: false,
             invitation: None,
             selected: None,
+            compare: None,
         }
     }
 
@@ -222,6 +292,15 @@ impl Monitor {
         }) {
             self.selected = None;
         }
+        // An open review is about exactly these two rows.
+        if self.compare.as_ref().is_some_and(|compare| {
+            compare.proposal.is_some()
+                && [&compare.phone, &compare.server]
+                    .iter()
+                    .any(|key| !rows.iter().any(|row| row.key == **key && row.reachable()))
+        }) {
+            self.compare = None;
+        }
         self.rows = rows;
         self.truncated = listing.truncated;
         Ok(())
@@ -235,13 +314,38 @@ impl Monitor {
         command: Command,
     ) -> Result<Value> {
         match command {
-            Command::Endpoints {} => {}
+            Command::Endpoints {} => self.advance().await,
             Command::InviteEndpoint {} if self.selected.is_none() && self.invitation.is_none() => {
                 let code = invitation().map_err(|_| Failure::Offline)?;
                 let until = Instant::now() + Duration::from_secs(INVITATION_SECS);
                 self.visit.invite(code).await?;
                 self.invitation = Some((code.to_string(), until));
             }
+            Command::Endpoint {
+                target,
+                operation: Action::PreviewCompare { server, seconds },
+            } => self.preview_compare(home, binding, target, server, seconds)?,
+            Command::Endpoint {
+                target,
+                operation: Action::StartCompare { review },
+            } => {
+                self.start_compare(home, binding, access, &target, &review)
+                    .await?;
+            }
+            Command::Endpoint {
+                target,
+                operation: Action::StopCompare {},
+            } => {
+                if self.compare.as_ref().is_none_or(|c| c.phone != target) {
+                    return Err(Failure::Invalid);
+                }
+                if self.comparing() {
+                    self.finish().await;
+                } else {
+                    self.compare = None;
+                }
+            }
+            Command::Endpoint { .. } if self.comparing() => return Err(Failure::Invalid),
             Command::Endpoint { target, operation } => {
                 let row = self
                     .rows
@@ -250,6 +354,7 @@ impl Monitor {
                     .ok_or(Failure::Changed)?;
                 if row.reachable() {
                     if matches!(operation, Action::Select {}) && self.selected.is_none() {
+                        self.compare = None;
                         self.selected = Some(Inspection {
                             key: target.clone(),
                             ..Default::default()
@@ -276,6 +381,182 @@ impl Monitor {
         Ok(self.data())
     }
 
+    fn comparing(&self) -> bool {
+        self.compare
+            .as_ref()
+            .and_then(|compare| compare.run.as_ref())
+            .is_some_and(|run| !run.done)
+    }
+
+    fn row(&self, key: &str) -> Result<&Row> {
+        self.rows
+            .iter()
+            .find(|row| row.key == key)
+            .ok_or(Failure::Changed)
+    }
+
+    fn preview_compare(
+        &mut self,
+        home: &Path,
+        binding: &Binding,
+        phone_key: String,
+        server_key: String,
+        seconds: u16,
+    ) -> Result<()> {
+        if self.selected.is_some() || self.comparing() {
+            return Err(Failure::Invalid);
+        }
+        if !self.visit.correlates() {
+            return Err(Failure::Unsupported);
+        }
+        let (phone, server) = (self.row(&phone_key)?, self.row(&server_key)?);
+        if !comparable(phone, EndpointKind::Android, seconds)
+            || !comparable(server, EndpointKind::Server, seconds)
+        {
+            return Err(Failure::Invalid);
+        }
+        let (phone, server) = (phone.endpoint.clone(), server.endpoint.clone());
+        let review = Review {
+            id: token()?,
+            summary: format!(
+                "Diagnose · Vergleich · Handy {} · Freigabe {} · Server {} · Freigabe {} · Schritte und Zeiten für höchstens {seconds} s",
+                phone.target.node.as_str(),
+                phone.target.grant_revision,
+                server.target.node.as_str(),
+                server.target.grant_revision,
+            ),
+        };
+        binding
+            .reviews(home, vec![review.clone()])
+            .map_err(|_| Failure::Review)?;
+        self.compare = Some(Comparing {
+            phone: phone_key,
+            server: server_key,
+            seconds,
+            proposal: Some(Pair {
+                review: review.id,
+                phone,
+                server,
+            }),
+            run: None,
+        });
+        Ok(())
+    }
+
+    async fn start_compare(
+        &mut self,
+        home: &Path,
+        binding: &Binding,
+        access: &BrowserAccess,
+        target: &str,
+        review: &str,
+    ) -> Result<()> {
+        let compare = self
+            .compare
+            .as_ref()
+            .filter(|compare| compare.phone == target)
+            .ok_or(Failure::Review)?;
+        let pair = compare
+            .proposal
+            .as_ref()
+            .filter(|pair| pair.review == review)
+            .ok_or(Failure::Review)?;
+        let (phone, server) = (self.row(&compare.phone)?, self.row(&compare.server)?);
+        let seconds = compare.seconds;
+        if !same(&phone.endpoint, &pair.phone)
+            || !same(&server.endpoint, &pair.server)
+            || !comparable(phone, EndpointKind::Android, seconds)
+            || !comparable(server, EndpointKind::Server, seconds)
+        {
+            return Err(Failure::Review);
+        }
+        let (Some(phone), Some(server)) = (phone.detail.clone(), server.detail.clone()) else {
+            return Err(Failure::Review);
+        };
+        let id = CorrelationId::new(new_id()?).ok_or(Failure::Offline)?;
+        binding
+            .authorize(home, review, access.code.as_deref().ok_or(Failure::Review)?)
+            .map_err(|_| Failure::Review)?;
+        let Some(compare) = &mut self.compare else {
+            return Err(Failure::Review);
+        };
+        compare.proposal = None;
+        let run = compare.run.insert(Run::new(id, seconds));
+        // A failed start leaves its values unknown and the other one goes on.
+        for (detail, view) in [(&server, &mut run.server), (&phone, &mut run.phone)] {
+            let _ = self
+                .visit
+                .start_correlated(detail, view, CapturePurpose::Stalled, seconds)
+                .await;
+        }
+        if run.over() {
+            self.finish().await;
+        }
+        Ok(())
+    }
+
+    /// Read both sources once, one after the other.
+    async fn advance(&mut self) {
+        let Some(Comparing {
+            phone,
+            server,
+            run: Some(run),
+            ..
+        }) = &mut self.compare
+        else {
+            return;
+        };
+        if run.done {
+            return;
+        }
+        for (key, view) in [(server, &mut run.server), (phone, &mut run.phone)] {
+            if view.state() != SourceState::Reading || Instant::now() >= run.deadline {
+                continue;
+            }
+            let detail = self
+                .rows
+                .iter()
+                .find(|row| row.key == *key && row.reachable())
+                .and_then(|row| row.detail.as_ref());
+            match detail {
+                // A failed read is noted in the view.
+                Some(detail) => {
+                    let _ = self.visit.read_correlated(detail, view, run.origin).await;
+                }
+                None => view.lose(),
+            }
+        }
+        if run.over() {
+            self.finish().await;
+        }
+    }
+
+    /// End both captures, also after a start whose answer was lost. The
+    /// result stays until it is closed.
+    async fn finish(&mut self) {
+        let Some(Comparing {
+            phone,
+            server,
+            run: Some(run),
+            ..
+        }) = &mut self.compare
+        else {
+            return;
+        };
+        run.done = true;
+        let id = run.id.get();
+        for (key, view) in [(server, &run.server), (phone, &run.phone)] {
+            if view.state() != SourceState::Waiting
+                && let Some(row) = self.rows.iter().find(|row| row.key == *key)
+            {
+                let _ = self
+                    .visit
+                    .query(&row.endpoint, Op::StopCapture { id })
+                    .await;
+            }
+        }
+    }
+
     fn data(&self) -> Value {
         let rows: Vec<_> = self.rows.iter().map(|Row { key, endpoint, detail }| {
             let detail = detail.as_ref();
@@ -296,7 +577,48 @@ impl Monitor {
                 "code":code, "seconds":until.saturating_duration_since(Instant::now()).as_secs(),
             })
         });
-        json!({"endpoints":rows, "truncated":self.truncated, "invitation":invitation, "inspection":self.selected.as_ref().map(Inspection::data)})
+        json!({"endpoints":rows, "truncated":self.truncated, "invitation":invitation, "inspection":self.selected.as_ref().map(Inspection::data), "compare":self.compare.as_ref().map(Comparing::data)})
+    }
+}
+
+impl Comparing {
+    /// The browser gets neither the capture id nor an alias or epoch.
+    fn data(&self) -> Value {
+        let merged = self
+            .run
+            .as_ref()
+            .map(|run| merge_sources(&run.phone, &run.server));
+        let lane = |pick: fn(&Comparison) -> &Observed<DiagnosticStage>| {
+            observed(merged.as_ref().map_or(&Observed::Unknown, pick))
+        };
+        let sources: Vec<_> = self
+            .run
+            .iter()
+            .flat_map(|run| [&run.phone, &run.server])
+            .map(|view| json!({"kind":view.kind(), "state":view.state().name(), "gap":view.gap()}))
+            .collect();
+        let events: Vec<_> = merged
+            .iter()
+            .flat_map(|merged| &merged.events)
+            .map(|event| {
+                json!({
+                    "source":event.source, "stage":event.stage,
+                    "from":event.earliest_ms.map(|ms| ms.to_string()),
+                    "to":event.latest_ms.to_string(),
+                    "certain":event.certain, "round":event.round,
+                })
+            })
+            .collect();
+        json!({
+            "phone":self.phone, "server":self.server, "seconds":self.seconds,
+            "running":self.run.as_ref().is_some_and(|run| !run.done),
+            "proposal":self.proposal.as_ref().map(|pair| &pair.review),
+            "finding":merged.as_ref().map(|merged| merged.finding.name()),
+            "same":merged.as_ref().and_then(|merged| merged.same_chat),
+            "ui":lane(|merged| &merged.ui), "stream":lane(|merged| &merged.stream),
+            "work":lane(|merged| &merged.server),
+            "sources":sources, "events":events,
+        })
     }
 }
 
@@ -522,7 +844,8 @@ impl Inspection {
                 }))
             }
             // Rights arrive with the directory and are never requested here.
-            Reply::Capabilities { .. } => return Err(Failure::Invalid),
+            // A comparison reads its sources itself.
+            Reply::Capabilities { .. } | Reply::Correlated { .. } => return Err(Failure::Invalid),
             Reply::Unavailable => {
                 if matches!(op, Op::Next { .. } | Op::Unsubscribe { .. }) {
                     self.subscription = None;
@@ -557,7 +880,10 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::endpoint::{DiagnosticDomain, EndpointRef, PendingApproval, WorkCounts};
+    use harw_protocol::endpoint::{
+        CorrelatedPage, DiagnosticDomain, DiagnosticEventV2, DiagnosticRights, EndpointRef,
+        LastProgress, PendingApproval, WorkCounts,
+    };
     use harw_types::NodeId;
 
     #[test]
@@ -619,6 +945,144 @@ mod tests {
             }
             .reachable()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_recordable_ui_phone_and_a_server_are_compared()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::try_from_str("phone")?;
+        let detail = Detail {
+            target: EndpointRef {
+                node: node.clone(),
+                runtime_epoch: 1,
+                grant_revision: 2,
+                route_epoch: 3,
+            },
+            kind: EndpointKind::Android,
+            domain: DiagnosticDomain::Ui,
+            tenant: harw_types::TenantId::try_from_str("tenant")?,
+            issuer: NodeId::try_from_str("server")?,
+            owner: "owner".into(),
+            device: Some(harw_types::DeviceId::try_from_str("device")?),
+            protocol: 2,
+            features: Vec::new(),
+            presence: EndpointPresence::Reachable,
+            observed_at: 1,
+            remaining_secs: 60,
+            rights: DiagnosticRights {
+                read: true,
+                subscribe: true,
+                capture: true,
+                ..DiagnosticRights::default()
+            },
+        };
+        let row = |detail: Detail| Row {
+            key: "row".into(),
+            endpoint: detail.to_v1(),
+            detail: Some(detail),
+        };
+        let phone = row(detail.clone());
+        assert!(comparable(&phone, EndpointKind::Android, 60));
+        assert!(!comparable(&phone, EndpointKind::Android, 61));
+        assert!(!comparable(&phone, EndpointKind::Server, 60));
+        let stream = row(Detail {
+            domain: DiagnosticDomain::Stream,
+            ..detail.clone()
+        });
+        assert!(!comparable(&stream, EndpointKind::Android, 60));
+        let mut unrecorded = detail.clone();
+        unrecorded.rights.capture = false;
+        assert!(!comparable(&row(unrecorded), EndpointKind::Android, 60));
+        let server = row(Detail {
+            kind: EndpointKind::Server,
+            domain: DiagnosticDomain::Chat,
+            device: None,
+            issuer: node,
+            ..detail
+        });
+        assert!(comparable(&server, EndpointKind::Server, 60));
+        let mut older = server;
+        older.detail = None;
+        assert!(!comparable(&older, EndpointKind::Server, 60));
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_shows_unknown_as_null_and_names_no_id()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let id = CorrelationId::new(555_666_777).ok_or("zero")?;
+        let mut compare = Comparing {
+            phone: "phone-row".into(),
+            server: "server-row".into(),
+            seconds: 20,
+            proposal: None,
+            run: None,
+        };
+        let unknown = json!({"certainty":"unknown", "value":null, "age":null});
+        let waiting = compare.data();
+        assert_eq!(waiting["running"], json!(false));
+        assert_eq!(waiting["finding"], json!(null));
+        assert_eq!(waiting["same"], json!(null));
+        assert_eq!(waiting["work"], unknown);
+        assert_eq!(waiting["sources"], json!([]));
+
+        let alias = id.alias(&SessionId::try_from_str("private-chat")?, None);
+        let mut run = Run::new(id, 20);
+        assert!(run.over());
+        run.phone.apply(
+            1_000,
+            1_100,
+            Reply::Correlated {
+                page: Box::new(CorrelatedPage {
+                    id,
+                    source_epoch: 987_654_321,
+                    elapsed_ms: 1_000,
+                    session: Some(alias),
+                    last: LastProgress {
+                        ui: Observed::Unknown,
+                        stream: Observed::Known {
+                            value: DiagnosticStage::AnswerProgress,
+                            age_ms: 0,
+                        },
+                        server: Observed::Unknown,
+                    },
+                    cursor: 1,
+                    gap: false,
+                    remaining_secs: 10,
+                    events: vec![DiagnosticEventV2 {
+                        source_epoch: 987_654_321,
+                        sequence: 1,
+                        elapsed_ms: 0,
+                        wall_time: None,
+                        uncertainty_ms: None,
+                        alias: Some(alias),
+                        stage: DiagnosticStage::AnswerProgress,
+                    }],
+                }),
+            },
+        );
+        assert!(!run.over());
+        run.server.lose();
+        compare.run = Some(run);
+        let data = compare.data();
+        let text = data.to_string();
+        for private in [
+            "private-chat".to_owned(),
+            "555666777".to_owned(),
+            "987654321".to_owned(),
+            alias.get().to_string(),
+        ] {
+            assert!(!text.contains(&private));
+        }
+        assert_eq!(data["running"], json!(true));
+        assert_eq!(data["finding"], json!("unknown"));
+        assert_eq!(data["ui"], unknown);
+        assert_eq!(data["stream"]["age"], json!("0"));
+        assert_eq!(data["events"][0]["from"], json!(null));
+        assert_eq!(data["events"][0]["to"], json!("101"));
+        assert_eq!(data["events"][0]["round"], json!(1));
+        assert_eq!(data["sources"][1]["state"], json!("lost"));
         Ok(())
     }
 }

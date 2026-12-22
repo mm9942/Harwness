@@ -126,6 +126,7 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ("help", include_str!("locales/help.json")),
     ("pickers", include_str!("locales/pickers.json")),
     ("dialogs", include_str!("locales/dialogs.json")),
+    ("device_access", include_str!("locales/device_access.json")),
     ("dispatch", include_str!("locales/dispatch.json")),
     ("common", include_str!("locales/common.json")),
     ("settings", include_str!("locales/settings.json")),

@@ -450,6 +450,7 @@ mod tests {
             planning: Vec::new(),
             scheduling: Vec::new(),
             diagnosis: Default::default(),
+            watches: Vec::new(),
         };
         let note = WorkId::try_from_str("trip")?;
         let create = NoteChange::Create {

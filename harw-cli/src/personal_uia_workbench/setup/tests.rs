@@ -91,6 +91,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         planning: Vec::new(),
         scheduling: Vec::new(),
         diagnosis: Default::default(),
+        watches: Vec::new(),
     };
     let (answer, until) = project(&state, scope, &binding, expires, authority)?;
     let handoff = answer.ok_or("missing handoff")?;

@@ -568,7 +568,9 @@ const QUESTION_BUDGET_RECHECK: Duration = Duration::from_millis(10);
 /// Zeit, die ein Turn nach dem Ende des Zeitbudgets noch bekommt, um regulär
 /// zu enden, wenn er nur auf ein erbetenes Recht gewartet hat und seine Bitte
 /// verworfen wurde. Muss länger sein als der Abstand von 2 s, in dem der
-/// Turn-Loop beim Warten nachsieht.
+/// Turn-Loop beim Warten nachsieht. So lange zählt auch eine schon
+/// entschiedene Bitte noch als Warten: der Turn kann sie noch nicht gesehen
+/// haben.
 const RIGHT_WAIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Runde 9, E3: Deckel der letzten Antwort in der Übergabe eines regulär
@@ -7153,9 +7155,9 @@ impl ManagedAgentSpawner {
         })
     }
 
-    /// Ob der Lauf von `child` auf ein erbetenes, noch offenes Recht wartet
-    /// und keines seiner Kinder mehr läuft. Ein nur vermerkter Bedarf zählt
-    /// nicht.
+    /// Ob der Lauf von `child` auf ein erbetenes Recht wartet, das noch offen
+    /// oder eben erst entschieden ist ([`RIGHT_WAIT_GRACE`]), und keines seiner
+    /// Kinder mehr läuft. Ein nur vermerkter Bedarf zählt nicht.
     ///
     /// # Concurrency
     /// Kurze Sperren nacheinander; der Aufrufer darf keine halten.
@@ -7167,12 +7169,7 @@ impl ManagedAgentSpawner {
                 .any(|record| record.status == ChildStatus::Running)
             && self
                 .grants
-                .view(child, Instant::now())
-                .requests
-                .iter()
-                .any(|request| {
-                    request.asked && request.state == harw_extension_api::RightRequestState::Open
-                })
+                .awaits_right(child, RIGHT_WAIT_GRACE, Instant::now())
     }
 
     /// Setzt `budget` für einen Lauf durch (Kern von

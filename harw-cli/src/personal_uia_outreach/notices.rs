@@ -47,7 +47,7 @@ use crate::{
     personal_uia_workbench::setup::{Source, identity},
 };
 
-pub(crate) use super::work::tick as report_work;
+pub(crate) use super::work::{notice_id as work_notice_id, reported, tick as report_work};
 
 /// Bound into every stored notice release. Never change it.
 pub(super) const RELEASE: &str = "harw.personal-uia.notices.release/v1";

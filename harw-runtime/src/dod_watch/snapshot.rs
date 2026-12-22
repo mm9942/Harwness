@@ -291,8 +291,15 @@ pub(super) fn snapshot(
         gap.after = None;
         gap.before = None;
     }
+    // The history has a lock of its own, so a stopped owner still shows it.
+    let (history, positions) = request
+        .history
+        .as_ref()
+        .and_then(|query| owner?.history_page(query, request.include_origin))
+        .unzip();
     let mut result = wire::Snapshot {
         assignments: Vec::new(),
+        assigned_details: Vec::new(),
         defense_audit,
         defense_audit_unreadable,
         as_of_unix: now.unix_timestamp(),
@@ -381,12 +388,13 @@ pub(super) fn snapshot(
         } else {
             None
         },
-        history: None,
+        history,
     };
-    if request.include_origin {
-        super::origin::bound(
+    if request.include_origin || request.history.is_some() {
+        fit(
             &mut result,
-            super::origin::MAX_ORIGINS,
+            positions.as_deref().unwrap_or_default(),
+            request.include_origin,
             super::origin::MAX_SNAPSHOT,
         );
     }
@@ -394,6 +402,45 @@ pub(super) fn snapshot(
     result.validate_replay(request.feed.as_ref())?;
     result.validate_verdict_page(request.verdict_before.as_ref())?;
     Ok(result)
+}
+
+/// Keep an answer within its size limits. Origins of the history leave first,
+/// then those of the reports, then the oldest history rows, which the next page
+/// shows again. No report, warning or question is dropped.
+fn fit(
+    view: &mut harw_protocol::dod::Snapshot,
+    positions: &[harw_protocol::dod::HistoryCursor],
+    origins: bool,
+    max: usize,
+) {
+    use super::history::{drop_origins, encoded, shorten};
+    use super::origin::{MAX_ORIGINS, bound};
+    if origins {
+        bound(view, MAX_ORIGINS, usize::MAX);
+    }
+    let excess = encoded(&*view).saturating_sub(max);
+    if excess != 0
+        && let Some(page) = &mut view.history
+    {
+        let room = encoded(&*page).saturating_sub(excess);
+        drop_origins(page, room);
+    }
+    if origins {
+        bound(view, MAX_ORIGINS, max);
+    }
+    // The cursor of a shortened oldest page takes room of its own.
+    loop {
+        let excess = encoded(&*view).saturating_sub(max);
+        let Some(page) = view
+            .history
+            .as_mut()
+            .filter(|page| excess != 0 && page.rows.len() > 1)
+        else {
+            break;
+        };
+        let room = encoded(&*page).saturating_sub(excess);
+        shorten(page, positions, room);
+    }
 }
 
 // Both counts describe the same verified export, including rows older than
@@ -411,7 +458,7 @@ fn retained_counts(
     Some((tail.lines.len() as u64, counts))
 }
 
-fn bounded(raw: &str, max: usize) -> String {
+pub(super) fn bounded(raw: &str, max: usize) -> String {
     let mut out = String::new();
     for c in raw.chars() {
         if out.len() + c.len_utf8() > max {
@@ -640,12 +687,15 @@ fn health_coverage(
 
 #[cfg(test)]
 mod tests {
+    use super::super::history::encoded;
     use super::super::tests::{fixture, line, tail};
     use super::super::{
         DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, DodSystemSource,
         GapReason, progress::Loss,
     };
-    use super::{dispatcher_view, project_finding, retained_counts, sensor_detail, sensor_state};
+    use super::{
+        dispatcher_view, fit, project_finding, retained_counts, sensor_detail, sensor_state,
+    };
     use harw_protocol::dod::{self as wire, MAX_FINDINGS, SeverityCounts};
     use harw_types::{HostId, ImpactSeverity};
     use std::os::unix::fs::MetadataExt as _;
@@ -989,6 +1039,131 @@ mod tests {
         assert_eq!(host.value.as_deref(), Some("host-a"));
         assert_eq!(origin.occurrences, Some(1));
         assert_eq!(shown, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn a_history_page_is_sent_only_when_requested() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let export = temp.path().join("export");
+        std::fs::create_dir(&export)?;
+        let mut row = line(1, 4)?;
+        row.observed_at = time::OffsetDateTime::now_utc();
+        std::fs::write(
+            export.join("findings.jsonl"),
+            format!("{}\n", serde_json::to_string(&row)?),
+        )?;
+        let uid = export.metadata()?.uid();
+        let mut owner = fixture(temp.path())?;
+        owner.source = Some(DodSystemSource::open_verified(
+            &export,
+            uid,
+            HostId::try_from_str("host-a")?,
+        )?);
+        owner.record_history();
+        let read = |history: bool, include_origin, owner| {
+            super::snapshot(
+                temp.path(),
+                wire::SnapshotRequest {
+                    include_origin,
+                    history: history.then(wire::HistoryRequest::default),
+                    ..Default::default()
+                },
+                Default::default(),
+                owner,
+            )
+        };
+        assert_eq!(read(false, true, Some(&owner))?.history, None);
+        assert_eq!(read(true, false, None)?.history, None);
+        for include_origin in [false, true] {
+            let view = read(true, include_origin, Some(&owner))?;
+            assert_eq!(view.findings.len(), 1);
+            let page = view.history.ok_or("history")?;
+            assert!(page.complete && page.next_before.is_none());
+            let [entry] = <[_; 1]>::try_from(page.rows).map_err(|_| "rows")?;
+            assert_eq!(entry.findings, [row.finding_id.to_string()]);
+            assert_eq!(entry.origin.is_some(), include_origin);
+        }
+        owner.invalidate();
+        let stopped = read(true, false, Some(&owner))?;
+        assert_eq!(stopped.history.map(|page| page.total), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_limit_costs_history_origins_then_report_origins_then_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin = wire::FindingOrigin {
+            facts: vec![wire::OriginFact {
+                kind: wire::OriginKind::Host,
+                value: Some("h".repeat(200)),
+                certainty: wire::OriginCertainty::Observed,
+                reason: None,
+            }],
+            first_seen_unix: None,
+            occurrences: None,
+        };
+        let entry = |id: u64| wire::IncidentEntry {
+            id: format!("e.{id}"),
+            kind: wire::IncidentKind::Single,
+            incident_id: None,
+            rule: Some("listener-new".into()),
+            severity: Some("high".into()),
+            summary: Some("s".repeat(200)),
+            first_unix: 1,
+            last_unix: 1,
+            reports: 1,
+            findings: vec![format!("finding-{id}")],
+            outcome: None,
+            origin: Some(origin.clone()),
+        };
+        let positions = [5, 4, 3, 2, 1]
+            .into_iter()
+            .map(|id| wire::HistoryCursor::try_from(format!("e.{id}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut row = project_finding(&line(1, 4)?, true, None);
+        row.origin = Some(origin.clone());
+        let mut whole = wire::Snapshot::no_assignments();
+        whole.source = wire::ExportSource::System;
+        whole.findings_state = wire::ReadState::Readable;
+        whole.findings.push(row);
+        whole.history = Some(wire::HistoryPage {
+            rows: [5, 4, 3, 2, 1].map(entry).to_vec(),
+            next_before: None,
+            cursor_lost: false,
+            total: 5,
+            oldest_unix: Some(1),
+            unreadable_lines: 0,
+            complete: true,
+        });
+        // Rows, origins among them, and whether the report has its origin.
+        let carried = |max| -> Result<(usize, usize, bool), Box<dyn std::error::Error>> {
+            let mut view = whole.clone();
+            fit(&mut view, &positions, true, max);
+            view.validate()?;
+            let finding = view.findings.first().ok_or("finding")?;
+            let reported = finding.origin.is_some();
+            assert_eq!(finding.summary, whole.findings[0].summary);
+            let size = encoded(&view);
+            let page = view.history.ok_or("history")?;
+            let shown = page.rows.len();
+            assert!(size <= max || shown == 1);
+            let next = positions.get(shown - 1).filter(|_| shown < 5).cloned();
+            assert_eq!(page.next_before, next);
+            let origins = page.rows.iter().filter(|row| row.origin.is_some()).count();
+            assert!(page.rows.iter().take(origins).all(|row| row.origin.is_some()));
+            Ok((shown, origins, reported))
+        };
+        let size = encoded(&whole);
+        let one = encoded(&origin) + ",\"origin\":".len();
+        assert_eq!(carried(size)?, (5, 5, true));
+        assert_eq!(carried(size - 1)?, (5, 4, true));
+        assert_eq!(carried(size - 5 * one)?, (5, 0, true));
+        assert_eq!(carried(size - 5 * one - 1)?, (5, 0, false));
+        assert_eq!(carried(size - 6 * one)?, (5, 0, false));
+        // The cursor that appears with the cut fits as well.
+        assert_eq!(carried(size - 6 * one - 1)?, (4, 0, false));
+        assert_eq!(carried(0)?, (1, 0, false));
         Ok(())
     }
 

@@ -357,14 +357,15 @@ impl Book {
             if self.entries.is_empty() {
                 return Err(invalid());
             }
-            let mut surplus = 0;
-            for entry in &self.entries {
-                if excess == 0 {
-                    break;
-                }
-                excess = excess.saturating_sub(encoded(entry));
-                surplus += 1;
-            }
+            let surplus = self
+                .entries
+                .iter()
+                .take_while(|entry| {
+                    let over = excess != 0;
+                    excess = excess.saturating_sub(encoded(*entry));
+                    over
+                })
+                .count();
             self.entries.drain(..surplus);
         }
     }
@@ -380,9 +381,7 @@ impl Book {
             .as_ref()
             .filter(|mark| mark.epoch == journal.epoch)
             .map_or(0, |mark| mark.sequence);
-        let start = journal
-            .rows
-            .partition_point(|row| row.sequence <= applied);
+        let start = journal.rows.partition_point(|row| row.sequence <= applied);
         &journal.rows[start..]
     }
 
@@ -631,8 +630,8 @@ impl Book {
     /// for this book or nothing older is left.
     fn older(&self, cursor: &wire::HistoryCursor) -> Option<usize> {
         let (_, rank) = cursor.as_str().rsplit_once('.')?;
-        let rank = rank.parse().ok().filter(|rank| *rank <= self.head)?;
-        if self.cursor(rank).as_ref() != Some(cursor) {
+        let rank = rank.parse::<u64>().ok()?;
+        if rank > self.head || self.cursor(rank).as_ref() != Some(cursor) {
             return None;
         }
         let older = self.entries.partition_point(|entry| entry.rank < rank);
@@ -701,12 +700,7 @@ impl History {
         let newest = self.book.positions.back();
         let since = lines_after(capture.tail.clone(), newest);
         since.gap.then(|| {
-            let head = capture
-                .tail
-                .lines
-                .iter()
-                .rev()
-                .find_map(FindingsCursor::of);
+            let head = capture.tail.lines.iter().rev().find_map(FindingsCursor::of);
             (newest.cloned(), head)
         })
     }
@@ -807,7 +801,9 @@ fn read_book(file: &File) -> io::Result<Option<Book>> {
     if bytes.len() > MAX_BYTES {
         return Ok(None);
     }
-    Ok(serde_json::from_slice(&bytes).ok().filter(Book::valid))
+    Ok(serde_json::from_slice::<Book>(&bytes)
+        .ok()
+        .filter(Book::valid))
 }
 
 /// A stable capture. An absent export is an empty one.
@@ -968,10 +964,7 @@ pub(super) fn page(
         rows: shown()
             .map(|entry| book.row(entry, include_origin))
             .collect(),
-        next_before: positions
-            .last()
-            .filter(|_| positions.len() < end)
-            .cloned(),
+        next_before: positions.last().filter(|_| positions.len() < end).cloned(),
         cursor_lost: older.is_none(),
         total: book.entries.len() as u64,
         oldest_unix: book.entries.iter().map(|entry| entry.first_unix).min(),
@@ -1004,11 +997,7 @@ pub(super) fn drop_origins(page: &mut wire::HistoryPage, max: usize) {
 
 /// Leave the oldest rows to the next page until this one fits. One row always
 /// stays, because an empty page would look like the end of the history.
-pub(super) fn shorten(
-    page: &mut wire::HistoryPage,
-    positions: &[wire::HistoryCursor],
-    max: usize,
-) {
+pub(super) fn shorten(page: &mut wire::HistoryPage, positions: &[wire::HistoryCursor], max: usize) {
     while page.rows.len() > 1 && encoded(&*page) > max {
         page.rows.pop();
         page.next_before = positions.get(page.rows.len() - 1).cloned();

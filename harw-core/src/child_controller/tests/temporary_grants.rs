@@ -6,6 +6,8 @@
 //! workers of which `coding` may start only some. The pure rules of the book are tested in
 //! `crate::delegation_grants`.
 
+use std::sync::{OnceLock, Weak};
+
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_authority::{EgressTarget, NetworkScope, PermissionRequest};
 use harw_extension_api::approval_mode::{ApprovalMode, ApprovalModeCell};
@@ -17,6 +19,7 @@ use harw_tools::{FunctionToolSpec, JsonSchema};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::child_comms::{MESSAGE_MAX_BYTES, PARENT_INBOX_MAX, ParentMessageKind};
 use crate::child_handoff::{ContinuationSeed, PredecessorEnd};
 use crate::mode::InteractionMode;
 
@@ -29,6 +32,7 @@ const ROLES: &[(&str, AgentRoleId)] = &[
     ("reader", AgentRoleId::Worker),
     ("builder", AgentRoleId::Worker),
     ("runner", AgentRoleId::Worker),
+    ("tester", AgentRoleId::Worker),
     ("executor", AgentRoleId::Worker),
     ("scout", AgentRoleId::Worker),
     ("jobber", AgentRoleId::Worker),
@@ -71,7 +75,38 @@ impl ToolProvider for Served {
     }
 }
 
-struct Definitions(BTreeMap<&'static str, ExecutableAgentIr>);
+/// The spawner as the sessions of its own tree see it: only the view of the
+/// rights, so that a turn waits for one it asked for. Empty until the tree is
+/// complete.
+#[derive(Clone, Default)]
+struct Linked(Arc<OnceLock<Weak<ManagedAgentSpawner>>>);
+
+impl AgentSpawner for Linked {
+    fn spawn_child<'a>(
+        &'a self,
+        _role: &'a str,
+        _input: SpawnInput,
+        _sandbox: SandboxSpec,
+        _suggestions: Option<AgentSuggestions>,
+    ) -> SpawnFuture<'a> {
+        Box::pin(async { Err(AgentSpawnError::new("the test link starts nothing")) })
+    }
+
+    fn grant_view(&self, session: &SessionId) -> GrantView {
+        self.0
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|spawner| spawner.grant_view(session))
+            .unwrap_or_default()
+    }
+}
+
+struct Definitions {
+    irs: BTreeMap<&'static str, ExecutableAgentIr>,
+    linked: Linked,
+    /// The model of `coding` never answers.
+    hanging: bool,
+}
 
 impl ChildRegistryFactory for Definitions {
     fn build_registry(
@@ -82,10 +117,14 @@ impl ChildRegistryFactory for Definitions {
     ) -> Result<ExtensionRegistry, AgentSpawnError> {
         Ok(ExtensionRegistryBuilder::default()
             .tool_provider(Arc::new(Served))
+            .spawner(Arc::new(self.linked.clone()))
             .build())
     }
 
-    fn model_for(&self, _role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+    fn model_for(&self, role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        if self.hanging && role == "coding" {
+            return Ok(Arc::new(HangingModel));
+        }
         Ok(Arc::new(EchoModelProvider::new("done")))
     }
 
@@ -94,11 +133,11 @@ impl ChildRegistryFactory for Definitions {
     }
 
     fn executable_agent_ir(&self, role: &str) -> Option<&ExecutableAgentIr> {
-        self.0.get(role)
+        self.irs.get(role)
     }
 }
 
-fn definitions() -> TestResult<Definitions> {
+fn definitions() -> TestResult<BTreeMap<&'static str, ExecutableAgentIr>> {
     let reading = "[tools]\nadmitted = [\"fs.read\"]";
     let working = "[tools]\nadmitted = [\"fs.read\", \"fs.write\", \"shell.exec\", \"job.start\"]";
     let mut irs = BTreeMap::new();
@@ -111,15 +150,15 @@ fn definitions() -> TestResult<Definitions> {
     irs.insert(
         "coding",
         test_agent_ir(&format!(
-            "{reading}\n[delegation]\ntargets = [\"reader\", \"builder\", \"runner\"]"
+            "{reading}\n[delegation]\ntargets = [\"reader\", \"builder\", \"runner\", \"tester\"]"
         ))?,
     );
     irs.insert("reader", test_agent_ir(reading)?);
     irs.insert("scout", test_agent_ir(reading)?);
-    for worker in ["builder", "runner", "executor", "jobber"] {
+    for worker in ["builder", "runner", "tester", "executor", "jobber"] {
         irs.insert(worker, test_agent_ir(working)?);
     }
-    Ok(Definitions(irs))
+    Ok(irs)
 }
 
 fn catalog() -> Vec<DelegationTargetInfo> {
@@ -130,6 +169,7 @@ fn catalog() -> Vec<DelegationTargetInfo> {
             read_only: matches!(*name, "reader" | "scout"),
             required_tools: match *name {
                 "runner" => vec!["shell.exec".to_owned(), "job.start".to_owned()],
+                "tester" => vec!["shell.exec".to_owned()],
                 "jobber" => vec!["job.start".to_owned()],
                 _ => Vec::new(),
             },
@@ -144,6 +184,8 @@ struct Setup {
     root_tools: Option<&'static [&'static str]>,
     /// Denied by name in the activation of the root.
     denied: &'static [&'static str],
+    /// The model of `coding` never answers.
+    hanging: bool,
 }
 
 impl Default for Setup {
@@ -152,12 +194,13 @@ impl Default for Setup {
             policy: true,
             root_tools: Some(&["fs.read", "shell.exec"]),
             denied: &[],
+            hanging: false,
         }
     }
 }
 
 struct Tree {
-    spawner: ManagedAgentSpawner,
+    spawner: Arc<ManagedAgentSpawner>,
     mode: ApprovalModeCell,
     root: SessionId,
     top: SessionId,
@@ -181,7 +224,12 @@ fn grown(setup: &Setup) -> TestResult<Tree> {
         NetworkScope::from_targets([EgressTarget::Host("docs.example.org".to_owned())]),
     );
     let mode = ApprovalModeCell::new(ApprovalMode::AlwaysAsk);
-    let factory: Arc<dyn ChildRegistryFactory> = Arc::new(definitions()?);
+    let linked = Linked::default();
+    let factory: Arc<dyn ChildRegistryFactory> = Arc::new(Definitions {
+        irs: definitions()?,
+        linked: linked.clone(),
+        hanging: setup.hanging,
+    });
     let mut spawner = ManagedAgentSpawner::new(manager, ChildLimits::conservative())
         .with_approval_mode(mode.clone())
         .with_delegation_catalog(catalog());
@@ -208,6 +256,11 @@ fn grown(setup: &Setup) -> TestResult<Tree> {
     let spawner = spawner
         .with_external_root_parent(root.clone(), context, None, activation)
         .map_err(ctx("the external root registers"))?;
+    let spawner = Arc::new(spawner);
+    linked
+        .0
+        .set(Arc::downgrade(&spawner))
+        .map_err(|_| TestError::Unexpected("the test link was set twice".to_owned()))?;
     if let Some(names) = setup.root_tools {
         spawner
             .set_root_tools(names.iter().map(|name| (*name).to_owned()))
@@ -325,6 +378,64 @@ impl Tree {
             .collect())
     }
 
+    /// Takes the session of `coding` out of the manager, like its own running
+    /// turn does.
+    fn check_out_coding(&self) -> TestResult<AgentSession> {
+        let mut manager = self
+            .spawner
+            .manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = manager
+            .remove(&self.coding)
+            .ok_or(TestError::Missing("the coding session"))?;
+        self.spawner.check_out(&self.coding, &session);
+        Ok(session)
+    }
+
+    /// Reports `target` as refused by the target list, without saying why,
+    /// like the turn loop of `coding`.
+    fn record_refused(&self, call: Option<&ToolCallId>, target: &str) -> Option<String> {
+        self.spawner.record_missing_rights(
+            &self.coding,
+            call,
+            MissingRights {
+                target: target.to_owned(),
+                ..MissingRights::default()
+            },
+        )
+    }
+
+    /// Lets a start of `executor` be refused.
+    ///
+    /// # Returns
+    /// The id of the open request that leaves.
+    fn refused_executor(&self) -> TestResult<String> {
+        refusal(self.start("executor", &self.coding))?;
+        first(self.view(&self.root).requests).map(|request| request.id)
+    }
+
+    /// Whether the only open request is asked for.
+    fn asked(&self) -> TestResult<bool> {
+        first(self.view(&self.root).requests).map(|request| request.asked)
+    }
+
+    /// Runs `coding` with `limit_ms` of time.
+    async fn run_coding(&self, limit_ms: u64) -> Result<ChildRunResult, ChildRunError> {
+        self.spawner
+            .run_child_with_budget(
+                &self.coding,
+                &InMemoryStateStore::new(),
+                None,
+                TurnInput::user("work"),
+                AgentBudget {
+                    max_wall_time_ms: Some(limit_ms),
+                    ..AgentBudget::default()
+                },
+            )
+            .await
+    }
+
     fn status(&self, child: &SessionId) -> TestResult<ChildStatus> {
         self.spawner
             .child_record(child)
@@ -388,18 +499,7 @@ fn a_running_orchestrator_uses_its_grant() -> TestResult {
     let tree = tree()?;
     tree.give_executor(1)?;
     let sandbox = tree.sandbox_of(&tree.coding)?;
-    let _running = {
-        let mut manager = tree
-            .spawner
-            .manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = manager
-            .remove(&tree.coding)
-            .ok_or(TestError::Missing("the coding session"))?;
-        tree.spawner.check_out(&tree.coding, &session);
-        session
-    };
+    let _running = tree.check_out_coding()?;
 
     assert!(tree.offers("executor")?);
     let worker = tree
@@ -1200,6 +1300,264 @@ fn the_root_refuses_an_open_request_by_its_id() -> TestResult {
         first(tree.view(&tree.coding).requests)?.state,
         RightRequestState::Refused
     );
+    Ok(())
+}
+
+/// A target the list shows as unsuitable is refused before the admission. That
+/// leaves the same record as a refused start, and granting it helps.
+#[test]
+fn an_offered_but_unsuitable_target_gets_a_request() -> TestResult {
+    let tree = tree()?;
+    let targets = tree
+        .spawner
+        .delegation_targets_for(&tree.coding, false)
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+    assert!(
+        targets
+            .unsuitable
+            .iter()
+            .any(|target| target.name == "tester")
+    );
+    let call = ToolCallId::new();
+    let id = tree
+        .record_refused(Some(&call), "tester")
+        .ok_or(TestError::Missing("a request id"))?;
+    let requests = tree.view(&tree.coding).requests;
+    assert_eq!(requests.len(), 1);
+    let request = first(requests)?;
+    assert_eq!(request.id, id);
+    assert_eq!(request.call_id, Some(call));
+    assert_eq!(
+        request.missing,
+        MissingRights {
+            target: "tester".to_owned(),
+            target_not_granted: false,
+            tools: BTreeSet::from(["shell.exec".to_owned()]),
+            permissions: BTreeSet::from([Permission::ExecuteProcess]),
+        }
+    );
+
+    refusal(tree.start("tester", &tree.coding))?;
+    let requests = tree.view(&tree.coding).requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(first(requests)?.id, id);
+
+    tree.give(&json!({"request_id": id, "reason": "x"}))
+        .map_err(TestError::Unexpected)?;
+    let tester = started(tree.start("tester", &tree.coding))?;
+    assert_eq!(tree.enabled(&tester)?, ["fs.read", "shell.exec"]);
+    Ok(())
+}
+
+/// The refusal happens during the orchestrator's own turn, while its session
+/// is checked out of the manager.
+#[test]
+fn a_running_orchestrator_gets_the_request_of_an_unsuitable_target() -> TestResult {
+    let tree = tree()?;
+    let _running = tree.check_out_coding()?;
+    let id = tree.record_refused(Some(&ToolCallId::new()), "tester");
+    assert!(id.is_some());
+    assert_eq!(Some(first(tree.view(&tree.coding).requests)?.id), id);
+    Ok(())
+}
+
+/// A bare name is recorded only for a target the list names as unsuitable:
+/// otherwise the record would tell what a hidden worker needs.
+#[test]
+fn a_bare_target_name_reveals_and_records_nothing_else() -> TestResult {
+    let tree = tree()?;
+    let call = ToolCallId::new();
+    // Hidden, unknown, beyond every temporary right, and suitable.
+    for target in ["executor", "ghost", "runner", "builder"] {
+        assert_eq!(tree.record_refused(Some(&call), target), None, "{target}");
+    }
+    assert_eq!(tree.record_refused(None, "tester"), None);
+    assert!(tree.view(&tree.coding).requests.is_empty());
+    Ok(())
+}
+
+// ── Asking for a right ─────────────────────────────────────────────────────
+
+/// Only the own open request can be sent, and every other id reads the same.
+#[test]
+fn a_foreign_an_unknown_and_a_closed_request_are_refused_alike() -> TestResult {
+    let tree = tree()?;
+    let post = |session: &SessionId, id: &str| {
+        refusal(
+            tree.spawner
+                .post_right_request(session, id, "please")
+                .map_err(|error| error.message),
+        )
+    };
+    let id = tree.refused_executor()?;
+    let foreign = post(&tree.top, &id)?;
+    assert_eq!(post(&tree.coding, "no-such-id")?, foreign);
+    assert!(!tree.asked()?);
+    tree.spawner
+        .revoke_grant(&tree.root, &id, None)
+        .map_err(ctx("the request is refused"))?;
+    assert_eq!(post(&tree.coding, &id)?, foreign);
+    assert!(!tree.spawner.comms.has_parent_messages(&tree.root));
+    Ok(())
+}
+
+/// A message that is not sent leaves the request unasked and displaces
+/// nothing; a sent one is sent once.
+#[test]
+fn a_right_request_reaches_the_root_once_or_not_at_all() -> TestResult {
+    let tree = tree()?;
+    let id = tree.refused_executor()?;
+    let post = |text: &str| {
+        tree.spawner
+            .post_right_request(&tree.coding, &id, text)
+            .map_err(|error| error.message)
+    };
+    let comms = &tree.spawner.comms;
+
+    refusal(post(&"x".repeat(MESSAGE_MAX_BYTES + 1)))?;
+    assert!(!tree.asked()?);
+
+    for _ in 0..PARENT_INBOX_MAX {
+        comms
+            .post_info(&SessionId::new(), &tree.root, "w", "alt", Instant::now())
+            .map_err(TestError::Unexpected)?;
+    }
+    refusal(post("please"))?;
+    assert!(!tree.asked()?);
+    let old = comms.take_parent_messages(&tree.root);
+    assert_eq!(old.len(), PARENT_INBOX_MAX);
+    assert!(old.iter().all(|message| message.text == "alt"));
+
+    for _ in 0..2 {
+        assert_eq!(
+            post("please").map_err(TestError::Unexpected)?,
+            tree.root,
+            "the second call is answered without a second message"
+        );
+        assert!(tree.asked()?);
+    }
+    let sent = comms.take_parent_messages(&tree.root);
+    assert_eq!(sent.len(), 1);
+    assert!(sent.iter().all(|message| {
+        message.kind == ParentMessageKind::RightRequest
+            && message.request_id.as_ref() == Some(&id)
+            && message.child == tree.coding
+    }));
+    Ok(())
+}
+
+// ── Waiting for a right ────────────────────────────────────────────────────
+
+/// Only a request the orchestrator asked for holds its run, and only while
+/// none of its workers runs. One decided just now still counts, because the
+/// turn has not seen the outcome yet.
+#[test]
+fn only_a_wait_for_an_asked_right_counts() -> TestResult {
+    let tree = tree()?;
+    let waits = |session: &SessionId| tree.spawner.only_waits_for_right(session);
+    let id = tree.refused_executor()?;
+    assert!(!waits(&tree.coding), "only recorded");
+    tree.spawner
+        .ask_right_request(&tree.coding, &id)
+        .map_err(ctx("the own request is asked for"))?;
+    assert!(waits(&tree.coding));
+    assert!(!waits(&tree.top));
+
+    let reader = started(tree.start("reader", &tree.coding))?;
+    tree.spawner
+        .mark_running(&reader)
+        .map_err(ctx("the worker runs"))?;
+    assert!(!waits(&tree.coding), "a worker still runs");
+    tree.spawner.set_status(&reader, ChildStatus::Completed);
+    assert!(waits(&tree.coding));
+
+    tree.spawner
+        .revoke_grant(&tree.root, &id, None)
+        .map_err(ctx("the request is refused"))?;
+    assert!(waits(&tree.coding), "decided, but not seen yet");
+    tree.spawner.end_grants_of_run(&tree.coding);
+    assert!(!waits(&tree.coding), "dropped");
+    Ok(())
+}
+
+/// The work is done and only the answer is missing: the end of the time
+/// budget ends the question, not the run as failed.
+#[tokio::test]
+async fn a_wait_for_a_right_ends_normally_with_the_time_budget() -> TestResult {
+    let tree = tree()?;
+    let id = tree.refused_executor()?;
+    tree.spawner
+        .ask_right_request(&tree.coding, &id)
+        .map_err(ctx("the own request is asked for"))?;
+    let run = tree
+        .run_coding(200)
+        .await
+        .map_err(ctx("the run ends normally"))?;
+    assert!(
+        matches!(run.outcome, TurnOutcome::Completed),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(tree.status(&tree.coding)?, ChildStatus::Completed);
+    assert!(tree.view(&tree.root).requests.is_empty());
+    Ok(())
+}
+
+/// The root refuses while the turn sleeps between two looks, and the time ends
+/// before the next one: the run still ends normally.
+#[tokio::test]
+async fn a_refusal_just_before_the_end_of_the_time_budget_is_no_failure() -> TestResult {
+    let tree = tree()?;
+    let id = tree.refused_executor()?;
+    tree.spawner
+        .ask_right_request(&tree.coding, &id)
+        .map_err(ctx("the own request is asked for"))?;
+    let refuse = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tree.spawner.revoke_grant(&tree.root, &id, None)
+    };
+    let (run, refused) = tokio::join!(tree.run_coding(600), refuse);
+    refused.map_err(ctx("the request is refused"))?;
+    let run = run.map_err(ctx("the run ends normally"))?;
+    assert!(
+        matches!(run.outcome, TurnOutcome::Completed),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(tree.status(&tree.coding)?, ChildStatus::Completed);
+    assert!(tree.view(&tree.root).requests.is_empty());
+    Ok(())
+}
+
+/// A turn that still works is stopped: at once if it only noted a missing
+/// right, after the grace time if it asked for one.
+#[tokio::test]
+async fn a_real_overrun_is_stopped_although_a_right_was_asked_for() -> TestResult {
+    let overrun = |ask: bool| async move {
+        let tree = grown(&Setup {
+            hanging: true,
+            ..Setup::default()
+        })?;
+        let id = tree.refused_executor()?;
+        if ask {
+            tree.spawner
+                .ask_right_request(&tree.coding, &id)
+                .map_err(ctx("the own request is asked for"))?;
+        }
+        let begun = Instant::now();
+        let result = tree.run_coding(200).await;
+        let taken = begun.elapsed();
+        assert!(
+            matches!(result, Err(ChildRunError::BudgetExhausted(_))),
+            "asked: {ask}"
+        );
+        assert_eq!(tree.status(&tree.coding)?, ChildStatus::Failed);
+        assert!(tree.view(&tree.root).requests.is_empty());
+        Ok::<Duration, TestError>(taken)
+    };
+    let (asked, recorded) = tokio::join!(overrun(true), overrun(false));
+    assert!(asked? >= RIGHT_WAIT_GRACE);
+    assert!(recorded? < RIGHT_WAIT_GRACE);
     Ok(())
 }
 

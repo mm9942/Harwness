@@ -368,6 +368,10 @@ pub(crate) fn run_embedded_client(args: &AttachArgs, home: PathBuf) -> Result<()
     runtime.block_on(async move {
         let visit = async move {
             let source = Arc::new(hosted::PinnedSource::load(home, target).await?);
+            #[cfg(feature = "onion")]
+            if args.rollover_preflight || args.rollover_recover.is_some() || args.rollover_fetch {
+                return rollover_visit(args, &source).await;
+            }
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 return harw_tui::hosted::run_hosted_attach(
                     source, args.session.clone(), harw_tui::TuiClientSources::default(),
@@ -410,6 +414,33 @@ fn require_onion_client_target(target: &Target) -> Result<(), String> {
     Ok(())
 }
 
+/// One explicit rollover visit of the pinned alias. It opens no session.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+async fn rollover_visit(args: &AttachArgs, source: &hosted::PinnedSource) -> Result<(), String> {
+    let status = match args.rollover_recover.as_deref() {
+        Some(path) => source.rollover_recover(path).await,
+        None if args.rollover_fetch => source.rollover_fetch().await,
+        None => source.rollover_preflight().await,
+    }
+    .map_err(|error| error.to_string())?;
+    println!(
+        "Onion rollover {:?}, local active generation {}, local reserved high-water {}",
+        status.phase,
+        status.active_generation.get(),
+        status.reserved_high_water.get(),
+    );
+    if let Some(progress) = status.progress {
+        println!(
+            "Required peers {}, durably staged {}, committed and confirmed {}",
+            progress.required, progress.staged, progress.committed,
+        );
+    }
+    if let Some(deadline) = status.drain_until_ms {
+        println!("Signed drain deadline {deadline} ms since Unix epoch");
+    }
+    Ok(())
+}
+
 fn run_target(
     args: &AttachArgs,
     home_override: Option<PathBuf>,
@@ -427,28 +458,7 @@ fn run_target(
             {
                 let home = crate::home::resolve_home(home_override)?;
                 let source = hosted::PinnedSource::load(home, target).await?;
-                let status = match args.rollover_recover.as_deref() {
-                    Some(path) => source.rollover_recover(path).await,
-                    None if args.rollover_fetch => source.rollover_fetch().await,
-                    None => source.rollover_preflight().await,
-                }
-                .map_err(|error| error.to_string())?;
-                println!(
-                    "Onion rollover {:?}, local active generation {}, local reserved high-water {}",
-                    status.phase,
-                    status.active_generation.get(),
-                    status.reserved_high_water.get(),
-                );
-                if let Some(progress) = status.progress {
-                    println!(
-                        "Required peers {}, durably staged {}, committed and confirmed {}",
-                        progress.required, progress.staged, progress.committed,
-                    );
-                }
-                if let Some(deadline) = status.drain_until_ms {
-                    println!("Signed drain deadline {deadline} ms since Unix epoch");
-                }
-                return Ok(());
+                return rollover_visit(args, &source).await;
             }
             #[cfg(not(all(target_os = "linux", feature = "onion")))]
             return Err("this build has no managed Onion rollover client".to_owned());

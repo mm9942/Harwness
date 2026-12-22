@@ -193,6 +193,9 @@ mod render;
 pub(crate) mod jobs_glue;
 mod work_driver_start;
 pub(crate) use work_driver_start::StartState as WorkDriverStart;
+// Requests for device access as a question at the start and while idle.
+pub(crate) mod access_prompt;
+pub(crate) use access_prompt::AccessPrompt;
 // PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen —
 // Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts für Finished / Failed.
 pub(crate) mod activity_glue;
@@ -2561,12 +2564,40 @@ pub(crate) struct QuitArm {
 
 /// A window of the session chat waits for the user.
 fn chat_modal_active(app: &ChatApp) -> bool {
-    app.session_ui.overlay.is_some()
-        || app.approval.sudo.is_open()
+    app.session_ui.overlay.is_some() || decision_active(app)
+}
+
+/// An approval, a password or a plan question waits for the user.
+fn decision_active(app: &ChatApp) -> bool {
+    app.approval.sudo.is_open()
         || app.session_ui.plan_ui.is_open()
         || app.approval.pending_approval_dialog.is_some()
         || app.approval.pending_host_permit.is_some()
         || child_approvals::is_open(app)
+}
+
+/// Whether a request for device access may be asked now: nothing is typed,
+/// queued or attached, and no other window waits. Its own dialog is no
+/// obstacle.
+fn access_idle(app: &ChatApp, prompt: &AccessPrompt) -> bool {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if app
+        .terminal_workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.borrow().visible())
+    {
+        return false;
+    }
+    (prompt.is_open() || app.session_ui.overlay.is_none())
+        && !decision_active(app)
+        && !app.assistant.is_focused()
+        && app.interaction.input.is_empty()
+        && app.interaction.images.len() == 0
+        && app.interaction.command_popup.is_none()
+        && app.interaction.mention_popup.is_none()
+        && app.interaction.pending_commands.is_empty()
+        && app.turn_ui.deferred_input.is_empty()
+        && app.turn_ui.pending_turns.is_empty()
 }
 
 /// Handles these commands at the composer boundary, before input history,
@@ -2737,6 +2768,7 @@ pub(crate) async fn run_loop(
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
     work_driver_start: &mut WorkDriverStart,
+    access_prompt: &mut AccessPrompt,
 ) -> Result<TuiRunOutcome, TuiError> {
     // Seitenkanäle der Turn-Ereignisverarbeitung: Werkzeugnamen-Korrelation und
     // die eine Verlaufszelle je Kind-Session.
@@ -2759,6 +2791,8 @@ pub(crate) async fn run_loop(
     app.remote_workspace.set_waker(frame_req.clone());
     // Antworten und Fristen der Assistenten-Fläche wecken die Schleife.
     app.assistant.set_waker(frame_req.clone());
+    // A finished check or answer about device access wakes the loop.
+    access_prompt.set_waker(frame_req.clone());
     // PL-97 D5: ein fertiger DoD-Markenabruf weckt die Schleife.
     app.monitoring.dod_mark_waker = Some(frame_req.clone());
     // Hochformat: Zellproportion für die quadratischen Mission-Fenster.
@@ -2871,6 +2905,14 @@ pub(crate) async fn run_loop(
         if automatic {
             submitted = Some(String::new());
         }
+        // A message, a command or another approval always goes first.
+        let access_may_ask = submitted.is_none()
+            && harw_rx.is_empty()
+            && !work_driver_start.is_open()
+            && access_idle(app, access_prompt);
+        if access_prompt.poll(app, access_may_ask) {
+            frame_req.schedule_frame();
+        }
 
         if submitted.is_none() {
             // Runde 5, Teil K: Wecker für Hintergrund-Meldungen und ein
@@ -2903,6 +2945,7 @@ pub(crate) async fn run_loop(
                     }
                 } => {
                     let Some(input) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    let captured_at = input.captured_at;
                     let tev = match route_workspace_input(app, input) {
                         Ok(event) => event,
                         Err(redraw) => {
@@ -2916,6 +2959,12 @@ pub(crate) async fn run_loop(
                         && work_driver_start.route_key(app, gateway, *key).await
                     {
                         frame_req.schedule_frame();
+                        continue;
+                    }
+                    if let Some(redraw) = access_prompt.event(app, &tev, captured_at) {
+                        if redraw {
+                            frame_req.schedule_frame();
+                        }
                         continue;
                     }
 
@@ -2958,6 +3007,7 @@ pub(crate) async fn run_loop(
                         TuiEvent::Draw => {
                             remote_workspace::poll(app);
                             draw_viewport(guard, app, &spinner, app.session_ui.pending_quit.map(|arm| arm.label))?;
+                            access_prompt.did_draw();
                         }
                         TuiEvent::Key(key) => {
                             if handle_key(app, key, harw_tx) {
@@ -2995,6 +3045,7 @@ pub(crate) async fn run_loop(
                         }
                         TuiEvent::Resize(_, _) => {
                             app.viewport.full_redraw.set(true);
+                            access_prompt.resized();
                             app.refresh_cell_aspect();
                             frame_req.schedule_frame();
                         }
@@ -3441,6 +3492,8 @@ pub(crate) async fn run_loop(
         let Some(text) = submitted else {
             continue;
         };
+        // The question comes back once this turn is over.
+        access_prompt.step_aside(app);
 
         let (turn_text, file_context, attachment_note) = if !automatic && text.contains('@') {
             let access =

@@ -116,6 +116,9 @@ pub enum UiaAction {
     /// Zeigt oder ändert das gemeinsame Tagesbudget aller eigenen persönlichen UIAs.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Budget(crate::personal_uia_budget::BudgetArgs),
+    /// Zeigt oder ändert, was eine persönliche UIA im Hintergrund darf.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Policy(crate::personal_uia_policy::PolicyArgs),
     /// Verwaltet persönliche Notizen, Erinnerungen und freigegebene Recherchen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Notebook(crate::personal_uia_workbench::NotebookArgs),
@@ -304,6 +307,7 @@ impl UiaAction {
             | Self::Workbench { .. }
             | Self::Lifecycle(_)
             | Self::Budget(_)
+            | Self::Policy(_)
             | Self::Notebook(_)
             | Self::Outreach(_)
             | Self::Memory(_)

@@ -7,19 +7,20 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use harw_config::UiLanguage;
 use harw_protocol::endpoint::{
-    CapturePurpose, CaptureState, DiagnosticOperation as Op, DiagnosticResult as Reply,
-    DiagnosticViewer, EndpointDescriptor as Endpoint, EndpointDescriptorV2 as Detail,
-    EndpointFeature, EndpointKind, EndpointPresence, INVITATION_SECS, MAX_STANDING_ROWS,
-    StandingRow,
+    CapturePurpose, CaptureState, CorrelationId, DiagnosticDomain, DiagnosticOperation as Op,
+    DiagnosticResult as Reply, DiagnosticStage, DiagnosticViewer, EndpointDescriptor as Endpoint,
+    EndpointDescriptorV2 as Detail, EndpointFeature, EndpointKind, EndpointPresence,
+    INVITATION_SECS, MAX_STANDING_ROWS, Observed, StandingRow,
 };
 use harw_tui::{
-    endpoint::{inspect_lines, observed_time, presence_label},
+    endpoint::{inspect_lines, observed_time, presence_label, stage_text},
     i18n::{tr_args_for, tr_for},
 };
 use harw_types::SessionId;
 use harwness_sdk::{
-    EndpointVisit, RemoteCallErrorKind as Call, RemoteConnectErrorKind as Connect, RolloverFailure,
-    SdkError,
+    Comparison, EndpointVisit, Finding, RemoteCallErrorKind as Call,
+    RemoteConnectErrorKind as Connect, RolloverFailure, SdkError, SourceState, SourceView,
+    merge_sources,
 };
 use serde_json::json;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -451,6 +452,50 @@ pub(crate) async fn session_coverage(
     marks
 }
 
+/// One of two compared sources.
+struct Compared<'a> {
+    key: &'a str,
+    row: &'a Row,
+    detail: &'a Detail,
+    view: SourceView,
+}
+
+/// The row behind a handle, if it can take part in a comparison.
+fn comparable<'a>(
+    language: UiLanguage,
+    listing: &'a Listing,
+    key: &str,
+    kind: EndpointKind,
+) -> Result<(&'a Row, &'a Detail), String> {
+    if let Some(waiting) = listing.waiting.iter().find(|row| row.handle == key) {
+        return Err(waiting_reason(language, waiting));
+    }
+    let row = listing
+        .rows
+        .iter()
+        .find(|row| row.handle.as_deref() == Some(key))
+        .ok_or(CHANGED)?;
+    let server = kind == EndpointKind::Server;
+    let fits = row.endpoint.kind == kind
+        && row.endpoint.allow_capture
+        && (server || row.endpoint.domain == DiagnosticDomain::Ui);
+    match &row.detail {
+        Some(detail) if fits => Ok((row, detail)),
+        _ if server => Err(tr_for(
+            language,
+            "personal.compare_needs_server",
+            "The value for --server must name a server entry that allows recordings.",
+        )
+        .into()),
+        _ => Err(tr_for(
+            language,
+            "personal.compare_needs_phone",
+            "The value for --phone must name a phone that shares its display and allows recordings. Choose both on the phone when you share it.",
+        )
+        .into()),
+    }
+}
+
 pub(super) struct Client {
     source: Arc<PinnedSource>,
     binding: String,
@@ -831,6 +876,335 @@ impl Client {
             reply = self.query(endpoint, Op::CaptureStatus { id }).await?;
         }
     }
+
+    /// Record on a phone and a server at the same time and say where the chat
+    /// stands still. One failed source leaves its values unknown.
+    async fn compare(
+        &self,
+        listing: &Listing,
+        phone_key: &str,
+        server_key: &str,
+        wanted: u16,
+        purpose: CapturePurpose,
+        printer: Printer,
+    ) -> Result<(), String> {
+        let language = self.language;
+        if !self.visit.correlates() {
+            return Err(tr_for(
+                language,
+                "personal.compare_unsupported",
+                "This server cannot compare a phone and a server yet.",
+            )
+            .into());
+        }
+        let (phone, phone_detail) =
+            comparable(language, listing, phone_key, EndpointKind::Android)?;
+        let (server, server_detail) =
+            comparable(language, listing, server_key, EndpointKind::Server)?;
+        let seconds = phone.fitting(wanted).min(server.fitting(wanted));
+        let name = |row: &Row| row.endpoint.target.node.as_str().escape_default().to_string();
+        confirm(&tr_args_for(
+            language,
+            "personal.compare_confirm",
+            "Compare phone {phone} and server {server}\nRecord on both for at most {seconds} seconds? Only steps and times are recorded, no content.",
+            &[
+                ("phone", &name(phone)),
+                ("server", &name(server)),
+                ("seconds", &seconds.to_string()),
+            ],
+        ))?;
+        let id = CorrelationId::new(random_id()?).ok_or(DISABLED)?;
+        let origin = std::time::Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
+        let mut sources = [
+            Compared {
+                key: server_key,
+                row: server,
+                detail: server_detail,
+                view: SourceView::new(EndpointKind::Server, id),
+            },
+            Compared {
+                key: phone_key,
+                row: phone,
+                detail: phone_detail,
+                view: SourceView::new(EndpointKind::Android, id),
+            },
+        ];
+        let mut failures = Vec::new();
+        for source in &mut sources {
+            if let Err(error) = self.start_compared(source, purpose, seconds).await {
+                failures.push(self.failure(source, error).await);
+            }
+        }
+        let running = |source: &Compared<'_>| source.view.state() == SourceState::Reading;
+        let ended = |source: &Compared<'_>| matches!(source.view.state(), SourceState::Ended(_));
+        let started = sources
+            .iter()
+            .any(|source| running(source) || ended(source));
+        if started {
+            for failure in &failures {
+                eprintln!("{failure}");
+            }
+        }
+        let mut shown = None;
+        // Kept over all rounds, so a request which is under way ends first.
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        while sources.iter().any(running) && !sources.iter().any(ended) {
+            for source in sources.iter_mut().filter(|source| running(source)) {
+                if let Err(error) = self.read_compared(source, origin).await {
+                    eprintln!("{}", self.failure(source, error).await);
+                }
+            }
+            let finding = merge_sources(&sources[0].view, &sources[1].view).finding;
+            if shown != Some(finding) {
+                eprintln!("{}", finding_text(language, finding));
+                shown = Some(finding);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = &mut interrupt => break,
+                _ = sleep_until(deadline) => break,
+                _ = sleep(Duration::from_secs(2)) => {}
+            }
+        }
+        let merged = merge_sources(&sources[0].view, &sources[1].view);
+        // Also after a start whose answer was lost. Closing the visit ends the
+        // captures even if these requests fail.
+        for source in &sources {
+            if source.view.state() != SourceState::Waiting {
+                let stop = Op::StopCapture { id: id.get() };
+                let _ = self.query(&source.row.endpoint, stop).await;
+            }
+        }
+        if !started {
+            return Err(failures.join("\n"));
+        }
+        let views = [&sources[1].view, &sources[0].view];
+        printer.value(
+            &comparison_text(language, &merged, views),
+            comparison_value(&merged, views),
+        )
+    }
+
+    async fn start_compared(
+        &self,
+        source: &mut Compared<'_>,
+        purpose: CapturePurpose,
+        seconds: u16,
+    ) -> Result<(), String> {
+        discovery::verify(&self.source).await?;
+        self.visit
+            .start_correlated(source.detail, &mut source.view, purpose, seconds)
+            .await
+            .map_err(message)?;
+        discovery::verify(&self.source)
+            .await
+            .inspect_err(|_| source.view.lose())
+    }
+
+    async fn read_compared(
+        &self,
+        source: &mut Compared<'_>,
+        origin: std::time::Instant,
+    ) -> Result<(), String> {
+        let read = async {
+            discovery::verify(&self.source).await?;
+            self.visit
+                .read_correlated(source.detail, &mut source.view, origin)
+                .await
+                .map_err(message)?;
+            discovery::verify(&self.source).await
+        }
+        .await;
+        if read.is_err() {
+            source.view.lose();
+        }
+        read
+    }
+
+    /// Which source failed and why.
+    async fn failure(&self, source: &Compared<'_>, error: String) -> String {
+        let reason = self.explain(source.key, Some(source.row), error).await;
+        let name = source_text(self.language, source.view.kind());
+        format!("{name}: {reason}")
+    }
+}
+
+fn source_text(language: UiLanguage, kind: EndpointKind) -> &'static str {
+    match kind {
+        EndpointKind::Android => tr_for(language, "personal.compare_phone", "Phone"),
+        EndpointKind::Server => tr_for(language, "personal.compare_server", "Server"),
+    }
+}
+
+fn finding_text(language: UiLanguage, finding: Finding) -> &'static str {
+    match finding {
+        Finding::Phone => tr_for(
+            language,
+            "personal.compare_finding_phone",
+            "Stuck on the phone. It received data but does not show it.",
+        ),
+        Finding::Connection => tr_for(
+            language,
+            "personal.compare_finding_connection",
+            "Stuck on the connection. The phone's stream is interrupted, or steps of the server do not arrive.",
+        ),
+        Finding::Server => tr_for(
+            language,
+            "personal.compare_finding_server",
+            "The server has reported no new step for at least 10 seconds.",
+        ),
+        Finding::Waiting => tr_for(
+            language,
+            "personal.compare_finding_waiting",
+            "The server is not working on an answer. It is waiting or has finished.",
+        ),
+        Finding::Moving => tr_for(
+            language,
+            "personal.compare_finding_moving",
+            "Nothing is stuck. New steps arrive and the phone shows them.",
+        ),
+        Finding::OtherChat => tr_for(
+            language,
+            "personal.compare_finding_other",
+            "The phone shows another chat than the one the server shares.",
+        ),
+        Finding::Unknown => tr_for(
+            language,
+            "personal.compare_finding_unknown",
+            "The measurements do not show whether or where it is stuck.",
+        ),
+    }
+}
+
+/// A stage with its age. Without a measurement it is only named unknown.
+fn lane_text(language: UiLanguage, lane: &Observed<DiagnosticStage>) -> String {
+    let Some(stage) = lane.value() else {
+        return tr_for(language, "personal.presence_unknown", "Unknown").into();
+    };
+    let mut text = stage_text(language, *stage);
+    if matches!(lane, Observed::Stale { .. }) {
+        let outdated = tr_for(language, "personal.inspect_stale", "outdated");
+        text.push_str(&format!(" ({outdated})"));
+    }
+    if let Some(age_ms) = lane.age_ms() {
+        let seconds = (age_ms / 1000).to_string();
+        let age = tr_args_for(
+            language,
+            "personal.inspect_age",
+            "{seconds} s ago",
+            &[("seconds", &seconds)],
+        );
+        text.push_str(&format!(" · {age}"));
+    }
+    text
+}
+
+/// The result names neither a device nor a grant, chat, turn or capture.
+fn comparison_text(language: UiLanguage, merged: &Comparison, views: [&SourceView; 2]) -> String {
+    let mut lines = vec![finding_text(language, merged.finding).to_owned()];
+    for (label, lane) in [
+        (
+            tr_for(language, "personal.compare_ui", "Display"),
+            &merged.ui,
+        ),
+        (
+            tr_for(
+                language,
+                "personal.compare_stream",
+                "Received on the phone",
+            ),
+            &merged.stream,
+        ),
+        (
+            source_text(language, EndpointKind::Server),
+            &merged.server,
+        ),
+    ] {
+        lines.push(format!("{label}: {}", lane_text(language, lane)));
+    }
+    if merged.same_chat.is_none() {
+        lines.push(
+            tr_for(
+                language,
+                "personal.compare_same_unknown",
+                "It is not proven that both mean the same chat.",
+            )
+            .into(),
+        );
+    }
+    for view in views {
+        let source = [("source", source_text(language, view.kind()))];
+        match view.state() {
+            SourceState::Lost => lines.push(tr_args_for(
+                language,
+                "personal.compare_lost",
+                "{source}: could not be read to the end.",
+                &source,
+            )),
+            SourceState::Ended(_) => lines.push(tr_args_for(
+                language,
+                "personal.compare_ended",
+                "{source}: the recording ended early.",
+                &source,
+            )),
+            SourceState::Waiting | SourceState::Reading => {}
+        }
+        if view.gap() {
+            lines.push(tr_args_for(
+                language,
+                "personal.compare_gap",
+                "{source}: events are missing.",
+                &source,
+            ));
+        }
+    }
+    let seconds = |ms: i64| format!("{:.1}", ms as f64 / 1000.0);
+    for event in &merged.events {
+        let mark = if event.certain { ' ' } else { '≈' };
+        let from = event
+            .earliest_ms
+            .map_or_else(|| "?".into(), seconds);
+        let round = event
+            .round
+            .map_or_else(String::new, |round| format!("[{round}] "));
+        lines.push(format!(
+            "{mark} {}  {from}–{} s  {round}{}",
+            source_text(language, event.source),
+            seconds(event.latest_ms),
+            stage_text(language, event.stage),
+        ));
+    }
+    if !merged.events.is_empty() {
+        lines.push(
+            tr_for(
+                language,
+                "personal.compare_order",
+                "Times are ranges since the start of the comparison. ≈ means that the order against the other source is not proven. Equal numbers in brackets mean the same chat or turn.",
+            )
+            .into(),
+        );
+    }
+    lines.join("\n")
+}
+
+/// What is not known is `null` or named unknown, never 0.
+fn comparison_value(merged: &Comparison, views: [&SourceView; 2]) -> serde_json::Value {
+    json!({
+        "finding":merged.finding.name(), "same_chat":merged.same_chat,
+        "lanes":{"ui":merged.ui, "stream":merged.stream, "server":merged.server},
+        "sources":views.map(|view| json!({
+            "kind":view.kind(), "state":view.state().name(), "gap":view.gap(),
+        })),
+        "events":merged.events.iter().map(|event| json!({
+            "source":event.source, "stage":event.stage,
+            "from_ms":event.earliest_ms, "to_ms":event.latest_ms,
+            "certain":event.certain, "round":event.round, "wall_time":event.wall_time,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn support_text(language: UiLanguage, protocol: u16, features: &[EndpointFeature]) -> String {
@@ -1019,6 +1393,10 @@ pub(super) fn text(reply: &Reply, language: UiLanguage) -> String {
             ));
             lines.join("\n")
         }
+        Reply::Correlated { page } => {
+            let gap = if page.gap { "Lücke · " } else { "" };
+            format!("{gap}Cursor {}", page.cursor)
+        }
         Reply::Unsubscribed { id } => format!("Abonnement {id} beendet."),
         Reply::Capture {
             id,
@@ -1088,10 +1466,24 @@ pub(super) async fn run(
         return client.withdraw(grant, printer).await;
     }
     let listing = client.rows().await?;
+    if let Action::Compare {
+        phone,
+        server,
+        seconds,
+        purpose,
+    } = &action
+    {
+        let purpose = purpose.map_or(CapturePurpose::Stalled, Into::into);
+        return client
+            .compare(&listing, phone, server, *seconds, purpose, printer)
+            .await;
+    }
     let key = match &action {
         Action::List => return list(&listing, client.language, printer),
         Action::Invite => return client.invite(&listing.rows, printer).await,
-        Action::Allow { .. } | Action::Withdraw { .. } => return Err(DISABLED.into()),
+        Action::Allow { .. } | Action::Withdraw { .. } | Action::Compare { .. } => {
+            return Err(DISABLED.into());
+        }
         Action::Status(target)
         | Action::Logs { target, .. }
         | Action::Trace { target, .. }
@@ -1182,7 +1574,11 @@ async fn operate(
             let seconds = row.fitting(seconds);
             return console::run(client, key, endpoint, detail, seconds, limits, session).await;
         }
-        Action::List | Action::Invite | Action::Allow { .. } | Action::Withdraw { .. } => {
+        Action::List
+        | Action::Invite
+        | Action::Allow { .. }
+        | Action::Withdraw { .. }
+        | Action::Compare { .. } => {
             return Err(DISABLED.into());
         }
     };
@@ -1196,8 +1592,8 @@ mod tests {
     use harw_protocol::{
         HostedState,
         endpoint::{
-            DiagnosticDomain, DiagnosticRights, EndpointRef, Observed, SessionInspect,
-            SessionOwner, StandingGrant,
+            CorrelatedPage, DiagnosticEventV2, DiagnosticRights, EndpointRef, LastProgress,
+            SessionInspect, SessionOwner, StandingGrant,
         },
     };
     use harw_types::{DeviceId, NodeId};
@@ -1648,5 +2044,130 @@ mod tests {
         viewer.membership_revision += 1;
         assert_ne!(handle("source", &viewer, &row)?, initial);
         Ok(())
+    }
+
+    #[test]
+    fn a_comparison_needs_a_ui_phone_and_a_recordable_server() -> Result<(), String> {
+        use EndpointKind::{Android, Server};
+        let handle_of = |listing: &Listing| {
+            listing.rows[0]
+                .handle
+                .clone()
+                .ok_or_else(|| DISABLED.to_owned())
+        };
+        let refusal = |listing: &Listing, key: &str, kind| {
+            comparable(ENGLISH, listing, key, kind)
+                .err()
+                .unwrap_or_default()
+        };
+        let stream = phone(1, EndpointPresence::Reachable)?;
+        let listing = merged(None, vec![stream.clone()], false)?;
+        let key = handle_of(&listing)?;
+        assert!(refusal(&listing, &key, Android).contains("--phone"));
+        assert!(refusal(&listing, &key, Server).contains("--server"));
+        assert_eq!(refusal(&listing, "other", Android), CHANGED);
+
+        let ui = Detail {
+            domain: DiagnosticDomain::Ui,
+            ..stream
+        };
+        let listing = merged(None, vec![ui.clone()], false)?;
+        let key = handle_of(&listing)?;
+        assert!(comparable(ENGLISH, &listing, &key, Android).is_ok());
+        assert!(refusal(&listing, &key, Server).contains("--server"));
+
+        let mut silent = ui;
+        silent.rights.capture = false;
+        let listing = merged(None, vec![silent], false)?;
+        let key = handle_of(&listing)?;
+        assert!(refusal(&listing, &key, Android).contains("--phone"));
+
+        // An older host reports no details.
+        let older = merge(
+            "source",
+            &viewer()?,
+            None,
+            vec![(phone(1, EndpointPresence::Reachable)?.to_v1(), None)],
+            false,
+        )?;
+        let key = handle_of(&older)?;
+        assert!(refusal(&older, &key, Android).contains("--phone"));
+
+        let waiting = merged(Some(vec![standing(7, None)?]), Vec::new(), false)?;
+        let reason = refusal(&waiting, &waiting.waiting[0].handle, Android);
+        assert!(reason.contains("not connected"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_comparison_names_no_device_chat_or_alias() -> Result<(), String> {
+        let id = CorrelationId::new(7).ok_or(DISABLED)?;
+        let chat = SessionId::try_from_str("private-chat").map_err(|_| DISABLED)?;
+        let alias = id.alias(&chat, None);
+        let mut phone = SourceView::new(EndpointKind::Android, id);
+        phone.apply(
+            1_000,
+            1_100,
+            Reply::Correlated {
+                page: Box::new(CorrelatedPage {
+                    id,
+                    source_epoch: 987_654_321,
+                    elapsed_ms: 1_000,
+                    session: Some(alias),
+                    last: LastProgress {
+                        ui: Observed::Stale {
+                            value: DiagnosticStage::AnswerProgress,
+                            age_ms: 4_000,
+                        },
+                        stream: Observed::Unknown,
+                        server: Observed::Unknown,
+                    },
+                    cursor: 1,
+                    gap: true,
+                    remaining_secs: 10,
+                    events: vec![DiagnosticEventV2 {
+                        source_epoch: 987_654_321,
+                        sequence: 1,
+                        elapsed_ms: 500,
+                        wall_time: None,
+                        uncertainty_ms: None,
+                        alias: Some(alias),
+                        stage: DiagnosticStage::AnswerProgress,
+                    }],
+                }),
+            },
+        );
+        let mut server = SourceView::new(EndpointKind::Server, id);
+        server.lose();
+        let merged = merge_sources(&phone, &server);
+        let text = comparison_text(ENGLISH, &merged, [&phone, &server]);
+        let value = comparison_value(&merged, [&phone, &server]);
+        for private in [
+            "private-chat".to_owned(),
+            alias.get().to_string(),
+            "987654321".to_owned(),
+        ] {
+            assert!(!text.contains(&private) && !value.to_string().contains(&private));
+        }
+        assert!(text.contains("(outdated) · 4 s ago"));
+        assert!(text.contains("Server: Unknown"));
+        assert!(text.contains("?–0.6 s  [1]"));
+        assert!(text.contains("Phone: events are missing."));
+        assert!(text.contains("Server: could not be read"));
+        assert_eq!(value["finding"], json!("unknown"));
+        assert_eq!(value["same_chat"], json!(null));
+        assert_eq!(value["lanes"]["server"], json!({"certainty":"unknown"}));
+        assert_eq!(value["events"][0]["from_ms"], json!(null));
+        assert_eq!(value["events"][0]["wall_time"], json!(null));
+        assert_eq!(value["events"][0]["to_ms"], json!(601));
+        assert_eq!(value["sources"][1]["state"], json!("lost"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_silent_server_is_reported_without_a_cause() {
+        let text = finding_text(ENGLISH, Finding::Server);
+        assert!(text.contains("no new step for at least 10 seconds"));
+        assert_eq!(harwness_sdk::STILL_MS, 10_000);
     }
 }

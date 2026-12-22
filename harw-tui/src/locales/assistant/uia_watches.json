@@ -1018,5 +1018,113 @@
     "ko": "종료 시점이 없습니다. 직접 종료할 때까지 계속됩니다.",
     "vi": "Không có thời hạn. Tiếp tục cho đến khi bạn dừng.",
     "hi": "कोई समाप्ति नहीं। आपके समाप्त करने तक चलती है।"
+  },
+  "uia_watches.notice_waiting": {
+    "en": "A watched source is waiting for you.",
+    "de": "Eine beobachtete Quelle wartet auf dich.",
+    "es": "Una fuente en seguimiento te está esperando.",
+    "fr": "Une source surveillée vous attend.",
+    "pt": "Uma fonte observada está à sua espera.",
+    "ja": "監視元があなたの対応を待っています。",
+    "zh-CN": "一个受监视的来源正在等待你。",
+    "ko": "감시 중인 소스가 응답을 기다리고 있습니다.",
+    "vi": "Một nguồn được theo dõi đang chờ bạn.",
+    "hi": "निगरानी वाला एक स्रोत आपकी प्रतीक्षा कर रहा है।"
+  },
+  "uia_watches.notice_completed": {
+    "en": "A watched source has stopped working and is ready.",
+    "de": "Eine beobachtete Quelle arbeitet nicht mehr und ist bereit.",
+    "es": "Una fuente en seguimiento ha dejado de trabajar y está lista.",
+    "fr": "Une source surveillée a cessé de travailler et est prête.",
+    "pt": "Uma fonte observada parou de trabalhar e está pronta.",
+    "ja": "監視元が作業を終え、待機状態になりました。",
+    "zh-CN": "一个受监视的来源已停止工作并处于就绪状态。",
+    "ko": "감시 중인 소스가 작업을 멈추고 준비되었습니다.",
+    "vi": "Một nguồn được theo dõi đã ngừng làm việc và sẵn sàng.",
+    "hi": "निगरानी वाले एक स्रोत ने काम रोक दिया है और वह तैयार है।"
+  },
+  "uia_watches.notice_failed": {
+    "en": "A watched source reported a failure.",
+    "de": "Eine beobachtete Quelle hat einen Fehlschlag gemeldet.",
+    "es": "Una fuente en seguimiento ha informado de un fallo.",
+    "fr": "Une source surveillée a signalé un échec.",
+    "pt": "Uma fonte observada comunicou uma falha.",
+    "ja": "監視元が失敗を報告しました。",
+    "zh-CN": "一个受监视的来源报告了失败。",
+    "ko": "감시 중인 소스가 실패를 보고했습니다.",
+    "vi": "Một nguồn được theo dõi đã báo lỗi.",
+    "hi": "निगरानी वाले एक स्रोत ने विफलता की सूचना दी।"
+  },
+  "uia_watches.notice_blocked": {
+    "en": "A watched source has stopped and cannot continue on its own.",
+    "de": "Eine beobachtete Quelle ist angehalten und kann nicht von selbst fortfahren.",
+    "es": "Una fuente en seguimiento se ha detenido y no puede continuar por sí sola.",
+    "fr": "Une source surveillée s’est arrêtée et ne peut pas continuer seule.",
+    "pt": "Uma fonte observada parou e não consegue continuar sozinha.",
+    "ja": "監視元が停止し、自動では続行できません。",
+    "zh-CN": "一个受监视的来源已停止，无法自行继续。",
+    "ko": "감시 중인 소스가 멈췄으며 스스로 계속할 수 없습니다.",
+    "vi": "Một nguồn được theo dõi đã dừng và không thể tự tiếp tục.",
+    "hi": "निगरानी वाला एक स्रोत रुक गया है और अपने आप जारी नहीं रह सकता।"
+  },
+  "uia_watches.notice_stale": {
+    "en": "The state of a watched source is no longer certain.",
+    "de": "Der Stand einer beobachteten Quelle ist nicht mehr sicher.",
+    "es": "El estado de una fuente en seguimiento ya no es seguro.",
+    "fr": "L’état d’une source surveillée n’est plus certain.",
+    "pt": "O estado de uma fonte observada já não é certo.",
+    "ja": "監視元の状態が確実ではなくなりました。",
+    "zh-CN": "一个受监视来源的状态已不再确定。",
+    "ko": "감시 중인 소스의 상태가 더 이상 확실하지 않습니다.",
+    "vi": "Trạng thái của một nguồn được theo dõi không còn chắc chắn.",
+    "hi": "निगरानी वाले एक स्रोत की स्थिति अब निश्चित नहीं है।"
+  },
+  "uia_watches.notice_unreachable": {
+    "en": "A watched source cannot be read right now. Events may be missing.",
+    "de": "Eine beobachtete Quelle ist gerade nicht lesbar. Ereignisse können fehlen.",
+    "es": "Una fuente en seguimiento no se puede leer ahora. Pueden faltar eventos.",
+    "fr": "Une source surveillée est illisible pour le moment. Des événements peuvent manquer.",
+    "pt": "Não é possível ler uma fonte observada neste momento. Podem faltar eventos.",
+    "ja": "監視元を現在読み取れません。イベントが抜けている可能性があります。",
+    "zh-CN": "目前无法读取一个受监视的来源。可能缺少事件。",
+    "ko": "감시 중인 소스를 지금 읽을 수 없습니다. 이벤트가 누락될 수 있습니다.",
+    "vi": "Hiện không thể đọc một nguồn được theo dõi. Có thể thiếu sự kiện.",
+    "hi": "निगरानी वाला एक स्रोत अभी पढ़ा नहीं जा सकता। कुछ घटनाएँ छूट सकती हैं।"
+  },
+  "uia_watches.notice_available": {
+    "en": "A watched source is available again.",
+    "de": "Eine beobachtete Quelle ist wieder verfügbar.",
+    "es": "Una fuente en seguimiento vuelve a estar disponible.",
+    "fr": "Une source surveillée est de nouveau disponible.",
+    "pt": "Uma fonte observada está novamente disponível.",
+    "ja": "監視元が再び利用可能になりました。",
+    "zh-CN": "一个受监视的来源已恢复可用。",
+    "ko": "감시 중인 소스를 다시 사용할 수 있습니다.",
+    "vi": "Một nguồn được theo dõi đã khả dụng trở lại.",
+    "hi": "निगरानी वाला एक स्रोत फिर से उपलब्ध है।"
+  },
+  "uia_watches.notice_changed": {
+    "en": "A watched source has changed.",
+    "de": "Eine beobachtete Quelle hat sich geändert.",
+    "es": "Una fuente en seguimiento ha cambiado.",
+    "fr": "Une source surveillée a changé.",
+    "pt": "Uma fonte observada mudou.",
+    "ja": "監視元が変更されました。",
+    "zh-CN": "一个受监视的来源已更改。",
+    "ko": "감시 중인 소스가 변경되었습니다.",
+    "vi": "Một nguồn được theo dõi đã thay đổi.",
+    "hi": "निगरानी वाला एक स्रोत बदल गया है।"
+  },
+  "uia_watches.notice_access_lost": {
+    "en": "A watch has ended because its source is gone or no longer visible to you.",
+    "de": "Eine Beobachtung wurde beendet, weil ihre Quelle fehlt oder für dich nicht mehr sichtbar ist.",
+    "es": "Un seguimiento ha terminado porque su fuente ya no existe o ya no es visible para ti.",
+    "fr": "Une surveillance est terminée, car sa source a disparu ou ne vous est plus visible.",
+    "pt": "Uma observação terminou porque a sua fonte desapareceu ou já não lhe é visível.",
+    "ja": "監視元がなくなったか表示できなくなったため、監視が終了しました。",
+    "zh-CN": "一项监视已结束，因为其来源已不存在或你不再可见。",
+    "ko": "소스가 없어졌거나 더 이상 볼 수 없어 감시가 종료되었습니다.",
+    "vi": "Một mục theo dõi đã kết thúc vì nguồn không còn hoặc bạn không còn thấy được.",
+    "hi": "एक निगरानी समाप्त हो गई, क्योंकि उसका स्रोत नहीं रहा या अब आपको दिखाई नहीं देता।"
   }
 }

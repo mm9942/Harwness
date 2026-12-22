@@ -248,6 +248,12 @@ impl ConfiguredRollover {
         harw_protocol::onion_rollover::digest(self.journal.public_key())
     }
 
+    /// Enrolled root of the opened Client journal.
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    pub(crate) fn genesis(&self) -> &RouteVersion {
+        self.journal.genesis()
+    }
+
     pub(crate) fn active_spec(&self) -> Result<OnionServiceSpec> {
         let view = self.journal.current()?;
         self.spec(&view.active)
@@ -317,14 +323,17 @@ impl ConfiguredRollover {
         tracing::info!(checkpoint = %blake3::Hash::from_bytes(view.checkpoint), "rollover journal checkpoint");
         let (shutdown, mut stop) = watch::channel(false);
         let status = primary.status();
+        // Follows the publisher that serves the active generation.
+        let active: ActivePublisher = Arc::new(std::sync::RwLock::new(primary.status()));
+        let active_status = active.clone();
+        #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+        let genesis = self.journal.genesis().clone();
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         let binding = FleetPublication {
             logical: self.journal.genesis_locator()?,
             gate: gate.clone(),
-            status: std::sync::Arc::new(std::sync::RwLock::new(primary.status())),
+            status: active.clone(),
         };
-        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
-        let fleet_status = binding.status.clone();
         let reporter = self
             .operator
             .clone()
@@ -358,8 +367,7 @@ impl ConfiguredRollover {
                 &mut receipts,
                 &publication_fence,
                 startup,
-                #[cfg(feature = "onion-fleet")]
-                fleet_status,
+                active_status,
             );
             let result = tokio::select! {
                 biased;
@@ -455,6 +463,10 @@ impl ConfiguredRollover {
             shutdown,
             status,
             task: Some(task),
+            #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+            active,
+            #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+            genesis,
             #[cfg(feature = "onion-fleet")]
             binding,
         })
@@ -473,7 +485,7 @@ impl ConfiguredRollover {
         receipts: &mut mpsc::Receiver<CommitReceiptRequest>,
         publication_fence: &Arc<ClientPublicationFence>,
         startup: crate::session_listener::InitialOnionDispatch,
-        #[cfg(feature = "onion-fleet")] fleet_status: ActivePublisher,
+        active_status: ActivePublisher,
     ) -> Result<()> {
         let view = self.journal.current()?;
         let operator = self.operator.clone();
@@ -852,14 +864,14 @@ impl ConfiguredRollover {
             .retain_active_publication(publication_fence, &committed)?;
         self.recipients.publish(false, true)?;
         owner.replace_durable_routes(routes(&committed, false, true));
-        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        // Before the predecessor stops, so that a reader never sees a gap.
         {
             let publisher = candidate
                 .as_ref()
                 .ok_or("committed candidate publisher is missing")?;
-            *fleet_status
+            *active_status
                 .write()
-                .map_err(|_| "Fleet publication status is unavailable")? = publisher.status();
+                .map_err(|_| "Onion publication status is unavailable")? = publisher.status();
         }
         self.publish_recovery(&committed);
         crate::session_listener::project_onion_locator(Some(publication.locator()));
@@ -1140,13 +1152,41 @@ pub(crate) struct RunningRollover {
     shutdown: watch::Sender<bool>,
     status: crate::session_listener::OnionPublicationStatus,
     task: Option<JoinHandle<()>>,
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    active: ActivePublisher,
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    genesis: RouteVersion,
     #[cfg(feature = "onion-fleet")]
     binding: FleetPublication,
 }
 
-#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
-type ActivePublisher =
-    std::sync::Arc<std::sync::RwLock<watch::Receiver<harw_onion::OnionPublisherStatus>>>;
+/// Status of the publisher that serves the active generation. Only a signed
+/// Commit replaces it.
+pub(super) type ActivePublisher =
+    Arc<std::sync::RwLock<watch::Receiver<harw_onion::OnionPublisherStatus>>>;
+
+/// The live publication of the active publisher. It never asks the admission
+/// gate: one refusal during a cutover would withdraw every child for good.
+#[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+pub(super) fn embedded_source(
+    active: &ActivePublisher,
+    shutdown: &watch::Sender<bool>,
+) -> crate::session_serve_remote::EmbeddedSource {
+    let (active, shutdown) = (active.clone(), shutdown.subscribe());
+    Arc::new(move || {
+        if *shutdown.borrow() {
+            return None;
+        }
+        let status = active.read().ok()?;
+        status.has_changed().ok()?;
+        match &*status.borrow() {
+            harw_onion::OnionPublisherStatus::Published(publication) if publication.is_live() => {
+                Some(publication.clone())
+            }
+            _ => None,
+        }
+    })
+}
 
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 struct FleetPublication {
@@ -1172,6 +1212,17 @@ impl RunningRollover {
                 })
             }),
         )
+    }
+
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    pub(crate) fn embedded_publication(&self) -> crate::session_serve_remote::EmbeddedPublication {
+        crate::session_serve_remote::EmbeddedPublication {
+            status: self.status.clone(),
+            managed: Some((
+                self.genesis.clone(),
+                embedded_source(&self.active, &self.shutdown),
+            )),
+        }
     }
 
     pub(crate) fn initial_status(&self) -> crate::session_listener::OnionPublicationStatus {
@@ -1325,5 +1376,21 @@ mod tests {
         raw["retire_unconfirmed_after_ms"] = true.into();
         assert!(serde_json::from_value::<Proposal>(raw).is_err());
         Ok(())
+    }
+
+    #[cfg(any(feature = "eop-client-gateway", feature = "eop-dual-plane"))]
+    #[test]
+    fn the_embedded_source_has_nothing_without_a_live_publisher() {
+        let (shutdown, _) = watch::channel(false);
+        let (sender, status) = watch::channel(OnionPublisherStatus::Starting);
+        let active: ActivePublisher = Arc::new(std::sync::RwLock::new(status));
+        let source = embedded_source(&active, &shutdown);
+        assert!(source().is_none());
+        sender.send_replace(OnionPublisherStatus::Stopped);
+        assert!(source().is_none());
+        drop(sender);
+        assert!(source().is_none());
+        shutdown.send_replace(true);
+        assert!(source().is_none());
     }
 }

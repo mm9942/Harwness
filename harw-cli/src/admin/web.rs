@@ -306,12 +306,7 @@ impl Reply {
         reply
     }
 
-    fn html(
-        status: StatusCode,
-        title: &str,
-        body: &str,
-        refresh: Option<(u32, &str)>,
-    ) -> Self {
+    fn html(status: StatusCode, title: &str, body: &str, refresh: Option<(u32, &str)>) -> Self {
         Self::html_in("de", status, title, body, refresh)
     }
 

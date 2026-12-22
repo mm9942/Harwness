@@ -1501,11 +1501,8 @@ impl<'a> Owner<'a> {
             // An unreadable state is never reported as open.
             &|| {
                 peers.iter().all(|peer| {
-                    record(&peer.instance.key).is_some_and(|record| {
-                        catalog
-                            .work_intake(&record)
-                            .is_ok_and(|intake| !intake.paused)
-                    })
+                    record(&peer.instance.key)
+                        .is_some_and(|record| catalog.require_new_work(&record).is_ok())
                 })
             },
         )

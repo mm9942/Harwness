@@ -1127,6 +1127,25 @@ impl IdentityMapper for PolicyIdentityMapper {
     }
 }
 
+/// The live publication of a managed address, or nothing.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
+pub(crate) type EmbeddedSource =
+    Arc<dyn Fn() -> Option<harw_onion::OnionPublication> + Send + Sync>;
+
+/// One publisher for the embedded gateway. `managed` carries the deployed
+/// genesis and the source that follows signed address changes.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
+pub(crate) struct EmbeddedPublication {
+    pub(crate) status: crate::session_listener::OnionPublicationStatus,
+    pub(crate) managed: Option<(harw_protocol::onion_rollover::RouteVersion, EmbeddedSource)>,
+}
+
 /// A running remote ingress.
 pub struct RemoteIngress {
     pub(crate) host: SessionHost,
@@ -1191,34 +1210,47 @@ impl RemoteIngress {
         self.onion.push(publisher);
     }
 
-    /// Return the real publisher watches only for an unambiguous fixed pair
-    /// or single fixed Client listener. Managed rollover has its own entries.
+    /// Return the real publishers only for one fixed or managed Client, or for
+    /// exactly one Client and Internal pair. Everything else is refused.
     #[cfg(all(
         target_os = "linux",
         any(feature = "eop-client-gateway", feature = "eop-dual-plane")
     ))]
     pub(crate) fn embedded_publications(
         &self,
-    ) -> Option<(
-        crate::session_listener::OnionPublicationStatus,
-        Option<crate::session_listener::OnionPublicationStatus>,
-    )> {
+    ) -> Option<(EmbeddedPublication, Option<EmbeddedPublication>)> {
         if self.addr.is_some()
-            || self.rollover.is_some()
             || *self.shutdown.borrow()
             || self.task.is_finished()
             || self.host.is_draining()
         {
             return None;
         }
+        let fixed = |status| EmbeddedPublication {
+            status,
+            managed: None,
+        };
         let mut pairs = self.guards.iter().filter_map(|guard| {
+            #[cfg(feature = "onion-internal-probe")]
+            if let Some(pair) = guard.downcast_ref::<crate::session_listener::ManagedProbePair>() {
+                return Some(pair.embedded_publications());
+            }
             guard
                 .downcast_ref::<harw_onion::IsolatedOnionPair>()
-                .map(|pair| pair.initial_statuses())
+                .map(|pair| {
+                    let (client, internal) = pair.initial_statuses();
+                    (fixed(client), fixed(internal))
+                })
         });
-        match (self.onion.as_slice(), pairs.next(), pairs.next()) {
-            ([client], None, None) => Some((client.status(), None)),
-            ([], Some((client, internal)), None) => Some((client, Some(internal))),
+        match (
+            self.onion.as_slice(),
+            &self.rollover,
+            pairs.next(),
+            pairs.next(),
+        ) {
+            ([client], None, None, None) => Some((fixed(client.status()), None)),
+            ([], Some(rollover), None, None) => Some((rollover.embedded_publication(), None)),
+            ([], None, Some((client, internal)), None) => Some((client, Some(internal))),
             _ => None,
         }
     }
@@ -2504,7 +2536,10 @@ fn mount_mobile_dod(
     let assignments = assigned.clone();
     host.install_dod_owner_with_receipts(
         grant,
-        Arc::new(move |request, options| {
+        Arc::new(move |mut request, options| {
+            // Built here. An owner service of another version would refuse the field.
+            let answers = std::mem::take(&mut request.include_assigned_details)
+                .then_some(options.actor.is_some());
             let viewer = assigned
                 .as_ref()
                 .zip(options.assignment_reader.clone())
@@ -2519,7 +2554,7 @@ fn mount_mobile_dod(
             let mut snapshot =
                 crate::dod_session_view::snapshot(&home, request, options, owner.as_ref())?;
             if let Some(((projection, reader), host)) = viewer {
-                projection.append(&host, &reader, &mut snapshot);
+                projection.append(&host, &reader, &mut snapshot, answers);
             }
             Ok(snapshot)
         }),

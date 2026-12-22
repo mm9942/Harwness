@@ -567,6 +567,11 @@ pub const CATALOG: &[CapabilityEntry] = &[
     row!("agent.result", AGENTS, Agent, always),
     row!("agent.message", AGENTS, Agent, always),
     row!("agent.cancel", AGENTS, Agent, always),
+    // Temporary rights: only the root assistant gets them, mounted by the
+    // composition root (`crate::profile::AGENT_GRANT_TOOLS`). Not `always`:
+    // that would claim every compiled runner serves them.
+    row!("agent.grant", AGENTS, Agent),
+    row!("agent.revoke_grant", AGENTS, Agent),
     row!("parent.message", AGENTS, Agent, always),
     CapabilityEntry {
         pattern: ToolPattern::Prefix("transfer_to_"),
@@ -585,6 +590,8 @@ pub const SPAWN_TOOLS: &[&str] = &[
     "agent.result",
     "agent.message",
     "agent.cancel",
+    "agent.grant",
+    "agent.revoke_grant",
 ];
 
 /// Looks up a tool: exact rows first, then prefix rows.
@@ -644,6 +651,7 @@ mod tests {
             SKILL_CATALOG_TOOLS,
             CHILD_MESSAGE_TOOLS,
             PARENT_MESSAGE_TOOLS,
+            crate::profile::AGENT_GRANT_TOOLS,
             SUDO_TOOLS,
             MATRIX_GAME_MASTER_TOOLS,
             crate::profile::DOD_READ_TOOLS,
@@ -1042,6 +1050,23 @@ mod tests {
             );
             assert!(crate::AUTO_APPROVED_TOOLS.contains(tool), "{tool}");
             assert!(!ALWAYS_ASK_TOOLS.contains(tool), "{tool}");
+        }
+    }
+
+    /// The tools for temporary rights belong to the root assistant: agent
+    /// tools that only matter with children, and no runner serves them on its
+    /// own.
+    #[test]
+    fn test_grant_tools_are_spawn_tools_and_not_always_available() {
+        for tool in crate::profile::AGENT_GRANT_TOOLS {
+            let entry = lookup(tool);
+            assert_eq!(
+                entry.map(|entry| entry.class),
+                Some(CapabilityClass::Agent),
+                "{tool}"
+            );
+            assert!(entry.is_some_and(|entry| !entry.always_available), "{tool}");
+            assert!(SPAWN_TOOLS.contains(tool), "{tool}");
         }
     }
 

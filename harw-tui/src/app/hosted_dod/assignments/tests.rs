@@ -1,5 +1,6 @@
 use super::*;
-use harw_protocol::dod::QuestionTicket;
+use harw_config::UiLanguage;
+use harw_protocol::dod::{AssignedIncidentDetail, QuestionTicket};
 use ratatui::layout::Rect;
 
 fn incident() -> AssignedIncident {
@@ -129,4 +130,133 @@ fn row_replacement_invalidation_and_new_reads_drop_the_previous_selection() {
     assert!(Tab::DefenseAudit.next() == Tab::Assignments);
     assert!(Tab::Assignments.next() == Tab::Findings);
     assert!(Tab::Findings.next() == Tab::Inbox);
+}
+
+fn detail(change: impl FnOnce(&mut serde_json::Value)) -> serde_json::Result<AssignedIncidentDetail> {
+    let digest = "ef".repeat(32);
+    let mut value = serde_json::json!({
+        "incident": {"instance": "00000000-0000-4000-8000-000000000002", "sequence": 10},
+        "observed_unix": 150,
+        "candidate": {
+            "state": "stored",
+            "operation": {"kind": "enforcement_proposal", "action": "freeze"},
+            "consequence": "pauses_processes", "reversibility": "reversible",
+            "approval": "signed_operator_action", "uncertainty": ["source_gap"],
+            "created_unix": 100, "deadline_unix": 160, "progress": "open", "stale": true,
+        },
+        "evidence": {
+            "supporting": [
+                {"reference": {"source": "finding_record", "digest": digest,
+                    "observed_unix": 90, "incomplete": false}, "stale": false},
+                {"reference": {"source": "triage_verdict", "digest": digest,
+                    "incomplete": true}, "stale": true},
+            ],
+            "answers_withheld": false,
+        },
+        "prior": {
+            "state": "compared", "omitted": 2, "preferences": ["evidence_first"],
+            "decisions": [{"answer": "treat_as_low", "decided_unix": 80, "pinned": true}],
+        },
+    });
+    change(&mut value);
+    serde_json::from_value(value)
+}
+
+#[test]
+fn details_follow_the_question_control_and_an_older_host_changes_nothing() -> serde_json::Result<()>
+{
+    let detail = detail(|_| ())?;
+    let plain = describe(&incident(), 0, 1, 150, true);
+    assert_eq!(with_details(plain.clone(), None), plain);
+    let lines = detail_lines(UiLanguage::English, Some(&detail));
+    let body = with_details(plain.clone(), Some(lines));
+    assert!(body.starts_with(&format!("{plain}\n\nAssessment for this incident\n")));
+    assert_eq!(body.lines().filter(|line| *line == LOCATE).count(), 1);
+    assert!(super::super::action_line_is_visible(
+        &body,
+        Rect::new(0, 0, 96, 20),
+        &[LOCATE]
+    ));
+    assert!(!body.contains(&"ef".repeat(32)));
+    assert!(!body.contains(|c: char| c.is_control() && c != '\n'));
+    Ok(())
+}
+
+#[test]
+fn every_part_of_the_assessment_has_its_own_line() -> serde_json::Result<()> {
+    let detail = detail(|_| ())?;
+    assert_eq!(
+        detail_lines(UiLanguage::English, Some(&detail)),
+        [
+            "Assessment for this incident",
+            "Recommendation: Consider the protective measure \"Pause processes\"",
+            "Effect: Pause processes · can be undone",
+            "Needs: a signed operator action",
+            "Created 1970-01-01T00:01:40Z · Deadline 1970-01-01T00:02:40Z",
+            "State: open",
+            "Outdated: facts or deadline have changed.",
+            "Uncertain: gap in the source",
+            "Supporting evidence",
+            "- Finding record · 1970-01-01T00:01:30Z",
+            "- Triage result · time unknown · incomplete · outdated",
+            "Contradicting evidence",
+            "- none known",
+            "No known gap in the current data",
+            "Past decisions in comparable cases",
+            "- Treated as low · 1970-01-01T00:01:20Z · pinned",
+            "- 2 more not shown",
+            "Your reviewed preferences: evidence first",
+            "Past decisions are only context. They do not preselect an answer.",
+        ]
+    );
+    let german = detail_lines(UiLanguage::German, Some(&detail));
+    assert_eq!(german[0], "Einschätzung zu diesem Vorfall");
+    Ok(())
+}
+
+#[test]
+fn unknown_withheld_and_empty_parts_stay_apart() -> serde_json::Result<()> {
+    let lines = |detail: &AssignedIncidentDetail| detail_lines(UiLanguage::English, Some(detail));
+    let has = |lines: &[String], text: &str| lines.iter().any(|line| line == text);
+    assert_eq!(
+        detail_lines(UiLanguage::English, None),
+        ["No details released or confirmed for this incident."]
+    );
+    let withheld = lines(&detail(|value| {
+        value["evidence"]["answers_withheld"] = true.into();
+        value["coverage"] = serde_json::json!(["sensor_unbound", "target_unknown"]);
+    })?);
+    assert!(has(
+        &withheld,
+        "- Operator answers are not visible in this view."
+    ));
+    assert!(!has(&withheld, "- none known"));
+    assert!(has(
+        &withheld,
+        "Current gaps: sensor not confirmed, target unknown"
+    ));
+
+    for (state, text) in [
+        ("not_granted", "Recommendation: not released"),
+        (
+            "unreadable",
+            "Recommendation: unknown, the incident record is not readable",
+        ),
+        ("none_stored", "Recommendation: none stored"),
+    ] {
+        let detail = detail(|value| value["candidate"] = serde_json::json!({"state": state}))?;
+        assert!(has(&lines(&detail), text), "{state}");
+    }
+    for (state, text) in [
+        ("not_granted", "Past decisions: not released"),
+        (
+            "not_comparable",
+            "Past decisions: not comparable with the current evidence",
+        ),
+        ("compared", "Past decisions: no comparable case"),
+    ] {
+        let detail = detail(|value| value["prior"] = serde_json::json!({"state": state}))?;
+        assert!(has(&lines(&detail), text), "{state}");
+    }
+    Ok(())
 }

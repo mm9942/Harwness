@@ -4,7 +4,7 @@ use harw_protocol::dod as wire;
 pub use harw_protocol::dod::DefenseAuditState as DodDefenseAuditState;
 pub use harw_protocol::dod::LiveContainment;
 pub use harw_protocol::dod::SeverityCounts as DodSeverityCounts;
-pub use harw_protocol::dod::{AssignedIncident, AssignmentAdvice};
+pub use harw_protocol::dod::{AssignedIncident, AssignedIncidentDetail, AssignmentAdvice};
 use harw_types::dod_audit::DefenseAudit;
 use serde_json::{Value, json};
 
@@ -232,6 +232,12 @@ pub struct DodSnapshot {
     pub assignments: Vec<AssignedIncident>,
     /// Whether this exact Owner connection negotiated the optional projection.
     pub assignments_supported: bool,
+    /// Context beside the assignments, at most one entry for each. Use
+    /// `assignment_detail()` for presentation.
+    pub assignment_details: Vec<AssignedIncidentDetail>,
+    /// Whether this read asked for that context. Without it a missing entry
+    /// says nothing about the incident.
+    pub assignment_details_supported: bool,
     pub(super) overview: Option<super::overview::Evidence>,
     pub(super) assignment_start: Instant,
     pub(super) retirement: harw_session_remote::ConnectCancellation,
@@ -336,6 +342,20 @@ impl DodSnapshot {
         })
     }
 
+    /// The context of one current assignment on this page and visit. None also
+    /// when the host confirmed none, which is never a finding of its own.
+    #[must_use]
+    pub fn assignment_detail(&self, row: &AssignedIncident) -> Option<&AssignedIncidentDetail> {
+        if !self.assignment_details_supported
+            || !self.current_assignments().any(|current| current == row)
+        {
+            return None;
+        }
+        self.assignment_details
+            .iter()
+            .find(|detail| detail.describes(row))
+    }
+
     pub(super) fn from_wire(
         view: wire::Snapshot,
         visit: &DodSourceIdentity,
@@ -404,6 +424,8 @@ impl DodSnapshot {
         Self {
             assignments: view.assignments,
             assignments_supported: false,
+            assignment_details: view.assigned_details,
+            assignment_details_supported: false,
             overview: None,
             assignment_start: started,
             retirement,

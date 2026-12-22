@@ -518,6 +518,8 @@ pub(super) struct RunMemory {
     unparsable_verdicts: u32,
     /// Operator-Antworten für die nächste Fortsetzung eines Workers.
     operator_notes: BTreeMap<String, String>,
+    /// Anweisungen des Eigentümers aus dem Gespräch, für die nächste Welle.
+    owner_instructions: Vec<String>,
     /// Worker, deren letzter Turn am Rate-Limit endete (kein Versuchsverbrauch).
     rate_limit_pending: BTreeSet<String>,
     /// Prompt-/Cache-Tokens je Worker seit Claim-Beginn.
@@ -551,6 +553,7 @@ impl RunMemory {
             progress_pending: false,
             unparsable_verdicts: 0,
             operator_notes: BTreeMap::new(),
+            owner_instructions: Vec::new(),
             rate_limit_pending: BTreeSet::new(),
             worker_tokens: BTreeMap::new(),
             next_worker: None,
@@ -1040,6 +1043,51 @@ impl<'a> ClaimTarget<'a> {
     }
 }
 
+/// Reads the owner's pause and instructions between two rounds of a personal
+/// job. True parks the job.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+async fn owner_pause(
+    job_store: &Arc<JobStore>,
+    token: &LeaseToken,
+    state: &WorkDriverState,
+    memory: &mut RunMemory,
+) -> bool {
+    if !memory.personal {
+        return false;
+    }
+    let question_pending = state.workers.iter().any(|worker| {
+        worker
+            .last_result
+            .as_ref()
+            .is_some_and(|result| matches!(result.outcome, WorkerOutcome::Blocked { .. }))
+    });
+    let store = Arc::clone(job_store);
+    let at = token.clone();
+    let point = tokio::task::spawn_blocking(move || {
+        crate::personal_uia_capabilities::activity::control::safe_point(
+            &store,
+            &at,
+            question_pending,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    if !point.pause {
+        memory.owner_instructions.extend(point.instructions);
+    }
+    point.pause
+}
+
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+async fn owner_pause(
+    _job_store: &Arc<JobStore>,
+    _token: &LeaseToken,
+    _state: &WorkDriverState,
+    _memory: &mut RunMemory,
+) -> bool {
+    false
+}
+
 async fn run_target_rounds(
     job_store: &Arc<JobStore>,
     token: &LeaseToken,
@@ -1137,12 +1185,18 @@ async fn run_target_rounds(
         if max_rounds.is_some_and(|limit| rounds >= limit) {
             return RoundsEnd::Yielded;
         }
-        let mut end = match target {
-            ClaimTarget::Goal(input) => {
-                drive_round(input, &mut state, memory, ports, Timestamp::now()).await
-            }
-            ClaimTarget::Plan(input) => {
-                plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
+        let mut end = if owner_pause(job_store, token, &state, memory).await {
+            RoundEnd::Finish(JobOutcome::Blocked {
+                reason: harw_ops::work_driver::personal::OWNER_PAUSE.to_owned(),
+            })
+        } else {
+            match target {
+                ClaimTarget::Goal(input) => {
+                    drive_round(input, &mut state, memory, ports, Timestamp::now()).await
+                }
+                ClaimTarget::Plan(input) => {
+                    plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
+                }
             }
         };
         state.effective_parallel = memory.published_parallel(spec_parallel(target.spec()));
@@ -1546,6 +1600,15 @@ async fn execute_steps(
             step @ (WorkDriveStep::Verify { .. } | WorkDriveStep::Judge { .. }) => {
                 after_wave.push(step);
             }
+        }
+    }
+
+    if !wave.is_empty() && !memory.owner_instructions.is_empty() {
+        let joined = std::mem::take(&mut memory.owner_instructions).join("\n\n");
+        for request in &mut wave {
+            request
+                .text
+                .push_str(&format!("\n\n## Instruction from the owner\n{joined}"));
         }
     }
 

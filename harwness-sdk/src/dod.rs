@@ -33,6 +33,7 @@ const FEATURES: &[&str] = &[
     features::DOD_INBOX_V1,
     features::DOD_INBOX_PAGES_V1,
     features::DOD_ASSIGNED_V1,
+    features::DOD_ASSIGNED_DETAIL_V1,
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_VERDICTS_V1,
@@ -169,6 +170,9 @@ impl DodClient {
             return Err(DodError::Unavailable);
         }
         let cursor = after.map(|page| page.cursor.clone());
+        let details = supports(features::DOD_INBOX_V1)
+            && supports(features::DOD_ASSIGNED_V1)
+            && supports(features::DOD_ASSIGNED_DETAIL_V1);
         let started = Instant::now();
         let reply = self
             .rpc(
@@ -176,6 +180,7 @@ impl DodClient {
                 port.dod_snapshot(wire::SnapshotRequest {
                     include_inbox: supports(features::DOD_INBOX_V1),
                     include_verdicts: supports(features::DOD_VERDICTS_V1),
+                    include_assigned_details: details,
                     question_after: cursor.clone(),
                     ..Default::default()
                 }),
@@ -188,6 +193,7 @@ impl DodClient {
         .then_some(self.caller.as_str());
         let mut snapshot = DodSnapshot::from_wire(reply, &self.visit, cursor, caller, paged);
         snapshot.assignments_supported = supports(features::DOD_ASSIGNED_V1);
+        snapshot.assignment_details_supported = details;
         snapshot.bind_observation(started, self.stop.clone());
         Ok(snapshot)
     }
@@ -204,12 +210,18 @@ impl DodClient {
         if !has(&port, features::DOD_ASSIGNED_V1) || !has(&port, features::DOD_INBOX_V1) {
             return Err(DodError::Unavailable);
         }
+        // An older host refuses the unknown field, so it gets the plain query.
+        let details = has(&port, features::DOD_ASSIGNED_DETAIL_V1);
+        let request = if details {
+            wire::SnapshotRequest::assigned_details()
+        } else {
+            wire::SnapshotRequest::assigned()
+        };
         let started = Instant::now();
-        let reply = self
-            .rpc(&port, port.dod_snapshot(wire::SnapshotRequest::assigned()))
-            .await?;
+        let reply = self.rpc(&port, port.dod_snapshot(request)).await?;
         let mut snapshot = DodSnapshot::from_wire(reply, &self.visit, None, None, false);
         snapshot.assignments_supported = true;
+        snapshot.assignment_details_supported = details;
         snapshot.bind_observation(started, self.stop.clone());
         Ok(snapshot)
     }

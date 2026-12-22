@@ -1,5 +1,6 @@
 //! Explicitly requested owner setup observations and separately authenticated
 //! DoD assignments. Neither surface offers a write or an answer operation.
+use harw_protocol::dod::AssignedIncidentDetail;
 use harwness_sdk::{AssignedIncident, AssistantSetupProposal, DodError, DodQuestion};
 
 use super::*;
@@ -81,6 +82,28 @@ fn proposal_view(
         "replaces_selection":replaces_selection,
         "personal_context_on_next_start":personal_context_on_next_start,
     }))
+}
+
+/// One row of the overview. `detail` is None when the host does not offer it,
+/// and null in the result when it released or confirmed nothing.
+fn assignment_view(
+    row: &AssignedIncident,
+    review: Option<String>,
+    detail: Option<Option<&AssignedIncidentDetail>>,
+) -> Value {
+    let mut view = json!({
+        "finding":row.finding_id, "digest":row.record_digest, "rule":row.rule,
+        "sentinel":row.sentinel, "sequence":row.sequence.to_string(),
+        "revision":row.assignment_revision.to_string(), "advice":row.advice,
+        "expires":row.expires_unix, "review":review,
+    });
+    if let Some(detail) = detail {
+        view["detail"] = json!(detail.map(|detail| json!({
+            "observed_unix":detail.observed_unix, "candidate":detail.candidate,
+            "coverage":detail.coverage, "evidence":detail.evidence, "prior":detail.prior,
+        })));
+    }
+    view
 }
 
 fn unavailable() -> Value {
@@ -228,12 +251,10 @@ impl Session {
                 None
             };
             until = until.min(limit);
-            rows.push(json!({
-                "finding":row.finding_id, "digest":row.record_digest, "rule":row.rule,
-                "sentinel":row.sentinel, "sequence":row.sequence.to_string(),
-                "revision":row.assignment_revision.to_string(), "advice":row.advice,
-                "expires":row.expires_unix, "review":review,
-            }));
+            let detail = snapshot
+                .assignment_details_supported
+                .then(|| snapshot.assignment_detail(row));
+            rows.push(assignment_view(row, review, detail));
         }
         if expected.is_some() || until <= Instant::now() {
             return Ok(changed());
@@ -301,6 +322,39 @@ mod tests {
                 proposal_view(proposal(expires)?, "personal", Instant::now(), checked).is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_host_an_unconfirmed_detail_and_a_detail_look_different()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let row: AssignedIncident = serde_json::from_value(json!({
+            "finding_id":"finding", "record_digest":"digest", "rule":"rule",
+            "assistant_instance":"primary", "assistant_name":"Mira", "source":"source",
+            "coordinator_epoch":7, "sentinel":"sentinel", "sequence":5,
+            "assignment_revision":3, "grant_revision":4, "expires_unix":54,
+            "advice":"monitor_only",
+        }))?;
+        let old = assignment_view(&row, None, None);
+        assert!(old.get("detail").is_none());
+        assert_eq!(old["sequence"], "5");
+        assert_eq!(
+            assignment_view(&row, None, Some(None)).get("detail"),
+            Some(&Value::Null)
+        );
+        let detail = json!({
+            "incident":{"instance":"sentinel", "sequence":5}, "observed_unix":50,
+            "candidate":{"state":"unreadable"}, "evidence":{"answers_withheld":true},
+            "prior":{"state":"not_comparable"},
+        });
+        let detail: AssignedIncidentDetail = serde_json::from_value(detail)?;
+        assert_eq!(
+            assignment_view(&row, None, Some(Some(&detail)))["detail"],
+            json!({
+                "observed_unix":50, "candidate":{"state":"unreadable"}, "coverage":[],
+                "evidence":{"answers_withheld":true}, "prior":{"state":"not_comparable"},
+            })
+        );
         Ok(())
     }
 

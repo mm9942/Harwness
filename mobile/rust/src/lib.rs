@@ -103,6 +103,13 @@ pub use core::endpoint::{
     MobileEndpointVisit,
 };
 pub use core::personal_uia::{
+    MobileWorkControlCommand, MobileWorkControlJob, MobileWorkControlOperation,
+    MobileWorkControlOutcome, MobileWorkControlPage, MobileWorkControlRequest,
+    MobileWorkControlResult, MobileWorkControlReview, MobileWorkControlRights,
+    MobileWatchChange, MobileWatchEvent, MobileWatchField, MobileWatchFreshness, MobileWatchGap,
+    MobileWatchGapReason, MobileWatchPredicate, MobileWatchRow, MobileWatchSource,
+    MobileWatchStatus, MobileWatchesCommand, MobileWatchesPage, MobileWatchesResult,
+    MobileWatchesReview,
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
     MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileBlockedReason,
@@ -201,6 +208,10 @@ pub use core::workspace::{
 };
 pub use core::{MobileApprovalAuthorization, MobileCore, MobileInterruptOutcome};
 pub use dod::{
+    MobileDodAssignmentDetail, MobileDodCandidate, MobileDodCandidateOperation,
+    MobileDodCandidateProgress, MobileDodCandidateState, MobileDodConsequence, MobileDodEvidence,
+    MobileDodEvidenceSource, MobileDodPreference, MobileDodPrior, MobileDodPriorDecision,
+    MobileDodRequiredApproval, MobileDodReversibility, MobileDodUncertainty,
     MobileDodAssignedIncident, MobileDodAssignmentAdvice, MobileDodContainment,
     MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
     MobileDodDefenseAuditState, MobileDodDefenseOutcome,

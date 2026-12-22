@@ -172,6 +172,31 @@ internal class PersonalUiaAccess(
         return null
     }
 
+    val workControlState = PersonalUiaWorkControlState()
+
+    fun followsWorkControl(request: uniffi.harw_mobile_ffi.MobileWorkControlRequest) = current() && visit.followsWorkControl(request)
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun workControl(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileWorkControlCommand, review: uniffi.harw_mobile_ffi.MobileWorkControlReview?,
+    ): uniffi.harw_mobile_ffi.MobileWorkControlPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.workControl(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.close()
+        return null
+    }
+
+    suspend fun workControlReceipt(entry: PersonalUiaEntry, request: uniffi.harw_mobile_ffi.MobileWorkControlRequest): uniffi.harw_mobile_ffi.MobileWorkControlPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.workControlReceipt(request)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        reply.request?.let { if (it !== request) it.close() }
+        return null
+    }
+
     /** Null after the call leaves the outcome of a change unknown. */
     suspend fun provisioning(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileProvisioningCommand,
@@ -190,6 +215,18 @@ internal class PersonalUiaAccess(
     ): uniffi.harw_mobile_ffi.MobileTopicsPage? {
         if (!matchesSelection(entry)) return null
         val reply = visit.researchTopics(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun watches(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileWatchesCommand,
+        review: uniffi.harw_mobile_ffi.MobileWatchesReview?,
+    ): uniffi.harw_mobile_ffi.MobileWatchesPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.watches(command, review)
         if (matchesSelection(entry)) return reply
         reply.review?.close()
         return null

@@ -1042,6 +1042,41 @@ fn test_agent_messaging_tools_grant_no_rights() {
     }
 }
 
+/// `agent.grant`/`agent.revoke_grant` sind nie Teil eines `RegistryProfile`,
+/// tragen keine Sandbox-Rechteklasse und stehen in keiner Rollenliste der
+/// Composition-Root: nur die Hauptassistentin hat sie.
+#[test]
+fn test_grant_tools_belong_to_no_profile_and_no_role() {
+    use harw_registry_defaults::profile::{
+        AGENT_GRANT_TOOLS, child_message_tools_for_role, child_result_tools_for_role,
+        parent_message_tools_for_role,
+    };
+    for tool in AGENT_GRANT_TOOLS {
+        for profile in RegistryProfile::ALL {
+            for granted in every_permission_subset() {
+                assert!(
+                    !profile.tool_names_for(&granted).contains(tool),
+                    "{profile:?} bewirbt {tool} unter {granted:?}"
+                );
+            }
+        }
+        assert_eq!(
+            harw_registry_defaults::tool_permission(tool),
+            None,
+            "{tool}"
+        );
+        for role in role_names::ALL {
+            for offered in [
+                child_result_tools_for_role(role),
+                child_message_tools_for_role(role),
+                parent_message_tools_for_role(role),
+            ] {
+                assert!(!offered.contains(tool), "{role} bekommt {tool}");
+            }
+        }
+    }
+}
+
 /// Runde 7, Teil M: der Game Master trägt über seinen Reducer weder Netz
 /// noch Schreib- oder Ausführungsrecht weiter; seine Matrix-Werkzeuge sind
 /// nie Teil eines `RegistryProfile` und tragen keine Sandbox-Rechteklasse.

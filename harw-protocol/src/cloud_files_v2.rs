@@ -610,8 +610,9 @@ impl Change {
     }
 }
 
-/// Origin and revision are absent after deletion. An absent digest means that
-/// it was not computed.
+/// Origin and revision are absent after deletion. An origin without a revision
+/// means that the change was made, but the current content was not verified:
+/// read the file again. An absent digest means that it was not computed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeResult {

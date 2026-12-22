@@ -162,6 +162,16 @@ fn event_id(
     WorkId::try_from_str(format!("work-{digest}")).map_err(|_| invalid())
 }
 
+/// The entry which finished, failed or stopped work gets. None without one.
+pub(crate) fn notice_id(
+    record: &PersonalUiaRecord,
+    row: &AssistantWorkRow,
+) -> Result<Option<WorkId>, HostError> {
+    outcome(row)
+        .map(|outcome| event_id(record, row, outcome))
+        .transpose()
+}
+
 /// None for work without an end and for events outside the window. Schedules
 /// and their runs already reach the inbox through the notebook.
 fn event(
@@ -228,8 +238,8 @@ impl Approver {
                 Ok(Some(Self::Driver(origin)))
             }
             WorkTarget::Cycle { job, .. } => {
-                let store = RecordStore::<()>::open_existing_ambient(jobs.root())
-                    .map_err(|_| invalid())?;
+                let store =
+                    RecordStore::<()>::open_existing_ambient(jobs.root()).map_err(|_| invalid())?;
                 let Some(store) = store else {
                     return Ok(None);
                 };
@@ -536,6 +546,15 @@ fn recorded(dir: &File, key: &AssistantInstanceKey) -> Result<HashSet<WorkId>, H
         .into_iter()
         .map(|row| row.id)
         .collect())
+}
+
+/// Whether the inbox holds this entry, also a withdrawn one.
+pub(crate) fn reported(
+    dir: &File,
+    key: &AssistantInstanceKey,
+    id: &WorkId,
+) -> Result<bool, HostError> {
+    Ok(recorded(dir, key)?.contains(id))
 }
 
 /// The caller holds the owner, epoch, catalog and grant guards. The retry time

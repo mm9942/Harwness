@@ -102,6 +102,7 @@ impl NotebookCommand {
 pub enum NoteEditor {
     Owner(super::OwnerEditor),
     Decision(super::slots::result_decision::NoteInput),
+    Work(super::slots::work_control::TextInput),
     Create {
         review: String,
     },
@@ -210,6 +211,7 @@ impl NoteEditor {
         match self {
             Self::Owner(input) => input.prompt(),
             Self::Decision(input) => input.prompt(),
+            Self::Work(input) => input.prompt(),
             Self::Search { .. } | Self::FullSearch { .. } => tr(
                 "personal.notes_search_prompt",
                 "Search · Enter Submit · 256 bytes max",
@@ -225,6 +227,7 @@ impl NoteEditor {
         match self {
             Self::Owner(input) => input.limit(),
             Self::Decision(input) => input.limit(),
+            Self::Work(input) => input.limit(),
             Self::Create { .. } => 16_384 + 81,
             Self::Replace { .. } => 16_384,
             Self::Search { .. } | Self::FullSearch { .. } => 256,
@@ -248,6 +251,7 @@ impl Screen {
         self.view.rows.push(match &mut editor {
             NoteEditor::Owner(input) => input.open(&mut self.draft),
             NoteEditor::Decision(input) => input.open(&mut self.draft),
+            NoteEditor::Work(input) => input.open(&mut self.draft),
             NoteEditor::Search { .. } | NoteEditor::FullSearch { .. } => {
                 tr("personal.notes_find", "Search notes").to_owned()
             }
@@ -308,6 +312,13 @@ impl Screen {
                 return None;
             }
             NoteEditor::Decision(input) => {
+                match input.finish(&self.draft) {
+                    Ok(command) => return Some(command),
+                    Err(message) => self.hint = message.into(),
+                }
+                return None;
+            }
+            NoteEditor::Work(input) => {
                 match input.finish(&self.draft) {
                     Ok(command) => return Some(command),
                     Err(message) => self.hint = message.into(),

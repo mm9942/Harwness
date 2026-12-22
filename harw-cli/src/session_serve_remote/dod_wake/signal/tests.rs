@@ -12,6 +12,7 @@ const INSTANCE: &str = "0b9517ec-2512-4c75-84a4-9668e3282139";
 fn snapshot() -> Snapshot {
     Snapshot {
         assignments: Vec::new(),
+        assigned_details: Vec::new(),
         as_of_unix: NOW,
         source: ExportSource::System,
         installed: true,

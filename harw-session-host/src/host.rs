@@ -251,6 +251,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_INBOX_PAGES_V1,
     features::DOD_ASSIGNED_V1,
+    features::DOD_ASSIGNED_DETAIL_V1,
     features::DOD_OVERVIEW_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
@@ -979,6 +980,7 @@ impl SessionHost {
             dod_receipt_negotiated: AtomicBool::new(false),
             dod_pages_negotiated: AtomicBool::new(false),
             dod_assigned_negotiated: AtomicBool::new(false),
+            dod_assigned_detail_negotiated: AtomicBool::new(false),
             dod_overview: Arc::new(dod_overview::Visit::default()),
             dod_wake: std::sync::OnceLock::new(),
             dod_read_current: None,
@@ -2819,6 +2821,7 @@ pub struct HostConnection {
     dod_receipt_negotiated: AtomicBool,
     dod_pages_negotiated: AtomicBool,
     dod_assigned_negotiated: AtomicBool,
+    dod_assigned_detail_negotiated: AtomicBool,
     dod_overview: Arc<dod_overview::Visit>,
     dod_wake: std::sync::OnceLock<Arc<dod_wake::Visit>>,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -3195,6 +3198,12 @@ impl HostConnection {
                 self.dod_projection_visit
                     && self.host.user_memberships.get().is_some()
                     && matches!(service, crate::dod_read::AdmittedDodService::Onion(_))
+            }
+            features::DOD_ASSIGNED_DETAIL_V1 => {
+                requested
+                    .iter()
+                    .any(|name| name == features::DOD_ASSIGNED_V1)
+                    && self.dod_feature(features::DOD_ASSIGNED_V1, requested, wire_minor, observe)
             }
             features::DOD_ANSWER_V1 => service.answer(&self.identity).is_some(),
             features::DOD_ANSWER_RECEIPT_V1 => {
@@ -3720,6 +3729,7 @@ impl HostConnection {
                 | features::DOD_INBOX_V1
                 | features::DOD_INBOX_PAGES_V1
                 | features::DOD_ASSIGNED_V1
+                | features::DOD_ASSIGNED_DETAIL_V1
                 | features::DOD_ANSWER_V1
                 | features::DOD_ANSWER_RECEIPT_V1 => {
                     self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe)
@@ -3954,6 +3964,12 @@ impl HostConnection {
             granted_features
                 .iter()
                 .any(|feature| feature == features::DOD_ASSIGNED_V1),
+            Ordering::Release,
+        );
+        self.dod_assigned_detail_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_ASSIGNED_DETAIL_V1),
             Ordering::Release,
         );
         self.dod_overview.negotiated.store(
@@ -7052,6 +7068,14 @@ impl SessionPort for HostConnection {
             if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD inbox not negotiated".into()));
             }
+            if request.include_assigned_details
+                && !(self.dod_assigned_negotiated.load(Ordering::Acquire)
+                    && self.dod_assigned_detail_negotiated.load(Ordering::Acquire))
+            {
+                return Err(PortError::Denied(
+                    "DoD assignment details not negotiated".into(),
+                ));
+            }
             if request.feed.is_some() && !self.dod_feed_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD feed not negotiated".into()));
             }
@@ -7091,6 +7115,7 @@ impl SessionPort for HostConnection {
                 && request.receipt_request_id.is_none()
                 && self.dod_assigned_negotiated.load(Ordering::Acquire);
             let assignments_only = request.assignments_only;
+            let assigned_details = request.include_assigned_details;
             if assignments_only && !assigned {
                 return Err(PortError::Denied("DoD assignments not negotiated".into()));
             }
@@ -7129,13 +7154,21 @@ impl SessionPort for HostConnection {
             {
                 // Optional assistance cannot suppress an ordinary alert.
                 snapshot.assignments.clear();
+                snapshot.assigned_details.clear();
+            }
+            if !assigned_details {
+                snapshot.assigned_details.clear();
             }
             self.granted()?;
             if self.dod_read_service().is_none() || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read no longer admitted".into()));
             }
             if assignments_only {
-                return snapshot.into_assignment_view();
+                return if assigned_details {
+                    snapshot.into_assignment_detail_view()
+                } else {
+                    snapshot.into_assignment_view()
+                };
             }
             if let Some(inbox) = &mut snapshot.inbox {
                 inbox.answer_scope = answer_scope;

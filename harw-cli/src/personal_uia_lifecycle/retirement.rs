@@ -619,6 +619,8 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "assistant-triggers" => "trigger_receipts",
             "work-origins" => "work_receipts",
             "work-requests" => "work_request_receipts",
+            "assistant-policy-budget-v1.sealed" => "policy_budget",
+            "assistant-policy-access-v1.sealed" => "policy_devices",
             name if name.starts_with("persona-") => "persona",
             name if name.starts_with("memory-spaces-") => "memory_spaces",
             _ => {
