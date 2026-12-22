@@ -135,6 +135,8 @@ harw uia chat --host ALIAS --instance UIA forget --confirm
 
 Ein Gespräch kann bis zu 64 MiB umfassen. Ältere Teile eines langen Gesprächs erreichen das Modell als Zusammenfassung. Sie liegt verschlüsselt auf dem Koordinator neben dem Gespräch. Der vollständige Verlauf bleibt lesbar.
 
+Mit einem Satz wie „Zurück zur Idee mit dem Gartenhaus“ sucht der Koordinator die frühere Stelle in diesem Gespräch. Die Suche vergleicht Wörter und verwendet kein Modell. Passen mehrere Stellen, fragt die Assistenz nach. Findet sie nichts, sagt sie das. Andere Gespräche, Assistenzen und Projekte werden nicht durchsucht.
+
 `tasks` zeigt, woran die Assistenz arbeitet, was wartet und was beendet ist. `--work` öffnet einen Eintrag mit dem Wert aus der Liste. Meldet der Host eine Lücke, ist die Liste ausdrücklich unvollständig. `activity --follow` liest die laufende Arbeit alle 30 Sekunden, höchstens eine Stunde lang, und gibt nur Änderungen aus. Beide Befehle lesen nur und brauchen keine Statusreferenz. Sie erfordern auf einem Owner-Gerät die Rechte `ObserveActivity`, `Discover`, `ReadConversation` und `SendMessage`.
 
 `results list` und `results show` zeigen geprüfte Ergebnisse. `results decide` speichert nach einer Vorschau die Entscheidung `accepted`, `rejected` oder `clarification-requested`. Eine Entscheidung startet, veröffentlicht und genehmigt nichts. Die Ausgabe nennt jeweils den vollständigen nächsten Befehl.

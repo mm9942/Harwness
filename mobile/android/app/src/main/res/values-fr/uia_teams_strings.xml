@@ -167,4 +167,24 @@
     <string name="uia_teams_hint_artifacts">Une empreinte de 64 chiffres hexadécimaux par ligne. Indiquez exactement le contenu approuvé par l’autorisation. Le serveur ne montre pas les empreintes ici.</string>
     <string name="uia_teams_until_grant">Aussi longtemps que l’autorisation</string>
     <string name="uia_teams_pick_coordinator">Qui coordonne l’équipe %1$s ? Jusqu’ici : %2$s</string>
+    <string name="uia_teams_task">Confier une tâche à plusieurs assistants</string>
+    <string name="uia_teams_task_pick">Choisissez au moins deux assistants. Chacun reçoit la même tâche avec ses propres limites.</string>
+    <string name="uia_teams_task_total">Au total au plus : jetons %1$s, secondes %2$s</string>
+    <string name="uia_teams_task_shares">Chacun de ces assistants pourra lire ce contenu :</string>
+    <string name="uia_teams_task_partial">La tâche n’a pas été acceptée pour tous les assistants. Rien n’est répété automatiquement.</string>
+    <string name="uia_teams_task_none">%1$s : aucun travail accepté n’est enregistré</string>
+    <string name="uia_teams_do_task">Confier une tâche à %1$s assistants de l’équipe %2$s : %3$s</string>
+    <string name="uia_teams_artifacts_listed">L’autorisation approuve exactement ce contenu partagé. Il est envoyé tel quel et ne peut pas être modifié.</string>
+    <string name="uia_teams_compare">Comparer toutes les réponses</string>
+    <string name="uia_teams_comparison">Comparaison des réponses</string>
+    <string name="uia_teams_compare_hint">Chaque réponse est une affirmation non vérifiée de son assistant. Rien ici ne décide laquelle est juste.</string>
+    <string name="uia_teams_compare_single">Il n’y a pas encore d’autre réponse à cette tâche.</string>
+    <string name="uia_teams_compare_limited">Il y a plus de réponses qu’une comparaison n’en montre.</string>
+    <string name="uia_teams_compare_omitted">Ce résultat est trop long pour la comparaison. Ouvrez-le séparément pour le lire.</string>
+    <string name="uia_teams_mark_disagreement">Désaccord</string>
+    <string name="uia_teams_mark_unresolved">Non résolu</string>
+    <string name="uia_teams_mark_missing">sans résultat</string>
+    <string name="uia_teams_critique">Critique d’un résultat</string>
+    <string name="uia_teams_critique_hint">Ces autorisations inutilisées permettent à un autre assistant de contrôler l’un des résultats.</string>
+    <string name="uia_teams_critique_server">Aucune autorisation inutilisée ne permet à un autre assistant de contrôler l’un de ces résultats. Cette commande sur le serveur en prépare une et n’autorise encore rien :</string>
 </resources>

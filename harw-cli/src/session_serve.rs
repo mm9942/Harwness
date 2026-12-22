@@ -37,6 +37,10 @@
 //!   (`harw_session_com::local::local_identity`), so the durable approval
 //!   record binds the actor that may resolve it (a `Principal` of surface
 //!   Tui would otherwise yield `local-tui`, which never matches).
+//! - Child agents of a hosted session run as durable jobs in the ledger next
+//!   to the session store, for a shared profile the one of the profile. The
+//!   ledger feeds nothing else and is not published to the session. A root
+//!   agent the user chose replaces the default definition, not the rights.
 //! - The driver runs synchronous factory assembly on a blocking worker and
 //!   rechecks execution admission after hydrating the durable transcript.
 //! - The node transport listener is composed in `session_serve_remote`.
@@ -61,7 +65,7 @@ use harw_session_driver::{
 };
 use harw_session_host::HostConfig;
 use harw_session_host::driver::TurnDriver;
-use harw_session_store::{HolderKind, TranscriptStore};
+use harw_session_store::{HolderKind, JobStore, TranscriptStore};
 use harw_types::{ApprovalActor, IngressSurface, PermissionTier, SessionId, ThreadRef};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -202,6 +206,8 @@ pub struct GatewayCoreFactory {
     /// Per-session working directory (shared-profile mode). Without an answer
     /// `harw_local_host::session_workdir` decides between `cwd` and a refusal.
     session_cwd: Option<SessionCwdResolver>,
+    /// Ledger of the sessions' child agents.
+    agent_jobs: Arc<JobStore>,
 }
 
 /// Resolves the working directory of a session; `None` = no folder resolved:
@@ -243,6 +249,13 @@ fn hosted_thread(session_id: &SessionId) -> ThreadRef {
     ThreadRef::from_str(format!("session-host:{}", session_id.as_str()))
 }
 
+/// The job ledger beside the session store `sessions_root`.
+fn agent_jobs_beside(sessions_root: &Path) -> Arc<JobStore> {
+    Arc::new(JobStore::new(
+        sessions_root.parent().unwrap_or(sessions_root),
+    ))
+}
+
 impl GatewayCoreFactory {
     /// Factory over `model`, persisting transcripts under `sessions_root`.
     /// `home` is the harw home, `cwd` the workspace the sessions are bound
@@ -272,11 +285,13 @@ impl GatewayCoreFactory {
             tier: PermissionTier::Operator,
             actor: None,
             session_cwd: None,
+            agent_jobs: agent_jobs_beside(sessions_root),
         }
     }
 
     /// Replaces the thread mapper (shared-profile mode: `cli_session_thread`)
     /// and rebuilds the store over `sessions_root`, writing as the gateway.
+    /// The ledger of the child agents moves along.
     #[must_use]
     pub fn with_thread_mapper(mut self, mapper: SessionThreadMapper, sessions_root: &Path) -> Self {
         self.store = Arc::new(TranscriptStateStore::new(
@@ -284,6 +299,16 @@ impl GatewayCoreFactory {
             mapper,
         ));
         self.sessions_root = sessions_root.to_path_buf();
+        self.agent_jobs = agent_jobs_beside(sessions_root);
+        self
+    }
+
+    /// Keeps the sessions' child agents in `jobs` instead of the ledger beside
+    /// the session store. Call it after [`Self::with_thread_mapper`], which
+    /// chooses that ledger again.
+    #[must_use]
+    pub fn with_agent_job_store(mut self, jobs: Arc<JobStore>) -> Self {
+        self.agent_jobs = jobs;
         self
     }
 
@@ -405,7 +430,7 @@ impl GatewayCoreFactory {
         let cwd =
             harw_local_host::session_workdir(&self.sessions_root, session_id, resolved, &self.cwd)?;
         self.check_project_store(&cwd).map_err(runtime)?;
-        let spec = crate::runtime_entry::runtime_spec(
+        let mut spec = crate::runtime_entry::runtime_spec(
             EntryKind::SessionHost,
             &self.home,
             &cwd,
@@ -413,10 +438,16 @@ impl GatewayCoreFactory {
                 .map(|admission| admission.principal_with_ceiling(self.tier))
                 .unwrap_or_else(|| crate::runtime_entry::local_principal(IngressSurface::Tui)),
         );
+        harw_local_host::choose_agent(&mut spec, wiring.agent.as_deref())?;
         #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
-        let (spec, remote_dispatch) =
-            crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
-                .map_err(runtime)?;
+        let (spec, remote_dispatch) = {
+            let (mut spec, remote_dispatch) =
+                crate::gateway::attach_remote_child(spec, session_id, admission, self.tier)
+                    .map_err(runtime)?;
+            // The attachment may embed an agent of its own.
+            harw_local_host::choose_agent(&mut spec, wiring.agent.as_deref())?;
+            (spec, remote_dispatch)
+        };
         // A hosted embedded UIA may have a narrower tool surface than
         // ordinary SessionHost. Its manifest remains an upper bound.
         let registry_profile = spec
@@ -440,6 +471,7 @@ impl GatewayCoreFactory {
                 job_store: None,
                 approval_store: None,
             })
+            .agent_job_store(Arc::clone(&self.agent_jobs))
             .session_events(wiring.event_tx.clone())
             .root_session_id(session_id.clone())
             // Rights follow the connection's tier: the entry's `{R, W, X}`
@@ -455,6 +487,7 @@ impl GatewayCoreFactory {
             })
             .build()
             .map_err(|error| runtime(crate::runtime_jobs::withhold_parts(error)))?;
+        harw_local_host::enable_child_relay(&assembly);
         let root = assembly
             .new_root_session(session_id.clone(), wiring.event_tx, wiring.turn_tx, None)
             .map_err(|error| runtime(crate::runtime_jobs::withhold_parts(error)))?;
@@ -777,7 +810,89 @@ mod tests {
     fn wiring() -> SessionWiring {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
-        SessionWiring { event_tx, turn_tx }
+        SessionWiring {
+            event_tx,
+            turn_tx,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn child_agents_run_as_jobs_below_the_chosen_root() -> TestResult {
+        use harw_extension_api::AgentSpawner;
+        let temp = tempfile::tempdir()?;
+        write_fixture_uia(temp.path())?;
+        let factory = factory_in(temp.path(), 4242);
+        let id = SessionId::new();
+        let targets = |built: &CoreSession| -> TestResult<Vec<String>> {
+            Ok(built
+                .spawner
+                .as_ref()
+                .ok_or("hosted session has a spawner")?
+                .delegation_targets(&id, false)
+                .map_err(|_| "no delegation targets")?
+                .names())
+        };
+        let rights = |built: &CoreSession| -> TestResult<Vec<harw_authority::Permission>> {
+            let context = built.session.spawn_context().ok_or("no spawn context")?;
+            Ok(context.sandbox.permissions().iter().collect())
+        };
+
+        let default = factory.build(&id, None, wiring())?;
+        assert!(default.session.registry().agent_job_submitter().is_some());
+
+        let mut chosen = wiring();
+        chosen.agent = Some("coding-orchestrator".to_owned());
+        let chosen = factory.build(&id, None, chosen)?;
+        let names = targets(&chosen)?;
+        assert!(names.iter().any(|name| name == "explorer"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "memory-steward"));
+        // A definition is chosen, no right comes with it.
+        assert_eq!(rights(&chosen)?, rights(&default)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_embedded_agent_cannot_be_replaced() -> TestResult {
+        let irs = harw_registry_defaults::embedded_agents::builtin_agent_irs(
+            time::OffsetDateTime::UNIX_EPOCH,
+        )?;
+        let ir = irs.get("explorer").ok_or("explorer is built in")?;
+        let artifact = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+            id: ir.id.to_string(),
+            name: "explorer".to_owned(),
+            ir: serde_json::to_value(ir)?,
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()?;
+        let bundle = harw_agent_artifact::Bundle::from_artifact(&artifact)?;
+        let mut spec = crate::runtime_entry::runtime_spec(
+            EntryKind::SessionHost,
+            Path::new("/h"),
+            Path::new("/w"),
+            crate::runtime_entry::local_principal(IngressSurface::Tui),
+        );
+        spec.embedded = Some(Arc::new(harw_runtime::EmbeddedAgent::from_bundle(
+            bundle, &artifact,
+        )?));
+        harw_local_host::choose_agent(&mut spec, None)?;
+        let refused = harw_local_host::choose_agent(&mut spec, Some("planner"));
+        assert!(matches!(refused, Err(DriverBridgeError::Runtime(_))));
+        assert!(spec.active_agent.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_job_ledger_follows_the_session_store() {
+        let root_of = |factory: GatewayCoreFactory| factory.agent_jobs.root().to_path_buf();
+        let factory = || factory_in(Path::new("/own"), 1);
+        assert_eq!(root_of(factory()), JobStore::new(Path::new("/own")).root());
+        let shared = factory().with_thread_mapper(cli_session_thread, Path::new("/profile/s"));
+        assert_eq!(
+            root_of(shared),
+            JobStore::new(Path::new("/profile")).root()
+        );
     }
 
     #[test]

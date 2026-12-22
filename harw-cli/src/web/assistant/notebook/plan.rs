@@ -91,7 +91,9 @@ impl Notebook {
             | Op::ConfirmSuggestion { .. }
             | Op::PreviewFullCreate { .. }
             | Op::PreviewFull { .. }
-            | Op::ApplyFull { .. } => return Err(Failure::Review),
+            | Op::ApplyFull { .. }
+            | Op::Runs { .. }
+            | Op::SaveRun { .. } => return Err(Failure::Review),
             Op::List { query, archived } => (
                 Action::List {
                     query,

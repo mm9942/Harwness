@@ -6,6 +6,7 @@ pub(super) mod arguments;
 mod display;
 mod full;
 pub(super) mod review;
+mod runs;
 mod suggestion;
 
 use std::time::Instant;
@@ -74,8 +75,11 @@ fn unpack(command: NotebookCommand) -> Result<(Action, Option<String>), String> 
             expected,
             review,
         } => (Action::Delete { id, expected }, Some(review)),
-        // The complete notebook has its own route and never this one.
-        NotebookCommand::Full(_) => return Err(CHANGED.into()),
+        // The complete notebook and the runs have their own routes and never
+        // this one.
+        NotebookCommand::Full(_)
+        | NotebookCommand::Runs { .. }
+        | NotebookCommand::SaveRun { .. } => return Err(CHANGED.into()),
     };
     Ok(pair)
 }
@@ -123,6 +127,22 @@ impl Chat {
         match (first, command) {
             (Some(report), _) => Ok(report),
             (None, NotebookCommand::Full(command)) => self.full_note(command).await,
+            (
+                None,
+                NotebookCommand::Runs {
+                    schedule,
+                    after,
+                    review,
+                },
+            ) => self.runs_page(schedule, after, review).await,
+            (
+                None,
+                NotebookCommand::SaveRun {
+                    schedule,
+                    run,
+                    review,
+                },
+            ) => self.runs_save(schedule, run, review).await,
             (None, command) => self.notebook_call(command, approval).await,
         }
     }

@@ -12,12 +12,14 @@
 //! [`bridge::HarwCoreRuntime`] is the production implementation over
 //! `harw-core` (`run_turn_durable`, `resume_after_approval`), assembled per
 //! session by a [`bridge::CoreSessionFactory`] that the gateway composition
-//! supplies. File ownership (see `W00-ws-integration-map.md`): [`bridge`] is
-//! S03's.
+//! supplies. `children` carries the approvals and finished results of child
+//! agents to the host. File ownership (see `W00-ws-integration-map.md`):
+//! [`bridge`] is S03's.
 
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+mod children;
 mod retry;
 
 pub use bridge::{

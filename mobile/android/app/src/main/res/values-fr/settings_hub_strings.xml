@@ -23,7 +23,7 @@
     <string name="settings_hub_commands">Commandes du serveur</string>
     <string name="settings_hub_commands_detail">Commandes du profil cloud et aide sur les commandes TUI</string>
     <string name="settings_hub_knowledge">Connaissances et planification</string>
-    <string name="settings_hub_knowledge_detail">État du cloud uniquement ; les vues locales ne sont pas encore disponibles</string>
+    <string name="settings_hub_knowledge_detail">Mémoire sur ce téléphone et état du cloud</string>
     <string name="settings_hub_termux_detail">Exécuter des commandes dans Termux sur cet appareil</string>
     <string name="settings_hub_app_section">Application, mises à jour et diagnostic</string>
     <string name="settings_hub_notifications">Notifications</string>

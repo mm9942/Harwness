@@ -5,23 +5,32 @@
 //! Full notes use the second notes version. Each edit is first previewed by
 //! the host, and only the exact previewed change can be applied. An older
 //! server answers the first list with the first version instead.
+//!
+//! Runs of a schedule belong to the automation release with its own sharing
+//! revision. A page of schedules only names the schedule whose runs are read.
 use std::sync::Arc;
 
-use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
+use super::{
+    MobileEvidenceState, MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit,
+};
 
 #[cfg(feature = "onion")]
 use {
     super::PersonalUiaReader,
     harw_protocol::uia::{
-        AssistantAutomationKind, AssistantAutomationStatus, AssistantChecklistItem,
+        AssistantAutomationAction as RunsAction, AssistantAutomationKind, AssistantAutomationReply,
+        AssistantAutomationRequest, AssistantAutomationResult as RunsOutcome,
+        AssistantAutomationStatus, AssistantChecklistItem, AssistantEvidenceState,
         AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteRow,
         AssistantNotebook2Action as NotebookAction, AssistantNotebook2Change,
         AssistantNotebook2Edit as Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
         AssistantNotebook2Result as NotebookOutcome, AssistantNotebook2Row,
-        AssistantPermissionsRequest, AssistantScheduleChoice, AssistantScheduleKind,
+        AssistantPermissionsRequest, AssistantResearchReport, AssistantRunChange, AssistantRunGap,
+        AssistantRunOutcome, AssistantRunRow, AssistantScheduleChoice, AssistantScheduleKind,
         AssistantScheduleRow, AssistantScheduleStatus, AssistantWorkbenchAction as Action,
         AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult as Outcome,
     },
+    harw_types::WorkId,
     std::{
         num::NonZeroU64,
         sync::{Mutex, Weak},
@@ -77,6 +86,15 @@ pub enum MobilePersonalUiaWorkbenchCommand {
         choice: MobilePersonalUiaNoteScheduleChoice,
     },
     ApplyChange,
+    /// Completed runs of one schedule. `Open` on a page of schedules reads the
+    /// same.
+    Runs {
+        schedule: String,
+    },
+    /// Keep the shown result of one run as a note.
+    SaveRun {
+        index: u32,
+    },
 }
 
 #[derive(uniffi::Enum)]
@@ -132,6 +150,93 @@ pub enum MobilePersonalUiaWorkbenchResult {
         change: MobilePersonalUiaNoteChange,
         schedules: Vec<MobilePersonalUiaNoteSchedule>,
     },
+    Runs {
+        schedule: String,
+        rows: Vec<MobilePersonalUiaRun>,
+        more: bool,
+    },
+    RunSaved {
+        schedule: String,
+        note: String,
+        revision: u64,
+        replay: bool,
+    },
+    /// Nothing was saved.
+    RunRefused {
+        schedule: String,
+    },
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaRun {
+    pub work: String,
+    pub due_at: String,
+    pub completed_at: String,
+    pub outcome: MobilePersonalUiaRunOutcome,
+    /// None if there is no evaluated report for this run.
+    pub report: Option<MobilePersonalUiaRunReport>,
+    pub saved_note: Option<String>,
+    /// The result still counts, has no note yet and may become one.
+    pub can_save: bool,
+}
+
+/// What was not checked is never an unchanged page.
+#[derive(uniffi::Enum)]
+pub enum MobilePersonalUiaRunOutcome {
+    Delivered,
+    Measured {
+        url: String,
+        observed_at: String,
+        change: MobilePersonalUiaRunChange,
+        /// None if there was no earlier run.
+        compared_with: Option<String>,
+        digest: String,
+        evidence: MobileEvidenceState,
+        /// Unverified text of the page.
+        excerpt: Option<String>,
+    },
+    Checked {
+        observed_at: String,
+        change: MobilePersonalUiaRunChange,
+    },
+    Unavailable {
+        gap: MobilePersonalUiaRunGap,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaRunChange {
+    /// First reading, nothing to compare.
+    Baseline,
+    NoMatch,
+    Unchanged,
+    Appeared,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaRunGap {
+    Refused,
+    Redirect,
+    Gone,
+    Unreachable,
+    Timeout,
+    Unsupported,
+    TooLarge,
+    Stale,
+    Untrusted,
+    Interrupted,
+    BudgetExhausted,
+    PendingDomain,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaRunReport {
+    pub partial: bool,
+    pub findings: Vec<String>,
+    pub gaps: Vec<MobilePersonalUiaRunGap>,
+    pub next_step: Option<String>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -319,7 +424,15 @@ enum Page {
         protected: bool,
     },
     Scheduled {
+        schedules: Vec<String>,
         next: Option<u16>,
+    },
+    /// The sharing revision of this page belongs to the automation release.
+    Runs {
+        schedule: String,
+        /// None for a row that cannot become a note.
+        runs: Vec<Option<WorkId>>,
+        next: Option<WorkId>,
     },
     FullNotes {
         query: String,
@@ -542,6 +655,7 @@ impl Binding {
                 | Command::DeleteNote
                 | Command::ChooseSchedules { .. }
                 | Command::ApplyChange
+                | Command::SaveRun { .. }
                 | Command::Create { .. }
                 | Command::Save { .. }
                 | Command::Delete,
@@ -573,9 +687,12 @@ impl Binding {
                 archived: *archived,
                 offset: *offset,
             }),
-            (Page::Scheduled { next: Some(offset) }, Command::Next) => {
-                Ok(Action::Scheduled { offset: *offset })
-            }
+            (
+                Page::Scheduled {
+                    next: Some(offset), ..
+                },
+                Command::Next,
+            ) => Ok(Action::Scheduled { offset: *offset }),
             (Page::Notes { ids, .. }, Command::Open { index }) => {
                 let index = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
                 Ok(Action::Get {
@@ -612,10 +729,178 @@ impl Binding {
                 id: id.clone(),
                 expected: *revision,
             }),
-            (_, Command::Create { .. } | Command::Save { .. } | Command::Delete) => {
-                Err(Status::Denied)
-            }
+            (
+                _,
+                Command::Create { .. }
+                | Command::Save { .. }
+                | Command::Delete
+                | Command::SaveRun { .. },
+            ) => Err(Status::Denied),
             _ => Err(Status::RefreshRequired),
+        }
+    }
+
+    /// The next request about runs, or None for a step of the notebook itself.
+    /// It names a sharing revision only if this page already has the one of
+    /// the automation release.
+    fn runs_action(
+        &self,
+        command: &MobilePersonalUiaWorkbenchCommand,
+        now: Instant,
+    ) -> Result<Option<(Option<NonZeroU64>, RunsAction)>, Status> {
+        use MobilePersonalUiaWorkbenchCommand as Command;
+        if now >= self.valid_until {
+            return Err(Status::RefreshRequired);
+        }
+        match (&self.page, command) {
+            (Page::Scheduled { schedules, .. }, Command::Open { index }) => {
+                let index = usize::try_from(*index).map_err(|_| Status::RefreshRequired)?;
+                let schedule = schedules.get(index).ok_or(Status::RefreshRequired)?.clone();
+                Ok(Some((
+                    None,
+                    RunsAction::Runs {
+                        schedule,
+                        after: None,
+                    },
+                )))
+            }
+            (
+                Page::Runs {
+                    schedule,
+                    next: Some(after),
+                    ..
+                },
+                Command::Next,
+            ) => Ok(Some((
+                Some(self.sharing),
+                RunsAction::Runs {
+                    schedule: schedule.clone(),
+                    after: Some(after.clone()),
+                },
+            ))),
+            (Page::Runs { schedule, runs, .. }, Command::SaveRun { index }) if self.writable => {
+                let index = usize::try_from(*index).map_err(|_| Status::RefreshRequired)?;
+                let run = runs.get(index).ok_or(Status::RefreshRequired)?;
+                Ok(Some((
+                    Some(self.sharing),
+                    RunsAction::SaveResult {
+                        schedule: schedule.clone(),
+                        run: run.clone().ok_or(Status::Denied)?,
+                    },
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantRunChange> for MobilePersonalUiaRunChange {
+    fn from(change: AssistantRunChange) -> Self {
+        use AssistantRunChange as Change;
+        match change {
+            Change::Baseline => Self::Baseline,
+            Change::NoMatch => Self::NoMatch,
+            Change::Unchanged => Self::Unchanged,
+            Change::Appeared => Self::Appeared,
+            Change::Removed => Self::Removed,
+            Change::Changed => Self::Changed,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantRunGap> for MobilePersonalUiaRunGap {
+    fn from(gap: AssistantRunGap) -> Self {
+        use AssistantRunGap as Gap;
+        match gap {
+            Gap::Refused => Self::Refused,
+            Gap::Redirect => Self::Redirect,
+            Gap::Gone => Self::Gone,
+            Gap::Unreachable => Self::Unreachable,
+            Gap::Timeout => Self::Timeout,
+            Gap::Unsupported => Self::Unsupported,
+            Gap::TooLarge => Self::TooLarge,
+            Gap::Stale => Self::Stale,
+            Gap::Untrusted => Self::Untrusted,
+            Gap::Interrupted => Self::Interrupted,
+            Gap::BudgetExhausted => Self::BudgetExhausted,
+            Gap::PendingDomain => Self::PendingDomain,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantRunOutcome> for MobilePersonalUiaRunOutcome {
+    fn from(outcome: AssistantRunOutcome) -> Self {
+        use AssistantRunOutcome as Outcome;
+        match outcome {
+            Outcome::Delivered {} => Self::Delivered,
+            Outcome::Measured {
+                url,
+                observed_at,
+                change,
+                compared_with,
+                digest,
+                evidence,
+                excerpt,
+            } => Self::Measured {
+                url,
+                observed_at: observed_at.to_string(),
+                change: change.into(),
+                compared_with: compared_with.map(|run| run.as_str().to_owned()),
+                digest: digest.to_string(),
+                evidence: evidence.into(),
+                excerpt,
+            },
+            Outcome::Checked {
+                observed_at,
+                change,
+            } => Self::Checked {
+                observed_at: observed_at.to_string(),
+                change: change.into(),
+            },
+            Outcome::Unavailable { gap } => Self::Unavailable { gap: gap.into() },
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantResearchReport> for MobilePersonalUiaRunReport {
+    fn from(report: AssistantResearchReport) -> Self {
+        Self {
+            partial: report.partial,
+            findings: report.findings.into_iter().map(|row| row.text).collect(),
+            gaps: report.gaps.into_iter().map(Into::into).collect(),
+            next_step: report.next_step,
+        }
+    }
+}
+
+/// The run that this row can still keep as a note.
+#[cfg(feature = "onion")]
+fn saveable(row: &AssistantRunRow, writable: bool) -> Option<WorkId> {
+    let available = matches!(
+        row.outcome,
+        AssistantRunOutcome::Measured {
+            evidence: AssistantEvidenceState::Available,
+            ..
+        }
+    );
+    (writable && available && row.saved_note.is_none()).then(|| row.work.clone())
+}
+
+#[cfg(feature = "onion")]
+impl From<(AssistantRunRow, bool)> for MobilePersonalUiaRun {
+    fn from((row, can_save): (AssistantRunRow, bool)) -> Self {
+        Self {
+            work: row.work.as_str().to_owned(),
+            due_at: row.due_at.to_string(),
+            completed_at: row.completed_at.to_string(),
+            outcome: row.outcome.into(),
+            report: row.report.map(Into::into),
+            saved_note: row.saved_note,
+            can_save,
         }
     }
 }
@@ -819,6 +1104,11 @@ impl MobilePersonalUiaVisit {
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .ok_or(Status::RefreshRequired)?;
+            if let Some((sharing, action)) = saved.runs_action(&command, started)? {
+                return self
+                    .runs(started, saved.grant, sharing, action, Some(saved.valid_until))
+                    .await;
+            }
             if saved.page.full() {
                 let step = saved.notebook_action(command, started)?;
                 let sharing = Some(saved.sharing);
@@ -835,6 +1125,14 @@ impl MobilePersonalUiaVisit {
         } else {
             // Only a new read is allowed to widen from the prior sharing
             // revision. It obtains a fresh device grant before discovery.
+            if let Command::Runs { schedule } = &command {
+                let action = RunsAction::Runs {
+                    schedule: schedule.clone(),
+                    after: None,
+                };
+                let grant = self.workbench_grant().await?;
+                return self.runs(started, grant, None, action, None).await;
+            }
             let full = match &command {
                 Command::FullNotes { query, archived } => Some(NotebookAction::List {
                     query: query.clone(),
@@ -854,28 +1152,19 @@ impl MobilePersonalUiaVisit {
                 Command::Scheduled => Action::Scheduled { offset: 0 },
                 _ => return Err(Status::RefreshRequired),
             };
-            let permissions = self
-                .exchange_permissions(
-                    AssistantPermissionsRequest {
-                        instance: self.reader.expected.clone(),
-                        definition: self.definition.clone(),
-                        config_revision: self.config_revision,
-                    },
-                    false,
-                )
-                .await?;
+            let grant = self.workbench_grant().await?;
             if let Some(list) = full {
                 // Only this first read may continue with the first version,
                 // which checks its own right again.
                 match self
-                    .notebook(started, permissions.grant_revision, None, (list, None), None)
+                    .notebook(started, grant, None, (list, None), None)
                     .await
                 {
                     Err(status) if older_server(status) => {}
                     reply => return reply,
                 }
             }
-            (permissions.grant_revision, None, initial, None)
+            (grant, None, initial, None)
         };
         let request = AssistantWorkbenchRequest {
             instance: self.reader.expected.clone(),
@@ -895,6 +1184,128 @@ impl MobilePersonalUiaVisit {
         };
         let reply = self.exchange_workbench(request, (writing, until)).await?;
         self.project_workbench(started, list, reply)
+    }
+
+    async fn workbench_grant(&self) -> Result<NonZeroU64, Status> {
+        let request = AssistantPermissionsRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+        };
+        Ok(self
+            .exchange_permissions(request, false)
+            .await?
+            .grant_revision)
+    }
+
+    /// Without a sharing revision a page of schedules first names the one of
+    /// the automation release.
+    async fn runs(
+        &self,
+        started: Instant,
+        grant: NonZeroU64,
+        sharing: Option<NonZeroU64>,
+        action: RunsAction,
+        until: Option<Instant>,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        let sharing = match sharing {
+            Some(sharing) => sharing,
+            None => {
+                self.runs_step(grant, None, RunsAction::Page { offset: 0 }, until)
+                    .await?
+                    .sharing_revision
+            }
+        };
+        let reply = self
+            .runs_step(grant, Some(sharing), action, until)
+            .await?;
+        self.project_runs(started, reply)
+    }
+
+    async fn runs_step(
+        &self,
+        grant_revision: NonZeroU64,
+        sharing_revision: Option<NonZeroU64>,
+        action: RunsAction,
+        until: Option<Instant>,
+    ) -> Result<AssistantAutomationReply, Status> {
+        let request = AssistantAutomationRequest {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision,
+            sharing_revision,
+            action,
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        let writing = request.action.writes();
+        self.exchange_automation(request, (writing, until)).await
+    }
+
+    fn project_runs(
+        &self,
+        started: Instant,
+        reply: AssistantAutomationReply,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        use MobilePersonalUiaWorkbenchResult as View;
+        let proof = Proof {
+            grant: reply.grant_revision,
+            sharing: reply.sharing_revision,
+            writable: reply.access.save_results,
+            expires_at: reply.expires_at,
+            valid_for_millis: super::valid_interval(reply.checked_at, reply.expires_at).min(90_000),
+        };
+        let (result, page) = match reply.result {
+            RunsOutcome::Runs {
+                schedule,
+                rows,
+                next,
+            } => {
+                let runs = rows
+                    .iter()
+                    .map(|row| saveable(row, proof.writable))
+                    .collect::<Vec<_>>();
+                let rows = rows
+                    .into_iter()
+                    .zip(&runs)
+                    .map(|(row, run)| MobilePersonalUiaRun::from((row, run.is_some())))
+                    .collect();
+                (
+                    View::Runs {
+                        schedule: schedule.clone(),
+                        rows,
+                        more: next.is_some(),
+                    },
+                    Some(Page::Runs {
+                        schedule,
+                        runs,
+                        next,
+                    }),
+                )
+            }
+            RunsOutcome::Saved {
+                schedule,
+                note,
+                revision,
+                replay,
+                ..
+            } => (
+                View::RunSaved {
+                    schedule,
+                    note,
+                    revision,
+                    replay,
+                },
+                None,
+            ),
+            RunsOutcome::Conflict { id, .. } | RunsOutcome::Protected { id } => {
+                (View::RunRefused { schedule: id }, None)
+            }
+            RunsOutcome::Schedules { .. }
+            | RunsOutcome::Review { .. }
+            | RunsOutcome::Applied { .. } => return Err(Status::Unavailable),
+        };
+        self.publish(started, proof, result, page)
     }
 
     fn project_workbench(
@@ -928,13 +1339,19 @@ impl MobilePersonalUiaVisit {
                     }),
                 )
             }
-            Outcome::Scheduled { rows, next_offset } => (
-                View::Scheduled {
-                    rows: rows.into_iter().map(Into::into).collect(),
-                    more: next_offset.is_some(),
-                },
-                Some(Page::Scheduled { next: next_offset }),
-            ),
+            Outcome::Scheduled { rows, next_offset } => {
+                let schedules = rows.iter().map(|row| row.id.clone()).collect();
+                (
+                    View::Scheduled {
+                        rows: rows.into_iter().map(Into::into).collect(),
+                        more: next_offset.is_some(),
+                    },
+                    Some(Page::Scheduled {
+                        schedules,
+                        next: next_offset,
+                    }),
+                )
+            }
             Outcome::Note { note, text } => {
                 let note = MobilePersonalUiaNote::from(note);
                 let page = Page::Note {
@@ -1161,7 +1578,7 @@ impl MobilePersonalUiaVisit {
         use MobilePersonalUiaWorkbenchResult as View;
         let valid_until = started + Duration::from_millis(proof.valid_for_millis);
         if Instant::now() >= valid_until {
-            return Err(if matches!(result, View::Saved { .. }) {
+            return Err(if matches!(result, View::Saved { .. } | View::RunSaved { .. }) {
                 Status::Unconfirmed
             } else {
                 Status::RefreshRequired
@@ -1307,7 +1724,13 @@ mod tests {
                 )
                 .is_err()
         );
-        let schedule = review(Page::Scheduled { next: None }, true);
+        let schedule = review(
+            Page::Scheduled {
+                schedules: Vec::new(),
+                next: None,
+            },
+            true,
+        );
         assert!(schedule.action(Command::Next, now).is_err());
         assert!(schedule.action(Command::Open { index: 0 }, now).is_err());
         assert!(schedule.action(Command::Delete, now).is_err());
@@ -1363,6 +1786,133 @@ mod tests {
             review: "cd".repeat(32),
             review_until: jiff::Timestamp::UNIX_EPOCH,
         }
+    }
+
+    fn runs_page() -> Page {
+        Page::Runs {
+            schedule: "watch".into(),
+            runs: vec![Some(WorkId::from_str("work:2")), None],
+            next: Some(WorkId::from_str("work:1")),
+        }
+    }
+
+    #[test]
+    fn a_page_of_schedules_opens_only_the_runs_of_a_listed_one() {
+        let now = Instant::now();
+        let page = review(
+            Page::Scheduled {
+                schedules: vec!["trip".into(), "watch".into()],
+                next: None,
+            },
+            true,
+        );
+        // The sharing revision of the notebook is not one of the runs.
+        assert!(matches!(
+            page.runs_action(&Command::Open { index: 1 }, now),
+            Ok(Some((None, RunsAction::Runs { schedule, after: None }))) if schedule == "watch"
+        ));
+        assert!(matches!(
+            page.runs_action(&Command::Open { index: 2 }, now),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            page.runs_action(&Command::Open { index: 1 }, page.valid_until),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            page.runs_action(&Command::SaveRun { index: 0 }, now),
+            Ok(None)
+        ));
+        assert!(matches!(
+            page.action(Command::SaveRun { index: 0 }, now),
+            Err(Status::Denied)
+        ));
+    }
+
+    #[test]
+    fn only_a_listed_result_can_be_saved_and_only_while_writable() {
+        let now = Instant::now();
+        let page = review(runs_page(), true);
+        assert!(matches!(
+            page.runs_action(&Command::Next, now),
+            Ok(Some((Some(_), RunsAction::Runs { schedule, after: Some(after) })))
+                if schedule == "watch" && after.as_str() == "work:1"
+        ));
+        assert!(matches!(
+            page.runs_action(&Command::SaveRun { index: 0 }, now),
+            Ok(Some((Some(_), RunsAction::SaveResult { schedule, run })))
+                if schedule == "watch" && run.as_str() == "work:2"
+        ));
+        assert!(matches!(
+            page.runs_action(&Command::SaveRun { index: 1 }, now),
+            Err(Status::Denied)
+        ));
+        for (index, at) in [(2, now), (0, page.valid_until)] {
+            assert!(matches!(
+                page.runs_action(&Command::SaveRun { index }, at),
+                Err(Status::RefreshRequired)
+            ));
+        }
+        let read = review(runs_page(), false);
+        assert!(matches!(
+            read.runs_action(&Command::SaveRun { index: 0 }, now),
+            Ok(None)
+        ));
+        assert!(matches!(
+            read.action(Command::SaveRun { index: 0 }, now),
+            Err(Status::Denied)
+        ));
+        for command in [
+            Command::Save { text: "new".into() },
+            Command::Delete,
+            Command::Open { index: 0 },
+        ] {
+            assert!(matches!(page.runs_action(&command, now), Ok(None)));
+            assert!(page.action(command, now).is_err());
+        }
+    }
+
+    #[test]
+    fn a_gap_is_shown_as_a_gap_and_cannot_be_saved() -> Result<(), Box<dyn std::error::Error>> {
+        let mut row = AssistantRunRow {
+            work: WorkId::try_from_str("work:1")?,
+            due_at: jiff::Timestamp::UNIX_EPOCH,
+            completed_at: jiff::Timestamp::UNIX_EPOCH,
+            outcome: AssistantRunOutcome::Unavailable {
+                gap: AssistantRunGap::Timeout,
+            },
+            report: None,
+            saved_note: None,
+        };
+        assert!(saveable(&row, true).is_none());
+        let shown = MobilePersonalUiaRun::from((row.clone(), false));
+        assert!(matches!(
+            shown.outcome,
+            MobilePersonalUiaRunOutcome::Unavailable {
+                gap: MobilePersonalUiaRunGap::Timeout
+            }
+        ));
+        assert!(shown.report.is_none() && !shown.can_save);
+        for (evidence, expected) in [
+            (AssistantEvidenceState::Available, true),
+            (AssistantEvidenceState::Withdrawn, false),
+            (AssistantEvidenceState::Expired, false),
+        ] {
+            row.outcome = AssistantRunOutcome::Measured {
+                url: "https://example.org/news".into(),
+                observed_at: jiff::Timestamp::UNIX_EPOCH,
+                change: AssistantRunChange::Baseline,
+                compared_with: None,
+                digest: harw_types::ContentDigest::of(b"page"),
+                evidence,
+                excerpt: None,
+            };
+            assert_eq!(saveable(&row, true).is_some(), expected);
+            assert!(saveable(&row, false).is_none());
+        }
+        row.saved_note = Some("run-1".into());
+        assert!(saveable(&row, true).is_none());
+        Ok(())
     }
 
     fn full_edits() -> Vec<Command> {
@@ -1489,7 +2039,11 @@ mod tests {
                 revision: 1,
                 protected: false,
             },
-            Page::Scheduled { next: None },
+            Page::Scheduled {
+                schedules: vec!["a".into()],
+                next: None,
+            },
+            runs_page(),
         ] {
             assert!(!page.full());
             let first = review(page, true);

@@ -80,6 +80,12 @@ private class DeviceMemoryEdit(row: MobileDeviceMemoryRow?) {
         problem = null
         mutation = UUID.randomUUID().toString()
     }
+
+    /** The stored memory is gone. The typed text stays and can be saved as a new one. */
+    fun detach() {
+        rebase(null)
+        problem = R.string.device_memory_edit_gone
+    }
 }
 
 /** Memories stored on this phone and the API models that may receive them. */
@@ -242,8 +248,13 @@ private fun DeviceMemoryEditDialog(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                edit.conflict = error is MobileDeviceMemoryException.Conflict
-                edit.problem = deviceMemoryProblem(error)
+                if (base != null && error is MobileDeviceMemoryException.NotFound) {
+                    edit.detach()
+                    onReloaded()
+                } else {
+                    edit.conflict = error is MobileDeviceMemoryException.Conflict
+                    edit.problem = deviceMemoryProblem(error)
+                }
             } finally {
                 edit.busy = false
             }
@@ -260,6 +271,9 @@ private fun DeviceMemoryEditDialog(
                 onReloaded()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: MobileDeviceMemoryException.NotFound) {
+                edit.detach()
+                onReloaded()
             } catch (error: Exception) {
                 edit.problem = deviceMemoryProblem(error)
             } finally {

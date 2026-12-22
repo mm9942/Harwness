@@ -82,7 +82,7 @@ struct Visit {
 }
 
 impl Chat {
-    fn full_context(&self) -> Result<String, String> {
+    pub(super) fn full_context(&self) -> Result<String, String> {
         self.require(Capability::ReadConversation)?;
         if !self.enrolled_owner_candidate() {
             return Err(UNAVAILABLE.into());

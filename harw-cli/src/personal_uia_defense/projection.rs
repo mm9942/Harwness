@@ -686,10 +686,10 @@ fn chat_text(parts: &[ChatPart<'_>], page: &ChatPage, references: &[String]) -> 
         };
         let total = page.retained.map_or_else(
             || "unknown".to_owned(),
-            |total| format!("{total} with those not shown to you"),
+            |total| format!("{total}, including those not shown to you"),
         );
         format!(
-            "{left_out} further entries were left out for size.{learned}{selected} The source \
+            "{left_out} further entries were left out to keep the limit.{learned}{selected} The source \
              page is {state}. Total of retained reports: {total}. Older history is not part of \
              this view.{notes}"
         )
@@ -1095,6 +1095,7 @@ fn guidance(
 
 #[cfg(test)]
 mod tests {
+    use super::assessment::tests::evidence;
     use super::state::fixture;
     use super::*;
 
@@ -1140,6 +1141,429 @@ mod tests {
         granted(&timed, &principal, now() + 600)?;
         assert!(admitted(&timed, at(5)?, &record)?);
         assert!(!admitted(&timed, at(9)?, &record)?);
+        Ok(())
+    }
+
+    const EPOCH: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+    const FOREIGN: &str = "5a7c1de0-3b52-4f0e-9a11-7d2e6c9b8f04";
+
+    fn processor() -> AssistantDefenseProcessor {
+        AssistantDefenseProcessor {
+            route: "provider".into(),
+            model: "model".into(),
+            destination: "https://models.example/v1".into(),
+            revision: NonZeroU64::MIN,
+        }
+    }
+
+    fn exact(chosen: &AssistantDefenseProcessor) -> bool {
+        *chosen == processor()
+    }
+
+    /// A stored assignment of two rules with these duties.
+    fn chatting(
+        directory: &File,
+        principal: &Principal,
+        duties: &[Duty],
+        processor: Option<AssistantDefenseProcessor>,
+    ) -> TestResult<State> {
+        let mut terms = fixture::terms(&["exec", "egress-flow"], &[])?;
+        terms.processor = processor;
+        let end = now() + 600;
+        let state = fixture::put(directory, principal, Some(terms), end)?;
+        let next = state.granted(principal, duties, end, now())?;
+        writer(directory, principal, state)?.store(&next)?;
+        Ok(next)
+    }
+
+    fn writer<'a>(
+        directory: &'a File,
+        principal: &Principal,
+        state: State,
+    ) -> TestResult<Locked<'a>> {
+        let rule = principal.rule.clone();
+        Ok(Locked::at(
+            directory,
+            principal.clone(),
+            state,
+            principal.slot()?,
+            rule,
+        ))
+    }
+
+    fn reader<'a>(record: &'a PersonalUiaRecord, member: &'a VerifiedUserMembership) -> Reader<'a> {
+        Reader {
+            record,
+            member,
+            epoch: NonZeroU64::MIN,
+            name: "",
+            until: now() + 900,
+        }
+    }
+
+    #[test]
+    fn only_the_exact_released_route_opens_findings_for_the_chat() -> TestResult {
+        let record = fixture::record()?;
+        let member = fixture::member()?;
+        let principal = Principal::bind(&record, &member, NonZeroU64::MIN, "exec")?;
+        let scope = |duty: Duty,
+                     chosen: Option<AssistantDefenseProcessor>,
+                     instance: &AssistantInstanceRef,
+                     member: &VerifiedUserMembership|
+         -> TestResult<Option<ChatScope>> {
+            let temp = tempfile::tempdir()?;
+            let directory = File::open(temp.path())?;
+            chatting(&directory, &principal, &[duty], chosen)?;
+            let reader = reader(&record, member);
+            Ok(AssignedSource::chat_scope(
+                &directory, &reader, instance, &exact,
+            )?)
+        };
+        let own = &principal.assistant;
+        let released = scope(Duty::ChatEvidence, Some(processor()), own, &member)?;
+        let released = released.ok_or("released")?;
+        assert!(released.released() && !released.unreleased());
+        assert!(released.until <= now() + 600);
+
+        // Another duty, assistant or device does not even learn of it.
+        let chosen = || Some(processor());
+        assert!(scope(Duty::Orient, chosen(), own, &member)?.is_none());
+        let other = fixture::principal("assistant-b", "exec")?.assistant;
+        assert!(scope(Duty::ChatEvidence, chosen(), &other, &member)?.is_none());
+        let mut device = member.clone();
+        device.issued_revision += 1;
+        assert!(scope(Duty::ChatEvidence, chosen(), own, &device)?.is_none());
+
+        let mut model = processor();
+        model.model = "another".into();
+        let mut endpoint = processor();
+        endpoint.destination = "https://elsewhere.example/v1".into();
+        for chosen in [None, Some(model), Some(endpoint)] {
+            let scope = scope(Duty::ChatEvidence, chosen, own, &member)?.ok_or("scope")?;
+            assert!(!scope.released() && scope.unreleased());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_change_ends_the_chat_but_only_a_check_excludes_the_writer() -> TestResult {
+        let record = fixture::record()?;
+        let member = fixture::member()?;
+        let principal = Principal::bind(&record, &member, NonZeroU64::MIN, "exec")?;
+        let reader = reader(&record, &member);
+        let duties = [Duty::ChatEvidence];
+        for renewed in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let directory = File::open(temp.path())?;
+            let state = chatting(&directory, &principal, &duties, Some(processor()))?;
+            let scope =
+                AssignedSource::chat_scope(&directory, &reader, &principal.assistant, &exact)?
+                    .ok_or("scope")?;
+            assert!(scope.hold(&directory, &reader, &|_| false).is_err());
+
+            let next = if renewed {
+                state.granted(&principal, &duties, now() + 300, now())?
+            } else {
+                state.revoked(&principal)?
+            };
+            let owner = writer(&directory, &principal, state)?;
+            let held = scope.hold(&directory, &reader, &exact)?;
+            assert!(owner.store(&next).is_err());
+            drop(held);
+            owner.store(&next)?;
+            assert!(scope.hold(&directory, &reader, &exact).is_err());
+        }
+        Ok(())
+    }
+
+    /// An assignment in memory for the rules `exec` and `egress-flow`.
+    fn assignment(duties: &[Duty]) -> TestResult<Assignment> {
+        let principal = fixture::principal("assistant-a", "exec")?;
+        let terms = fixture::terms(&["exec", "egress-flow"], &[])?;
+        let end = now() + 600;
+        let state = fixture::assigned(&principal, Some(terms), end)?
+            .granted(&principal, duties, end, now())?;
+        Ok(state.current(&principal)?.clone())
+    }
+
+    fn finding(evidence: Evidence, origin: Option<&dod::FindingOrigin>) -> ChatFinding<'_> {
+        ChatFinding {
+            evidence,
+            rule: "exec",
+            origin,
+        }
+    }
+
+    fn part<'a>(
+        assignment: &'a Assignment,
+        records: Option<Vec<IncidentRecord>>,
+        findings: Vec<ChatFinding<'a>>,
+    ) -> TestResult<ChatPart<'a>> {
+        Ok(ChatPart {
+            assignment,
+            grant: assignment.grant.as_ref().ok_or("grant")?,
+            records,
+            learned: None,
+            findings,
+        })
+    }
+
+    fn page() -> ChatPage {
+        ChatPage {
+            as_of: 60,
+            at: 70,
+            complete: true,
+            retained: None,
+            all_questions: true,
+            partial: false,
+        }
+    }
+
+    fn text(part: ChatPart<'_>, references: &[String]) -> TestResult<String> {
+        let text = chat_text(&[part], &page(), references).ok_or("text")?;
+        assert!(text.len() <= TurnControl::MAX_PERSONAL_DATA_BYTES);
+        assert!(text.starts_with(HEADER));
+        Ok(text)
+    }
+
+    /// One incident with the finding of `evidence()` and one of a rule outside
+    /// of the assignment, each with its own proposal.
+    fn grouped() -> TestResult<IncidentRecord> {
+        use harw_protocol::dod::incident::{CandidateDraft, EvidenceSource};
+        let own = evidence();
+        let mut record: IncidentRecord = serde_json::from_value(json!({
+            "version": 1, "id": ContentDigest::of(b"incident"),
+            "owner": ContentDigest::of(b"owner"), "node": "node", "epoch": EPOCH,
+            "grouping": {"state": "unknown"}, "revision": 1,
+            "facts": {"finding": 1, "record": 1, "target": 1},
+            "opened_unix": 40, "updated_unix": 50,
+            "occurrences": [
+                {"finding_id": own.finding, "position": own.position,
+                 "record_digest": own.record, "rule": "exec", "severity": "high",
+                 "observed_unix": 50},
+                {"finding_id": FOREIGN, "position": {"instance": EPOCH, "sequence": 3},
+                 "record_digest": ContentDigest::of(b"foreign record"),
+                 "rule": "listener-new", "severity": "critical", "observed_unix": 41},
+            ],
+            "hypotheses": [
+                {"kind": "harmful_activity", "supporting": [own.record], "contradicting": []},
+            ],
+        }))?;
+        let drafts = [
+            (CandidateOperation::Classification, "own evidence"),
+            (
+                CandidateOperation::Diagnostic {
+                    check: DiagnosticCheck::VerifyEvidence,
+                },
+                "foreign evidence",
+            ),
+        ];
+        for (index, (operation, name)) in drafts.into_iter().enumerate() {
+            let occurrence = record.occurrences[index].clone();
+            let draft = CandidateDraft {
+                assistant: "assistant-a".into(),
+                record_digest: occurrence.record_digest,
+                position: occurrence.position,
+                operation,
+                evidence: vec![EvidenceRef {
+                    source: EvidenceSource::FindingRecord,
+                    digest: ContentDigest::of(name.as_bytes()),
+                    observed_unix: None,
+                    incomplete: true,
+                }],
+                counterevidence: Vec::new(),
+                uncertainty: Vec::new(),
+                created_unix: 60,
+                deadline_unix: 600,
+            };
+            let candidate =
+                harw_protocol::dod::incident::SecurityActionCandidate::propose(&record, draft)
+                    .ok_or("candidate")?;
+            record.candidates.push(CandidateEntry {
+                candidate,
+                appended_revision: 1,
+                handed_over_unix: None,
+            });
+        }
+        Ok(record)
+    }
+
+    fn short(name: &str) -> String {
+        ContentDigest::of(name.as_bytes()).to_string()[..12].to_owned()
+    }
+
+    #[test]
+    fn a_grouped_incident_shows_nothing_of_a_foreign_rule() -> TestResult {
+        let duties = [Duty::ChatEvidence, Duty::Orient, Duty::Recommend];
+        let a = assignment(&duties)?;
+        let shown = text(
+            part(&a, Some(vec![grouped()?]), vec![finding(evidence(), None)])?,
+            &[],
+        )?;
+        for expected in [
+            PARTS_LEFT_OUT,
+            "\"covered_occurrences\":1",
+            "\"operation\":\"classification\"",
+            "\"proposed_by_you\":true",
+            "1970-01-01T00:00:50Z",
+            &short("own evidence"),
+        ] {
+            assert!(shown.contains(expected), "{expected}");
+        }
+        for hidden in [
+            FOREIGN,
+            "listener-new",
+            "critical",
+            "verify_evidence",
+            // Collected over the whole incident, also over the foreign part.
+            "harmful_activity",
+            "00:00:41Z",
+            &short("foreign evidence"),
+            &short("foreign record"),
+        ] {
+            assert!(!shown.contains(hidden), "{hidden}");
+        }
+
+        // Under a selection of sources an occurrence counts only if verified.
+        let mut record = grouped()?;
+        record.occurrences[1].rule = "exec".into();
+        let covered = part(&a, Some(vec![record.clone()]), vec![finding(evidence(), None)])?;
+        assert!(text(covered, &[])?.contains("harmful_activity"));
+        let mut selected = a.clone();
+        let terms = selected.terms.as_mut().ok_or("terms")?;
+        terms.scope.sources = vec!["exec".into()];
+        let hidden = part(&selected, Some(vec![record]), vec![finding(evidence(), None)])?;
+        let hidden = text(hidden, &[])?;
+        assert!(hidden.contains(PARTS_LEFT_OUT) && !hidden.contains("harmful_activity"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_duty_hides_its_part_and_is_named_once() -> TestResult {
+        let shown = |duties: &[Duty], records| -> TestResult<String> {
+            let a = assignment(duties)?;
+            text(part(&a, records, vec![finding(evidence(), None)])?, &[])
+        };
+        let records = || -> TestResult<_> { Ok(Some(vec![grouped()?])) };
+        let bare = shown(&[Duty::ChatEvidence], records()?)?;
+        for (_, what) in SEPARATE {
+            assert_eq!(bare.matches(what).count(), 1, "{what}");
+        }
+        for hidden in ["triage_end", "\"recommendations\"", "learned_preferences"] {
+            assert!(!bare.contains(hidden), "{hidden}");
+        }
+
+        let all = [
+            Duty::ChatEvidence,
+            Duty::Orient,
+            Duty::Recommend,
+            Duty::Learn,
+        ];
+        let full = shown(&all, records()?)?;
+        assert!(!full.contains("Not released to you"));
+        for expected in ["triage_end", "\"recommendations\"", "learned_preferences"] {
+            assert!(full.contains(expected), "{expected}");
+        }
+        let empty = shown(&all, Some(Vec::new()))?;
+        assert!(empty.contains("no incident record stored"));
+        assert!(empty.contains("no recommendation is stored"));
+        // An unreadable store is not an empty one.
+        let unread = shown(&all, None)?;
+        assert!(unread.contains("incident record not readable"));
+        assert!(!unread.contains("no recommendation is stored"));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_values_stay_unknown_and_private_origins_stay_out() -> TestResult {
+        let a = assignment(&[Duty::ChatEvidence])?;
+        let mut lost = evidence();
+        lost.live = None;
+        lost.basis = None;
+        let shown = text(part(&a, None, vec![finding(lost, None)])?, &[])?;
+        assert!(shown.contains("\"containment\":\"unknown: no current sample\""));
+        assert!(shown.contains("\"basis\":\"unknown: not reported\""));
+        assert!(shown.contains("origin not reported by this host"));
+        assert!(shown.contains("Total of retained reports: unknown"));
+
+        let origin: dod::FindingOrigin = serde_json::from_value(json!({"facts": [
+            {"kind": "service", "value": "web.service", "certainty": "observed"},
+            {"kind": "path", "value": "/srv/private", "certainty": "observed"},
+            {"kind": "user", "value": "somebody (uid 7)", "certainty": "derived"},
+            {"kind": "remote_address", "value": "192.0.2.7", "certainty": "observed"},
+            {"kind": "process", "certainty": "unknown", "reason": "process_ended"},
+        ]}))?;
+        let shown = text(
+            part(&a, None, vec![finding(evidence(), Some(&origin))])?,
+            &[],
+        )?;
+        // The sample exists, but reports no single control.
+        assert!(shown.contains("\"kernel_frozen\":\"unknown: not reported\""));
+        assert!(!shown.contains("\"kernel_frozen\":false"));
+        assert!(shown.contains("web.service") && shown.contains("process_ended"));
+        assert_eq!(shown.matches("withheld from this chat").count(), 3);
+        for hidden in ["/srv/private", "somebody", "192.0.2.7"] {
+            assert!(!shown.contains(hidden), "{hidden}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_text_keeps_its_limit_and_counts_what_is_left_out() -> TestResult {
+        let a = assignment(&[Duty::ChatEvidence])?;
+        let findings: Vec<_> = (1..=40)
+            .map(|sequence| {
+                let mut evidence = evidence();
+                evidence.position.sequence = sequence;
+                finding(evidence, None)
+            })
+            .collect();
+        let shown = text(part(&a, Some(Vec::new()), findings)?, &[])?;
+        let entries = shown.lines().filter(|line| line.starts_with('{')).count();
+        assert!((1..=dod::MAX_ASSIGNED_INCIDENTS).contains(&entries));
+        let left_out = format!("\n{} further entries were left out", 40 - entries);
+        assert!(shown.contains(&left_out));
+
+        // Details of proposals give way before the finding does.
+        let a = assignment(&[Duty::ChatEvidence, Duty::Recommend])?;
+        let mut record = grouped()?;
+        let stored = record.candidates[0].clone();
+        record.candidates = vec![stored; 16];
+        let shown = text(
+            part(&a, Some(vec![record]), vec![finding(evidence(), None)])?,
+            &[],
+        )?;
+        assert!(shown.contains("details_left_out_for_size"));
+        assert!(shown.contains(&evidence().finding));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_selects_and_an_unmatched_one_is_never_repeated() -> TestResult {
+        let a = assignment(&[Duty::ChatEvidence])?;
+        let own = evidence();
+        let shown = |references: &[String]| -> TestResult<String> {
+            text(
+                part(&a, Some(vec![grouped()?]), vec![finding(evidence(), None)])?,
+                references,
+            )
+        };
+        for reference in [
+            own.finding.clone(),
+            own.record.to_string(),
+            ContentDigest::of(b"incident").to_string(),
+        ] {
+            let found = shown(&[reference])?;
+            assert!(found.contains(&own.finding) && !found.contains(UNMATCHED));
+        }
+        // A foreign finding and one that does not exist look the same.
+        let absent = "7b1f0c52-6f0e-4f6c-8f0a-0d6a5f4e3c21".to_owned();
+        let foreign = shown(&[FOREIGN.to_owned()])?;
+        assert_eq!(foreign, shown(&[absent.clone()])?);
+        assert_eq!(foreign, format!("{HEADER}\n{UNMATCHED}"));
+        let mixed = shown(&[own.finding.clone(), absent.clone()])?;
+        assert!(mixed.contains(&own.finding) && mixed.contains(UNMATCHED));
+        assert!(!mixed.contains(&absent));
         Ok(())
     }
 }

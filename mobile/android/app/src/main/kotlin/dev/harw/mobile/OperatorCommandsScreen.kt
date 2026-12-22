@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import android.content.SharedPreferences
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -26,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 import org.json.JSONArray
 import androidx.compose.ui.res.stringResource
@@ -40,6 +43,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileCommandCatalog
 import uniffi.harw_mobile_ffi.MobileCommandException
+import uniffi.harw_mobile_ffi.MobileCommandExpressionProfile
 import uniffi.harw_mobile_ffi.MobileCommandProfile
 import uniffi.harw_mobile_ffi.MobileCommandReceipt
 import uniffi.harw_mobile_ffi.MobileCommandSource
@@ -74,9 +78,15 @@ internal class OperatorCommandsVisit(
         var outputAllowed = true
     }
 
+    /** What the dialog shows. An expression keeps the exact text and folder that will be sent. */
+    sealed interface RunRequest {
+        class Fixed(val profile: MobileCommandProfile) : RunRequest
+        class Expression(val profile: MobileCommandExpressionProfile, val cwd: String, val text: String) : RunRequest
+    }
+
     class RunApproval internal constructor(
         val pin: ServerProfile,
-        val profile: MobileCommandProfile,
+        val request: RunRequest,
         internal val approval: OperatorCommandApprovals.Approval<MobileCommandCatalog>,
     )
 
@@ -92,6 +102,8 @@ internal class OperatorCommandsVisit(
     val selected: ServerProfile? get() = selection?.pin
     val chatNode: String get() = access.anchor.profile.serverNodeId
     var profiles by mutableStateOf<List<MobileCommandProfile>>(emptyList())
+        private set
+    var expressionProfiles by mutableStateOf<List<MobileCommandExpressionProfile>>(emptyList())
         private set
     var receipts by mutableStateOf<List<MobileCommandReceipt>>(emptyList())
         private set
@@ -240,6 +252,7 @@ internal class OperatorCommandsVisit(
         expected.catalog?.close()
         expected.catalog = null
         profiles = emptyList()
+        expressionProfiles = emptyList()
         catalogNotice = null
         catalogBusy = true
         expected.scope.launch {
@@ -251,7 +264,8 @@ internal class OperatorCommandsVisit(
                 }
                 expected.catalog = catalog
                 profiles = catalog.profiles()
-                if (profiles.isEmpty()) catalogNotice = R.string.fleet_screen_no_profiles
+                expressionProfiles = catalog.expressionProfiles()
+                if (profiles.isEmpty() && expressionProfiles.isEmpty()) catalogNotice = R.string.fleet_screen_no_profiles
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (selectedCurrent(expected)) {
@@ -268,7 +282,23 @@ internal class OperatorCommandsVisit(
         val expected = selection ?: return
         val catalog = expected.catalog ?: return
         if (!current(expected) || runBusy || catalogBusy || profiles.none { it === profile }) return
-        runApproval = RunApproval(expected.pin, profile, approvals.offer(expected, catalog, profile.id))
+        runApproval = RunApproval(expected.pin, RunRequest.Fixed(profile), approvals.offer(expected, catalog, profile.id))
+    }
+
+    fun requestExpression(profile: MobileCommandExpressionProfile, cwd: String, text: String) {
+        val expected = selection ?: return
+        val catalog = expected.catalog ?: return
+        if (!current(expected) || runBusy || catalogBusy || expressionProfiles.none { it === profile } ||
+            cwd !in profile.cwds || !acceptsExpression(text)) return
+        runApproval = RunApproval(expected.pin, RunRequest.Expression(profile, cwd, text),
+            approvals.offer(expected, catalog, profile.id))
+    }
+
+    /** Text without an exact UTF-8 form is refused instead of being changed. */
+    fun acceptsExpression(text: String): Boolean = try {
+        selection?.catalog?.acceptsExpression(text) == true
+    } catch (_: CharacterCodingException) {
+        false
     }
 
     fun clearRunApproval() {
@@ -290,10 +320,18 @@ internal class OperatorCommandsVisit(
         display = null
         expected.outputAllowed = true
         profiles = emptyList()
+        expressionProfiles = emptyList()
         expected.catalog = null
         expected.scope.launch {
             try {
-                val run = try { catalog.prepare(profileId) } finally { catalog.close() }
+                val run = try {
+                    when (val request = approval.request) {
+                        is RunRequest.Fixed -> catalog.prepare(profileId)
+                        is RunRequest.Expression -> catalog.prepareExpression(profileId, request.cwd, request.text)
+                    }
+                } finally {
+                    catalog.close()
+                }
                 run.use {
                     val submitted = try {
                         run.submit()
@@ -401,6 +439,7 @@ internal class OperatorCommandsVisit(
         selection?.catalog?.close()
         selection?.catalog = null
         profiles = emptyList()
+        expressionProfiles = emptyList()
         clearRunApproval()
     }
 
@@ -431,6 +470,7 @@ internal class OperatorCommandsVisit(
         clearRunApproval()
         clearCancelApproval()
         profiles = emptyList()
+        expressionProfiles = emptyList()
         receipts = emptyList()
         display = null
         runReceipt = null
@@ -541,6 +581,11 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             for (profile in visit.profiles) {
                 OutlinedButton(onClick = { command = profile.id }) { Text(visibleOperatorCommandArgument(profile.commandLine())) }
             }
+            // The text stays in this visit only. It is never saved, also not as a template.
+            var expression by remember(visit.selected) { mutableStateOf("") }
+            if (visit.expressionProfiles.isNotEmpty()) {
+                ExpressionInput(visit, expression) { expression = it }
+            }
 
             val active = visit.runReceipt
             if (active != null || visit.runNotice != null || visit.runBusy) {
@@ -578,10 +623,16 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
     visit.runApproval?.let { approval ->
         AlertDialog(
             onDismissRequest = visit::clearRunApproval,
-            title = { Text(stringResource(R.string.fleet_screen_run_title, approval.profile.id)) },
+            title = { Text(when (val request = approval.request) {
+                is OperatorCommandsVisit.RunRequest.Fixed -> stringResource(R.string.fleet_screen_run_title, request.profile.id)
+                is OperatorCommandsVisit.RunRequest.Expression -> stringResource(R.string.operator_expression_title)
+            }) },
             text = { Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                 Text(stringResource(R.string.fleet_screen_source, approval.pin.serverNodeId))
-                ProfileDetails(approval.profile)
+                when (val request = approval.request) {
+                    is OperatorCommandsVisit.RunRequest.Fixed -> ProfileDetails(request.profile)
+                    is OperatorCommandsVisit.RunRequest.Expression -> ExpressionDetails(request)
+                }
             } },
             dismissButton = { TextButton(onClick = visit::clearRunApproval) { Text(stringResource(R.string.common_back)) } },
             confirmButton = { Button(onClick = { visit.run(approval) }) { Text(stringResource(R.string.fleet_screen_run_confirm)) } },
@@ -595,6 +646,81 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             dismissButton = { TextButton(onClick = visit::clearCancelApproval) { Text(stringResource(R.string.common_back)) } },
             confirmButton = { Button(onClick = { visit.cancel(approval) }) { Text(stringResource(R.string.fleet_screen_cancel_confirm)) } },
         )
+    }
+}
+
+@Composable
+private fun ExpressionInput(visit: OperatorCommandsVisit, text: String, onText: (String) -> Unit) {
+    var profileId by remember(visit.selected) { mutableStateOf<String?>(null) }
+    var folder by remember(visit.selected) { mutableStateOf<String?>(null) }
+    val profile = visit.expressionProfiles.firstOrNull { it.id == profileId }
+        ?: visit.expressionProfiles.firstOrNull() ?: return
+    val cwd = folder?.takeIf(profile.cwds::contains) ?: profile.cwds.firstOrNull() ?: return
+    val accepted = visit.acceptsExpression(text)
+    val idle = !visit.runBusy && !visit.catalogBusy
+    HorizontalDivider()
+    Text(stringResource(R.string.operator_expression_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.operator_expression_note))
+    if (visit.expressionProfiles.size > 1) {
+        ChoiceChips(stringResource(R.string.operator_expression_profile),
+            visit.expressionProfiles.map { it.id }, profile.id) { profileId = it }
+    }
+    if (profile.cwds.size > 1) {
+        ChoiceChips(stringResource(R.string.operator_expression_folder), profile.cwds, cwd) { folder = it }
+    }
+    OutlinedTextField(
+        value = text,
+        onValueChange = onText,
+        label = { Text(stringResource(R.string.operator_expression_input)) },
+        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        minLines = 3,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Button(onClick = { visit.requestExpression(profile, cwd, text) }, enabled = accepted && idle) {
+        Text(stringResource(R.string.operator_expression_review))
+    }
+    if (text.isNotEmpty() && !accepted && idle) Text(stringResource(R.string.operator_expression_invalid))
+}
+
+@Composable
+private fun ChoiceChips(label: String, choices: List<String>, selected: String, onSelect: (String) -> Unit) {
+    Text(label, style = MaterialTheme.typography.labelLarge)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (choice in choices) {
+            FilterChip(selected = choice == selected, onClick = { onSelect(choice) }, label = { Text(choice) })
+        }
+    }
+}
+
+@Composable
+private fun ExpressionDetails(request: OperatorCommandsVisit.RunRequest.Expression) {
+    val profile = request.profile
+    val shown = visibleOperatorExpression(request.text)
+    if (profile.account == "root") {
+        Text(stringResource(R.string.operator_expression_root), color = MaterialTheme.colorScheme.error)
+    }
+    Text(stringResource(R.string.operator_expression_warning))
+    Text(stringResource(R.string.operator_expression_profile_named, profile.id))
+    Text(stringResource(R.string.fleet_screen_account_workspace, profile.account, request.cwd))
+    Text(stringResource(R.string.operator_expression_interpreter,
+        profile.interpreter.joinToString(" ", transform = ::visibleOperatorCommandArgument)))
+    Text(stringResource(R.string.operator_expression_full_text), style = MaterialTheme.typography.labelLarge)
+    Text(shown, fontFamily = FontFamily.Monospace)
+    if (shown != request.text) Text(stringResource(R.string.operator_expression_hidden))
+}
+
+/** The reviewed text as it runs. Only characters without a visible form become codes. */
+private fun visibleOperatorExpression(text: String): String = buildString {
+    var index = 0
+    while (index < text.length) {
+        val codePoint = text.codePointAt(index)
+        val hidden = codePoint != '\n'.code && (Character.isISOControl(codePoint) ||
+            Character.getType(codePoint) == Character.FORMAT.toInt() ||
+            codePoint in 0x2028..0x2029 || codePoint in 0xe0000..0xe007f)
+        if (hidden) append("\\u{").append(codePoint.toString(16)).append('}')
+        else appendCodePoint(codePoint)
+        index += Character.charCount(codePoint)
     }
 }
 

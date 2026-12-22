@@ -2613,6 +2613,7 @@ async fn finish(
         let allowed = [
             features::DOD_READ_V1,
             features::DOD_VERDICTS_V1,
+            features::DOD_HISTORY_V1,
             features::DOD_FEED_V1,
             features::DOD_INBOX_V1,
             features::DOD_ANSWER_V1,

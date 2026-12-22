@@ -59,8 +59,8 @@ use harw_protocol::session_wire::{
     RowOrigin, SESSION_WIRE_MINOR, SecretPutParams, SecretPutResult, SessionRow, SessionRowPurpose,
     SessionSummary, SetEffortParams, SetModeParams, SetModelParams, SetProjectParams, ShareInfo,
     StepUpCancelParams, StepUpConfirmParams, SubmitParams, SubmitResult, TOOL_GATEWAY_WIRE_MINOR,
-    ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult, features,
-    refusal_codes,
+    ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolListParams, ToolListResult,
+    features, refusal_codes,
 };
 use harw_protocol::{
     ApprovalRequest, ClientCaps, Cursor, FrameEnvelope, FrameSource, GatewayPort, HostedState,
@@ -244,6 +244,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DOD_READ_V1,
     features::DOD_LOCAL_BINDINGS_V1,
     features::DOD_VERDICTS_V1,
+    features::DOD_HISTORY_V1,
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
     features::DOD_ANSWER_V1,
@@ -971,6 +972,7 @@ impl SessionHost {
             dod_read_negotiated: AtomicBool::new(false),
             dod_local_bindings_negotiated: AtomicBool::new(false),
             dod_verdicts_negotiated: AtomicBool::new(false),
+            dod_history_negotiated: AtomicBool::new(false),
             dod_feed_negotiated: AtomicBool::new(false),
             dod_inbox_negotiated: AtomicBool::new(false),
             dod_answer_negotiated: AtomicBool::new(false),
@@ -2810,6 +2812,7 @@ pub struct HostConnection {
     dod_read_negotiated: AtomicBool,
     dod_local_bindings_negotiated: AtomicBool,
     dod_verdicts_negotiated: AtomicBool,
+    dod_history_negotiated: AtomicBool,
     dod_feed_negotiated: AtomicBool,
     dod_inbox_negotiated: AtomicBool,
     dod_answer_negotiated: AtomicBool,
@@ -3169,7 +3172,10 @@ impl HostConnection {
                 && self.host.dod_overview.get().is_some()
                 && matches!(service, crate::dod_read::AdmittedDodService::Onion(_));
         }
-        if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) {
+        if matches!(
+            feature,
+            features::DOD_FEED_V1 | features::DOD_VERDICTS_V1 | features::DOD_HISTORY_V1
+        ) {
             return true;
         }
         // Hello describes the mounted authority. Source freshness changes
@@ -3709,6 +3715,7 @@ impl HostConnection {
                 features::DOD_READ_V1
                 | features::DOD_LOCAL_BINDINGS_V1
                 | features::DOD_VERDICTS_V1
+                | features::DOD_HISTORY_V1
                 | features::DOD_FEED_V1
                 | features::DOD_INBOX_V1
                 | features::DOD_INBOX_PAGES_V1
@@ -3911,6 +3918,12 @@ impl HostConnection {
             granted_features
                 .iter()
                 .any(|feature| feature == features::DOD_VERDICTS_V1),
+            Ordering::Release,
+        );
+        self.dod_history_negotiated.store(
+            granted_features
+                .iter()
+                .any(|feature| feature == features::DOD_HISTORY_V1),
             Ordering::Release,
         );
         self.dod_feed_negotiated.store(
@@ -4853,8 +4866,8 @@ impl HostConnection {
             state.set_state(HostedState::Idle);
             self.host.save(&mut state);
         }
-        let run = (state.arbiter.depth() > 0 || state.background_ready)
-            && !state.arbiter.is_running();
+        let run =
+            (state.arbiter.depth() > 0 || state.background_ready) && !state.arbiter.is_running();
         drop(state);
         Ok(run.then_some(slot))
     }
@@ -7045,6 +7058,11 @@ impl SessionPort for HostConnection {
             if request.include_verdicts && !self.dod_verdicts_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD verdicts not negotiated".into()));
             }
+            if (request.include_origin || request.history.is_some())
+                && !self.dod_history_negotiated.load(Ordering::Acquire)
+            {
+                return Err(PortError::Denied("DoD history not negotiated".into()));
+            }
             // Fixed global limit; no unbounded blocking workers on slow exports.
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
             let permit = WORKERS
@@ -8048,19 +8066,6 @@ pub use owner_relay::{
     ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin,
 };
 pub use persistent_uia::{
-    AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
-    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
-    AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,
-    AssistantConversationVisit, AssistantCooperationProvider, AssistantDefenseProvider,
-    AssistantDevicesProvider, AssistantHistoryV2Details, AssistantHistoryV2Provider,
-    AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantIntentsProvider,
-    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
-    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
-    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
-    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
-    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
-};
-pub use persistent_uia::{
     AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, AssistantDeviceGrant,
     AssistantGrantAuthority, AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
     AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
@@ -8075,6 +8080,19 @@ pub use persistent_uia::{
     AssistantWorkbenchProvider, CompletedPersonalUiaReceipt, MAX_ASSISTANT_HISTORY_MESSAGES,
     PersonalUiaReceiptRequest, canonical_persistent_uia_user_message_id,
     read_persistent_uia_completed_receipt,
+};
+pub use persistent_uia::{
+    AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
+    AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
+    AssistantCapabilitiesProvider, AssistantChatSettingsProvider, AssistantContactProvider,
+    AssistantConversationVisit, AssistantCooperationProvider, AssistantDefenseProvider,
+    AssistantDevicesProvider, AssistantHistoryV2Details, AssistantHistoryV2Provider,
+    AssistantHistoryV2Query, AssistantHistoryV2Read, AssistantIntentsProvider,
+    AssistantLearningControlProvider, AssistantNotebook2Provider, AssistantNoticesProvider,
+    AssistantPersonaEditorProvider, AssistantPolicyProvider, AssistantProvisioningProvider,
+    AssistantResultDecisionProvider, AssistantSessionControlProvider, AssistantSubmitV2Provider,
+    AssistantThreadsProvider, AssistantTopicsProvider, AssistantTurnLiveProvider,
+    AssistantWatchesProvider, AssistantWorkControlProvider, AssistantWorkListProvider,
 };
 mod archived_import;
 mod auto_title;

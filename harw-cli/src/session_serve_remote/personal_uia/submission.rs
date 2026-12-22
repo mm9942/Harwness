@@ -81,6 +81,11 @@ impl Submission {
                 .is_ok_and(|record| record.as_ref() == Some(&self.record))
     }
 
+    /// Whether the owner's policy lets a message teach a preference.
+    fn captures_memory(&self) -> bool {
+        crate::personal_uia_policy::current(&self.catalog, &self.record).captures_memory()
+    }
+
     pub(super) fn destination_current(&self) -> bool {
         self.follow.as_ref().is_none_or(|guard| {
             self.processor
@@ -210,7 +215,8 @@ impl Submission {
                 .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
             text,
         };
-        let preference = learn
+        // An unreadable policy captures nothing, and the turn goes on.
+        let preference = (learn && self.captures_memory())
             .then(|| {
                 crate::personal_uia_persona::learning::Signal::parse(
                     &message.text,

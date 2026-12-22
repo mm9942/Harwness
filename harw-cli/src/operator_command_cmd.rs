@@ -4,7 +4,7 @@ mod pins;
 mod receipts;
 
 use std::future::Future;
-use std::io;
+use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,10 +12,12 @@ use harw_tui::app::pinned_command::{CommandSource, CommandSourceFactory};
 use tokio::sync::OnceCell;
 
 use harw_node_transport::AuthHubSign as _;
+use harw_protocol::operator_command::valid_expression;
 use harwness_sdk::{
     ConnectionProfile, NodeContext, NodeCredentials, NodeSigner, OperatorCommandChannel,
     OperatorCommandClient, OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
-    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, SigningError,
+    OperatorCommandIntent, OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus,
+    SigningError, operator_command_text,
 };
 
 use crate::attach_cmd::{
@@ -402,6 +404,9 @@ pub(crate) fn run(
     home_override: Option<PathBuf>,
 ) -> Result<u8, String> {
     let action = &args.action;
+    if let OperatorCommandAction::Expression { expression, .. } = action {
+        check_expression_request(expression)?;
+    }
     let target = resolve_alias(action.host())?;
     let home = crate::home::resolve_home(home_override)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -423,7 +428,7 @@ pub(crate) fn run(
         match action {
             OperatorCommandAction::Profiles { .. } => {
                 target.require_same_identity()?;
-                if connection.profiles().is_empty() {
+                if connection.profiles().is_empty() && connection.expression_profiles().is_empty() {
                     println!(
                         "No operator command execution profiles are ready on {}",
                         target.client.node_id()
@@ -433,6 +438,15 @@ pub(crate) fn run(
                     println!(
                         "{} account={} workspace={} {:?}",
                         profile.id, profile.account, profile.cwd, profile.argv
+                    );
+                }
+                for profile in connection.expression_profiles() {
+                    println!(
+                        "Shell expression {} account={} workspaces={} interpreter={:?}",
+                        profile.id,
+                        profile.account,
+                        profile.cwds.join(","),
+                        profile.interpreter
                     );
                 }
                 Ok(0)
@@ -449,6 +463,21 @@ pub(crate) fn run(
                     execution_profile,
                     workspace,
                     argv.clone(),
+                )
+                .await
+            }
+            OperatorCommandAction::Expression {
+                execution_profile,
+                workspace,
+                expression,
+                ..
+            } => {
+                run_expression(
+                    &target,
+                    connection,
+                    execution_profile,
+                    workspace,
+                    expression,
                 )
                 .await
             }
@@ -471,7 +500,7 @@ pub(crate) fn run(
 
 async fn run_command(
     target: &CommandTarget,
-    mut connection: OperatorCommandConnection,
+    connection: OperatorCommandConnection,
     execution_profile: &str,
     workspace: &str,
     argv: Vec<String>,
@@ -481,10 +510,113 @@ async fn run_command(
     }) {
         return Err("The selected node did not admit this exact command profile, directory and argument vector".into());
     }
-    let mut intent = target
+    let intent = target
         .client
         .prepare(execution_profile, workspace, argv)
         .map_err(|error| error.to_string())?;
+    submit_intent(target, connection, intent).await
+}
+
+/// Refuse before any connection. A shell expression always needs a human who
+/// sees the full text, so there is no option that skips the question.
+fn check_expression_request(expression: &str) -> Result<(), String> {
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        return Err(
+            "A shell expression needs a confirmation in an interactive terminal. Nothing was sent"
+                .into(),
+        );
+    }
+    if !valid_expression(expression) {
+        return Err(
+            "A shell expression needs 1 to 4096 bytes of text without control characters and must not start with - or +. Nothing was sent"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn run_expression(
+    target: &CommandTarget,
+    connection: OperatorCommandConnection,
+    execution_profile: &str,
+    workspace: &str,
+    expression: &str,
+) -> Result<u8, String> {
+    let profile = connection
+        .expression_profiles()
+        .iter()
+        .find(|profile| {
+            profile.id == execution_profile && profile.cwds.iter().any(|cwd| cwd == workspace)
+        })
+        .cloned()
+        .ok_or(
+            "The selected node did not admit this shell expression profile and directory. Nothing was sent",
+        )?;
+    // The server closes a connection that stays idle during the review.
+    drop(connection);
+    let intent = target
+        .client
+        .prepare_expression(&profile, workspace, expression)
+        .map_err(|error| error.to_string())?;
+    let shown = visible_expression(expression);
+    eprintln!(
+        "Shell expression\nNode: {}\nProfile: {}\nAccount: {}\nWorkspace: {}\nInterpreter: {:?}\nFull text:\n{}",
+        target.client.node_id(),
+        profile.id,
+        profile.account,
+        workspace,
+        profile.interpreter,
+        shown
+    );
+    if shown != expression {
+        eprintln!("Hidden characters are shown escaped.");
+    }
+    eprint!("Type yes to run exactly this text: ");
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map(|_| answer)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if !confirms(&answer) {
+        return Err("Nothing was sent".into());
+    }
+    let connection = target.connect().await?;
+    if !connection.expression_profiles().contains(&profile) {
+        return Err(
+            "The shell expression profile changed during the review. Nothing was sent".into(),
+        );
+    }
+    submit_intent(target, connection, intent).await
+}
+
+/// The expression for review. Besides the characters that the output view
+/// escapes, this makes the remaining invisible ones visible.
+fn visible_expression(expression: &str) -> String {
+    let mut shown = String::new();
+    for character in operator_command_text(expression.as_bytes()).chars() {
+        if matches!(character,
+            '\u{ad}' | '\u{180e}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+        {
+            shown.extend(character.escape_unicode());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
+fn confirms(answer: &str) -> bool {
+    answer.trim_end_matches(['\r', '\n']) == "yes"
+}
+
+/// Save the receipt first, then send this intent once and follow its output.
+async fn submit_intent(
+    target: &CommandTarget,
+    mut connection: OperatorCommandConnection,
+    mut intent: OperatorCommandIntent,
+) -> Result<u8, String> {
     let receipt = intent.receipt();
     let saved = target.save_receipt(&receipt)?;
     target.verify_enrollment().await?;
@@ -717,6 +849,25 @@ mod tests {
         replied?;
         assert_eq!(result, Err(STALE_CUSTODY.into()));
         Ok(())
+    }
+
+    #[test]
+    fn only_the_exact_answer_confirms_an_expression() {
+        assert!(confirms("yes\n"));
+        assert!(confirms("yes\r\n"));
+        for answer in ["", "\n", "y\n", "Yes\n", " yes\n", "yes please\n"] {
+            assert!(!confirms(answer), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_reviewed_expression_shows_hidden_characters() {
+        let plain = "for i in 1 2; do\n\techo \"\\$i\"\ndone";
+        assert_eq!(visible_expression(plain), plain);
+        assert_eq!(
+            visible_expression("a\u{202e}b\u{e0041}c\u{ad}"),
+            "a\\u{202e}b\\u{e0041}c\\u{ad}"
+        );
     }
 
     #[test]

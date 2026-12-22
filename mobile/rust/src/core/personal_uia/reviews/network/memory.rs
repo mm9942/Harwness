@@ -2,9 +2,10 @@ use super::super::{
     MobileMemoryAccess as Access, MobileMemoryRight as Right, MobileMemoryRow as Row,
     MobileMemorySource as Source, MobileSharedMemoryGrant, MobileSharedMemoryPurpose as SharedUse,
     MobileSharedMemoryRecipient, MobileSharedMemoryRecord, MobileSharedMemoryRight as SharedRight,
-    MobileSharedMemorySpace, MobileSharedMemoryState as SharedState,
+    MobileMemoryPickStatus as PickStatus, MobileSharedMemorySpace,
+    MobileSharedMemoryState as SharedState, Pick,
 };
-use super::{Binding, Command, Projection, Status, View, valid_interval};
+use super::{Authority, Binding, Command, Projection, Status, View, valid_interval};
 use harw_protocol::uia::{
     AssistantInstanceId, AssistantMemoryAction as Action, AssistantMemoryReply,
     AssistantMemoryResult as Outcome, AssistantMemoryRight as Grant, AssistantMemoryRow,
@@ -15,6 +16,7 @@ use harw_protocol::uia::{
     AssistantSharedMemoryState as State,
 };
 use jiff::{SignedDuration, Timestamp};
+use std::{num::NonZeroU64, time::Instant};
 
 /// Longest end this device can request. A grant without an end lasts until
 /// the owner withdraws it.
@@ -28,7 +30,7 @@ pub(super) enum Bound {
     },
     Rows {
         access: Access,
-        rows: Vec<Row>,
+        rows: Vec<AssistantMemoryRow>,
         next: Option<(String, u16)>,
     },
     /// Spaces and possible recipients of one host reply. Android names a
@@ -76,7 +78,7 @@ fn selection(
     })
 }
 
-fn revoke(row: Row, right: Right) -> Result<Action, Status> {
+fn revoke(row: AssistantMemoryRow, right: Right) -> Result<Action, Status> {
     if row.project {
         return Err(Status::Denied);
     }
@@ -273,6 +275,43 @@ impl Bound {
                 command,
             ) => shared_action(bound, command).map(|action| Action::Shared { action }),
             _ => Err(Status::Denied),
+        }
+    }
+}
+
+impl Authority {
+    /// Borrow one approved row for the next message. The page stays usable.
+    pub(in crate::core::personal_uia::reviews) fn pick(
+        &self,
+        index: u32,
+        now: Instant,
+    ) -> Result<Pick, PickStatus> {
+        let (grant, sharing, rows) = self.memory_rows(now).ok_or(PickStatus::RefreshRequired)?;
+        let row = rows
+            .get(index as usize)
+            .ok_or(PickStatus::RefreshRequired)?;
+        if row.project || !row.inference {
+            return Err(PickStatus::NotApproved);
+        }
+        Ok(Pick {
+            row: row.clone(),
+            grant,
+            sharing,
+            until: self.until,
+            stale: false,
+        })
+    }
+
+    /// Rows of a current memory page with its grant and sharing revision.
+    pub(in crate::core::personal_uia::reviews) fn memory_rows(
+        &self,
+        now: Instant,
+    ) -> Option<(NonZeroU64, NonZeroU64, &[AssistantMemoryRow])> {
+        match &self.state {
+            Binding::Memory(Bound::Rows { rows, .. }) if now < self.until => {
+                Some((self.grant, self.sharing?, rows.as_slice()))
+            }
+            _ => None,
         }
     }
 }
@@ -521,31 +560,35 @@ pub(super) fn project(
         }
         Outcome::Records { rows, next_offset } => {
             let query = query.ok_or(Status::Unavailable)?;
-            let rows = rows.into_iter().map(Into::into).collect::<Vec<Row>>();
+            let shown = rows.iter().cloned().map(Into::into).collect();
             let next = Bound::Rows {
                 access,
-                rows: rows.clone(),
+                rows,
                 next: next_offset.map(|offset| (query, offset)),
             };
             (
                 View::Records {
                     partial: reply.partial,
                     access,
-                    rows,
+                    rows: shown,
                     more: next_offset.is_some(),
                 },
                 Some(Binding::Memory(next)),
             )
         }
         Outcome::Record { row, text } => {
-            let row = Row::from(row);
+            let shown = row.clone().into();
             let next = Bound::Rows {
                 access,
-                rows: vec![row.clone()],
+                rows: vec![row],
                 next: None,
             };
             (
-                View::Record { access, row, text },
+                View::Record {
+                    access,
+                    row: shown,
+                    text,
+                },
                 Some(Binding::Memory(next)),
             )
         }
@@ -569,6 +612,7 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn metadata() -> Bound {
         Bound::Rows {
@@ -580,12 +624,12 @@ mod tests {
                 revoke: true,
                 share: false,
             },
-            rows: vec![Row {
+            rows: vec![AssistantMemoryRow {
                 space: "shared".into(),
                 project: false,
                 fact: "food".into(),
                 revision: 4,
-                updated: String::new(),
+                updated: Timestamp::UNIX_EPOCH,
                 can_save: false,
                 inference: false,
                 outreach: true,
@@ -652,6 +696,67 @@ mod tests {
         assert!(
             matches!(metadata().action(Command::Next),Ok(Action::Search {query,offset:16}) if query=="reviewed query")
         );
+    }
+
+    /// One approved private row, then the same row as `change` leaves it.
+    fn page(until: Instant, change: impl FnOnce(&mut AssistantMemoryRow)) -> Authority {
+        let mut state = metadata();
+        if let Bound::Rows { access, rows, .. } = &mut state {
+            access.view = true;
+            rows[0].inference = true;
+            rows[0].inference_revision = Some(8);
+            let mut second = rows[0].clone();
+            change(&mut second);
+            rows.push(second);
+        }
+        Authority {
+            grant: NonZeroU64::MIN,
+            sharing: Some(NonZeroU64::MIN),
+            until,
+            state: Binding::Memory(state),
+        }
+    }
+
+    #[test]
+    fn picking_an_approved_row_leaves_its_page_usable() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(5);
+        let page = page(until, |_| {});
+        assert!(page.pick(0, now).is_ok_and(|pick| {
+            pick.row.space == "shared"
+                && pick.row.fact == "food"
+                && pick.row.revision == 4
+                && pick.until == until
+                && !pick.stale
+        }));
+        assert!(matches!(
+            page.resolve(Command::Get { index: 0 }, now),
+            Ok(super::super::Action::Memory(Action::Get { fact, .. })) if fact == "food"
+        ));
+    }
+
+    #[test]
+    fn only_an_approved_row_of_a_current_page_can_be_picked() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(5);
+        let status = |page: &Authority, index, now| page.pick(index, now).err();
+        let project = page(until, |row| row.project = true);
+        assert_eq!(status(&project, 0, now), None);
+        assert_eq!(status(&project, 1, now), Some(PickStatus::NotApproved));
+        let withdrawn = page(until, |row| row.inference = false);
+        assert_eq!(status(&withdrawn, 1, now), Some(PickStatus::NotApproved));
+        for (index, now) in [(2, now), (0, until)] {
+            assert_eq!(
+                status(&project, index, now),
+                Some(PickStatus::RefreshRequired)
+            );
+        }
+        let mut unshared = page(until, |_| {});
+        unshared.sharing = None;
+        assert_eq!(status(&unshared, 0, now), Some(PickStatus::RefreshRequired));
+        let mut overview = page(until, |_| {});
+        overview.state = Binding::Memory(sources(false));
+        assert_eq!(status(&overview, 0, now), Some(PickStatus::RefreshRequired));
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

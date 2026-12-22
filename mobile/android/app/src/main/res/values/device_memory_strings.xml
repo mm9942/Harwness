@@ -23,6 +23,7 @@
     <string name="device_memory_save">Save</string>
     <string name="device_memory_reload">Load the stored version</string>
     <string name="device_memory_stored_now">Stored now (revision %1$s). Saving replaces it with your text above.</string>
+    <string name="device_memory_edit_gone">This memory no longer exists. Saving stores your text as a new memory.</string>
     <string name="device_memory_forget">Forget</string>
     <string name="device_memory_forget_title">Forget this memory?</string>
     <string name="device_memory_forget_detail">The text is deleted from this phone. What a model already received cannot be taken back.</string>

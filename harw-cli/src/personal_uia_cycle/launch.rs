@@ -12,15 +12,18 @@ use harw_job_runtime::detached::spawn_local_intent_cycle;
 use harw_job_runtime::{JobState, StoredJob, detached::LOCAL_CYCLE_TICKET};
 use harw_job_store::{RecordStore, StoreError};
 use harw_plan_bridge::cycle_job::IntentCycleJobInput;
-use harw_session_host::HostError;
+use harw_session_host::{HostError, uia_catalog::PolicyScope};
 use harw_session_store::{ClaimRequest, JobStore};
 use harw_types::{ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::{Target, as_host_error, digest, execution::Prepared};
-use crate::job_worker::{
-    JobRuntimeRoot, JobWorkerContext, LEASE_TTL_SECONDS, run_admitted_personal_cycle,
+use crate::{
+    job_worker::{
+        JobRuntimeRoot, JobWorkerContext, LEASE_TTL_SECONDS, run_admitted_personal_cycle,
+    },
+    personal_uia_policy::{self, Budget, Demand, Refusal, Want},
 };
 
 const LAUNCHES: &str = "personal-cycle-launches";
@@ -36,6 +39,8 @@ pub(super) enum LaunchOutcome {
     Uncertain,
     /// The job stays Ready, without a ticket or attempt.
     OwnerBudget,
+    /// As for the budget, but the assistant policy does not allow the start.
+    Policy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,10 +93,20 @@ pub(super) fn start_with_spawner(
     }
     let home = home.canonicalize()?;
     let cwd = workspace.canonicalize()?;
-    if let Err(reason) = crate::personal_uia_budget::preflight(
+    let project = personal_uia_policy::project_id(&cwd);
+    let policy = PolicyScope {
+        project: Some(&project),
+        session: Some(&target.record().canonical_session),
+    };
+    if let Some(reason) = policy_refusal(target, policy) {
+        tracing::warn!(%reason, "Personal UIA cycle was not started because of its policy");
+        return Ok(LaunchOutcome::Policy);
+    }
+    if let Err(reason) = crate::personal_uia_budget::preflight_in(
         target.remote_dir(),
         &target.record().instance,
         &record,
+        policy,
     ) {
         tracing::warn!(%reason, "Personal UIA cycle was not started because of the owner budget");
         return Ok(LaunchOutcome::OwnerBudget);
@@ -153,6 +168,25 @@ pub(super) fn start_with_spawner(
                 LaunchOutcome::Uncertain
             })
         }
+    }
+}
+
+/// Why the assistant policy does not allow this start, whatever its budget.
+/// The budget itself is checked together with the shared one.
+fn policy_refusal(target: &Target, scope: PolicyScope<'_>) -> Option<Refusal> {
+    let Ok(budget) = Budget::open(target.remote_dir(), &target.record().instance) else {
+        return Some(Refusal::Unreadable);
+    };
+    budget
+        .check(&Demand::default(), Want::Work(scope))
+        .err()
+        .filter(|refusal| refuses_start(*refusal))
+}
+
+const fn refuses_start(refusal: Refusal) -> bool {
+    match refusal {
+        Refusal::Paused | Refusal::Scope | Refusal::Mode | Refusal::Unreadable => true,
+        Refusal::Busy | Refusal::Spent | Refusal::NeverFits | Refusal::PriceUnknown => false,
     }
 }
 
@@ -219,11 +253,16 @@ fn run_detached_in_scope(
     };
     // The shared owner budget comes before the profile lane, which holds the
     // profile-wide writer, and before the claim. It replaces none of the checks.
-    let budget = crate::personal_uia_budget::admit(
+    let project = personal_uia_policy::project_id(&cwd);
+    let budget = crate::personal_uia_budget::admit_in(
         target.remote_dir(),
         &target.record().instance,
         &jobs,
         &job,
+        PolicyScope {
+            project: Some(&project),
+            session: Some(&target.record().canonical_session),
+        },
         || {
             check_ticket()?;
             prepared
@@ -500,10 +539,23 @@ mod tests {
     #[test]
     fn a_budget_refusal_is_a_separate_launch_outcome() -> TestResult {
         assert_eq!(
-            serde_json::to_value([LaunchOutcome::NotRequested, LaunchOutcome::OwnerBudget])?,
-            serde_json::json!(["not_requested", "owner_budget"])
+            serde_json::to_value([
+                LaunchOutcome::NotRequested,
+                LaunchOutcome::OwnerBudget,
+                LaunchOutcome::Policy,
+            ])?,
+            serde_json::json!(["not_requested", "owner_budget", "policy"])
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_used_up_budget_is_not_reported_as_the_policy() {
+        assert!(refuses_start(Refusal::Paused));
+        assert!(refuses_start(Refusal::Scope));
+        assert!(refuses_start(Refusal::Unreadable));
+        assert!(!refuses_start(Refusal::Spent));
+        assert!(!refuses_start(Refusal::NeverFits));
     }
 
     #[test]

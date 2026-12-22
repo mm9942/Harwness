@@ -109,6 +109,8 @@ harw uia persona --device DEVICE --instance UIA learning forget --field communic
 
 A policy ends on revocation, when its device grant ends or is replaced, when the device loses its Owner role, or when the budget is used up. After a lost Owner role, only a propose policy with at most 24 hours left can finish, as on any other device. An existing policy with a date keeps that date until the owner configures it again.
 
+`learning conversation --memory off` excludes the current conversation from learning and memory. It discards pending events of this conversation and deletes its stored summary. Values already learned and the messages themselves stay. The exclusion survives a change of the definition and lasts until `--memory on`.
+
 A pause keeps current values. A pin protects every scope of that field against learning. Revocation ends the selected policy and clears pending events for it. To undo a change while retaining the history, use the [reviewed Persona restore](personal-uia-persona-disclosure.md#review-and-restore-a-revision). To remove learned values for a field and scope from all restorable revisions, use `forget`. It also removes that policy. Check receipts and per-source replay protection remain. The operation cannot erase past disclosures, canonical messages, external backups or data still present in an older journal image.
 
 A Persona change invalidates prior disclosure approvals. Use a fresh [purpose-specific grant](personal-uia-persona-disclosure.md) before sending the reviewed projection to a processor.

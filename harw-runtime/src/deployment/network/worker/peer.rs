@@ -14,7 +14,13 @@ pub(super) async fn start(owner: &Owner, lease: &Arc<Lease>) -> Option<OnionSupe
     let peer = owner.settings.peer.as_ref()?;
     let (service, version) = peer.publication.version()?;
     let (remote_service, remote) = owner.settings.outbound.version()?;
-    if service == remote_service || version.locator() == remote.locator() || !lease.confirmed() {
+    // The address in use can be newer than the deployed one. Neither may be
+    // the address of this inlet.
+    if service == remote_service
+        || version.locator() == remote.locator()
+        || version.locator() == owner.destination.locator()
+        || !lease.confirmed()
+    {
         return None;
     }
     let identity = owner

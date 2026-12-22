@@ -1,6 +1,56 @@
 //! Revocable read-only watches of one assistant on work the owner may already
 //! see. Only identifiers, states and times cross. A watch reads no transcript,
 //! sends nothing to its source and cannot approve anything.
+//!
+//! # Contract
+//! 1. Right: the device's own `watches` enrollment, which is off by default
+//!    and needs its schedule release. `sharing_revision` is the revision of
+//!    that release. Without it every request is refused. The device grant must
+//!    also hold `ObserveActivity`.
+//! 2. A watch belongs to the enrollment of one device. A page lists only the
+//!    watches of that device, sorted by ID. `after` and `next` are the last ID
+//!    and `total` is known.
+//! 3. A watch without an end lasts until it is removed. If the device grant
+//!    itself is timed, a `Create` without `expires_at` or with an end after
+//!    that grant is `Protected`.
+//! 4. `revision` counts changes of the definition, never observations. It
+//!    stays 1 and a removal answers 2. Status, events and freshness change
+//!    without it.
+//! 5. Repeating an identical `Create` returns the same row while the watch is
+//!    untouched (active, no event). Otherwise it is a `Conflict`. So are the
+//!    removal of a missing watch or of another revision, and a wrong or
+//!    expired review. A source which cannot be proven visible is `Protected`,
+//!    without a reason.
+//! 6. Only this coordinator is served now. A `node` naming another node and
+//!    the source `Node` are `Protected` until sessions of other nodes can be
+//!    observed and their presence can be read.
+//! 7. Source IDs: `Session` is the ID of a hosted session. `Project` is the
+//!    `project_key` of a session or project row, only for a trusted folder.
+//!    `Job` is the ID of a stored job. `Goal` is the goal ID of a driven goal.
+//!    `Work` is a handle of the work list, only of jobs and cycles. Schedules
+//!    and their runs already reach the inbox themselves. `Approvals` is the
+//!    work of this assistant which waits for a decision.
+//! 8. Events: `Waiting` needs an input or an approval. `Completed` means that
+//!    a job, goal or work was reported finished. For a session it only means
+//!    that it stopped working and is ready, never that its turn succeeded.
+//!    `Failed` includes a timeout. `Blocked` cannot continue by itself, also a
+//!    session interrupted by a restart of the host. `Stale` is an unknown
+//!    outcome or a source which was not verified for 10 minutes. `Unreachable`
+//!    is a source which could not be read for at least 60 seconds after it had
+//!    been read. Cancelled work gives no event. The field `Title` exists only
+//!    for `Session` and `Project`, otherwise the watch is `Protected`.
+//! 9. A condition which a single source, not a project, already has when it is
+//!    first read is reported once.
+//! 10. Freshness: `Unverified` was never read. `Stale` was last verified more
+//!     than 10 minutes, plus `poll_seconds`, ago. `Unreachable` means that the
+//!     last read failed. A gap says that events since then may be missing and
+//!     that the state was taken again from the current one: `CursorLost` if the
+//!     stored position is gone, `CursorReset` if the source moved in a way the
+//!     position cannot explain, `SourceUnavailable` if it could not be read.
+//!     The latest gap stays visible.
+//! 11. Inbox: one entry per event, also after a restart. Jobs, goals, work and
+//!     approvals share the entry of the work notice. Losing the source ends
+//!     the watch as `AccessLost` with one entry, which `events` does not count.
 
 use std::{
     collections::HashSet,
@@ -61,7 +111,9 @@ pub enum AssistantWatchSource {
 }
 
 impl AssistantWatchSource {
-    fn valid(&self) -> bool {
+    /// Whether the reference fits the wire. A writer checks it before storing.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         let known =
             |node: &Option<NodeId>| node.as_ref().is_none_or(|node| scope_id(node.as_str()));
         match self {
@@ -110,7 +162,9 @@ pub enum AssistantWatchPredicate {
 }
 
 impl AssistantWatchPredicate {
-    fn valid_for(&self, source: &AssistantWatchSource) -> bool {
+    /// Whether this source can report it. A writer checks it before storing.
+    #[must_use]
+    pub fn valid_for(&self, source: &AssistantWatchSource) -> bool {
         use AssistantWatchEvent as E;
         use AssistantWatchSource as S;
         match self {
@@ -230,7 +284,6 @@ impl AssistantWatchRow {
             && past(self.gap.map(|gap| gap.since))
             && past(self.last_event_at)
             && self.last_event_at.is_some() == (self.events > 0)
-            && (self.expires_at.is_some() || self.max_events.is_some())
     }
 }
 
@@ -238,7 +291,8 @@ impl AssistantWatchRow {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantWatchChange {
     /// The client chooses the ID, so a repeated request cannot create a
-    /// second watch. At least one stop condition is required.
+    /// second watch. Without expires_at and max_events the watch lasts until
+    /// it is removed.
     Create {
         id: String,
         source: AssistantWatchSource,
@@ -255,20 +309,16 @@ pub enum AssistantWatchChange {
 }
 
 impl AssistantWatchChange {
-    fn valid(&self) -> bool {
+    /// Whether the change fits the wire. The local command checks it as well.
+    #[must_use]
+    pub fn valid(&self) -> bool {
         match self {
             Self::Create {
                 id,
                 source,
                 predicate,
-                expires_at,
-                max_events,
-            } => {
-                id_valid(id)
-                    && source.valid()
-                    && predicate.valid_for(source)
-                    && (expires_at.is_some() || max_events.is_some())
-            }
+                ..
+            } => id_valid(id) && source.valid() && predicate.valid_for(source),
             Self::Remove { id, expected } => id_valid(id) && (1..u64::MAX).contains(expected),
         }
     }
@@ -603,7 +653,8 @@ mod tests {
         page_of(lost)?.validate_for(&request)?;
         let mut endless = seen.clone();
         endless.expires_at = None;
-        assert!(page_of(endless)?.validate_for(&request).is_err());
+        assert!(endless.max_events.is_none());
+        page_of(endless)?.validate_for(&request)?;
         let mut uncounted = seen.clone();
         uncounted.last_event_at = None;
         assert!(page_of(uncounted)?.validate_for(&request).is_err());
@@ -614,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_needs_a_stop_condition_and_a_fitting_predicate() -> TestResult {
+    fn a_watch_may_last_until_removed_and_needs_a_fitting_predicate() -> TestResult {
         use AssistantWatchEvent::*;
         let events = |on| AssistantWatchPredicate::Events { on };
         let node = || -> TestResult<AssistantWatchSource> {
@@ -655,7 +706,18 @@ mod tests {
         if let AssistantWatchChange::Create { expires_at, .. } = &mut endless {
             *expires_at = None;
         }
-        assert!(apply(endless, 150)?.validate().is_err());
+        let endless = apply(endless, 150)?;
+        endless.validate()?;
+        round(&endless)?;
+        let mut lasting = row("build")?;
+        lasting.expires_at = None;
+        let answer = reply(
+            &endless,
+            AssistantWatchesResult::Applied {
+                row: Box::new(lasting),
+            },
+        )?;
+        answer.validate_for(&endless)?;
         strict(
             &apply(create()?, 150)?,
             &["/action", "/action/change", "/action/change/source"],

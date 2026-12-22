@@ -614,9 +614,10 @@ mod tests {
             cwd: fixed.cwd,
             argv: vec!["/usr/bin/bash".into(), "-c".into(), "id".into()],
         };
+        let expression = spec("id").expect("valid expression");
         assert_ne!(
-            spec("id").expect("expression").digest(),
-            command.digest()
+            expression.digest().expect("expression digest"),
+            command.digest().expect("argv digest")
         );
     }
 

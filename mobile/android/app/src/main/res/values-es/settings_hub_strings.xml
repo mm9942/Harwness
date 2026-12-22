@@ -23,7 +23,7 @@
     <string name="settings_hub_commands">Comandos del servidor</string>
     <string name="settings_hub_commands_detail">Comandos del perfil de nube y ayuda sobre comandos de la TUI</string>
     <string name="settings_hub_knowledge">Conocimiento y planificación</string>
-    <string name="settings_hub_knowledge_detail">Solo estado de la nube; las vistas de lectura locales aún no están disponibles</string>
+    <string name="settings_hub_knowledge_detail">Memoria en este teléfono y estado de la nube</string>
     <string name="settings_hub_termux_detail">Ejecuta comandos en Termux en este dispositivo</string>
     <string name="settings_hub_app_section">Aplicación, actualizaciones y diagnóstico</string>
     <string name="settings_hub_notifications">Notificaciones</string>

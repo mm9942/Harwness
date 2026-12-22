@@ -337,6 +337,17 @@ impl Chat {
                 }
                 for row in rows {
                     view.rows.push(self.schedule_row(row));
+                    // The runs have their own release, so this is a new read.
+                    if row.runs > 0 {
+                        view.options.push(option(
+                            &format!("{} · {}", self.runs_title(), row.id),
+                            Command::Notebook(NotebookCommand::Runs {
+                                schedule: row.id.clone(),
+                                after: None,
+                                review: None,
+                            }),
+                        ));
+                    }
                 }
                 if let Some(offset) = next_offset {
                     data["page_review"] = json!(follow);

@@ -23,6 +23,7 @@
     <string name="device_memory_save">Guardar</string>
     <string name="device_memory_reload">Cargar la versión guardada</string>
     <string name="device_memory_stored_now">Guardado ahora (revisión %1$s). Al guardar se sustituye por tu texto de arriba.</string>
+    <string name="device_memory_edit_gone">Este recuerdo ya no existe. Al guardar, tu texto se guarda como un recuerdo nuevo.</string>
     <string name="device_memory_forget">Olvidar</string>
     <string name="device_memory_forget_title">¿Olvidar este recuerdo?</string>
     <string name="device_memory_forget_detail">El texto se borra de este teléfono. Lo que un modelo ya recibió no se puede recuperar.</string>

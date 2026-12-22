@@ -3428,6 +3428,341 @@ async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -
     Ok(())
 }
 
+/// An authenticated DoD read visit and the features its hello granted.
+async fn dod_visit(
+    host: &SessionHost,
+    identity: ClientIdentity,
+    current: bool,
+    requested: &[&str],
+) -> TestResult<(HostConnection, Vec<String>)> {
+    let mut connection = host.connect(identity)?;
+    if current {
+        connection.dod_read_current = Some(Arc::new(|| true));
+    }
+    let hello = connection
+        .hello(HelloParams {
+            client_label: "dod-history".into(),
+            wire_minor: harw_protocol::dod::WIRE_MINOR,
+            features: requested.iter().map(|name| (*name).to_owned()).collect(),
+            requested_caps: None,
+        })
+        .await?;
+    Ok((connection, hello.features))
+}
+
+/// Parallel tests share the two process-wide read permits. Only `Busy` is
+/// tried again.
+async fn dod_read_when_free(
+    connection: &HostConnection,
+    request: &harw_protocol::dod::SnapshotRequest,
+) -> Result<harw_protocol::dod::Snapshot, PortError> {
+    for _ in 0..500 {
+        match connection.dod_snapshot(request.clone()).await {
+            Err(PortError::Busy(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
+            answer => return answer,
+        }
+    }
+    Err(PortError::Busy("DoD read stayed busy".into()))
+}
+
+fn dod_json_bytes<T: serde::Serialize>(value: &T) -> TestResult<usize> {
+    Ok(serde_json::to_vec(value)?.len())
+}
+
+#[tokio::test]
+async fn dod_history_is_negotiated_separately_on_every_visit() -> TestResult {
+    use harw_protocol::{channel::ClientChannel, dod, session_wire::features};
+
+    let fx = fixture()?;
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let grant = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
+    let page = dod::HistoryPage {
+        rows: Vec::new(),
+        next_before: None,
+        cursor_lost: false,
+        total: 0,
+        oldest_unix: None,
+        unreadable_lines: 0,
+        complete: true,
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let provider: crate::dod_read::DodReadProvider = {
+        let reads = Arc::clone(&reads);
+        let page = page.clone();
+        Arc::new(move |request, _| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let mut snapshot = dod::Snapshot::no_assignments();
+            snapshot.history = request.history.is_some().then(|| page.clone());
+            Ok(snapshot)
+        })
+    };
+    fx.host.install_dod_owner(grant, provider, false, None)?;
+    let both = [features::DOD_READ_V1, features::DOD_HISTORY_V1];
+    let ordinary = dod::SnapshotRequest::default();
+    let origin = dod::SnapshotRequest {
+        include_origin: true,
+        ..dod::SnapshotRequest::default()
+    };
+    let history = dod::SnapshotRequest {
+        history: Some(dod::HistoryRequest::default()),
+        ..dod::SnapshotRequest::default()
+    };
+    let full = dod::SnapshotRequest {
+        include_origin: true,
+        ..history.clone()
+    };
+    let not_negotiated = PortError::Denied("DoD history not negotiated".into());
+
+    // No inbox is mounted, and none is needed.
+    let (visit, granted) = dod_visit(&fx.host, dod_phone_identity()?, true, &both).await?;
+    assert_eq!(granted, both);
+    assert_eq!(
+        dod_read_when_free(&visit, &full).await?.history,
+        Some(page.clone())
+    );
+    assert_eq!(dod_read_when_free(&visit, &ordinary).await?.history, None);
+    let served = reads.load(Ordering::SeqCst);
+    let assigned = dod::SnapshotRequest {
+        include_origin: true,
+        ..dod::SnapshotRequest::assigned()
+    };
+    assert!(matches!(
+        visit.dod_snapshot(assigned).await,
+        Err(PortError::Protocol(_))
+    ));
+    // A summary visit stays closed whatever else it negotiated.
+    visit.dod_overview.negotiated.store(true, Ordering::Release);
+    assert_eq!(
+        visit.dod_snapshot(full.clone()).await.err(),
+        Some(PortError::Denied("overview visit is summary only".into()))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), served);
+
+    // A reconnect that does not ask again, or an older client.
+    let (visit, granted) = dod_visit(
+        &fx.host,
+        dod_phone_identity()?,
+        true,
+        &[features::DOD_READ_V1],
+    )
+    .await?;
+    assert_eq!(granted, [features::DOD_READ_V1]);
+    assert_eq!(dod_read_when_free(&visit, &ordinary).await?.history, None);
+    let served = reads.load(Ordering::SeqCst);
+    for request in [&origin, &history, &full] {
+        assert_eq!(
+            visit.dod_snapshot(request.clone()).await.err(),
+            Some(not_negotiated.clone())
+        );
+    }
+
+    // The feature never stands in for the read right itself.
+    let (visit, granted) = dod_visit(
+        &fx.host,
+        dod_phone_identity()?,
+        true,
+        &[features::DOD_HISTORY_V1],
+    )
+    .await?;
+    assert!(granted.is_empty());
+    assert!(matches!(
+        visit.dod_snapshot(full.clone()).await,
+        Err(PortError::Denied(_))
+    ));
+
+    let mut other_device = dod_phone_identity()?;
+    other_device.device = Some(DeviceId::try_from_str("phone-b")?);
+    let mut other_node = dod_phone_identity()?;
+    other_node.authenticated_node = Some(harw_types::NodeId::try_from_str("node-b")?);
+    let mut other_key = dod_phone_identity()?;
+    other_key.authenticated_key_fingerprint = Some([0x13; 32]);
+    for (identity, current) in [
+        (dod_phone_identity()?, false),
+        (other_device, true),
+        (other_node, true),
+        (other_key, true),
+    ] {
+        let (visit, granted) = dod_visit(&fx.host, identity, current, &both).await?;
+        assert!(granted.is_empty());
+        for request in [&ordinary, &full] {
+            assert!(matches!(
+                visit.dod_snapshot(request.clone()).await,
+                Err(PortError::Denied(_))
+            ));
+        }
+    }
+
+    // The decision visit refuses the whole hello.
+    let mut decision = fx.host.connect_client_domain(
+        dod_phone_identity()?,
+        ClientChannel::DodAction,
+        Arc::new(|write| write()),
+    )?;
+    decision.bind_transport_admission(Arc::new(|| true));
+    decision.dod_read_current = Some(Arc::new(|| true));
+    let refused = decision
+        .hello(HelloParams {
+            client_label: "dod-history-decision".into(),
+            wire_minor: dod::WIRE_MINOR,
+            features: [
+                features::DOD_READ_V1,
+                features::DOD_INBOX_V1,
+                features::DOD_ANSWER_V1,
+                features::DOD_HISTORY_V1,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            requested_caps: Some(ClientCaps::OBSERVE),
+        })
+        .await;
+    assert_eq!(
+        refused.err(),
+        Some(PortError::Denied("unexpected client channel hello".into()))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), served);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_dod_snapshot_fits_one_session_message() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+
+    const KIB: usize = 1024;
+    // harw-session-ws: `DEFAULT_MAX_MESSAGE_BYTES`.
+    const MAX_MESSAGE: usize = 1024 * KIB;
+    // harw-runtime, dod_watch/origin.rs: `MAX_ORIGINS` and `MAX_SNAPSHOT`.
+    const MAX_ORIGINS: usize = 96 * KIB;
+    const MAX_SNAPSHOT: usize = 768 * KIB;
+    // Budget of one history page in plan 29, security center.
+    const MAX_HISTORY: usize = 128 * KIB;
+
+    let origin = dod::FindingOrigin {
+        facts: [
+            dod::OriginKind::User,
+            dod::OriginKind::Process,
+            dod::OriginKind::Service,
+            dod::OriginKind::Container,
+            dod::OriginKind::Path,
+        ]
+        .into_iter()
+        .map(|kind| dod::OriginFact {
+            kind,
+            value: Some("v".repeat(240)),
+            certainty: dod::OriginCertainty::Observed,
+            reason: None,
+        })
+        .collect(),
+        first_seen_unix: Some(1),
+        occurrences: Some(2),
+    };
+    let mut snapshot = dod::Snapshot::no_assignments();
+    snapshot.as_of_unix = 1;
+    snapshot.source = dod::ExportSource::System;
+    snapshot.health = dod::ReadState::Readable;
+    snapshot.health_written_unix = Some(1);
+    snapshot.health_stale = Some(false);
+    snapshot.findings_state = dod::ReadState::Readable;
+    // A control character takes six bytes in JSON, the most of any byte.
+    snapshot.sensors = (0..dod::MAX_SENSORS)
+        .map(|index| dod::SensorRow {
+            id: format!("sensor-{index}"),
+            state: dod::SensorState::Degraded,
+            last_ok_unix: Some(1),
+            readings: 1,
+            errors: 1,
+            readings_reported: true,
+            errors_reported: true,
+            reason: Some("\u{1}".repeat(dod::MAX_LABEL_BYTES)),
+            detail: None,
+        })
+        .collect();
+    snapshot.findings = (0..dod::MAX_FINDINGS)
+        .map(|index| dod::FindingRow {
+            id: format!("finding-{index}"),
+            rule: "listener-new".into(),
+            severity: "high".into(),
+            observed_unix: 1,
+            summary: "\u{1}".repeat(dod::MAX_SUMMARY_BYTES),
+            instance: None,
+            sequence: None,
+            scope_obfuscated: false,
+            basis: None,
+            sensor: None,
+            record_digest: None,
+            containment: None,
+            attribution: None,
+            origin: Some(origin.clone()),
+        })
+        .collect();
+    let history = dod::HistoryPage {
+        rows: (0..dod::MAX_HISTORY_ROWS)
+            .map(|index| dod::IncidentEntry {
+                id: format!("entry-{index}"),
+                kind: dod::IncidentKind::Group,
+                incident_id: Some(4),
+                rule: Some("listener-new".into()),
+                severity: Some("high".into()),
+                summary: Some("s".repeat(dod::MAX_SUMMARY_BYTES)),
+                first_unix: 1,
+                last_unix: 1,
+                reports: 16,
+                findings: vec!["f".repeat(64); dod::MAX_ENTRY_FINDINGS],
+                outcome: Some(dod::IncidentOutcome::Verdict),
+                origin: Some(origin.clone()),
+            })
+            .collect(),
+        next_before: Some(dod::HistoryCursor::try_from("e1.41".to_owned())?),
+        cursor_lost: false,
+        total: 512,
+        oldest_unix: Some(1),
+        unreadable_lines: 0,
+        complete: true,
+    };
+    assert!(dod_json_bytes(&origin)? * dod::MAX_FINDINGS <= MAX_ORIGINS);
+    assert!(dod_json_bytes(&history)? <= MAX_HISTORY);
+    snapshot.history = Some(history);
+    let provided = dod_json_bytes(&snapshot)?;
+    assert!(
+        (640 * KIB..=MAX_SNAPSHOT).contains(&provided),
+        "snapshot of {provided} bytes"
+    );
+
+    let fx = fixture()?;
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let grant = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
+    let provider: crate::dod_read::DodReadProvider = {
+        let snapshot = snapshot.clone();
+        Arc::new(move |_, _| Ok(snapshot.clone()))
+    };
+    fx.host.install_dod_owner(grant, provider, false, None)?;
+    let (visit, _) = dod_visit(
+        &fx.host,
+        dod_phone_identity()?,
+        true,
+        &[features::DOD_READ_V1, features::DOD_HISTORY_V1],
+    )
+    .await?;
+    let request = dod::SnapshotRequest {
+        include_origin: true,
+        history: Some(dod::HistoryRequest::default()),
+        ..dod::SnapshotRequest::default()
+    };
+    let answer = dod_read_when_free(&visit, &request).await?;
+    assert!(answer == snapshot, "the host changed the snapshot");
+
+    let message = dod_json_bytes(&harw_protocol::ResponseEnvelope {
+        jsonrpc: "2.0".into(),
+        id: "1".into(),
+        result: Some(serde_json::to_value(&answer)?),
+        error: None,
+    })?;
+    assert!(message <= MAX_MESSAGE, "message of {message} bytes");
+    // A snapshot that uses its whole budget fits as well.
+    assert!(MAX_SNAPSHOT + (message - provided) <= MAX_MESSAGE);
+    Ok(())
+}
+
 #[tokio::test]
 async fn live_catalog_epoch_preserves_ordinary_approval_replay_and_owner_fences() -> TestResult {
     use std::num::NonZeroU64;

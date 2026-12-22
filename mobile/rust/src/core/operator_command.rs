@@ -1,4 +1,5 @@
-//! Independent, fixed-profile human commands over the current mobile Onion owner.
+//! Independent human commands over the current mobile Onion owner: fixed profiles
+//! and separately granted shell expression profiles.
 
 use std::{
     future::Future,
@@ -9,12 +10,13 @@ use std::{
     },
 };
 
+use harw_protocol::operator_command::valid_expression;
 use harw_session_remote::{ConnectFailure, ConnectFailureKind};
 use harwness_sdk::{
     ConnectionProfile, NodeContext, OperatorCommandChannel, OperatorCommandClient,
-    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent, OperatorCommandProfile,
-    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, RemoteConnectErrorKind,
-    SdkError,
+    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
+    OperatorCommandExpressionProfile, OperatorCommandProfile, OperatorCommandReceipt,
+    OperatorCommandState, OperatorCommandStatus, RemoteConnectErrorKind, SdkError,
 };
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -137,6 +139,27 @@ impl From<&OperatorCommandProfile> for MobileCommandProfile {
             account: profile.account.clone(),
             cwd: profile.cwd.clone(),
             argv: profile.argv.clone(),
+        }
+    }
+}
+
+/// A profile for shell expressions that the operator of this source enabled.
+/// `cwds` are the working directories the user may choose from.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileCommandExpressionProfile {
+    pub id: String,
+    pub account: String,
+    pub cwds: Vec<String>,
+    pub interpreter: Vec<String>,
+}
+
+impl From<&OperatorCommandExpressionProfile> for MobileCommandExpressionProfile {
+    fn from(profile: &OperatorCommandExpressionProfile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            account: profile.account.clone(),
+            cwds: profile.cwds.clone(),
+            interpreter: profile.interpreter.clone(),
         }
     }
 }
@@ -422,6 +445,7 @@ impl MobileCommandSource {
                     .iter()
                     .map(MobileCommandProfile::from)
                     .collect(),
+                expressions: connection.expression_profiles().to_vec(),
                 consumed: AtomicBool::new(false),
             }))
         })
@@ -462,7 +486,28 @@ async fn on_runtime<T: Send + 'static>(
 pub struct MobileCommandCatalog {
     source: Arc<MobileCommandSource>,
     profiles: Vec<MobileCommandProfile>,
+    expressions: Vec<OperatorCommandExpressionProfile>,
     consumed: AtomicBool,
+}
+
+impl MobileCommandCatalog {
+    /// Spend this catalog on one reviewed run.
+    fn consume(&self, reviewed: Reviewed) -> Result<Arc<MobileCommandRun>> {
+        if self.consumed.swap(true, Ordering::AcqRel) {
+            return Err(MobileCommandError::Invalid);
+        }
+        Ok(Arc::new(MobileCommandRun {
+            source: self.source.clone(),
+            reviewed,
+            entry: OnceLock::new(),
+            state: Mutex::new(RunState::Prepared),
+        }))
+    }
+}
+
+/// The folder must be offered by the profile and the text must fit unchanged.
+fn accepts_selection(cwds: &[String], cwd: &str, expression: &str) -> bool {
+    cwds.iter().any(|offered| offered == cwd) && valid_expression(expression)
 }
 
 #[uniffi::export]
@@ -479,22 +524,59 @@ impl MobileCommandCatalog {
             .iter()
             .find(|p| p.id == profile_id)
             .ok_or(MobileCommandError::Invalid)?;
-        if self.consumed.swap(true, Ordering::AcqRel) {
-            return Err(MobileCommandError::Invalid);
-        }
-        Ok(Arc::new(MobileCommandRun {
-            source: self.source.clone(),
-            reviewed: profile.clone(),
-            entry: OnceLock::new(),
-            state: Mutex::new(RunState::Prepared),
-        }))
+        self.consume(Reviewed::Fixed(profile.clone()))
     }
+
+    /// Profiles that run a shell expression. Empty unless the operator enabled them.
+    pub fn expression_profiles(&self) -> Vec<MobileCommandExpressionProfile> {
+        self.expressions
+            .iter()
+            .map(MobileCommandExpressionProfile::from)
+            .collect()
+    }
+
+    /// Whether this exact text can be reviewed and run as a shell expression.
+    pub fn accepts_expression(&self, expression: String) -> bool {
+        valid_expression(&expression)
+    }
+
+    /// Bind the exact text and folder the user confirmed to a displayed profile.
+    /// A refused text or folder leaves this catalog usable.
+    pub fn prepare_expression(
+        &self,
+        profile_id: String,
+        cwd: String,
+        expression: String,
+    ) -> Result<Arc<MobileCommandRun>> {
+        self.source.require_live()?;
+        let profile = self
+            .expressions
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .filter(|profile| accepts_selection(&profile.cwds, &cwd, &expression))
+            .ok_or(MobileCommandError::Invalid)?;
+        self.consume(Reviewed::Expression {
+            profile: profile.clone(),
+            cwd,
+            expression,
+        })
+    }
+}
+
+/// What the user confirmed. It has no Debug, so the text stays out of logs.
+enum Reviewed {
+    Fixed(MobileCommandProfile),
+    Expression {
+        profile: OperatorCommandExpressionProfile,
+        cwd: String,
+        expression: String,
+    },
 }
 
 #[derive(uniffi::Object)]
 pub struct MobileCommandRun {
     source: Arc<MobileCommandSource>,
-    reviewed: MobileCommandProfile,
+    reviewed: Reviewed,
     entry: OnceLock<StoredReceipt>,
     state: Mutex<RunState>,
 }
@@ -563,17 +645,33 @@ impl MobileCommandRun {
             }
             *state = RunState::Finished;
             let mut connection = run.source.connected().await?;
-            let profile = &run.reviewed;
-            require_reviewed_profile(
-                profile,
-                connection.profiles().iter().map(MobileCommandProfile::from),
-            )?;
-            run.source.require_live()?;
-            let mut intent =
-                run.source
-                    .client
-                    .prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
-            let receipt = StoredReceipt::new(&intent.receipt(), &profile.id, &profile.cwd);
+            let client = &run.source.client;
+            // The stored receipt names the profile and folder, never the text.
+            let (mut intent, id, cwd) = match &run.reviewed {
+                Reviewed::Fixed(profile) => {
+                    require_reviewed_profile(
+                        profile,
+                        connection.profiles().iter().map(MobileCommandProfile::from),
+                    )?;
+                    run.source.require_live()?;
+                    let intent =
+                        client.prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
+                    (intent, &profile.id, &profile.cwd)
+                }
+                Reviewed::Expression {
+                    profile,
+                    cwd,
+                    expression,
+                } => {
+                    if !connection.expression_profiles().contains(profile) {
+                        return Err(MobileCommandError::ProfileChanged);
+                    }
+                    run.source.require_live()?;
+                    let intent = client.prepare_expression(profile, cwd, expression)?;
+                    (intent, &profile.id, cwd)
+                }
+            };
+            let receipt = StoredReceipt::new(&intent.receipt(), id, cwd);
             let entry = run.source.receipts.save_before(&receipt, || {
                 run.entry
                     .set(receipt.clone())
@@ -701,3 +799,20 @@ impl MobileCommandRun {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod expression_tests {
+    use super::*;
+
+    #[test]
+    fn an_expression_needs_an_offered_folder_and_unchanged_plain_text() {
+        let cwds = ["scratch".to_owned(), "reports".to_owned()];
+        assert!(accepts_selection(&cwds, "reports", "uname -a |\n\twc -c "));
+        assert!(!accepts_selection(&cwds, "/root", "id"));
+        assert!(!accepts_selection(&[], "scratch", "id"));
+        for refused in ["", " \n", "-x id", "+x id", "a\rb", "a\u{1b}b"] {
+            assert!(!accepts_selection(&cwds, "scratch", refused), "{refused:?}");
+        }
+        assert!(!accepts_selection(&cwds, "scratch", &"\u{e4}".repeat(2049)));
+    }
+}

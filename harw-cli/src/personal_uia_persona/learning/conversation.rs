@@ -139,11 +139,12 @@ impl Conversation<'_> {
             if !live() {
                 return false;
             }
+            // A failed write can still have replaced the file.
+            included.set(remember);
             let stored = set_held(self.directory, session, remember)
                 .map_err(|_| self.unavailable())
                 .and_then(|()| {
                     if remember {
-                        included.set(true);
                         Ok(())
                     } else {
                         erase(self.directory).map_err(|_| self.unfinished())

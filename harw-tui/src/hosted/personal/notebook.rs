@@ -6,6 +6,7 @@ use harw_protocol::uia::{
     ASSISTANT_NOTE_BYTES, ASSISTANT_NOTE_CHECKLIST, ASSISTANT_NOTE_TAGS, AssistantChecklistItem,
     AssistantNoteContent, AssistantNotebook2Change, AssistantNotebook2Edit,
 };
+use harw_types::WorkId;
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
@@ -43,6 +44,19 @@ pub enum NotebookCommand {
     },
     /// Only offered while the host provides the complete notebook.
     Full(FullNote),
+    /// Completed runs of one schedule. They have their own release, so only a
+    /// first page omits the review.
+    Runs {
+        schedule: String,
+        after: Option<WorkId>,
+        review: Option<String>,
+    },
+    /// Keep the shown result of one run as a note. Sent once.
+    SaveRun {
+        schedule: String,
+        run: WorkId,
+        review: String,
+    },
 }
 
 /// Complete notes. Every change is reviewed by the host before the separate

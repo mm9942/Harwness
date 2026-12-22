@@ -168,4 +168,25 @@
     <string name="uia_teams_hint_artifacts">One digest with 64 hex digits per line. List exactly the content that the grant approves. The server does not show the digests here.</string>
     <string name="uia_teams_until_grant">As long as the grant</string>
     <string name="uia_teams_pick_coordinator">Who coordinates team %1$s? So far: %2$s</string>
+    <string name="uia_teams_task">Give one task to several assistants</string>
+    <string name="uia_teams_task_pick">Choose at least two assistants. Each one gets the same task with its own limits.</string>
+    <string name="uia_teams_task_total">All together at most: tokens %1$s, seconds %2$s</string>
+    <string name="uia_teams_task_shares">Every one of these assistants can then read this content:</string>
+    <string name="uia_teams_task_partial">The task was not accepted for every assistant. Nothing is repeated by itself.</string>
+    <string name="uia_teams_task_none">%1$s: no accepted work is recorded</string>
+    <string name="uia_teams_do_task">Give one task to %1$s assistants in team %2$s: %3$s</string>
+    <string name="uia_teams_artifacts_listed">The grant approves exactly this shared content. It is sent like this and cannot be changed.</string>
+    <string name="uia_teams_compare">Compare all answers</string>
+    <string name="uia_teams_comparison">Comparison of the answers</string>
+    <string name="uia_teams_compare_hint">Every answer is a statement of its assistant and unverified. Nothing here decides which one is right.</string>
+    <string name="uia_teams_compare_single">There is no other answer to this task yet.</string>
+    <string name="uia_teams_compare_limited">There are more answers than one comparison shows.</string>
+    <string name="uia_teams_compare_omitted">This result is too long for the comparison. Open it on its own to read it.</string>
+    <string name="uia_teams_mark_disagreement">Disagreement</string>
+    <string name="uia_teams_mark_unresolved">Unresolved</string>
+    <string name="uia_teams_mark_missing">without a result</string>
+    <string name="uia_teams_critique">Critique of a result</string>
+    <string name="uia_teams_critique_hint">These unused grants let another assistant check one of the results.</string>
+    <string name="uia_teams_critique_server">No unused grant lets another assistant check one of these results. This command on the server drafts one and grants nothing yet:</string>
+    <string name="uia_teams_critique_command" translatable="false">harw uia team --device %1$s compare critique --contribution %2$s --recipient ASSISTANT --max-tokens N --wall-secs N --expires-at TIME --result FILE --grant FILE</string>
 </resources>

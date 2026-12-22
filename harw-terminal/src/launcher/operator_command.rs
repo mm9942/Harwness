@@ -1,4 +1,4 @@
-//! Dedicated fixed-profile launcher for human noninteractive jobs.
+//! Dedicated launcher for human noninteractive jobs of one configured profile.
 
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use harw_job_core::ExitOutcome;
 use harw_job_exec::{OwnerHostStdio, TerminalDirectoryIdentity, TerminalTrace};
-use harw_protocol::operator_command::{ProfileInfo, is_owner_host_profile};
+use harw_protocol::operator_command::{
+    ExpressionProfile, ProfileInfo, Refusal, is_owner_host_profile,
+};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::Deserialize;
@@ -27,14 +29,95 @@ use crate::{ExecutionScope, local, state};
 
 const MAX_WORKERS: usize = 6;
 
+/// The protected file as written. Exactly one of `profile` and `expression`
+/// must be set.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct ConfigFile {
     #[serde(default)]
     execution_scope: ExecutionScope,
     uid: u32,
     gateway_uid: u32,
-    profile: ProfileInfo,
+    #[serde(default)]
+    profile: Option<ProfileInfo>,
+    #[serde(default)]
+    expression: Option<ExpressionProfile>,
+    workspace: Option<PathBuf>,
+    cgroup_root: PathBuf,
+    state_dir: PathBuf,
+    state_dir_identity: TerminalDirectoryIdentity,
+    socket: PathBuf,
+    trampoline: PathBuf,
+}
+
+/// The one thing this launcher may run.
+enum Offer {
+    Fixed(ProfileInfo),
+    /// The interpreter is fixed. Each request adds one expression argument.
+    Expression(ExpressionProfile),
+}
+
+impl Offer {
+    fn new(
+        profile: Option<ProfileInfo>,
+        expression: Option<ExpressionProfile>,
+    ) -> io::Result<Self> {
+        match (profile, expression) {
+            (Some(profile), None) => Ok(Self::Fixed(profile)),
+            (None, Some(profile)) => Ok(Self::Expression(profile)),
+            _ => Err(io::Error::other(
+                "operator command launcher needs exactly one profile",
+            )),
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Fixed(profile) => &profile.id,
+            Self::Expression(profile) => &profile.id,
+        }
+    }
+
+    fn account(&self) -> &str {
+        match self {
+            Self::Fixed(profile) => &profile.account,
+            Self::Expression(profile) => &profile.account,
+        }
+    }
+
+    fn argv(&self) -> &[String] {
+        match self {
+            Self::Fixed(profile) => &profile.argv,
+            Self::Expression(profile) => &profile.interpreter,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Fixed(profile) => profile.is_valid(),
+            Self::Expression(profile) => profile.is_valid(),
+        }
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
+        match self {
+            Self::Fixed(profile) => profile.fingerprint(),
+            Self::Expression(profile) => profile.fingerprint(),
+        }
+    }
+
+    /// The arguments after the program. An expression stays exactly one
+    /// argument after the interpreter's trailing `-c`.
+    fn arguments(&self, expression: Option<String>) -> Vec<String> {
+        self.argv()[1..].iter().cloned().chain(expression).collect()
+    }
+}
+
+struct Config {
+    execution_scope: ExecutionScope,
+    uid: u32,
+    gateway_uid: u32,
+    offer: Offer,
     workspace: Option<PathBuf>,
     cgroup_root: PathBuf,
     state_dir: PathBuf,
@@ -52,14 +135,26 @@ impl Config {
                 "operator command launcher config is oversized",
             ));
         }
-        let config: Self = serde_json::from_slice(&bytes)?;
+        let file: ConfigFile = serde_json::from_slice(&bytes)?;
+        let config = Self {
+            execution_scope: file.execution_scope,
+            uid: file.uid,
+            gateway_uid: file.gateway_uid,
+            offer: Offer::new(file.profile, file.expression)?,
+            workspace: file.workspace,
+            cgroup_root: file.cgroup_root,
+            state_dir: file.state_dir,
+            state_dir_identity: file.state_dir_identity,
+            socket: file.socket,
+            trampoline: file.trampoline,
+        };
         if !config
             .execution_scope
             .permits_uid_pair(config.gateway_uid, config.uid)
             || config.uid != rustix::process::getuid().as_raw()
             || config.uid != rustix::process::geteuid().as_raw()
-            || !config.profile.is_valid()
-            || is_owner_host_profile(&config.profile.id)
+            || !config.offer.is_valid()
+            || is_owner_host_profile(config.offer.id())
                 != (config.execution_scope == ExecutionScope::OwnerHost)
             || config
                 .workspace
@@ -87,7 +182,7 @@ impl Config {
             state::root_private_dir(&config.state_dir)?;
             local::check_owner_socket_path(&config.socket)?;
         }
-        let program = Path::new(&config.profile.argv[0]);
+        let program = Path::new(&config.offer.argv()[0]);
         for path in [program, &config.trampoline, Path::new("/usr/bin/true")] {
             verify_executable(path)?;
         }
@@ -129,7 +224,7 @@ pub fn serve(config: &Path) -> io::Result<()> {
     )?;
     let launcher = Arc::new(Launcher {
         profile: config
-            .profile
+            .offer
             .fingerprint()
             .map_err(|_| io::Error::other("invalid launch profile"))?,
         custody: cgroups.authority()?,
@@ -258,12 +353,22 @@ impl Launcher {
                 local::FAILED
             }]);
         }
-        if operation != command::PREPARE {
-            return Err(io::Error::other("invalid operator command operation"));
-        }
-        self.cgroups.check_available()?;
+        let expression = match (&self.config.offer, operation) {
+            (Offer::Fixed(_), command::PREPARE) => {
+                self.cgroups.check_available()?;
+                None
+            }
+            (Offer::Expression(_), command::PREPARE_EXPRESSION) => {
+                self.cgroups.check_available()?;
+                // The text follows only after this launcher confirmed the header.
+                socket.write_all(&[command::READY])?;
+                Some(command::receive_expression(socket)?)
+            }
+            _ => return Err(io::Error::other("invalid operator command operation")),
+        };
+        let args = self.config.offer.arguments(expression);
         let id = self.leases.lock().map_err(other)?.prepare(socket)?;
-        let result = self.run(socket, &id);
+        let result = self.run(socket, &id, args);
         let mut leases = self.leases.lock().map_err(other)?;
         leases.retire(&id);
         if !self.cgroups.cleaned(&id) {
@@ -301,7 +406,7 @@ impl Launcher {
             group,
             &self.cgroups,
             &self.config.trampoline,
-            &self.config.profile.account,
+            self.config.offer.account(),
             &plan,
             &cwd,
             |cmd| {
@@ -314,10 +419,9 @@ impl Launcher {
         Ok((process, trace, stdout, stderr))
     }
 
-    fn run(&self, mut socket: &UnixStream, id: &str) -> io::Result<()> {
-        let argv = &self.config.profile.argv;
-        let (mut process, trace, stdout, stderr) =
-            self.prepare(id, Path::new(&argv[0]), argv[1..].to_vec())?;
+    fn run(&self, mut socket: &UnixStream, id: &str, args: Vec<String>) -> io::Result<()> {
+        let program = Path::new(&self.config.offer.argv()[0]);
+        let (mut process, trace, stdout, stderr) = self.prepare(id, program, args)?;
         let readiness = process.child()?.readiness_fd().map_err(other)?;
         local::send_prepared(socket, id)?;
         let mut decision = [0];
@@ -400,6 +504,50 @@ fn wait_for_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixed() -> ProfileInfo {
+        ProfileInfo {
+            id: "shell".into(),
+            account: "harw_shell".into(),
+            cwd: "scratch".into(),
+            argv: vec!["/usr/bin/bash".into(), "-c".into()],
+        }
+    }
+
+    fn expression() -> ExpressionProfile {
+        ExpressionProfile {
+            id: "shell".into(),
+            account: "harw_shell".into(),
+            cwds: vec!["scratch".into()],
+            interpreter: vec!["/usr/bin/bash".into(), "-c".into()],
+        }
+    }
+
+    #[test]
+    fn a_launcher_serves_exactly_one_kind_of_profile() -> io::Result<()> {
+        assert!(Offer::new(None, None).is_err());
+        assert!(Offer::new(Some(fixed()), Some(expression())).is_err());
+        let fixed = Offer::new(Some(fixed()), None)?;
+        let expression = Offer::new(None, Some(expression()))?;
+        assert!(fixed.is_valid() && expression.is_valid());
+        // Same ID, account, folder and arguments, still another launcher.
+        assert_ne!(
+            fixed.fingerprint().expect("fixed profile"),
+            expression.fingerprint().expect("expression profile")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_expression_stays_one_argument_after_the_interpreter() -> io::Result<()> {
+        let text = "printf '%s\\n' \"a b\"; id\nuname -a";
+        assert_eq!(
+            Offer::new(None, Some(expression()))?.arguments(Some(text.into())),
+            ["-c", text]
+        );
+        assert_eq!(Offer::new(Some(fixed()), None)?.arguments(None), ["-c"]);
+        Ok(())
+    }
 
     #[test]
     fn launcher_deadline_expires_without_a_gateway_stop_message() -> io::Result<()> {

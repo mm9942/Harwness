@@ -1,4 +1,5 @@
-//! Durable admission and bounded output for independently granted fixed commands.
+//! Durable admission and bounded output for independently granted fixed commands
+//! and for separately granted shell expression profiles.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -11,8 +12,9 @@ use std::time::{Duration, Instant};
 use harw_job_core::ExitOutcome;
 use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{
-    Channel, CommandSpec, CommandState, CommandStatus, MAX_BLOCK_BYTES, MAX_OUTPUT_BYTES,
-    MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal, is_owner_host_profile,
+    Channel, CommandSpec, CommandState, CommandStatus, ExpressionProfile, ExpressionSpec,
+    MAX_BLOCK_BYTES, MAX_OUTPUT_BYTES, MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal,
+    is_owner_host_profile,
 };
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
@@ -40,18 +42,111 @@ pub struct OperatorCommandIdentity {
     pub node: NodeId,
 }
 
+/// Which grant and launcher operation a record or profile belongs to.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Argv,
+    Expression,
+}
+
+impl Mode {
+    fn is_argv(&self) -> bool {
+        *self == Self::Argv
+    }
+}
+
+/// The reviewed content of one profile, either an exact argv or a shell
+/// expression.
+trait Selection {
+    fn id(&self) -> &str;
+    fn is_valid(&self) -> bool;
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal>;
+    fn mode(&self) -> Mode;
+    /// Text for the launcher. Only a submitted expression has one.
+    fn expression(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl Selection for ProfileInfo {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_valid(&self) -> bool {
+        ProfileInfo::is_valid(self)
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
+        ProfileInfo::fingerprint(self)
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::Argv
+    }
+}
+
+impl Selection for ExpressionProfile {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_valid(&self) -> bool {
+        ExpressionProfile::is_valid(self)
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
+        ExpressionProfile::fingerprint(self)
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::Expression
+    }
+}
+
+/// One submitted expression. It has no Debug, so the text cannot reach a log.
+#[derive(Clone)]
+struct ExpressionRun {
+    info: ExpressionProfile,
+    text: String,
+}
+
+impl Selection for ExpressionRun {
+    fn id(&self) -> &str {
+        &self.info.id
+    }
+
+    fn is_valid(&self) -> bool {
+        self.info.is_valid()
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
+        self.info.fingerprint()
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::Expression
+    }
+
+    fn expression(&self) -> Option<&str> {
+        Some(&self.text)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+struct Profile<I = ProfileInfo> {
     #[serde(skip)]
     execution_scope: ExecutionScope,
-    info: ProfileInfo,
+    info: I,
     launcher_uid: u32,
     socket: PathBuf,
     custody: Option<[u8; 32]>,
 }
 
-impl Profile {
+impl<I: Selection> Profile<I> {
     fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
         self.info.fingerprint()
     }
@@ -81,6 +176,16 @@ struct Config {
     state_dir_identity: TerminalDirectoryIdentity,
     grant_file: PathBuf,
     profiles: Vec<Profile>,
+    /// Absent unless the operator enables shell expressions on this node.
+    #[serde(default)]
+    expressions: Option<ExpressionConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpressionConfig {
+    grant_file: PathBuf,
+    profiles: Vec<Profile<ExpressionProfile>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -100,6 +205,8 @@ struct Record {
     revision: u64,
     status: CommandStatus,
     recovery: Option<Recovery>,
+    #[serde(default, skip_serializing_if = "Mode::is_argv")]
+    mode: Mode,
 }
 
 #[derive(Default)]
@@ -133,15 +240,23 @@ pub struct OperatorCommandService {
     node: NodeId,
     profiles: BTreeMap<String, Profile>,
     grants: TerminalGrantTable,
+    expressions: Option<Expressions>,
     journal: State,
     journal_unavailable: AtomicBool,
     table: Mutex<Table>,
 }
 
+/// Shell expression profiles with their own grants. An argv grant never counts here.
+struct Expressions {
+    profiles: BTreeMap<String, Profile<ExpressionProfile>>,
+    grants: TerminalGrantTable,
+}
+
 impl OperatorCommandService {
     pub fn from_file(path: &std::path::Path) -> io::Result<Arc<Self>> {
         let config: Config = load_trusted(path)?;
-        let uid = check_catalog(&config.profiles, config.execution_scope)?;
+        let (profiles, expressions) =
+            load_profiles(config.profiles, config.expressions, config.execution_scope)?;
         let owner_host = config.execution_scope == ExecutionScope::OwnerHost;
         if owner_host {
             if config.state_dir == std::path::Path::new(harw_job_exec::OWNER_HOST_CWD) {
@@ -152,17 +267,34 @@ impl OperatorCommandService {
             state::root_private_dir(&config.state_dir)?;
         }
         let boot = owner_host.then(state::boot_id).transpose()?;
-        let profiles = indexed_profiles(config.profiles, uid, config.execution_scope)?;
         let grants =
             TerminalGrantTable::from_command_file(config.grant_file, config.execution_scope)?;
+        let expressions = expressions
+            .map(|(grant_file, profiles)| {
+                TerminalGrantTable::from_expression_file(grant_file, config.execution_scope)
+                    .map(|grants| Expressions { profiles, grants })
+            })
+            .transpose()?;
         let journal = State::open(config.state_dir, config.state_dir_identity)?;
-        let receipts = recover(&journal, &profiles, &config.node)?;
+        let receipts = match &expressions {
+            None => recover(&journal, &profiles, &config.node)?,
+            Some(expressions) => {
+                recover_with(&journal, &profiles, &config.node, |record, lease| {
+                    let id = &record.status.profile;
+                    match record.mode {
+                        Mode::Argv => recover_from(&profiles, id, lease),
+                        Mode::Expression => recover_from(&expressions.profiles, id, lease),
+                    }
+                })?
+            }
+        };
         Ok(Arc::new(Self {
             execution_scope: config.execution_scope,
             boot,
             node: config.node,
             profiles,
             grants,
+            expressions,
             journal,
             journal_unavailable: AtomicBool::new(false),
             table: Mutex::new(Table {
@@ -182,23 +314,25 @@ impl OperatorCommandService {
     pub fn inspect(path: &std::path::Path) -> io::Result<LauncherInspection> {
         let config: Config = load_trusted(path)?;
         let scope = config.execution_scope;
-        let uid = check_catalog(&config.profiles, scope)?;
-        let profiles = indexed_profiles(config.profiles, uid, scope)?;
+        let (profiles, expressions) = load_profiles(config.profiles, config.expressions, scope)?;
         let grants = TerminalGrantTable::from_command_file(config.grant_file, scope).ok();
-        Ok(LauncherInspection {
+        let mut counts = LauncherInspection {
             profiles: profiles.len(),
-            // The probe also refuses a launcher whose custody differs from its pin.
-            ready_profiles: profiles
-                .values()
-                .filter(|profile| profile.probe().is_ok())
-                .count(),
-            granted_profiles: grants.map(|grants| {
-                profiles
-                    .keys()
-                    .filter(|id| grants.has_current_grant(&config.node, id))
-                    .count()
-            }),
-        })
+            ready_profiles: ready_count(&profiles),
+            granted_profiles: grants
+                .map(|grants| granted_count(&profiles, &grants, &config.node)),
+        };
+        if let Some((grant_file, profiles)) = expressions {
+            let grants = TerminalGrantTable::from_expression_file(grant_file, scope).ok();
+            counts.profiles += profiles.len();
+            counts.ready_profiles += ready_count(&profiles);
+            // One unreadable grant file makes the whole number unknown.
+            counts.granted_profiles = counts
+                .granted_profiles
+                .zip(grants)
+                .map(|(fixed, grants)| fixed + granted_count(&profiles, &grants, &config.node));
+        }
+        Ok(counts)
     }
 
     fn check_journal(&self) -> Result<(), Refusal> {
@@ -257,10 +391,10 @@ impl OperatorCommandService {
         if identity.node != self.node
             || identity.key_fingerprint == [0; 32]
             || !current()
-            || !self
-                .profiles
-                .keys()
-                .any(|id| self.grants.revision(&identity, id).is_some())
+            || !holds_grant(&self.profiles, &self.grants, &identity)
+                && !self.expressions.as_ref().is_some_and(|expressions| {
+                    holds_grant(&expressions.profiles, &expressions.grants, &identity)
+                })
         {
             return Err(Refusal::Denied);
         }
@@ -285,6 +419,7 @@ impl OperatorCommandService {
                 current,
                 release_gate,
                 fleet_release: None,
+                expressions: false,
             },
             _permit: Arc::new(SocketPermit {
                 service: Arc::clone(self),
@@ -310,11 +445,55 @@ fn check_catalog(profiles: &[Profile], execution_scope: ExecutionScope) -> io::R
     Ok(uid)
 }
 
-fn indexed_profiles(
-    configured: Vec<Profile>,
+type ExpressionCatalog = (PathBuf, BTreeMap<String, Profile<ExpressionProfile>>);
+
+/// Validate the fixed profiles and, if configured, the expression profiles.
+fn load_profiles(
+    profiles: Vec<Profile>,
+    expressions: Option<ExpressionConfig>,
+    execution_scope: ExecutionScope,
+) -> io::Result<(BTreeMap<String, Profile>, Option<ExpressionCatalog>)> {
+    let uid = check_catalog(&profiles, execution_scope)?;
+    let profiles = indexed_profiles(profiles, uid, execution_scope)?;
+    let expressions = expressions
+        .map(|config| {
+            let expressions = indexed_profiles(config.profiles, uid, execution_scope)?;
+            check_separate(&profiles, &expressions, execution_scope)?;
+            Ok::<_, io::Error>((config.grant_file, expressions))
+        })
+        .transpose()?;
+    Ok((profiles, expressions))
+}
+
+/// An expression profile never shares its ID or launcher with a fixed profile.
+fn check_separate(
+    fixed: &BTreeMap<String, Profile>,
+    expressions: &BTreeMap<String, Profile<ExpressionProfile>>,
+    execution_scope: ExecutionScope,
+) -> io::Result<()> {
+    if expressions.is_empty()
+        || fixed.len() + expressions.len() > MAX_PROFILES
+        || expressions.iter().any(|(id, expression)| {
+            fixed.contains_key(id)
+                || fixed.values().any(|profile| {
+                    profile.socket == expression.socket
+                        || execution_scope == ExecutionScope::Isolated
+                            && profile.launcher_uid == expression.launcher_uid
+                })
+        })
+    {
+        return Err(io::Error::other(
+            "invalid or duplicate shell expression profile",
+        ));
+    }
+    Ok(())
+}
+
+fn indexed_profiles<I: Selection>(
+    configured: Vec<Profile<I>>,
     gateway_uid: u32,
     execution_scope: ExecutionScope,
-) -> io::Result<BTreeMap<String, Profile>> {
+) -> io::Result<BTreeMap<String, Profile<I>>> {
     let mut profiles = BTreeMap::new();
     let mut sockets = BTreeSet::new();
     let mut launcher_uids = BTreeSet::new();
@@ -323,12 +502,12 @@ fn indexed_profiles(
         if !profile.info.is_valid()
             || profile.custody == Some([0; 32])
             || !owner_host && profile.custody.is_none()
-            || is_owner_host_profile(&profile.info.id) != owner_host
+            || is_owner_host_profile(profile.info.id()) != owner_host
             || !profile.socket.is_absolute()
             || !execution_scope.permits_uid_pair(gateway_uid, profile.launcher_uid)
             || !sockets.insert(profile.socket.clone())
             || !owner_host && !launcher_uids.insert(profile.launcher_uid)
-            || profiles.contains_key(&profile.info.id)
+            || profiles.contains_key(profile.info.id())
         {
             return Err(io::Error::other(
                 "invalid or duplicate operator command profile",
@@ -338,9 +517,38 @@ fn indexed_profiles(
             crate::local::check_owner_socket_path(&profile.socket)?;
         }
         profile.execution_scope = execution_scope;
-        profiles.insert(profile.info.id.clone(), profile);
+        profiles.insert(profile.info.id().to_owned(), profile);
     }
     Ok(profiles)
+}
+
+/// The probe also refuses a launcher whose custody differs from its pin.
+fn ready_count<I: Selection>(profiles: &BTreeMap<String, Profile<I>>) -> usize {
+    profiles
+        .values()
+        .filter(|profile| profile.probe().is_ok())
+        .count()
+}
+
+fn granted_count<I>(
+    profiles: &BTreeMap<String, Profile<I>>,
+    grants: &TerminalGrantTable,
+    node: &NodeId,
+) -> usize {
+    profiles
+        .keys()
+        .filter(|id| grants.has_current_grant(node, id))
+        .count()
+}
+
+fn holds_grant<I>(
+    profiles: &BTreeMap<String, Profile<I>>,
+    grants: &TerminalGrantTable,
+    identity: &TerminalIdentity,
+) -> bool {
+    profiles
+        .keys()
+        .any(|id| grants.revision(identity, id).is_some())
 }
 
 struct SocketPermit {
@@ -368,8 +576,24 @@ pub struct OperatorCommandAccess {
 }
 
 impl OperatorCommandAccess {
+    /// Open the shell expression profiles for this access. Call this only for
+    /// a peer that was proved to be a human Owner. The separate expression
+    /// grant is still required, and every access without this call stays closed.
+    #[must_use]
+    pub fn with_shell_expressions(mut self) -> Self {
+        self.authority.expressions = true;
+        self
+    }
+
+    /// The fixed argv profiles only. Fleet and agent paths build on this list.
     pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
         self.authority.ready()
+    }
+
+    /// Granted and ready shell expression profiles. Empty unless this access
+    /// was opened for them and the operator configured them.
+    pub fn expression_profiles(&self) -> Result<Vec<ExpressionProfile>, Refusal> {
+        self.authority.expression_profiles()
     }
 
     pub fn submit(
@@ -387,6 +611,17 @@ impl OperatorCommandAccess {
         ingress_current: &dyn Fn() -> bool,
     ) -> Result<OperatorCommandSubmission, Refusal> {
         self.authority.submit(spec, receipt, ingress_current)
+    }
+
+    /// Run one reviewed shell expression under its own grant.
+    pub fn submit_expression_on_ingress(
+        &self,
+        spec: ExpressionSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.authority
+            .submit_expression(spec, receipt, ingress_current)
     }
 
     /// The Fleet role can only narrow an otherwise authorized C1 submission.
@@ -438,40 +673,90 @@ struct CommandAuthority {
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     release_gate: Option<Arc<OwnerExecutionGate>>,
     fleet_release: Option<harw_protocol::fleet_process::ProcessRelease>,
+    /// Set only for a proved human Owner. Every other access stays closed.
+    expressions: bool,
 }
 
 impl CommandAuthority {
     fn revision(&self, profile: &str) -> Result<u64, Refusal> {
-        if !(self.current)() || !self.service.profiles.contains_key(profile) {
+        self.mode_revision(Mode::Argv, profile)
+    }
+
+    fn mode_revision(&self, mode: Mode, profile: &str) -> Result<u64, Refusal> {
+        if !(self.current)() {
             return Err(Refusal::Denied);
         }
+        let grants = self.grants(mode, profile).ok_or(Refusal::Denied)?;
         self.service.check_journal()?;
-        self.service
-            .grants
+        grants
             .revision(&self.identity, profile)
             .ok_or(Refusal::Denied)
     }
 
-    pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
-        let mut profiles = Vec::new();
-        for profile in self.service.profiles.values() {
-            if let Ok(revision) = self.revision(&profile.info.id)
-                && profile.probe().is_ok()
-            {
-                profiles.push((profile.info.clone(), revision));
-            }
+    /// The only grants that can authorize a configured profile in this mode.
+    fn grants(&self, mode: Mode, profile: &str) -> Option<&TerminalGrantTable> {
+        match mode {
+            Mode::Argv => self
+                .service
+                .profiles
+                .contains_key(profile)
+                .then_some(&self.service.grants),
+            Mode::Expression => self
+                .service
+                .expressions
+                .as_ref()
+                .filter(|expressions| {
+                    self.expressions
+                        && self.fleet_release.is_none()
+                        && expressions.profiles.contains_key(profile)
+                })
+                .map(|expressions| &expressions.grants),
         }
-        profiles.retain(|(profile, revision)| self.revision(&profile.id) == Ok(*revision));
+    }
+
+    pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
+        let profiles = self.available(&self.service.profiles);
         // Metadata reconciliation stays available even if execution is offline.
         if !self
             .service
             .profiles
             .keys()
             .any(|id| self.revision(id).is_ok())
+            && !self.service.expressions.as_ref().is_some_and(|catalog| {
+                catalog
+                    .profiles
+                    .keys()
+                    .any(|id| self.mode_revision(Mode::Expression, id).is_ok())
+            })
         {
             return Err(Refusal::Denied);
         }
-        Ok(profiles.into_iter().map(|(profile, _)| profile).collect())
+        Ok(profiles)
+    }
+
+    fn expression_profiles(&self) -> Result<Vec<ExpressionProfile>, Refusal> {
+        Ok(self
+            .service
+            .expressions
+            .as_ref()
+            .filter(|_| self.expressions)
+            .map_or_else(Vec::new, |catalog| self.available(&catalog.profiles)))
+    }
+
+    /// Profiles whose grant is unchanged around a successful launcher probe.
+    fn available<I: Selection + Clone>(&self, catalog: &BTreeMap<String, Profile<I>>) -> Vec<I> {
+        let mut profiles = Vec::new();
+        for profile in catalog.values() {
+            if let Ok(revision) = self.mode_revision(profile.info.mode(), profile.info.id())
+                && profile.probe().is_ok()
+            {
+                profiles.push((profile.info.clone(), revision));
+            }
+        }
+        profiles.retain(|(profile, revision)| {
+            self.mode_revision(profile.mode(), profile.id()) == Ok(*revision)
+        });
+        profiles.into_iter().map(|(profile, _)| profile).collect()
     }
 
     pub fn submit(
@@ -480,24 +765,91 @@ impl CommandAuthority {
         receipt: Receipt,
         ingress_current: &dyn Fn() -> bool,
     ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.check_request(&spec.node, &receipt, || spec.digest())?;
+        let revision = self.revision(&spec.profile)?;
+        let Some(profile) = self.service.profiles.get(&spec.profile) else {
+            return Err(Refusal::Denied);
+        };
+        let matches = profile.info.matches(&spec);
+        self.reserve(
+            profile,
+            matches,
+            spec.cwd,
+            receipt,
+            revision,
+            ingress_current,
+        )
+    }
+
+    fn submit_expression(
+        &self,
+        spec: ExpressionSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.check_request(&spec.node, &receipt, || spec.digest())?;
+        let revision = self.mode_revision(Mode::Expression, &spec.profile)?;
+        let Some(configured) = self
+            .service
+            .expressions
+            .as_ref()
+            .and_then(|catalog| catalog.profiles.get(&spec.profile))
+        else {
+            return Err(Refusal::Denied);
+        };
+        let matches = configured.info.matches(&spec);
+        let profile = Profile {
+            execution_scope: configured.execution_scope,
+            info: ExpressionRun {
+                info: configured.info.clone(),
+                text: spec.expression,
+            },
+            launcher_uid: configured.launcher_uid,
+            socket: configured.socket.clone(),
+            custody: configured.custody,
+        };
+        self.reserve(
+            &profile,
+            matches,
+            spec.cwd,
+            receipt,
+            revision,
+            ingress_current,
+        )
+    }
+
+    /// Checks before any authority lookup. The digest binds what was reviewed.
+    fn check_request(
+        &self,
+        node: &NodeId,
+        receipt: &Receipt,
+        digest: impl FnOnce() -> Result<[u8; 32], Refusal>,
+    ) -> Result<(), Refusal> {
         if self.service.requires_owner() && self.release_gate.is_none() {
             return Err(Refusal::Denied);
         }
-        if spec.node != self.identity.node
-            || !receipt.is_valid()
-            || spec.digest()? != receipt.digest
-        {
+        if *node != self.identity.node || !receipt.is_valid() || digest()? != receipt.digest {
             return Err(Refusal::Invalid);
         }
-        let revision = self.revision(&spec.profile)?;
+        Ok(())
+    }
+
+    /// Reserve the receipt durably and start the run at most once. `matches`
+    /// tells whether the request equals the configured profile.
+    fn reserve<I: Selection + Clone + Send + 'static>(
+        &self,
+        profile: &Profile<I>,
+        matches: bool,
+        cwd: String,
+        receipt: Receipt,
+        revision: u64,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
         let key = record_key(&self.identity, &receipt).map_err(|_| Refusal::Unavailable)?;
         if !ingress_current() {
             return Err(Refusal::Unavailable);
         }
-        let Some(profile) = self.service.profiles.get(&spec.profile) else {
-            return Err(Refusal::Denied);
-        };
-        let available = profile.info.matches(&spec) && profile.probe().is_ok();
+        let available = matches && profile.probe().is_ok();
         let mut table = self
             .service
             .table
@@ -522,7 +874,7 @@ impl CommandAuthority {
             };
             return Ok(OperatorCommandSubmission { status, run: None });
         }
-        if !profile.info.matches(&spec) {
+        if !matches {
             return Err(Refusal::Denied);
         }
         if !available {
@@ -534,8 +886,8 @@ impl CommandAuthority {
         }
         let status = CommandStatus {
             receipt,
-            profile: spec.profile,
-            cwd: spec.cwd,
+            profile: profile.info.id().to_owned(),
+            cwd,
             state: CommandState::Pending,
             exit_code: None,
             signal: None,
@@ -549,6 +901,7 @@ impl CommandAuthority {
             revision,
             status: status.clone(),
             recovery: None,
+            mode: profile.info.mode(),
         };
         self.service.persist(&key, &record)?;
         table.receipts += 1;
@@ -589,7 +942,7 @@ impl CommandAuthority {
         if record.owner != self.identity || record.status.receipt.request_id != receipt.request_id {
             return Err(Refusal::NotFound);
         }
-        if self.revision(&record.status.profile)? != record.revision {
+        if self.mode_revision(record.mode, &record.status.profile)? != record.revision {
             return Err(Refusal::Denied);
         }
         if record.status.receipt.digest != receipt.digest {
@@ -649,7 +1002,8 @@ impl CommandAuthority {
     ) -> Result<OperatorCommandProgress, Refusal> {
         let data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
         if data.record.owner != self.identity
-            || self.revision(&data.record.status.profile)? != data.record.revision
+            || self.mode_revision(data.record.mode, &data.record.status.profile)?
+                != data.record.revision
         {
             return Err(Refusal::Denied);
         }
@@ -660,7 +1014,13 @@ impl CommandAuthority {
         })
     }
 
-    fn execute(&self, key: &str, run: &OperatorCommandRun, profile: &Profile, revision: u64) {
+    fn execute<I: Selection>(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        profile: &Profile<I>,
+        revision: u64,
+    ) {
         let done = self.execute_inner(key, run, profile, revision);
         self.finish(key, run, done.0, done.1, done.2);
         // An unknown cleanup still owns its node/device quota. The launcher
@@ -671,7 +1031,12 @@ impl CommandAuthority {
         }
     }
 
-    fn retire_cleaned(&self, key: &str, run: &OperatorCommandRun, profile: &Profile) -> bool {
+    fn retire_cleaned<I: Selection>(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        profile: &Profile<I>,
+    ) -> bool {
         self.retire_cleaned_with(key, run, |recovery| try_recover(profile, recovery))
     }
 
@@ -741,11 +1106,11 @@ impl CommandAuthority {
         true
     }
 
-    fn execute_inner(
+    fn execute_inner<I: Selection>(
         &self,
         key: &str,
         run: &OperatorCommandRun,
-        profile: &Profile,
+        profile: &Profile<I>,
         revision: u64,
     ) -> (CommandState, Option<ExitOutcome>, bool) {
         let finish = |state, clean| (state, None, clean);
@@ -755,13 +1120,23 @@ impl CommandAuthority {
         let prepared = (|| {
             let fingerprint = profile.fingerprint()?;
             let custody = profile.probe()?;
-            let lease = local::Prepared::open(
-                &profile.socket,
-                profile.launcher_uid,
-                profile.execution_scope,
-                &fingerprint,
-                &custody,
-            )
+            let lease = match profile.info.expression() {
+                None => local::Prepared::open(
+                    &profile.socket,
+                    profile.launcher_uid,
+                    profile.execution_scope,
+                    &fingerprint,
+                    &custody,
+                ),
+                Some(text) => local::Prepared::open_expression(
+                    &profile.socket,
+                    profile.launcher_uid,
+                    profile.execution_scope,
+                    &fingerprint,
+                    &custody,
+                    text,
+                ),
+            }
             .map_err(|_| Refusal::Unavailable)?;
             let recovery = Recovery {
                 boot: self.service.boot.clone(),
@@ -834,10 +1209,10 @@ impl CommandAuthority {
         }
     }
 
-    fn await_completion(
+    fn await_completion<I: Selection>(
         &self,
         run: &OperatorCommandRun,
-        profile: &Profile,
+        profile: &Profile<I>,
         revision: u64,
         mut lease: local::Lease,
         confirmation_deadline: Instant,
@@ -893,10 +1268,10 @@ impl CommandAuthority {
         }
     }
 
-    fn authorize_gate(
+    fn authorize_gate<I: Selection>(
         &self,
         run: &OperatorCommandRun,
-        profile: &Profile,
+        profile: &Profile<I>,
         revision: u64,
         releasing: bool,
         send: impl FnOnce() -> io::Result<()>,
@@ -911,7 +1286,9 @@ impl CommandAuthority {
         if data.stop.is_some() {
             return Err(Refusal::Busy);
         }
-        let grants = &self.service.grants;
+        let grants = self
+            .grants(profile.info.mode(), profile.info.id())
+            .ok_or(Refusal::Denied)?;
         let current = || {
             self.service.check_journal().is_ok()
                 && self
@@ -933,7 +1310,7 @@ impl CommandAuthority {
             let gate = self.release_gate.as_deref().ok_or(Refusal::Denied)?;
             grants.commit_owner_at_revision(
                 &self.identity,
-                &profile.info.id,
+                profile.info.id(),
                 revision,
                 gate,
                 current,
@@ -942,7 +1319,7 @@ impl CommandAuthority {
         } else {
             grants.commit_at_revision(
                 &self.identity,
-                &profile.info.id,
+                profile.info.id(),
                 revision,
                 || (self.current)() && current(),
                 send,
@@ -954,13 +1331,13 @@ impl CommandAuthority {
         })
     }
 
-    fn stop_state(
+    fn stop_state<I: Selection>(
         &self,
         run: &OperatorCommandRun,
-        profile: &Profile,
+        profile: &Profile<I>,
         revision: u64,
     ) -> Option<CommandState> {
-        if self.revision(&profile.info.id) != Ok(revision) {
+        if self.mode_revision(profile.info.mode(), profile.info.id()) != Ok(revision) {
             return Some(CommandState::Revoked);
         }
         run.inner
@@ -998,7 +1375,7 @@ impl CommandAuthority {
     }
 }
 
-fn try_recover(profile: &Profile, recovery: &Recovery) -> bool {
+fn try_recover<I: Selection>(profile: &Profile<I>, recovery: &Recovery) -> bool {
     if profile.execution_scope == ExecutionScope::OwnerHost
         && let Some(original) = &recovery.boot
         && state::boot_id().is_ok_and(|current| &current != original)
@@ -1032,14 +1409,27 @@ fn recover(
     profiles: &BTreeMap<String, Profile>,
     node: &NodeId,
 ) -> io::Result<usize> {
-    recover_with(journal, profiles, node, try_recover)
+    // Without an expression catalog no launcher can confirm such a lease.
+    recover_with(journal, profiles, node, |record, lease| {
+        record.mode == Mode::Argv && recover_from(profiles, &record.status.profile, lease)
+    })
+}
+
+fn recover_from<I: Selection>(
+    profiles: &BTreeMap<String, Profile<I>>,
+    id: &str,
+    lease: &Recovery,
+) -> bool {
+    profiles
+        .get(id)
+        .is_some_and(|profile| try_recover(profile, lease))
 }
 
 fn recover_with(
     journal: &State,
     profiles: &BTreeMap<String, Profile>,
     node: &NodeId,
-    mut cleanup: impl FnMut(&Profile, &Recovery) -> bool,
+    mut cleanup: impl FnMut(&Record, &Recovery) -> bool,
 ) -> io::Result<usize> {
     let mut rows = Vec::new();
     let mut unresolved = false;
@@ -1084,12 +1474,11 @@ fn recover_with(
             unresolved |= journal.put(&key, &record).is_err();
         }
         if let Some(lease) = &record.recovery {
-            match profiles.get(&record.status.profile) {
-                Some(profile) if cleanup(profile, lease) => {
-                    record.recovery = None;
-                    unresolved |= journal.put(&key, &record).is_err();
-                }
-                _ => unresolved = true,
+            if cleanup(&record, lease) {
+                record.recovery = None;
+                unresolved |= journal.put(&key, &record).is_err();
+            } else {
+                unresolved = true;
             }
         }
     }
@@ -1198,3 +1587,312 @@ impl Capture {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod expression_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const SHELL: &str = "shell";
+    const REQUEST: &str = "abcdefabcdefabcdefabcdefabcdefab";
+
+    struct Fixture {
+        service: Arc<OperatorCommandService>,
+        owner: TerminalIdentity,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// `fixed` and `expression` select the grants this identity holds.
+        fn new(fixed: bool, expression: bool) -> io::Result<Self> {
+            let owner = TerminalIdentity {
+                tenant: TenantId::try_from_str("tenant").expect("fixture tenant"),
+                device: DeviceId::try_from_str("operator-device").expect("fixture device"),
+                peer_node: NodeId::try_from_str("device-node").expect("fixture peer"),
+                key_fingerprint: [4; 32],
+                node: NodeId::try_from_str("target-node").expect("fixture node"),
+            };
+            let dir = tempfile::tempdir()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let grants = |held: bool, profile: &str| {
+                let grant = crate::TerminalGrant {
+                    identity: owner.clone(),
+                    profile: profile.into(),
+                    expires_unix_secs: u64::MAX,
+                };
+                TerminalGrantTable::new(1, held.then_some(grant).into_iter().collect())
+            };
+            let fixed_profile = Profile {
+                execution_scope: ExecutionScope::Isolated,
+                info: ProfileInfo {
+                    id: "maintenance".into(),
+                    account: "harw_command".into(),
+                    cwd: "scratch".into(),
+                    argv: vec!["/usr/bin/true".into()],
+                },
+                launcher_uid: 4444,
+                socket: dir.path().join("absent-fixed.sock"),
+                custody: Some([7; 32]),
+            };
+            let shell_profile = Profile {
+                execution_scope: ExecutionScope::Isolated,
+                info: ExpressionProfile {
+                    id: SHELL.into(),
+                    account: "harw_shell".into(),
+                    cwds: vec!["scratch".into(), "reports".into()],
+                    interpreter: vec!["/usr/bin/bash".into(), "-c".into()],
+                },
+                launcher_uid: 4445,
+                socket: dir.path().join("absent-shell.sock"),
+                custody: Some([8; 32]),
+            };
+            let service = Arc::new(OperatorCommandService {
+                execution_scope: ExecutionScope::Isolated,
+                boot: None,
+                node: owner.node.clone(),
+                profiles: BTreeMap::from([("maintenance".into(), fixed_profile)]),
+                grants: grants(fixed, "maintenance")?,
+                expressions: Some(Expressions {
+                    profiles: BTreeMap::from([(SHELL.into(), shell_profile)]),
+                    grants: grants(expression, SHELL)?,
+                }),
+                journal: state::fixture(dir.path().into())?,
+                journal_unavailable: AtomicBool::new(false),
+                table: Mutex::new(Table::default()),
+            });
+            Ok(Self {
+                service,
+                owner,
+                _dir: dir,
+            })
+        }
+
+        fn access(&self) -> Result<OperatorCommandAccess, Refusal> {
+            self.service.admit(
+                OperatorCommandIdentity {
+                    tenant: self.owner.tenant.clone(),
+                    device: self.owner.device.clone(),
+                    peer_node: self.owner.peer_node.clone(),
+                    key_fingerprint: self.owner.key_fingerprint,
+                    node: self.owner.node.clone(),
+                },
+                Arc::new(|| true),
+            )
+        }
+
+        fn catalog(&self) -> &Expressions {
+            self.service.expressions.as_ref().expect("fixture catalog")
+        }
+
+        fn spec(&self, text: &str) -> ExpressionSpec {
+            self.catalog().profiles[SHELL]
+                .info
+                .spec(self.owner.node.clone(), "scratch".into(), text.into())
+                .expect("valid fixture expression")
+        }
+
+        fn seed(&self, receipt: Receipt, recovery: Option<Recovery>) -> io::Result<String> {
+            let key = record_key(&self.owner, &receipt)?;
+            let record = Record {
+                owner: self.owner.clone(),
+                revision: 1,
+                status: CommandStatus {
+                    receipt,
+                    profile: SHELL.into(),
+                    cwd: "scratch".into(),
+                    state: CommandState::Pending,
+                    exit_code: None,
+                    signal: None,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                },
+                recovery,
+                mode: Mode::Expression,
+            };
+            self.service.journal.put(&key, &record)?;
+            Ok(key)
+        }
+    }
+
+    fn receipt(spec: &ExpressionSpec) -> Receipt {
+        Receipt {
+            request_id: REQUEST.into(),
+            digest: spec.digest().expect("valid fixture digest"),
+        }
+    }
+
+    fn submit(access: &OperatorCommandAccess, spec: &ExpressionSpec) -> Result<bool, Refusal> {
+        access
+            .submit_expression_on_ingress(spec.clone(), receipt(spec), &|| true)
+            .map(|submission| submission.run.is_some())
+    }
+
+    #[test]
+    fn a_fixed_grant_never_lists_or_runs_an_expression() -> io::Result<()> {
+        let fixture = Fixture::new(true, false)?;
+        let access = fixture
+            .access()
+            .expect("fixed grant")
+            .with_shell_expressions();
+        assert_eq!(access.expression_profiles(), Ok(Vec::new()));
+        assert_eq!(submit(&access, &fixture.spec("id")), Err(Refusal::Denied));
+        assert_eq!(fixture.service.journal.record_count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expression_grant_stays_closed_without_the_owner_switch() -> io::Result<()> {
+        let fixture = Fixture::new(false, true)?;
+        let access = fixture.access().expect("expression grant");
+        assert_eq!(access.ready(), Err(Refusal::Denied));
+        assert_eq!(access.expression_profiles(), Ok(Vec::new()));
+        let spec = fixture.spec("id");
+        assert_eq!(submit(&access, &spec), Err(Refusal::Denied));
+        fixture.seed(receipt(&spec), None)?;
+        assert_eq!(access.status(&receipt(&spec)), Err(Refusal::Denied));
+        assert_eq!(access.cancel(&receipt(&spec)), Err(Refusal::Denied));
+
+        let access = access.with_shell_expressions();
+        // The fixed list never contains an expression profile.
+        assert_eq!(access.ready(), Ok(Vec::new()));
+        assert!(access.status(&receipt(&spec)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_review_or_an_absent_launcher_reserves_nothing() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let access = fixture
+            .access()
+            .expect("both grants")
+            .with_shell_expressions();
+        let original = fixture.spec("id");
+        for changed in [
+            ExpressionSpec {
+                profile_fingerprint: [1; 32],
+                ..original.clone()
+            },
+            ExpressionSpec {
+                cwd: "elsewhere".into(),
+                ..original.clone()
+            },
+            ExpressionSpec {
+                profile: "maintenance".into(),
+                ..original.clone()
+            },
+        ] {
+            assert_eq!(submit(&access, &changed), Err(Refusal::Denied));
+        }
+        assert_eq!(submit(&access, &original), Err(Refusal::Unavailable));
+        assert_eq!(fixture.service.journal.record_count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_request_returns_the_record_and_other_text_conflicts() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let access = fixture
+            .access()
+            .expect("both grants")
+            .with_shell_expressions();
+        let original = fixture.spec("id");
+        fixture.seed(receipt(&original), None)?;
+        let repeated = access
+            .submit_expression_on_ingress(original.clone(), receipt(&original), &|| true)
+            .expect("stored record");
+        assert!(repeated.run.is_none());
+        assert_eq!(repeated.status.receipt, receipt(&original));
+        assert_eq!(
+            submit(&access, &fixture.spec("id -u")),
+            Err(Refusal::Conflict)
+        );
+        assert_eq!(fixture.service.journal.record_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fleet_release_cannot_reach_expressions() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let mut access = fixture
+            .access()
+            .expect("both grants")
+            .with_shell_expressions();
+        assert_eq!(
+            access.authority.mode_revision(Mode::Expression, SHELL),
+            Ok(1)
+        );
+        access.authority.fleet_release = Some(harw_protocol::fleet_process::ProcessRelease {
+            preflight: Arc::new(|| true),
+            local: Arc::new(|| true),
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        assert_eq!(submit(&access, &fixture.spec("id")), Err(Refusal::Denied));
+        assert_eq!(access.authority.revision("maintenance"), Ok(1));
+        Ok(())
+    }
+
+    #[test]
+    fn argv_records_keep_their_stored_form_and_no_record_holds_the_text() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let key = fixture.seed(receipt(&fixture.spec("echo private-marker")), None)?;
+        let mut record: Record = fixture.service.journal.get(&key)?.expect("seeded record");
+        assert!(record.mode == Mode::Expression);
+        let stored = serde_json::to_string(&record)?;
+        assert!(stored.contains(r#""mode":"expression""#));
+        assert!(!stored.contains("private-marker"));
+        record.mode = Mode::Argv;
+        let stored = serde_json::to_string(&record)?;
+        assert!(!stored.contains("mode"));
+        assert!(serde_json::from_str::<Record>(&stored)?.mode == Mode::Argv);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expression_lease_stays_unresolved_without_its_catalog() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let lease = Recovery {
+            boot: None,
+            profile: [3; 32],
+            custody: [8; 32],
+            id: "1234567890abcdef1234567890abcdef".into(),
+        };
+        let key = fixture.seed(receipt(&fixture.spec("id")), Some(lease))?;
+        // The same ID as a fixed profile must not adopt the lease either.
+        let mut fixed = fixture.service.profiles.clone();
+        let reused = fixed["maintenance"].clone();
+        fixed.insert(SHELL.into(), reused);
+        for profiles in [&fixture.service.profiles, &fixed] {
+            assert!(recover(&fixture.service.journal, profiles, &fixture.owner.node).is_err());
+        }
+        let record: Record = fixture.service.journal.get(&key)?.expect("retained");
+        assert!(record.recovery.is_some());
+        assert_eq!(record.status.state, CommandState::OutcomeUnknown);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_and_expression_profiles_stay_separate() -> io::Result<()> {
+        let fixture = Fixture::new(true, true)?;
+        let fixed = &fixture.service.profiles;
+        let shell = &fixture.catalog().profiles[SHELL];
+        let check = |id: &str, profile: Profile<ExpressionProfile>| {
+            check_separate(
+                fixed,
+                &BTreeMap::from([(id.to_owned(), profile)]),
+                ExecutionScope::Isolated,
+            )
+        };
+        assert!(check(SHELL, shell.clone()).is_ok());
+        assert!(check("maintenance", shell.clone()).is_err());
+        let mut shared = shell.clone();
+        shared.socket = fixed["maintenance"].socket.clone();
+        assert!(check(SHELL, shared).is_err());
+        let mut shared = shell.clone();
+        shared.launcher_uid = fixed["maintenance"].launcher_uid;
+        assert!(check(SHELL, shared).is_err());
+        assert!(check_separate(fixed, &BTreeMap::new(), ExecutionScope::Isolated).is_err());
+        Ok(())
+    }
+}

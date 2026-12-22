@@ -266,6 +266,9 @@ pub(crate) struct Stand {
     pub(crate) can_steer: bool,
     pub(crate) can_pause: bool,
     pub(crate) can_resume: bool,
+    /// The device whose approval started a WorkDriver job. Only its launch
+    /// can start the worker again.
+    pub(crate) origin: Option<DeviceId>,
     job: StoredJob,
     fence: Option<ContentDigest>,
     /// Identifies the pause of the owner, never a question of the job.
@@ -293,6 +296,7 @@ impl Stand {
             can_steer: false,
             can_pause: false,
             can_resume: false,
+            origin: None,
             job,
             fence: None,
             pause: None,
@@ -359,6 +363,7 @@ impl Work<'_> {
         for _ in 0..ATTEMPTS {
             let approved =
                 ApprovedWorkDriver::read(self.directory, self.record, self.jobs, work, self.member)?;
+            let origin = approved.origin_member.device.clone();
             let job = approved.job;
             let fence = match self.jobs.personal_driver_stop_review(&job) {
                 Ok(fence) => fence,
@@ -377,6 +382,7 @@ impl Work<'_> {
             let mut stand = Stand::new(job, Timestamp::now())?;
             stand.can_cancel = fence.is_some() && stand.phase.is_some();
             stand.fence = fence;
+            stand.origin = Some(origin);
             // A damaged record must never prevent a stop.
             if let Ok(control) = read_control(self.jobs, work) {
                 let open = control.open_instructions();

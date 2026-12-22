@@ -372,6 +372,12 @@ pub fn promote_fact_to_global(
         .ok_or_else(|| GlobalPromotionError::NotFound {
             name: name.to_owned(),
         })?;
+    let terms = project_store.terms(name)?.unwrap_or_default();
+    if terms.expired(now) {
+        return Err(GlobalPromotionError::NotFound {
+            name: name.to_owned(),
+        });
+    }
     if let Some(reason) = global_promotion_rejection(&source) {
         return Err(GlobalPromotionError::Rejected {
             name: name.to_owned(),
@@ -391,7 +397,8 @@ pub fn promote_fact_to_global(
                 None => break,
                 Some(existing)
                     if existing.body.trim_end_matches('\n') == body
-                        && existing.description == source.description =>
+                        && existing.description == source.description
+                        && !global.terms(&target)?.unwrap_or_default().expired(now) =>
                 {
                     return Ok(GlobalPromotion {
                         fact: existing,
@@ -426,7 +433,7 @@ pub fn promote_fact_to_global(
             tags: source.tags.clone(),
             body: source.body.clone(),
         };
-        global.write_with_provenance(&fact, &origin)?;
+        global.write_with_provenance_and_terms(&fact, &origin, Some(terms))?;
         Ok(GlobalPromotion {
             fact,
             already_present: false,

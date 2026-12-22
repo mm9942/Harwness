@@ -123,6 +123,7 @@ impl AssistantLearningControlProvider for Fleet {
         let live = || {
             source.current(record).is_ok()
                 && require_delegate_owner(&source.remote, member).is_ok()
+                && require_permanent_owner(&source.remote, member, admission.expires_at()).is_ok()
                 && attached()
                 && deadline.active()
         };
@@ -641,13 +642,10 @@ impl Control<'_> {
         // An uncertain write is an error here and is never repeated. The
         // request ID finds its result later.
         let stored = match next.remember {
-            Some(remember) => self.conversation().commit(
-                remember,
-                &self.snapshot,
-                next.state,
-                receipt,
-                &live,
-            )?,
+            Some(remember) => {
+                self.conversation()
+                    .commit(remember, &self.snapshot, next.state, receipt, &live)?
+            }
             None => store::commit_learning_guarded(
                 self.directory,
                 self.path,

@@ -23,6 +23,7 @@
     <string name="device_memory_save">Speichern</string>
     <string name="device_memory_reload">Gespeicherte Version laden</string>
     <string name="device_memory_stored_now">Jetzt gespeichert (Version %1$s). Speichern ersetzt sie durch deinen Text oben.</string>
+    <string name="device_memory_edit_gone">Diese Erinnerung gibt es nicht mehr. Speichern legt deinen Text als neue Erinnerung an.</string>
     <string name="device_memory_forget">Vergessen</string>
     <string name="device_memory_forget_title">Diese Erinnerung vergessen?</string>
     <string name="device_memory_forget_detail">Der Text wird von diesem Handy gelöscht. Was ein Modell schon erhalten hat, lässt sich nicht zurückholen.</string>

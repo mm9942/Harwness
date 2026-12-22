@@ -1,5 +1,6 @@
 //! The human operator command WebSocket on a proved accepted Onion stream.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -10,8 +11,8 @@ use harw_node_transport::{owner_process_channel_binding_of, peer_of};
 use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::fleet_process::{C1Origin, ProcessAdmission, ProcessAuthorizer, ProcessCurrent};
 use harw_protocol::operator_command::{
-    Client, CommandSpec, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal, SUBPROTOCOL,
-    Server, decode,
+    Client, CommandSpec, Hello, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal,
+    SUBPROTOCOL, Server, decode,
 };
 use harw_session_host::{ApplicationAudit, ConnectionId};
 use harw_session_ws::upgrade;
@@ -115,6 +116,9 @@ impl CommandRoute {
             live: handler.live.clone(),
             connection,
         };
+        // Shell expressions need the Owner tier in both execution scopes. The
+        // mapper rechecks this tier with every currentness check below.
+        let owner = identity.principal.tier() == PermissionTier::Owner;
         let Ok(port) = handler.host.connect(identity) else {
             return status(StatusCode::FORBIDDEN, "");
         };
@@ -198,6 +202,11 @@ impl CommandRoute {
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
         };
+        let access = if owner {
+            access.with_shell_expressions()
+        } else {
+            access
+        };
         let ready = access.clone();
         if let Err(error) = blocking(move || ready.ready()).await {
             return status(
@@ -273,19 +282,41 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     requires_owner: bool,
     audit: ApplicationAudit,
 ) {
-    if !available() || !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
+    if !available() {
         return;
     }
+    let opened = receive_frame(&mut socket, &mut closed, READ_TIMEOUT, decode::<Hello>).await;
+    let Ok(hello) = opened else {
+        return;
+    };
     let ready = access.clone();
-    let profiles = match blocking(move || ready.ready()).await {
-        Ok(profiles) => profiles,
+    let listed = blocking(move || {
+        let profiles = ready.ready()?;
+        let expressions = if hello.shell_expressions {
+            ready.expression_profiles()?
+        } else {
+            Vec::new()
+        };
+        Ok((profiles, expressions))
+    });
+    let (profiles, expressions) = match listed.await {
+        Ok(listed) => listed,
         Err(code) => {
             send(&mut socket, Server::Error { code }).await;
             return;
         }
     };
     let fleet_profiles = fleet.as_ref().map(|_| profiles.clone());
-    if !send(&mut socket, Server::Ready { profiles }).await {
+    // An older client refuses any other frame than the plain list.
+    let opening = if expressions.is_empty() {
+        Server::Ready { profiles }
+    } else {
+        Server::ExpressionReadyV1 {
+            profiles,
+            expressions,
+        }
+    };
+    if !send(&mut socket, opening).await {
         return;
     }
     let operation = match receive(&mut socket, &mut closed).await {
@@ -300,25 +331,33 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 audit.record(command_event(&result));
                 result
             });
-            let result = if requires_owner {
-                tokio::pin!(submit);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = closed.changed() => return,
-                        incoming = socket.next() => match incoming {
-                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
-                                if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
-                                    return;
-                                }
-                            }
-                            _ => return,
-                        },
-                        result = &mut submit => break result,
-                    }
-                }
-            } else {
-                submit.await
+            let settled = settle(&mut socket, &mut closed, requires_owner, submit).await;
+            let Some(result) = settled else {
+                return;
+            };
+            submitted(&mut socket, access, result, closed).await;
+        }
+        // Only a client that asked for expressions can have reviewed one.
+        Client::SubmitExpressionV1 { spec, receipt } => {
+            if !hello.shell_expressions {
+                audit.record(ApplicationEvent::CommandRefused);
+                send(
+                    &mut socket,
+                    Server::Error {
+                        code: Refusal::Denied,
+                    },
+                )
+                .await;
+                return;
+            }
+            let submit = blocking(move || {
+                let result = worker.submit_expression_on_ingress(spec, receipt, available.as_ref());
+                audit.record(command_event(&result));
+                result
+            });
+            let settled = settle(&mut socket, &mut closed, requires_owner, submit).await;
+            let Some(result) = settled else {
+                return;
             };
             submitted(&mut socket, access, result, closed).await;
         }
@@ -389,6 +428,35 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 },
             )
             .await;
+        }
+    }
+}
+
+/// Wait for a submission. An owner host submission is watched together with its
+/// socket, and `None` means that connection ended first.
+async fn settle<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    closed: &mut watch::Receiver<bool>,
+    requires_owner: bool,
+    submit: impl Future<Output = Result<OperatorCommandSubmission, Refusal>>,
+) -> Option<Result<OperatorCommandSubmission, Refusal>> {
+    if !requires_owner {
+        return Some(submit.await);
+    }
+    tokio::pin!(submit);
+    loop {
+        tokio::select! {
+            biased;
+            _ = closed.changed() => return None,
+            incoming = socket.next() => match incoming {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
+            result = &mut submit => return Some(result),
         }
     }
 }
@@ -560,6 +628,15 @@ async fn receive_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     closed: &mut watch::Receiver<bool>,
     deadline: Duration,
 ) -> Result<Client, Refusal> {
+    receive_frame(socket, closed, deadline, decode).await
+}
+
+async fn receive_frame<S: AsyncRead + AsyncWrite + Unpin, T>(
+    socket: &mut WebSocketStream<S>,
+    closed: &mut watch::Receiver<bool>,
+    deadline: Duration,
+    decode: fn(&[u8]) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
     if *closed.borrow() {
         return Err(Refusal::Denied);
     }

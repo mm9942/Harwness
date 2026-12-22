@@ -1,8 +1,18 @@
 //! Foreground Owner reviews. The protocols have separate one-use
 //! connections and grants. Android can name a row by position on a single
 //! page. It never supplies policy versions, review tokens or existing IDs.
+#[cfg(feature = "onion")]
+use super::PersonalUiaReader;
 use super::{MobilePersonalUiaSettingsStatus as Status, MobilePersonalUiaVisit};
+#[cfg(feature = "onion")]
+use harw_protocol::uia::{AssistantMemoryRow, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
 use std::sync::Arc;
+#[cfg(feature = "onion")]
+use std::{
+    num::NonZeroU64,
+    sync::{Mutex, MutexGuard, PoisonError, Weak},
+    time::Instant,
+};
 
 #[cfg(feature = "onion")]
 mod network;
@@ -677,9 +687,9 @@ pub enum MobilePersonalUiaOwnerResult {
 #[derive(uniffi::Object)]
 pub struct MobilePersonalUiaOwnerReview {
     #[cfg(feature = "onion")]
-    reader: std::sync::Weak<super::PersonalUiaReader>,
+    reader: Weak<PersonalUiaReader>,
     #[cfg(feature = "onion")]
-    page: std::sync::Mutex<Option<network::Authority>>,
+    page: Mutex<Option<network::Authority>>,
 }
 
 #[derive(uniffi::Record)]
@@ -717,5 +727,450 @@ impl MobilePersonalUiaVisit {
             result: None,
             review: None,
         }
+    }
+
+    /// Always empty. Only the owner attaches an entry, for one message.
+    pub fn memory_picks(&self) -> Arc<MobileMemoryPicks> {
+        Arc::new(MobileMemoryPicks {
+            #[cfg(feature = "onion")]
+            reader: Arc::downgrade(&self.reader),
+            #[cfg(feature = "onion")]
+            held: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// Most entries that one message can name. The host refuses more.
+#[cfg(feature = "onion")]
+const MAX_MEMORY_PICKS: usize = 8;
+
+/// One entry the owner attached to the next message. Display only.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileMemoryPick {
+    pub space: String,
+    pub fact: String,
+    pub revision: u64,
+    /// False once its page ended or the entry changed. The owner must
+    /// choose it again.
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMemoryPickStatus {
+    Added,
+    NotApproved,
+    Full,
+    RefreshRequired,
+}
+
+/// A sent message with the entries its directive named. Display only.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileMemoryMessage {
+    pub entries: Vec<String>,
+    pub text: String,
+}
+
+/// Entries for the next message of one visit. Android names a row of a
+/// reviewed page or a position here. It never supplies a selector.
+#[derive(uniffi::Object)]
+pub struct MobileMemoryPicks {
+    #[cfg(feature = "onion")]
+    reader: Weak<PersonalUiaReader>,
+    #[cfg(feature = "onion")]
+    held: Mutex<Vec<Pick>>,
+}
+
+/// A row as the owner saw it, with the policy and the end of its page.
+#[cfg(feature = "onion")]
+struct Pick {
+    row: AssistantMemoryRow,
+    grant: NonZeroU64,
+    sharing: NonZeroU64,
+    until: Instant,
+    stale: bool,
+}
+
+#[cfg(feature = "onion")]
+impl Pick {
+    fn current(&self, now: Instant) -> bool {
+        !self.stale && now < self.until
+    }
+
+    fn names(&self, row: &AssistantMemoryRow) -> bool {
+        self.row.space == row.space && self.row.fact == row.fact
+    }
+
+    fn policy(&self, grant: NonZeroU64, sharing: NonZeroU64) -> bool {
+        self.grant == grant && self.sharing == sharing
+    }
+}
+
+#[cfg(feature = "onion")]
+fn attach(held: &mut Vec<Pick>, pick: Pick) -> MobileMemoryPickStatus {
+    for other in held.iter_mut() {
+        other.stale |= !other.policy(pick.grant, pick.sharing);
+    }
+    if let Some(same) = held.iter_mut().find(|other| other.names(&pick.row)) {
+        *same = pick;
+    } else if held.len() >= MAX_MEMORY_PICKS {
+        // Entries to choose again count too. Only the owner removes them.
+        return MobileMemoryPickStatus::Full;
+    } else {
+        held.push(pick);
+    }
+    MobileMemoryPickStatus::Added
+}
+
+/// A page is only a search result. An entry it does not list stays as it is.
+#[cfg(feature = "onion")]
+fn compare(
+    held: &mut [Pick],
+    grant: NonZeroU64,
+    sharing: NonZeroU64,
+    rows: &[AssistantMemoryRow],
+) {
+    for pick in held {
+        let changed = rows.iter().any(|row| {
+            pick.names(row)
+                && (!row.inference
+                    || row.revision != pick.row.revision
+                    || row.inference_revision != pick.row.inference_revision)
+        });
+        pick.stale |= changed || !pick.policy(grant, sharing);
+    }
+}
+
+/// The complete message or none. No entry is dropped to make it fit.
+#[cfg(feature = "onion")]
+fn recall_message(held: &[Pick], text: &str) -> Option<String> {
+    if held.is_empty() || text.trim_start().starts_with('/') {
+        return None;
+    }
+    let mut selection = harwness_sdk::AssistantRecallSelection::default();
+    for pick in held {
+        selection.add(&pick.row).ok()?;
+    }
+    let message = selection.compose(text).ok()?;
+    (message.len() <= MAX_ASSISTANT_SUBMIT_TEXT_BYTES).then(|| message.to_string())
+}
+
+#[cfg(feature = "onion")]
+impl MobileMemoryPicks {
+    fn held(&self) -> MutexGuard<'_, Vec<Pick>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn visit_current(&self) -> bool {
+        self.reader.upgrade().is_some_and(|reader| reader.current())
+    }
+}
+
+#[uniffi::export]
+impl MobileMemoryPicks {
+    pub fn rows(&self) -> Vec<MobileMemoryPick> {
+        #[cfg(feature = "onion")]
+        {
+            let visit = self.visit_current();
+            let now = Instant::now();
+            self.held()
+                .iter()
+                .map(|pick| MobileMemoryPick {
+                    space: pick.row.space.clone(),
+                    fact: pick.row.fact.clone(),
+                    revision: pick.row.revision,
+                    current: visit && pick.current(now),
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            Vec::new()
+        }
+    }
+
+    pub fn remove(&self, index: u32) {
+        #[cfg(feature = "onion")]
+        {
+            let mut held = self.held();
+            if (index as usize) < held.len() {
+                held.remove(index as usize);
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = index;
+        }
+    }
+
+    pub fn clear(&self) {
+        #[cfg(feature = "onion")]
+        self.held().clear();
+    }
+
+    /// The owner sees every entry again and has to choose it once more.
+    pub fn expire(&self) {
+        #[cfg(feature = "onion")]
+        for pick in self.held().iter_mut() {
+            pick.stale = true;
+        }
+    }
+
+    /// The exact message to submit. None if one entry is no longer current.
+    pub fn compose(&self, text: String) -> Option<String> {
+        let text = zeroize::Zeroizing::new(text);
+        #[cfg(feature = "onion")]
+        {
+            if !self.visit_current() {
+                return None;
+            }
+            let now = Instant::now();
+            let held = self.held();
+            if !held.iter().all(|pick| pick.current(now)) {
+                return None;
+            }
+            recall_message(&held, &text)
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = text;
+            None
+        }
+    }
+}
+
+#[uniffi::export]
+impl MobilePersonalUiaOwnerReview {
+    /// Attach one row of this page. The page stays usable, and nothing is
+    /// sent or renewed.
+    pub fn pick_memory(
+        &self,
+        picks: Arc<MobileMemoryPicks>,
+        index: u32,
+    ) -> MobileMemoryPickStatus {
+        #[cfg(feature = "onion")]
+        {
+            if !self.reader.ptr_eq(&picks.reader) || !picks.visit_current() {
+                return MobileMemoryPickStatus::RefreshRequired;
+            }
+            let Ok(page) = self.page.lock() else {
+                return MobileMemoryPickStatus::RefreshRequired;
+            };
+            let Some(authority) = page.as_ref() else {
+                return MobileMemoryPickStatus::RefreshRequired;
+            };
+            match authority.pick(index, Instant::now()) {
+                Ok(pick) => attach(&mut picks.held(), pick),
+                Err(status) => status,
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (picks, index);
+            MobileMemoryPickStatus::RefreshRequired
+        }
+    }
+
+    /// Mark attached entries that this page shows as changed or withdrawn.
+    pub fn check_memory(&self, picks: Arc<MobileMemoryPicks>) {
+        #[cfg(feature = "onion")]
+        {
+            if !self.reader.ptr_eq(&picks.reader) || !picks.visit_current() {
+                return;
+            }
+            let Ok(page) = self.page.lock() else {
+                return;
+            };
+            if let Some((grant, sharing, rows)) = page
+                .as_ref()
+                .and_then(|authority| authority.memory_rows(Instant::now()))
+            {
+                compare(&mut picks.held(), grant, sharing, rows);
+            }
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = picks;
+        }
+    }
+}
+
+/// Split a visible message of the owner into its entries and text. None if
+/// it does not name any entry.
+#[uniffi::export]
+pub fn personal_memory_message(text: String) -> Option<MobileMemoryMessage> {
+    #[cfg(feature = "onion")]
+    {
+        PARSE
+    }
+    #[cfg(not(feature = "onion"))]
+    {
+        let _ = text;
+        None
+    }
+}
+
+#[cfg(all(test, feature = "onion"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const POLICY: NonZeroU64 = NonZeroU64::MIN;
+
+    fn row(space: &str, fact: &str) -> AssistantMemoryRow {
+        AssistantMemoryRow {
+            space: space.into(),
+            fact: fact.into(),
+            project: false,
+            revision: 4,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            can_save: false,
+            read_revision: 7,
+            inference_revision: Some(8),
+            outreach_revision: None,
+            inference: true,
+            outreach: false,
+        }
+    }
+
+    fn pick(row: AssistantMemoryRow, until: Instant) -> Pick {
+        Pick {
+            row,
+            grant: POLICY,
+            sharing: POLICY,
+            until,
+            stale: false,
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn nothing_is_attached_before_the_owner_chooses() {
+        let picks = MobileMemoryPicks {
+            reader: Weak::new(),
+            held: Mutex::new(Vec::new()),
+        };
+        assert!(picks.rows().is_empty());
+        assert!(picks.compose("Question".into()).is_none());
+        assert!(recall_message(&picks.held(), "Question").is_none());
+
+        // An ended visit keeps the entry visible but never sends it.
+        assert_eq!(
+            attach(&mut picks.held(), pick(row("house", "food"), soon())),
+            MobileMemoryPickStatus::Added
+        );
+        assert!(matches!(picks.rows().as_slice(), [row] if !row.current && row.revision == 4));
+        assert!(picks.compose("Question".into()).is_none());
+        picks.remove(1);
+        assert_eq!(picks.rows().len(), 1);
+        picks.remove(0);
+        assert!(picks.rows().is_empty());
+    }
+
+    #[test]
+    fn the_message_names_exactly_the_chosen_entries() {
+        let until = soon();
+        let held = [
+            pick(row("house", "food"), until),
+            pick(row("garden", "tools"), until),
+        ];
+        let message = recall_message(&held, "Question");
+        assert_eq!(
+            message.as_deref(),
+            Some("/recall-spaces house:food,garden:tools Question")
+        );
+        let shown = message.and_then(personal_memory_message);
+        assert!(shown.is_some_and(
+            |shown| shown.entries == ["house/food", "garden/tools"] && shown.text == "Question"
+        ));
+        assert!(personal_memory_message("Question".into()).is_none());
+        for text in ["/persona Question", " \n/recall food Question", " "] {
+            assert!(recall_message(&held, text).is_none());
+        }
+    }
+
+    #[test]
+    fn the_byte_limit_counts_the_prefix() {
+        let held = [pick(row("house", "food"), soon())];
+        let prefix = "/recall-spaces house:food ".len();
+        let fits = "a".repeat(MAX_ASSISTANT_SUBMIT_TEXT_BYTES - prefix);
+        assert!(
+            recall_message(&held, &fits)
+                .is_some_and(|message| message.len() == MAX_ASSISTANT_SUBMIT_TEXT_BYTES)
+        );
+        assert!(recall_message(&held, &format!("{fits}a")).is_none());
+    }
+
+    #[test]
+    fn a_ninth_entry_is_refused_and_choosing_again_renews_in_place() {
+        let until = soon();
+        let mut held = Vec::new();
+        for index in 0..MAX_MEMORY_PICKS {
+            let next = pick(row("house", &format!("fact-{index}")), until);
+            assert_eq!(attach(&mut held, next), MobileMemoryPickStatus::Added);
+        }
+        // An entry that needs a new choice still takes its place.
+        held[2].stale = true;
+        assert_eq!(
+            attach(&mut held, pick(row("house", "ninth"), until)),
+            MobileMemoryPickStatus::Full
+        );
+        assert!(held.iter().all(|pick| pick.row.fact != "ninth"));
+
+        let mut newer = row("house", "fact-2");
+        newer.revision = 5;
+        assert_eq!(
+            attach(&mut held, pick(newer, until)),
+            MobileMemoryPickStatus::Added
+        );
+        assert_eq!(held.len(), MAX_MEMORY_PICKS);
+        assert!(held[2].current(Instant::now()));
+        assert_eq!(held[2].row.revision, 5);
+    }
+
+    #[test]
+    fn another_policy_or_a_passed_end_makes_an_entry_stale() {
+        let until = soon();
+        let other = NonZeroU64::MAX;
+        for (grant, sharing) in [(other, POLICY), (POLICY, other)] {
+            let mut held = vec![pick(row("house", "food"), until)];
+            compare(&mut held, grant, sharing, &[]);
+            assert!(!held[0].current(Instant::now()));
+
+            let mut held = vec![pick(row("house", "food"), until)];
+            let mut next = pick(row("garden", "tools"), until);
+            (next.grant, next.sharing) = (grant, sharing);
+            assert_eq!(attach(&mut held, next), MobileMemoryPickStatus::Added);
+            assert!(held[0].stale && !held[1].stale);
+        }
+        assert!(!pick(row("house", "food"), until).current(until));
+    }
+
+    #[test]
+    fn only_a_listed_change_makes_an_entry_stale() {
+        let stale = |rows: &[AssistantMemoryRow]| {
+            let mut held = vec![pick(row("house", "food"), soon())];
+            compare(&mut held, POLICY, POLICY, rows);
+            held[0].stale
+        };
+        assert!(!stale(&[]));
+        assert!(!stale(&[row("house", "food"), row("garden", "tools")]));
+
+        let mut other = row("garden", "food");
+        other.revision = 5;
+        assert!(!stale(&[other]));
+
+        let mut edited = row("house", "food");
+        edited.revision = 5;
+        assert!(stale(&[edited]));
+        let mut renewed = row("house", "food");
+        renewed.inference_revision = Some(9);
+        assert!(stale(&[renewed]));
+        let mut withdrawn = row("house", "food");
+        withdrawn.inference = false;
+        withdrawn.inference_revision = None;
+        assert!(stale(&[withdrawn]));
     }
 }

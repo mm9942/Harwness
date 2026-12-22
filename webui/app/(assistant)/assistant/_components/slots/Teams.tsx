@@ -22,6 +22,8 @@ type Step = { project: string; plan: string; plan_revision: string; step: string
 type Grant = Step & {
   team: string; issuer: Who; recipient: Who; kind: string; max_bytes: string | null; max_tokens: string | null;
   wall_secs: string | null; expires_at: string; revoked: boolean; revocable: boolean; requestable: boolean;
+  /** Empty if the server does not name the approved content. */
+  artifacts: string[];
 };
 type Contribution = {
   team: string | null; issuer: Who; recipient: Who; kind: string; step: string | null; state: string;
@@ -54,6 +56,18 @@ type Output = {
   findings: string[]; limitations: string[]; open_questions: string[];
   checks: { criterion: string; outcome: string; note: string | null }[];
 };
+type Compared = {
+  team: string | null; issuer: Who; kind: string; brief: string; limited: boolean;
+  /** One outcome for each row, null without a result. */
+  criteria: { criterion: string; disagreement: boolean; unresolved: boolean; outcomes: (string | null)[] }[];
+  rows: Named<{
+    contribution: Contribution; output: Output | null; omitted: boolean; critique: string | null;
+    tokens: string | null; wall_secs: string | null;
+  }>[];
+  critiques: Named<Grant>[];
+};
+/** One assistant of a task. Null is a part without accepted work, which did not fail. */
+type TaskAnswer = { row: string | null; recipient: Who; contribution: Contribution | null };
 type Receipt = { contribution: Contribution; output: Output | null; tokens: string | null; wall_secs: string | null };
 type Change =
   | { kind: "create"; team: string; content: Content }
@@ -64,7 +78,12 @@ type Change =
     kind: "revoke" | "cancel"; revision: string; team: string | null; step: string | null;
     issuer: Who | null; recipient: Who | null;
   }
-  | { kind: "request"; team: string; revision: string; recipient: Who; work: string; spec: Spec };
+  | { kind: "request"; team: string; revision: string; recipient: Who; work: string; spec: Spec }
+  | {
+    kind: "assign"; team: string; work: string; brief: string; criteria: string[]; dependencies: string[];
+    recipients: { recipient: Who; revision: string; max_tokens: string; wall_secs: number; deadline: string }[];
+    total_tokens: string; total_secs: string;
+  };
 type Review = {
   status: "review"; review: string; device: boolean; change: Change;
   shared: { digest: string; bytes: number | null }[]; invalidated: number; review_until: string;
@@ -72,14 +91,15 @@ type Review = {
 };
 type Saved = {
   status: "saved"; what: string; replay: boolean; team: Team | null; contribution: Contribution | null;
-  count: number | null; plan_revision: string | null;
+  count: number | null; plan_revision: string | null; answers: TaskAnswer[] | null;
 };
 type Answer =
   | Page | Review | Saved
   | { status: "receipt"; valid_ms: number; receipt: Receipt }
+  | { status: "comparison"; valid_ms: number; comparison: Compared }
   | { status: "conflict"; current_revision: string | null }
   | { status: "not_shared"; instance: string }
-  | { status: "protected" | "changed" | "uncertain" | "unavailable" | "not_offered" };
+  | { status: "protected" | "changed" | "uncertain" | "unavailable" | "not_offered" | "no_comparison" };
 
 type TeamForm = {
   name: string; members: { person: string; role: string }[]; coordinator: string; goal: Goal;
@@ -93,11 +113,16 @@ type Wish =
   | {
     kind: "request"; row: string; brief: string; criteria: string[]; dependencies: string[]; artifacts: string[];
     max_tokens: string; wall_secs: number; lifetime_secs: number | null;
+  }
+  | {
+    kind: "assign"; rows: { row: string; max_tokens: string; wall_secs: number }[]; brief: string;
+    criteria: string[]; dependencies: string[]; artifacts: string[]; lifetime_secs: number | null;
   };
 type Section = "teams" | "archived" | "grants" | "contributions" | "proposals" | "evidence";
 
 const MEMBERS = 8;
 const LINES = 8;
+const RECIPIENTS = 8;
 const MAX_U32 = 4_294_967_295;
 const HOUR = 3_600;
 const DAY = 86_400;
@@ -181,6 +206,30 @@ const de = {
   dependencies: "Arbeit, die zuerst fertig sein muss, eine ID je Zeile",
   artifacts: "Geteilte Inhalte, eine Prüfsumme je Zeile",
   artifactsHint: "Nenne genau die Inhalte, die die Freigabe erlaubt. Der Server zeigt sie hier nicht und lehnt jede andere Liste ab.",
+  shared: "Geteilte Inhalte",
+  sharedHint: "Die Freigabe erlaubt genau diese Inhalte. Sie werden so gesendet und lassen sich nicht ändern.",
+  assign: "Eine Aufgabe an mehrere Assistenten geben",
+  assignHint: "Wähle mindestens zwei Assistenten. Jeder erhält dieselbe Aufgabe mit eigenen Grenzen.",
+  taskBriefHint: "Jeder gewählte Assistent sieht diesen Text, die Kriterien und die geteilten Inhalte.",
+  grantRevision: "Revision der Freigabe",
+  total: "Zusammen höchstens",
+  taskShares: "Jeder dieser Assistenten kann danach diese Inhalte lesen:",
+  taskPartial: "Die Aufgabe wurde nicht für jeden Assistenten angenommen. Nichts wird von selbst wiederholt.",
+  taskNone: "Es ist keine angenommene Arbeit verzeichnet.",
+  compare: "Alle Antworten vergleichen",
+  comparison: "Vergleich der Antworten",
+  compareHint: "Jede Antwort ist eine ungeprüfte Aussage ihres Assistenten. Hier wird nicht entschieden, welche stimmt.",
+  compareSingle: "Zu dieser Aufgabe gibt es noch keine andere Antwort.",
+  compareLimited: "Es gibt mehr Antworten, als ein Vergleich zeigt.",
+  compareOmitted: "Dieses Ergebnis ist zu lang für den Vergleich. Öffne es einzeln.",
+  noComparison: "Dieser Beitrag hat keine Aufgabe, deren Antworten sich vergleichen lassen, oder es gibt ihn nicht mehr.",
+  disagreement: "Widerspruch",
+  unresolved: "ungeklärt",
+  missing: "ohne Ergebnis",
+  noCriteria: "Die Aufgabe nennt keine Kriterien.",
+  critique: "Kritik eines Ergebnisses",
+  critiqueHint: "Mit diesen ungenutzten Freigaben kann ein anderer Assistent eines der Ergebnisse prüfen.",
+  critiqueCommand: "Mit keiner ungenutzten Freigabe kann ein anderer Assistent eines dieser Ergebnisse prüfen. Dieser Befehl auf dem Server entwirft eine und erlaubt noch nichts:",
   incomplete: "Es fehlen Angaben, oder sie passen noch nicht.",
   create: "Neues Team",
   edit: "Bearbeiten",
@@ -234,6 +283,7 @@ const de = {
     revoke: "Mit dieser Freigabe ist danach keine neue Arbeit mehr möglich.",
     cancel: "Ein Abbruch kann zu spät kommen. Die Antwort zeigt den erreichten Stand.",
     request: "Der Empfänger kann die Arbeit nach der Bestätigung beginnen.",
+    assign: "Jeder dieser Assistenten kann die Arbeit nach der Bestätigung beginnen.",
   } satisfies Record<Change["kind"], string> as Record<Change["kind"], string>,
   roles: { contributor: "Arbeitet mit", reviewer: "Prüft" } as Record<string, string>,
   kinds: {
@@ -284,6 +334,12 @@ function count(value: unknown, max: number): number {
 function digits(value: unknown): string {
   const text = filled(value);
   check(/^(0|[1-9]\d{0,19})$/.test(text));
+  return text;
+}
+// The sum of a task can be longer than one count.
+function sum(value: unknown): string {
+  const text = filled(value);
+  check(/^(0|[1-9]\d{0,20})$/.test(text));
   return text;
 }
 function date(value: unknown): string {
@@ -347,6 +403,7 @@ function readGrant(value: unknown): Grant {
     kind: filled(row.kind), max_bytes: maybe(row.max_bytes, digits), max_tokens: maybe(row.max_tokens, digits),
     wall_secs: maybe(row.wall_secs, digits), expires_at: date(row.expires_at), revoked: flag(row.revoked),
     revocable: flag(row.revocable), requestable: flag(row.requestable),
+    artifacts: list(row.artifacts, LINES, handle),
   };
 }
 function readContribution(value: unknown): Contribution {
@@ -381,9 +438,11 @@ function readEvidence(value: unknown): Evidence {
     linked: maybe(row.linked, flag), stale: maybe(row.stale, flag),
   };
 }
+function readNamed<T>(read: (item: unknown) => T): (item: unknown) => Named<T> {
+  return item => ({ ...read(item), row: handle(fields(item).row) });
+}
 function readRows(section: unknown, value: unknown): Rows {
-  const named = <T,>(read: (item: unknown) => T) =>
-    list(value, 8, (item): Named<T> => ({ ...read(item), row: handle(fields(item).row) }));
+  const named = <T,>(read: (item: unknown) => T) => list(value, 8, readNamed(read));
   switch (section) {
     case "teams": return { section, rows: named(readTeam) };
     case "grants": return { section, rows: named(readGrant) };
@@ -393,22 +452,55 @@ function readRows(section: unknown, value: unknown): Rows {
     default: throw Error();
   }
 }
+function readOutput(value: unknown): Output {
+  const output = fields(value);
+  return {
+    findings: list(output.findings, 16, filled), limitations: list(output.limitations, LINES, filled),
+    open_questions: list(output.open_questions, LINES, filled),
+    checks: list(output.checks, LINES, entry => {
+      const row = fields(entry);
+      return { criterion: filled(row.criterion), outcome: filled(row.outcome), note: maybe(row.note, filled) };
+    }),
+  };
+}
 function readReceipt(value: unknown): Receipt {
   const receipt = fields(value);
   return {
-    contribution: readContribution(receipt.contribution),
-    output: maybe(receipt.output, item => {
-      const output = fields(item);
+    contribution: readContribution(receipt.contribution), output: maybe(receipt.output, readOutput),
+    tokens: maybe(receipt.tokens, digits), wall_secs: maybe(receipt.wall_secs, digits),
+  };
+}
+function readComparison(value: unknown): Compared {
+  const compared = fields(value);
+  const rows = list(compared.rows, RECIPIENTS, readNamed(item => {
+    const row = fields(item);
+    return {
+      contribution: readContribution(row.contribution), output: maybe(row.output, readOutput),
+      omitted: flag(row.omitted), critique: maybe(row.critique, handle),
+      tokens: maybe(row.tokens, digits), wall_secs: maybe(row.wall_secs, digits),
+    };
+  }));
+  check(rows.length > 0);
+  return {
+    team: maybe(compared.team, filled), issuer: readWho(compared.issuer), kind: filled(compared.kind),
+    brief: filled(compared.brief), limited: flag(compared.limited), rows,
+    criteria: list(compared.criteria, LINES, item => {
+      const row = fields(item);
+      const outcomes = list(row.outcomes, RECIPIENTS, outcome => maybe(outcome, filled));
+      check(outcomes.length === rows.length);
       return {
-        findings: list(output.findings, 16, filled), limitations: list(output.limitations, LINES, filled),
-        open_questions: list(output.open_questions, LINES, filled),
-        checks: list(output.checks, LINES, entry => {
-          const row = fields(entry);
-          return { criterion: filled(row.criterion), outcome: filled(row.outcome), note: maybe(row.note, filled) };
-        }),
+        criterion: filled(row.criterion), disagreement: flag(row.disagreement), unresolved: flag(row.unresolved),
+        outcomes,
       };
     }),
-    tokens: maybe(receipt.tokens, digits), wall_secs: maybe(receipt.wall_secs, digits),
+    critiques: list(compared.critiques, 8, readNamed(readGrant)),
+  };
+}
+function readAnswer(value: unknown): TaskAnswer {
+  const answer = fields(value);
+  return {
+    row: maybe(answer.row, handle), recipient: readWho(answer.recipient),
+    contribution: maybe(answer.contribution, readContribution),
   };
 }
 function readChange(value: unknown): Change {
@@ -436,6 +528,19 @@ function readChange(value: unknown): Change {
         kind, team: filled(change.team), revision: digits(change.revision), recipient: readWho(change.recipient),
         work: filled(change.work), spec: readSpec(change.spec),
       };
+    case "assign":
+      return {
+        kind, team: filled(change.team), work: filled(change.work), brief: filled(change.brief),
+        criteria: list(change.criteria, LINES, filled), dependencies: list(change.dependencies, LINES, filled),
+        recipients: list(change.recipients, RECIPIENTS, item => {
+          const to = fields(item);
+          return {
+            recipient: readWho(to.recipient), revision: digits(to.revision), max_tokens: digits(to.max_tokens),
+            wall_secs: count(to.wall_secs, MAX_U32), deadline: date(to.deadline),
+          };
+        }),
+        total_tokens: sum(change.total_tokens), total_secs: sum(change.total_secs),
+      };
     default: throw Error();
   }
 }
@@ -461,6 +566,8 @@ export function readTeams(value: unknown): Answer | undefined {
           }),
         };
       case "receipt": return { status, valid_ms: count(answer.valid_ms, 90_000), receipt: readReceipt(answer.receipt) };
+      case "comparison":
+        return { status, valid_ms: count(answer.valid_ms, 90_000), comparison: readComparison(answer.comparison) };
       case "review": {
         const change = readChange(answer.change);
         const device = flag(answer.device);
@@ -481,6 +588,7 @@ export function readTeams(value: unknown): Answer | undefined {
           contribution: maybe(answer.contribution, readContribution),
           count: maybe(answer.count, item => count(item, 65_535)),
           plan_revision: maybe(answer.plan_revision, digits),
+          answers: maybe(answer.answers, rows => list(rows, RECIPIENTS, readAnswer)),
         };
       case "conflict": return { status, current_revision: maybe(answer.current_revision, digits) };
       case "not_shared": return { status, instance: filled(answer.instance) };
@@ -488,7 +596,8 @@ export function readTeams(value: unknown): Answer | undefined {
       case "changed":
       case "uncertain":
       case "unavailable":
-      case "not_offered": return { status };
+      case "not_offered":
+      case "no_comparison": return { status };
       default: return undefined;
     }
   } catch {
@@ -620,21 +729,84 @@ function ContributionFacts({ row }: { row: Contribution }) {
     <Fact label={de.updated}>{row.updated_at === null ? de.unknown : <Time value={row.updated_at} />}</Fact>
   </dl>;
 }
+function OutputFacts({ output }: { output: Output }) {
+  return <section>
+    <h4>{de.unverified}</h4>
+    <h5>{de.findings}</h5><Lines rows={output.findings} />
+    <h5>{de.limitations}</h5><Lines rows={output.limitations} />
+    <h5>{de.questions}</h5><Lines rows={output.open_questions} />
+    <h5>{de.checks}</h5>
+    {output.checks.length === 0 ? <p>{de.noEntries}</p> : <ul>{output.checks.map(row => <li key={row.criterion}>
+      <bdi>{row.criterion}</bdi>: {word(de.outcomes, row.outcome)}
+      {row.note !== null && <> · <bdi>{row.note}</bdi></>}
+    </li>)}</ul>}
+  </section>;
+}
+function Used({ tokens, secs }: { tokens: string | null; secs: string | null }) {
+  return <p>{de.used}: {de.usedTokens} <Amount value={tokens} /> · {de.usedSeconds} <Amount value={secs} /></p>;
+}
 function ReceiptFacts({ receipt }: { receipt: Receipt }) {
   const { output } = receipt;
   return <>
     <ContributionFacts row={receipt.contribution} />
-    <p>{de.used}: {de.usedTokens} <Amount value={receipt.tokens} /> · {de.usedSeconds} <Amount value={receipt.wall_secs} /></p>
-    {output === null ? <p>{de.noOutput}</p> : <section>
-      <h4>{de.unverified}</h4>
-      <h5>{de.findings}</h5><Lines rows={output.findings} />
-      <h5>{de.limitations}</h5><Lines rows={output.limitations} />
-      <h5>{de.questions}</h5><Lines rows={output.open_questions} />
-      <h5>{de.checks}</h5>
-      {output.checks.length === 0 ? <p>{de.noEntries}</p> : <ul>{output.checks.map(row => <li key={row.criterion}>
-        <bdi>{row.criterion}</bdi>: {word(de.outcomes, row.outcome)}
-        {row.note !== null && <> · <bdi>{row.note}</bdi></>}
-      </li>)}</ul>}
+    <Used tokens={receipt.tokens} secs={receipt.wall_secs} />
+    {output === null ? <p>{de.noOutput}</p> : <OutputFacts output={output} />}
+  </>;
+}
+
+/**
+ * Every answer to one task. Differences stay open, and the order of the
+ * assistants says nothing about them.
+ */
+function ComparisonFacts({ compared, disabled, onOpen, onRequest }: {
+  compared: Compared; disabled: boolean; onOpen: (row: string) => void; onRequest: (row: Named<Grant>) => void;
+}) {
+  const { rows } = compared;
+  const open = compared.critiques.filter(row => row.requestable);
+  const results = rows.flatMap(row => row.critique === null ? [] : [row.critique]);
+  return <>
+    <h4>{de.comparison}</h4>
+    <p>{de.compareHint}</p>
+    {rows.length === 1 && <p>{de.compareSingle}</p>}
+    {compared.limited && <p>{de.compareLimited}</p>}
+    <dl className="assistant-facts">
+      {compared.team !== null && <Fact label={de.id}><bdi>{compared.team}</bdi></Fact>}
+      <Fact label={de.issuer}><Name who={compared.issuer} /></Fact>
+      <Fact label={de.work}>{word(de.kinds, compared.kind)}</Fact>
+      <Fact label={de.brief}><span style={{ whiteSpace: "pre-wrap" }}><bdi>{compared.brief}</bdi></span></Fact>
+    </dl>
+    {compared.criteria.length === 0 && <p>{de.noCriteria}</p>}
+    {compared.criteria.map(item => <section key={item.criterion}>
+      <h5><bdi>{item.criterion}</bdi>
+        {item.disagreement && ` · ${de.disagreement}`}{item.unresolved && ` · ${de.unresolved}`}</h5>
+      <ul>{rows.map((row, index) => {
+        const outcome = item.outcomes[index] ?? null;
+        return <li key={row.row}>
+          <Name who={row.contribution.recipient} />: {outcome === null ? de.missing : word(de.outcomes, outcome)}
+        </li>;
+      })}</ul>
+    </section>)}
+    {rows.map(row => <article key={row.row}>
+      <ContributionFacts row={row.contribution} />
+      <Used tokens={row.tokens} secs={row.wall_secs} />
+      {row.output !== null ? <OutputFacts output={row.output} />
+        : <p>{row.omitted ? de.compareOmitted : de.noOutput}</p>}
+      <button disabled={disabled} onClick={() => onOpen(row.row)}>{de.receipt}</button>
+    </article>)}
+    {open.length > 0 ? <section>
+      <h4>{de.critique}</h4>
+      <p>{de.critiqueHint}</p>
+      {open.map(row => <article key={row.row}>
+        <GrantFacts row={row} />
+        <button disabled={disabled} onClick={() => onRequest(row)}>{de.request}</button>
+      </article>)}
+    </section> : results.length > 0 && <section>
+      <h4>{de.critique}</h4>
+      <p>{de.critiqueCommand}</p>
+      <ul>{results.map(id => <li key={id}><code>
+        harw uia team --device {de.deviceId} compare critique --contribution {id} --recipient {de.instanceId} --max-tokens
+        {" "}N --wall-secs N --expires-at {"<Zeit>"} --result {"<Datei>"} --grant {"<Datei>"}
+      </code></li>)}</ul>
     </section>}
   </>;
 }
@@ -794,17 +966,108 @@ function CoordinatorEditor({ row, disabled, onCheck }: {
   </>;
 }
 
+function Listed({ digests }: { digests: string[] }) {
+  return <>
+    <p>{de.shared}</p>
+    <ul>{digests.map(digest => <li key={digest}><code>{digest}</code></li>)}</ul>
+    <small>{de.sharedHint}</small>
+  </>;
+}
+
+/** Grants that allow the same task: one team, one kind and the same content. */
+function sameTask(a: Grant, b: Grant): boolean {
+  return a.team === b.team && a.kind === b.kind && a.artifacts.length === b.artifacts.length
+    && a.artifacts.every(digest => b.artifacts.includes(digest));
+}
+function sameWho(a: Who, b: Who): boolean {
+  return a.person === b.person && a.name === b.name;
+}
+/** Every group of open grants that at least two assistants could share a task with. */
+function tasks(rows: Named<Grant>[]): Named<Grant>[][] {
+  const groups: Named<Grant>[][] = [];
+  for (const row of rows) {
+    if (!row.requestable || row.artifacts.length === 0) continue;
+    const group = groups.find(([first]) => first !== undefined && sameTask(first, row));
+    if (group) group.push(row);
+    else groups.push([row]);
+  }
+  return groups.filter(([first, ...others]) =>
+    first !== undefined && others.some(row => !sameWho(row.recipient, first.recipient)));
+}
+
+function TaskEditor({ grants, disabled, onCheck }: {
+  grants: Named<Grant>[]; disabled: boolean; onCheck: (wish: Wish) => void;
+}) {
+  const [brief, setBrief] = useState("");
+  const [criteria, setCriteria] = useState("");
+  const [dependencies, setDependencies] = useState("");
+  const [lifetime, setLifetime] = useState<number | null>(DAY);
+  const [parts, setParts] = useState(() => grants.map(row => ({
+    row, chosen: false, tokens: row.max_tokens ?? "", secs: row.wall_secs === null ? NaN : Number(row.wall_secs),
+  })));
+  const [goals, works] = [lines(criteria), lines(dependencies)];
+  const chosen = parts.filter(part => part.chosen);
+  const ready = brief.trim() !== "" && goals !== null && works !== null
+    && chosen.length >= 2 && chosen.length <= RECIPIENTS
+    && chosen.every(part => whole(part.tokens) && within(part.tokens, part.row.max_tokens)
+      && seconds(part.secs) && within(String(part.secs), part.row.wall_secs));
+  const change = (at: number, next: { tokens?: string; secs?: number }) =>
+    setParts(parts.map((part, index) => index === at ? { ...part, ...next } : part));
+  // One assistant has only one part, so another grant for it is given up.
+  const turn = (at: number, on: boolean) => {
+    const recipient = parts[at]?.row.recipient;
+    setParts(parts.map((part, index) => index === at ? { ...part, chosen: on }
+      : recipient && sameWho(part.row.recipient, recipient) ? { ...part, chosen: false } : part));
+  };
+  return <>
+    <fieldset disabled={disabled}>
+      <label>{de.brief}<textarea rows={5} maxLength={4_096} value={brief}
+        onChange={event => setBrief(event.currentTarget.value)} /></label>
+      <small>{de.taskBriefHint}</small>
+      <label>{de.criteria}<textarea rows={3} value={criteria}
+        onChange={event => setCriteria(event.currentTarget.value)} /></label>
+      <label>{de.dependencies}<textarea rows={2} spellCheck={false} value={dependencies}
+        onChange={event => setDependencies(event.currentTarget.value)} /></label>
+      {grants[0] && <Listed digests={grants[0].artifacts} />}
+      <Lifetime value={lifetime} spans={requestSpans} none={de.untilGrant} onChange={setLifetime} />
+    </fieldset>
+    <p>{de.assignHint}</p>
+    {parts.map((part, at) => <fieldset key={part.row.row} disabled={disabled}>
+      <label><input type="checkbox" checked={part.chosen}
+        onChange={event => turn(at, event.currentTarget.checked)} /><Name who={part.row.recipient} /></label>
+      <GrantFacts row={part.row} />
+      {part.chosen && <Budget tokens={part.tokens} secs={part.secs}
+        onTokens={tokens => change(at, { tokens })} onSeconds={secs => change(at, { secs })} />}
+    </fieldset>)}
+    {ready && <p>{de.total}: {de.usedTokens} {String(chosen.reduce((all, part) => all + BigInt(part.tokens), BigInt(0)))}
+      {" "}· {de.usedSeconds} {chosen.reduce((all, part) => all + part.secs, 0)}</p>}
+    {!ready && <p role="status">{de.incomplete}</p>}
+    <button className="primary" disabled={disabled || !ready} onClick={() => {
+      if (!goals || !works || !grants[0]) return;
+      onCheck({
+        kind: "assign", brief: brief.trim(), criteria: goals, dependencies: works, artifacts: grants[0].artifacts,
+        rows: chosen.map(part => ({ row: part.row.row, max_tokens: part.tokens, wall_secs: part.secs })),
+        lifetime_secs: lifetime,
+      });
+    }}>{de.check}</button>
+  </>;
+}
+
 function RequestEditor({ row, disabled, onCheck }: {
   row: Named<Grant>; disabled: boolean; onCheck: (wish: Wish) => void;
 }) {
   const [brief, setBrief] = useState("");
   const [criteria, setCriteria] = useState("");
   const [dependencies, setDependencies] = useState("");
+  // The approved content is fixed. It is typed only if the server does not name it.
+  const listed = row.artifacts.length > 0;
   const [artifacts, setArtifacts] = useState("");
   const [tokens, setTokens] = useState(row.max_tokens ?? "");
   const [secs, setSecs] = useState(row.wall_secs === null ? NaN : Number(row.wall_secs));
   const [lifetime, setLifetime] = useState<number | null>(DAY);
-  const [goals, works, shared] = [lines(criteria), lines(dependencies), lines(artifacts)];
+  const [goals, works, shared] = [
+    lines(criteria), lines(dependencies), listed ? row.artifacts : lines(artifacts),
+  ];
   const ready = brief.trim() !== "" && goals !== null && works !== null
     && shared !== null && shared.every(digest => /^[a-fA-F0-9]{64}$/.test(digest))
     && whole(tokens) && within(tokens, row.max_tokens)
@@ -819,9 +1082,11 @@ function RequestEditor({ row, disabled, onCheck }: {
         onChange={event => setCriteria(event.currentTarget.value)} /></label>
       <label>{de.dependencies}<textarea rows={2} spellCheck={false} value={dependencies}
         onChange={event => setDependencies(event.currentTarget.value)} /></label>
-      <label>{de.artifacts}<textarea rows={3} spellCheck={false} value={artifacts}
-        onChange={event => setArtifacts(event.currentTarget.value)} /></label>
-      <small>{de.artifactsHint}</small>
+      {listed ? <Listed digests={row.artifacts} /> : <>
+        <label>{de.artifacts}<textarea rows={3} spellCheck={false} value={artifacts}
+          onChange={event => setArtifacts(event.currentTarget.value)} /></label>
+        <small>{de.artifactsHint}</small>
+      </>}
       <Budget tokens={tokens} secs={secs} onTokens={setTokens} onSeconds={setSecs} />
       <Lifetime value={lifetime} spans={requestSpans} none={de.untilGrant} onChange={setLifetime} />
     </fieldset>
@@ -852,7 +1117,7 @@ function GrantFacts({ row }: { row: Grant }) {
 
 const titles: Record<Change["kind"], string> = {
   create: de.create, update: de.edit, reassign: de.reassign, archive: de.archive, propose: de.propose,
-  link: de.link, revoke: de.revoke, cancel: de.cancel, request: de.request,
+  link: de.link, revoke: de.revoke, cancel: de.cancel, request: de.request, assign: de.assign,
 };
 
 /** Only what the server has previewed, never the form. */
@@ -862,7 +1127,7 @@ function ChangeFacts({ review }: { review: Review }) {
     <h4>{titles[change.kind]}</h4>
     <dl className="assistant-facts">
       {change.team !== null && <Fact label={de.id}><bdi>{change.team}</bdi></Fact>}
-      {change.kind !== "create" && <Fact label={change.kind === "propose" || change.kind === "link"
+      {change.kind !== "create" && change.kind !== "assign" && <Fact label={change.kind === "propose" || change.kind === "link"
         ? de.planRevision : de.revision}>{change.revision}</Fact>}
       {(change.kind === "create" || change.kind === "update") && <>
         <Fact label={de.name}><bdi>{change.content.name}</bdi></Fact>
@@ -879,10 +1144,23 @@ function ChangeFacts({ review }: { review: Review }) {
         <Fact label={de.work}>{word(de.kinds, change.work)}</Fact>
         <SpecFacts spec={change.spec} />
       </>}
+      {change.kind === "assign" && <>
+        <Fact label={de.work}>{word(de.kinds, change.work)}</Fact>
+        <Fact label={de.brief}><span style={{ whiteSpace: "pre-wrap" }}><bdi>{change.brief}</bdi></span></Fact>
+        {change.criteria.length > 0 && <Fact label={de.criteria}><Lines rows={change.criteria} /></Fact>}
+        {change.dependencies.length > 0 && <Fact label={de.dependencies}><Lines rows={change.dependencies} /></Fact>}
+        {change.recipients.map((to, index) => <Fact key={index} label={de.recipient}>
+          <Name who={to.recipient} /> · {de.tokens} {to.max_tokens} · {de.seconds} {to.wall_secs}
+          {" "}· {de.deadline} <Time value={to.deadline} /> · {de.grantRevision} {to.revision}
+        </Fact>)}
+        <Fact label={de.total}>
+          {de.usedTokens}: {change.total_tokens} · {de.usedSeconds}: {change.total_secs}
+        </Fact>
+      </>}
     </dl>
     {de.effect[change.kind] && <p>{de.effect[change.kind]}</p>}
-    {change.kind === "request" && (review.shared.length === 0 ? <p>{de.sharesNothing}</p> : <>
-      <p>{de.shares}</p>
+    {(change.kind === "request" || change.kind === "assign") && (review.shared.length === 0 ? <p>{de.sharesNothing}</p> : <>
+      <p>{change.kind === "assign" ? de.taskShares : de.shares}</p>
       <ul>{review.shared.map(item => <li key={item.digest}>
         <code>{item.digest}</code> · {item.bytes === null ? de.sizeUnknown : `${item.bytes} Bytes`}
       </li>)}</ul>
@@ -892,10 +1170,25 @@ function ChangeFacts({ review }: { review: Review }) {
   </>;
 }
 
+/** One entry for each assistant of an accepted task. */
+function TaskAnswers({ rows, disabled, onCompare }: {
+  rows: TaskAnswer[]; disabled: boolean; onCompare: (row: string) => void;
+}) {
+  const first = rows.find(row => row.row !== null)?.row;
+  return <>
+    {rows.map((row, index) => <article key={index}>
+      {row.contribution ? <ContributionFacts row={row.contribution} />
+        : <p><Name who={row.recipient} />: {de.taskNone}</p>}
+    </article>)}
+    {first && <button disabled={disabled} onClick={() => onCompare(first)}>{de.compare}</button>}
+  </>;
+}
+
 type Form =
   | { kind: "team"; row?: Named<Team> }
   | { kind: "reassign"; row: Named<Team> }
-  | { kind: "request"; row: Named<Grant> };
+  | { kind: "request"; row: Named<Grant> }
+  | { kind: "assign"; grants: Named<Grant>[] };
 
 function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const data = state.domains?.teams;
@@ -903,6 +1196,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   // The last page stays behind a review and holds the names of the form.
   const [kept, setKept] = useState<{ data: unknown; page: Page }>();
   if (answer?.status === "page" && kept?.data !== data) setKept({ data, page: answer });
+  // A change can use up what the last page offered.
+  if (answer?.status === "saved" && kept) setKept(undefined);
   const page = answer?.status === "page" ? answer : kept?.page;
   const [form, setForm] = useState<Form>();
   const [wish, setWish] = useState<Wish>();
@@ -932,6 +1227,9 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   function section(name: Section, team: string | null = null) {
     open({ op: "section", section: name, team });
   }
+  function compare(row: string) {
+    send({ op: "compare", row });
+  }
   function preview(change: Wish) {
     setWish(change);
     setClosed(data);
@@ -955,7 +1253,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const live = answer.status === "review" && fresh && closed !== data && wish !== undefined;
   // An unfinished form survives a refusal and an ended preview. It stays
   // mounted behind the preview, so that going back finds every entry.
-  const editing = !!form && !!page && (answer.status === "page"
+  const editing = !!form && (form.kind !== "team" || !!page)
+    && (answer.status === "page" || answer.status === "comparison"
     || answer.status === "protected" || (answer.status === "review" && !live));
   const next = editing ? null : again;
   const act = (label: string, action: () => void) => <button disabled={disabled} onClick={action}>{label}</button>;
@@ -976,17 +1275,25 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           {act(de.archive, () => preview({ kind: "archive", row: row.row }))}
         </div>}
       </article>);
-      case "grants": return shown.rows.map(row => <article key={row.row}>
-        <GrantFacts row={row} />
-        <div className="assistant-bar">
-          {row.requestable && act(de.request, () => setForm({ kind: "request", row }))}
-          {row.revocable && act(de.revoke, () => preview({ kind: "revoke", row: row.row }))}
-        </div>
-      </article>);
+      case "grants": return <>
+        {shown.rows.map(row => <article key={row.row}>
+          <GrantFacts row={row} />
+          <div className="assistant-bar">
+            {row.requestable && act(de.request, () => setForm({ kind: "request", row }))}
+            {row.revocable && act(de.revoke, () => preview({ kind: "revoke", row: row.row }))}
+          </div>
+        </article>)}
+        {tasks(shown.rows).map(grants => <section key={grants[0]?.row}>
+          <p><bdi>{grants[0]?.team}</bdi> · {word(de.kinds, grants[0]?.kind ?? "")}: {grants.map((row, index) =>
+            <span key={row.row}>{index > 0 && ", "}<Name who={row.recipient} /></span>)}</p>
+          {act(de.assign, () => setForm({ kind: "assign", grants }))}
+        </section>)}
+      </>;
       case "contributions": return shown.rows.map(row => <article key={row.row}>
         <ContributionFacts row={row} />
         <div className="assistant-bar">
           {act(de.receipt, () => send({ op: "receipt", row: row.row }))}
+          {row.kind !== "verify_artifact" && act(de.compare, () => compare(row.row))}
           {row.cancellable && act(de.cancel, () => preview({ kind: "cancel", row: row.row }))}
         </div>
       </article>);
@@ -1017,7 +1324,10 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
             </Fact>
             <Fact label={de.result}><code>{row.result}</code></Fact>
           </dl>
-          {act(de.receipt, () => send({ op: "receipt", row: row.row }))}
+          <div className="assistant-bar">
+            {act(de.receipt, () => send({ op: "receipt", row: row.row }))}
+            {act(de.compare, () => compare(row.row))}
+          </div>
         </article>)}
       </>;
     }
@@ -1046,7 +1356,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       case "page": return !editing && list(shown);
       case "receipt": return closed === data && page ? list(page) : <>
         <ReceiptFacts receipt={shown.receipt} />
-        {act(de.back, () => setClosed(data))}
+        {page ? act(de.back, () => setClosed(data)) : again}
+      </>;
+      case "comparison": return closed === data && page ? list(page) : !editing && <>
+        {!fresh && <p role="status">{de.stale}</p>}
+        <ComparisonFacts compared={shown.comparison} disabled={disabled}
+          onOpen={row => send({ op: "receipt", row })} onRequest={row => setForm({ kind: "request", row })} />
+        {page ? act(de.back, () => setClosed(data)) : again}
       </>;
       case "review": return !live ? <>{!fresh && <p role="status">{de.expired}</p>}{next}</> : <>
         <h4>{de.review}</h4>
@@ -1060,7 +1376,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         {act(de.back, () => setClosed(data))}
       </>;
       case "saved": return <>
-        <p role="status">{shown.replay ? de.replay : de.saved}</p>
+        <p role="status">{shown.answers?.some(row => row.contribution === null) ? de.taskPartial
+          : shown.replay ? de.replay : de.saved}</p>
         {shown.what === "grant" && <p>{de.grantRevoked}</p>}
         {shown.what === "steps" && shown.count !== null && <p>{de.steps} {shown.count}</p>}
         {shown.what === "evidence" && shown.count !== null && <p>
@@ -1068,6 +1385,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         </p>}
         {shown.team && <TeamFacts row={shown.team} />}
         {shown.contribution && <ContributionFacts row={shown.contribution} />}
+        {shown.answers && <TaskAnswers rows={shown.answers} disabled={disabled} onCompare={compare} />}
         {again}
       </>;
       case "conflict": return <><p role="alert">{shown.current_revision === null
@@ -1082,18 +1400,20 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       case "not_offered": return <p>{de.notOffered}</p>;
       case "changed": return <><p role="alert">{de.changed}</p>{again}</>;
       case "uncertain": return <><p role="alert">{de.uncertain}</p>{again}</>;
+      case "no_comparison": return <><p role="alert">{de.noComparison}</p>{page && list(page)}{!page && again}</>;
       case "unavailable": return <><p role="alert">{de.unavailable}</p>{again}</>;
     }
   }
 
   return <>
     {body(answer)}
-    {form && page && <div hidden={!editing}>
-      <h4>{form.kind === "request" ? de.request : form.kind === "reassign" ? de.reassign
-        : form.row ? de.edit : de.create}</h4>
+    {form && <div hidden={!editing}>
+      <h4>{form.kind === "request" ? de.request : form.kind === "assign" ? de.assign
+        : form.kind === "reassign" ? de.reassign : form.row ? de.edit : de.create}</h4>
       {form.kind === "request" ? <RequestEditor row={form.row} disabled={disabled} onCheck={preview} />
-        : form.kind === "reassign" ? <CoordinatorEditor row={form.row} disabled={disabled} onCheck={preview} />
-          : <TeamEditor page={page} row={form.row} disabled={disabled} onCheck={preview} />}
+        : form.kind === "assign" ? <TaskEditor grants={form.grants} disabled={disabled} onCheck={preview} />
+          : form.kind === "reassign" ? <CoordinatorEditor row={form.row} disabled={disabled} onCheck={preview} />
+            : page && <TeamEditor page={page} row={form.row} disabled={disabled} onCheck={preview} />}
       <button disabled={disabled} onClick={() => open()}>{de.back}</button>
     </div>}
   </>;

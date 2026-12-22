@@ -3106,6 +3106,349 @@ mod admission_races {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn an_agent_chosen_during_hydration_discards_that_core()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let history = Arc::new(DelayedHistory {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let runtime = Arc::new(HarwCoreRuntime::new(
+            Arc::new(DelayedFactory(Arc::clone(&history))),
+            dir.path(),
+        ));
+        let session_id = SessionId::new();
+        let loading = {
+            let runtime = Arc::clone(&runtime);
+            let session_id = session_id.clone();
+            tokio::spawn(async move { runtime.open_session(&session_id, None).await })
+        };
+        history.entered.notified().await;
+        runtime.select_agent(&session_id, Some("coding-orchestrator"))?;
+        history.release.notify_one();
+        assert!(loading.await?.is_err());
+        assert!(runtime.slots()?.get(&session_id).is_none());
+        // No tombstone: the next build uses the choice.
+        history.release.notify_one();
+        runtime.open_session(&session_id, None).await?;
+        assert!(runtime.slots()?.get(&session_id).is_some());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod child_agents {
+    use super::*;
+    use harw_core::child_approval::{
+        ChildApprovalAnswer, ChildApprovalBroker, ChildApprovalRequest,
+    };
+    use harw_core::state_store::StateStoreResult;
+    use harw_core::{BackgroundStatus, ConversationHistory, ManagedAgentSpawner};
+    use harw_extension_api::{AgentJobFuture, AgentJobSubmitter, ToolCall, ToolName};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<DriverEvent>>);
+
+    impl EventSink for Recorder {
+        fn emit(&self, event: DriverEvent) {
+            if let Ok(mut events) = self.0.lock() {
+                events.push(event);
+            }
+        }
+    }
+
+    /// Counts the opened recovery gates.
+    #[derive(Default)]
+    struct Recovery(AtomicUsize);
+
+    impl AgentJobSubmitter for Recovery {
+        fn submit_child<'a>(&'a self, _: &'a SessionId, _: Option<&'a str>) -> AgentJobFuture<'a> {
+            Box::pin(async { Err(harw_extension_api::AgentSpawnError::new("unused")) })
+        }
+
+        fn start_recovery(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// One shared store, and what every built core was given.
+    struct ChildFactory {
+        store: Arc<dyn StateStore>,
+        recovery: Arc<Recovery>,
+        built: Mutex<Vec<(Option<String>, Arc<ManagedAgentSpawner>)>>,
+    }
+
+    impl ChildFactory {
+        fn over(store: impl StateStore + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                store: Arc::new(store),
+                recovery: Arc::default(),
+                built: Mutex::default(),
+            })
+        }
+
+        fn last(&self) -> TestResult<(Option<String>, Arc<ManagedAgentSpawner>)> {
+            let built = self.built.lock().map_err(|_| "poisoned")?;
+            Ok(built.last().ok_or("nothing was built")?.clone())
+        }
+    }
+
+    impl CoreSessionFactory for ChildFactory {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            _: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let (events, _) = mpsc::unbounded_channel();
+            let spawner = Arc::new(ManagedAgentSpawner::new(
+                Arc::new(Mutex::new(harw_core::SessionManager::new(events))),
+                harw_core::ChildLimits::conservative(),
+            ));
+            if let Ok(mut built) = self.built.lock() {
+                built.push((wiring.agent.clone(), Arc::clone(&spawner)));
+            }
+            Ok(CoreSession {
+                session: AgentSession::new_with_id(
+                    session_id.clone(),
+                    harw_types::roles::AgentRole::Assistant,
+                    None,
+                    harw_extension_api::ExtensionRegistryBuilder::default()
+                        .agent_job_submitter(Arc::clone(&self.recovery) as _)
+                        .build(),
+                    wiring.event_tx,
+                )
+                .with_turn_event_sink(wiring.turn_tx),
+                model: Arc::new(harw_core::EchoModelProvider::new("ok")),
+                store: Arc::clone(&self.store),
+                spawner: Some(spawner),
+            })
+        }
+    }
+
+    fn runtime(factory: &Arc<ChildFactory>, root: &std::path::Path) -> HarwCoreRuntime {
+        HarwCoreRuntime::new(Arc::clone(factory) as _, root)
+    }
+
+    fn background_only() -> CoreTurnInput {
+        CoreTurnInput {
+            background_only: true,
+            ..CoreTurnInput::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_core_hands_its_results_to_the_next_turn() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        runtime.open_session(&sid, None).await?;
+        let (_, spawner) = factory.last()?;
+        let child = SessionId::new();
+        spawner
+            .background_children()
+            .register(&child, &sid, "explorer", None);
+        let notice = spawner
+            .background_children()
+            .finish(&child, BackgroundStatus::Completed, "found it".to_owned())
+            .ok_or("no notice")?;
+        let id = notice.record().ok_or("no record")?.id().clone();
+        // Nobody can answer the question of a cancelled child.
+        let asking = SessionId::new();
+        let comms = spawner.child_comms();
+        comms.open_journal(&asking, &sid, "explorer", None);
+        let _reply = comms.ask_parent(&asking, &sid, "explorer", "which one?")?;
+
+        runtime.forget_session(&sid)?;
+        assert!(runtime.has_background_results(&sid));
+        let carried = runtime.carried_results(&sid);
+        assert_eq!(carried.iter().map(|r| r.id()).collect::<Vec<_>>(), [&id]);
+
+        // Without a history the result waits for the first user turn.
+        let (events, _received) = mpsc::unbounded_channel();
+        let outcome = runtime
+            .run_turn(&sid, background_only(), events.clone())
+            .await?;
+        assert!(matches!(outcome, CoreOutcome::Completed));
+        assert!(runtime.has_background_results(&sid));
+
+        runtime
+            .run_turn(&sid, CoreTurnInput::user("hello"), events)
+            .await?;
+        assert!(!runtime.has_background_results(&sid));
+        let stored = factory.store.load_history(&sid).await?;
+        let taken = stored.items().iter().filter(|item| *item.id() == id);
+        assert_eq!(taken.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retiring_a_core_refuses_the_waiting_approvals() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        let sink = Arc::new(Recorder::default());
+        runtime.bind_live_sink(&sid, Arc::clone(&sink) as _);
+        runtime.open_session(&sid, None).await?;
+        let broker = HostedApprovalBroker {
+            root: sid.clone(),
+            actor: ApprovalActor::Operator {
+                id: "phone:owner".to_owned(),
+            },
+            store: runtime.approvals.clone(),
+            sink: Arc::clone(&runtime.link(&sid).sink),
+            waiting: Arc::clone(&runtime.child_approvals),
+        };
+        let answer = broker
+            .submit(ChildApprovalRequest {
+                child: SessionId::new(),
+                role: "worker".to_owned(),
+                tree_path: vec!["worker".to_owned()],
+                call: ToolCall {
+                    id: ToolCallId::new(),
+                    name: ToolName::new("fs.write"),
+                    arguments: serde_json::json!({}),
+                },
+                timeout: Duration::from_secs(60),
+                reason: None,
+            })
+            .ok_or("refused")?;
+        let request = sink
+            .0
+            .lock()
+            .map_err(|_| "poisoned")?
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::ChildApprovalRequested(request) => Some(request.id.clone()),
+                _ => None,
+            })
+            .ok_or("no approval was shown")?;
+        assert!(runtime.child_approval_waiting(&sid, &request));
+
+        runtime.forget_session(&sid)?;
+        assert_eq!(answer.await?, ChildApprovalAnswer::Reject { reason: None });
+        assert!(!runtime.resolve_child_approval(&sid, &request, ReviewDecision::Approved, None));
+        let is_close = |event: &DriverEvent| {
+            matches!(event, DriverEvent::ChildApprovalClosed { request: id } if *id == request)
+        };
+        for _ in 0..200 {
+            let closed = sink.0.lock().map_err(|_| "poisoned")?.iter().any(is_close);
+            if closed {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("the refused approval was never closed".into())
+    }
+
+    #[tokio::test]
+    async fn the_chosen_agent_reaches_the_next_build() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        runtime.select_agent(&sid, Some("coding-orchestrator"))?;
+        runtime.open_session(&sid, None).await?;
+        assert_eq!(factory.last()?.0.as_deref(), Some("coding-orchestrator"));
+        // The same choice keeps the core.
+        runtime.select_agent(&sid, Some("coding-orchestrator"))?;
+        assert!(runtime.slots()?.get(&sid).is_some());
+        runtime.select_agent(&sid, None)?;
+        assert!(runtime.slots()?.get(&sid).is_none());
+        runtime.open_session(&sid, None).await?;
+        assert_eq!(factory.last()?.0, None);
+        // An entry without an admission would be a tombstone.
+        let admissions = runtime.admissions.lock().map_err(|_| "poisoned")?;
+        assert!(admissions.get(&sid).is_none());
+        Ok(())
+    }
+
+    /// Lets the first two hydrations pass only together.
+    struct PairedHistory {
+        calls: AtomicUsize,
+        both: tokio::sync::Barrier,
+    }
+
+    impl StateStore for PairedHistory {
+        fn save_turn<'a>(
+            &'a self,
+            _: &'a SessionId,
+            _: &'a TurnItem,
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn load_history<'a>(
+            &'a self,
+            _: &'a SessionId,
+        ) -> Pin<Box<dyn Future<Output = StateStoreResult<ConversationHistory>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    self.both.wait().await;
+                }
+                Ok(ConversationHistory::new())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_that_lost_the_race_leaves_no_trace() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(PairedHistory {
+            calls: AtomicUsize::new(0),
+            both: tokio::sync::Barrier::new(2),
+        });
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        let (one, two) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                runtime.open_session(&sid, None),
+                runtime.open_session(&sid, None)
+            )
+        })
+        .await?;
+        one?;
+        two?;
+        assert_eq!(factory.built.lock().map_err(|_| "poisoned")?.len(), 2);
+        assert_eq!(factory.recovery.0.load(Ordering::SeqCst), 1);
+        let recorded = runtime.spawner_of(&sid).ok_or("no spawner")?;
+        let slot = runtime.existing_slot(&sid).await?;
+        let guard = slot.lock().await;
+        let published = guard.core.spawner.as_ref().ok_or("no spawner")?;
+        assert!(Arc::ptr_eq(&recorded, published));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_background_turn_without_a_result_is_silent() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+        let driver = CoreTurnDriver::with_factory(
+            CoreDriverConfig::new(dir.path().to_path_buf()),
+            Arc::clone(&factory) as _,
+        )?;
+        let sink = Arc::new(Recorder::default());
+        let cancel = tokio::sync::watch::channel(false).1;
+        let outcome = TurnDriver::run_background_turn(
+            &driver,
+            &SessionId::new(),
+            cancel,
+            Arc::clone(&sink) as _,
+        )
+        .await?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        assert!(sink.0.lock().map_err(|_| "poisoned")?.is_empty());
+        assert!(factory.last().is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

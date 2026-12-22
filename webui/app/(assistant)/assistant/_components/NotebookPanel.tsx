@@ -7,6 +7,7 @@ import {
 } from "@/lib/assistantNotebook";
 import type { Run } from "./useAssistant";
 import { CodeForm } from "./CodeForm";
+import { ResearchHistory } from "./ResearchHistory";
 
 type Invoke = (operation: NotebookCommand, code?: string) => void;
 
@@ -14,7 +15,9 @@ function when(value: string) {
   return new Date(value).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" });
 }
 
-export function ScheduleRow({ row }: { row: Schedule }) {
+export function ScheduleRow({ row, onRuns, busy }: {
+  row: Schedule; onRuns?: () => void; busy?: boolean;
+}) {
   return <article>
     <h3>{scheduleKinds[row.kind]} · <bdi>{row.id}</bdi></h3>
     <p>{scheduleStates[row.status]} · Revision {row.revision}</p>
@@ -27,6 +30,7 @@ export function ScheduleRow({ row }: { row: Schedule }) {
       <div><dt>Letzter Vergleich</dt><dd>{row.last_change === null ? "Kein vergleichbares Ergebnis"
         : row.last_change ? "Änderung erkannt" : "Unverändert"}</dd></div>
     </dl>
+    {onRuns && row.runs > 0 && <button disabled={busy} onClick={onRuns}>Verlauf anzeigen</button>}
   </article>;
 }
 
@@ -288,7 +292,12 @@ function Result({ view }: { view: Notebook }) {
       {view.current && " Aktuelle Revision " + view.current + "."} Rufe die Notizen erneut ab.</p>;
     case "protected": return <p role="alert"><bdi>{view.id}</bdi> ist geschützt. Änderungen sind nur lokal möglich.</p>;
     case "changed": return <p role="status">Die Ansicht ist nicht mehr aktuell. Rufe die Notizen oder Zeitpläne erneut ab.</p>;
-    case "unavailable": return <p role="status">Das Notizbuch ist auf diesem Gerät nicht verfügbar.</p>;
+    case "run_saved": return <p role="status">Ergebnis zum Zeitplan <bdi>{view.schedule}</bdi>
+      {view.replay ? " war bereits gespeichert" : " gespeichert"} · Notiz <bdi>{view.note}</bdi> · Revision {view.revision}
+      . Rufe die Notizen erneut ab.</p>;
+    case "run_refused": return <p role="alert">Zum Zeitplan <bdi>{view.schedule}</bdi> wurde nichts gespeichert.
+      Der Lauf oder seine Freigabe hat sich geändert. Rufe den Verlauf erneut ab.</p>;
+    case "unavailable": return <p role="status">Notizbuch oder Verlauf ist auf diesem Gerät nicht verfügbar.</p>;
     default: return null;
   }
 }
@@ -395,9 +404,11 @@ export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss 
     {view?.status === "scheduled" && <>
       <h3>Zeitpläne</h3>
       <p>Alle Termine erscheinen in der lokalen Zeitzone dieses Browsers.</p>
-      {view.rows.length ? view.rows.map(row => <ScheduleRow key={row.id} row={row} />)
+      {view.rows.length ? view.rows.map(row => <ScheduleRow key={row.id} row={row} busy={blocked}
+        onRuns={() => { setEdit(false); invoke({ op: "runs", schedule: row.id }); }} />)
         : <p>Keine Zeitpläne freigegeben.</p>}
     </>}
+    {view?.status === "runs" && <ResearchHistory view={view} busy={blocked} pending={pending} invoke={invoke} />}
     {view && "more" in view && view.more && <button disabled={blocked}
       onClick={() => { setEdit(false); invoke({ op: "more", cursor: view.more! }); }}>Nächste Seite</button>}
   </section>;

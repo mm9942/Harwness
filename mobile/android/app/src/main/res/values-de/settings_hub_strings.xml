@@ -23,7 +23,7 @@
     <string name="settings_hub_commands">Server-Befehle</string>
     <string name="settings_hub_commands_detail">Befehle des Cloud-Profils und Hinweise zu TUI-Befehlen</string>
     <string name="settings_hub_knowledge">Wissen &amp; Planung</string>
-    <string name="settings_hub_knowledge_detail">Nur Cloud-Status; lokale Leseansichten sind noch nicht verfügbar</string>
+    <string name="settings_hub_knowledge_detail">Gedächtnis auf diesem Handy und Cloud-Status</string>
     <string name="settings_hub_termux_detail">Befehle in Termux auf diesem Gerät ausführen</string>
     <string name="settings_hub_app_section">App, Updates &amp; Diagnose</string>
     <string name="settings_hub_notifications">Benachrichtigungen</string>

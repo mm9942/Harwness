@@ -167,4 +167,24 @@
     <string name="uia_teams_hint_artifacts">Eine Prüfsumme mit 64 Hexziffern je Zeile. Nenne genau die Inhalte, die die Freigabe erlaubt. Der Server zeigt die Prüfsummen hier nicht.</string>
     <string name="uia_teams_until_grant">So lange wie die Freigabe</string>
     <string name="uia_teams_pick_coordinator">Wer koordiniert Team %1$s? Bisher: %2$s</string>
+    <string name="uia_teams_task">Eine Aufgabe an mehrere Assistenten geben</string>
+    <string name="uia_teams_task_pick">Wähle mindestens zwei Assistenten. Jeder erhält dieselbe Aufgabe mit eigenen Grenzen.</string>
+    <string name="uia_teams_task_total">Zusammen höchstens: Tokens %1$s, Sekunden %2$s</string>
+    <string name="uia_teams_task_shares">Jeder dieser Assistenten kann danach diese Inhalte lesen:</string>
+    <string name="uia_teams_task_partial">Die Aufgabe wurde nicht für jeden Assistenten angenommen. Nichts wird von selbst wiederholt.</string>
+    <string name="uia_teams_task_none">%1$s: Es ist keine angenommene Arbeit verzeichnet</string>
+    <string name="uia_teams_do_task">Eine Aufgabe an %1$s Assistenten im Team %2$s geben: %3$s</string>
+    <string name="uia_teams_artifacts_listed">Die Freigabe erlaubt genau diese geteilten Inhalte. Sie werden so gesendet und lassen sich nicht ändern.</string>
+    <string name="uia_teams_compare">Alle Antworten vergleichen</string>
+    <string name="uia_teams_comparison">Vergleich der Antworten</string>
+    <string name="uia_teams_compare_hint">Jede Antwort ist eine ungeprüfte Aussage ihres Assistenten. Hier wird nicht entschieden, welche stimmt.</string>
+    <string name="uia_teams_compare_single">Zu dieser Aufgabe gibt es noch keine andere Antwort.</string>
+    <string name="uia_teams_compare_limited">Es gibt mehr Antworten, als ein Vergleich zeigt.</string>
+    <string name="uia_teams_compare_omitted">Dieses Ergebnis ist zu lang für den Vergleich. Öffne es einzeln, um es zu lesen.</string>
+    <string name="uia_teams_mark_disagreement">Widerspruch</string>
+    <string name="uia_teams_mark_unresolved">Ungeklärt</string>
+    <string name="uia_teams_mark_missing">ohne Ergebnis</string>
+    <string name="uia_teams_critique">Kritik eines Ergebnisses</string>
+    <string name="uia_teams_critique_hint">Mit diesen ungenutzten Freigaben kann ein anderer Assistent eines der Ergebnisse prüfen.</string>
+    <string name="uia_teams_critique_server">Mit keiner ungenutzten Freigabe kann ein anderer Assistent eines dieser Ergebnisse prüfen. Dieser Befehl auf dem Server entwirft eine und erlaubt noch nichts:</string>
 </resources>

@@ -4,7 +4,7 @@ use std::{num::NonZeroU64, path::Path};
 
 use harw_plan_bridge::team_contribution::{TeamError, TeamResult};
 use harw_protocol::internal_probe::peer_work::{Action, State};
-use harw_session_host::{HostError, SessionHost};
+use harw_session_host::{HostError, SessionHost, uia_catalog::PolicyScope};
 use jiff::Timestamp;
 
 use super::super::{RecordStore, Target, matches_record};
@@ -13,7 +13,10 @@ use super::{
     grant::Grant,
     journal::{Binding, Entry, Journal},
 };
-use crate::{personal_uia_cycle::require_local_writer, personal_uia_grant::require_delegate_owner};
+use crate::{
+    personal_uia_cycle::require_local_writer, personal_uia_grant::require_delegate_owner,
+    personal_uia_policy,
+};
 
 pub(super) struct Owner<'a> {
     home: &'a Path,
@@ -97,8 +100,8 @@ impl<'a> Owner<'a> {
         Ok(())
     }
 
-    /// Refuse an admission that could place work while the owner pauses new
-    /// work. A placed or settled occurrence is only reported again. The caller
+    /// Refuse an admission that could place work while the owner's pause or
+    /// policy refuses new work. A placed or settled occurrence is only reported again. The caller
     /// runs inside `with_owner`, which holds the catalog lock.
     pub fn check_new_work(&self, row: &Entry, action: Action) -> TeamResult<()> {
         if action == Action::Admit
@@ -107,17 +110,22 @@ impl<'a> Owner<'a> {
                 State::Unseen | State::Waiting | State::Reserved
             )
         {
-            self.target
-                .require_new_work()
-                .map_err(|_| TeamError::Denied)?;
+            self.require_new_work().map_err(|_| TeamError::Denied)?;
         }
         Ok(())
     }
 
-    /// Whether the owner pauses new work. An unreadable state counts as
-    /// paused. The same lock is required as for [`Self::check_new_work`].
+    /// Whether the owner's pause or policy refuses new work. An unreadable
+    /// state counts as paused. The same lock is required as for [`Self::check_new_work`].
     pub fn paused(&self) -> bool {
-        self.target.require_new_work().is_err()
+        self.require_new_work().is_err()
+    }
+
+    /// Work for another person's assistant names neither a local project nor a
+    /// session, so a policy with such a list refuses it.
+    fn require_new_work(&self) -> Result<(), HostError> {
+        self.target.require_new_work()?;
+        personal_uia_policy::require_work(self.target, PolicyScope::default())
     }
 }
 

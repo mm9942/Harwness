@@ -1044,7 +1044,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             LaunchedEffect(cloudOnly, cloudProfile, cloudState.setupPending) {
                 if (!cloudState.setupPending) window.select(null)
             }
-            HarwHeader(title = "Cloud-Session", onBack = { window.select(null) }) { }
+            HarwHeader(title = stringResource(R.string.l10n_connection_cloud_session), onBack = { window.select(null) }) { }
             return
         }
         val needsLocalProfile = viewLocal || settingsRoute == SettingsRoute.PinBiometrics
@@ -2028,7 +2028,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         HarwWorkspaceHeader(
                             title = when {
                                 dodTab != null -> stringResource(R.string.workspace_security_center)
-                                showInternal && internalOpen -> "Internal"
+                                showInternal && internalOpen -> stringResource(R.string.internal_directory_name)
                                 else -> stringResource(R.string.unified_home_overview)
                             },
                         ) {

@@ -5,7 +5,11 @@ use std::num::{NonZeroU32, NonZeroU64};
 use harw_types::{ContentDigest, SessionId, WorkId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-use crate::{channel::InternalChannel, e2ee::SEALED_CONTROL_SIGNATURE_BYTES};
+use crate::{
+    channel::InternalChannel,
+    e2ee::SEALED_CONTROL_SIGNATURE_BYTES,
+    onion_rollover::{ML_DSA_87_SIGNATURE_BYTES, SignedDecision, SignedOffer},
+};
 
 pub const HEADER: &str = "x-harw-internal-attempt";
 pub const MEDIA: &str = "application/vnd.harw.internal.attempt-v1";
@@ -245,8 +249,8 @@ pub enum Permit {
     InspectLineage,
     /// One natively hosted, tool-free worker. A worker manifest has only
     /// StartWorker, a lookup of that start, and WorkerResult, in this order.
-    /// WorkerBody, WorkerProgress, WorkerQuestions and WorkerMessages may
-    /// follow, also in this order and each at most once.
+    /// WorkerBody, WorkerProgress, WorkerQuestions, WorkerMessages and
+    /// WorkerAddress may follow, also in this order and each at most once.
     StartWorker {
         profile: WorkerProfile,
         agent: String,
@@ -296,6 +300,9 @@ pub enum Permit {
     /// The worker may look up messages of its parent agent. They change no
     /// right, lease or budget.
     WorkerMessages,
+    /// The worker may look up the next signed address record of its owner.
+    /// It changes no right, lease or budget.
+    WorkerAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -374,6 +381,12 @@ pub enum WorkerOperation {
         message: ContentDigest,
         stage: Stage,
     },
+    /// Lookup of the signed address record that follows the lineage `after`,
+    /// which the worker already holds. It has no effect and may be repeated.
+    Address {
+        nonce: ContentDigest,
+        after: ContentDigest,
+    },
 }
 
 impl WorkerOperation {
@@ -388,7 +401,8 @@ impl WorkerOperation {
             | Self::Ask { nonce, .. }
             | Self::Answer { nonce, .. }
             | Self::Fetch { nonce, .. }
-            | Self::Acknowledge { nonce, .. } => *nonce,
+            | Self::Acknowledge { nonce, .. }
+            | Self::Address { nonce, .. } => *nonce,
         }
     }
 
@@ -427,7 +441,8 @@ impl Permit {
                 Route::AgentHandoff
             }
             Self::VerifyArtifact { .. } => Route::WorkControl,
-            Self::ReadArtifact { .. } => Route::Artifacts,
+            // Only this route has room for two signatures in one reply.
+            Self::ReadArtifact { .. } | Self::WorkerAddress => Route::Artifacts,
             Self::Reconcile { .. } => Route::OwnerCoordination,
         }
     }
@@ -493,6 +508,7 @@ impl Policy {
                     Permit::WorkerProgress => 2,
                     Permit::WorkerQuestions { .. } => 3,
                     Permit::WorkerMessages => 4,
+                    Permit::WorkerAddress => 5,
                     _ => 0,
                 };
                 let ordered = rank > last;
@@ -514,7 +530,8 @@ impl Policy {
             && (self.worker() || !self.grants.iter().any(|grant|
                 matches!(grant, Permit::StartWorker { .. } | Permit::WorkerResult
                     | Permit::WorkerBody { .. } | Permit::WorkerProgress
-                    | Permit::WorkerQuestions { .. } | Permit::WorkerMessages)))
+                    | Permit::WorkerQuestions { .. } | Permit::WorkerMessages
+                    | Permit::WorkerAddress)))
             && self.grants.iter().enumerate().all(|(i, permit)| {
                 permit.valid(i + 1) && !self.grants[..i].contains(permit)
                     && (!matches!(permit, Permit::AskParent { .. } | Permit::VerifyArtifact { .. }
@@ -589,6 +606,7 @@ impl Policy {
                         Permit::WorkerMessages,
                         WorkerOperation::Fetch { .. } | WorkerOperation::Acknowledge { .. }
                     )
+                    | (Permit::WorkerAddress, WorkerOperation::Address { .. })
             )
         })?;
         let mut request = self.request(scope, index, 0)?;
@@ -709,6 +727,9 @@ impl Policy {
                     && set(&message)
                     && matches!(stage, Stage::Admitted | Stage::Delivered | Stage::Consumed)
             }
+            (Some(Permit::WorkerAddress), Some(WorkerOperation::Address { nonce, after })) => {
+                self.worker() && set(&nonce) && set(&after)
+            }
             _ => false,
         }
     }
@@ -807,10 +828,18 @@ pub enum ResultBody {
         stage: Stage,
         text: Option<String>,
     },
+    /// Exactly one signed step of the owner's address chain. The worker
+    /// verifies it with its own pinned authority. It is no grant.
+    Address {
+        offer: Box<SignedOffer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<Box<SignedDecision>>,
+    },
     Unknown,
 }
 
-/// Shows only the byte count of an answer or a message, never its text.
+/// Shows only the byte count of an answer or a message, never its text. An
+/// address record shows its generation, never a locator, node or signature.
 impl std::fmt::Debug for ResultBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -859,6 +888,11 @@ impl std::fmt::Debug for ResultBody {
                 .field("message", message)
                 .field("stage", stage)
                 .field("text_bytes", &text.as_ref().map(String::len))
+                .finish(),
+            Self::Address { offer, decision } => f
+                .debug_struct("Address")
+                .field("generation", &offer.offer.candidate.generation)
+                .field("decided", &decision.is_some())
                 .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
@@ -959,7 +993,15 @@ impl Reply {
                         _ => false,
                     }
             }
+            (ResultBody::Address { offer, decision }, Route::Artifacts) => {
+                matches!(request.worker, Some(WorkerOperation::Address { after, .. })
+                    if address_step(offer, decision.as_deref(), after))
+            }
             (ResultBody::Unknown, Route::OwnerCoordination) => true,
+            // The owner's signed statement that no newer record exists.
+            (ResultBody::Unknown, Route::Artifacts) => {
+                matches!(request.worker, Some(WorkerOperation::Address { .. }))
+            }
             (ResultBody::Receipt { observation }, Route::OwnerCoordination) => {
                 observation.stage != Stage::Queued
             }
@@ -974,6 +1016,26 @@ impl Reply {
             _ => false,
         }
     }
+}
+
+/// Whether this is one well-formed step after the lineage `after`. The
+/// signatures are verified later, with the worker's own pinned authority.
+fn address_step(
+    offer: &SignedOffer,
+    decision: Option<&SignedDecision>,
+    after: ContentDigest,
+) -> bool {
+    let Ok(commitment) = offer.offer.commitment() else {
+        return false;
+    };
+    offer.offer.prior_lineage == *after.as_bytes()
+        && offer.signature.len() == ML_DSA_87_SIGNATURE_BYTES
+        && decision.is_none_or(|signed| {
+            signed.signature.len() == ML_DSA_87_SIGNATURE_BYTES
+                && signed.decision.offer_digest == commitment
+                && signed.decision.rotation_id == offer.offer.rotation_id
+                && signed.decision.candidate_generation == offer.offer.candidate.generation
+        })
 }
 
 /// Bounded wire envelope. Successful parsing alone does not establish
@@ -1738,6 +1800,250 @@ mod tests {
         .encode(RESPONSE_BYTES)
         .ok_or("reply frame")?;
         assert!(Signed::<Reply>::decode(&frame, RESPONSE_BYTES).is_some());
+        Ok(())
+    }
+
+    fn address(after: &[u8]) -> WorkerOperation {
+        WorkerOperation::Address {
+            nonce: ContentDigest::of(b"boot"),
+            after: ContentDigest::of(after),
+        }
+    }
+
+    fn address_policy() -> Policy {
+        let mut set = worker_policy();
+        set.grants
+            .extend([Permit::WorkerMessages, Permit::WorkerAddress]);
+        set
+    }
+
+    /// One signed step with the longest values its fields can hold.
+    fn address_record() -> Result<(SignedOffer, SignedDecision), Box<dyn std::error::Error>> {
+        use crate::onion_rollover::{
+            DecisionKind, MAX_OFFER_LIFETIME_MS, RolloverPlane, RouteDecision, RouteOffer,
+            RouteScope, RouteVersion, VERSION,
+        };
+        let name = |lead: &str| format!("{lead:x<128}");
+        let expires = u64::MAX - 2 * MAX_OFFER_LIFETIME_MS;
+        let offer = RouteOffer {
+            version: VERSION,
+            scope: RouteScope {
+                deployment: name("deployment"),
+                service: name("service"),
+                plane: RolloverPlane::Internal,
+                node: name("node"),
+                transport_fingerprint: [251; 32],
+                tenant: name("tenant"),
+                recipient_node: name("worker"),
+                recipient_fingerprint: [252; 32],
+                enrollment_revision: u64::MAX,
+                policy_revision: u64::MAX,
+                authority_id: name("authority"),
+                authority_version: u32::MAX,
+            },
+            prior: RouteVersion {
+                generation: u64::MAX - 2,
+                locator: "a".repeat(68),
+            },
+            prior_record: [253; 32],
+            prior_lineage: *ContentDigest::of(b"held").as_bytes(),
+            prior_high_water: u64::MAX - 2,
+            candidate: RouteVersion {
+                generation: u64::MAX - 1,
+                locator: "b".repeat(68),
+            },
+            rotation_id: [254; 16],
+            probe_nonce: [255; 32],
+            not_before_ms: expires - MAX_OFFER_LIFETIME_MS,
+            expires_at_ms: expires,
+        };
+        let decision = RouteDecision {
+            version: VERSION,
+            offer_digest: offer.commitment()?,
+            rotation_id: offer.rotation_id,
+            candidate_generation: offer.candidate.generation,
+            decided_at_ms: expires,
+            decision_epoch: u64::MAX,
+            kind: DecisionKind::Commit {
+                drain_until_ms: expires + MAX_OFFER_LIFETIME_MS,
+            },
+        };
+        decision.commitment()?;
+        let signature = vec![255; ML_DSA_87_SIGNATURE_BYTES];
+        Ok((
+            SignedOffer {
+                offer,
+                signature: signature.clone(),
+            },
+            SignedDecision {
+                decision,
+                signature,
+            },
+        ))
+    }
+
+    #[test]
+    fn address_lookups_need_the_last_ordered_grant() -> TestResult {
+        let op = address(b"held");
+        assert!(!op.is_message());
+        assert_eq!(op.nonce(), ContentDigest::of(b"boot"));
+        let mut alone = worker_policy();
+        alone.grants.truncate(3);
+        alone.grants.push(Permit::WorkerAddress);
+        let mut last = address_policy();
+        for set in [&alone, &last] {
+            assert!(set.worker() && set.valid());
+            let scope = set.bind(set.context).ok_or("scope")?;
+            let request = set.worker_request(scope, op).ok_or("request")?;
+            assert_eq!(request.route, Route::Artifacts);
+            let zero: ContentDigest = "0".repeat(64).parse()?;
+            for op in [
+                WorkerOperation::Address {
+                    nonce: zero,
+                    after: ContentDigest::of(b"held"),
+                },
+                WorkerOperation::Address {
+                    nonce: ContentDigest::of(b"boot"),
+                    after: zero,
+                },
+            ] {
+                assert!(set.worker_request(scope, op).is_none());
+            }
+            // The grant admits no other operation.
+            assert!(!set.admits(
+                scope,
+                &Request {
+                    worker: Some(fetch(0)),
+                    ..request
+                }
+            ));
+        }
+        let mut twice = last.clone();
+        twice.grants.push(Permit::WorkerAddress);
+        assert!(!twice.valid());
+        let mut early = last.clone();
+        early.grants.swap(6, 7);
+        assert!(!early.valid());
+        let mut ordinary = policy();
+        ordinary.grants.push(Permit::WorkerAddress);
+        assert!(!ordinary.valid());
+
+        // Nothing changes for a policy without the grant.
+        let mut without = worker_policy();
+        without.grants.push(Permit::WorkerMessages);
+        let scope = without.bind(without.context).ok_or("scope without")?;
+        assert_ne!(last.bind(last.context), Some(scope));
+        assert!(without.worker_request(scope, op).is_none());
+        assert!(!serde_json::to_string(&without)?.contains("worker_address"));
+        assert!(serde_json::to_string(&last)?.ends_with(r#"{"permit":"worker_address"}]}"#));
+        last.grants.pop();
+        assert_eq!(serde_json::to_vec(&last)?, serde_json::to_vec(&without)?);
+        assert_eq!(last.bind(last.context), Some(scope));
+        Ok(())
+    }
+
+    #[test]
+    fn address_replies_carry_only_the_next_step_of_the_asked_lineage() -> TestResult {
+        let set = address_policy();
+        let scope = set.bind(set.context).ok_or("scope")?;
+        let request = set
+            .worker_request(scope, address(b"held"))
+            .ok_or("request")?;
+        let (offer, decision) = address_record()?;
+        let body = |offer: &SignedOffer, decision: Option<&SignedDecision>| ResultBody::Address {
+            offer: Box::new(offer.clone()),
+            decision: decision.map(|signed| Box::new(signed.clone())),
+        };
+        let matches = |request: Request, body| Reply { request, body }.matches(&request);
+        assert!(matches(request, body(&offer, None)));
+        assert!(matches(request, body(&offer, Some(&decision))));
+        assert!(matches(request, ResultBody::Unknown));
+
+        let other = set
+            .worker_request(scope, address(b"another lineage"))
+            .ok_or("other request")?;
+        assert!(!matches(other, body(&offer, Some(&decision))));
+        let mut short = offer.clone();
+        short.signature.pop();
+        assert!(!matches(request, body(&short, Some(&decision))));
+        let mut broken = offer.clone();
+        broken.offer.version += 1;
+        assert!(!matches(request, body(&broken, None)));
+        let mut unsigned = decision.clone();
+        unsigned.signature.pop();
+        assert!(!matches(request, body(&offer, Some(&unsigned))));
+        let mut foreign = decision.clone();
+        foreign.decision.offer_digest = [7; 32];
+        assert!(!matches(request, body(&offer, Some(&foreign))));
+        let mut foreign = decision.clone();
+        foreign.decision.rotation_id = [7; 16];
+        assert!(!matches(request, body(&offer, Some(&foreign))));
+        let mut foreign = decision.clone();
+        foreign.decision.candidate_generation -= 1;
+        assert!(!matches(request, body(&offer, Some(&foreign))));
+
+        // An artifact read gets neither the record nor an Unknown.
+        let artifacts = policy();
+        let scope = artifacts.bind(artifacts.context).ok_or("artifact scope")?;
+        let read = artifacts.request(scope, 6, 0).ok_or("artifact read")?;
+        assert_eq!(read.route, Route::Artifacts);
+        assert!(!matches(read, ResultBody::Unknown));
+        assert!(!matches(read, body(&offer, Some(&decision))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_address_step_fits_the_frame_and_is_never_printed() -> TestResult {
+        let set = address_policy();
+        let scope = set.bind(set.context).ok_or("scope")?;
+        let request = set
+            .worker_request(scope, address(b"held"))
+            .ok_or("request")?;
+        let (offer, decision) = address_record()?;
+        let printed = |body: &ResultBody| format!("{body:?}");
+        let open = Reply {
+            request,
+            body: ResultBody::Address {
+                offer: Box::new(offer.clone()),
+                decision: None,
+            },
+        };
+        assert!(!serde_json::to_string(&open)?.contains("decision"));
+        let full = Signed {
+            payload: Reply {
+                request,
+                body: ResultBody::Address {
+                    offer: Box::new(offer.clone()),
+                    decision: Some(Box::new(decision)),
+                },
+            },
+            signature: Box::new([0; SEALED_CONTROL_SIGNATURE_BYTES]),
+        };
+        assert!(full.payload.matches(&request));
+        let bytes = full
+            .encode(Route::Artifacts.response_limit())
+            .ok_or("full step does not fit")?;
+        let decoded = Signed::<Reply>::decode(&bytes, ARTIFACT_FRAME_BYTES).ok_or("decode")?;
+        assert!(decoded.payload == full.payload);
+
+        for (body, decided) in [(&open.body, false), (&full.payload.body, true)] {
+            let text = printed(body);
+            assert_eq!(
+                text,
+                format!(
+                    "Address {{ generation: {}, decided: {decided} }}",
+                    offer.offer.candidate.generation
+                )
+            );
+            for private in [
+                &offer.offer.prior.locator,
+                &offer.offer.candidate.locator,
+                &offer.offer.scope.node,
+                &offer.offer.scope.recipient_node,
+            ] {
+                assert!(!text.contains(private.as_str()));
+            }
+        }
         Ok(())
     }
 }

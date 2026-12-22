@@ -23,6 +23,7 @@
     <string name="device_memory_save">Enregistrer</string>
     <string name="device_memory_reload">Charger la version enregistrée</string>
     <string name="device_memory_stored_now">Enregistré actuellement (révision %1$s). Enregistrer le remplace par votre texte ci-dessus.</string>
+    <string name="device_memory_edit_gone">Ce souvenir n\'existe plus. Enregistrer crée un nouveau souvenir avec votre texte.</string>
     <string name="device_memory_forget">Oublier</string>
     <string name="device_memory_forget_title">Oublier ce souvenir ?</string>
     <string name="device_memory_forget_detail">Le texte est supprimé de ce téléphone. Ce qu\'un modèle a déjà reçu ne peut pas être repris.</string>

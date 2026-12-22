@@ -1,22 +1,27 @@
 //! The gateway's existing supervised event wake calls this synchronous lane.
 //! One bounded attempt per instance. The worker lock survives model I/O, but
 //! no writer, source, policy, roster, catalog or epoch guard does.
+//!
+//! The owner's assistant policy only holds an opening back. It never suppresses
+//! a queued one, and an interrupted publication is reconciled in any case.
 
 use std::{
     fs::File,
     num::NonZeroU64,
-    os::unix::fs::MetadataExt as _,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
+use harw_fsutil::open_dir_at;
 use harw_local_host::build_personal_uia_composer;
 use harw_ops::proactive::{ContactCandidate, ContactDecision, ContactKind};
-use harw_protocol::uia::AssistantInstanceRef;
+use harw_protocol::uia::{AssistantBackgroundMode, AssistantInstanceRef, AssistantNoticeKind};
 use harw_runtime::{ModelSource, SecretResolver, personal_persona::PersonalPersonaOverrides};
 use harw_session_host::{
     AssistantInteractionCheck, AssistantInteractionHorizon, HostError, SessionHost,
-    uia_catalog::PersonalUiaRecord,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -24,6 +29,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     personal_uia_grant::Target,
+    personal_uia_policy::{
+        self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Usage, Want,
+    },
     personal_uia_provision::{STORE, open_private},
     personal_uia_recall::ProcessorRoutePolicy,
     session_serve_remote::personal_uia::load_profile,
@@ -32,9 +40,13 @@ use crate::{
 use super::{
     authority::{self, Evidence},
     owner,
-    policy::{AllowedTopic, Authorization, CONVERSATION_GAP, Outbox, State, Suppression},
+    inbox::{ReadState, Reminder, Reminders},
+    policy::{AllowedTopic, Authorization, CONVERSATION_GAP, Outbox, State, Suppression, Topic},
     storage::{self, Transaction},
 };
+
+/// Reserved wall time of one opening.
+const OPENING_WALL_SECS: u64 = 45;
 
 pub(crate) fn tick(
     home: &Path,
@@ -51,23 +63,64 @@ pub(crate) fn tick(
     let remote = open_private(remote_dir).map_err(|_| unavailable())?;
     let profile = load_profile(&remote).map_err(|_| unavailable())?;
     let root = open_private(&remote_dir.join(STORE)).map_err(|_| unavailable())?;
+    let catalog = open_dir_at(root.as_fd(), Path::new("catalog"))
+        .map_err(HostError::from)
+        .and_then(PersonalUiaCatalog::from_directory)
+        .map_err(|_| unavailable())?;
     let mut failed = false;
     for instance in instances {
         if !host.admits_owner_epoch(instance.coordinator.epoch) {
             return Err(unavailable());
         }
-        let event = profile
+        let opened = profile
             .slot(&instance.key)
             .ok_or(HostError::Revoked)
             .and_then(|slot| slot.open_root(&root, &instance.key))
-            .and_then(|dir| advance(home, host, remote_dir, instance, &dir));
+            .and_then(|dir| {
+                let record = catalog.read(&instance.key)?.ok_or(HostError::Revoked)?;
+                Ok((dir, record))
+            });
+        let (event, cleaned) = match opened {
+            Ok((dir, record)) => {
+                let policy = personal_uia_policy::current(&catalog, &record);
+                (
+                    advance(home, host, remote_dir, instance, &dir, &policy),
+                    maintain(host, instance, &dir, &catalog, &record),
+                )
+            }
+            Err(error) => (Err(error), Ok(())),
+        };
         // Transient writer contention defers an unclaimed occurrence. Never
         // log event IDs, device identifiers, model output or owner data.
-        if !matches!(event, Ok(()) | Err(HostError::Busy(_))) {
-            failed = true;
+        for done in [event, cleaned] {
+            if !matches!(done, Ok(()) | Err(HostError::Busy(_))) {
+                failed = true;
+            }
         }
     }
     if failed { Err(unavailable()) } else { Ok(()) }
+}
+
+/// Apply the owner's retention, also while the instance is paused.
+fn maintain(
+    host: &SessionHost,
+    instance: &AssistantInstanceRef,
+    dir: &File,
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
+) -> Result<(), HostError> {
+    host.with_live_catalog_epoch(instance.coordinator.epoch, || {
+        catalog.with_exact_records(&[record], || {
+            personal_uia_policy::maintain(dir, catalog, record)
+        })
+    })
+    // Another owner effect is running. The next wake tries again.
+    .unwrap_or(Ok(()))
+}
+
+/// Whether the owner's policy allows an opening about this topic.
+fn allows(policy: &EffectivePolicy, topic: &Topic) -> bool {
+    policy.runs(AssistantBackgroundMode::Observe) && policy.topic(&[&topic.fact, &topic.space])
 }
 
 fn advance(
@@ -76,6 +129,7 @@ fn advance(
     remote: &Path,
     instance: &AssistantInstanceRef,
     dir: &File,
+    policy: &EffectivePolicy,
 ) -> Result<(), HostError> {
     let preview = storage::read::<Outbox>(dir, &instance.key)?;
     if !preview
@@ -83,10 +137,10 @@ fn advance(
         .iter()
         .any(|e| e.in_flight() || e.state.cancellable())
     {
-        return consider(home, host, remote, instance, dir, &preview);
+        return consider(home, host, remote, instance, dir, &preview, policy);
     }
     let _worker = storage::exclusive(dir, ".outreach-driver.lock")?;
-    let Some((occurrence, authorized, publishing)) = select(host, instance, dir)? else {
+    let Some((occurrence, authorized, publishing)) = select(host, instance, dir, policy)? else {
         return Ok(());
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -128,25 +182,55 @@ fn advance(
         return attempt.reconcile();
     }
 
+    let changed = || {
+        suppress(
+            host,
+            instance,
+            dir,
+            occurrence,
+            Suppression::AuthorizationChanged,
+        )
+    };
+    let reservation = match attempt.reserve() {
+        Ok(Decision::Unmetered) => None,
+        Ok(Decision::Granted(reservation)) => Some(reservation),
+        // The row stays queued and is offered again at a later wake.
+        Ok(Decision::Waiting(reason)) => {
+            tracing::debug!(%reason, "a personal opening stays queued");
+            return Ok(());
+        }
+        Err(HostError::Revoked | HostError::NotFound | HostError::Denied(_)) => return changed(),
+        Err(other) => return Err(other),
+    };
+    let started = Instant::now();
     let prepared = match attempt.prepare() {
         Ok(Some(prepared)) => prepared,
-        Ok(None) => return Ok(()),
-        Err(HostError::Revoked | HostError::NotFound | HostError::Denied(_)) => {
-            return suppress(
-                host,
-                instance,
-                dir,
-                occurrence,
-                Suppression::AuthorizationChanged,
-            );
+        refused => {
+            // No model was called.
+            if let Some(reservation) = reservation {
+                reservation.release();
+            }
+            return match refused {
+                Err(HostError::Revoked | HostError::NotFound | HostError::Denied(_)) => changed(),
+                Err(other) => Err(other),
+                Ok(_) => Ok(()),
+            };
         }
-        Err(other) => return Err(other),
     };
     let outcome = match runtime.block_on(attempt.compose(&prepared)) {
         Ok(Some(text)) => attempt.publish(&prepared.horizon, &text),
         Ok(None) => suppress(host, instance, dir, occurrence, Suppression::NoOpening),
         Err(error) => Err(error),
     };
+    if let Some(reservation) = reservation {
+        // The composer does not report its tokens, so all of them count.
+        reservation.settle(Usage {
+            model_calls: Some(1),
+            wakes: Some(1),
+            wall_seconds: Some(started.elapsed().as_secs().saturating_add(1)),
+            ..Usage::default()
+        });
+    }
     if outcome.is_err() {
         // Only a composing row can be suppressed here. A publishing row may
         // already be durable in chat and must be reconciled on the next wake.
@@ -164,8 +248,10 @@ fn consider(
     instance: &AssistantInstanceRef,
     dir: &File,
     preview: &Outbox,
+    policy: &EffectivePolicy,
 ) -> Result<(), HostError> {
-    if !preview.may_open(Timestamp::now())? {
+    // Without `considered` the search starts again as soon as it is allowed.
+    if !policy.runs(AssistantBackgroundMode::Observe) || !preview.may_open(Timestamp::now())? {
         return Ok(());
     }
     let _worker = storage::exclusive(dir, ".outreach-driver.lock")?;
@@ -173,10 +259,17 @@ fn consider(
     if !preview.may_open(Timestamp::now())? {
         return Ok(());
     }
-    let topics = preview
+    let standing = preview
         .standing
         .as_ref()
         .map_or(&[][..], |standing| &standing.topics);
+    let topics: Vec<&AllowedTopic> = standing
+        .iter()
+        .filter(|row| allows(policy, &row.topic))
+        .collect();
+    if topics.is_empty() && !standing.is_empty() {
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -246,6 +339,7 @@ fn select(
     host: &SessionHost,
     instance: &AssistantInstanceRef,
     dir: &File,
+    policy: &EffectivePolicy,
 ) -> Result<Option<(ContentDigest, Authorization, bool)>, HostError> {
     let mut store = Transaction::<Outbox>::begin(dir, &instance.key)?;
     let now = Timestamp::now();
@@ -262,7 +356,7 @@ fn select(
         return Ok(Some((event.occurrence, event.authorization.clone(), true)));
     }
     for event in &store.data.events {
-        if store.data.permitted(event, now)? {
+        if allows(policy, &event.authorization.topic) && store.data.permitted(event, now)? {
             return Ok(Some((event.occurrence, event.authorization.clone(), false)));
         }
     }
@@ -323,8 +417,10 @@ impl Mount<'_> {
 
     fn offer(&self, row: &AllowedTopic) -> Result<ContactDecision, HostError> {
         self.target
-            .with_current_work_directory_at_live_epoch(|dir, _, record, epoch| {
-                if self.require(dir, record, epoch)? != row.owner {
+            .with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
+                if self.require(dir, record, epoch)? != row.owner
+                    || !allows(&personal_uia_policy::current(catalog, record), &row.topic)
+                {
                     return Err(HostError::Revoked);
                 }
                 authority::with_evidence(self.home, self.target, dir, record, &row.topic, |input| {
@@ -396,6 +492,47 @@ impl Attempt {
             return Err(HostError::Revoked);
         }
         Ok(())
+    }
+
+    /// Only an authority error leaves this as one that may suppress the row.
+    /// A failure of the ledger itself keeps it queued.
+    fn reserve(&self) -> Result<Decision, HostError> {
+        let demand = Demand {
+            model_calls: Bound::Known(1),
+            tokens: Bound::Unknown,
+            cost_micro_usd: Bound::Unknown,
+            wall_seconds: Bound::Known(OPENING_WALL_SECS),
+            wakes: Bound::Known(1),
+            ..Demand::default()
+        };
+        let remote = self.target.remote_dir();
+        self.target
+            .with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
+                self.require_target(dir, record, epoch)?;
+                let policy = personal_uia_policy::current(catalog, record);
+                if !allows(&policy, &self.authorized.topic) {
+                    return Ok(Decision::Waiting(Refusal::Scope));
+                }
+                Budget::of(remote, dir, catalog, record)
+                    .and_then(|budget| {
+                        let id = format!("opening-{}", self.occurrence);
+                        budget.reserve(&id, &demand, Want::Observe)
+                    })
+                    .map_err(|error| match error {
+                        HostError::Busy(_) => error,
+                        _ => HostError::Storage("assistant policy budget unavailable".into()),
+                    })
+            })
+    }
+
+    /// The owner may pause or narrow the policy while the model is called.
+    fn allowed(&self) -> bool {
+        self.target
+            .with_current_work_directory_at_live_epoch(|_, catalog, record, _| {
+                let policy = personal_uia_policy::current(catalog, record);
+                Ok(allows(&policy, &self.authorized.topic))
+            })
+            .unwrap_or(false)
     }
 
     fn guarded<T>(
@@ -491,6 +628,9 @@ impl Attempt {
     }
 
     fn still_current(&self, expected: &AssistantInteractionHorizon) -> bool {
+        if !self.allowed() {
+            return false;
+        }
         self.guarded(self.composing(), |_, store, index| {
             let current = self
                 .host
@@ -600,5 +740,121 @@ impl Attempt {
                         store.save()
                     })
             })
+    }
+}
+
+impl Expiry<'_> {
+    /// Count or empty notices over age. The row stays as a tombstone, so no
+    /// retry publishes it again. An unread security or approval notice stays.
+    pub(crate) fn notices(&self, apply: bool) -> Result<u32, HostError> {
+        let key = &self.record.instance;
+        let now = Timestamp::now();
+        let expired = |rows: &Reminders| {
+            let rows = rows.events.iter().filter(|row| over_age(row, self.before, now));
+            u32::try_from(rows.count()).unwrap_or(u32::MAX)
+        };
+        // Reading first creates no lock without an inbox.
+        let count = expired(&storage::read::<Reminders>(self.dir, key)?);
+        if !apply || count == 0 {
+            return Ok(count);
+        }
+        let mut store = Transaction::<Reminders>::begin(self.dir, key)?;
+        let count = expired(&store.data);
+        for row in &mut store.data.events {
+            if over_age(row, self.before, now) {
+                row.body = None;
+                row.delivery = ReadState::default();
+            }
+        }
+        store.save()?;
+        Ok(count)
+    }
+}
+
+fn over_age(row: &Reminder, before: Timestamp, now: Timestamp) -> bool {
+    row.body.as_ref().is_some_and(|body| {
+        let required = matches!(
+            body.kind,
+            Some(AssistantNoticeKind::Security | AssistantNoticeKind::Approval)
+        );
+        body.created_at < before
+            && row.retry_until.is_none_or(|until| until <= now)
+            && !(required && row.delivery.read_at().is_none())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_types::WorkId;
+    use jiff::SignedDuration;
+
+    use super::super::{
+        inbox::Body,
+        tests::{fixture, private_directory},
+    };
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn notices_over_age_become_tombstones_except_unread_required_ones() -> TestResult {
+        let (folder, dir) = private_directory()?;
+        let (record, _) = fixture()?;
+        let now = Timestamp::now();
+        let ago = |days: i64| now.checked_sub(SignedDuration::from_hours(24 * days));
+        let expiry = Expiry {
+            dir: &dir,
+            record: &record,
+            before: ago(30)?,
+        };
+        assert_eq!(expiry.notices(true)?, 0);
+        assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
+
+        let row = |id: &str, kind, created_at, retry_until| {
+            Ok::<_, Box<dyn std::error::Error>>(Reminder {
+                id: WorkId::try_from_str(id)?,
+                owner: ContentDigest::of(b"owner"),
+                body: Some(Body {
+                    grant_revision: NonZeroU64::MIN,
+                    message: "text".into(),
+                    due: created_at,
+                    created_at,
+                    kind,
+                    source: None,
+                    expires_at: None,
+                }),
+                delivery: ReadState::default(),
+                retry_until,
+            })
+        };
+        let mut store = Transaction::<Reminders>::begin(&dir, &record.instance)?;
+        let research = Some(AssistantNoticeKind::Research);
+        store.data.events = vec![
+            row("old", research, ago(40)?, Some(ago(39)?))?,
+            row("legacy", None, ago(40)?, None)?,
+            row("new", research, ago(2)?, Some(ago(1)?))?,
+            row("retry", research, ago(40)?, Some(Timestamp::MAX))?,
+            row(
+                "security",
+                Some(AssistantNoticeKind::Security),
+                ago(40)?,
+                None,
+            )?,
+        ];
+        store.save()?;
+        drop(store);
+        assert_eq!(expiry.notices(false)?, 2);
+        assert_eq!(expiry.notices(true)?, 2);
+        assert_eq!(expiry.notices(true)?, 0);
+        let stored = storage::read::<Reminders>(&dir, &record.instance)?;
+        let kept: Vec<_> = stored
+            .events
+            .iter()
+            .filter(|row| row.body.is_some())
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(kept, ["new", "retry", "security"]);
+        assert_eq!(stored.events.len(), 5);
+        Ok(())
     }
 }

@@ -15,6 +15,7 @@ use super::*;
 
 mod full;
 mod plan;
+mod runs;
 mod suggestion;
 #[cfg(test)]
 mod tests;
@@ -36,8 +37,12 @@ pub(super) struct Notebook {
     /// Present only while the host answers with complete notes. It replaces
     /// `next`, `observation` and `review` of the first version.
     full: Option<full::State>,
+    /// Present only while runs of a schedule are shown. They have their own
+    /// release and replace everything above.
+    runs: Option<runs::State>,
 }
 
+#[derive(Clone)]
 struct Share {
     revision: NonZeroU64,
     writable: bool,
@@ -106,6 +111,12 @@ impl Session {
         }) {
             return Ok(json!({"status":"unavailable"}));
         }
+        if matches!(operation, Op::Runs { .. } | Op::SaveRun { .. })
+            || (book.runs.is_some() && matches!(operation, Op::More { .. } | Op::Renew {}))
+        {
+            return self.notebook_runs(&mut book, operation, home).await;
+        }
+        book.runs = None;
         // A fresh list tries complete notes first. All later steps stay with
         // the version that answered it.
         let operation = match self

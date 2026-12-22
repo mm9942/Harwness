@@ -121,6 +121,12 @@ impl AssistantWorkChange {
         }
     }
 
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.valid()
+            .then_some(())
+            .ok_or(UiaProtocolError::Capabilities)
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Admit {

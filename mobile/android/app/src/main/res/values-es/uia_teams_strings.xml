@@ -167,4 +167,24 @@
     <string name="uia_teams_hint_artifacts">Un resumen de 64 cifras hexadecimales por línea. Indica exactamente el contenido que aprueba el permiso. El servidor no muestra aquí los resúmenes.</string>
     <string name="uia_teams_until_grant">Mientras dure el permiso</string>
     <string name="uia_teams_pick_coordinator">¿Quién coordina el equipo %1$s? Hasta ahora: %2$s</string>
+    <string name="uia_teams_task">Dar una tarea a varios asistentes</string>
+    <string name="uia_teams_task_pick">Elige al menos dos asistentes. Cada uno recibe la misma tarea con sus propios límites.</string>
+    <string name="uia_teams_task_total">En total como máximo: tokens %1$s, segundos %2$s</string>
+    <string name="uia_teams_task_shares">Cada uno de estos asistentes podrá leer este contenido:</string>
+    <string name="uia_teams_task_partial">La tarea no se aceptó para todos los asistentes. Nada se repite por sí solo.</string>
+    <string name="uia_teams_task_none">%1$s: no consta ningún trabajo aceptado</string>
+    <string name="uia_teams_do_task">Dar una tarea a %1$s asistentes del equipo %2$s: %3$s</string>
+    <string name="uia_teams_artifacts_listed">El permiso aprueba exactamente este contenido compartido. Se envía así y no se puede cambiar.</string>
+    <string name="uia_teams_compare">Comparar todas las respuestas</string>
+    <string name="uia_teams_comparison">Comparación de las respuestas</string>
+    <string name="uia_teams_compare_hint">Cada respuesta es una afirmación de su asistente y no está verificada. Aquí no se decide cuál es correcta.</string>
+    <string name="uia_teams_compare_single">Todavía no hay otra respuesta a esta tarea.</string>
+    <string name="uia_teams_compare_limited">Hay más respuestas de las que muestra una comparación.</string>
+    <string name="uia_teams_compare_omitted">Este resultado es demasiado largo para la comparación. Ábrelo por separado para leerlo.</string>
+    <string name="uia_teams_mark_disagreement">Desacuerdo</string>
+    <string name="uia_teams_mark_unresolved">Sin resolver</string>
+    <string name="uia_teams_mark_missing">sin resultado</string>
+    <string name="uia_teams_critique">Crítica de un resultado</string>
+    <string name="uia_teams_critique_hint">Estos permisos sin usar permiten que otro asistente compruebe uno de los resultados.</string>
+    <string name="uia_teams_critique_server">Ningún permiso sin usar deja que otro asistente compruebe uno de estos resultados. Este comando en el servidor prepara un borrador y aún no concede nada:</string>
 </resources>

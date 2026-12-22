@@ -1,4 +1,5 @@
-//! Public entry point for human fixed-profile commands on a pinned Onion node.
+//! Public entry point for human commands on a pinned Onion node: fixed profiles
+//! and, where the operator enabled them, shell expression profiles.
 
 use std::fmt;
 use std::sync::Arc;
@@ -152,10 +153,17 @@ impl OperatorCommandClient {
             .cloned()
             .map(OperatorCommandProfile::from_remote)
             .collect();
+        let expression_profiles = connection
+            .expression_profiles()
+            .iter()
+            .cloned()
+            .map(OperatorCommandExpressionProfile::from_remote)
+            .collect();
         OperatorCommandConnection {
             connection,
             _rollover: self.managed.clone(),
             profiles,
+            expression_profiles,
             scope: Arc::clone(&self.scope),
         }
     }
@@ -176,7 +184,32 @@ impl OperatorCommandClient {
         )
         .map_err(OperatorCommandError::from_remote)?;
         Ok(OperatorCommandIntent {
-            intent,
+            intent: Intent::Fixed(intent),
+            scope: Arc::clone(&self.scope),
+        })
+    }
+
+    /// Create a single-use intent for one shell expression. Save its receipt
+    /// before submitting.
+    ///
+    /// Show the human the full expression, node, account and profile and get
+    /// their confirmation before calling this. The intent binds exactly these
+    /// values. Never offer this operation to an agent.
+    pub fn prepare_expression(
+        &self,
+        profile: &OperatorCommandExpressionProfile,
+        cwd: &str,
+        expression: &str,
+    ) -> Result<OperatorCommandIntent, OperatorCommandError> {
+        let intent = remote::ExpressionIntent::new(
+            self.profile.0.node_id().clone(),
+            &profile.to_remote(),
+            cwd.into(),
+            expression.into(),
+        )
+        .map_err(OperatorCommandError::from_remote)?;
+        Ok(OperatorCommandIntent {
+            intent: Intent::Expression(intent),
             scope: Arc::clone(&self.scope),
         })
     }
@@ -219,18 +252,77 @@ impl OperatorCommandProfile {
     }
 }
 
+/// A currently available profile for shell expressions. It exists only where
+/// the operator of the node enabled it, under a grant of its own.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OperatorCommandExpressionProfile {
+    /// Execution profile ID.
+    pub id: String,
+    /// Display name of the destination account configured for this profile.
+    pub account: String,
+    /// Working directory selectors to choose from. For an isolated account each
+    /// one starts a fresh private workspace. An Owner root profile offers only
+    /// `/root`.
+    pub cwds: Vec<String>,
+    /// Fixed interpreter arguments that end in `-c`. The expression is passed
+    /// as one further argument after them.
+    pub interpreter: Vec<String>,
+}
+
+impl fmt::Debug for OperatorCommandExpressionProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperatorCommandExpressionProfile")
+            .field("id", &self.id)
+            .field("account", &self.account)
+            .field("cwds", &self.cwds)
+            .field("argc", &self.interpreter.len())
+            .finish()
+    }
+}
+
+impl OperatorCommandExpressionProfile {
+    fn from_remote(info: remote::ExpressionProfile) -> Self {
+        Self {
+            id: info.id,
+            account: info.account,
+            cwds: info.cwds,
+            interpreter: info.interpreter,
+        }
+    }
+
+    fn to_remote(&self) -> remote::ExpressionProfile {
+        remote::ExpressionProfile {
+            id: self.id.clone(),
+            account: self.account.clone(),
+            cwds: self.cwds.clone(),
+            interpreter: self.interpreter.clone(),
+        }
+    }
+}
+
 /// One human intent. An attempted intent remains consumed after transport loss.
 #[derive(Debug)]
 pub struct OperatorCommandIntent {
-    intent: remote::Intent,
+    intent: Intent,
     scope: Arc<ReceiptSource>,
+}
+
+#[derive(Debug)]
+enum Intent {
+    Fixed(remote::Intent),
+    Expression(remote::ExpressionIntent),
 }
 
 impl OperatorCommandIntent {
     /// The request ID and digest for metadata reconciliation on this source.
     #[must_use]
     pub fn receipt(&self) -> OperatorCommandReceipt {
-        OperatorCommandReceipt::new(self.intent.receipt().clone(), Arc::clone(&self.scope))
+        let receipt = match &self.intent {
+            Intent::Fixed(intent) => intent.receipt(),
+            Intent::Expression(intent) => intent.receipt(),
+        };
+        OperatorCommandReceipt::new(receipt.clone(), Arc::clone(&self.scope))
     }
 }
 
@@ -464,6 +556,7 @@ pub struct OperatorCommandConnection {
     connection: remote::Connection,
     _rollover: Option<Arc<MountedRollover>>,
     profiles: Vec<OperatorCommandProfile>,
+    expression_profiles: Vec<OperatorCommandExpressionProfile>,
     scope: Arc<ReceiptSource>,
 }
 
@@ -519,6 +612,17 @@ impl OperatorCommandConnection {
         }
     }
 
+    /// The shell expression profiles that were granted and ready during
+    /// negotiation. Empty when the operator did not enable any.
+    #[must_use]
+    pub fn expression_profiles(&self) -> &[OperatorCommandExpressionProfile] {
+        if self.connection.route_retired() {
+            &[]
+        } else {
+            &self.expression_profiles
+        }
+    }
+
     /// Whether this socket is receiving output for a newly submitted command.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
@@ -531,11 +635,11 @@ impl OperatorCommandConnection {
         intent: &mut OperatorCommandIntent,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
         self.require_scope(&intent.scope)?;
-        let status = self
-            .connection
-            .submit(&mut intent.intent)
-            .await
-            .map_err(OperatorCommandError::from_remote)?;
+        let status = match &mut intent.intent {
+            Intent::Fixed(intent) => self.connection.submit(intent).await,
+            Intent::Expression(intent) => self.connection.submit_expression(intent).await,
+        }
+        .map_err(OperatorCommandError::from_remote)?;
         Ok(OperatorCommandStatus::from_remote(status, &self.scope))
     }
 
@@ -672,6 +776,43 @@ mod tests {
             assert_eq!(
                 changed.validate_receipt(&receipt),
                 Err(OperatorCommandError::ForeignSource)
+            );
+        }
+    }
+
+    #[test]
+    fn expression_receipts_bind_the_text_folder_and_mode() {
+        let client = client(&target("server-a", "11", 443), "caller-a", 4);
+        let profile = OperatorCommandExpressionProfile {
+            id: "ops".into(),
+            account: "harw_shell".into(),
+            cwds: vec!["scratch".into(), "reports".into()],
+            interpreter: vec!["/usr/bin/bash".into(), "-c".into()],
+        };
+        let digest = |receipt: OperatorCommandReceipt| receipt.wire().digest;
+        let prepare = |cwd: &str, expression: &str| {
+            let intent = client
+                .prepare_expression(&profile, cwd, expression)
+                .expect("valid expression intent");
+            assert!(!format!("{intent:?}").contains(expression));
+            digest(intent.receipt())
+        };
+        let original = prepare("scratch", "uname -a | wc -c");
+        assert_eq!(original, prepare("scratch", "uname -a | wc -c"));
+        assert_ne!(original, prepare("scratch", "uname -a | wc -l"));
+        assert_ne!(original, prepare("reports", "uname -a | wc -c"));
+        let mut argv = profile.interpreter.clone();
+        argv.push("uname -a | wc -c".into());
+        let fixed = client
+            .prepare("ops", "scratch", argv)
+            .expect("valid fixed intent");
+        assert_ne!(original, digest(fixed.receipt()));
+        for (cwd, expression) in [("elsewhere", "id"), ("scratch", " "), ("scratch", "-x id")] {
+            assert_eq!(
+                client
+                    .prepare_expression(&profile, cwd, expression)
+                    .map(|intent| intent.receipt().token()),
+                Err(OperatorCommandError::Invalid)
             );
         }
     }

@@ -10,11 +10,13 @@
 use std::{
     collections::HashMap,
     fs::File,
+    os::fd::AsFd as _,
     path::Path,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
+use harw_fsutil::open_dir_at;
 use harw_job_runtime::StoredJob;
 use harw_plan_bridge::cycle_job::{IntentCycleJobInput, is_intent_cycle_job};
 use harw_protocol::uia::{
@@ -22,9 +24,14 @@ use harw_protocol::uia::{
 };
 use harw_session_host::{
     HostError,
-    uia_catalog::{PersonalUiaCatalog, PersonalUiaPolicy, PersonalUiaRecord},
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaPolicy, PersonalUiaRecord, PolicyScope},
 };
 use jiff::{SignedDuration, Timestamp};
+
+use crate::{
+    personal_uia_grant::Target,
+    personal_uia_provision::{STORE, open_private},
+};
 
 mod access;
 mod change;
@@ -125,6 +132,19 @@ impl EffectivePolicy {
 
 fn normal(label: &str) -> String {
     label.trim().to_lowercase()
+}
+
+/// Gate for new work inside a commit which already holds the catalog lock on
+/// this exact record, like `Target::require_new_work`. It takes no lock.
+pub(crate) fn require_work(target: &Target, scope: PolicyScope<'_>) -> Result<(), HostError> {
+    let record = target.record();
+    let state = open_private(&target.remote_dir().join(STORE))?;
+    let catalog =
+        PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
+    if catalog.read(&record.instance)?.as_ref() != Some(record) {
+        return Err(HostError::Revoked);
+    }
+    catalog.require_work_in(record, scope)
 }
 
 /// Identity of a project in a policy. Every sandbox names its workspace the

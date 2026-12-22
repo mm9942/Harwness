@@ -47,13 +47,17 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileBlockedReason as BlockedReason
 import uniffi.harw_mobile_ffi.MobileCheckOutcome as CheckOutcome
+import uniffi.harw_mobile_ffi.MobileComparison as Comparison
 import uniffi.harw_mobile_ffi.MobileContribution as Contribution
 import uniffi.harw_mobile_ffi.MobileContributionDraft as RequestDraft
 import uniffi.harw_mobile_ffi.MobileContributionKind as Kind
+import uniffi.harw_mobile_ffi.MobileContributionOutput as Output
 import uniffi.harw_mobile_ffi.MobileContributionReceipt as Receipt
 import uniffi.harw_mobile_ffi.MobileContributionSpec as Spec
 import uniffi.harw_mobile_ffi.MobileContributionState as WorkState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
+import uniffi.harw_mobile_ffi.MobileTaskDraft as TaskDraft
+import uniffi.harw_mobile_ffi.MobileTaskShare as TaskShare
 import uniffi.harw_mobile_ffi.MobileTeam as Team
 import uniffi.harw_mobile_ffi.MobileTeamContent as Content
 import uniffi.harw_mobile_ffi.MobileTeamDraft as TeamDraft
@@ -73,6 +77,7 @@ import uniffi.harw_mobile_ffi.MobileTeamsSection as Section
 
 private const val TEAM_MEMBERS = 8
 private const val TEAM_LINES = 8
+private const val TASK_RECIPIENTS = 8
 private const val TEAM_GOAL_BYTES = 1_024
 private const val TEAM_BRIEF_BYTES = 4_096
 private const val TEAM_CRITERION_BYTES = 256
@@ -152,15 +157,37 @@ internal fun teamDraftValid(draft: TeamDraft): Boolean {
         goal && draft.maxTokens > 0uL && draft.wallSecs > 0u && draft.lifetimeSecs != 0u
 }
 
-internal fun teamRequestValid(draft: RequestDraft, grant: Grant): Boolean {
+internal fun teamRequestValid(draft: RequestDraft, grant: Grant): Boolean =
+    teamTextsValid(draft.brief, draft.criteria) && draft.artifacts.all { teamDigest.matches(it) } &&
+        teamLimitsValid(draft.maxTokens, draft.wallSecs, grant) && draft.lifetimeSecs != 0u
+
+/** One task needs two to eight different assistants, each within its own grant. */
+internal fun teamTaskValid(draft: TaskDraft, rows: Map<UInt, Grant>): Boolean {
+    val grants = draft.shares.map { rows[it.index] ?: return false }
+    return teamTextsValid(draft.brief, draft.criteria) && draft.artifacts.isNotEmpty() &&
+        draft.shares.size in 2..TASK_RECIPIENTS && grants.map { it.recipient }.distinct().size == grants.size &&
+        draft.shares.zip(grants).all { (share, grant) -> teamLimitsValid(share.maxTokens, share.wallSecs, grant) } &&
+        draft.lifetimeSecs != 0u
+}
+
+private fun teamTextsValid(brief: String, criteria: List<String>): Boolean =
+    validOwnerText(brief, TEAM_BRIEF_BYTES, multiline = true) &&
+        criteria.all { validOwnerText(it, TEAM_CRITERION_BYTES, multiline = false) }
+
+private fun teamLimitsValid(asked: ULong, wall: UInt, grant: Grant): Boolean {
     val tokens = grant.maxTokens
     val seconds = grant.wallSecs
-    return validOwnerText(draft.brief, TEAM_BRIEF_BYTES, multiline = true) &&
-        draft.criteria.all { validOwnerText(it, TEAM_CRITERION_BYTES, multiline = false) } &&
-        draft.artifacts.all { teamDigest.matches(it) } &&
-        draft.maxTokens > 0uL && (tokens == null || draft.maxTokens <= tokens) &&
-        draft.wallSecs > 0u && (seconds == null || draft.wallSecs.toULong() <= seconds) && draft.lifetimeSecs != 0u
+    return asked > 0uL && (tokens == null || asked <= tokens) && wall > 0u && (seconds == null || wall.toULong() <= seconds)
 }
+
+/** Positions of the grants that allow the same task for at least two assistants. A grant that does not
+ * name its content belongs to no group, because nobody could compare it here. */
+internal fun teamTasks(rows: List<Grant>): List<List<UInt>> = rows.withIndex()
+    .filter { it.value.requestable && it.value.artifacts.isNotEmpty() }
+    .groupBy { Triple(it.value.team, it.value.kind, it.value.artifacts.toSet()) }
+    .values
+    .filter { group -> group.map { it.value.recipient }.distinct().size > 1 }
+    .map { group -> group.map { it.index.toUInt() } }
 
 private sealed interface TeamsForm
 
@@ -221,14 +248,53 @@ private class RequestEntries(val index: UInt, val grant: Grant) : TeamsForm {
     var lifetime by mutableStateOf<UInt?>(DAY)
 
     fun command(): Command? {
+        // The content that a grant names is sent exactly like that.
+        val shared = grant.artifacts.ifEmpty { teamLines(artifacts) ?: return null }
         val draft = RequestDraft(
             brief = brief.trim(), criteria = teamLines(criteria) ?: return null,
-            dependencies = teamLines(dependencies) ?: return null, artifacts = teamLines(artifacts) ?: return null,
+            dependencies = teamLines(dependencies) ?: return null, artifacts = shared,
             maxTokens = tokens.trim().toULongOrNull() ?: return null,
             wallSecs = seconds.trim().toUIntOrNull() ?: return null,
             lifetimeSecs = lifetime,
         )
         return if (teamRequestValid(draft, grant)) Command.PreviewRequest(index, draft) else null
+    }
+}
+
+private class TaskPart(val index: UInt, val grant: Grant) {
+    var chosen by mutableStateOf(false)
+    var tokens by mutableStateOf(grant.maxTokens?.toString().orEmpty())
+    var seconds by mutableStateOf(grant.wallSecs?.toString().orEmpty())
+}
+
+/** One task for several assistants. Every one of them has its own grant and limits. */
+private class TaskEntries(val parts: List<TaskPart>) : TeamsForm {
+    val artifacts = parts.firstOrNull()?.grant?.artifacts.orEmpty()
+    var brief by mutableStateOf("")
+    var criteria by mutableStateOf("")
+    var dependencies by mutableStateOf("")
+    /** Null lasts as long as each grant. */
+    var lifetime by mutableStateOf<UInt?>(DAY)
+
+    /** One assistant has only one part, so another grant for it is given up. */
+    fun turn(part: TaskPart) {
+        val chosen = !part.chosen
+        parts.forEach { if (it.grant.recipient == part.grant.recipient) it.chosen = false }
+        part.chosen = chosen
+    }
+
+    fun command(): Command? {
+        val shares = parts.filter { it.chosen }.map { part ->
+            TaskShare(
+                index = part.index, maxTokens = part.tokens.trim().toULongOrNull() ?: return null,
+                wallSecs = part.seconds.trim().toUIntOrNull() ?: return null,
+            )
+        }
+        val draft = TaskDraft(
+            shares = shares, brief = brief.trim(), criteria = teamLines(criteria) ?: return null,
+            dependencies = teamLines(dependencies) ?: return null, artifacts = artifacts, lifetimeSecs = lifetime,
+        )
+        return if (teamTaskValid(draft, parts.associate { it.index to it.grant })) Command.PreviewAssign(draft) else null
     }
 }
 
@@ -285,6 +351,7 @@ private fun Outcome.people(): Set<String> = when (this) {
     is Outcome.Grants -> rows.flatMap { listOf(it.issuer, it.recipient) }.toSet()
     is Outcome.Contributions -> rows.flatMap { listOf(it.issuer, it.recipient) }.toSet()
     is Outcome.Proposals -> rows.map { it.recipient }.toSet()
+    is Outcome.Comparison -> comparison.rows.map { it.contribution.recipient }.toSet() + comparison.issuer
     else -> emptySet()
 }
 
@@ -424,7 +491,7 @@ internal fun PersonalUiaOwnerTeams(
         }
     }
 
-    /** Sent once. Whatever the answer is, only a fresh read may follow. */
+    /** Sent once. Only a fresh read may follow, or the comparison of an assigned task. */
     fun confirm(window: TeamsWindow, preview: TeamsPreview) {
         if (active !== window || window.running != null || window.preview !== preview || preview.remaining() == 0L ||
             !idle() || !current() || !canChange()) return
@@ -439,6 +506,7 @@ internal fun PersonalUiaOwnerTeams(
                 } else {
                     window.shown = result
                     window.recent = true
+                    if (result is Outcome.TaskAssigned) window.replaceToken(reply.review)
                 }
                 // These answers came before anything was sent.
                 Status.REFRESH_REQUIRED -> window.notice = R.string.uia_teams_changed
@@ -528,6 +596,7 @@ internal fun PersonalUiaOwnerTeams(
                                 }
                                 form is TeamEntries -> TeamFields(form, window.own, window.people)
                                 form is RequestEntries -> RequestFields(form, window.own)
+                                form is TaskEntries -> TaskFields(form, window.own)
                                 form is CoordinatorEntries -> CoordinatorChoices(form, actions)
                                 shown != null -> {
                                     if (!window.recent) Text(stringResource(R.string.uia_teams_old))
@@ -558,6 +627,12 @@ internal fun PersonalUiaOwnerTeams(
                         }
                     }
                     form is RequestEntries -> {
+                        val command = form.command()
+                        Button(enabled = command != null && actions.change, onClick = { command?.let(actions.step) }) {
+                            Text(stringResource(R.string.uia_teams_check))
+                        }
+                    }
+                    form is TaskEntries -> {
                         val command = form.command()
                         Button(enabled = command != null && actions.change, onClick = { command?.let(actions.step) }) {
                             Text(stringResource(R.string.uia_teams_check))
@@ -620,6 +695,14 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
                     actions.step(Command.PreviewRevoke(index.toUInt()))
                 }
             }
+            teamTasks(result.rows).forEach { group ->
+                val parts = group.mapNotNull { index -> result.rows.getOrNull(index.toInt())?.let { TaskPart(index, it) } }
+                HorizontalDivider()
+                parts.map { it.grant }.distinctBy { it.recipient }.forEach { grant ->
+                    Text(stringResource(R.string.uia_teams_value, personText(grant.recipient, actions.own), stringResource(teamKindLabel(grant.kind))))
+                }
+                Action(R.string.uia_teams_task, actions.change) { actions.edit(TaskEntries(parts)) }
+            }
             SectionFoot(result.section, entry, actions)
             Sections(actions)
         }
@@ -629,6 +712,9 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
                 HorizontalDivider()
                 ContributionFacts(row, actions.own)
                 Action(R.string.uia_teams_open_receipt, actions.rows) { actions.step(Command.Receipt(index.toUInt())) }
+                if (row.kind != Kind.VERIFY_ARTIFACT) Action(R.string.uia_teams_compare, actions.rows) {
+                    actions.step(Command.Compare(index.toUInt()))
+                }
                 if (row.cancellable) Action(R.string.uia_teams_cancel, actions.change) {
                     actions.step(Command.PreviewCancel(index.toUInt()))
                 }
@@ -650,16 +736,38 @@ private fun TeamsAnswer(result: Outcome, entry: PersonalUiaEntry, actions: Teams
                 HorizontalDivider()
                 EvidenceFacts(row)
                 Action(R.string.uia_teams_open_receipt, actions.rows) { actions.step(Command.Receipt(index.toUInt())) }
+                Action(R.string.uia_teams_compare, actions.rows) { actions.step(Command.Compare(index.toUInt())) }
             }
             SectionFoot(result.section, entry, actions)
             Sections(actions)
         }
         is Outcome.Receipt -> {
             ReceiptFacts(result.receipt, actions.own)
+            if (result.receipt.contribution.kind != Kind.VERIFY_ARTIFACT) Action(R.string.uia_teams_compare, actions.rows) {
+                actions.step(Command.Compare(0u))
+            }
             if (result.receipt.contribution.cancellable) Action(R.string.uia_teams_cancel, actions.change) {
                 actions.step(Command.PreviewCancel(0u))
             }
             Sections(actions)
+        }
+        is Outcome.Comparison -> {
+            ComparisonFacts(result.comparison, entry, actions)
+            Sections(actions)
+        }
+        is Outcome.TaskAssigned -> {
+            if (result.rows.all { it.contribution != null }) SavedText(result.replay)
+                else Text(stringResource(R.string.uia_teams_task_partial))
+            result.rows.forEach { row ->
+                val contribution = row.contribution
+                HorizontalDivider()
+                if (contribution != null) ContributionFacts(contribution, actions.own)
+                    else Text(stringResource(R.string.uia_teams_task_none, personText(row.recipient, actions.own)))
+            }
+            // The position counts the accepted parts only, and one of them is enough.
+            if (result.rows.any { it.contribution != null }) Action(R.string.uia_teams_compare, actions.rows) {
+                actions.step(Command.Compare(0u))
+            }
         }
         is Outcome.TeamSaved -> {
             SavedText(result.replay)
@@ -826,11 +934,16 @@ private fun ContributionFacts(row: Contribution, own: String) {
 
 @Composable
 private fun SpecFacts(spec: Spec) {
-    Text(stringResource(R.string.uia_teams_field_brief), style = MaterialTheme.typography.titleSmall)
-    Text(spec.brief)
-    if (spec.criteria.isNotEmpty()) TextRows(R.string.uia_teams_field_criteria, spec.criteria)
-    if (spec.dependencies.isNotEmpty()) TextRows(R.string.uia_teams_field_dependencies, spec.dependencies)
+    TaskFacts(spec.brief, spec.criteria, spec.dependencies)
     LimitFacts(spec.maxTokens, spec.wallSecs, spec.deadline)
+}
+
+@Composable
+private fun TaskFacts(brief: String, criteria: List<String>, dependencies: List<String>) {
+    Text(stringResource(R.string.uia_teams_field_brief), style = MaterialTheme.typography.titleSmall)
+    Text(brief)
+    if (criteria.isNotEmpty()) TextRows(R.string.uia_teams_field_criteria, criteria)
+    if (dependencies.isNotEmpty()) TextRows(R.string.uia_teams_field_dependencies, dependencies)
 }
 
 @Composable
@@ -881,6 +994,11 @@ private fun ReceiptFacts(receipt: Receipt, own: String) {
         Text(stringResource(R.string.uia_teams_no_output))
         return
     }
+    OutputFacts(output)
+}
+
+@Composable
+private fun OutputFacts(output: Output) {
     HorizontalDivider()
     Text(stringResource(R.string.uia_teams_unverified), style = MaterialTheme.typography.titleSmall)
     TextRows(R.string.uia_teams_findings, output.findings)
@@ -891,6 +1009,66 @@ private fun ReceiptFacts(receipt: Receipt, own: String) {
     output.checks.forEach { check ->
         Text(stringResource(R.string.uia_teams_value, check.criterion, stringResource(teamCheckLabel(check.outcome))))
         check.note?.let { Text(it) }
+    }
+}
+
+/** Every answer to one task next to each other. Differences stay open, and no answer is preferred. */
+@Composable
+private fun ComparisonFacts(found: Comparison, entry: PersonalUiaEntry, actions: TeamsActions) {
+    val own = actions.own
+    Text(stringResource(R.string.uia_teams_comparison), style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.uia_teams_compare_hint))
+    if (found.rows.size == 1) Text(stringResource(R.string.uia_teams_compare_single))
+    if (found.limited) Text(stringResource(R.string.uia_teams_compare_limited))
+    found.team?.let { Text(stringResource(R.string.uia_teams_team_id_line, it)) }
+    Text(stringResource(teamKindLabel(found.kind)))
+    TaskFacts(found.brief, emptyList(), emptyList())
+    found.criteria.forEachIndexed { index, criterion ->
+        HorizontalDivider()
+        Text(criterion, style = MaterialTheme.typography.titleSmall)
+        if (index.toUInt() in found.disagreements) Text(stringResource(R.string.uia_teams_mark_disagreement))
+        if (index.toUInt() in found.unresolved) Text(stringResource(R.string.uia_teams_mark_unresolved))
+        found.rows.forEach { row ->
+            val outcome = row.outcomes.getOrNull(index)
+            Text(stringResource(
+                R.string.uia_teams_value, personText(row.contribution.recipient, own),
+                stringResource(if (outcome == null) R.string.uia_teams_mark_missing else teamCheckLabel(outcome)),
+            ))
+        }
+    }
+    found.rows.forEachIndexed { index, row ->
+        val output = row.output
+        HorizontalDivider()
+        ContributionFacts(row.contribution, own)
+        Text(stringResource(R.string.uia_teams_used_line, amountText(row.tokens), amountText(row.wallSecs)))
+        if (output != null) OutputFacts(output)
+            else Text(stringResource(if (row.omitted) R.string.uia_teams_compare_omitted else R.string.uia_teams_mark_missing))
+        Action(R.string.uia_teams_open_receipt, actions.rows) { actions.step(Command.Receipt(index.toUInt())) }
+    }
+    val open = found.critiques.withIndex().filter { it.value.requestable }
+    val results = found.rows.mapNotNull { it.serverId }
+    if (open.isNotEmpty()) {
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_teams_critique), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.uia_teams_critique_hint))
+        open.forEach { (index, grant) ->
+            GrantFacts(grant, own)
+            Action(R.string.uia_teams_request, actions.change) { actions.edit(RequestEntries(index.toUInt(), grant)) }
+        }
+    } else if (results.isNotEmpty()) {
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_teams_critique), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.uia_teams_critique_server))
+        results.forEach { CritiqueCommand(entry, it) }
+    }
+}
+
+/** Runs on the server only. It is shown and never executed here. */
+@Composable
+private fun CritiqueCommand(entry: PersonalUiaEntry, contribution: String) {
+    val device = entry.source?.deviceNodeId ?: return
+    SelectionContainer {
+        Text(stringResource(R.string.uia_teams_critique_command, device, contribution), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -936,18 +1114,40 @@ private fun ChangeSummary(review: Outcome.Review, own: String) {
             ))
             Text(stringResource(R.string.uia_teams_request_grant, change.grantRevision.toString()))
             SpecFacts(change.spec)
-            if (review.shared.isEmpty()) Text(stringResource(R.string.uia_teams_shares_nothing)) else {
-                Text(stringResource(R.string.uia_teams_shares))
-                review.shared.forEach { item ->
-                    val bytes = item.bytes
-                    Text(if (bytes == null) stringResource(R.string.uia_teams_shared_unknown, item.digest)
-                        else stringResource(R.string.uia_teams_shared_item, item.digest, bytes.toString()))
-                }
+            SharedFacts(review, R.string.uia_teams_shares)
+        }
+        is Change.Assign -> {
+            Text(stringResource(
+                R.string.uia_teams_do_task, change.recipients.size.toString(), change.id, stringResource(teamKindLabel(change.kind)),
+            ))
+            TaskFacts(change.brief, change.criteria, change.dependencies)
+            change.recipients.forEach { to ->
+                HorizontalDivider()
+                Text(personText(to.recipient, own), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.uia_teams_request_grant, to.grantRevision.toString()))
+                LimitFacts(to.maxTokens, to.wallSecs, to.deadline)
             }
+            HorizontalDivider()
+            Text(stringResource(R.string.uia_teams_task_total, amountText(change.totalTokens), amountText(change.totalWallSecs)))
+            SharedFacts(review, R.string.uia_teams_task_shares)
         }
     }
     if (review.invalidated > 0u) Text(stringResource(R.string.uia_teams_invalidated, review.invalidated.toString()))
     Text(stringResource(R.string.uia_teams_review_until, personalUiaTimestamp(review.reviewUntil)))
+}
+
+@Composable
+private fun SharedFacts(review: Outcome.Review, title: Int) {
+    if (review.shared.isEmpty()) {
+        Text(stringResource(R.string.uia_teams_shares_nothing))
+        return
+    }
+    Text(stringResource(title))
+    review.shared.forEach { item ->
+        val bytes = item.bytes
+        Text(if (bytes == null) stringResource(R.string.uia_teams_shared_unknown, item.digest)
+            else stringResource(R.string.uia_teams_shared_item, item.digest, bytes.toString()))
+    }
 }
 
 @Composable
@@ -1058,20 +1258,58 @@ private fun TeamFields(form: TeamEntries, own: String, people: Set<String>) {
 }
 
 @Composable
+private fun TaskTexts(
+    brief: String, criteria: String, dependencies: String,
+    onBrief: (String) -> Unit, onCriteria: (String) -> Unit, onDependencies: (String) -> Unit,
+) {
+    Entry(brief, R.string.uia_teams_field_brief, TEAM_BRIEF_BYTES,
+        valid = validOwnerText(brief, TEAM_BRIEF_BYTES, multiline = true), lines = 4, change = onBrief)
+    Text(stringResource(R.string.uia_teams_hint_brief), style = MaterialTheme.typography.bodySmall)
+    Entry(criteria, R.string.uia_teams_field_criteria, 4_096, valid = teamLines(criteria) != null, lines = 3, change = onCriteria)
+    Text(stringResource(R.string.uia_teams_hint_criteria), style = MaterialTheme.typography.bodySmall)
+    Entry(dependencies, R.string.uia_teams_field_dependencies, 4_096,
+        valid = teamLines(dependencies) != null, lines = 2, change = onDependencies)
+    Text(stringResource(R.string.uia_teams_hint_dependencies), style = MaterialTheme.typography.bodySmall)
+}
+
+/** The approved content cannot be changed here. */
+@Composable
+private fun ListedArtifacts(artifacts: List<String>) {
+    TextRows(R.string.uia_teams_field_artifacts, artifacts)
+    Text(stringResource(R.string.uia_teams_artifacts_listed), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun TaskFields(form: TaskEntries, own: String) {
+    Text(stringResource(R.string.uia_teams_task), style = MaterialTheme.typography.titleSmall)
+    TaskTexts(form.brief, form.criteria, form.dependencies, { form.brief = it }, { form.criteria = it }, { form.dependencies = it })
+    ListedArtifacts(form.artifacts)
+    LifetimeChoice(requestSpans, R.string.uia_teams_until_grant, form.lifetime) { form.lifetime = it }
+    Text(stringResource(R.string.uia_teams_task_pick))
+    form.parts.forEach { part ->
+        HorizontalDivider()
+        FilterChip(selected = part.chosen, onClick = { form.turn(part) }, label = { Text(personText(part.grant.recipient, own)) })
+        StepFacts(part.grant.step)
+        Text(stringResource(
+            R.string.uia_teams_grant_limits, amountText(part.grant.maxBytes), amountText(part.grant.maxTokens),
+            amountText(part.grant.wallSecs),
+        ))
+        Text(stringResource(R.string.uia_teams_expires_line, personalUiaTimestamp(part.grant.expiresAt)))
+        if (part.chosen) LimitFields(part.tokens, part.seconds, { part.tokens = it }, { part.seconds = it })
+    }
+    if (form.command() == null) Text(stringResource(R.string.uia_teams_incomplete))
+}
+
+@Composable
 private fun RequestFields(form: RequestEntries, own: String) {
     GrantFacts(form.grant, own)
     HorizontalDivider()
-    Entry(form.brief, R.string.uia_teams_field_brief, TEAM_BRIEF_BYTES,
-        valid = validOwnerText(form.brief, TEAM_BRIEF_BYTES, multiline = true), lines = 4) { form.brief = it }
-    Text(stringResource(R.string.uia_teams_hint_brief), style = MaterialTheme.typography.bodySmall)
-    Entry(form.criteria, R.string.uia_teams_field_criteria, 4_096, valid = teamLines(form.criteria) != null, lines = 3) { form.criteria = it }
-    Text(stringResource(R.string.uia_teams_hint_criteria), style = MaterialTheme.typography.bodySmall)
-    Entry(form.dependencies, R.string.uia_teams_field_dependencies, 4_096,
-        valid = teamLines(form.dependencies) != null, lines = 2) { form.dependencies = it }
-    Text(stringResource(R.string.uia_teams_hint_dependencies), style = MaterialTheme.typography.bodySmall)
-    Entry(form.artifacts, R.string.uia_teams_field_artifacts, 4_096,
-        valid = teamLines(form.artifacts)?.all { teamDigest.matches(it) } == true, lines = 3) { form.artifacts = it }
-    Text(stringResource(R.string.uia_teams_hint_artifacts), style = MaterialTheme.typography.bodySmall)
+    TaskTexts(form.brief, form.criteria, form.dependencies, { form.brief = it }, { form.criteria = it }, { form.dependencies = it })
+    if (form.grant.artifacts.isNotEmpty()) ListedArtifacts(form.grant.artifacts) else {
+        Entry(form.artifacts, R.string.uia_teams_field_artifacts, 4_096,
+            valid = teamLines(form.artifacts)?.all { teamDigest.matches(it) } == true, lines = 3) { form.artifacts = it }
+        Text(stringResource(R.string.uia_teams_hint_artifacts), style = MaterialTheme.typography.bodySmall)
+    }
     LimitFields(form.tokens, form.seconds, { form.tokens = it }, { form.seconds = it })
     LifetimeChoice(requestSpans, R.string.uia_teams_until_grant, form.lifetime) { form.lifetime = it }
     if (form.command() == null) Text(stringResource(R.string.uia_teams_incomplete))

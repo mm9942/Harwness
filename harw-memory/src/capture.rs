@@ -55,7 +55,7 @@ use crate::consolidation::{
 };
 use crate::error::MemoryError;
 use crate::extraction::{ExtractionError, IncomingStore};
-use crate::facts::{Fact, FactScope, FactStore, FactType, redact, slugify};
+use crate::facts::{Fact, FactScope, FactStore, FactTerms, FactType, redact, slugify};
 use crate::file_index::{FileKnowledgeIndex, extract_file_knowledge};
 use crate::project_part::{Origin, OriginLabel, is_origin_label, is_reserved_source};
 
@@ -921,7 +921,10 @@ fn dedupe_existing(
     let mut facts = store.list()?;
     facts.sort_by(|a, b| a.name.cmp(&b.name));
     let mut origins: HashMap<String, Origin> = HashMap::new();
+    let mut terms: HashMap<String, FactTerms> = HashMap::new();
     for fact in &mut facts {
+        let own = store.terms(&fact.name)?.unwrap_or_default();
+        terms.insert(fact.name.clone(), own);
         let origin = store.origin_of(fact, |_| false);
         origins
             .entry(fact.name.clone())
@@ -946,6 +949,11 @@ fn dedupe_existing(
                     let other = origin_of(&origins, &fact.name);
                     let origin = origin_of(&origins, &merge.target).combine(&other);
                     origins.insert(merge.target.clone(), origin);
+                    let other = terms.get(&fact.name).copied().unwrap_or_default();
+                    terms
+                        .entry(merge.target.clone())
+                        .and_modify(|known| *known = known.strictest(other))
+                        .or_insert(other);
                     changed.insert(merge.target.clone());
                     removed.push(fact.name.clone());
                 }
@@ -968,7 +976,11 @@ fn dedupe_existing(
     }
     let mut written = 0usize;
     for fact in kept.iter().filter(|k| changed.contains(&k.name)) {
-        store.write_with_provenance(fact, &origin_of(&origins, &fact.name))?;
+        store.write_with_provenance_and_terms(
+            fact,
+            &origin_of(&origins, &fact.name),
+            terms.get(&fact.name).copied(),
+        )?;
         written += 1;
     }
     let mut deleted = 0usize;
@@ -1037,7 +1049,29 @@ fn run_consolidation(
     // L3-Gate: Injection/Größe/leer verwerfen, Geheimnisse schwärzen. Die
     // Wurzel selbst ist der Scope; Vorschläge bleiben hier zugelassen.
     let (accepted, review, _stats) = crate::learning_gate::apply(taken);
-    let taken: Vec<Fact> = accepted.into_iter().chain(review).collect();
+    let mut taken: Vec<Fact> = accepted.into_iter().chain(review).collect();
+    // Ein abgelaufener Fakt bleibt unsichtbar. Ein neuer mit demselben Namen
+    // bekommt deshalb einen eigenen und überschreibt ihn nicht.
+    let mut names: HashSet<String> = taken.iter().map(|fact| fact.name.clone()).collect();
+    for fact in &mut taken {
+        let ended = fact_store
+            .terms(&fact.name)
+            .ok()
+            .flatten()
+            .is_some_and(|terms| terms.expired(now));
+        if !ended {
+            continue;
+        }
+        let base: String = fact.name.chars().take(55).collect();
+        let base = base.trim_end_matches('-');
+        let free = (2u32..=50)
+            .map(|suffix| format!("{base}-{suffix}"))
+            .find(|name| !names.contains(name) && matches!(fact_store.read(name), Ok(None)));
+        if let Some(free) = free {
+            names.insert(free.clone());
+            fact.name = free;
+        }
+    }
     let existing = fact_store.list()?;
     let plan = plan_consolidation(&existing, &taken);
 

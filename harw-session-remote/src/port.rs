@@ -742,6 +742,18 @@ impl SessionPort for RemotePort {
                     "DoD verdicts not negotiated".into(),
                 ));
             }
+            if (request.include_origin || request.history.is_some())
+                && !self
+                    .connection
+                    .hello_ack()
+                    .features
+                    .iter()
+                    .any(|f| f == features::DOD_HISTORY_V1)
+            {
+                return Err(harw_protocol::PortError::Denied(
+                    "DoD history not negotiated".into(),
+                ));
+            }
             if (request.question_after.is_some() || request.receipt_request_id.is_some())
                 && !self
                     .connection
@@ -1574,12 +1586,13 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use harw_protocol::device_access::{self, Choice, Command, OUTCOME_UNKNOWN, RequestId};
+    use harw_protocol::dod;
     use harw_protocol::methods::{
         METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
-        METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_SECRET_PUT, METHOD_STEPUP_CANCEL,
-        METHOD_STEPUP_CONFIRM,
+        METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DOD_SNAPSHOT, METHOD_SECRET_PUT,
+        METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
     };
-    use harw_protocol::session_wire::{HelloAck, SESSION_WIRE_MINOR, error_codes};
+    use harw_protocol::session_wire::{HelloAck, SESSION_WIRE_MINOR, error_codes, features};
     use harw_protocol::{ClientCaps, PortError, SessionPort};
     use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
     use harw_session_ws::{Role, WebSocketStream, WsLimits};
@@ -1722,6 +1735,107 @@ mod tests {
         );
         drop(port);
         assert_eq!(requests_of(peer).await?, 2);
+        Ok(())
+    }
+
+    /// Answer every DoD read with `snapshot` and return the parameters seen.
+    async fn dod_reads(
+        mut server: Server,
+        snapshot: dod::Snapshot,
+    ) -> Result<Vec<serde_json::Value>, &'static str> {
+        let mut seen = Vec::new();
+        while let Some(Ok(message)) = server.next().await {
+            if !matches!(message, harw_session_ws::Message::Text(_)) {
+                continue;
+            }
+            let Inbound::Request(request) =
+                decode(message, &WsLimits::default()).map_err(|_| "decode request")?
+            else {
+                return Err("expected a request");
+            };
+            if request.method != METHOD_DOD_SNAPSHOT {
+                return Err("unexpected method");
+            }
+            seen.push(request.params);
+            let answer = serde_json::to_value(&snapshot).map_err(|_| "encode snapshot")?;
+            server
+                .send(
+                    encode_response(&ok_response(request.id, answer))
+                        .map_err(|_| "encode response")?,
+                )
+                .await
+                .map_err(|_| "write response")?;
+        }
+        Ok(seen)
+    }
+
+    #[tokio::test]
+    async fn dod_origin_and_history_send_nothing_to_an_older_host() -> Result<(), TestError> {
+        let (port, server) =
+            device_access_port(&[features::DOD_READ_V1, features::DOD_VERDICTS_V1]).await?;
+        let peer = tokio::spawn(count_requests(server, None));
+        for request in [
+            dod::SnapshotRequest {
+                include_origin: true,
+                ..dod::SnapshotRequest::default()
+            },
+            dod::SnapshotRequest {
+                history: Some(dod::HistoryRequest::default()),
+                ..dod::SnapshotRequest::default()
+            },
+        ] {
+            assert_eq!(
+                port.dod_snapshot(request).await.err(),
+                Some(PortError::Denied("DoD history not negotiated".into()))
+            );
+        }
+        drop(port);
+        assert_eq!(requests_of(peer).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_dod_read_reaches_an_older_host_unchanged() -> Result<(), TestError> {
+        let (port, server) = device_access_port(&[features::DOD_READ_V1]).await?;
+        let snapshot = dod::Snapshot::no_assignments();
+        let peer = tokio::spawn(dod_reads(server, snapshot.clone()));
+        assert_eq!(
+            port.dod_snapshot(dod::SnapshotRequest::default()).await?,
+            snapshot
+        );
+        drop(port);
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
+        assert_eq!(seen, [serde_json::json!({})]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn negotiated_dod_origin_and_history_are_requested_once() -> Result<(), TestError> {
+        let (port, server) =
+            device_access_port(&[features::DOD_READ_V1, features::DOD_HISTORY_V1]).await?;
+        let mut snapshot = dod::Snapshot::no_assignments();
+        snapshot.history = Some(dod::HistoryPage {
+            rows: Vec::new(),
+            next_before: None,
+            cursor_lost: false,
+            total: 0,
+            oldest_unix: None,
+            unreadable_lines: 0,
+            complete: true,
+        });
+        let peer = tokio::spawn(dod_reads(server, snapshot.clone()));
+        let request = dod::SnapshotRequest {
+            include_origin: true,
+            history: Some(dod::HistoryRequest::default()),
+            ..dod::SnapshotRequest::default()
+        };
+        assert_eq!(port.dod_snapshot(request).await?, snapshot);
+        drop(port);
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
+        assert_eq!(
+            seen,
+            [serde_json::json!({"include_origin": true, "history": {}})]
+        );
         Ok(())
     }
 

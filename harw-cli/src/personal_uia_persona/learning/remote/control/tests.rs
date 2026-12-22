@@ -726,11 +726,7 @@ fn an_expired_message_is_shown_but_blocks_and_counts_nothing() -> TestResult {
         Err(HostError::Busy(_))
     ));
     state.pending[0].valid_until = Some(fixture.later(-1)?);
-    assert!(
-        state
-            .preflight(message(8), policy, fixture.now)?
-            .is_none()
-    );
+    assert!(state.preflight(message(8), policy, fixture.now)?.is_none());
     fixture.write(state, snapshot.fields)?;
     assert!(matches!(
         fixture.run(Action::Status { thread: None })?.result,
@@ -749,13 +745,13 @@ fn an_expired_message_is_shown_but_blocks_and_counts_nothing() -> TestResult {
     // A page that is too large ends earlier and names where it continues.
     let mut large = reply.clone();
     if let Outcome::Activity { rows, next_offset } = &mut large.result {
-        *rows = vec![rows[0].clone(); 1000];
+        *rows = vec![rows[0].clone(); 300];
         *next_offset = None;
     }
     let Outcome::Activity { rows, next_offset } = bounded(large, 10)?.result else {
         return Err("expected activity".into());
     };
-    assert!(rows.len() < 1000);
+    assert!(rows.len() < 300);
     assert_eq!(next_offset.map(usize::from), Some(10 + rows.len()));
     Ok(())
 }

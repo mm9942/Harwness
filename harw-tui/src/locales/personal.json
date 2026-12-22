@@ -5446,5 +5446,41 @@
     "ko": "이 접근 허용",
     "vi": "Cấp quyền truy cập này",
     "hi": "यह पहुँच दें"
+  },
+  "personal.conversation_not_remembered": {
+    "en": "This conversation is excluded from learning and memory.",
+    "de": "Dieses Gespräch ist vom Lernen und vom Gedächtnis ausgenommen.",
+    "es": "Esta conversación está excluida del aprendizaje y de la memoria.",
+    "fr": "Cette conversation est exclue de l’apprentissage et de la mémoire.",
+    "pt": "Esta conversa está excluída da aprendizagem e da memória.",
+    "ja": "この会話は学習と記憶の対象外です。",
+    "zh-CN": "此对话已排除在学习和记忆之外。",
+    "ko": "이 대화는 학습과 기억에서 제외되어 있습니다.",
+    "vi": "Cuộc trò chuyện này bị loại khỏi việc học và ghi nhớ.",
+    "hi": "यह बातचीत सीखने और स्मृति से बाहर रखी गई है।"
+  },
+  "personal.conversation_memory_unreadable": {
+    "en": "The memory setting of this conversation cannot be read or saved.",
+    "de": "Die Gedächtniseinstellung dieses Gesprächs kann nicht gelesen oder gespeichert werden.",
+    "es": "No se puede leer ni guardar el ajuste de memoria de esta conversación.",
+    "fr": "Le réglage de mémoire de cette conversation ne peut pas être lu ou enregistré.",
+    "pt": "Não é possível ler nem guardar a definição de memória desta conversa.",
+    "ja": "この会話の記憶設定を読み取りまたは保存できません。",
+    "zh-CN": "无法读取或保存此对话的记忆设置。",
+    "ko": "이 대화의 기억 설정을 읽거나 저장할 수 없습니다.",
+    "vi": "Không thể đọc hoặc lưu cài đặt ghi nhớ của cuộc trò chuyện này.",
+    "hi": "इस बातचीत की स्मृति सेटिंग पढ़ी या सहेजी नहीं जा सकती।"
+  },
+  "personal.conversation_summary_kept": {
+    "en": "The conversation is excluded, but its stored summary could not be removed yet. Repeat the command.",
+    "de": "Das Gespräch ist ausgenommen, aber seine gespeicherte Zusammenfassung konnte noch nicht entfernt werden. Wiederhole den Befehl.",
+    "es": "La conversación está excluida, pero su resumen guardado aún no se pudo eliminar. Repite el comando.",
+    "fr": "La conversation est exclue, mais son résumé enregistré n’a pas encore pu être supprimé. Répétez la commande.",
+    "pt": "A conversa está excluída, mas o resumo guardado ainda não pôde ser removido. Repita o comando.",
+    "ja": "会話は対象外になりましたが、保存された要約をまだ削除できていません。コマンドをもう一度実行してください。",
+    "zh-CN": "此对话已排除，但其已保存的摘要尚未能删除。请重新执行该命令。",
+    "ko": "대화는 제외되었지만 저장된 요약을 아직 삭제하지 못했습니다. 명령을 다시 실행하세요.",
+    "vi": "Cuộc trò chuyện đã bị loại, nhưng chưa xóa được bản tóm tắt đã lưu. Hãy chạy lại lệnh.",
+    "hi": "बातचीत बाहर रखी गई है, लेकिन उसका सहेजा गया सारांश अभी हटाया नहीं जा सका। कमांड दोबारा चलाएँ।"
   }
 }

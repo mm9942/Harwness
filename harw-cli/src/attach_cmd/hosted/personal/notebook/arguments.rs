@@ -5,6 +5,7 @@ use std::io::{IsTerminal as _, Read as _};
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_tui::hosted::personal::FullNote;
+use harw_types::WorkId;
 use harwness_sdk::{
     ASSISTANT_NOTE_BYTES, AssistantNotebook2Edit as Change, AssistantScheduleChoice,
 };
@@ -87,6 +88,29 @@ enum Operation {
     },
     /// Termine mit der letzten verfügbaren Beobachtung lesen.
     Scheduled(Page),
+    /// Läufe eines Termins lesen: was geprüft wurde, was sich änderte und was
+    /// nicht geprüft werden konnte.
+    Runs {
+        /// Kennung des Termins aus scheduled.
+        #[arg(long)]
+        schedule: String,
+        /// Letzter Lauf der vorigen Seite.
+        #[arg(long, requires = "review")]
+        after: Option<String>,
+        /// Aktuelle Seitenreferenz für eine Folgeseite.
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Das Ergebnis eines gezeigten Laufs einmal als Notiz speichern.
+    SaveRun {
+        #[arg(long)]
+        schedule: String,
+        #[arg(long)]
+        run: String,
+        /// Prüfwert dieses Laufs aus runs.
+        #[arg(long)]
+        review: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -196,6 +220,10 @@ fn bounded(input: impl std::io::Read, limit: usize) -> Result<Zeroizing<String>,
     Ok(text)
 }
 
+fn work(id: &str) -> Result<WorkId, String> {
+    WorkId::try_from_str(id).map_err(|_| "Ungültige Kennung des Laufs.".to_owned())
+}
+
 impl Arguments {
     pub(super) fn request(self) -> Result<Request, String> {
         let mut confirmation = None;
@@ -231,6 +259,24 @@ impl Arguments {
             Operation::Scheduled(page) => NotebookCommand::Scheduled {
                 offset: page.offset,
                 review: page.review,
+            },
+            Operation::Runs {
+                schedule,
+                after,
+                review,
+            } => NotebookCommand::Runs {
+                schedule,
+                after: after.as_deref().map(work).transpose()?,
+                review,
+            },
+            Operation::SaveRun {
+                schedule,
+                run,
+                review,
+            } => NotebookCommand::SaveRun {
+                schedule,
+                run: work(&run)?,
+                review,
             },
             Operation::Save {
                 edit,
@@ -334,6 +380,34 @@ mod tests {
         assert!(line(&["delete"], "1.2.3.proof", &["--linked", "cancel"]).is_err());
         assert!(line(&["pin"], "1.2.3.proof", &[]).is_err());
         assert!(line(&["check", "--item", "0"], "n2.1.2.3.proof", &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn runs_continue_and_save_only_with_the_value_of_their_page() -> Result<(), String> {
+        assert!(matches!(
+            request(&["runs", "--schedule", "watch"])?,
+            Request::Command(NotebookCommand::Runs { schedule, after: None, review: None }, None)
+                if schedule == "watch"
+        ));
+        let next = ["runs", "--schedule", "watch", "--after", "work:7"];
+        assert!(request(&next).is_err());
+        assert!(matches!(
+            request(&[&next[..], &["--review", "1.2.3.proof"]].concat())?,
+            Request::Command(
+                NotebookCommand::Runs { after: Some(after), review: Some(review), .. },
+                None,
+            ) if after.as_str() == "work:7" && review == "1.2.3.proof"
+        ));
+        let save = ["save-run", "--schedule", "watch", "--run", "work:7"];
+        assert!(request(&save).is_err());
+        assert!(matches!(
+            request(&[&save[..], &["--review", "1.2.3.proof"]].concat())?,
+            Request::Command(NotebookCommand::SaveRun { schedule, run, review }, None)
+                if schedule == "watch" && run.as_str() == "work:7" && review == "1.2.3.proof"
+        ));
+        let blank = ["save-run", "--schedule", "watch", "--run", " "];
+        assert!(request(&[&blank[..], &["--review", "1.2.3.proof"]].concat()).is_err());
         Ok(())
     }
 

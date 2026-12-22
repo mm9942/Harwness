@@ -19,7 +19,9 @@ use harw_runtime::{
     },
 };
 use harw_session_host::{
-    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaModelRoute,
+    HostError,
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaModelRoute, PolicyScope},
 };
 use harw_tui::{
     FixedAgentUiRestrictions, TuiClientSources, TuiRunOptions, TuiSessionWiring,
@@ -34,6 +36,7 @@ use crate::{
     output::Printer,
     personal_uia_grant::Target,
     personal_uia_memory::installed_persona_base,
+    personal_uia_policy,
     runtime_entry::{local_principal, runtime_spec},
 };
 
@@ -300,7 +303,7 @@ pub(crate) fn work(
             {
                 return Err("Personal UIA WorkDriver workspace or provider route changed.".into());
             }
-            record_launch(&target, &detached.work, job, phase)
+            record_launch(&target, &workspace, &detached.work, job, phase)
                 .map_err(|error| error.to_string())?;
             if phase == WorkDriverLaunchPhase::Prepare {
                 crate::chat_work_driver::bind_personal_route(
@@ -347,6 +350,7 @@ pub(crate) fn work(
 /// is new work. A job bound before a pause may still start.
 fn record_launch(
     target: &Target,
+    workspace: &Path,
     work: &origin::WorkOrigin,
     job: &WorkId,
     phase: WorkDriverLaunchPhase,
@@ -356,6 +360,14 @@ fn record_launch(
         match phase {
             WorkDriverLaunchPhase::Prepare => {
                 target.require_new_work()?;
+                let project = personal_uia_policy::project_id(&workspace.canonicalize()?);
+                personal_uia_policy::require_work(
+                    target,
+                    PolicyScope {
+                        project: Some(&project),
+                        session: Some(&work.session),
+                    },
+                )?;
                 origin::link_job(directory, work, job)
             }
             WorkDriverLaunchPhase::Launch => origin::require_job(directory, work, job),
@@ -377,7 +389,10 @@ pub(crate) fn launch_fixture(
     target.with_current_work_directory(|directory, record| {
         origin::publish(directory, record, &work)
     })?;
-    Ok(move |job: &WorkId, phase: WorkDriverLaunchPhase| record_launch(target, &work, job, phase))
+    let workspace = workspace.to_owned();
+    Ok(move |job: &WorkId, phase: WorkDriverLaunchPhase| {
+        record_launch(target, &workspace, &work, job, phase)
+    })
 }
 
 /// The owner's confirmed Persona name, else the installed definition's name.

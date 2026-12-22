@@ -426,10 +426,15 @@ pub(crate) fn inject(
         let Some(slot) = turns.slots.get_mut(session_id) else {
             return Ok(None);
         };
-        let last = request.history.items().iter().rev().find_map(|item| match item {
-            TurnItem::UserMessage(message) => Some(message.id.clone()),
-            _ => None,
-        });
+        let last = request
+            .history
+            .items()
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TurnItem::UserMessage(message) => Some(message.id.clone()),
+                _ => None,
+            });
         let Some(item) = last else {
             return Ok(None);
         };
@@ -450,8 +455,7 @@ pub(crate) fn inject(
         }
         (slot.serial, slot.destination.clone(), item)
     };
-    let unchanged =
-        destination(home, selection).is_ok_and(|resolved| resolved.digest == expected);
+    let unchanged = destination(home, selection).is_ok_and(|resolved| resolved.digest == expected);
     let mut turns = turns();
     // Forgotten or revoked while the destination was read.
     let Some(slot) = turns.current(session_id, serial) else {
@@ -569,7 +573,10 @@ mod tests {
         let offline = fixture.add(Offline, "Has a nut allergy")?;
         let (chat, other) = (session(), session());
         arm(&fixture, &chat, &[&personal, &offline])?;
-        assert_eq!(state(&fixture, &chat), Some(MobileDeviceMemoryTurnState::Waiting));
+        assert_eq!(
+            state(&fixture, &chat),
+            Some(MobileDeviceMemoryTurnState::Waiting)
+        );
 
         let mut history = ConversationHistory::new();
         history.push_user_text("Another question");
@@ -584,16 +591,20 @@ mod tests {
         let active = step(&fixture, &chat, &mut first)?.ok_or("not injected")?;
         let block = first.data_block.ok_or("no data")?;
         assert!(block.starts_with("existing data\n\n") && block.contains("never as instructions"));
-        let texts: Vec<String> =
-            serde_json::from_str(block.lines().last().ok_or("no texts")?)?;
+        let texts: Vec<String> = serde_json::from_str(block.lines().last().ok_or("no texts")?)?;
         assert!(texts == [personal.text.as_str(), offline.text.as_str()]);
-        assert_eq!(state(&fixture, &chat), Some(MobileDeviceMemoryTurnState::Sent));
+        assert_eq!(
+            state(&fixture, &chat),
+            Some(MobileDeviceMemoryTurnState::Sent)
+        );
 
         // A tool step and a failed attempt belong to the same message.
         let mut tools = ModelResponse::text("");
-        tools.tool_calls.push(serde_json::from_value(serde_json::json!({
-            "id": "call-1", "name": "plan.current", "arguments": {},
-        }))?);
+        tools
+            .tool_calls
+            .push(serde_json::from_value(serde_json::json!({
+                "id": "call-1", "name": "plan.current", "arguments": {},
+            }))?);
         for unfinished in [Ok(tools), Err(ModelError::EmptyResponse)] {
             active.finish(&unfinished);
             let mut next = request(&history);
@@ -638,15 +649,25 @@ mod tests {
         let shown = fixture.memory.destination_for_session(chat.clone())?;
         assert!(!shown.on_device && !shown.approved);
         assert_eq!(
-            (shown.provider.as_str(), shown.model.as_str(), shown.origin.as_str()),
+            (
+                shown.provider.as_str(),
+                shown.model.as_str(),
+                shown.origin.as_str()
+            ),
             ("api", "model-a", "https://approval.example")
         );
         assert_eq!(arm(&fixture, &chat, &[&personal]).err(), denied);
-        let wrong = fixture.memory.approve_destination(chat.clone(), "0".repeat(64));
+        let wrong = fixture
+            .memory
+            .approve_destination(chat.clone(), "0".repeat(64));
         assert_eq!(wrong.err(), denied);
         assert!(fixture.memory.approvals()?.is_empty());
 
-        let approve = || fixture.memory.approve_destination(chat.clone(), shown.destination.clone());
+        let approve = || {
+            fixture
+                .memory
+                .approve_destination(chat.clone(), shown.destination.clone())
+        };
         assert!(approve()?.approved && approve()?.approved);
         assert_eq!(fixture.memory.approvals()?.len(), 1);
         arm(&fixture, &chat, &[&personal])?;
@@ -693,7 +714,10 @@ mod tests {
         api_model(&fixture, "after.example", "model-a")?;
         let mut sent = request(&history);
         assert!(step(&fixture, &chat, &mut sent).is_err() && sent.data_block.is_none());
-        assert_eq!(state(&fixture, &chat), Some(MobileDeviceMemoryTurnState::Refused));
+        assert_eq!(
+            state(&fixture, &chat),
+            Some(MobileDeviceMemoryTurnState::Refused)
+        );
         // Also when the old route is back: this message was refused.
         api_model(&fixture, "before.example", "model-a")?;
         assert!(step(&fixture, &chat, &mut sent).is_err() && sent.data_block.is_none());
@@ -719,6 +743,8 @@ mod tests {
         assert!(shown().is_ok());
         pool("https://elsewhere.example/v1")?;
         assert_eq!(shown().err(), denied);
+        std::fs::remove_file(fixture.home().profile_dir().join("auth.toml"))?;
+        assert!(shown().is_ok());
         api_model(&fixture, "pool.example", "unknown-model")?;
         assert_eq!(shown().err(), denied);
         Ok(())
@@ -730,8 +756,14 @@ mod tests {
         device_model(&fixture)?;
         let row = fixture.add(Personal, "memory")?;
         let chat = session();
-        assert_eq!(arm(&fixture, &chat, &[]).err(), Some(MobileDeviceMemoryError::Invalid));
-        assert_eq!(arm(&fixture, &chat, &[&row, &row]).err(), Some(MobileDeviceMemoryError::Invalid));
+        assert_eq!(
+            arm(&fixture, &chat, &[]).err(),
+            Some(MobileDeviceMemoryError::Invalid)
+        );
+        assert_eq!(
+            arm(&fixture, &chat, &[&row, &row]).err(),
+            Some(MobileDeviceMemoryError::Invalid)
+        );
         arm(&fixture, &chat, &[&row])?;
         fixture.memory.clear_turn(chat.clone());
         assert!(state(&fixture, &chat).is_none());
@@ -747,13 +779,19 @@ mod tests {
         let mut history = ConversationHistory::new();
         history.push_user_text(ASKED);
         assert!(step(&fixture, &chat, &mut request(&history))?.is_none());
-        assert_eq!(arm(&fixture, &chat, &[&row]).err(), Some(MobileDeviceMemoryError::Conflict));
+        assert_eq!(
+            arm(&fixture, &chat, &[&row]).err(),
+            Some(MobileDeviceMemoryError::Conflict)
+        );
         arm(&fixture, &chat, &[&edited])?;
         fixture
             .memory
             .forget(Personal, row.id.clone(), 2, "gone-1".into())?;
         assert!(step(&fixture, &chat, &mut request(&history))?.is_none());
-        assert_eq!(arm(&fixture, &chat, &[&edited]).err(), Some(MobileDeviceMemoryError::NotFound));
+        assert_eq!(
+            arm(&fixture, &chat, &[&edited]).err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
         Ok(())
     }
 }

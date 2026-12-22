@@ -273,6 +273,26 @@ impl FactTerms {
     pub fn auto_recall(&self, now: OffsetDateTime) -> bool {
         self.sensitivity == Sensitivity::Normal && !self.expired(now)
     }
+
+    /// Die engeren Angaben zweier zusammengeführter Fakten: `Sensitive` geht
+    /// vor, `Normal` gilt nur, wenn beide so eingestuft sind, und das frühere
+    /// Ende zählt.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        let sensitivity = match (self.sensitivity, other.sensitivity) {
+            (Sensitivity::Sensitive, _) | (_, Sensitivity::Sensitive) => Sensitivity::Sensitive,
+            (Sensitivity::Normal, Sensitivity::Normal) => Sensitivity::Normal,
+            _ => Sensitivity::Unspecified,
+        };
+        let valid_until = match (self.valid_until, other.valid_until) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        Self {
+            sensitivity,
+            valid_until,
+        }
+    }
 }
 
 /// Ein Fakt: Frontmatter-Metadaten plus Freitext-`body`, siehe Design §3.
@@ -1454,10 +1474,18 @@ impl FactStore {
     /// `sources` von `fact` gelten als vertrauenswürdig, die Herkunft einer
     /// vorhandenen Datei zählt nicht. Nur für Promotion und Dedupe.
     ///
+    /// `terms` setzt im selben Schreibvorgang Einstufung und Gültigkeit. Sie
+    /// stammen aus gespeicherten Fakten, siehe [`Self::terms`].
+    ///
     /// # Errors
     /// Wie [`Self::write`].
-    pub(crate) fn write_with_provenance(&self, fact: &Fact, origin: &Origin) -> MemoryResult<()> {
-        self.write_with_sources(fact, None, |_, to_write| {
+    pub(crate) fn write_with_provenance_and_terms(
+        &self,
+        fact: &Fact,
+        origin: &Origin,
+        terms: Option<FactTerms>,
+    ) -> MemoryResult<()> {
+        self.write_with_sources(fact, terms, |_, to_write| {
             labelled_sources(&to_write.sources, origin)
         })
     }
@@ -1493,7 +1521,7 @@ impl FactStore {
     }
 
     /// Gemeinsamer Ablauf von [`Self::write`], [`Self::write_with_terms`] und
-    /// [`Self::write_with_provenance`]; `sources` bestimmt die Belege aus der
+    /// [`Self::write_with_provenance_and_terms`]; `sources` bestimmt die Belege aus der
     /// vorhandenen Datei und dem geschwärzten neuen Fakt. Ohne `terms` gelten
     /// die der vorhandenen Datei weiter.
     fn write_with_sources(
@@ -3145,7 +3173,7 @@ mod tests {
         fact.sources.push("promoted_from:p/mixed".to_owned());
         let labelled = open_global(&root, Some(project.clone()))?;
         labelled
-            .write_with_provenance(&fact, &Origin::from(&project))
+            .write_with_provenance_and_terms(&fact, &Origin::from(&project), None)
             .map_err(ctx("promote"))?;
         fact.body = "gleiche Herkunft".to_owned();
         labelled.write(&fact).map_err(ctx("same origin"))?;
@@ -3260,7 +3288,7 @@ mod tests {
         store.write(&fact).map_err(ctx("write"))?;
         assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
         store
-            .write_with_provenance(&fact, &Origin::Unknown)
+            .write_with_provenance_and_terms(&fact, &Origin::Unknown, None)
             .map_err(ctx("provenance"))?;
         assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
         store
@@ -3268,6 +3296,10 @@ mod tests {
             .map_err(ctx("decay"))?;
         assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
         assert!(read_fact(&store, "kept")?.confidence < 0.8);
+        store
+            .write_with_provenance_and_terms(&sample_fact("copied"), &Origin::Unknown, Some(terms))
+            .map_err(ctx("copy"))?;
+        assert_eq!(store.terms("copied").map_err(ctx("terms"))?, Some(terms));
         // Nur der ausdrückliche Weg setzt sie zurück.
         store
             .write_with_terms(&fact, FactTerms::default())
@@ -3340,6 +3372,31 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn merged_terms_keep_the_stricter_side() {
+        use Sensitivity::{Normal, Sensitive, Unspecified};
+        let now = OffsetDateTime::now_utc();
+        let terms = |sensitivity, valid_until| FactTerms {
+            sensitivity,
+            valid_until,
+        };
+        for (left, right, merged) in [
+            (Normal, Normal, Normal),
+            (Normal, Unspecified, Unspecified),
+            (Normal, Sensitive, Sensitive),
+            (Unspecified, Sensitive, Sensitive),
+        ] {
+            let (left, right) = (terms(left, Some(now)), terms(right, None));
+            assert_eq!(left.strictest(right), terms(merged, Some(now)));
+            assert_eq!(right.strictest(left), terms(merged, Some(now)));
+        }
+        let later = terms(Normal, Some(now + Duration::days(1)));
+        assert_eq!(
+            later.strictest(terms(Normal, Some(now))),
+            terms(Normal, Some(now))
+        );
     }
 
     #[test]

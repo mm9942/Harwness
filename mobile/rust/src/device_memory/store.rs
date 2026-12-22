@@ -318,7 +318,10 @@ impl<'a> Store<'a> {
     pub(super) fn approve(&self, resolved: &turn::Resolved) -> MemoryResult<()> {
         let seed = self.seed_for_write()?;
         let (revision, mut saved) = self.load_approvals(&seed)?;
-        if saved.iter().any(|saved| saved.destination == resolved.digest) {
+        if saved
+            .iter()
+            .any(|saved| saved.destination == resolved.digest)
+        {
             return Ok(());
         }
         if saved.len() >= MAX_APPROVALS {
@@ -480,7 +483,11 @@ impl<'a> Store<'a> {
         let Some(file) = self.read(&self.record_path(space, id), MAX_RECORD_FILE_BYTES)? else {
             return Ok(None);
         };
-        let payload: Payload = open(seed, &Binding::record(space, id, file.revision), &file.sealed)?;
+        let payload: Payload = open(
+            seed,
+            &Binding::record(space, id, file.revision),
+            &file.sealed,
+        )?;
         Ok(Some(Record {
             revision: file.revision,
             payload,
@@ -618,7 +625,7 @@ impl<'a> Store<'a> {
     ) -> MemoryResult<()> {
         let storage = MobileDeviceMemoryError::Storage;
         let wrapper = binding.wrapper(seed)?;
-        let sealed: SecretRecord = envelope::seal_v3(&wrapper, &wrapper.policy(), SecretId::new(), plain)
+        let sealed = envelope::seal_v3(&wrapper, &wrapper.policy(), SecretId::new(), plain)
             .map_err(|_| storage)?;
         let bytes = serde_json::to_vec(&SealedFile {
             v: FORMAT,
@@ -760,13 +767,19 @@ mod tests {
         assert_eq!((first.revision, first.name.as_str()), (1, "Oat milk only"));
         assert!(first.updated_at_ms > 0);
         assert!(memory.get(Personal, first.id.clone())?.text == text);
-        assert_eq!(memory.get(Offline, first.id.clone()).err(), Some(MobileDeviceMemoryError::NotFound));
+        assert_eq!(
+            memory.get(Offline, first.id.clone()).err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
         assert_eq!(memory.list(Personal)?.len(), 1);
         assert_eq!(memory.search("OAT".into())?.len(), 2);
         let found = memory.search(" milk\tSWEET ".into())?;
         assert!(found.len() == 1 && found[0].id == first.id);
         assert!(memory.search("oat tea".into())?.is_empty());
-        assert_eq!(memory.search("x".repeat(257)).err(), Some(MobileDeviceMemoryError::Invalid));
+        assert_eq!(
+            memory.search("x".repeat(257)).err(),
+            Some(MobileDeviceMemoryError::Invalid)
+        );
 
         // Neither as text nor as the byte array a sealed record is stored as.
         for text in ["Oat milk only", "Oat allergy"] {
@@ -790,27 +803,51 @@ mod tests {
         let row = create("one")?;
         let again = create("one")?;
         assert_eq!((&again.id, again.revision), (&row.id, 1));
-        assert_eq!(create("other").err(), Some(MobileDeviceMemoryError::Conflict));
+        assert_eq!(
+            create("other").err(),
+            Some(MobileDeviceMemoryError::Conflict)
+        );
         assert_eq!(memory.list(Personal)?.len(), 1);
 
         let update = |expected: u64, text: &str, mutation: &str| {
-            memory.save(Personal, Some(row.id.clone()), expected, text.into(), mutation.into())
+            memory.save(
+                Personal,
+                Some(row.id.clone()),
+                expected,
+                text.into(),
+                mutation.into(),
+            )
         };
         assert_eq!(update(1, "two", "edit-1")?.revision, 2);
         assert_eq!(update(1, "two", "edit-1")?.revision, 2);
-        assert_eq!(update(1, "three", "edit-2").err(), Some(MobileDeviceMemoryError::Conflict));
+        assert_eq!(
+            update(1, "three", "edit-2").err(),
+            Some(MobileDeviceMemoryError::Conflict)
+        );
         assert!(memory.get(Personal, row.id.clone())?.text == "two");
         assert_eq!(create("one").err(), Some(MobileDeviceMemoryError::Conflict));
 
         let forget = |expected: u64, mutation: &str| {
             memory.forget(Personal, row.id.clone(), expected, mutation.into())
         };
-        assert_eq!(forget(1, "gone-1").err(), Some(MobileDeviceMemoryError::Conflict));
+        assert_eq!(
+            forget(1, "gone-1").err(),
+            Some(MobileDeviceMemoryError::Conflict)
+        );
         forget(2, "gone-1")?;
         forget(2, "gone-1")?;
-        assert_eq!(forget(3, "gone-2").err(), Some(MobileDeviceMemoryError::NotFound));
-        assert_eq!(update(3, "back", "edit-3").err(), Some(MobileDeviceMemoryError::NotFound));
-        assert_eq!(memory.get(Personal, row.id.clone()).err(), Some(MobileDeviceMemoryError::NotFound));
+        assert_eq!(
+            forget(3, "gone-2").err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
+        assert_eq!(
+            update(3, "back", "edit-3").err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
+        assert_eq!(
+            memory.get(Personal, row.id.clone()).err(),
+            Some(MobileDeviceMemoryError::NotFound)
+        );
         assert!(memory.list(Personal)?.is_empty());
         assert!(path(&fixture, Personal, &row.id).is_file());
         Ok(())
@@ -838,7 +875,10 @@ mod tests {
         more()?;
         let live = MAX_RECORDS - (MAX_TOMBSTONES + 1) + 1;
         assert_eq!(fixture.memory.list(Personal)?.len(), live);
-        assert_eq!(files(&fixture.data().join("personal"))?.len(), live + MAX_TOMBSTONES);
+        assert_eq!(
+            files(&fixture.data().join("personal"))?.len(),
+            live + MAX_TOMBSTONES
+        );
         Ok(())
     }
 
@@ -850,7 +890,10 @@ mod tests {
         let upper = "A".repeat(32);
         for id in ["", "../../key", "key", upper.as_str()] {
             assert_eq!(memory.get(Personal, id.into()).err(), invalid);
-            assert_eq!(memory.forget(Personal, id.into(), 1, "m".into()).err(), invalid);
+            assert_eq!(
+                memory.forget(Personal, id.into(), 1, "m".into()).err(),
+                invalid
+            );
             let saved = memory.save(Personal, Some(id.into()), 1, "x".into(), "m".into());
             assert_eq!(saved.err(), invalid);
         }
@@ -864,7 +907,10 @@ mod tests {
             let saved = memory.save(Personal, None, 0, "x".into(), mutation.into());
             assert_eq!(saved.err(), invalid);
         }
-        assert_eq!(memory.save(Personal, None, 1, "x".into(), "m".into()).err(), invalid);
+        assert_eq!(
+            memory.save(Personal, None, 1, "x".into(), "m".into()).err(),
+            invalid
+        );
         assert!(fixture.keystore.stored(SEED_SLOT).is_none() && !fixture.data().exists());
         // The largest text still fits its file, also when JSON escapes it.
         fixture.add(Personal, &"\"".repeat(MAX_TEXT_BYTES))?;

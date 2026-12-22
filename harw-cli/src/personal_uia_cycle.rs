@@ -21,9 +21,9 @@ use harw_plan_bridge::{
     },
 };
 use harw_protocol::uia::{
-    AssistantDecisionRecord, AssistantInstanceRef, AssistantJobStatusRequest,
-    AssistantOwnerWorkReference, AssistantResultDecision, AssistantResultDecisionChange,
-    AssistantResultReference, AssistantResultTarget, CoordinatorRef,
+    AssistantBackgroundMode, AssistantDecisionRecord, AssistantInstanceRef,
+    AssistantJobStatusRequest, AssistantOwnerWorkReference, AssistantResultDecision,
+    AssistantResultDecisionChange, AssistantResultReference, AssistantResultTarget, CoordinatorRef,
     MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
 };
 use harw_session_host::{
@@ -31,7 +31,7 @@ use harw_session_host::{
     membership::VerifiedUserMembership,
     read_persistent_uia_completed_receipt,
     record::RecordStore,
-    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord, PolicyScope},
 };
 use harw_session_store::{
     ApprovalRecord, ApprovalStore, JobStore, SessionStoreError, TranscriptStore,
@@ -49,6 +49,7 @@ use crate::{
     cli::GlobalArgs,
     output::Printer,
     personal_uia_grant::Target,
+    personal_uia_policy::project_id,
     personal_uia_provision::{INVALID_CONFIRMATION, open_private},
     personal_uia_result::{Decidable, Decided, Decisions, decidable, decide},
     runtime_jobs::{JobEntry, job_sandbox},
@@ -262,6 +263,7 @@ fn run_json_with_launcher(
                             )?;
                             let key = trigger_key(record, spec.trigger_id.clone())?;
                             let workspace = resolve_workspace(&home, &key.tenant, &spec.workspace)?;
+                            let project_root = workspace.canonical_root();
                             let trust_digest =
                                 harw_home::trust::project_digest(workspace.canonical_root())
                                     .map_err(|error| HostError::Denied(error.to_string()))?;
@@ -355,6 +357,10 @@ fn run_json_with_launcher(
                                 if paused != Some(false) {
                                     preview["new_work_paused"] = json!(paused);
                                 }
+                                if require_policy(catalog, record, Some(project_root)).is_err() {
+                                    let readable = catalog.policy(record).is_ok();
+                                    preview["policy_blocks"] = json!(readable.then_some(true));
+                                }
                                 return Ok((preview, None));
                             };
                             revalidate_workspace(
@@ -380,7 +386,7 @@ fn run_json_with_launcher(
                                 // Repeating the confirmation of an admitted job still
                                 // returns its status while new work is paused.
                                 if is_new {
-                                    require_new_work(catalog, record)?;
+                                    require_new_work(catalog, record, project_root)?;
                                 }
                                 if prepare_for_device {
                                     if !is_new || triggers.get(&review.schedule().key)
@@ -439,7 +445,11 @@ fn run_json_with_launcher(
             // An explicit start is new work. A running worker is not affected.
             target
                 .with_current_catalog(|catalog, record| {
-                    catalog.with_exact_records(&[record], || require_new_work(catalog, record))
+                    catalog.with_exact_records(&[record], || {
+                        // `launch_job` checks the exact project of the job.
+                        require_intake(catalog, record)?;
+                        require_policy(catalog, record, None)
+                    })
                 })
                 .map_err(|error| error.to_string())?;
             let state = launch_job(&home, &target, &jobs, &trigger, &work, true)
@@ -760,11 +770,40 @@ pub(crate) fn require_local_writer(target: &Target) -> Result<(), HostError> {
 fn require_new_work(
     catalog: &PersonalUiaCatalog,
     record: &PersonalUiaRecord,
+    project_root: &Path,
+) -> Result<(), HostError> {
+    require_intake(catalog, record)?;
+    require_policy(catalog, record, Some(project_root))
+}
+
+fn require_intake(
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
 ) -> Result<(), HostError> {
     if catalog.work_intake(record)?.paused {
         return Err(HostError::Denied(WORK_PAUSED.into()));
     }
     Ok(())
+}
+
+/// The assistant policy, also with its project and session lists if the
+/// project is known. A cycle carries no topic, so the topic list has no say.
+fn require_policy(
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
+    project_root: Option<&Path>,
+) -> Result<(), HostError> {
+    let Some(root) = project_root else {
+        return catalog.require_background(record, AssistantBackgroundMode::ApprovedWork);
+    };
+    let project = project_id(root);
+    catalog.require_work_in(
+        record,
+        PolicyScope {
+            project: Some(&project),
+            session: Some(&record.canonical_session),
+        },
+    )
 }
 
 pub(crate) fn resolve_workspace(

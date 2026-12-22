@@ -23,7 +23,8 @@ use harw_protocol::{
         context::{ControlFence, SealedControlContext},
         credential::{EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
     },
-    internal_probe::runtime::Policy,
+    internal_probe::runtime::{Permit, Policy},
+    onion_rollover::{RolloverPlane, RouteScope, RouteVersion},
 };
 use harw_session_remote::{
     endpoint_credentials::{
@@ -36,7 +37,13 @@ use harw_types::{ContentDigest, NodeId, SessionId};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::super::{Deployment, Entry, Pin, directory, now_ms};
+use super::{
+    super::{Deployment, Entry, Pin, directory, now_ms},
+    pins,
+};
+
+/// Raw ML-DSA-87 public key of the locator authority.
+const LOCATOR_AUTHORITY_BYTES: usize = 2592;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +67,48 @@ pub(super) struct Settings {
     pub context_id: ContentDigest,
     pub sender: Endpoint,
     pub recipient: Endpoint,
+    /// Own journal of the owner's signed address changes. Without it the
+    /// worker knows only the deployed address.
+    #[serde(default)]
+    pub rollover: Option<Rollover>,
+}
+
+/// Independently enrolled recipient role of this worker. Nothing here is
+/// ever taken from an offer, a parent message or the environment.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rollover {
+    pub scope: RouteScope,
+    /// Enrolled root of the signed chain. Absent means the deployed address.
+    #[serde(default)]
+    pub genesis: Option<RouteVersion>,
+    /// Reservation floor at enrollment. Absent means the root generation.
+    #[serde(default)]
+    pub genesis_high_water: Option<NonZeroU64>,
+    pub authority_key: ContentDigest,
+    pub journal_directory: PathBuf,
+    pub checkpoint_directory: PathBuf,
+    /// Only a fresh worker may create its journal and checkpoint.
+    #[serde(default)]
+    pub provision: bool,
+}
+
+impl Rollover {
+    pub fn genesis(&self, outbound: &Destination) -> Option<LocatorVersion> {
+        match &self.genesis {
+            Some(genesis) => pins::version(genesis),
+            None => outbound.version().map(|(_, version)| version),
+        }
+    }
+
+    /// The enrolled reservation floor, never below the root generation.
+    pub fn high_water(&self, genesis: LocatorGeneration) -> Option<LocatorGeneration> {
+        let floor = match self.genesis_high_water {
+            Some(floor) => LocatorGeneration::new(floor.get()).ok()?,
+            None => genesis,
+        };
+        (floor >= genesis).then_some(floor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +182,31 @@ impl Settings {
         }
     }
 
+    /// The rollover role names exactly the two enrolled endpoints and the
+    /// deployed service. The lookup grant alone is useless and refused.
+    fn rollover_matches(&self) -> bool {
+        let Some(rollover) = &self.rollover else {
+            return !self.policy.grants.contains(&Permit::WorkerAddress);
+        };
+        let scope = &rollover.scope;
+        let (Some((_, outbound)), Some(genesis)) =
+            (self.outbound.version(), rollover.genesis(&self.outbound))
+        else {
+            return false;
+        };
+        scope.plane == RolloverPlane::Internal
+            && scope.service == self.outbound.service
+            && scope.node == self.recipient.node.as_str()
+            && scope.transport_fingerprint == *self.recipient.transport_key.as_bytes()
+            && scope.recipient_node == self.sender.node.as_str()
+            && scope.recipient_fingerprint == *self.sender.transport_key.as_bytes()
+            && scope.commitment().is_ok()
+            && rollover.high_water(genesis.generation()).is_some()
+            && outbound.generation() >= genesis.generation()
+            && (outbound.generation() != genesis.generation()
+                || outbound.locator() == genesis.locator())
+    }
+
     pub(super) fn load(deployment: &mut Deployment) -> Option<(Self, ContentDigest)> {
         let Entry::Worker { settings } = deployment.entry() else {
             return None;
@@ -158,6 +232,7 @@ impl Settings {
             })
             || config.runtime_instance.is_empty()
             || config.runtime_instance.len() > 256
+            || !config.rollover_matches()
         {
             return None;
         }
@@ -212,7 +287,17 @@ pub(super) struct Credentials {
     recipient: Vec<u8>,
     pub signer: SealedMessageSigner,
     pub owner_transport: Vec<u8>,
+    /// Pinned key for signed address records, only with a rollover role.
+    pub locator_authority: Option<Vec<u8>>,
     pub hub: Arc<Hub>,
+}
+
+/// The locator authority is its own key. It is never the owner's transport key.
+fn locator_key(rollover: &Rollover, key: Vec<u8>, transport: &[u8]) -> Option<Vec<u8>> {
+    (key.len() == LOCATOR_AUTHORITY_BYTES
+        && ContentDigest::of(&key) == rollover.authority_key
+        && key != transport)
+        .then_some(key)
 }
 
 impl Credentials {
@@ -232,6 +317,13 @@ impl Credentials {
         if node_key_fingerprint(&owner_transport)? != *config.recipient.transport_key.as_bytes() {
             return None;
         }
+        let locator_authority = match &config.rollover {
+            Some(rollover) => {
+                let key = read("locator-authority.pub", LOCATOR_AUTHORITY_BYTES as u64)?;
+                Some(locator_key(rollover, key, &owner_transport)?)
+            }
+            None => None,
+        };
         let (pin, mut seed_file) = Pin::open(&root.join("sender-signing.seed"))?;
         if pin.revision.2 != 32 {
             return None;
@@ -255,6 +347,7 @@ impl Credentials {
             recipient,
             signer,
             owner_transport,
+            locator_authority,
             hub: Arc::new(Hub(hub)),
         };
         let (local, remote) = keys.resolve(config, now_ms()?)?;
@@ -327,10 +420,7 @@ impl Credentials {
         ))
     }
 
-    pub(super) async fn transport(
-        &self,
-        config: &Settings,
-    ) -> Option<(LocalNode, InternalProbeTarget)> {
+    pub(super) async fn local(&self, config: &Settings) -> Option<LocalNode> {
         let id = self
             .hub
             .identity(&config.sender.node, config.sender.transport_key)
@@ -338,16 +428,24 @@ impl Credentials {
         let signer = AuthHubNodeSigner::for_service(self.hub.clone(), &id.node_id)
             .and_then(|signer| signer.with_self_check(id.public_key.clone()))
             .ok()?;
-        let local = LocalNode::new(id, Arc::new(signer));
-        let (service, locator) = config.outbound.version()?;
-        let target = InternalProbeTarget::new(
+        Some(LocalNode::new(id, Arc::new(signer)))
+    }
+
+    /// The enrolled owner at the one address chosen for this launch. Service,
+    /// node and key always stay the deployed ones.
+    pub(super) fn target(
+        &self,
+        config: &Settings,
+        version: LocatorVersion,
+    ) -> Option<InternalProbeTarget> {
+        let (service, _) = config.outbound.version()?;
+        InternalProbeTarget::new(
             service,
-            locator,
+            version,
             config.recipient.node.clone(),
             self.owner_transport.clone(),
         )
-        .ok()?;
-        Some((local, target))
+        .ok()
     }
 }
 
@@ -358,4 +456,185 @@ pub(super) fn stores(root: &Path) -> Option<[(u64, u64); 3]> {
         directory(&root.join("cache"))?,
     ];
     (ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]).then_some(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const A: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+    const B: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
+
+    /// A complete worker manifest without a rollover role.
+    fn manifest() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let digest = |text: &str| ContentDigest::of(text.as_bytes()).to_string();
+        let endpoint = |name: &str| {
+            serde_json::json!({
+                "node": name,
+                "transport_key": digest(&format!("{name} transport")),
+                "credential": digest(&format!("{name} credential")),
+                "signing_version": 1, "recipient_version": 1, "revision": 1,
+            })
+        };
+        Ok(serde_json::json!({
+            "policy": {
+                "revision": 1,
+                "context": digest("context"),
+                "lease_commitment": digest("lease"),
+                "root": "root", "child": "child", "parent": "parent",
+                "work_id": "work", "attempt": 1, "owner_epoch": 1,
+                "valid_until_ms": 9_000,
+                "grants": [
+                    {
+                        "permit": "start_worker", "profile": "agent-outbound",
+                        "agent": "worker@1", "artifact": digest("worker"),
+                        "task": digest("task"), "max_tokens": 1, "max_seconds": 1,
+                    },
+                    {"permit": "reconcile", "subject": 1},
+                    {"permit": "worker_result"},
+                ],
+            },
+            "provider": {
+                "name": "local", "api": "chat_completions",
+                "base_url": "https://localhost.invalid/v1",
+            },
+            "model": {"id": "model", "provider": "local"},
+            "directory": "/private/worker",
+            "outbound": {"service": "agents", "locator": B, "generation": 3},
+            "issuer": "issuer", "issuer_version": 1,
+            "deployment": "deployment", "tenant": "tenant", "workspace": "workspace",
+            "runtime_instance": "runtime",
+            "infrastructure": {},
+            "grant_revision": 1, "policy_revision": 1, "valid_until_ms": 9_000,
+            "context_id": digest("id"),
+            "sender": endpoint("worker"),
+            "recipient": endpoint("owner"),
+        }))
+    }
+
+    fn with_rollover(
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let bytes = |text: &str| ContentDigest::of(text.as_bytes()).as_bytes().to_vec();
+        let mut value = manifest()?;
+        value["rollover"] = serde_json::json!({
+            "scope": {
+                "deployment": "deployment", "service": "agents", "plane": "internal",
+                "node": "owner", "transport_fingerprint": bytes("owner transport"),
+                "tenant": "tenant", "recipient_node": "worker",
+                "recipient_fingerprint": bytes("worker transport"),
+                "enrollment_revision": 1, "policy_revision": 1,
+                "authority_id": "locator-authority", "authority_version": 1,
+            },
+            "genesis": {"generation": 1, "locator": A},
+            "authority_key": ContentDigest::of(b"authority").to_string(),
+            "journal_directory": "/private/pins/journal",
+            "checkpoint_directory": "/private/floor",
+        });
+        let grants = value["policy"]["grants"]
+            .as_array_mut()
+            .ok_or("grants are no list")?;
+        grants.push(serde_json::json!({"permit": "worker_address"}));
+        change(&mut value);
+        // The real manifest is TOML, so the role must survive that format.
+        let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
+        Ok(settings.rollover_matches())
+    }
+
+    #[test]
+    fn settings_without_a_rollover_role_still_parse_and_refuse_the_lone_grant() -> TestResult {
+        let mut value = manifest()?;
+        let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
+        assert!(settings.rollover.is_none() && settings.policy.worker());
+        assert!(settings.rollover_matches());
+        value["policy"]["grants"]
+            .as_array_mut()
+            .ok_or("grants are no list")?
+            .push(serde_json::json!({"permit": "worker_address"}));
+        let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
+        assert!(settings.policy.worker() && !settings.rollover_matches());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollover_role_names_exactly_the_enrolled_endpoints() -> TestResult {
+        assert!(with_rollover(|_| {})?);
+        // Without the grant the worker still settles before and after a job.
+        assert!(with_rollover(|value| {
+            if let Some(grants) = value["policy"]["grants"].as_array_mut() {
+                grants.pop();
+            }
+        })?);
+        for (field, foreign) in [
+            ("plane", serde_json::json!("client")),
+            ("service", serde_json::json!("other")),
+            ("node", serde_json::json!("other")),
+            ("transport_fingerprint", serde_json::json!(vec![7_u8; 32])),
+            ("recipient_node", serde_json::json!("other")),
+            ("recipient_fingerprint", serde_json::json!(vec![7_u8; 32])),
+            ("enrollment_revision", serde_json::json!(0)),
+        ] {
+            assert!(
+                !with_rollover(|value| value["rollover"]["scope"][field] = foreign)?,
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_enrolled_root_is_never_newer_than_the_deployed_address() -> TestResult {
+        let genesis = |generation: u64, locator: &str| {
+            let root = serde_json::json!({"generation": generation, "locator": locator});
+            with_rollover(|value| value["rollover"]["genesis"] = root)
+        };
+        assert!(genesis(3, B)?);
+        assert!(!genesis(3, A)?);
+        assert!(!genesis(4, B)?);
+        assert!(!genesis(0, A)?);
+        assert!(!genesis(1, "not-an-onion.invalid:443")?);
+        let floor = |value: u64| {
+            with_rollover(|all| all["rollover"]["genesis_high_water"] = serde_json::json!(value))
+        };
+        assert!(floor(1)? && floor(2)?);
+        assert!(!with_rollover(|value| {
+            value["rollover"]["genesis"] = serde_json::json!({"generation": 3, "locator": B});
+            value["rollover"]["genesis_high_water"] = serde_json::json!(2);
+        })?);
+        // An absent root is the deployed address itself.
+        assert!(with_rollover(|value| {
+            if let Some(rollover) = value["rollover"].as_object_mut() {
+                rollover.remove("genesis");
+            }
+        })?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_locator_key_is_the_pinned_one_and_no_transport_key() -> TestResult {
+        let key = vec![5; LOCATOR_AUTHORITY_BYTES];
+        let mut value = manifest()?;
+        value["rollover"] = serde_json::json!({
+            "scope": {
+                "deployment": "d", "service": "agents", "plane": "internal", "node": "owner",
+                "transport_fingerprint": vec![1_u8; 32], "tenant": "t", "recipient_node": "worker",
+                "recipient_fingerprint": vec![2_u8; 32], "enrollment_revision": 1,
+                "policy_revision": 1, "authority_id": "a", "authority_version": 1,
+            },
+            "authority_key": ContentDigest::of(&key).to_string(),
+            "journal_directory": "/a", "checkpoint_directory": "/b",
+        });
+        let settings: Settings = toml::from_str(&toml::to_string(&value)?)?;
+        let rollover = settings.rollover.ok_or("rollover")?;
+        assert!(!rollover.provision);
+        assert!(locator_key(&rollover, key.clone(), &[1; 1952]).is_some());
+        assert!(locator_key(&rollover, key.clone(), &key).is_none());
+        let mut other = key.clone();
+        other[0] ^= 1;
+        assert!(locator_key(&rollover, other, &[1; 1952]).is_none());
+        assert!(locator_key(&rollover, key[1..].to_vec(), &[1; 1952]).is_none());
+        Ok(())
+    }
 }

@@ -26,7 +26,7 @@ const HANDOFF_RESERVE: Duration = Duration::from_secs(30);
 /// Pause between two lookups while no parent message waits.
 const POLL: Duration = Duration::from_secs(5);
 /// Pause after a lost exchange or a failed dial.
-const RETRY: Duration = Duration::from_secs(15);
+pub(super) const RETRY: Duration = Duration::from_secs(15);
 const HELD: &str = "native_messages";
 const HELD_LIMIT: usize = 4096;
 
@@ -54,7 +54,7 @@ impl Pace {
     }
 }
 
-fn usable(stream: &AttemptChannel) -> bool {
+pub(super) fn usable(stream: &AttemptChannel) -> bool {
     stream.remaining_requests() > 0
         && stream.remaining_lifetime() > AttemptChannel::EXCHANGE_TIMEOUT
 }
@@ -215,10 +215,10 @@ pub(super) async fn attend(
 }
 
 impl Owner {
-    /// One message exchange that never delays a renewal. It does not queue
+    /// One optional exchange that never delays a renewal. It does not queue
     /// for the lock and starts only with a fresh proof. Once started, it
     /// ends by itself and is not dropped by `stop`.
-    async fn quiet(
+    pub(super) async fn quiet(
         &self,
         stream: &mut AttemptChannel,
         lease: &Lease,

@@ -26,6 +26,13 @@
 //! blocking worker. [`LocalHost::open`] is synchronous too, needs no tokio
 //! context and spawns no task; async callers wrap it in `spawn_blocking`.
 //!
+//! # Child agents
+//! With a job ledger ([`LocalCoreFactory::with_agent_job_store`], always set by
+//! [`LocalHost`]) the child agents of a session run as durable jobs. The ledger
+//! feeds nothing else and is not published to the session. A root agent the
+//! user chose brings its own tools: the narrowed tool surface belongs to the
+//! default root. The rights stay the same.
+//!
 //! # Registry profile
 //! The registry profile is fixed to `RegistryProfile::Full`:
 //! `EntryKind::SessionHost` exposes the operation model tools and the
@@ -42,7 +49,7 @@
 //! (`harw-runtime/src/assembly.rs:2151` and `:4734`).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 mod operator_ops;
 #[cfg(unix)]
@@ -66,13 +73,13 @@ use harw_runtime::{
     AssemblyContributor, EntryKind, ModelSource, RuntimeAssembly, RuntimeNarrowing, RuntimeSpec,
     RuntimeStores, permissions_for_tier,
 };
-use harw_session_driver::{CoreDriverConfig, CoreTurnDriver, DriverBridgeError};
+use harw_session_driver::{CoreDriverConfig, CoreTurnDriver, DriverBridgeError, HarwCoreRuntime};
 use harw_session_host::driver::ExecutionAdmission;
 use harw_session_host::record::RecordStore;
 use harw_session_host::{
     ClientIdentity, ConnectionId, DurableApprovals, DurableTranscripts, HostConfig, caps_for_tier,
 };
-use harw_session_store::{TranscriptStore, meta};
+use harw_session_store::{JobStore, TranscriptStore, meta};
 use harw_types::{
     ApprovalActor, AuthStrength, IngressSurface, PermissionTier, Principal, PrincipalKind,
     SessionId, ThreadRef, TrustZone,
@@ -306,6 +313,8 @@ pub struct LocalCoreFactory {
     /// [`session_workdir`] decides between `base_spec.cwd` and a refusal.
     session_cwd: Option<SessionCwdResolver>,
     durable_model_notices: bool,
+    /// Ledger of the sessions' child agents; `None` = no background agents.
+    agent_jobs: Option<Arc<JobStore>>,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
@@ -334,6 +343,33 @@ fn with_operator_actor(
     })?;
     context.approval_actor = Some(actor);
     Ok(session.with_spawn_context(context))
+}
+
+/// Makes `agent` the root definition of `spec`; `None` leaves the spec alone.
+///
+/// # Errors
+/// An embedded agent is the root already and keeps its own manifest.
+pub fn choose_agent(spec: &mut RuntimeSpec, agent: Option<&str>) -> Result<(), DriverBridgeError> {
+    let Some(agent) = agent else {
+        return Ok(());
+    };
+    if spec.embedded.is_some() {
+        return Err(DriverBridgeError::Runtime(
+            "an embedded agent cannot be combined with a chosen agent".to_owned(),
+        ));
+    }
+    spec.active_agent = Some(agent.to_owned());
+    Ok(())
+}
+
+/// Lets the auto mode ask the user for a child's approval: the session driver
+/// relays it to the clients of the hosted session.
+pub fn enable_child_relay(assembly: &RuntimeAssembly) {
+    if assembly.spawner().is_some()
+        && let Some(auto) = assembly.auto_mode()
+    {
+        auto.set_child_relay_available(true);
+    }
 }
 
 fn hosted_thread(session_id: &SessionId) -> ThreadRef {
@@ -367,7 +403,15 @@ impl LocalCoreFactory {
             surface: None,
             session_cwd: None,
             durable_model_notices: false,
+            agent_jobs: None,
         }
+    }
+
+    /// Runs the sessions' child agents as durable jobs in `jobs`.
+    #[must_use]
+    pub fn with_agent_job_store(mut self, jobs: Arc<JobStore>) -> Self {
+        self.agent_jobs = Some(jobs);
+        self
     }
 
     /// Runs each session in the directory `resolver` names for it (its
@@ -439,6 +483,8 @@ impl LocalCoreFactory {
                 .and_then(|resolve| resolve(session_id)),
             &self.base_spec.cwd,
         )?;
+        choose_agent(&mut spec, wiring.agent.as_deref())?;
+        let chosen = wiring.agent.is_some();
         let mut builder = RuntimeAssembly::builder(spec)
             .model(ModelSource::Override(Arc::clone(&self.model)))
             .stores(RuntimeStores {
@@ -464,9 +510,13 @@ impl LocalCoreFactory {
         for contributor in &self.contributors {
             builder = builder.contributor(Arc::clone(contributor));
         }
+        if let Some(jobs) = &self.agent_jobs {
+            builder = builder.agent_job_store(Arc::clone(jobs));
+        }
         let assembly = builder
             .build()
             .map_err(|error| runtime(error.to_string()))?;
+        enable_child_relay(&assembly);
         let root = assembly
             .new_root_session(session_id.clone(), wiring.event_tx, wiring.turn_tx, None)
             .map_err(|error| runtime(error.to_string()))?;
@@ -483,10 +533,13 @@ impl LocalCoreFactory {
             session.enable_durable_model_notices();
         }
         if let Some(surface) = &self.surface {
-            let activation = session.activation_mut();
-            activation.set_profile(harw_core::ToolProfile::Minimal);
-            for name in &surface.allow {
-                activation.enable_tool(harw_tools::ToolName::new(name.as_str()));
+            // It narrows the default root; a chosen agent brings its own tools.
+            if !chosen {
+                let activation = session.activation_mut();
+                activation.set_profile(harw_core::ToolProfile::Minimal);
+                for name in &surface.allow {
+                    activation.enable_tool(harw_tools::ToolName::new(name.as_str()));
+                }
             }
             session.set_compact_tool_schemas(true);
         }
@@ -718,11 +771,17 @@ impl ProfileFolders {
     }
 }
 
+/// Resolves a child agent to the hosted session whose subtree it belongs to.
+/// `None`: no child agent of a session that runs here.
+pub type AgentRootLookup = Arc<dyn Fn(&SessionId) -> Option<SessionId> + Send + Sync>;
+
 /// A running in-process session host.
 pub struct LocalHost {
     host: SessionHost,
     owner: LocalOwner,
     state_dir: PathBuf,
+    /// Weak: the model may hold a lookup, and the runtime holds the model.
+    core: Weak<HarwCoreRuntime>,
 }
 
 impl std::fmt::Debug for LocalHost {
@@ -849,7 +908,11 @@ impl LocalHost {
         private_dir(&host_state_dir).map_err(LocalHostError::Setup)?;
         let stores =
             open_durable_stores(&sessions_root, &host_state_dir).map_err(LocalHostError::Setup)?;
-        let mut factory = config.core_factory(model);
+        // One ledger: the overview shows the jobs the sessions start.
+        let agent_jobs = Arc::new(JobStore::new(&config.state_dir));
+        let mut factory = config
+            .core_factory(model)
+            .with_agent_job_store(Arc::clone(&agent_jobs));
         factory.durable_model_notices = embedded_phone;
         for contributor in contributors {
             factory = factory.with_contributor(contributor);
@@ -888,10 +951,15 @@ impl LocalHost {
                 sessions_root.clone(),
             )
         });
-        let driver =
-            CoreTurnDriver::with_factory(CoreDriverConfig::new(sessions_root), Arc::new(factory))
-                .and_then(|driver| driver.with_media_root(&config.home.join("media")))
-                .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
+        let driver_config = CoreDriverConfig::new(sessions_root);
+        let core = Arc::new(HarwCoreRuntime::new(
+            Arc::new(factory),
+            &driver_config.sessions_root,
+        ));
+        let runtime = Arc::downgrade(&core);
+        let driver = CoreTurnDriver::with_runtime(driver_config, core)
+            .and_then(|driver| driver.with_media_root(&config.home.join("media")))
+            .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
         let mut host_config = HostConfig::new(host_state_dir);
         host_config.defer_empty_local_chat_runtime = embedded_phone;
         let host = match index {
@@ -928,13 +996,14 @@ impl LocalHost {
             host.install_ops(ops)
                 .map_err(|error| LocalHostError::Host(error.to_string()))?;
         }
-        let library_layers = vec![config.home.clone()];
+        let profile_dir =
+            harw_home::profile_dir(&config.home, &harw_home::active_profile_name(&config.home))
+                .map_err(|error| LocalHostError::Setup(error.to_string()))?;
+        let library_layers = vec![config.home.clone(), profile_dir];
         let library: harw_session_host::overview::AgentLibrary =
             Arc::new(move || agent_library(&library_layers));
         host.install_overview(Arc::new(harw_session_host::overview::Overview::new(
-            Some(Arc::new(harw_session_store::JobStore::new(
-                &config.state_dir,
-            ))),
+            Some(agent_jobs),
             Some(library),
         )))
         .map_err(|error| LocalHostError::Host(error.to_string()))?;
@@ -942,7 +1011,16 @@ impl LocalHost {
             host,
             owner: config.owner,
             state_dir: config.state_dir,
+            core: runtime,
         })
+    }
+
+    /// Finds the hosted session a child agent works for, for example to run
+    /// it on the model route of that chat. It keeps nothing of the host alive.
+    #[must_use]
+    pub fn agent_root_lookup(&self) -> AgentRootLookup {
+        let core = Weak::clone(&self.core);
+        Arc::new(move |agent: &SessionId| core.upgrade()?.root_of_agent(agent))
     }
 
     /// A connection with the owner's identity.
@@ -1026,7 +1104,11 @@ mod tests {
     fn wiring() -> SessionWiring {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
-        SessionWiring { event_tx, turn_tx }
+        SessionWiring {
+            event_tx,
+            turn_tx,
+            agent: None,
+        }
     }
 
     fn permissions_of(built: &CoreSession) -> TestResult<Vec<Permission>> {
@@ -1080,6 +1162,172 @@ mod tests {
         assert!(rights.contains(&Permission::WriteWorkspace));
         assert!(!rights.contains(&Permission::ExecuteProcess));
         assert!(!rights.contains(&Permission::NetworkAccess));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_ledger_and_a_chosen_agent_shape_the_session() -> TestResult {
+        use harw_extension_api::AgentSpawner;
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let id = SessionId::new();
+        let own_tool = harw_tools::ToolName::new("phone.only");
+        let surface = ToolSurface {
+            allow: vec![own_tool.as_str().to_owned()],
+        };
+        let orchestrator = || SessionWiring {
+            agent: Some("coding-orchestrator".to_owned()),
+            ..wiring()
+        };
+        let plain = config
+            .core_factory(echo_model())
+            .with_tool_surface(surface.clone())
+            .build(&id, None, wiring())?;
+        assert!(plain.session.registry().agent_job_submitter().is_none());
+        assert!(plain.session.activation().is_tool_enabled(&own_tool));
+        let unnarrowed = config
+            .core_factory(echo_model())
+            .build(&id, None, orchestrator())?;
+
+        let chosen = config
+            .core_factory(echo_model())
+            .with_tool_surface(surface)
+            .with_agent_job_store(Arc::new(JobStore::new(&config.state_dir)))
+            .build(&id, None, orchestrator())?;
+        assert!(chosen.session.registry().agent_job_submitter().is_some());
+        let names = chosen
+            .spawner
+            .as_ref()
+            .ok_or("hosted session has a spawner")?
+            .delegation_targets(&id, false)
+            .map_err(|_| "no delegation targets")?
+            .names();
+        assert!(names.iter().any(|name| name == "explorer"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "memory-steward"));
+        // Its own tools, but the rights of the connection.
+        assert_eq!(
+            chosen.session.activation(),
+            unnarrowed.session.activation()
+        );
+        assert_eq!(permissions_of(&chosen)?, permissions_of(&plain)?);
+        Ok(())
+    }
+
+    /// Passes the built cores on and keeps what a test admits children with.
+    struct Observed {
+        inner: LocalCoreFactory,
+        built: std::sync::Mutex<Vec<Built>>,
+    }
+
+    #[derive(Clone)]
+    struct Built {
+        spawner: Arc<harw_core::ManagedAgentSpawner>,
+        sandbox: harw_authority::SandboxSpec,
+    }
+
+    impl Observed {
+        fn last(&self) -> TestResult<Built> {
+            let built = self.built.lock().map_err(|_| "poisoned")?;
+            Ok(built.last().ok_or("nothing was built")?.clone())
+        }
+    }
+
+    impl CoreSessionFactory for Observed {
+        fn build(
+            &self,
+            session_id: &SessionId,
+            title: Option<&str>,
+            wiring: SessionWiring,
+        ) -> Result<CoreSession, DriverBridgeError> {
+            let core = self.inner.build(session_id, title, wiring)?;
+            if let (Some(spawner), Some(context), Ok(mut built)) = (
+                core.spawner.as_ref(),
+                core.session.spawn_context(),
+                self.built.lock(),
+            ) {
+                built.push(Built {
+                    spawner: Arc::clone(spawner),
+                    sandbox: context.sandbox.clone(),
+                });
+            }
+            Ok(core)
+        }
+    }
+
+    impl Built {
+        async fn admit(&self, role: &str, parent: &SessionId) -> TestResult<SessionId> {
+            use harw_extension_api::{AgentSpawner, SpawnInput};
+            let input = SpawnInput {
+                parent_session_id: parent.clone(),
+                handoff_call_id: harw_types::ToolCallId::new(),
+                instructions: None,
+                context: harw_tools::serde_json::json!({"task": "look around"}),
+                ceiling: None,
+            };
+            Ok(self
+                .spawner
+                .spawn_child(role, input, self.sandbox.clone(), None)
+                .await?)
+        }
+    }
+
+    #[tokio::test]
+    async fn child_agents_belong_to_their_chat_and_end_with_its_core() -> TestResult {
+        use harw_session_driver::CoreRuntime;
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let factory = Arc::new(Observed {
+            inner: config
+                .core_factory(echo_model())
+                .with_agent_job_store(Arc::new(JobStore::new(&config.state_dir))),
+            built: std::sync::Mutex::default(),
+        });
+        let runtime = HarwCoreRuntime::new(Arc::clone(&factory) as _, &config.sessions_root());
+        let root = SessionId::new();
+        runtime.open_session(&root, None).await?;
+        let first = factory.last()?;
+        assert!(first.spawner.child_approvals_relayable());
+        let orchestrator = first.admit("coding-orchestrator", &root).await?;
+        let nested = first.admit("explorer", &orchestrator).await?;
+        for agent in [&orchestrator, &nested] {
+            assert_eq!(runtime.root_of_agent(agent), Some(root.clone()));
+        }
+        assert_eq!(runtime.root_of_agent(&SessionId::new()), None);
+
+        // The choice waits until the agents have ended.
+        assert!(runtime.has_running_agents(&root));
+        let refused = refusal(runtime.select_agent(&root, Some("coding-orchestrator")))?;
+        assert!(refused.contains("still running"), "{refused}");
+        assert!(runtime.has_running_agents(&root));
+
+        // Dropping the core stops the whole subtree.
+        runtime.forget_session(&root)?;
+        assert!(!first.spawner.child_approvals_relayable());
+        assert!(
+            first
+                .spawner
+                .list_descendants_for(&root)
+                .iter()
+                .all(|record| record.status.is_terminal())
+        );
+        assert_eq!(runtime.root_of_agent(&nested), None);
+
+        runtime.select_agent(&root, Some("coding-orchestrator"))?;
+        runtime.open_session(&root, None).await?;
+        factory.last()?.admit("explorer", &root).await?;
+        assert!(runtime.stop_all_agents(&root) >= 1);
+        assert!(!runtime.has_running_agents(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn the_root_lookup_knows_only_child_agents() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let host = LocalHost::open(config_in(temp.path())?, echo_model())?;
+        let lookup = host.agent_root_lookup();
+        assert!(host.core.upgrade().is_some());
+        assert_eq!(lookup(&SessionId::new()), None);
+        host.shutdown();
         Ok(())
     }
 

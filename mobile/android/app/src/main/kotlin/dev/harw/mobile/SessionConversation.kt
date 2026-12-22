@@ -1615,6 +1615,13 @@ internal fun SessionConversation(
                             Text(stringResource(R.string.chat_history_return_current))
                         }
                     }
+                    if (state.local && !viewingHistory) {
+                        DeviceMemoryComposerBar(
+                            window.deviceMemory, fileSlot, DeviceMemoryTarget.Session(sessionId),
+                            enabled = composerEnabled && !draft.sending && !draft.uncertain,
+                            refresh = listOf(generation, turnId, agentVersion, imagePickers.model.name),
+                        )
+                    }
                     if (imageTarget != null) ChatImageTargetLine(imageTarget)
                     val uploading = draft.attempt?.id?.takeIf { draft.sending && draft.images.isNotEmpty() }
                         ?: followUp?.queue?.items

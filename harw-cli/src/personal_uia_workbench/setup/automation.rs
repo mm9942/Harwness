@@ -2,8 +2,10 @@
 //! change is staged on the private notebook instance opened for this visit.
 //! A preview or failed guard discards that instance. The two local rights are
 //! independent, and each research change is checked against the current
-//! egress policy again. Run history has no provider yet and is refused, so
-//! that a missing history can never look like an empty one.
+//! egress policy again. Completed runs are readable with either right, and one
+//! measured run can be kept as a note where the notebook share is writable.
+
+mod runs;
 
 use super::super::{RejectedChange, research};
 use harw_knowledge::workbench::assistant::{Author, NoteRef, Notebook};
@@ -1090,10 +1092,17 @@ impl Source {
         {
             return Err(HostError::Revoked);
         }
+        // Notes belong to the notebook share, which has its own release.
+        let share = session
+            .state
+            .sharing
+            .iter()
+            .find(|share| share.binding == binding)
+            .ok_or(HostError::Revoked)?;
         let access = Access {
             reminders: grant.automation_reminders,
             research: grant.automation_research,
-            save_results: false,
+            save_results: share.writable,
         };
         let sharing_revision = grant.revision;
         let notebook_revision = grant.notebook_revision;
@@ -1109,8 +1118,22 @@ impl Source {
                 checked_at,
                 expires_at,
             )?,
-            // No answer here may claim that a schedule never ran.
-            Action::Runs { .. } | Action::SaveResult { .. } => return Err(HostError::Revoked),
+            Action::Runs { schedule, after } => runs::page(
+                &session.state,
+                scope,
+                &binding,
+                schedule,
+                after.as_ref(),
+            )?,
+            Action::SaveResult { .. } if !access.save_results => return Err(HostError::Revoked),
+            Action::SaveResult { schedule, run } => runs::save(
+                &mut session.state,
+                scope,
+                &binding,
+                schedule,
+                run,
+                checked_at,
+            )?,
             Action::Preview { change } | Action::Apply { change, .. } => {
                 if !permitted(&access, change) {
                     return Err(HostError::Revoked);
@@ -1214,11 +1237,15 @@ impl Source {
         reply
             .validate_for(request)
             .map_err(|_| HostError::Revoked)?;
-        if matches!(&reply.result, Reply::Applied { .. }) {
-            let Action::Apply { review_until, .. } = &request.action else {
-                return Err(HostError::Revoked);
-            };
-            session.save_guarded(*review_until, None, || {
+        // Every other answer leaves the stored notebook as it is.
+        let deadline = match (&reply.result, &request.action) {
+            (Reply::Applied { .. }, Action::Apply { review_until, .. }) => Some(*review_until),
+            (Reply::Applied { .. }, _) => return Err(HostError::Revoked),
+            (Reply::Saved { replay: false, .. }, _) => Some(expires_at),
+            _ => None,
+        };
+        if let Some(deadline) = deadline {
+            session.save_guarded(deadline, None, || {
                 self.current().is_ok() && snapshot.confirm(&self.directory).is_ok() && attached()
             })?;
             snapshot = Snapshot::capture(&self.directory)?;
@@ -1298,7 +1325,7 @@ mod tests {
     use harw_types::DeviceId;
     use std::num::NonZeroU64;
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const PAGE_URL: &str = "https://example.org/news";
     const BOTH: Access = Access {
@@ -1315,25 +1342,25 @@ mod tests {
         ..BOTH
     };
 
-    struct Case {
-        state: State,
-        scope: ContentDigest,
-        binding: Binding,
-        now: Timestamp,
-        limit: Timestamp,
+    pub(super) struct Case {
+        pub(super) state: State,
+        pub(super) scope: ContentDigest,
+        pub(super) binding: Binding,
+        pub(super) now: Timestamp,
+        pub(super) limit: Timestamp,
         access: Access,
     }
 
-    fn work(id: &str) -> TestResult<WorkId> {
+    pub(super) fn work(id: &str) -> TestResult<WorkId> {
         Ok(WorkId::try_from_str(id)?)
     }
 
-    fn at(text: &str) -> TestResult<Timestamp> {
+    pub(super) fn at(text: &str) -> TestResult<Timestamp> {
         Ok(text.parse()?)
     }
 
     impl Case {
-        fn new() -> TestResult<Self> {
+        pub(super) fn new() -> TestResult<Self> {
             let scope = ContentDigest::of(b"instance");
             let now = at("2027-03-01T10:30:00Z")?;
             let binding = Binding {
@@ -1405,7 +1432,7 @@ mod tests {
             )
         }
 
-        fn accept(&mut self, change: &Change) -> TestResult<Staged> {
+        pub(super) fn accept(&mut self, change: &Change) -> TestResult<Staged> {
             Ok(self.stage(change).map_err(|reason| match reason {
                 RejectedChange::Conflict => "conflict",
                 RejectedChange::Protected => "protected",
@@ -1416,7 +1443,7 @@ mod tests {
             matches!(self.stage(change), Err(RejectedChange::Protected))
         }
 
-        fn entry(&mut self, id: &str) -> TestResult<&mut Entry> {
+        pub(super) fn entry(&mut self, id: &str) -> TestResult<&mut Entry> {
             Ok(self.state.agenda.find_mut(&work(id)?).ok_or("entry")?)
         }
 
@@ -1426,7 +1453,7 @@ mod tests {
         }
 
         /// Runs completed so far. The next one stays as it is.
-        fn complete(&mut self, id: &str, runs: usize) -> TestResult {
+        pub(super) fn complete(&mut self, id: &str, runs: usize) -> TestResult {
             let completed_at = self.now;
             let entry = self.entry(id)?;
             for _ in 0..runs {
@@ -1472,7 +1499,7 @@ mod tests {
         })
     }
 
-    fn reminder(timing: Timing) -> Change {
+    pub(super) fn reminder(timing: Timing) -> Change {
         Change::CreateReminder {
             id: "one".into(),
             source: source("trip"),
@@ -1480,7 +1507,7 @@ mod tests {
         }
     }
 
-    fn once() -> TestResult<Timing> {
+    pub(super) fn once() -> TestResult<Timing> {
         Ok(Timing::Once {
             due_at: at("2027-03-02T09:00:00Z")?,
             time_zone: "UTC".into(),
@@ -1488,7 +1515,7 @@ mod tests {
         })
     }
 
-    fn hourly(first_due: &str, max_runs: u16) -> TestResult<Timing> {
+    pub(super) fn hourly(first_due: &str, max_runs: u16) -> TestResult<Timing> {
         Ok(Timing::Interval {
             first_due: at(first_due)?,
             time_zone: "UTC".into(),
@@ -1498,7 +1525,7 @@ mod tests {
         })
     }
 
-    fn research(timing: Timing) -> Change {
+    pub(super) fn research(timing: Timing) -> Change {
         Change::CreateResearch {
             id: "watch".into(),
             source: source("news"),
