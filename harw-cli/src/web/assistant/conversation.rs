@@ -204,6 +204,19 @@ impl Chat {
                 return Err(Failure::Page);
             }
         }
+        // The first history version does not carry the tools of a reply. A
+        // server without the second one leaves them unknown.
+        let mut tools = HashMap::new();
+        if cursor.is_none()
+            && let Ok(mut second) = client.open_conversation_v2(selected).await
+            && let Ok(newest) = second.page(None, None, limit()).await
+        {
+            for row in newest.messages {
+                if let Some(used) = row.tools {
+                    tools.insert(row.id.as_str().to_owned(), used);
+                }
+            }
+        }
         let mut messages = Vec::new();
         page.parts.clear();
         if row.messages.len() != row.continuations.len()
@@ -226,7 +239,7 @@ impl Chat {
                 && harw_protocol::uia::is_personal_interaction_item_id(&msg.id);
             messages.push(
                 json!({"id":msg.id.as_str(), "role":msg.role, "text":msg.text,
-                "opening":opening,"recorded_at":time, "truncated":msg.truncated, "more":more}),
+                "opening":opening,"recorded_at":time, "truncated":msg.truncated, "more":more, "tools":tools.get(msg.id.as_str())}),
             );
         }
         let older = if let Some(cursor) = row.next {
@@ -340,7 +353,9 @@ impl Chat {
         let follow = self.follow.clone();
         // Only a page that can also withdraw lets a message wait.
         let queue = follow.as_ref().is_some_and(|follow| follow.queues());
-        let chosen = !message.options.purposes.is_empty() || message.options.restriction.is_some();
+        let files = !message.options.attachments.is_empty();
+        let chosen =
+            files || !message.options.purposes.is_empty() || message.options.restriction.is_some();
         if queue || chosen {
             match client.open_conversation_v2(selected).await {
                 Ok(chat) => {
@@ -353,8 +368,11 @@ impl Chat {
                         .await;
                 }
                 Err(error) if older_server(&error) => {
-                    // The first version cannot carry the choice. Nothing was
-                    // prepared, stored or sent.
+                    // The first version cannot carry the choice or files.
+                    // Nothing was prepared, stored or sent.
+                    if files {
+                        return Ok(json!({"delivery":"attachments_unsupported"}));
+                    }
                     if chosen {
                         return Ok(json!({"delivery":"choice_unsupported"}));
                     }
@@ -493,16 +511,20 @@ impl Chat {
             Ok(AssistantSubmitV2Outcome::RefreshRequired) => return Err(self.uncertain()),
             Ok(AssistantSubmitV2Outcome::Stopped { .. }) => {
                 conclude(LiveEnd::Stopped);
-                "stopped"
+                json!({"delivery":"stopped"})
             }
-            Ok(AssistantSubmitV2Outcome::Withdrawn) => "withdrawn_message",
-            Ok(AssistantSubmitV2Outcome::QueueFull) => "queue_full",
-            Ok(
-                AssistantSubmitV2Outcome::AttachmentRefused { .. }
-                | AssistantSubmitV2Outcome::Failed { .. },
-            ) => {
+            Ok(AssistantSubmitV2Outcome::Withdrawn) => json!({"delivery":"withdrawn_message"}),
+            Ok(AssistantSubmitV2Outcome::QueueFull) => json!({"delivery":"queue_full"}),
+            Ok(AssistantSubmitV2Outcome::AttachmentRefused { attachment, reason }) => {
                 conclude(LiveEnd::Failed);
-                "failed"
+                // `settle_files` replaces the id by the handle of the page.
+                json!({"delivery":"attachment_refused", "reason":reason, "attachment":attachment})
+            }
+            Ok(AssistantSubmitV2Outcome::Failed { error, .. }) => {
+                conclude(LiveEnd::Failed);
+                json!({"delivery":"failed", "provider_error":{
+                    "provider":error.provider, "status":error.status, "message":error.message,
+                }})
             }
             Err(error) => {
                 self.complete()?;
@@ -513,7 +535,7 @@ impl Chat {
         // Certain ends without a saved reply. Nothing is left to look up.
         self.complete()?;
         self.receipt = None;
-        Ok(json!({"delivery":ended}))
+        Ok(ended)
     }
 
     pub(super) async fn receipt(

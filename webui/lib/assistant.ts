@@ -10,7 +10,7 @@ export type Action =
   | { action: "history"; before?: string }
   | { action: "history_part"; cursor: string }
   | { action: "mark_read"; head: string }
-  | { action: "send"; text: string; head: string; recover?: boolean; facts?: string[]; purpose?: string; restriction?: string }
+  | { action: "send"; text: string; head: string; recover?: boolean; facts?: string[]; purpose?: string; restriction?: string; files?: string[] }
   | { action: "receipt"; restart: boolean }
   | { action: "settings" | "persona" | "activity" | "export_source" | "preview_cycle" }
   | { action: "lifecycle" | "assigned_incidents" }
@@ -50,7 +50,18 @@ export type Message = {
   recorded_at?: string | null;
   truncated: boolean;
   more: string | null;
+  // Null is unknown, which does not mean that no tool was used.
+  tools?: UsedTool[] | null;
 };
+export type UsedTool = { tool: string; outcome: string };
+const usedTools: Record<string, string> = {
+  peer: "anderer Assistent", investigation: "Diagnose", status: "eigene Arbeit", sessions: "Sitzungen",
+  web: "Webseite", work: "Hintergrundarbeit", proposals: "Vorschlag",
+};
+export function usedTool({ tool, outcome }: UsedTool) {
+  const name = Object.hasOwn(usedTools, tool) ? usedTools[tool] : "unbekannt";
+  return name + (outcome === "done" ? "" : outcome === "refused" ? " (abgelehnt)" : " (Ausgang unbekannt)");
+}
 export type History = { messages: Message[]; older: string | null; head: string };
 export type Model = { model: string; provider: string; effort?: string };
 export type Settings = {

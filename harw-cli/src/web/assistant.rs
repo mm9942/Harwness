@@ -147,6 +147,7 @@ struct Session {
     provisioning: slots::ProvisioningState,
     result_decision: slots::ResultDecisionState,
     work_control: slots::WorkControlState,
+    attachments: slots::AttachmentsState,
     monitor: Option<endpoint::Monitor>,
 }
 
@@ -211,6 +212,7 @@ impl Bridge {
             provisioning: Default::default(),
             result_decision: Default::default(),
             work_control: Default::default(),
+            attachments: Default::default(),
             monitor: None,
         };
         session.verify(&self.home).await?;
@@ -309,6 +311,21 @@ impl Bridge {
                 session.notebook = Default::default();
             }
             return Err(Failure::Review);
+        }
+        // A part of a file needs no visit. The checks above already hold.
+        if let Command::Domain {
+            domain: harw_web::assistant::AssistantDomain::Attachments,
+            operation,
+        } = &request.command
+            && let Some(staged) = session.stage_file(operation)
+        {
+            return Ok(match staged {
+                Ok(data) => session.envelope(data),
+                Err(error) => {
+                    json!({"state":error.state(), "csrf":session.csrf, "selection":session.selected,
+                    "pending":session.chat.pending()})
+                }
+            });
         }
         // Keep the outer web operation small even for commands which open
         // multiple authenticated visits or stream a conversation.
@@ -414,6 +431,7 @@ impl Session {
         self.provisioning = Default::default();
         self.result_decision = Default::default();
         self.work_control.retire();
+        self.attachments = Default::default();
         self.questions = Default::default();
     }
 
@@ -734,9 +752,15 @@ impl Session {
                         facts,
                         purpose,
                         restriction,
+                        files,
                     } => {
                         // Before the previews and fact handles are given up.
-                        let options = turn_options(purpose, restriction)?;
+                        let mut options = turn_options(purpose, restriction)?;
+                        // A missing file is named. It is never left out.
+                        let Some(references) = self.attachments.file_references(&files) else {
+                            return Ok(json!({"delivery":"attachments_changed"}));
+                        };
+                        options.attachments = references;
                         self.work.withdraw_reviews();
                         let composed = if facts.is_empty() {
                             None
@@ -760,7 +784,8 @@ impl Session {
                             None
                         };
                         let message = conversation::Outgoing { text, options };
-                        self.chat
+                        let mut reply = self
+                            .chat
                             .send(
                                 &self.client,
                                 &self.selection,
@@ -774,7 +799,9 @@ impl Session {
                                         && self.binding.current(home)
                                 },
                             )
-                            .await
+                            .await;
+                        self.attachments.settle_files(&files, &mut reply);
+                        reply
                     }
                     Command::Receipt { .. } => {
                         self.chat

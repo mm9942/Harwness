@@ -426,11 +426,29 @@ internal class PersonalUiaAccess(
     fun canSubmitNow(): Boolean = current() && visit.canSubmit()
 
     /** A connection that cannot carry the choice refuses it. The message never leaves without it. */
-    fun prepareSubmit(text: String, choice: PersonalUiaTurnChoice): MobilePersonalUiaPendingSend? = when {
+    fun prepareSubmit(
+        text: String,
+        choice: PersonalUiaTurnChoice,
+        files: List<uniffi.harw_mobile_ffi.MobilePersonalUiaFile> = emptyList(),
+    ): MobilePersonalUiaPendingSend? = when {
         !canSubmitNow() -> null
+        files.isNotEmpty() -> visit.prepareSubmitWithFiles(text, choice.purpose, choice.restriction, files)
         choice.isDefault -> visit.prepareSubmit(text)
         else -> visit.prepareSubmitWith(text, choice.purpose, choice.restriction)
     }
+
+    /** What the server and the selected model take. It sends no file. */
+    suspend fun fileOffer() = if (current()) visit.fileOffer().takeIf { current() } else null
+
+    suspend fun uploadFile(file: uniffi.harw_mobile_ffi.MobilePersonalUiaFile) =
+        if (current()) visit.uploadFile(file) else null
+
+    /** One attempt. False claims nothing. */
+    suspend fun discardFile(file: uniffi.harw_mobile_ffi.MobilePersonalUiaFile): Boolean =
+        current() && visit.discardFile(file)
+
+    suspend fun readFile(files: uniffi.harw_mobile_ffi.MobilePersonalUiaMessageFiles, index: UInt) =
+        if (current()) visit.readMessageFile(files, index).takeIf { current() } else null
 
     fun retire() {
         requestedSuggestion.value = null

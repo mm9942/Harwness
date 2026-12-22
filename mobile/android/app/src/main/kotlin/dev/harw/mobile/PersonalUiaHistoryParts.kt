@@ -25,6 +25,9 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
     val linkedAlert = first.linkedAlert && role == MobilePersonalUiaMessageRole.ASSISTANT
     val assistantInitiated = first.assistantInitiated && role == MobilePersonalUiaMessageRole.ASSISTANT
     val text = first.text
+    val files = first.files.takeIf { role == MobilePersonalUiaMessageRole.USER }
+    /** Null means unknown, not that no tool was used. */
+    val tools = first.tools.takeIf { role == MobilePersonalUiaMessageRole.ASSISTANT }
     private val firstNotice = personalUiaHistoryNotice(first, hasOlder)
     var expired by mutableStateOf(false)
         private set

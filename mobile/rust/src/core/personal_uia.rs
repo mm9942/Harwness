@@ -12,7 +12,8 @@ use harw_node_transport::LocalNode;
 use harw_protocol::uia::{
     AssistantAvailability, AssistantEffectiveTurn, AssistantInstanceRef, AssistantJobState,
     AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
-    AssistantSubmitV2Outcome, AssistantTurnPurpose, DefinitionRef,
+    AssistantSubmitV2Outcome, AssistantTurnPurpose, AssistantUsedTool, AssistantUsedToolKind,
+    AssistantUsedToolOutcome, DefinitionRef,
 };
 #[cfg(feature = "onion")]
 use harw_session_remote::{
@@ -131,35 +132,39 @@ pub use slots::{
     MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow, MobilePersonaSource,
     MobilePersonaUnmapped, MobilePersonaValue, MobilePersonalUiaDevice,
     MobilePersonalUiaDeviceRight, MobilePersonalUiaDeviceState, MobilePersonalUiaDevices,
-    MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview, MobilePersonalUiaFunction,
-    MobilePersonalUiaLive, MobilePersonalUiaLiveEvent, MobilePersonalUiaLiveStatus,
-    MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate, MobilePersonalUiaNotice,
+    MobilePersonalUiaDevicesResult, MobilePersonalUiaDevicesReview, MobilePersonalUiaFile,
+    MobilePersonalUiaFileContent, MobilePersonalUiaFileKind, MobilePersonalUiaFileLimits,
+    MobilePersonalUiaFileMissing, MobilePersonalUiaFileOffer, MobilePersonalUiaFileRefusal,
+    MobilePersonalUiaFileStatus, MobilePersonalUiaFileSupport, MobilePersonalUiaFileUpload,
+    MobilePersonalUiaFunction, MobilePersonalUiaLive, MobilePersonalUiaLiveEvent,
+    MobilePersonalUiaLiveStatus, MobilePersonalUiaLiveStop, MobilePersonalUiaLiveUpdate,
+    MobilePersonalUiaMessageFile, MobilePersonalUiaMessageFiles, MobilePersonalUiaNotice,
     MobilePersonalUiaNoticeAlert, MobilePersonalUiaNoticeAnswer, MobilePersonalUiaNoticeKind,
     MobilePersonalUiaNoticeResult, MobilePersonalUiaNoticeReview, MobilePersonalUiaNoticeSource,
     MobilePersonalUiaNotices, MobilePersonalUiaPresence, MobilePersonalUiaPresenceReason,
-    MobilePersonalUiaPresenceState, MobilePersonalUiaWorkAttribution, MobilePersonalUiaWorkCause,
-    MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence, MobilePersonalUiaWorkFilter,
-    MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind, MobilePersonalUiaWorkList,
-    MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty, MobilePersonalUiaWorkPlan,
-    MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult, MobilePersonalUiaWorkRow,
-    MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition, MobilePersonalUiaWorkUsage,
-    MobilePersonalUiaWorkWaiting, MobilePolicyBudget, MobilePolicyCommand, MobilePolicyDeletion,
-    MobilePolicyDifference, MobilePolicyMode, MobilePolicyPage, MobilePolicyResearch,
-    MobilePolicyResource, MobilePolicyResult, MobilePolicyReview, MobilePolicySettings,
-    MobilePolicySource, MobilePolicyState, MobilePolicyStepUp, MobilePolicyUsage,
-    MobileProvisioningAssistant, MobileProvisioningCommand, MobileProvisioningDefinition,
-    MobileProvisioningPage, MobileProvisioningPolicyDifference, MobileProvisioningRefusal,
-    MobileProvisioningResult, MobileProvisioningReview, MobileProvisioningUpdate,
-    MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,
-    MobileResultDecisionKind, MobileResultDecisionOutcome, MobileResultDecisionOutput,
-    MobileResultDecisionPage, MobileResultDecisionRecord, MobileResultDecisionResult,
-    MobileResultDecisionReview, MobileResultDecisionRow, MobileRetirementArea,
-    MobileRetirementCount, MobileRetirementInventory, MobileSensitivity, MobileTaskAnswer,
-    MobileTaskDraft, MobileTaskRecipient, MobileTaskShare, MobileTeam, MobileTeamContent,
-    MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant, MobileTeamMember,
-    MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep, MobileTeamsChange,
-    MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview, MobileTeamsSection,
-    MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
+    MobilePersonalUiaPresenceState, MobilePersonalUiaSendProblem, MobilePersonalUiaWorkAttribution,
+    MobilePersonalUiaWorkCause, MobilePersonalUiaWorkDetail, MobilePersonalUiaWorkEvidence,
+    MobilePersonalUiaWorkFilter, MobilePersonalUiaWorkGap, MobilePersonalUiaWorkKind,
+    MobilePersonalUiaWorkList, MobilePersonalUiaWorkOpen, MobilePersonalUiaWorkParty,
+    MobilePersonalUiaWorkPlan, MobilePersonalUiaWorkPlanKind, MobilePersonalUiaWorkResult,
+    MobilePersonalUiaWorkRow, MobilePersonalUiaWorkState, MobilePersonalUiaWorkTransition,
+    MobilePersonalUiaWorkUsage, MobilePersonalUiaWorkWaiting, MobilePolicyBudget,
+    MobilePolicyCommand, MobilePolicyDeletion, MobilePolicyDifference, MobilePolicyMode,
+    MobilePolicyPage, MobilePolicyResearch, MobilePolicyResource, MobilePolicyResult,
+    MobilePolicyReview, MobilePolicySettings, MobilePolicySource, MobilePolicyState,
+    MobilePolicyStepUp, MobilePolicyUsage, MobileProvisioningAssistant, MobileProvisioningCommand,
+    MobileProvisioningDefinition, MobileProvisioningPage, MobileProvisioningPolicyDifference,
+    MobileProvisioningRefusal, MobileProvisioningResult, MobileProvisioningReview,
+    MobileProvisioningUpdate, MobileResultDecisionCheck, MobileResultDecisionCommand,
+    MobileResultDecisionContent, MobileResultDecisionKind, MobileResultDecisionOutcome,
+    MobileResultDecisionOutput, MobileResultDecisionPage, MobileResultDecisionRecord,
+    MobileResultDecisionResult, MobileResultDecisionReview, MobileResultDecisionRow,
+    MobileRetirementArea, MobileRetirementCount, MobileRetirementInventory, MobileSensitivity,
+    MobileTaskAnswer, MobileTaskDraft, MobileTaskRecipient, MobileTaskShare, MobileTeam,
+    MobileTeamContent, MobileTeamDraft, MobileTeamEvidence, MobileTeamGoal, MobileTeamGrant,
+    MobileTeamMember, MobileTeamProposal, MobileTeamRole, MobileTeamSharedItem, MobileTeamStep,
+    MobileTeamsChange, MobileTeamsCommand, MobileTeamsPage, MobileTeamsResult, MobileTeamsReview,
+    MobileTeamsSection, MobileTopicChange, MobileTopicCheck, MobileTopicContent, MobileTopicDetail,
     MobileTopicEvidence, MobileTopicHypothesisDraft, MobileTopicRow, MobileTopicRun,
     MobileTopicState, MobileTopicTarget, MobileTopicsCommand, MobileTopicsPage, MobileTopicsResult,
     MobileTopicsReview, MobileWatchChange, MobileWatchEvent, MobileWatchField,
@@ -220,6 +225,54 @@ pub enum MobilePersonalUiaMessageRole {
     Assistant,
 }
 
+/// The source of a tool that a reply used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileUsedToolKind {
+    Peer,
+    Investigation,
+    Status,
+    Sessions,
+    Web,
+    Work,
+    Proposals,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileUsedToolOutcome {
+    Done,
+    Refused,
+    /// Something may have happened.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileUsedTool {
+    pub tool: MobileUsedToolKind,
+    pub outcome: MobileUsedToolOutcome,
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantUsedTool> for MobileUsedTool {
+    fn from(used: AssistantUsedTool) -> Self {
+        Self {
+            tool: match used.tool {
+                AssistantUsedToolKind::Peer => MobileUsedToolKind::Peer,
+                AssistantUsedToolKind::Investigation => MobileUsedToolKind::Investigation,
+                AssistantUsedToolKind::Status => MobileUsedToolKind::Status,
+                AssistantUsedToolKind::Sessions => MobileUsedToolKind::Sessions,
+                AssistantUsedToolKind::Web => MobileUsedToolKind::Web,
+                AssistantUsedToolKind::Work => MobileUsedToolKind::Work,
+                AssistantUsedToolKind::Proposals => MobileUsedToolKind::Proposals,
+            },
+            outcome: match used.outcome {
+                AssistantUsedToolOutcome::Done => MobileUsedToolOutcome::Done,
+                AssistantUsedToolOutcome::Refused => MobileUsedToolOutcome::Refused,
+                AssistantUsedToolOutcome::Unknown => MobileUsedToolOutcome::Unknown,
+            },
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct MobilePersonalUiaMessage {
     pub role: MobilePersonalUiaMessageRole,
@@ -239,6 +292,12 @@ pub struct MobilePersonalUiaMessage {
     /// Random local selector, usable only while this complete item remains visible.
     #[uniffi(default = None)]
     pub note_selector: Option<String>,
+    /// The files of this message. Absent without files or on an older server.
+    #[uniffi(default = None)]
+    pub files: Option<Arc<MobilePersonalUiaMessageFiles>>,
+    /// None means unknown, not that no tool was used.
+    #[uniffi(default = None)]
+    pub tools: Option<Vec<MobileUsedTool>>,
 }
 
 #[derive(uniffi::Record)]
@@ -366,6 +425,11 @@ pub struct MobilePersonalUiaPendingSend {
     #[cfg(feature = "onion")]
     applied: Arc<Mutex<Option<MobilePersonalUiaAppliedTurn>>>,
     #[cfg(feature = "onion")]
+    files: Vec<Arc<MobilePersonalUiaFile>>,
+    /// Set only by a definite refusal.
+    #[cfg(feature = "onion")]
+    problem: Arc<Mutex<Option<MobilePersonalUiaSendProblem>>>,
+    #[cfg(feature = "onion")]
     stop: AssistantSubmitStop,
     /// The carrier of this message can pass a stop on.
     #[cfg(feature = "onion")]
@@ -407,6 +471,8 @@ impl MobilePersonalUiaPendingSend {
             let stop = self.stop.clone();
             let done = self.done.clone().drop_guard();
             let applied = Arc::clone(&self.applied);
+            let files = self.files.clone();
+            let problem = Arc::clone(&self.problem);
             // Allow the existing single foreground attempt to resolve its receipt.
             self.reader
                 .run_with_budget(
@@ -426,6 +492,12 @@ impl MobilePersonalUiaPendingSend {
                                     .connection
                                     .submit_prepared(intent, &stop, &cancellation)
                                     .await;
+                                if let Ok(outcome) = &outcome {
+                                    let found = slots::settle_files(&files, outcome);
+                                    if let Ok(mut problem) = problem.lock() {
+                                        *problem = found;
+                                    }
+                                }
                                 if let Ok(AssistantSubmitV2Outcome::Completed { turn, .. }) =
                                     outcome
                                 {
@@ -451,6 +523,16 @@ impl MobilePersonalUiaPendingSend {
         }
         #[cfg(not(feature = "onion"))]
         Err(unavailable())
+    }
+
+    /// Why this message was definitely not answered. `None` claims nothing.
+    pub fn problem(&self) -> Option<MobilePersonalUiaSendProblem> {
+        #[cfg(feature = "onion")]
+        {
+            self.problem.lock().ok().and_then(|problem| problem.clone())
+        }
+        #[cfg(not(feature = "onion"))]
+        None
     }
 
     /// What the host applied to the confirmed reply. `None` says nothing about
@@ -1441,6 +1523,19 @@ impl MobilePersonalUiaVisit {
         purpose: Option<MobileChatSettingsPurpose>,
         restriction: Option<MobileChatSettingsRestriction>,
     ) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
+        self.prepare_submit_with_files(text, purpose, restriction, Vec::new())
+    }
+
+    /// Like `prepare_submit_with`, with files that `upload_file` has finished.
+    /// A connection that cannot carry them refuses, and the page keeps its
+    /// proof.
+    pub fn prepare_submit_with_files(
+        &self,
+        text: String,
+        purpose: Option<MobileChatSettingsPurpose>,
+        restriction: Option<MobileChatSettingsRestriction>,
+        files: Vec<Arc<MobilePersonalUiaFile>>,
+    ) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
         #[cfg(feature = "onion")]
         {
             let purpose = purpose.map(AssistantTurnPurpose::from);
@@ -1451,6 +1546,7 @@ impl MobilePersonalUiaVisit {
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
+            let attachments = slots::attachment_refs(&files, &self.reader.expected.key)?;
             self.invalidate_inbox_page();
             self.invalidate_note_page();
             // Do not change the message between preview validation and dispatch.
@@ -1459,7 +1555,9 @@ impl MobilePersonalUiaVisit {
             let lane = history.as_ref().ok_or_else(unavailable)?;
             let intent = match lane.sender()? {
                 // Refuse before the page and its proof are taken.
-                history::Sender::First(_) if purpose.is_some() || restriction.is_some() => {
+                history::Sender::First(_)
+                    if purpose.is_some() || restriction.is_some() || !attachments.is_empty() =>
+                {
                     return Err(unavailable());
                 }
                 history::Sender::First(connection) => SubmitIntent::First(
@@ -1476,6 +1574,7 @@ impl MobilePersonalUiaVisit {
                             AssistantTurnOptions {
                                 purposes: purpose.into_iter().collect(),
                                 restriction: restriction.map(Into::into),
+                                attachments,
                                 ..AssistantTurnOptions::default()
                             },
                         )
@@ -1504,6 +1603,8 @@ impl MobilePersonalUiaVisit {
                 reader: Arc::clone(&self.reader),
                 send: Mutex::new(Some((sender, intent))),
                 applied: Arc::default(),
+                files,
+                problem: Arc::default(),
                 stop: AssistantSubmitStop::new(),
                 stoppable,
                 done: CancellationToken::new(),
@@ -1511,7 +1612,7 @@ impl MobilePersonalUiaVisit {
         }
         #[cfg(not(feature = "onion"))]
         {
-            let _ = (text, purpose, restriction);
+            let _ = (text, purpose, restriction, files);
             Err(unavailable())
         }
     }

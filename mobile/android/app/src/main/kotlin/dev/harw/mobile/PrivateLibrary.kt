@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.util.Base64
 import android.view.WindowManager
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -52,6 +55,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +64,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.MobilePersonalUiaFile
 
 /** An opaque authorisation epoch, never constructed from a path, Intent, or saved UI state. */
 internal class PrivateLibraryLease
@@ -184,6 +189,15 @@ private class LibraryFieldEdit(val revision: ULong, val entry: PrivateLibraryEnt
 private class LibraryRemoval(val revision: ULong, val entry: PrivateLibraryEntry)
 private class LibraryAssistantDescription(val revision: ULong, val entry: PrivateLibraryEntry)
 private class LibraryAssistantPhoto(val revision: ULong, val entry: PrivateLibraryEntry)
+/** One photo for the one request a server chat has made. */
+private class LibraryChatShare(
+    val request: PersonalUiaPrivateRequest,
+    val revision: ULong,
+    val id: PrivateLibraryId,
+)
+/** Exactly what would leave the library, and its picture for the owner. */
+private class LibraryChatCopy(val image: CleanImage, val shown: Bitmap)
+private class LibraryChatResult(val assistant: String, val added: Boolean)
 private class PrivateLibraryImageEdit(
     val lease: PrivateLibraryLease,
     val vault: VaultPinScope,
@@ -264,6 +278,8 @@ private fun PrivateLibraryUnlocked(
     var captionActive by remember(port.lease) { mutableStateOf<PrivateLibraryId?>(null) }
     var assistantDescription by remember(port.lease) { mutableStateOf<LibraryAssistantDescription?>(null) }
     var assistantPhoto by remember(port.lease) { mutableStateOf<LibraryAssistantPhoto?>(null) }
+    var chatShare by remember(port.lease) { mutableStateOf<LibraryChatShare?>(null) }
+    var sharedWith by remember(port.lease) { mutableStateOf<LibraryChatResult?>(null) }
     val gallery = LocalPrivateLibraryGallery.current
     val pending = gallery?.pending
     val vault = port.boundVault
@@ -281,6 +297,7 @@ private fun PrivateLibraryUnlocked(
                 captionRun?.cancel()
                 assistantDescription = null
                 assistantPhoto = null
+                chatShare = null
             }
         }
         lifecycle.addObserver(observer)
@@ -383,6 +400,16 @@ private fun PrivateLibraryUnlocked(
         )
         if (busy) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp))
         issue?.let { Text(issueText(it), Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        sharedWith?.let {
+            Text(
+                stringResource(
+                    if (it.added) R.string.uia_attachments_private_added else R.string.uia_attachments_private_failed,
+                    it.assistant,
+                ),
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+        val chatRequest = PersonalUiaFileDrafts.request
         val current = snapshot
         if (current?.entries?.isEmpty() == true) {
             Text(stringResource(R.string.library_screen_empty), Modifier.padding(16.dp))
@@ -467,6 +494,17 @@ private fun PrivateLibraryUnlocked(
                                 },
                             ) { Text(stringResource(R.string.private_library_assistant_attach_photo)) }
                         }
+                        if (chatRequest != null && vault != null) {
+                            TextButton(
+                                enabled = !busy && photo == null && port.active.value,
+                                onClick = {
+                                    if (port.active.value && lifecycle.currentState == Lifecycle.State.RESUMED) {
+                                        sharedWith = null
+                                        chatShare = LibraryChatShare(chatRequest, current.revision, entry.id)
+                                    }
+                                },
+                            ) { Text(stringResource(R.string.uia_attachments_private_share, chatRequest.name)) }
+                        }
                         if (captionToAssistant && entry.description is PrivateLibraryDescription.Ready) {
                             TextButton(
                                 enabled = !busy && photo == null && port.active.value,
@@ -533,6 +571,108 @@ private fun PrivateLibraryUnlocked(
                 dismissButton = { TextButton(onClick = { assistantPhoto = null }) { Text(stringResource(R.string.common_cancel)) } },
             )
         }
+    }
+
+    chatShare?.let { selection ->
+        fun stillAllowed() =
+            chatShare === selection && port.active.value && vault != null && port.boundVault == vault &&
+                lifecycle.currentState == Lifecycle.State.RESUMED && snapshot?.revision == selection.revision &&
+                PersonalUiaFileDrafts.request === selection.request
+        var copy by remember(selection) { mutableStateOf<LibraryChatCopy?>(null) }
+        var failed by remember(selection) { mutableStateOf(false) }
+        DisposableEffect(selection) {
+            onDispose { copy?.image?.bytes?.fill(0) }
+        }
+        LaunchedEffect(selection) {
+            var made: LibraryChatCopy? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val source = port.preview(selection.revision, selection.id) ?: return@withContext
+                    val image = try {
+                        cleanPersonalUiaImage(
+                            ImageDecoder.createSource(ByteBuffer.wrap(source)), personalUiaFileLimit(),
+                        )
+                    } finally { source.fill(0) }
+                    if (image != null) {
+                        val shown = decodePersonalUiaImage(image.bytes)
+                        if (shown != null) {
+                            made = LibraryChatCopy(image, shown)
+                        } else {
+                            image.bytes.fill(0)
+                        }
+                    }
+                }
+                val ready = made
+                if (ready != null && stillAllowed()) {
+                    copy = ready
+                    made = null
+                } else {
+                    failed = true
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                failed = true
+            } finally {
+                made?.image?.bytes?.fill(0)
+            }
+        }
+        if (snapshot?.revision != selection.revision || PersonalUiaFileDrafts.request !== selection.request) {
+            LaunchedEffect(selection) {
+                if (chatShare === selection) {
+                    chatShare = null
+                    sharedWith = LibraryChatResult(selection.request.name, added = false)
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { chatShare = null },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
+            title = { Text(stringResource(R.string.uia_attachments_private_title, selection.request.name)) },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val ready = copy
+                    if (ready != null) {
+                        Image(
+                            remember(ready) { ready.shown.asImageBitmap() },
+                            contentDescription = stringResource(R.string.uia_attachments_private_picture),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                        )
+                    } else if (failed) {
+                        Text(stringResource(R.string.uia_attachments_unreadable))
+                    } else CircularProgressIndicator(Modifier.size(24.dp))
+                    Text(
+                        stringResource(
+                            R.string.uia_attachments_private_body, selection.request.name, selection.request.coordinator,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy && copy != null, onClick = {
+                    val ready = copy
+                    if (ready == null || !stillAllowed()) return@TextButton
+                    // Without a name, because the title in this library is private too.
+                    val item = try {
+                        PersonalUiaFileItem(
+                            MobilePersonalUiaFile("", ready.image.kind, ready.image.bytes), ready.image.preview,
+                            fromLibrary = true,
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val added = item != null && PersonalUiaFileDrafts.share(selection.request, item)
+                    if (!added) item?.file?.close()
+                    sharedWith = LibraryChatResult(selection.request.name, added)
+                    chatShare = null
+                }) { Text(stringResource(R.string.uia_attachments_private_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { chatShare = null }) { Text(stringResource(R.string.common_cancel)) } },
+        )
     }
 
     assistantDescription?.let { selection ->

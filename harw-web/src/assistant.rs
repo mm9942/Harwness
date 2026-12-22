@@ -76,6 +76,9 @@ pub enum AssistantCommand {
         purpose: Option<String>,
         #[serde(default)]
         restriction: Option<String>,
+        /// Handles of uploaded files for this message. An older page omits them.
+        #[serde(default)]
+        files: Vec<String>,
     },
     Receipt {
         restart: bool,

@@ -23,8 +23,10 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
-use harw_tui::hosted::personal::slots::{Domain, notices};
-use harw_tui::hosted::personal::{AssistantConnector, Command, DocumentReader, OptionRow, TurnChoice, View};
+use harw_tui::hosted::personal::slots::{Domain, attachments, notices};
+use harw_tui::hosted::personal::{
+    AssistantConnector, Command, DocumentReader, OptionRow, TurnChoice, View,
+};
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantCycleConfirmation,
     AssistantPermissionsReply, AssistantPresentationClient,
@@ -157,6 +159,9 @@ enum Operation {
         /// Schreibt nach sicherer Bestätigung den Arbeitsbezug in eine neue private Datei.
         #[arg(long, value_name = "PATH")]
         export: Option<PathBuf>,
+        /// Sendet diese Datei mit. Für mehrere Dateien wiederholen.
+        #[arg(long, value_name = "PATH")]
+        attach: Vec<PathBuf>,
     },
     /// Fragt einen unbestätigten Versand ausschließlich lesend ab.
     Receipt,
@@ -323,7 +328,8 @@ fn run_local(
         Some(Operation::Send {
             review,
             export: None,
-        }) => local::Operation::Send {
+            attach,
+        }) if attach.is_empty() => local::Operation::Send {
             review,
             text: read_message()?,
         },
@@ -586,6 +592,7 @@ struct Chat {
     policy: slots::PolicyState,
     work_control: slots::WorkControlState,
     memory_profile: slots::MemoryProfileState,
+    attachments: slots::AttachmentsState,
     /// Live view of the selected conversation.
     live: submit::Live,
     /// The caller manages several servers and takes over a server change.
@@ -667,6 +674,7 @@ impl Chat {
             policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
             memory_profile: slots::MemoryProfileState::default(),
+            attachments: slots::AttachmentsState::default(),
             live: submit::Live::default(),
             servers: false,
         })
@@ -741,6 +749,7 @@ impl Chat {
         self.policy = slots::PolicyState::default();
         self.work_control.retire();
         self.memory_profile = slots::MemoryProfileState::default();
+        self.attachments.retire();
         self.live = submit::Live::default();
     }
 
@@ -993,10 +1002,25 @@ impl Chat {
             }
             Operation::History {
                 before, item, part, ..
-            } => self.history(before.as_deref(), item.as_deref(), part).await,
-            Operation::Send { review, export } => {
+            } => {
+                let mut report = self
+                    .history(before.as_deref(), item.as_deref(), part)
+                    .await?;
+                self.load_attachments(&mut report).await;
+                Ok(report)
+            }
+            Operation::Send {
+                review,
+                export,
+                attach,
+            } => {
                 let body = read_message()?;
-                self.submit(&body, &review, export.as_deref()).await
+                if attach.is_empty() {
+                    self.submit(&body, &review, export.as_deref()).await
+                } else {
+                    self.submit_attached(&body, &review, export.as_deref(), &attach)
+                        .await
+                }
             }
             Operation::Receipt => self.lookup().await,
             Operation::Acknowledge { review } => self.acknowledge(&review),
@@ -1168,6 +1192,9 @@ impl Chat {
                         .await
                     }
                 }
+                Command::Domain(Domain::Attachments(attachments::Action::Send(message))) => {
+                    Box::pin(self.submit_files_shown(*message, commands, views)).await
+                }
                 command => self.execute(command).await,
             };
             let mut result = result.map_err(|error| self.issue(&error).to_owned());
@@ -1308,6 +1335,7 @@ impl Chat {
             }
             Command::Domain(command) => Box::pin(self.domain(command)).await?,
         };
+        self.load_attachments(&mut result).await;
         self.decorate(&mut result);
         self.verify().await?;
         Ok(result.view)

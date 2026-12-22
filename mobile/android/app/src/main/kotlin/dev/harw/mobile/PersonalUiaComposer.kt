@@ -28,8 +28,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -38,6 +40,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileChatSettingsPurpose
 import uniffi.harw_mobile_ffi.MobileChatSettingsRestriction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
@@ -170,8 +173,11 @@ internal fun PersonalUiaComposer(
     onSubmit: (String) -> Unit,
     picks: PersonalUiaMemoryPicks? = null,
     choice: PersonalUiaTurnChoice? = null,
+    files: PersonalUiaFileBar? = null,
 ) {
     if (permit.used) return
+    // Outside the paused view, so an upload survives the end of the proof.
+    val scope = rememberCoroutineScope()
     if (choice != null) PersonalUiaTurnChips(choice, permit)
     val currentProof by rememberUpdatedState(canSubmitNow)
     var expired by remember(permit) { mutableStateOf(false) }
@@ -189,18 +195,29 @@ internal fun PersonalUiaComposer(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        if (files != null) PersonalUiaFileArea(files, permit, writable = false)
         Text(
             pausedLabel,
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        OutlinedButton(enabled = canReopen, onClick = onReopen) { Text(reopenLabel) }
+        OutlinedButton(enabled = canReopen && files?.busy != true, onClick = onReopen) { Text(reopenLabel) }
         return
     }
     LaunchedEffect(permit) {
         // This only reads a local native flag. It never renews authority or contacts the server.
         while (paused() || currentProof()) delay(500)
         expired = true
+    }
+    if (files != null) {
+        LaunchedEffect(files, permit) { if (permit.choiceSupported && files.offer == null) files.ask() }
+        LaunchedEffect(files, permit) {
+            // Text that an ended visit left with its files returns once, before new text is kept.
+            snapshotFlow { Triple(files.draft, files.outgoing(), permit.draft) }.collect {
+                files.restore(permit)
+                files.keep(permit)
+            }
+        }
     }
     LaunchedEffect(picks, picks?.rows?.isEmpty()) {
         // Shows in time that an entry has to be chosen again. It never contacts the server.
@@ -223,11 +240,26 @@ internal fun PersonalUiaComposer(
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
     }
+    if (files != null) PersonalUiaFileArea(files, permit, writable = true)
+    fun dispatch() {
+        val text = permit.draft
+        // Null keeps the draft and the proof while an entry has to be chosen again.
+        val message = if (picks == null) text else picks.compose(text)
+        val allowed = choice?.sendable(permit) ?: true
+        if (message != null && allowed && !paused() && validPersonalUiaMessage(message) && canSubmitNow() &&
+            permit.consume()
+        ) {
+            permit.draft = ""
+            files?.leave()
+            onSubmit(message)
+        }
+    }
     val palette = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
             value = permit.draft,
             onValueChange = { if (!permit.invalidated && it.length <= MaxPersonalUiaMessageBytes) permit.draft = it },
+            readOnly = files?.busy == true,
             label = { Text(label) },
             supportingText = { Text(limitLabel) },
             isError = permit.draft.isNotBlank() && (!valid || tooLong),
@@ -236,7 +268,7 @@ internal fun PersonalUiaComposer(
             modifier = Modifier.weight(1f),
         )
         FilledIconButton(
-            enabled = valid && fits && sendable && !paused(),
+            enabled = valid && fits && sendable && !paused() && files?.sendable(permit) != false,
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = palette.harwAccentButtonContainer(true),
                 contentColor = palette.harwAccentButtonContent(true),
@@ -245,15 +277,9 @@ internal fun PersonalUiaComposer(
             ),
             onClick = {
                 val text = permit.draft
-                // Null keeps the draft and the proof while an entry has to be chosen again.
-                val message = if (picks == null) text else picks.compose(text)
-                val allowed = choice?.sendable(permit) ?: true
-                if (message != null && allowed && !paused() && validPersonalUiaMessage(message) && canSubmitNow() &&
-                    permit.consume()
-                ) {
-                    permit.draft = ""
-                    onSubmit(message)
-                }
+                if (files?.outgoing() == null) dispatch()
+                // The proof can end during the upload. Then nothing is sent and the files stay uploaded.
+                else scope.launch { if (files.upload() && permit.draft == text) dispatch() }
             },
         ) { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = sendLabel) }
     }

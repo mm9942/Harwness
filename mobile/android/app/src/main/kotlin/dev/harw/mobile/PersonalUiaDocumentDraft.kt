@@ -108,6 +108,9 @@ internal class PersonalDocumentPicker {
     }
 }
 
+/** The document has more bytes than the caller accepts. */
+internal class PersonalDocumentTooLarge : IllegalArgumentException()
+
 /** At most limit + 1 bytes are requested. An oversized selection is never
  * truncated into a different, apparently complete document. */
 internal fun readPersonalDocument(input: InputStream, limit: Int): ByteArray {
@@ -122,7 +125,8 @@ internal fun readPersonalDocument(input: InputStream, limit: Int): ByteArray {
             require(n > 0 && n <= storage.size - count)
             count += n
         }
-        require(count in 1..limit)
+        if (count > limit) throw PersonalDocumentTooLarge()
+        require(count > 0)
         return storage.copyOf(count)
     } finally {
         storage.fill(0)
@@ -175,7 +179,8 @@ internal fun PersonalDocumentControls(
     if (failed) Text(stringResource(R.string.personal_document_failed), color = MaterialTheme.colorScheme.error)
 
     if (ticket == null) {
-        if (permit.draft.isNotEmpty()) return
+        // The message has its own button for files then.
+        if (permit.draft.isNotEmpty() || PersonalUiaFileDrafts.offers(visit)) return
         TextButton(onClick = { expanded = !expanded }, enabled = !reading) {
             Text(stringResource(R.string.personal_document_add))
         }

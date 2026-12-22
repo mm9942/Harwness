@@ -13,7 +13,8 @@ use crossterm::event::{
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
     AssistantEffectiveTurn, AssistantMemoryRow, AssistantSetupStepId, AssistantTurnPurpose,
-    AssistantTurnRestriction, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+    AssistantTurnRestriction, AssistantUsedTool, AssistantUsedToolKind, AssistantUsedToolOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{
@@ -34,7 +35,7 @@ pub use timing::{ReminderSource, TimingEditor, clock_minutes};
 mod render;
 pub use notebook::{FullNote, NoteEditor, NotebookCommand, format_note};
 use slots::{
-    Domain, chat_settings,
+    Domain, attachments, chat_settings,
     live::{Action as LiveAction, LivePhase, LiveUpdate},
 };
 
@@ -155,6 +156,50 @@ pub fn applied_text(language: UiLanguage, turn: &AssistantEffectiveTurn) -> Stri
         "personal.turn_applied",
         "Applied: {turn}",
         &[("turn", &applied)],
+    )
+}
+
+/// The sources of the tools of one reply. A caller without a report shows
+/// nothing, because unknown does not mean that no tool was used.
+#[must_use]
+pub fn used_tools_text(language: UiLanguage, used: &[AssistantUsedTool]) -> String {
+    let names: Vec<String> = used
+        .iter()
+        .map(|used| {
+            let (key, english) = match used.tool {
+                AssistantUsedToolKind::Peer => ("uia_used_tools.peer", "another assistant"),
+                AssistantUsedToolKind::Investigation => {
+                    ("uia_used_tools.investigation", "diagnosis")
+                }
+                AssistantUsedToolKind::Status => ("uia_used_tools.status", "own work"),
+                AssistantUsedToolKind::Sessions => ("uia_used_tools.sessions", "sessions"),
+                AssistantUsedToolKind::Web => ("uia_used_tools.web", "web page"),
+                AssistantUsedToolKind::Work => ("uia_used_tools.work", "background work"),
+                AssistantUsedToolKind::Proposals => ("uia_used_tools.proposals", "proposal"),
+            };
+            let name = tr_for(language, key, english);
+            match used.outcome {
+                AssistantUsedToolOutcome::Done => name.to_owned(),
+                AssistantUsedToolOutcome::Refused => tr_args_for(
+                    language,
+                    "uia_used_tools.refused",
+                    "{tool} (refused)",
+                    &[("tool", name)],
+                ),
+                AssistantUsedToolOutcome::Unknown => tr_args_for(
+                    language,
+                    "uia_used_tools.unknown",
+                    "{tool} (outcome unknown)",
+                    &[("tool", name)],
+                ),
+            }
+        })
+        .collect();
+    tr_args_for(
+        language,
+        "uia_used_tools.line",
+        "Tools: {tools}",
+        &[("tools", &names.join(", "))],
     )
 }
 
@@ -357,6 +402,10 @@ pub struct View {
     pub removal_review: Option<String>,
     /// Present only on the latest page of a currently writable conversation.
     pub submit_review: Option<String>,
+    /// Where files of the next message would go. The server confirmed it.
+    pub file_offer: Option<attachments::FileOffer>,
+    /// A message with files that was certainly not accepted, as it was.
+    pub returned: Option<attachments::Message>,
     /// Nothing was sent because a picked fact changed. Keeps the typed text.
     pub recall_refused: bool,
     /// Nothing was sent because the server does not apply the choice. Keeps
@@ -417,6 +466,8 @@ fn wipe(view: &mut View) {
     }
     view.options.clear();
     view.note_choices.clear();
+    view.file_offer = None;
+    view.returned = None;
 }
 
 pub(crate) fn clean(value: &str) -> String {
@@ -478,6 +529,11 @@ struct Screen {
     hint: String,
     /// Facts for the next message of this assistant.
     facts: Vec<FactPick>,
+    /// Checked files for the next message of this assistant.
+    files: Vec<attachments::LocalFile>,
+    file_at: usize,
+    /// A returned message with files until a view can take it.
+    returned: Option<attachments::Message>,
     parked: Parked,
     /// The request on its way is a message with facts or a choice.
     asked: bool,
@@ -498,6 +554,11 @@ impl Screen {
                 | Command::Server { .. }
                 | Command::Select { .. }
                 | Command::WithdrawSelection { .. }
+        );
+        // Comes back whole with its view if it was certainly not accepted.
+        let with_files = matches!(
+            &command,
+            Command::Domain(Domain::Attachments(attachments::Action::Send(_)))
         );
         let sent = match &command {
             Command::SubmitWithFacts { text, .. } | Command::SubmitChosen { text, .. } => {
@@ -520,6 +581,12 @@ impl Screen {
                 {
                     self.cursor = text.len();
                     self.draft = text;
+                } else if let Command::Domain(Domain::Attachments(attachments::Action::Send(
+                    message,
+                ))) = command
+                {
+                    self.cursor = message.text.len();
+                    self.draft = message.text;
                 }
                 self.hint = busy().into();
                 return Ok(());
@@ -533,15 +600,20 @@ impl Screen {
             self.assistant.zeroize();
         }
         // Facts belong to one message and to one assistant.
-        let asked = sent.is_some();
+        let asked = sent.is_some() || with_files;
         let facts = if leaves || asked {
             Vec::new()
         } else {
             std::mem::take(&mut self.facts)
         };
+        let (files, returned) = if leaves || asked {
+            Default::default()
+        } else {
+            (std::mem::take(&mut self.files), self.returned.take())
+        };
         let parked = match sent {
             Some(parked) => parked,
-            None if leaves => Parked::default(),
+            None if leaves || with_files => Parked::default(),
             None => std::mem::take(&mut self.parked),
         };
         let (choice, chosen_for) = if leaves {
@@ -554,6 +626,9 @@ impl Screen {
             reader: self.reader,
             assistant: self.assistant.take(),
             facts,
+            files,
+            file_at: self.file_at,
+            returned,
             parked,
             asked,
             choice,
@@ -592,7 +667,7 @@ impl Screen {
 
     fn show(&mut self, result: Result<View, String>) {
         let failed = result.is_err();
-        let view = result.unwrap_or_else(|error| View {
+        let mut view = result.unwrap_or_else(|error| View {
             title: tr("personal.closed", "Personal UIA · View closed").into(),
             rows: vec![error],
             status: tr(
@@ -609,10 +684,14 @@ impl Screen {
             .as_deref()
             .map(|name| clean(name).replace('\n', " "));
         let same = !failed && assistant.is_some() && assistant == self.assistant;
-        let facts = if same {
-            std::mem::take(&mut self.facts)
+        let (mut facts, mut files, mut returned) = if same {
+            (
+                std::mem::take(&mut self.facts),
+                std::mem::take(&mut self.files),
+                view.returned.take().or_else(|| self.returned.take()),
+            )
         } else {
-            Vec::new()
+            Default::default()
         };
         // Once a send began, its text is never offered again.
         let own = !failed
@@ -626,17 +705,33 @@ impl Screen {
         };
         parked.choice |= view.choice_refused;
         // A view without a name decides nothing about the choice.
-        let (choice, chosen_for) = match &assistant {
+        let (mut choice, chosen_for) = match &assistant {
             Some(name) if self.chosen_for.as_deref() != Some(name) => {
                 (TurnChoice::default(), Some(Zeroizing::new(name.clone())))
             }
             _ => (self.choice, self.chosen_for.take()),
         };
-        // A draft typed during a send stays with this conversation only.
-        let keep = self.sending() && view.submit_review.is_some() && same;
+        // A draft typed during a send stays with this conversation only. An
+        // upload shows one more view before the send itself.
+        let sends = view.live.as_ref().is_some_and(|live| live.sending);
+        let keep = self.sending() && (view.submit_review.is_some() || sends) && same;
         let mut document = false;
         let mut hint = String::new();
-        let (draft, cursor) = if keep && !self.draft.is_empty() {
+        let unsent = returned.take_if(|_| view.submit_review.is_some());
+        let (draft, cursor) = if let Some(message) = unsent {
+            // It returns whole. Text typed meanwhile follows it.
+            let mut text = message.text;
+            if keep && !self.draft.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&self.draft);
+            }
+            facts = message.facts;
+            files = message.files;
+            choice = message.choice;
+            document = message.document;
+            let cursor = text.len();
+            (text, cursor)
+        } else if keep && !self.draft.is_empty() {
             (std::mem::take(&mut self.draft), self.cursor)
         } else if view.submit_review.is_some() && !parked.text.is_empty() {
             let unsent = std::mem::take(&mut parked);
@@ -666,6 +761,9 @@ impl Screen {
             hint,
             reader: self.reader,
             facts,
+            files,
+            file_at: self.file_at,
+            returned,
             parked,
             choice,
             chosen_for,
@@ -904,6 +1002,9 @@ impl Screen {
             self.hint = limited(limit);
             return None;
         }
+        if !self.files.is_empty() {
+            return Some(self.file_message(text, review));
+        }
         let text = Zeroizing::new(text.to_owned());
         let review = review.to_owned();
         Some(if !self.choice.is_default() {
@@ -955,6 +1056,7 @@ impl Screen {
             lines.extend(self.fact_names());
             lines.push(tr("personal.recall_keys", "Alt+1–8 Remove a memory").into());
         }
+        lines.extend(self.file_lines());
         lines
     }
 
@@ -970,6 +1072,9 @@ impl Screen {
         let attached = match &self.confirmation {
             Some((_, Command::SubmitWithFacts { .. })) => true,
             Some((_, Command::SubmitChosen { facts, .. })) => !facts.is_empty(),
+            Some((_, Command::Domain(Domain::Attachments(attachments::Action::Send(message))))) => {
+                !message.facts.is_empty()
+            }
             _ => false,
         };
         if attached {
@@ -995,6 +1100,10 @@ impl Screen {
                 if !self.choice.is_default() {
                     prompt.push_str("\n\n");
                     prompt.push_str(&self.choice.text());
+                }
+                if !self.files.is_empty() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&self.file_lines().join("\n"));
                 }
                 (prompt, command)
             }
@@ -1065,6 +1174,9 @@ impl Screen {
             .into();
             return None;
         }
+        if self.file_key(key) {
+            return None;
+        }
         let count = self.view.options.len();
         self.focus_changed = matches!(key.code, KeyCode::Up | KeyCode::Down);
         let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
@@ -1126,11 +1238,11 @@ impl Screen {
             KeyCode::Char('a')
                 if key.modifiers == KeyModifiers::CONTROL
                     && key.kind == KeyEventKind::Press
-                    && self.reader.is_some()
+                    && (self.reader.is_some() || self.view.file_offer.is_some())
                     && self.view.submit_review.is_some()
                     && self.editor.is_none() =>
             {
-                self.picker = Some(documents::Picker::default());
+                self.picker = Some(documents::Picker::new(self.view.file_offer.is_some()));
                 self.hint.clear();
             }
             KeyCode::Enter if !self.draft.trim().is_empty() && key.kind == KeyEventKind::Press => {

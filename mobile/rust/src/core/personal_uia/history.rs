@@ -10,7 +10,7 @@ use std::{
 };
 
 use harw_protocol::uia::{
-    AssistantHistoryMessage, AssistantHistoryRole, AssistantHistoryV2Message,
+    AssistantHistoryMessage, AssistantHistoryRole, AssistantHistoryV2Message, AssistantUsedTool,
     MAX_ASSISTANT_HISTORY_PAGE_MESSAGES, MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
 use harw_session_remote::{
@@ -22,8 +22,9 @@ use harw_types::{ItemId, SessionId};
 
 use super::{
     ChoiceLane, ConversationLane, MobileError, MobilePersonalUiaConversationPage,
-    MobilePersonalUiaHistoryPage, MobilePersonalUiaMessage, MobilePersonalUiaMessageRole,
-    MobilePersonalUiaVisit, PersonalUiaCarrier, PersonalUiaLane, PersonalUiaReader, unavailable,
+    MobilePersonalUiaHistoryPage, MobilePersonalUiaMessage, MobilePersonalUiaMessageFiles,
+    MobilePersonalUiaMessageRole, MobilePersonalUiaVisit, MobileUsedTool, PersonalUiaCarrier,
+    PersonalUiaLane, PersonalUiaReader, slots, unavailable,
 };
 
 /// The negotiated conversation version. Only the second carries a choice.
@@ -89,6 +90,10 @@ struct ReadPage {
     continuations: Vec<Option<PartCursor>>,
     next: Option<PageCursor>,
     recorded_at: Option<Vec<jiff::Timestamp>>,
+    /// One slot per message, or empty for the first version.
+    files: Vec<Option<Arc<MobilePersonalUiaMessageFiles>>>,
+    /// Like `files`. None is unknown.
+    tools: Vec<Option<Vec<AssistantUsedTool>>>,
 }
 
 impl ReadPage {
@@ -105,22 +110,35 @@ impl ReadPage {
                 .collect(),
             next: page.next.map(PageCursor::First),
             recorded_at,
+            files: Vec::new(),
+            tools: Vec::new(),
         }
     }
 
     fn second(page: AssistantConversationV2Page) -> Self {
+        let recorded_at = recorded_times(&page.messages);
+        let mut messages = Vec::with_capacity(page.messages.len());
+        let mut files = Vec::with_capacity(page.messages.len());
+        let mut tools = Vec::with_capacity(page.messages.len());
+        for row in page.messages {
+            files.push(slots::message_files(
+                &row.id,
+                row.attachment_count,
+                row.attachments,
+            ));
+            tools.push(row.tools);
+            messages.push(AssistantHistoryMessage {
+                id: row.id,
+                role: row.role,
+                text: row.text,
+                truncated: row.truncated,
+            });
+        }
         Self {
-            recorded_at: recorded_times(&page.messages),
-            messages: page
-                .messages
-                .into_iter()
-                .map(|row| AssistantHistoryMessage {
-                    id: row.id,
-                    role: row.role,
-                    text: row.text,
-                    truncated: row.truncated,
-                })
-                .collect(),
+            recorded_at,
+            messages,
+            files,
+            tools,
             continuations: page
                 .continuations
                 .into_iter()
@@ -354,6 +372,8 @@ impl<C> PageParts<C> {
             linked_alert: false,
             recorded_at: recorded_at.map(|timestamp| timestamp.to_string()),
             note_selector: None,
+            files: None,
+            tools: None,
         })
     }
 
@@ -605,6 +625,13 @@ impl MobilePersonalUiaVisit {
                         page.continuations,
                         page.recorded_at,
                     )?;
+                    for (message, files) in messages.iter_mut().zip(page.files) {
+                        message.files = files;
+                    }
+                    for (message, used) in messages.iter_mut().zip(page.tools) {
+                        message.tools =
+                            used.map(|used| used.into_iter().map(MobileUsedTool::from).collect());
+                    }
                     if let Some(position) = linked {
                         messages
                             .get_mut(position)
@@ -761,6 +788,7 @@ mod tests {
             truncated: false,
             recorded_at,
             turn: None,
+            tools: None,
             attachment_count: 0,
             attachments: Vec::new(),
         };

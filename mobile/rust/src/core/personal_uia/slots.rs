@@ -32,6 +32,15 @@ pub use approvals::{
     MobileWorkApprovalState, MobileWorkApprovalsCommand, MobileWorkApprovalsPage,
     MobileWorkApprovalsResult, MobileWorkApprovalsReview,
 };
+pub use attachments::{
+    MobilePersonalUiaFile, MobilePersonalUiaFileContent, MobilePersonalUiaFileKind,
+    MobilePersonalUiaFileLimits, MobilePersonalUiaFileMissing, MobilePersonalUiaFileOffer,
+    MobilePersonalUiaFileRefusal, MobilePersonalUiaFileStatus, MobilePersonalUiaFileSupport,
+    MobilePersonalUiaFileUpload, MobilePersonalUiaMessageFile, MobilePersonalUiaMessageFiles,
+    MobilePersonalUiaSendProblem,
+};
+#[cfg(feature = "onion")]
+pub(super) use attachments::{attachment_refs, message_files, settle_files};
 pub use chat_settings::{
     MobileChatSettingsBudget, MobileChatSettingsBudgetRow, MobileChatSettingsChange,
     MobileChatSettingsCommand, MobileChatSettingsDisclosure, MobileChatSettingsDisclosureKind,

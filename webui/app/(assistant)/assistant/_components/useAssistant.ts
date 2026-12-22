@@ -13,12 +13,14 @@ import { readIncidents, readSetup, type Incidents, type Setup } from "@/lib/assi
 import { readDiagnostics, type Diagnostics } from "@/lib/diagnostics";
 import { readSessionContext, type SessionContext } from "@/lib/sessionContext";
 import { callAssistant } from "@/lib/webClient";
+import { readDelivery, type Delivery } from "./slots/Attachments";
 
 export type Notice = Failure | "idle" | "completed" | "user_committed" | "applied" | "admitted"
-  | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported";
+  | "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported"
+  | "attachment_refused" | "attachments_changed" | "attachments_unsupported";
 // Certain outcomes of one send. Anything else needs a receipt check.
 const deliveries: readonly Notice[] = ["completed", "user_committed", "stopped", "withdrawn_message", "queue_full", "failed",
-  "facts_changed", "choice_unsupported"];
+  "facts_changed", "choice_unsupported", "attachment_refused", "attachments_changed", "attachments_unsupported"];
 export type State = {
   session?: Session;
   notice?: Notice;
@@ -33,6 +35,8 @@ export type State = {
   history?: History;
   // What the host applied to the newest reply.
   turn?: Turn;
+  // Why the last message ended without a reply, as far as it was reported.
+  delivery?: Delivery;
   settings?: Settings;
   lifecycle?: Lifecycle;
   persona?: { name: string; revision: string };
@@ -271,7 +275,10 @@ export function useAssistant() {
             const newest = next.history?.messages.at(-1)?.id;
             next.history = readPage(data, sent.before ? next.history : undefined);
             // The report belongs to the reply it came with.
-            if (newest !== undefined && newest !== next.history.messages.at(-1)?.id) next.turn = undefined;
+            if (newest !== undefined && newest !== next.history.messages.at(-1)?.id) {
+              next.turn = undefined;
+              next.delivery = undefined;
+            }
             next.expanded = !!sent.before;
             break;
           }
@@ -284,7 +291,8 @@ export function useAssistant() {
           case "receipt": {
             const { delivery, turn } = data as { delivery: string; turn?: unknown };
             outcome = deliveries.find(name => name === delivery) ?? "unknown";
-            next = { session, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined };
+            next = { session, notice: outcome, turn: outcome === "completed" ? readTurn(turn) : undefined,
+              delivery: sent.action === "send" ? readDelivery(data) : undefined };
             if (readable(session)) command = { action: "history" };
             break;
           }

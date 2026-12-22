@@ -108,6 +108,8 @@ private class PersonalUiaSend(
     val text: String,
     // The next message this send delivers, or null for one sent directly.
     val followUp: String?,
+    /** Kept only after a definite outcome without a reply. */
+    val files: PersonalUiaFileDraft? = null,
 ) {
     val stop = AssistantStop(followUp.orEmpty())
     val stopSupported = attempt.stopSupported()
@@ -273,6 +275,7 @@ internal fun PersonalUiaScreen(
         ))
     }
     val state = PersonalUiaScreenState(requests, selection, conversation, rememberCoroutineScope())
+    val filePickers = rememberPersonalUiaFilePickers()
     val receipts by connection.personalUiaReceipts.collectAsState()
     val outstanding = selections.selectedSlot?.let(receipts::get)
     val recovery = rememberRecoveryState(connection, source, selections.entries.isEmpty(), requests.recoveryRevision)
@@ -340,14 +343,15 @@ internal fun PersonalUiaScreen(
     // Only an entry with a message whose outcome is open, or with a document just
     // picked for it, is checked again here. Otherwise the device setting decides.
     // A sealed cold start still requires review.
-    LaunchedEffect(documentPicker.ticket?.uri) {
+    LaunchedEffect(documentPicker.ticket?.uri, PersonalUiaFileDrafts.returning) {
         if (alert != null) return@LaunchedEffect
         // The picker delivers its result before the Activity resumes.
         lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
         val owner = workOwner ?: return@LaunchedEffect
         val ticket = documentPicker.ticket
         val resumes = connection.personalUiaReceipts.value[owner.slot] != null ||
-            (ticket?.uri != null && ticket.current(connection))
+            (ticket?.uri != null && ticket.current(connection)) ||
+            PersonalUiaFileDrafts.returns(owner.reference)
         if (resumes && source != null && !returning && owner.nameFor(source) != null && selection.access == null &&
             state.selectionIdle() && workUnlocked() &&
             connection.personalUiaSourceCurrent(source) && connection.personalUiaSelections.value.selected === owner
@@ -426,7 +430,7 @@ internal fun PersonalUiaScreen(
                         autoOpened = selection.autoOpened,
                         alertPending = alert != null,
                         returning = returning,
-                        documentPicked = documentPicker.ticket?.uri != null,
+                        documentPicked = documentPicker.ticket?.uri != null || PersonalUiaFileDrafts.returning,
                         receiptPending = receipts.isNotEmpty(),
                     ) && workUnlocked(),
                     onAutoOpen = { selection.autoOpened = true },
@@ -536,7 +540,9 @@ internal fun PersonalUiaScreen(
             }
         }
         if (source != null && selected != null && presentation != null) {
-            PersonalUiaWritingArea(connection, source, lifecycle, state, selected, outstanding, onProtectHistory)
+            PersonalUiaWritingArea(
+                connection, source, lifecycle, state, selected, outstanding, onProtectHistory, filePickers, workUnlocked,
+            )
         }
     }
 }
@@ -884,6 +890,7 @@ private fun PersonalUiaSendEffect(
             }
         }
         var submitted = false
+        var keepFiles = false
         try {
             if (source == null || !current()) return@LaunchedEffect
             val ready = connection.persistPendingPersonalUiaReceipt(source, pending.receipt)
@@ -921,6 +928,7 @@ private fun PersonalUiaSendEffect(
             }
             // The end of a stopped send can arrive before the answer to the stop.
             if (pending.stop.settle()) {
+                keepFiles = true
                 if (pending.receipt.handle.isRecoverable()) connection.discardPersonalUiaReceipt(pending.receipt)
                 else connection.forgetPersonalUiaReceipt(pending.receipt)
                 if (item != null) followUps.stopped(item)
@@ -932,6 +940,8 @@ private fun PersonalUiaSendEffect(
                 return@LaunchedEffect
             }
             if (!pending.receipt.handle.isRecoverable()) {
+                keepFiles = true
+                val problem = pending.files?.let { pending.attempt.problem() }
                 // Native preparation may take the send lane before a local failure
                 // such as Busy. An unsent receipt must not block a fresh attempt.
                 connection.forgetPersonalUiaReceipt(pending.receipt)
@@ -941,7 +951,11 @@ private fun PersonalUiaSendEffect(
                     state.conversation.retainedDraft = PersonalUiaRetainedDraft(pending.receipt.selection, typed)
                 }
                 if (item != null) followUps.refused(item, R.string.assistant_follow_up_refused)
-                if (current()) state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
+                if (problem != null) pending.files?.failed(problem)
+                if (current()) {
+                    if (problem != null) readLatest()
+                    state.conversation.submitStatus = if (problem != null) null else PersonalUiaSubmitState.RefreshRequired
+                }
                 return@LaunchedEffect
             }
             if (item != null) followUps.unclear(item)
@@ -964,6 +978,7 @@ private fun PersonalUiaSendEffect(
             if (submitted && item != null) followUps.unclear(item)
             if (current()) state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
         } finally {
+            if (submitted && !keepFiles) pending.files?.sent()
             if (submitted) pending.access.memoryPicks.settle(pending.text)
             discardUnstarted(connection, pending)
             if (!submitted) {
@@ -1500,6 +1515,8 @@ private fun PersonalUiaWritingArea(
     selected: PersonalUiaAccess,
     outstanding: PersonalUiaReceiptEntry?,
     onProtectHistory: () -> Unit,
+    filePickers: PersonalUiaFilePickers,
+    unlocked: () -> Boolean,
 ) {
     val view = state.conversation.history?.takeIf { it.selected(connection.personalUiaSelections.value.selectedSlot) }
     val permit = view?.permit
@@ -1519,6 +1536,13 @@ private fun PersonalUiaWritingArea(
         val text = setupQuestion?.take(local = false)
         if (text != null && permit.draft.isEmpty() && !permit.used && !permit.invalidated) permit.draft = text
     }
+    val files = rememberPersonalUiaFileBar(
+        selected, selected.presentation()?.displayName.orEmpty(), source.profile.serverNodeId, filePickers,
+        current = {
+            state.selection.access === selected && unlocked() && lifecycle.currentState == Lifecycle.State.RESUMED
+        },
+        onProtect = onProtectHistory,
+    )
     if (writing == PersonalUiaWriting.Hidden && followUps.items.isEmpty() && followUps.stoppedText == null) return
     // Keeps an unsent draft for the new page.
     fun reopen() = requestPersonalUiaHistory(
@@ -1591,7 +1615,12 @@ private fun PersonalUiaWritingArea(
                         connection.personalUiaSelections.value.selectedSlot?.let { it in connection.personalUiaReceipts.value } == false &&
                         lifecycle.currentState == Lifecycle.State.RESUMED && selected.canSubmitNow()
                 },
-                onSubmit = { submitPersonalUiaMessage(connection, source, lifecycle, state, selected, onProtectHistory, text = it) },
+                onSubmit = {
+                    submitPersonalUiaMessage(
+                        connection, source, lifecycle, state, selected, onProtectHistory, text = it, files = files.outgoing(),
+                    )
+                },
+                files = files,
                 picks = selected.memoryPicks,
                 choice = state.requests.turnChoice,
             )
@@ -1688,6 +1717,7 @@ private fun submitPersonalUiaMessage(
     onProtectHistory: () -> Unit,
     text: String,
     followUp: String? = null,
+    files: PersonalUiaFileDraft? = null,
 ) {
     val route = source ?: return
     val selectedEntry = connection.personalUiaSelections.value.selected ?: return
@@ -1698,11 +1728,15 @@ private fun submitPersonalUiaMessage(
     state.conversation.history = null
     state.requests.turnChoice.applied = null
     val attempt = try {
-        expected.prepareSubmit(text, state.requests.turnChoice)
+        expected.prepareSubmit(text, state.requests.turnChoice, files?.handles().orEmpty())
     } catch (_: Exception) {
         null
     }
     if (attempt == null) {
+        // The files stay in their list, so the text has to return as well.
+        if (files != null) {
+            state.conversation.retainedDraft = PersonalUiaRetainedDraft(selectedEntry.slot, expected.memoryPicks.typed(text))
+        }
         state.conversation.submitStatus = PersonalUiaSubmitState.RefreshRequired
         return
     }
@@ -1719,7 +1753,7 @@ private fun submitPersonalUiaMessage(
     state.conversation.submitStatus = PersonalUiaSubmitState.Sending
     state.conversation.cycle?.close()
     state.conversation.cycle = PersonalUiaCycle(receipt, text, expected::discardCycle)
-    state.conversation.send = PersonalUiaSend(expected, attempt, receipt, text, followUp)
+    state.conversation.send = PersonalUiaSend(expected, attempt, receipt, text, followUp, files)
 }
 
 @Composable
@@ -1759,6 +1793,9 @@ private fun PersonalUiaHistory(
                 Text(label, style = MaterialTheme.typography.labelLarge)
                 message.recordedAt?.let {
                     Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+                }
+                message.tools?.let { used ->
+                    Text(personalUiaUsedTools(used), style = MaterialTheme.typography.labelSmall)
                 }
                 if (message.linkedAlert) {
                     Text(stringResource(R.string.uia_alert_linked), style = MaterialTheme.typography.labelLarge)

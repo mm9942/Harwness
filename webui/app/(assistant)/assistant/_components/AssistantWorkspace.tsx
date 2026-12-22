@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type JSX } from "react";
 
 import { personalUiaTitle } from "@/components/ui/PersonalUiaLink";
-import { avatar, type Entry, type Session, type View } from "@/lib/assistant";
+import { avatar, usedTool, type Entry, type Session, type View } from "@/lib/assistant";
 import { ChatComposer } from "../../../(chat)/chat/_components/ChatComposer";
 import { ChatTurnList } from "../../../(chat)/chat/_components/ChatTurnList";
 import { CodeForm } from "./CodeForm";
@@ -19,12 +19,14 @@ import { IncidentEvidence } from "./Evidence";
 import { DiagnosticPanel } from "./DiagnosticPanel";
 import { Preferences, Tasks } from "./Details";
 import { isDomain, SlotHeaders, SlotMessages, SlotSections, slotTabs, type Domain } from "./slots";
+import { AttachmentBar, attachmentNotice, RecordedFiles, useAttachments } from "./slots/Attachments";
 import { LiveReply } from "./slots/Live";
 import { useAssistant, type Notice, type Run, type State } from "./useAssistant";
 import "./assistant.css";
 
 // Certain ends of a send without a saved reply.
-type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported";
+type Unsent = "stopped" | "withdrawn_message" | "queue_full" | "failed" | "facts_changed" | "choice_unsupported"
+  | "attachment_refused" | "attachments_changed" | "attachments_unsupported";
 
 const notices: Record<Notice | Unsent, string> = {
   stopped: "Die Antwort wurde gestoppt. Laufende Aufträge laufen weiter.",
@@ -33,6 +35,9 @@ const notices: Record<Notice | Unsent, string> = {
   failed: "Es wurde keine Antwort gespeichert. Prüfe den Verlauf.",
   facts_changed: "Ein ausgewählter Eintrag ist nicht mehr verfügbar. Es wurde nichts gesendet.",
   choice_unsupported: "Dieser Dienst kann Zweck und Einschränkung nicht anwenden. Es wurde nichts gesendet.",
+  attachment_refused: "Der Server hat eine Datei abgelehnt. Es wurde nichts gesendet.",
+  attachments_changed: "Eine Datei ist nicht mehr bereit. Prüfe die Dateien. Es wurde nichts gesendet.",
+  attachments_unsupported: "Dieser Server nimmt keine Dateien an. Es wurde nichts gesendet.",
   idle: "Für diese Ansicht liegt keine autorisierte UIA-Auswahl vor.",
   signed_out: "Du bist abgemeldet. Die Ansicht wurde geleert.",
   cleanup_failed: "Du bist abgemeldet. Das verbundene Gerät konnte die Löschung der Prüfbelege nicht bestätigen.",
@@ -91,7 +96,26 @@ function ChoiceField({ label, rows, value, disabled, onChoose }: {
   </label>;
 }
 
-type Message = { text: string; facts: readonly RecallFact[] };
+type Message = { text: string; facts: readonly RecallFact[]; files: boolean };
+
+/** Ends after which the text certainly reached nobody. A message with files
+ * also returns when it left the queue. After every other outcome the text
+ * may have arrived. Never offer it then. */
+function returned(notice: string | undefined, files: boolean): Unsent | undefined {
+  switch (notice) {
+    case "facts_changed":
+    case "choice_unsupported":
+    case "attachment_refused":
+    case "attachments_changed":
+    case "attachments_unsupported":
+      return notice;
+    case "queue_full":
+    case "withdrawn_message":
+      return files ? notice : undefined;
+    default:
+      return undefined;
+  }
+}
 
 /** Entries and text of a message of the owner. An answer that merely quotes
  * the directive stays as it is. */
@@ -122,17 +146,24 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const [recover, setRecover] = useState(false);
   const [sent, setSent] = useState<string>();
   const [opening, setOpening] = useState(false);
+  // Requests for files also occupy the device for a moment.
+  const [attaching, setAttaching] = useState(false);
   // Entries for the next message. They end with this selection.
   const [facts, setFacts] = useState<readonly RecallFact[]>([]);
   const [ended, setEnded] = useState(false);
   const [held, setHeld] = useState<string>();
-  const [refused, setRefused] = useState<Message & { choice: boolean }>();
+  const [refused, setRefused] = useState<Message & { notice: Unsent; reason?: string; file?: string }>();
   // They stay for this conversation and end with its selection.
   const [purpose, setPurpose] = useState("");
   const [restriction, setRestriction] = useState("");
   const underway = useRef<Message | undefined>(undefined);
   // A bridge may name an outcome this page does not list yet.
   const notice: string | undefined = state.notice;
+  const { delivery } = state;
+  // Above the views, so that a view change never ends an upload.
+  const attachments = useAttachments({
+    session, history: state.history, busy: !!busy || opening, notice, opening: setAttaching,
+  });
   useEffect(() => {
     if (!facts.length) return;
     // A part of the choice would be another message than the one on display.
@@ -144,10 +175,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
     if (busy === "send") return;
     const message = underway.current;
     underway.current = undefined;
-    // After every other outcome the text may have arrived. Never offer it.
-    if (!message || (notice !== "facts_changed" && notice !== "choice_unsupported")) return;
-    setRefused({ ...message, choice: notice === "choice_unsupported" });
-  }, [notice, busy]);
+    const end = message && returned(notice, message.files);
+    if (!message || !end) return;
+    setRefused({ ...message, notice: end,
+      ...(end === "attachment_refused" ? { reason: attachmentNotice(delivery), file: delivery?.file } : {}) });
+  }, [notice, busy, delivery]);
   function toggle(fact: RecallFact) {
     setEnded(false);
     setFacts(rows => {
@@ -166,12 +198,16 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
     setHeld(undefined);
     setRefused(undefined);
     setEnded(false);
-    underway.current = facts.length || purpose || restriction ? { text, facts } : undefined;
+    const files = attachments.handles;
+    underway.current = facts.length || purpose || restriction || files.length
+      ? { text, facts, files: files.length > 0 } : undefined;
+    attachments.submitted();
     setFacts([]);
     setSent(text);
     void run({ action: "send", text, head: history.head, ...(recover ? { recover: true } : {}),
       ...(facts.length ? { facts: facts.map(row => row.handle) } : {}),
-      ...(purpose ? { purpose } : {}), ...(restriction ? { restriction } : {}) })
+      ...(purpose ? { purpose } : {}), ...(restriction ? { restriction } : {}),
+      ...(files.length ? { files } : {}) })
       .finally(() => setSent(undefined));
   }
   function discardReview() {
@@ -198,10 +234,11 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
   const caps = view.capabilities;
   const history = state.history;
   const index = new Map(history?.messages.map(m => [m.id, m]));
-  const disabled = !!busy || opening;
+  const disabled = !!busy || opening || attaching;
   const image = avatar(view);
   const observing = busy === "assigned_incidents" || busy === "original_question" || busy === "setup" || busy === "notebook" || busy === "manage" || busy === "domain";
   const unsent = held ?? refused?.text;
+  const refusedFile = attachments.files.find(file => file.handle !== undefined && file.handle === refused?.file)?.name;
   const slotProps = { session, state, busy: disabled, run };
   return (
     <>
@@ -286,10 +323,13 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 const sources = message && ownMessage(message)?.facts;
                 return <>{sources && <small>Verwendete Einträge{sources.map(row =>
                   <span key={row.space + "/" + row.fact}> · <bdi>{row.space} / {row.fact}</bdi></span>)}</small>}
+                  {message?.role === "user" && <RecordedFiles files={attachments.recorded.get(id)}
+                    unread={attachments.unread.has(id)} />}
+                  {!!message?.tools?.length && <small>Werkzeuge: {message.tools.map(usedTool).join(", ")}</small>}
                   {action}{message && <SlotMessages {...slotProps} message={message} />}</>;
               },
             }} />
-          <LiveReply session={session} history={history} expanded={state.expanded} busy={!!busy} run={run}
+          <LiveReply session={session} history={history} expanded={state.expanded} busy={!!busy || attaching} run={run}
             sent={busy === "send" ? sent : undefined} opening={setOpening} />
           {caps.includes("send_message") ? <>
             {!!facts.length && <aside aria-label="Für die nächste Nachricht">
@@ -303,7 +343,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
             {ended && <p role="status">Die Auswahl der Einträge ist abgelaufen. Wähle sie erneut aus.</p>}
             {held !== undefined && <p role="alert">Entferne zuerst die Einträge, wenn du einen Befehl mit / senden möchtest.</p>}
             {refused && <aside>
-              <p role="alert">{refused.choice ? notices.choice_unsupported : notices.facts_changed}</p>
+              <p role="alert">{refusedFile !== undefined && <><bdi>{refusedFile}</bdi>: </>}{refused.reason
+                ? refused.reason + " Es wurde nichts gesendet." : notices[refused.notice]}</p>
               <div className="assistant-bar">
                 {refused.facts.map(({ space, fact }) => <button key={space + "/" + fact} disabled={disabled || session.pending} onClick={() => {
                   show("manage");
@@ -311,11 +352,14 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 }}>„{space} / {fact}“ erneut anzeigen</button>)}
               </div>
             </aside>}
+            {delivery?.provider_error && <p role="alert">{attachmentNotice(delivery)}</p>}
             {state.turn && <small>Angewendet: {appliedTurn(state.turn)}</small>}
             <div className="assistant-bar">
               <ChoiceField label="Zweck" rows={purposes} value={purpose} disabled={!!busy} onChoose={setPurpose} />
               <ChoiceField label="Einschränkung" rows={restrictions} value={restriction} disabled={!!busy} onChoose={setRestriction} />
             </div>
+            <AttachmentBar attachments={attachments}
+              disabled={!!busy || opening || view.availability !== "available" || session.pending} />
             <ChatComposer pending={busy === "send"} byteLimit={4096 - recallPrefixBytes(facts)}
               draftTool={props => <>
                 {unsent !== undefined && <UnsentText text={unsent} draft={props.text} disabled={props.disabled} onTake={text => {
@@ -325,7 +369,8 @@ function Selected({ state, session, busy, run, dismissEvidence, dismissNotebook,
                 }} />}
                 <DocumentDraft key={busy === "send" ? "sending" : "editing"} {...props} />
               </>}
-              disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"}
+              disabled={disabled || view.availability !== "available" || !history || session.pending || state.notice === "refresh"
+                || attachments.blocked}
               onSubmit={submit} />
             {session.permissions_supported && !session.pending && <label className="assistant-recovery">
               <input type="checkbox" checked={recover} disabled={disabled} onChange={event => setRecover(event.currentTarget.checked)} />
