@@ -31,7 +31,7 @@ fn visit<'a>(fake: &Arc<Fake>, out: &'a mut Vec<u8>) -> View<'a> {
         roster: ApprovalRoster::Ready,
         pending: VecDeque::new(),
         notices: RecentNotices::new(),
-        counter: 0,
+        keys: harw_session_client::IdempotencyKeys::new("attach"),
         #[cfg(all(unix, feature = "onion-operator-command"))]
         commands: None,
         #[cfg(all(unix, feature = "onion-operator-command"))]

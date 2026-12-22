@@ -6897,7 +6897,7 @@ mod tests {
             let store = JobStore::new(temp.path());
             let cycle = cycle_record("local", MARKER_OBJECTIVE, &root.cwd, None)?;
             admit(&store, &cycle)?;
-            let eligible = |row| profile::may_serve(&store, Some(&root), row);
+            let eligible = |row: &StoredJob| profile::may_serve(&store, Some(&root), row);
             assert!(eligible(&cycle));
             let mut foreign = cycle.clone();
             foreign.scope = JobScope::new(

@@ -606,21 +606,13 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
     validate_peer_pin_text(text)
 }
 
-/// Path-bound trust source for fenced owner status, terminal and operator commands.
-/// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(all(
-    unix,
-    any(
-        feature = "onion",
-        feature = "eop-client",
-        feature = "onion-terminal-client",
-        feature = "onion-operator-command-client"
-    )
-))]
+/// Path-bound trust source for every hosted session, including direct
+/// transports built without any Onion feature.
+#[cfg(unix)]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
-    let unavailable = || "Fenced owner status: private profile peer pins unavailable".to_owned();
+    let unavailable = || "Private profile peer pins unavailable".to_owned();
     let dir = File::from(harw_fsutil::open_dir_nofollow(directory).map_err(|_| unavailable())?);
     harw_fsutil::ensure_owned_directory(&dir).map_err(|_| unavailable())?;
     if dir.metadata().map_err(|_| unavailable())?.mode() & 0o077 != 0 {
@@ -650,6 +642,11 @@ pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String>
         return Err(unavailable());
     }
     validate_peer_pin_text(text).map_err(|_| unavailable())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_private_peer_pins(_directory: &Path) -> Result<String, String> {
+    Err("Private profile peer pins require a supported Unix host".into())
 }
 
 fn validate_peer_pin_text(text: String) -> Result<String, String> {
