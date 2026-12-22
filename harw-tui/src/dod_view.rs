@@ -186,17 +186,24 @@ fn attention_scopes(data: &Value) -> Vec<ScopeCount> {
         .map(|scopes| {
             scopes
                 .iter()
+                .take(harw_ops::dod::MAX_ATTENTION_SCOPES)
                 .filter_map(|entry| {
+                    let scope = entry.get("scope")?.as_str()?;
+                    if !scope.starts_with('/')
+                        || scope.chars().nth(harw_ops::dod::MAX_FIELD_CHARS).is_some()
+                    {
+                        return None;
+                    }
                     Some(ScopeCount {
                         observation: match entry.get("observation") {
                             None => None,
-                            Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
+                            Some(Value::String(hex)) if hex.len() == 64 => Some(hex.parse().ok()?),
+                            Some(_) => return None,
                         },
-                        scope: entry.get("scope")?.as_str()?.to_owned(),
+                        scope: scope.to_owned(),
                         count: u32::try_from(entry.get("count")?.as_u64()?).ok()?,
                     })
                 })
-                .take(harw_ops::dod::MAX_ATTENTION_SCOPES)
                 .collect()
         })
         .unwrap_or_default()
@@ -916,6 +923,16 @@ pub(crate) mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn malformed_scopes_consume_the_input_budget_and_never_lose_their_identity() {
+        let mut rows = vec![Value::Null; harw_ops::dod::MAX_ATTENTION_SCOPES - 2];
+        let long = format!("/{}", "x".repeat(harw_ops::dod::MAX_FIELD_CHARS));
+        rows.push(json!({"scope": long, "count": 1}));
+        rows.push(json!({"scope": "/job", "observation": {}, "count": 1}));
+        rows.push(json!({"scope": "/job", "count": 1}));
+        assert!(attention_scopes(&json!({"attention": {"scopes": rows}})).is_empty());
     }
 
     /// `/dod status` data as `harw_ops::dod::status_view` shapes it.

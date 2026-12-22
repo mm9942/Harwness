@@ -65,11 +65,27 @@ internal fun agentStatus(agent: MobileAgent): String =
         MobileAgentState.FAILED -> "failed"
     }
 
-internal fun activeAgents(agents: List<MobileAgent>): Int =
-    agents.count { it.state == MobileAgentState.RUNNING || it.state == MobileAgentState.WAITING }
+private fun agentActive(agent: MobileAgent): Boolean =
+    agent.state == MobileAgentState.RUNNING || agent.state == MobileAgentState.WAITING
 
-internal fun activeJobs(jobs: List<MobileJob>): Int =
-    jobs.count { it.state.lowercase() !in TERMINAL_JOB_STATES }
+internal fun activeAgents(agents: List<MobileAgent>): Int = agents.count(::agentActive)
+
+private fun jobActive(job: MobileJob): Boolean = job.state.lowercase() !in TERMINAL_JOB_STATES
+
+internal fun activeJobs(jobs: List<MobileJob>): Int = jobs.count(::jobActive)
+
+/** Compact card only. Keep the full session job list and the independent finished tally. */
+internal fun missionJobRows(agents: List<MobileAgent>, jobs: List<MobileJob>): List<MobileJob> {
+    // The host uses the child session ID as workId for orchestration jobs.
+    // Keep an unmatched or transitioning job visible until the child row covers its state.
+    val children = agents.filter { it.parent != null }.associateBy { it.id }
+    val listed = jobs.filterNot { job ->
+        job.kind == "agent" && children[job.workId]?.let(::agentActive) == jobActive(job)
+    }
+    val (active, finished) = listed.partition(::jobActive)
+    // The live frame has no host end time. Prefer later snapshot rows on equal receipt times.
+    return active + finished.asReversed().sortedByDescending { it.updatedMs }.take(3)
+}
 
 internal enum class SessionFreshness { Live, Stale, Offline }
 

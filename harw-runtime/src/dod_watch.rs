@@ -1,5 +1,6 @@
 //! The gateway's durable, unprivileged owner of one host's DoD dispatcher.
 
+mod advisory;
 mod containment;
 mod defense_audit;
 mod owner;
@@ -739,7 +740,7 @@ fn initialize(
 struct Work {
     job: TriageJob,
     attempt: Attempt,
-    context: harw_ops::dod::DodSnapshot,
+    context: Option<harw_ops::dod::DodSnapshot>,
     deadline: tokio::time::Instant,
 }
 
@@ -805,6 +806,16 @@ pub enum DodRoute {
     Triage(DodTriageSpawner),
 }
 
+impl DodRoute {
+    fn is_advisory(&self) -> bool {
+        matches!(self, Self::Triage(spawner) if spawner.is_advisory())
+    }
+
+    fn admitted(&self) -> bool {
+        matches!(self, Self::Triage(spawner) if spawner.admitted())
+    }
+}
+
 /// The sole unprivileged gateway writer for the fixed observation host.
 pub struct DodWatch {
     ns: Namespace,
@@ -861,7 +872,11 @@ impl DodWatch {
             return Err(invalid());
         }
         let config = DispatchConfig {
-            max_parallel: usize::from(max_parallel),
+            max_parallel: if route.is_advisory() {
+                1
+            } else {
+                usize::from(max_parallel)
+            },
             ..config()
         };
         let (mut header, mut dispatcher) =
@@ -872,7 +887,7 @@ impl DodWatch {
             return Err(invalid());
         }
         ns.seal_initial_checkpoint()?;
-        let egress_ready = matches!(&route, DodRoute::Triage(_)) && triage_egress_ready();
+        let egress_ready = route.admitted();
         let owner = Self {
             ns,
             _legacy: legacy,
@@ -961,7 +976,7 @@ impl DodWatch {
         let fresh = capture.as_ref().is_some_and(|capture| !capture.unstable) && health.is_some();
         let capture = capture.unwrap_or_default();
         let snapshot = fresh.then(|| source.snapshot(capture.tail.clone(), health, now));
-        let egress_ready = matches!(&self.route, DodRoute::Triage(_)) && triage_egress_ready();
+        let egress_ready = self.route.admitted();
         self.live.lock().map_err(|_| invalid())?.egress_ready = egress_ready;
         self.ingest_capture(capture, now.unix_timestamp(), fresh)?;
         match snapshot {
@@ -1262,13 +1277,34 @@ impl DodWatch {
         if !live.egress_ready || !matches!(self.route, DodRoute::Triage(_)) {
             return None;
         }
-        let line = live.header.progress.representative(&job)?.clone();
+        let line = live.header.progress.representative(&job)?;
         let finding = line.finding_id.clone();
         let digest = line.record_digest.as_deref()?.parse().ok()?;
         let previous = live.header.progress.attempts.get(&job.job_id());
+        let advisory = self.route.is_advisory();
+        if advisory
+            && (previous.is_some() || !advisory::retained(snapshot.findings.as_ref()?, &job))
+        {
+            return None;
+        }
+        let budget = if advisory {
+            advisory::BUDGET
+        } else {
+            RUN_BUDGET
+        };
+        let context = (!advisory).then(|| {
+            let mut context = snapshot.clone();
+            if let Some(findings) = &mut context.findings {
+                findings
+                    .lines
+                    .retain(|candidate| candidate.finding_id != line.finding_id);
+                findings.lines.push(line.clone());
+            }
+            context
+        });
         let count = previous.map_or(1, |attempt| attempt.count.saturating_add(1));
         let until_unix = previous.map_or_else(
-            || now.saturating_add(RUN_BUDGET.as_secs() as i64),
+            || now.saturating_add(budget.as_secs() as i64),
             |row| row.until_unix,
         );
         if count > 2
@@ -1298,15 +1334,8 @@ impl DodWatch {
                 ..JournalEvent::new(wire::DispatchEventKind::Notice)
             },
         );
-        let mut context = snapshot.clone();
-        if let Some(findings) = &mut context.findings {
-            findings
-                .lines
-                .retain(|candidate| candidate.finding_id != line.finding_id);
-            findings.lines.push(line);
-        }
-        let remaining = Duration::from_secs(u64::try_from(until_unix.saturating_sub(now)).ok()?)
-            .min(RUN_BUDGET);
+        let remaining =
+            Duration::from_secs(u64::try_from(until_unix.saturating_sub(now)).ok()?).min(budget);
         Some(Work {
             job,
             attempt,
@@ -1347,6 +1376,7 @@ impl DodWatch {
             },
         };
         let retry = result.is_err()
+            && !self.route.is_advisory()
             && result.as_ref().err() != Some(&EGRESS_UNAVAILABLE)
             && !cancel.is_cancelled()
             && work.attempt.count < 2;
@@ -1363,6 +1393,15 @@ impl DodWatch {
             result,
             retry,
         } = outcome;
+        // The owner runs completion on a blocking worker. Read the bounded
+        // export before taking the owner lock, never while awaiting a model.
+        let advisory = self.route.is_advisory();
+        let retained = !advisory
+            || result.is_err()
+            || self
+                .source
+                .as_ref()
+                .is_none_or(|source| advisory::current(source, &work.job));
         let mut live = self.live.lock().map_err(|_| invalid())?;
         self.ns.confirm()?;
         if live.poisoned
@@ -1375,7 +1414,8 @@ impl DodWatch {
         {
             return Err(invalid());
         }
-        if retry
+        if !advisory
+            && retry
             && live.egress_ready
             && Self::current(&live)
             && tokio::time::Instant::now() < work.deadline
@@ -1393,6 +1433,21 @@ impl DodWatch {
             return Ok(Some(work));
         }
         let (reference, reason) = match (&self.route, result, &self.metrics) {
+            (DodRoute::Triage(spawner), Ok(_), _)
+                if advisory && (!live.egress_ready || !spawner.admitted()) =>
+            {
+                live.egress_ready = false;
+                (None, "advisory-admission-withdrawn")
+            }
+            (_, Ok(raw), _)
+                if advisory
+                    && (!retained
+                        || !Self::current(&live)
+                        || tokio::time::Instant::now() >= work.deadline
+                        || !advisory::classification_only(&raw)) =>
+            {
+                (None, "advisory-invalid-or-stale")
+            }
             (DodRoute::Triage(spawner), Ok(raw), Some(metrics)) => {
                 let sink = ObservedVerdictSink::new(self.verdict_store(), Arc::clone(metrics))
                     .with_attempt(work.attempt.id);
@@ -1668,6 +1723,9 @@ impl DodWatch {
                 "observation source or durable owner unavailable"
             }
             (DodRoute::Notify(reason), Ok(_)) => reason,
+            (DodRoute::Triage(spawner), Ok(live)) if live.egress_ready && spawner.is_advisory() => {
+                "explicit tool-free advisory route available"
+            }
             (DodRoute::Triage(_), Ok(live)) if live.egress_ready => {
                 "explicit triage route available"
             }
@@ -2218,6 +2276,160 @@ mod tests {
         Ok(owner)
     }
 
+    struct AdvisoryProbe {
+        pin: (&'static str, &'static str),
+        response: harw_core::ModelResponse,
+    }
+
+    impl harw_core::ModelProvider for AdvisoryProbe {
+        fn pinned_provider_id(&self) -> Option<String> {
+            Some(self.pin.0.into())
+        }
+        fn pinned_model_id(&self) -> Option<String> {
+            Some(self.pin.1.into())
+        }
+
+        fn respond(&self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'_> {
+            assert_eq!(self.pin, ("fixture", "explicit"));
+            assert_eq!(
+                request.provider_id.as_ref().map(|id| id.as_str()),
+                Some(self.pin.0)
+            );
+            assert_eq!(
+                request.model_id.as_ref().map(|id| id.as_str()),
+                Some(self.pin.1)
+            );
+            assert!(request.tools.is_empty() && request.context.is_empty());
+            assert!(request.instruction_fragments.is_empty() && request.data_block.is_none());
+            assert_eq!(request.history.items().len(), 1);
+            assert!(
+                request
+                    .max_output_tokens
+                    .is_some_and(|tokens| (1..=1024).contains(&tokens))
+            );
+            let prompt = request.history.last_user_text().unwrap_or_default();
+            assert!(prompt.contains(FINDING) && prompt.contains(&"ab".repeat(32)));
+            for raw in ["host-a", "observed loopback", "probe-bpf-0", "2026-11-30"] {
+                assert!(!prompt.contains(raw) && !request.system_prompt.contains(raw));
+            }
+            Box::pin(std::future::ready(Ok(self.response.clone())))
+        }
+    }
+
+    fn advisory_fixture(
+        home: &Path,
+        response: harw_core::ModelResponse,
+        pin: (&'static str, &'static str),
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<DodWatch, Box<dyn std::error::Error>> {
+        let mut owner = triage_fixture(home, Arc::new(AdvisoryProbe { pin, response }))?;
+        let DodRoute::Triage(spawner) = &mut owner.route else {
+            return Err(invalid().into());
+        };
+        spawner.test_advisory(current);
+        Ok(owner)
+    }
+
+    #[tokio::test]
+    async fn advisory_is_metadata_only_and_uses_the_same_bound_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let response = harw_core::ModelResponse::text(fixture_verdict(&"ab".repeat(32)));
+        let owner = advisory_fixture(dir.path(), response, ("fixture", "explicit"), || true)?;
+        let work = prepared_work(&owner, dir.path())?;
+        assert!(work.context.is_none());
+        let attempt = work.attempt.clone();
+        let outcome = owner.execute(work, CancelToken::new()).await;
+        assert!(outcome.result.is_ok() && !outcome.retry);
+        assert!(owner.complete(outcome)?.is_none());
+        let store = owner.verdict_store();
+        let record = store.latest_for(&attempt.finding)?.ok_or_else(invalid)?;
+        assert_eq!(record.model(), Some("fixture/explicit"));
+        assert!(record.suggested_response().is_none());
+        assert!(
+            store
+                .for_attempt(attempt.id, &attempt.finding, attempt.digest)?
+                .is_some()
+        );
+        drop(owner);
+        let restored = fixture(dir.path())?;
+        restored.recover()?;
+        assert_eq!(store.verify_chain()?.records, 1);
+        assert_eq!(
+            restored
+                .live
+                .lock()
+                .map_err(|_| invalid())?
+                .dispatcher
+                .queue_len(),
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn advisory_refuses_model_and_provider_drift_and_even_read_tool_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for pin in [
+            ("fixture", "other"),
+            ("other", "explicit"),
+            ("fixture", "explicit"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut response = harw_core::ModelResponse::text(fixture_verdict(&"ab".repeat(32)));
+            response.tool_calls.push(harw_tools::ToolCall {
+                id: harw_types::ToolCallId::from_str("fixture-read"),
+                name: harw_tools::ToolName::new("dod_status"),
+                arguments: serde_json::json!({}),
+            });
+            let owner = advisory_fixture(dir.path(), response, pin, || true)?;
+            let work = prepared_work(&owner, dir.path())?;
+            let outcome = owner.execute(work, CancelToken::new()).await;
+            assert!(outcome.result.is_err() && !outcome.retry);
+            assert!(owner.complete(outcome)?.is_none());
+            assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn advisory_rejects_suggestions_actions_and_withdrawn_admission_before_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for extra in [
+            serde_json::json!({"suggested_response":"contain"}),
+            serde_json::json!({"suggested_response":null}),
+            serde_json::json!({"executable":"fixture"}),
+            serde_json::json!({"bound_evidence":"ff".repeat(32)}),
+            serde_json::json!({}),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let current = Arc::new(AtomicBool::new(true));
+            let check = Arc::clone(&current);
+            let mut verdict: serde_json::Value =
+                serde_json::from_str(&fixture_verdict(&"ab".repeat(32)))?;
+            let fields = extra.as_object().ok_or_else(invalid)?;
+            verdict
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .extend(fields.clone());
+            let response = harw_core::ModelResponse::text(verdict.to_string());
+            let owner =
+                advisory_fixture(dir.path(), response, ("fixture", "explicit"), move || {
+                    check.load(Ordering::Acquire)
+                })?;
+            let work = prepared_work(&owner, dir.path())?;
+            let outcome = owner.execute(work, CancelToken::new()).await;
+            assert!(outcome.result.is_ok());
+            if fields.is_empty() {
+                current.store(false, Ordering::Release);
+            }
+            assert!(owner.complete(outcome)?.is_none());
+            assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn forged_digest_is_terminal_without_a_persisted_verdict()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2340,6 +2552,61 @@ mod tests {
         Ok(())
     }
 
+    fn loopback_config(
+        home: &Path,
+        listener: &tokio::net::TcpListener,
+    ) -> Result<harw_config::ResolvedConfig, Box<dyn std::error::Error>> {
+        let providers = home.join("providers");
+        fs::create_dir(&providers)?;
+        fs::write(
+            providers.join("fixture.toml"),
+            format!(
+                "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
+                listener.local_addr()?,
+            ),
+        )?;
+        let mut config = harw_config::discover_config(&[home.to_path_buf()])?;
+        config.harness.default_provider = Some("fixture".into());
+        config.harness.default_model = Some("explicit".into());
+        Ok(config)
+    }
+
+    #[tokio::test]
+    async fn advisory_withdrawal_before_dispatch_sends_no_http_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut config = loopback_config(dir.path(), &listener)?;
+        config.dod.dispatch.owner = true;
+        config.dod.triage.model = Some("fixture/explicit".into());
+        let allowed = Arc::new(AtomicBool::new(true));
+        let current = Arc::clone(&allowed);
+        let mut owner = fixture(dir.path())?;
+        owner.route = DodRoute::Triage(DodTriageSpawner::test_advisory_backend(
+            &config,
+            dir.path(),
+            move || current.load(Ordering::Acquire),
+        )?);
+        let work = prepared_work(&owner, dir.path())?;
+        allowed.store(false, Ordering::Release);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            owner.execute(work, CancelToken::new()),
+        )
+        .await?;
+        assert_eq!(outcome.result, Err(EGRESS_UNAVAILABLE));
+        assert!(!outcome.retry);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(owner.complete(outcome)?.is_none());
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn policy_withdrawal_between_tool_rounds_prevents_a_second_http_request()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2349,18 +2616,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let providers = dir.path().join("providers");
-        fs::create_dir(&providers)?;
-        fs::write(
-            providers.join("fixture.toml"),
-            format!(
-                "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
-                listener.local_addr()?,
-            ),
-        )?;
-        let mut config = harw_config::discover_config(&[dir.path().to_path_buf()])?;
-        config.harness.default_provider = Some("fixture".into());
-        config.harness.default_model = Some("explicit".into());
+        let config = loopback_config(dir.path(), &listener)?;
 
         let allowed = Arc::new(AtomicBool::new(true));
         let check = Arc::clone(&allowed);

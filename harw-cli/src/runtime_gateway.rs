@@ -506,6 +506,93 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn advisory_grant(
+    dod: &harw_config::DodSection,
+    pin: &str,
+    raw: Option<&str>,
+) -> Result<harw_session_host::dod_read::DodReadGrant, &'static str> {
+    if !dod.dispatch.owner
+        || dod.effective_watch_mode() != harw_config::DodWatchMode::Triage
+        || dod.triage.model.as_deref() != Some(pin)
+        || dod.triage.provider_and_model().is_none()
+    {
+        return Err(
+            "DoD advisory requires the matching configured triage route and dispatcher owner",
+        );
+    }
+    raw.and_then(harw_session_host::dod_read::DodReadGrant::parse)
+        .ok_or("DoD advisory requires a valid mobile read grant")
+}
+
+/// Recheck the enrolled Owner and pinned public key under the same shared
+/// device-policy lock used by authenticated reads. No phone session or answer
+/// grant is used to initiate model calls.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn advisory_authority(
+    home: &Path,
+    profile: &Path,
+    pin: &str,
+    grant: harw_session_host::dod_read::DodReadGrant,
+) -> Result<harw_session_host::dod_read::DodAuthority, &'static str> {
+    use crate::personal_uia_provision::{lock_current_remote, open_private};
+    use crate::session_serve_remote::{read_private_peer_pins, remote_state_dir};
+    use harw_session_host::dod_read::DodReadGrant;
+    let remote = profile
+        .join(crate::session_serve::STATE_DIR_NAME)
+        .join("remote");
+    let directory = open_private(&remote).map_err(|_| "DoD advisory enrollment unavailable")?;
+    let home = home.to_path_buf();
+    let pin = pin.to_owned();
+    Ok(Arc::new(move || {
+        if remote_state_dir(&home).as_ref().ok() != Some(&remote)
+            || std::env::var("HARW_DOD_ADVISORY_MODEL").as_deref() != Ok(pin.as_str())
+            || !std::env::var("HARW_DOD_MOBILE_READ_GRANT")
+                .ok()
+                .as_deref()
+                .and_then(DodReadGrant::parse)
+                .is_some_and(|current| grant.same_scope(&current))
+        {
+            return false;
+        }
+        let Ok(_policy) = lock_current_remote(&remote, &directory) else {
+            return false;
+        };
+        let Ok(pins) = read_private_peer_pins(&remote) else {
+            return false;
+        };
+        let Ok(scan) = harw_node_listener::DeviceRegistry::new(&remote).scan_bounded(1024 * 1024)
+        else {
+            return false;
+        };
+        let (tenant, device, node, key) = grant.scope();
+        let mut rows = scan
+            .records
+            .iter()
+            .filter(|row| row.device.as_str() == device || row.node_id.as_str() == node);
+        scan.rejected.is_empty()
+            && crate::session_listener::peer_key_fingerprints(&pins).get(node) == Some(key)
+            && rows.next().is_some_and(|row| {
+                !row.revoked
+                    && row.tier == PermissionTier::Owner
+                    && row.device.as_str() == device
+                    && row.node_id.as_str() == node
+                    && row.tenant.as_str() == tenant
+            })
+            && rows.next().is_none()
+    }))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "onion")))]
+fn advisory_authority(
+    _: &Path,
+    _: &Path,
+    _: &str,
+    _: harw_session_host::dod_read::DodReadGrant,
+) -> Result<harw_session_host::dod_read::DodAuthority, &'static str> {
+    Err("DoD advisory model needs the Linux Onion dispatcher build")
+}
+
 /// Bind DoD to the trusted home/profile service configuration, outside the
 /// project's provider, working directory and tool security context.
 #[cfg(target_os = "linux")]
@@ -535,18 +622,17 @@ pub(crate) fn mount_dod_watch(
     let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
         .map_err(|error| error.to_string())?;
     let dod = config.dod.clone();
-    if let Some(advisory) = advisory.as_deref() {
-        let requested = advisory
-            .split_once('/')
-            .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
-        if !dod.dispatch.owner
-            || dod.triage.provider_and_model() != Some(requested)
-            || dod.effective_watch_mode() != harw_config::DodWatchMode::Triage
-            || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
-        {
-            return Err("DoD advisory requires the matching configured triage route, dispatcher owner and read grant".into());
+    let authority = if let Some(pin) = advisory.as_deref() {
+        let raw = std::env::var("HARW_DOD_MOBILE_READ_GRANT").ok();
+        let grant = advisory_grant(&dod, pin, raw.as_deref())?;
+        let current = advisory_authority(home, profile, pin, grant)?;
+        if !current() {
+            return Err("DoD advisory mobile read grant is not current".into());
         }
-    }
+        Some((pin, current))
+    } else {
+        None
+    };
     let Some(route) = dod_route(&dod, || {
         if !triage_egress_ready() {
             return Err(EGRESS_UNAVAILABLE);
@@ -561,13 +647,17 @@ pub(crate) fn mount_dod_watch(
         let resolver =
             crate::secret_store::open_configured_secret_resolver_for_active_provider(home, &config)
                 .map_err(|_| "triage secret resolver unavailable")?;
-        DodTriageSpawner::from_config(
-            &config,
-            home,
-            resolver
-                .as_ref()
-                .map(|resolver| resolver as &dyn SecretResolver),
-        )
+        let secrets = resolver
+            .as_ref()
+            .map(|resolver| resolver as &dyn SecretResolver);
+        match authority {
+            Some((pin, current)) => {
+                DodTriageSpawner::advisory_from_config(&config, home, secrets, pin, move || {
+                    current()
+                })
+            }
+            None => DodTriageSpawner::from_config(&config, home, secrets),
+        }
     }) else {
         return Ok(None);
     };
@@ -604,6 +694,25 @@ fn dod_route(
 mod dod_mount_tests {
     use super::*;
     use harw_runtime::dod_watch::DodRoute;
+
+    #[test]
+    fn advisory_requires_the_exact_configured_pin_owner_and_parsed_mobile_grant() {
+        let mut dod = harw_config::DodSection::default();
+        let pin = "fixture/explicit";
+        let grant = format!("tenant phone peer {}", "ab".repeat(32));
+        dod.triage.model = Some(pin.into());
+        assert!(advisory_grant(&dod, pin, Some(&grant)).is_err());
+        dod.dispatch.owner = true;
+        assert!(advisory_grant(&dod, pin, Some(&grant)).is_ok());
+        for raw in [None, Some(""), Some("tenant phone peer short")] {
+            assert!(advisory_grant(&dod, pin, raw).is_err());
+        }
+        for other in ["other/explicit", "fixture/other", "explicit"] {
+            assert!(advisory_grant(&dod, other, Some(&grant)).is_err());
+        }
+        dod.watch.mode = harw_config::DodWatchMode::Notify;
+        assert!(advisory_grant(&dod, pin, Some(&grant)).is_err());
+    }
 
     #[test]
     fn explicitly_requested_malformed_dod_owner_config_fails_closed() {

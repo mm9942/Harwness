@@ -71,7 +71,8 @@ internal fun MissionHeader(
     } + PANEL_CHROME
     val imeVisible = WindowInsets.isImeVisible
     val agentCount = activeAgents(agents)
-    val jobCount = activeJobs(jobs)
+    val jobRows = remember(agents, jobs) { missionJobRows(agents, jobs) }
+    val jobCount = activeJobs(jobRows)
     val now = rememberMissionTicker(agentCount > 0, agents.firstOrNull()?.startedMs)
     // An idle first snapshot must not pin the panel closed for the whole session.
     var expansionOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -114,7 +115,7 @@ internal fun MissionHeader(
             ).dp
             Row(horizontalArrangement = Arrangement.spacedBy(SPACING)) {
                 AgentsCard(agents, now, Modifier.weight(1f).height(cardHeight))
-                JobsCard(jobs, Modifier.weight(1f).height(cardHeight))
+                JobsCard(jobRows, Modifier.weight(1f).height(cardHeight))
             }
         }
         ReasoningPanel(reasoning, activeAgents(agents))

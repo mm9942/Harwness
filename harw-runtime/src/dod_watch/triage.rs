@@ -12,7 +12,7 @@ use harw_ops::dod::{self, DodBackend, DodService, DodSnapshot};
 use harw_protocol::items::ToolCallResult;
 use harw_provider_http::{ExactRequestAdmission, SecretResolver};
 
-use super::{EGRESS_UNAVAILABLE, triage_egress_ready};
+use super::{EGRESS_UNAVAILABLE, advisory, triage_egress_ready};
 use harw_registry_defaults::profile::DOD_TRIAGE_ROLE_TOOLS;
 use harw_tools::{ToolExecutionContext, ToolOutput};
 use harw_types::cancel::CancelToken;
@@ -23,7 +23,14 @@ const MAX_CALLS: usize = 6;
 const MAX_RESULT_BYTES: usize = 4096;
 const MAX_VERDICT_BYTES: usize = 16 * 1024;
 
-/// One explicitly pinned model and the complete read-only triage registry.
+type Admission = Arc<dyn Fn() -> bool + Send + Sync>;
+
+enum Scope {
+    ReadOnly(harw_authority::SandboxSpec),
+    Advisory(Admission),
+}
+
+/// One pinned model. Only ordinary PL-100 triage has an execution context.
 pub struct DodTriageSpawner {
     provider: Arc<dyn ModelProvider>,
     provider_id: ProviderId,
@@ -31,7 +38,7 @@ pub struct DodTriageSpawner {
     model_label: String,
     max_tokens: u32,
     effort: Option<ReasoningEffort>,
-    sandbox: harw_authority::SandboxSpec,
+    scope: Scope,
 }
 
 impl DodTriageSpawner {
@@ -40,6 +47,39 @@ impl DodTriageSpawner {
         config: &ResolvedConfig,
         home: &Path,
         resolver: Option<&dyn SecretResolver>,
+    ) -> Result<Self, &'static str> {
+        Self::configured(config, home, resolver, None)
+    }
+
+    /// Build the tool-free variant only for an independently selected, matching
+    /// pin. The gateway supplies the exact read-grant check for this owner.
+    pub fn advisory_from_config(
+        config: &ResolvedConfig,
+        home: &Path,
+        resolver: Option<&dyn SecretResolver>,
+        pin: &str,
+        read_granted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        if !config.dod.dispatch.owner
+            || config.dod.effective_watch_mode() != harw_config::DodWatchMode::Triage
+            || config.dod.triage.model.as_deref() != Some(pin)
+            || config.dod.triage.provider_and_model().is_none()
+            || pin.len() > harw_session_store::dod_verdict::MAX_MODEL_CHARS
+        {
+            return Err("DoD advisory requires an exact configured provider and model");
+        }
+        let current: Admission = Arc::new(move || read_granted() && triage_egress_ready());
+        if !current() {
+            return Err(EGRESS_UNAVAILABLE);
+        }
+        Self::configured(config, home, resolver, Some(current))
+    }
+
+    fn configured(
+        config: &ResolvedConfig,
+        home: &Path,
+        resolver: Option<&dyn SecretResolver>,
+        advisory: Option<Admission>,
     ) -> Result<Self, &'static str> {
         let triage = &config.dod.triage;
         let (provider_id, model_id) = triage
@@ -61,24 +101,33 @@ impl DodTriageSpawner {
         if model.is_none() && !provider.models.iter().any(|id| id == model_id) {
             return Err("triage model is not available on the configured provider");
         }
-        if model.is_some_and(|row| row.capabilities.tool_calling == Some(false)) {
-            return Err("triage model cannot use required read-only tools");
-        }
         let max_tokens = triage.max_tokens.unwrap_or(DEFAULT_TOKENS);
-        let minimum = ModelRequest::new(
-            LoadedInstructions::default(),
-            Vec::new(),
-            ConversationHistory::new(),
-            read_tools(None).tools(),
-        );
-        if u64::from(max_tokens)
-            <= harw_core::context_budget::estimate_request_tokens(
-                &minimum,
-                &harw_core::context_budget::TokenCalibration::default(),
+        let (scope, admission) = if let Some(current) = advisory {
+            let check = Arc::clone(&current);
+            (
+                Scope::Advisory(current),
+                ExactRequestAdmission::new(move || check()),
             )
-        {
-            return Err("triage token budget cannot admit the required read-only tools");
-        }
+        } else {
+            if model.is_some_and(|row| row.capabilities.tool_calling == Some(false)) {
+                return Err("triage model cannot use required read-only tools");
+            }
+            let minimum = ModelRequest::new(
+                LoadedInstructions::default(),
+                Vec::new(),
+                ConversationHistory::new(),
+                read_tools(None).tools(),
+            );
+            if u64::from(max_tokens) <= prompt_cost(&minimum) {
+                return Err("triage token budget cannot admit the required read-only tools");
+            }
+            let sandbox = crate::sandbox::root_sandbox(crate::EntryKind::GatewayDream, home)
+                .map_err(|_| "triage read-only runtime is unavailable")?;
+            (
+                Scope::ReadOnly(sandbox),
+                ExactRequestAdmission::new(triage_egress_ready),
+            )
+        };
         let mut exact = config.clone();
         exact.harness.default_provider = Some(provider_id.into());
         exact.harness.default_model = Some(model_id.into());
@@ -89,22 +138,41 @@ impl DodTriageSpawner {
             home,
             resolver,
             None,
-            Some(ExactRequestAdmission::new(triage_egress_ready)),
+            Some(admission),
         )
         .map_err(|_| "triage provider could not be built with the configured route and budget")?;
-        let sandbox = crate::sandbox::root_sandbox(crate::EntryKind::GatewayDream, home)
-            .map_err(|_| "triage read-only runtime is unavailable")?;
+        let provider_id = ProviderId::from(provider_id);
+        let model_id = ModelId::from(model_id);
+        let model_label = format!("{}/{}", provider_id.as_str(), model_id.as_str());
+        let mut provider: Arc<dyn ModelProvider> = Arc::from(backend);
+        if matches!(&scope, Scope::Advisory(_)) {
+            // Use the exact, single-endpoint backend above, never a fallback router.
+            if provider
+                .pinned_provider_id()
+                .is_some_and(|pin| pin != provider_id.as_str())
+                || provider
+                    .pinned_model_id()
+                    .is_some_and(|pin| pin != model_id.as_str())
+            {
+                return Err("DoD advisory provider pin mismatch");
+            }
+            provider = Arc::new(harw_core::PinnedModelProvider::new(
+                provider,
+                Some(provider_id.clone()),
+                Some(model_id.clone()),
+            ));
+        }
         Ok(Self {
-            provider: Arc::from(backend),
-            provider_id: ProviderId::from(provider_id),
-            model_id: ModelId::from(model_id),
-            model_label: format!("{provider_id}/{model_id}"),
+            provider,
+            provider_id,
+            model_id,
+            model_label,
             max_tokens,
             effort: triage
                 .effort
                 .as_deref()
                 .and_then(|effort| effort.parse().ok()),
-            sandbox,
+            scope,
         })
     }
 
@@ -120,7 +188,10 @@ impl DodTriageSpawner {
             model_label: "fixture/explicit".into(),
             max_tokens: 8192,
             effort: None,
-            sandbox: crate::sandbox::root_sandbox(crate::EntryKind::GatewayDream, home)?,
+            scope: Scope::ReadOnly(crate::sandbox::root_sandbox(
+                crate::EntryKind::GatewayDream,
+                home,
+            )?),
         })
     }
 
@@ -128,12 +199,43 @@ impl DodTriageSpawner {
         &self.model_label
     }
 
+    #[cfg(test)]
+    pub(super) fn test_advisory(&mut self, current: impl Fn() -> bool + Send + Sync + 'static) {
+        self.scope = Scope::Advisory(Arc::new(current));
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_advisory_backend(
+        config: &ResolvedConfig,
+        home: &Path,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        Self::configured(config, home, None, Some(Arc::new(current)))
+    }
+
+    pub(super) fn is_advisory(&self) -> bool {
+        matches!(&self.scope, Scope::Advisory(_))
+    }
+
+    pub(super) fn admitted(&self) -> bool {
+        match &self.scope {
+            Scope::ReadOnly(_) => triage_egress_ready(),
+            Scope::Advisory(current) => current(),
+        }
+    }
+
     pub(super) async fn run(
         &self,
         job: &TriageJob,
-        snapshot: DodSnapshot,
+        snapshot: Option<DodSnapshot>,
         cancel: CancelToken,
     ) -> Result<String, &'static str> {
+        let sandbox = match &self.scope {
+            Scope::Advisory(_) if snapshot.is_none() => return self.classify(job, cancel).await,
+            Scope::Advisory(_) => return Err("DoD advisory cannot accept a snapshot"),
+            Scope::ReadOnly(sandbox) => sandbox,
+        };
+        let snapshot = snapshot.ok_or("triage snapshot unavailable")?;
         let incomplete = snapshot
             .findings
             .as_ref()
@@ -154,7 +256,7 @@ impl DodTriageSpawner {
             return Err("triage tool registry unavailable");
         }
         let session = SessionId::new();
-        let context = ToolExecutionContext::new(session, TurnId::new(), self.sandbox.clone())
+        let context = ToolExecutionContext::new(session, TurnId::new(), sandbox.clone())
             .with_cancel(cancel.clone());
         let instructions = LoadedInstructions {
             system_prompt: format!(
@@ -193,10 +295,7 @@ impl DodTriageSpawner {
             request.provider_id = Some(self.provider_id.clone());
             request.model_id = Some(self.model_id.clone());
             request.reasoning_effort = self.effort;
-            let estimated_prompt = harw_core::context_budget::estimate_request_tokens(
-                &request,
-                &harw_core::context_budget::TokenCalibration::default(),
-            );
+            let estimated_prompt = prompt_cost(&request);
             let output_cap = remaining
                 .checked_sub(estimated_prompt)
                 .filter(|tokens| *tokens != 0)
@@ -251,6 +350,50 @@ impl DodTriageSpawner {
         }
         Err("triage tool call budget exhausted")
     }
+
+    async fn classify(&self, job: &TriageJob, cancel: CancelToken) -> Result<String, &'static str> {
+        if self.provider.pinned_provider_id().as_deref() != Some(self.provider_id.as_str())
+            || self.provider.pinned_model_id().as_deref() != Some(self.model_id.as_str())
+        {
+            return Err("DoD advisory provider pin mismatch");
+        }
+        let mut request = advisory::request(job);
+        request.provider_id = Some(self.provider_id.clone());
+        request.model_id = Some(self.model_id.clone());
+        request.reasoning_effort = self.effort;
+        let budget = u64::from(self.max_tokens);
+        let remaining = budget
+            .checked_sub(prompt_cost(&request))
+            .filter(|tokens| *tokens > 0)
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .ok_or("advisory budget exhausted")?;
+        request.max_output_tokens = Some(remaining.min(advisory::OUTPUT_TOKENS));
+        request.cancel = Some(cancel);
+        let response = self.provider.respond(request).await.map_err(|error| {
+            if ExactRequestAdmission::is_denied(&error) {
+                EGRESS_UNAVAILABLE
+            } else {
+                "advisory model request failed"
+            }
+        })?;
+        if !response.is_final()
+            || response.stop != harw_core::model::StopReason::EndTurn
+            || response.usage.fresh_tokens() > budget
+        {
+            return Err("advisory requires one complete text verdict");
+        }
+        response
+            .message
+            .filter(|text| !text.is_empty() && text.len() <= MAX_VERDICT_BYTES)
+            .ok_or("missing or oversized advisory verdict")
+    }
+}
+
+fn prompt_cost(request: &ModelRequest) -> u64 {
+    harw_core::context_budget::estimate_request_tokens(
+        request,
+        &harw_core::context_budget::TokenCalibration::default(),
+    )
 }
 
 struct CapturedSnapshot(DodSnapshot);

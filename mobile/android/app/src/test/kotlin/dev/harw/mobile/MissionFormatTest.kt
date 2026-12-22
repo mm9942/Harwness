@@ -112,6 +112,38 @@ class MissionFormatTest {
     }
 
     @Test
+    fun compactJobsKeepActiveRowsAndThreeLatestCompletionsWithoutTrimmingHistory() {
+        val history = (1..60).map { index ->
+            job(if (index % 6 == 0) "failed" else "done").copy(
+                workId = "j$index", updatedMs = index.toULong(),
+            )
+        }
+        val jobs = listOf(job("suspended").copy(workId = "s")) + history +
+            job("running").copy(workId = "r")
+        val rows = missionJobRows(emptyList(), jobs)
+        assertEquals(listOf("s", "r", "j60", "j59", "j58"), rows.map { it.workId })
+        assertEquals(2, activeJobs(rows))
+        assertEquals(62, jobs.size)
+        assertEquals(10, jobs.count { it.state == "failed" })
+    }
+
+    @Test
+    fun compactJobsOnlyHideChildrenRepresentedInTheSamePhase() {
+        val agents = listOf(
+            agent(MobileAgentState.RUNNING).copy(id = "root"),
+            agent(MobileAgentState.WAITING).copy(id = "live", parent = "root"),
+            agent(MobileAgentState.DONE).copy(id = "done", parent = "root"),
+        )
+        fun child(id: String, state: String) = job(state).copy(workId = id, kind = "agent")
+        val matched = listOf(child("live", "running"), child("done", "completed"))
+        assertEquals(emptyList<MobileJob>(), missionJobRows(agents, matched))
+        val pending = listOf(child("live", "failed"), child("done", "running"), child("pending", "admitted"))
+        assertEquals(listOf("done", "pending", "live"), missionJobRows(agents, pending).map { it.workId })
+        val unrelated = listOf(job("running").copy(workId = "live"), child("root", "running"))
+        assertEquals(unrelated, missionJobRows(agents, unrelated))
+    }
+
+    @Test
     fun countsNonTerminalJobsCaseInsensitively() {
         val jobs = listOf(
             job("running"),

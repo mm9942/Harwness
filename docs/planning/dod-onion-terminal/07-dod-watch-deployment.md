@@ -46,6 +46,26 @@ authenticated identity and revocation on reads and answers, and requires
 the separate answer grant to resolve a question. Local Android device
 authentication is a UI gate, not remotely attested Warden approval.
 
+## Tool-free advisory and read-only triage
+
+The usual PL-100 triage worker has six read-only tools over its bounded
+snapshot. To run a narrower classifier on a Linux Onion dispatcher, set
+`HARW_DOD_ADVISORY_MODEL` to the exact `provider/model` declared in
+`dod.triage.model`. Configure the protected dispatcher owner, triage mode,
+provider egress and an explicit `HARW_DOD_MOBILE_READ_GRANT` for one current
+pinned Owner device. An answer grant is unnecessary. The gateway rejects a
+mismatched route and a stale or ambiguous enrollment. A gateway connected
+to a separate owner cannot configure that owner's model.
+
+Advisory sends the finding ID, evidence digest, rule, severity and status
+markers to the selected provider. It offers no tools or raw snapshot. The
+worker admits one request at a time with a twelve-second deadline and at
+most 1,024 output tokens. It rechecks admission before transport and again
+before recording the classification. Tool calls, executable suggestions,
+unexpected fields and stale evidence are rejected. Both modes use the same
+owner queue, durable cursor and verdict store. A classification has no
+authority to approve a defense.
+
 ## Optional background wake notifications (M6)
 
 Leave all three wake variables unset for direct-only DoD notifications.

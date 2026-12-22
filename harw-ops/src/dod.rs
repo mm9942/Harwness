@@ -922,12 +922,17 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             *count = count.saturating_add(1);
         }
     }
+    let distinct = counts.len();
     let mut scopes: Vec<ScopeCount> = counts
         .into_iter()
-        .map(|((scope, observation), count)| ScopeCount {
-            scope: bounded(scope),
-            observation,
-            count,
+        .filter_map(|((scope, observation), count)| {
+            // A shortened or escaped path can name a different cgroup.
+            let display = bounded(scope);
+            (display == scope).then_some(ScopeCount {
+                scope: display,
+                observation,
+                count,
+            })
         })
         .collect();
     scopes.sort_by(|left, right| {
@@ -937,8 +942,8 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             .then_with(|| left.scope.cmp(&right.scope))
             .then_with(|| left.observation.cmp(&right.observation))
     });
-    let other = scopes.len().saturating_sub(MAX_ATTENTION_SCOPES);
     scopes.truncate(MAX_ATTENTION_SCOPES);
+    let other = distinct.saturating_sub(scopes.len());
     (scopes, other)
 }
 
@@ -1692,19 +1697,17 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
         ),
         ("cgroup_kid", json!(line.cgroup_kid)),
         ("scope_obfuscated", json!(line.scope_obfuscated)),
+        ("scope_digest", json!(line.scope_identity())),
+        ("process_digest", json!(line.process_identity())),
+        ("config_digest", json!(line.config_digest)),
+        (
+            "listener_history_digest",
+            json!(line.listener_history_digest),
+        ),
         ("verdict", Value::Null),
     ];
     for (key, value) in fields {
         object.insert(key.to_owned(), value);
-    }
-    if let Some(digest) = line.config_digest {
-        object.insert("config_digest".to_owned(), json!(digest));
-    }
-    if let Some(digest) = line.listener_history_digest {
-        object.insert("listener_history_digest".to_owned(), json!(digest));
-    }
-    if let Some(digest) = line.process_identity() {
-        object.insert("process_digest".to_owned(), json!(digest));
     }
 }
 
@@ -1718,7 +1721,9 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
 /// verdict binds to), `dedup_key`, `occurrences`, `first_seen`, `kind`,
 /// `hardness`, `cgroup_kid`, `scope_obfuscated`, and `verdict` (always
 /// `null` until the verdict store of PL-100 phase 2 exists). Fields a v1/v2
-/// line lacks are `null`. Without the evidence card, which only
+/// line lacks are `null`. Scope, process, configuration and learned listener
+/// history digests are `null` when unknown. Their presence does not verify
+/// export custody or operator approval. Without the evidence card, which only
 /// [`finding_detail_view`] carries (a card may be 4 KiB; a list of them
 /// would flood the model context). Free text is [`bounded`].
 ///
@@ -5012,6 +5017,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_scope_is_counted_but_never_used_for_job_matching() -> TestResult {
+        let mut snapshot = scoped_snapshot()?;
+        let scope = format!("/harw.slice/{}", "x".repeat(MAX_FIELD_CHARS));
+        let tail = snapshot.findings.as_mut().ok_or(TestError::Missing("tail"))?;
+        tail.lines = vec![scoped("a", "high", "2026-09-27T09:00:00Z", Some(&scope))?];
+        assert_eq!(attention_scopes(&snapshot), (Vec::new(), 1));
+        Ok(())
+    }
+
+    #[test]
     fn attention_lists_high_and_critical_scopes_of_the_window() -> TestResult {
         let snapshot = scoped_snapshot()?;
         let (scopes, other) = attention_scopes(&snapshot);
@@ -6857,6 +6872,8 @@ mod tests {
             ("/findings/0/kind", json!("rule_triggered")),
             ("/findings/0/hardness", json!("observed")),
             ("/findings/0/cgroup_kid", json!(4242)),
+            ("/findings/0/scope_digest", Value::Null),
+            ("/findings/0/process_digest", Value::Null),
             ("/findings/0/scope_obfuscated", json!(false)),
             ("/findings/0/verdict", Value::Null),
             ("/query/id", json!(F1)),
@@ -6901,6 +6918,10 @@ mod tests {
             "kind",
             "hardness",
             "cgroup_kid",
+            "scope_digest",
+            "process_digest",
+            "config_digest",
+            "listener_history_digest",
             "verdict",
         ] {
             assert_eq!(legacy.get(key), Some(&Value::Null), "{key}: {legacy}");

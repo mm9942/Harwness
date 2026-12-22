@@ -14,7 +14,7 @@
 //! [`correlate_counts`] applies the same rules to per-scope counts (the
 //! high/critical scopes of `dod.status`), which the TUI job badge uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -161,13 +161,24 @@ fn exact_observation<J: JobCgroup>(
 }
 
 /// Each normalized path maps to its job's first row, or to `None` if
-/// different job ids claim it. Repeated rows cannot resolve a conflict.
+/// different jobs claim it or a job supplies conflicting launch evidence.
 fn job_components<J: JobCgroup>(jobs: &[J]) -> HashMap<Vec<&str>, Option<usize>> {
     let mut rows = HashMap::new();
     let mut paths = HashMap::new();
+    let mut ambiguous = HashSet::new();
     for (index, job) in jobs.iter().enumerate() {
         let row = *rows.entry(job.job_id()).or_insert(index);
-        let Some(parts) = job.cgroup_path().and_then(components) else {
+        let parts = job.cgroup_path().and_then(components);
+        if row != index
+            && jobs.get(row).is_some_and(|first| {
+                first.cgroup_observation() != job.cgroup_observation()
+                    || (job.cgroup_observation().is_some()
+                        && first.cgroup_path().and_then(components) != parts)
+            })
+        {
+            ambiguous.insert(row);
+        }
+        let Some(parts) = parts else {
             continue;
         };
         if parts.is_empty() {
@@ -181,6 +192,12 @@ fn job_components<J: JobCgroup>(jobs: &[J]) -> HashMap<Vec<&str>, Option<usize>>
                 }
             })
             .or_insert(Some(row));
+    }
+    // Keep disputed paths in the map so a parent cannot inherit them.
+    for owner in paths.values_mut() {
+        if owner.is_some_and(|row| ambiguous.contains(&row)) {
+            *owner = None;
+        }
     }
     paths
 }
@@ -384,6 +401,18 @@ mod tests {
             correlate_counts(std::slice::from_ref(&counts), &jobs),
             [("job".to_owned(), 2)]
         );
+        for conflict in [
+            RuntimeJob("job", SCOPE, None),
+            RuntimeJob("job", SCOPE, Some(harw_types::ContentDigest::of(b"other"))),
+            RuntimeJob("job", "/other", Some(observation)),
+        ] {
+            let mut rows = [RuntimeJob("job", SCOPE, Some(observation)), conflict];
+            for _ in 0..2 {
+                assert!(correlate(std::slice::from_ref(&line), &rows).is_empty());
+                assert!(correlate_counts(std::slice::from_ref(&counts), &rows).is_empty());
+                rows.reverse();
+            }
+        }
         line.cgroup_kid = Some(124);
         counts.observation = line.scope_identity();
         assert!(counts.observation.is_some());
@@ -482,6 +511,12 @@ mod tests {
                 "cgroup_kid": 42,
             });
             findings.push(serde_json::from_value(line)?);
+        }
+        // A v3 kernel number without a boot identity cannot prove even
+        // the exact path. Only the legacy path-only case can match it.
+        assert!(correlate(&findings, &jobs).is_empty());
+        for line in &mut findings {
+            line.cgroup_kid = None;
         }
         assert_eq!(
             correlate(&findings, &jobs),
