@@ -1,8 +1,6 @@
-//! Compatibility entry point for the filesystem probe.
-//!
-//! Live collection is unavailable pending a descriptor-free fanotify
-//! source and Linux VM acceptance. The CLI and metadata fixtures remain
-//! available for the eventual replacement.
+//! The installed filesystem probe remains inactive. An explicit Linux
+//! disposable-VM mode exercises metadata-only directory watches without
+//! fanotify event file descriptors, file contents or process attribution.
 
 #![forbid(unsafe_code)]
 
@@ -17,8 +15,9 @@ mod error;
 #[cfg(test)]
 #[allow(dead_code, reason = "retained sandbox fixtures for the future source")]
 mod landlock;
-#[cfg(test)]
-#[allow(dead_code, reason = "retained push-only wire fixtures")]
+#[cfg(target_os = "linux")]
+mod metadata;
+#[cfg(any(test, target_os = "linux"))]
 mod sink;
 #[cfg(test)]
 mod source;
@@ -48,7 +47,7 @@ use error::ProbeError;
 /// initialisiert `tracing` und delegiert an [`run`].
 ///
 /// # Returns
-/// Live collection exits unsuccessfully before opening any sensor source.
+/// The ordinary service invocation refuses to start any kernel source.
 /// Der `completions`-Unterbefehl endet mit `ExitCode::SUCCESS` bzw.
 /// `ExitCode::FAILURE`, bevor Socket, Landlock oder Sensoren angefasst werden.
 fn main() -> ExitCode {
@@ -167,8 +166,14 @@ fn run_completions(args: &harw_completions::CompletionsArgs) -> Result<(), Probe
     Ok(())
 }
 
-/// Refuses startup before loading config, connecting, or opening the kernel source.
-fn run(_cli: Cli, _sentinel_socket: &Path) -> Result<(), ProbeError> {
+/// Old service invocations and non-Linux targets never enter the collector.
+fn run(cli: Cli, sentinel_socket: &Path) -> Result<(), ProbeError> {
+    #[cfg(target_os = "linux")]
+    if cli.metadata_only {
+        return metadata::run(&cli, sentinel_socket);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cli, sentinel_socket);
     Err(ProbeError::FanotifySourceUnavailable)
 }
 

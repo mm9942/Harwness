@@ -1,7 +1,7 @@
 [package]
 publish.workspace = true
 name = "harw-probe-fs"
-description = "Filesystem probe compatibility command with metadata fixtures"
+description = "Disabled filesystem probe with an unprivileged Linux VM metadata mode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,16 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 clap = { version = "4.6.1", features = ["derive"] }
 harw-completions = { path = "../../../harw-completions", features = ["clap-args"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+harw-dod-signals = { path = "../harw-dod-signals" }
+harw-types = { path = "../../../harw-types" }
+jiff = { workspace = true }
+rustix = { workspace = true, features = ["net", "fs", "process", "thread"] }
+landlock = "0.4.7"
+serde_json = { workspace = true }
+libc = "0.2.190"
+seccompiler = { workspace = true }
 
 [dev-dependencies]
 harw-dod-fsmon = { path = "../harw-dod-fsmon" }

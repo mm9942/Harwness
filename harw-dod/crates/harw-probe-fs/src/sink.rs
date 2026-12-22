@@ -1,210 +1,139 @@
-//! Push-only-Senke: verbindet sich zum Sentinel-Socket und sendet, ohne je
-//! zurückzulesen.
+//! Push-only metadata events for the disposable Linux guest.
 //!
-//! # Die tragende Eigenschaft
-//! [`EventSink`] hat **genau eine** Methode, [`EventSink::send`], und diese
-//! nimmt ausschließlich Daten **entgegen** — sie liefert nichts vom
-//! Sentinel zurück, außer einem `Result`, das nur Erfolg/Fehler des
-//! eigenen Sendevorgangs meldet. Es gibt kein `poll_command`, kein
-//! `next_instruction`, keine Methode, über die der Sentinel diesem Prozess
-//! irgendetwas mitteilen könnte. Ein Prozess mit `CAP_SYS_ADMIN`, der
-//! Nachrichten annimmt, ist ein Angriffsziel; einer, der nur sendet, ist
-//! keins.
+//! The VM fixture owns a protected Unix `SOCK_SEQPACKET` listener. Connect
+//! and authenticate it before confinement. Afterwards the only operation on
+//! the connected descriptor is a nonblocking, single-record send. There is
+//! no listener, command channel, retry queue or fallback destination here.
+//! The installed filesystem probe remains disabled.
 //!
-//! **Woran ein späterer Leser das prüft, ohne diese Datei zu lesen:**
-//! `src/push_only_guard.rs` durchsucht den Quelltext jeder
-//! Implementierungsdatei dieser Crate (außer sich selbst) nach den beiden
-//! Bezeichnern, die einen Empfangspfad ausmachen würden — der
-//! Unix-Socket-Empfangsfunktion und der Funktion, die einen Puffer bis zum
-//! Streamende einliest. Keiner der beiden kommt in dieser Crate vor; der
-//! Test schlägt fehl, sobald das nicht mehr stimmt.
-//!
-//! # Die Gegenstelle: `harw-sentinel::ipc`
-//! Der Sentinel (Knoten AW2-19) hört bereits auf genau diesem Socket
-//! (`harw-sentinel/src/ipc.rs::IpcListener`, `SOCK_SEQPACKET`, ein
-//! kanonisches JSON-Dokument je `harw_dod_signals::SecurityEvent` als eine
-//! Nachricht). [`SentinelSink`] ist die Gegenstelle: `connect()` statt
-//! `bind()`/`listen()`/`accept()`, `send()` statt der entsprechenden
-//! Empfangsfunktion der Gegenstelle (siehe `src/push_only_guard.rs` für den
-//! genauen Bezeichner, den diese Crate nicht verwenden darf). Diese Datei
-//! wurde gegen dieselbe, dort bereits verwendete `rustix`-API geschrieben
-//! (`docs.rs/rustix/1.1.4`), aber **nie gegen einen echten Socket
-//! ausgeführt** — dieser Knoten darf kein `cargo` ausführen und keinen
-//! echten Socket öffnen (zentrale, sequenzielle Verifikation;
-//! Aufgabenstellung: „öffne … keinen echten Socket").
-//!
-//! # Ohne `unsafe`
-//! `rustix::net` deckt `socket`, `connect` und `send` bereits sicher ab —
-//! jede hier verwendete Funktion ist ein normaler, sicherer Aufruf. Dieser
-//! Knoten hat die genauen Funktionssignaturen in der gepinnten Fassung
-//! 1.1.4 nachgeprüft, bevor er diese Datei geschrieben hat: derselbe
-//! Unterschied zu fanotify wie bei Landlock (siehe [`crate::source`]- und
-//! [`crate::landlock`]-Moduldoku) — keine Sprachbarriere, sondern eine
-//! Bibliothek, die diese Operation tatsächlich anbietet.
-//!
-//! # Wire-Format
-//! Jede Nachricht ist ein kanonisches JSON-Dokument eines
-//! `harw_dod_signals::SecurityEvent`, über [`serde_json::to_vec`] kodiert —
-//! derselbe Vertrag, den die Ereignis-Entgegennahme von
-//! `harw-sentinel::ipc::IpcConnection` auf der Empfangsseite voraussetzt.
-//! `SOCK_SEQPACKET` überträgt jede [`EventSink::send`]-Nutzlast
-//! als eine eigenständige Nachricht; diese Sonde reicht deshalb nie mehr
-//! als ein Ereignis in einem Aufruf durch.
-//!
-//! # Exportierte Typen
-//! [`EventSink`], [`SentinelSink`], [`build_sentinel_sink`].
-//!
-//! # Nebenläufigkeit
-//! `EventSink: Send + Sync` — [`SentinelSink`] hält nur einen
-//! `rustix::fd::OwnedFd` ohne innere Veränderlichkeit und kann hinter `Arc`
-//! gehalten werden.
-//!
-//! # Fehler
-//! [`crate::error::ProbeError::SentinelConnectFailed`] aus
-//! [`SentinelSink::connect`]/[`build_sentinel_sink`];
-//! [`crate::error::ProbeError::SentinelSendFailed`] und
-//! [`crate::error::ProbeError::EventEncodeFailed`] aus
-//! [`EventSink::send`].
-//!
-//! # Examples
-//! ```rust,ignore
-//! use crate::sink::build_sentinel_sink;
-//! use std::path::Path;
-//!
-//! let sink = build_sentinel_sink(Path::new("/run/harw-sentinel.sock"))?;
-//! # Ok::<(), crate::error::ProbeError>(())
-//! ```
+//! See `push_only_guard.rs` for the source checks and `harw-sentinel::ipc`
+//! for the existing JSON encoding of one SecurityEvent per packet.
 
 use std::path::Path;
 
 use harw_dod_signals::SecurityEvent;
+#[cfg(target_os = "linux")]
 use rustix::fd::OwnedFd;
 
 use crate::error::ProbeError;
 
-/// Eine Senke, die Sicherheitsereignisse ausschließlich sendet.
-///
-/// # Description
-/// Siehe Moduldoku, Abschnitt „Die tragende Eigenschaft": genau eine
-/// Methode, kein Empfangspfad ist über diese Schnittstelle ausdrückbar.
+/// A sink takes one shaped event and reports only local transmission status.
 pub trait EventSink: Send + Sync {
-    /// Sendet ein geformtes Ereignis an den Sentinel.
-    ///
-    /// # Arguments
-    /// - `event` (`&harw_dod_signals::SecurityEvent`): das bereits geformte
-    ///   Ereignis, wie es `harw_dod_fsmon::shape_event` liefert. Trägt nie
-    ///   Dateiinhalt (siehe Typ-Doku von `SecurityEvent`).
-    ///
-    /// # Returns
-    /// `Ok(())`, wenn das Ereignis erfolgreich übertragen wurde.
-    ///
-    /// # Errors
-    /// Implementierungsabhängig; [`SentinelSink`] meldet
-    /// [`crate::error::ProbeError::EventEncodeFailed`] und
-    /// [`crate::error::ProbeError::SentinelSendFailed`].
     fn send(&self, event: &SecurityEvent) -> Result<(), ProbeError>;
 }
 
-/// Kodiert ein Ereignis als das kanonische Wire-Format (JSON).
-///
-/// # Description
-/// Eigene Funktion statt eines Inline-Aufrufs, damit sie ohne Socket
-/// getestet werden kann (siehe Tests unten) — dieselbe Kodierung, die die
-/// Ereignis-Entgegennahme von `harw-sentinel::ipc::IpcConnection` auf der
-/// Empfangsseite voraussetzt.
-///
-/// # Arguments
-/// - `event` (`&harw_dod_signals::SecurityEvent`): das zu kodierende
-///   Ereignis.
-///
-/// # Returns
-/// Die UTF-8-kodierten JSON-Bytes dieses Ereignisses.
-///
-/// # Errors
-/// [`ProbeError::EventEncodeFailed`]: wenn die Serialisierung scheitert
-/// (laut `serde_json`-Dokumentation nur bei einem fehlerhaften
-/// `Serialize`-Impl — für `SecurityEvent` in der Praxis unerreichbar, aber
-/// nicht per Typ ausgeschlossen).
-fn encode_event(event: &SecurityEvent) -> Result<Vec<u8>, ProbeError> {
-    Ok(serde_json::to_vec(event)?)
+// Match the per-message buffer in harw-sentinel/src/ipc.rs. A Linux path
+// may expand under JSON escaping. Fail before sending a partial packet.
+const PACKET_BYTES: usize = 16_384;
+
+fn encode_event<'a>(event: &SecurityEvent, packet: &'a mut [u8]) -> Result<&'a [u8], ProbeError> {
+    let mut free = &mut *packet;
+    serde_json::to_writer(&mut free, event).map_err(|_| ProbeError::MetadataUnavailable)?;
+    let remaining = free.len();
+    packet
+        .get(..packet.len().saturating_sub(remaining))
+        .ok_or(ProbeError::MetadataUnavailable)
 }
 
-/// Eine verbundene Senke, die Ereignisse über einen `SOCK_SEQPACKET`-Unix-
-/// Socket an den Sentinel sendet.
-///
-/// # Description
-/// **Push-only als Typ-Eigenschaft:** dieser Typ hat bewusst keine
-/// Empfangsmethode und keine Möglichkeit, eine bereits gesendete Nachricht
-/// zu widerrufen — siehe Moduldoku.
-pub struct SentinelSink {
+#[cfg(target_os = "linux")]
+struct SentinelSink {
     socket: OwnedFd,
 }
 
-impl SentinelSink {
-    /// Baut den Socket und verbindet sich mit dem Sentinel unter `path`.
-    ///
-    /// # Description
-    /// `socket()` dann `connect()`, in dieser Reihenfolge — kein `bind()`,
-    /// kein `listen()`, kein `accept()`: diese Sonde ist die Gegenstelle
-    /// eines bereits lauschenden Sentinels, nicht selbst eine Lauschstelle.
-    /// Kein Schritt hiervon ist `unsafe` (siehe Moduldoku).
-    ///
-    /// # Arguments
-    /// - `path` (`&std::path::Path`): Pfad des `SOCK_SEQPACKET`-Sockets, an
-    ///   dem der Sentinel lauscht (`--sentinel-socket`).
-    ///
-    /// # Returns
-    /// Eine verbundene `SentinelSink`, bereit für [`EventSink::send`].
-    ///
-    /// # Errors
-    /// [`ProbeError::SentinelConnectFailed`], wenn `socket()`,
-    /// `SocketAddrUnix::new()` oder `connect()` scheitert (Sentinel läuft
-    /// nicht, Pfad fehlt, keine Berechtigung, Pfad zu lang).
-    pub fn connect(path: &Path) -> Result<Self, ProbeError> {
-        use rustix::net::{self, AddressFamily, SocketType};
+const SOCKET_PATH: &str = "/run/harw/sentinel.sock";
 
-        let connect_err = || ProbeError::SentinelConnectFailed {
-            path: path.display().to_string(),
-        };
-
-        let socket = net::socket(AddressFamily::UNIX, SocketType::SEQPACKET, None)
-            .map_err(|_| connect_err())?;
-        let addr = net::SocketAddrUnix::new(path).map_err(|_| connect_err())?;
-        net::connect(&socket, &addr).map_err(|_| connect_err())?;
-
-        Ok(Self { socket })
-    }
+fn fixed_path(socket: &Path) -> bool {
+    // Path equality alone also admits aliases containing "//" or ".".
+    socket.as_os_str() == std::ffi::OsStr::new(SOCKET_PATH)
 }
 
+fn trusted_directory(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
+fn trusted_socket(uid: u32, gid: u32, mode: u32, links: u64) -> bool {
+    uid == 0 && gid != 0 && mode & 0o7777 == 0o660 && links == 1
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct Endpoint {
+    run: (u64, u64),
+    directory: (u64, u64),
+    socket: (u64, u64, u32, i64, i64),
+}
+
+#[cfg(target_os = "linux")]
+fn endpoint() -> Result<Endpoint, ProbeError> {
+    use std::fs::symlink_metadata;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    // Inspect each fixed component in order, never following the final
+    // component of a lookup. An untrusted directory stops further traversal.
+    let directory = |path| {
+        let m = symlink_metadata(path).map_err(|_| ProbeError::MetadataUnavailable)?;
+        if !m.is_dir() || !trusted_directory(m.uid(), m.mode()) {
+            return Err(ProbeError::MetadataUnavailable);
+        }
+        Ok((m.dev(), m.ino()))
+    };
+    let run = directory("/run")?;
+    let directory = directory("/run/harw")?;
+    let m = symlink_metadata(SOCKET_PATH).map_err(|_| ProbeError::MetadataUnavailable)?;
+    if !m.file_type().is_socket() || !trusted_socket(m.uid(), m.gid(), m.mode(), m.nlink()) {
+        return Err(ProbeError::MetadataUnavailable);
+    }
+    Ok(Endpoint {
+        run,
+        directory,
+        socket: (m.dev(), m.ino(), m.gid(), m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// Authenticate the root-run guest fixture without sending a probe packet.
+///
+/// A full listen queue, an unavailable peer identity or an endpoint change
+/// during setup fails closed. No payload is sent until all checks succeed.
+#[cfg(target_os = "linux")]
+pub(crate) fn metadata_sink(socket: &Path) -> Result<Box<dyn EventSink>, ProbeError> {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+    if !fixed_path(socket) {
+        return Err(ProbeError::MetadataUnavailable);
+    }
+    let before = endpoint()?;
+    let address = SocketAddrUnix::new(SOCKET_PATH).map_err(|_| ProbeError::MetadataUnavailable)?;
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|_| ProbeError::MetadataUnavailable)?;
+    net::connect(&socket, &address).map_err(|_| ProbeError::MetadataUnavailable)?;
+    let peer =
+        net::sockopt::socket_peercred(&socket).map_err(|_| ProbeError::MetadataUnavailable)?;
+    if peer.uid.as_raw() != 0 || peer.pid.as_raw_pid() <= 0 || endpoint()? != before {
+        return Err(ProbeError::MetadataUnavailable);
+    }
+    Ok(Box::new(SentinelSink { socket }))
+}
+
+#[cfg(target_os = "linux")]
 impl EventSink for SentinelSink {
     fn send(&self, event: &SecurityEvent) -> Result<(), ProbeError> {
         use rustix::net::SendFlags;
 
-        let bytes = encode_event(event)?;
-        rustix::net::send(&self.socket, &bytes, SendFlags::empty())
-            .map_err(|_| ProbeError::SentinelSendFailed)?;
+        let mut packet = [0; PACKET_BYTES];
+        let bytes = encode_event(event, &mut packet)?;
+        let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
+        let sent = rustix::net::send(&self.socket, bytes, flags)
+            .map_err(|_| ProbeError::MetadataUnavailable)?;
+        if sent != bytes.len() {
+            return Err(ProbeError::MetadataUnavailable);
+        }
         Ok(())
     }
-}
-
-/// Baut die Senke, die Ereignisse an den Sentinel-Socket überträgt.
-///
-/// # Description
-/// Dünner Konstruktor über [`SentinelSink::connect`], hinter `Box<dyn
-/// EventSink>`, damit [`crate::collect`] gegen die Abstraktion arbeitet,
-/// nicht gegen den konkreten Transporttyp.
-///
-/// # Arguments
-/// - `socket_path` (`&std::path::Path`): der Pfad des
-///   `SOCK_SEQPACKET`-Unix-Sockets, an den sich diese Sonde verbindet.
-///
-/// # Returns
-/// Eine verbundene Senke.
-///
-/// # Errors
-/// [`ProbeError::SentinelConnectFailed`], siehe [`SentinelSink::connect`].
-pub fn build_sentinel_sink(socket_path: &Path) -> Result<Box<dyn EventSink>, ProbeError> {
-    Ok(Box::new(SentinelSink::connect(socket_path)?))
 }
 
 #[cfg(test)]
@@ -212,7 +141,7 @@ mod tests {
     use harw_dod_signals::{EventKind, SecurityEvent};
     use harw_types::SensorId;
 
-    use super::encode_event;
+    use super::{PACKET_BYTES, encode_event};
     use crate::test_support::{TestResult, ctx};
 
     fn sample_event() -> SecurityEvent {
@@ -229,27 +158,63 @@ mod tests {
     #[test]
     fn test_encode_event_round_trips_through_serde_json() -> TestResult {
         let event = sample_event();
-        let bytes = encode_event(&event).map_err(ctx("SecurityEvent serializes"))?;
+        let mut packet = [0; PACKET_BYTES];
+        let bytes = encode_event(&event, &mut packet).map_err(ctx("SecurityEvent serializes"))?;
         let decoded: SecurityEvent =
-            serde_json::from_slice(&bytes).map_err(ctx("round-trips through the wire format"))?;
+            serde_json::from_slice(bytes).map_err(ctx("round-trips through the wire format"))?;
         assert_eq!(decoded, event);
         Ok(())
     }
 
     #[test]
     fn test_encode_event_produces_valid_utf8_json() -> TestResult {
-        let bytes = encode_event(&sample_event()).map_err(ctx("SecurityEvent serializes"))?;
-        let text = String::from_utf8(bytes).map_err(ctx("wire format is valid UTF-8"))?;
+        let mut packet = [0; PACKET_BYTES];
+        let bytes =
+            encode_event(&sample_event(), &mut packet).map_err(ctx("SecurityEvent serializes"))?;
+        let text = std::str::from_utf8(bytes).map_err(ctx("wire format is valid UTF-8"))?;
         assert!(text.contains("file-write"));
         Ok(())
     }
 
-    // Bewusst kein Test öffnet einen echten Socket: weder `SentinelSink::connect`
-    // noch `build_sentinel_sink` werden hier aufgerufen — nach
-    // Aufgabenstellung ausdrücklich untersagt ("öffne … keinen echten
-    // Socket"), genau wie `harw-sentinel::ipc` keinen Test besitzt, der
-    // `IpcListener::bind`/`accept` oder die Ereignis-Entgegennahme der
-    // Gegenstelle tatsächlich ausführt. Die Push-Only-Zusage selbst ist über
-    // `src/push_only_guard.rs` geprüft, der eigenständigen,
-    // quelltextbasierten Prüfung — siehe Moduldoku.
+    #[test]
+    fn oversized_event_never_produces_a_truncated_packet() {
+        let mut event = sample_event();
+        event.kind = EventKind::FileWrite {
+            path: "x".repeat(PACKET_BYTES),
+        };
+        assert!(encode_event(&event, &mut [0; PACKET_BYTES]).is_err());
+    }
+
+    #[test]
+    fn metadata_destination_has_one_literal_spelling() {
+        use std::path::Path;
+
+        assert!(super::fixed_path(Path::new("/run/harw/sentinel.sock")));
+        for other in [
+            "run/harw/sentinel.sock",
+            "/run//harw/sentinel.sock",
+            "/run/harw/./sentinel.sock",
+            "/run/harw/sentinel.sock/",
+            "/tmp/harw/sentinel.sock",
+            "/run/harw/warden.sock",
+        ] {
+            assert!(!super::fixed_path(Path::new(other)));
+        }
+    }
+
+    #[test]
+    fn metadata_destination_requires_a_protected_directory_and_private_socket() {
+        use super::{trusted_directory, trusted_socket};
+
+        assert!(trusted_directory(0, 0o755));
+        assert!(!trusted_directory(10, 0o755));
+        assert!(!trusted_directory(0, 0o775));
+        assert!(!trusted_directory(0, 0o757));
+        assert!(trusted_socket(0, 21, 0o660, 1));
+        assert!(!trusted_socket(1, 21, 0o660, 1));
+        assert!(!trusted_socket(0, 0, 0o660, 1));
+        assert!(!trusted_socket(0, 21, 0o666, 1));
+        assert!(!trusted_socket(0, 21, 0o1660, 1));
+        assert!(!trusted_socket(0, 21, 0o660, 2));
+    }
 }

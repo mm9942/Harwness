@@ -1,14 +1,12 @@
 //! Fehlertyp der fanotify-Sonde `harw-probe-fs`.
 //!
 //! # Verantwortungsbereich
-//! [`ProbeError`] ist der eine Fehlertyp dieses Binaries. Er deckt sieben
-//! Quellen ab: die Landlock-Durchsetzung ([`crate::landlock`]), die
-//! fanotify-Quelle ([`crate::source`]), den Sendeweg
-//! zum Sentinel ([`crate::sink`]), Sensorfehler aus der Sammelschleife
-//! ([`crate::collect`], über `harw_dod_cap::SensorError`), die
-//! DoD-Konfiguration und den daraus aufgelösten Beobachtungsbereich
-//! ([`crate::watch`], PL-100 WP1.6) und den
-//! `completions`-Unterbefehl (über `harw_completions::CompletionError`). Kommandozeilen-
+//! [`ProbeError`] erfasst Fehler im Metadatenmodus der Linux-Test-VM,
+//! bei der Landlock-Durchsetzung ([`crate::landlock`]), der
+//! fanotify-Quelle ([`crate::source`]), beim Senden zum Sentinel
+//! ([`crate::sink`]), in der Sammelschleife ([`crate::collect`]), bei der
+//! DoD-Konfiguration, im Beobachtungsbereich ([`crate::watch`], PL-100 WP1.6)
+//! und beim `completions`-Unterbefehl. Kommandozeilen-
 //! fehler gehören **nicht** hierher — `clap::Error` behandelt `main`
 //! direkt, ohne Umweg über diesen Typ (Muster: `harw-sentinel/src/main.rs`).
 //!
@@ -66,6 +64,8 @@ pub enum ProbeError {
     /// Die reale fanotify-Ereignisquelle ist nicht verfügbar (siehe
     /// [`crate::source`]).
     FanotifySourceUnavailable,
+    /// Metadatenmodus nicht verfügbar. Keine Pfade oder Systemfehler ausgeben.
+    MetadataUnavailable,
     /// Der Verbindungsaufbau zum Sentinel-Socket ist gescheitert.
     ///
     /// # Arguments
@@ -128,6 +128,7 @@ impl fmt::Display for ProbeError {
                 f,
                 "fanotify event source is unavailable pending descriptor-free collection and Linux VM verification"
             ),
+            Self::MetadataUnavailable => f.write_str("filesystem metadata collection unavailable"),
             #[cfg(test)]
             Self::SentinelConnectFailed { path } => {
                 write!(f, "failed to connect to sentinel socket at '{path}'")
@@ -235,6 +236,17 @@ mod tests {
             ProbeError::FanotifySourceUnavailable.to_string(),
             "fanotify event source is unavailable pending descriptor-free collection and Linux VM verification"
         );
+    }
+
+    #[test]
+    fn test_metadata_unavailable_is_content_free() {
+        let err = ProbeError::MetadataUnavailable;
+        assert_eq!(
+            err.to_string(),
+            "filesystem metadata collection unavailable"
+        );
+        assert_eq!(format!("{err:?}"), err.to_string());
+        assert!(std::error::Error::source(&err).is_none());
     }
 
     #[test]

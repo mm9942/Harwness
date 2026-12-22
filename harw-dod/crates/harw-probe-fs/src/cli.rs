@@ -8,9 +8,10 @@
 //! Beobachtungsbereich (`--scope-root`, `--home-root`, `--home-entry`, je
 //! wiederholbar und optional, PL-100 WP1.6), die loginuid-Wurzel
 //! (`--proc-root`), die Sensor-Kennung (`--sensor-id`) und den
-//! Sentinel-Socket (`--sentinel-socket`, Pflicht). Diese Datei parst nur —
-//! sie kennt weder `ReadScope` noch `FsMonSensor`; welcher Bereich gilt
-//! (Flag vor `[probe_fs]` vor Vorgabe), entscheidet [`crate::watch`].
+//! Sentinel-Socket (`--sentinel-socket`, Pflicht). Der Linux-VM-Modus
+//! `--metadata-only` prüft ausschließlich die angegebenen Verzeichnisse
+//! in [`Cli::metadata_roots`]. Die Konfiguration und die Vorgaben aus
+//! [`crate::watch`] gelten für diesen Modus nicht.
 //!
 //! # Pfadgrammatik der Bereichsflags
 //! `--scope-root`/`--home-root` verlangen dieselbe Form wie `[probe_fs]`
@@ -48,8 +49,9 @@
 //! Reine Werttypen, `Send + Sync`.
 //!
 //! # Fehler
-//! Keine eigenen — `clap::Parser::try_parse`/`try_parse_from` liefern
-//! `clap::Error`, das `main` direkt behandelt (siehe `crate`-Moduldoku).
+//! `clap::Parser::try_parse` und `try_parse_from` liefern `clap::Error`.
+//! Die Prüfung der VM-Wurzeln meldet ausschließlich
+//! [`crate::error::ProbeError::MetadataUnavailable`].
 //!
 //! # Examples
 //! ```rust,ignore
@@ -68,6 +70,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+
+use crate::error::ProbeError;
 
 /// Vorgabe-Wurzel für die loginuid-Auflösung
 /// ([`harw_dod_fsmon::loginuid::resolve_loginuid`]).
@@ -128,7 +132,7 @@ impl LogLevel {
     name = "harw-probe-fs",
     bin_name = "harw-probe-fs",
     version,
-    about = "Filesystem probe compatibility command. Live collection is unavailable.",
+    about = "Disabled filesystem probe. Metadata collection requires a dedicated disposable Linux VM.",
     subcommand_negates_reqs = true
 )]
 pub struct Cli {
@@ -151,6 +155,19 @@ pub struct Cli {
     /// (eine nicht angegebene Liste ist dann leer).
     #[arg(long = "scope-root", value_name = "DIR", value_parser = parse_watch_root)]
     pub scope_roots: Vec<PathBuf>,
+
+    /// Nur in der Linux-Test-VM Metadaten unter 1 bis 32 expliziten
+    /// --scope-root-Verzeichnissen erfassen. Standardmäßig deaktiviert.
+    #[cfg_attr(
+        target_os = "linux",
+        arg(
+            long,
+            requires = "scope_roots",
+            conflicts_with_all = ["config", "home_roots", "home_entries", "proc_root"]
+        )
+    )]
+    #[cfg_attr(not(target_os = "linux"), arg(skip))]
+    pub metadata_only: bool,
 
     /// Verzeichnis mit Home-Verzeichnissen (z. B. `/home`) oder selbst ein
     /// Home-Verzeichnis (z. B. `/root`): darunter werden nur die
@@ -186,6 +203,43 @@ pub struct Cli {
     /// Optional subcommand; without it the binary runs normally.
     #[command(subcommand)]
     pub command: Option<harw_completions::CompletionsSubcommand>,
+}
+
+impl Cli {
+    /// Erst nach der VM-Startprüfung aufrufen. Keine Konfiguration, keine
+    /// Home-Auflösung, keine Suche nach einem erreichbaren Ersatzverzeichnis.
+    /// Die Ereignisquelle muss die Identität beim Markieren erneut prüfen.
+    pub(crate) fn metadata_roots(&self) -> Result<Vec<PathBuf>, ProbeError> {
+        if !cfg!(target_os = "linux")
+            || !self.metadata_only
+            || self.command.is_some()
+            || self.config.is_some()
+            || !self.home_roots.is_empty()
+            || !self.home_entries.is_empty()
+            || self.proc_root != std::path::Path::new(DEFAULT_PROC_ROOT)
+            || !(1..=32).contains(&self.scope_roots.len())
+        {
+            return Err(ProbeError::MetadataUnavailable);
+        }
+        for root in &self.scope_roots {
+            if !root
+                .to_str()
+                .is_some_and(harw_dod_config::is_valid_probe_fs_root)
+            {
+                return Err(ProbeError::MetadataUnavailable);
+            }
+            // Jede Komponente einzeln prüfen, damit auch ein Symlink in
+            // einem Elternverzeichnis den Bereich nicht umlenken kann.
+            let mut prefix = PathBuf::new();
+            for component in root.components() {
+                prefix.push(component.as_os_str());
+                if !std::fs::symlink_metadata(&prefix).is_ok_and(|entry| entry.is_dir()) {
+                    return Err(ProbeError::MetadataUnavailable);
+                }
+            }
+        }
+        Ok(self.scope_roots.clone())
+    }
 }
 
 /// `clap`-Wertparser für `--config`: nur absolute Pfade.
@@ -228,7 +282,7 @@ fn parse_home_entry(raw: &str) -> Result<PathBuf, String> {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, DEFAULT_PROC_ROOT, DEFAULT_SENSOR_ID, LogLevel};
+    use super::{Cli, DEFAULT_PROC_ROOT, DEFAULT_SENSOR_ID, LogLevel, ProbeError};
     use crate::test_support::{TestResult, ctx};
 
     fn minimal_args() -> Vec<&'static str> {
@@ -239,6 +293,109 @@ mod tests {
             "--sentinel-socket",
             "/run/harw-sentinel.sock",
         ]
+    }
+
+    #[test]
+    fn metadata_collection_requires_explicit_opt_in() -> TestResult {
+        let cli = Cli::try_parse_from(minimal_args()).map_err(ctx("ordinary probe"))?;
+        assert!(!cli.metadata_only);
+        assert!(matches!(
+            cli.metadata_roots(),
+            Err(ProbeError::MetadataUnavailable)
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_mode_does_not_inherit_scope_or_enable_process_attribution() {
+        assert!(
+            Cli::try_parse_from([
+                "harw-probe-fs",
+                "--metadata-only",
+                "--sentinel-socket",
+                "/run/harw-sentinel.sock",
+            ])
+            .is_err()
+        );
+        for pair in [
+            ["--config", "/etc/harw-dod/config.toml"],
+            ["--home-root", "/home"],
+            ["--home-entry", ".ssh"],
+            ["--proc-root", DEFAULT_PROC_ROOT],
+            ["--proc-root", "/fixture/proc"],
+        ] {
+            let mut args = minimal_args();
+            args.push("--metadata-only");
+            args.extend(pair);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_mode_bounds_explicit_directories_without_changing_the_sensor() -> TestResult {
+        use std::ffi::OsString;
+
+        let fixture = tempfile::tempdir().map_err(ctx("metadata fixture"))?;
+        let base = fixture.path().canonicalize().map_err(ctx("fixture root"))?;
+        let mut args = vec![
+            OsString::from("harw-probe-fs"),
+            OsString::from("--metadata-only"),
+            OsString::from("--sentinel-socket"),
+            base.join("sentinel.sock").into_os_string(),
+            OsString::from("--sensor-id"),
+            OsString::from("fsmon-fixture"),
+        ];
+        let mut roots = Vec::new();
+        for number in 1..=33 {
+            let root = base.join(number.to_string());
+            std::fs::create_dir(&root).map_err(ctx("explicit directory"))?;
+            args.push(OsString::from("--scope-root"));
+            args.push(root.as_os_str().to_owned());
+            roots.push(root);
+            if matches!(number, 1 | 32 | 33) {
+                let cli = Cli::try_parse_from(&args).map_err(ctx("metadata CLI"))?;
+                assert!(cli.metadata_only);
+                assert_eq!(cli.sensor_id, "fsmon-fixture");
+                if number == 33 {
+                    assert!(matches!(
+                        cli.metadata_roots(),
+                        Err(ProbeError::MetadataUnavailable)
+                    ));
+                } else {
+                    assert_eq!(cli.metadata_roots().map_err(ctx("metadata scope"))?, roots);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_mode_rejects_the_entire_scope_on_unavailable_or_redirected_roots() -> TestResult {
+        let fixture = tempfile::tempdir().map_err(ctx("metadata fixture"))?;
+        let base = fixture.path().canonicalize().map_err(ctx("fixture root"))?;
+        let directory = base.join("real");
+        std::fs::create_dir_all(directory.join("child")).map_err(ctx("fixture directory"))?;
+        std::fs::write(base.join("file"), b"").map_err(ctx("fixture file"))?;
+        std::os::unix::fs::symlink(&directory, base.join("link")).map_err(ctx("fixture link"))?;
+        let mut args = minimal_args();
+        args.push("--metadata-only");
+        let mut cli = Cli::try_parse_from(args).map_err(ctx("metadata CLI"))?;
+        cli.scope_roots.clear();
+        assert!(matches!(
+            cli.metadata_roots(),
+            Err(ProbeError::MetadataUnavailable)
+        ));
+        for bad in ["missing", "file", "link", "link/child", "real/.."] {
+            cli.scope_roots = vec![directory.clone(), base.join(bad)];
+            assert!(matches!(
+                cli.metadata_roots(),
+                Err(ProbeError::MetadataUnavailable)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

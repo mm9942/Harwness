@@ -35,5 +35,7 @@ Parallel lanes: D1/D4 design, T1, and R1 design. D4 changes must not be coupled 
 - [Client and deployment](04-clients-deployment.md)
 - [Verification and ledger](05-verification.md)
 - [Mobile DoD Security Center, alerts and operator inbox](06-mobile-dod.md)
+- [DoD watch and optional wake delivery](07-dod-watch-deployment.md)
+- [Filesystem metadata in a disposable Linux VM](08-filesystem-metadata.md)
 
 Existing governing plans: PL-97, PL-100, PL-65, PL-99, R18. This is a continuation, not a replacement. Preserve unsafe_code=forbid, existing release/package gates, small Warden TCB, and separate human/agent/admin capabilities.
