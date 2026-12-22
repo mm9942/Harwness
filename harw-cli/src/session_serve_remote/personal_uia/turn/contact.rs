@@ -45,6 +45,11 @@ pub(super) fn prepare(
     admission: &AssistantAdmission,
     message: &PersonalForegroundMessage,
 ) -> Option<Preparation> {
+    // The feedback names a message of the canonical conversation, and nothing
+    // follows from it in a named thread.
+    if submission.in_thread {
+        return None;
+    }
     let feedback = ContactFeedback::parse(&message.text, message.expected_head)?;
     // Without this route the turn cannot carry any data section.
     composer.recall_processor_route()?;

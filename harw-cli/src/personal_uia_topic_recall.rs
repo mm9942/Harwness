@@ -3,27 +3,37 @@
 //! word search picks the places. There is no model call and no stored index.
 //! The conversation summary already reaches the model by itself and names no
 //! places, so the search reads the complete transcript, also the part that the
-//! summary covers.
+//! summary covers. It reads the conversation of the turn. Only a request that
+//! names another conversation searches the other ones of the same assistant.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, fs::File};
 
 use harw_core::turn_loop::TurnControl;
-use harw_session_host::{AssistantHistoryMessage, AssistantHistoryRole};
-use harw_types::ItemId;
+use harw_session_host::{
+    AssistantHistoryMessage, AssistantHistoryRole, HostError,
+    uia_catalog::{PersonalUiaRecord, ThreadKey},
+};
+use harw_types::{ItemId, SessionId, ThreadId};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
+
+use crate::{personal_uia_persona::learning::may_remember, personal_uia_threads::open_rows};
 
 /// A longer sentence is more likely pasted text than a request.
 const MAX_SENTENCE_BYTES: usize = 400;
 /// Every term has one bit in the hits of a turn.
 const MAX_TERMS: usize = 8;
 const MAX_CANDIDATES: usize = 4;
+/// Named conversations that one request reads besides the canonical one.
+const MAX_NAMED_SOURCES: usize = 15;
 /// Matching turns up to this distance belong to one discussion.
 const NEAR_TURNS: usize = 3;
 /// Both quotes of the only match, and one quote for each of several, stay below
 /// the section limit even if every character needs an escape.
 const LONG_QUOTE: usize = 700;
 const SHORT_QUOTE: usize = 240;
+/// Enough of a conversation name to recognise it.
+const SOURCE_NAME: usize = 120;
 
 // Word lists are separated by single spaces.
 const IDEA: &str = "idea ideas thought thoughts suggestion suggestions proposal proposals \
@@ -158,6 +168,37 @@ const PHRASES: &[&str] = &[
     "d accord",
 ];
 
+/// "in one of our other chats", in each language: a preposition, a few small
+/// words, "other" and the conversation.
+const ELSEWHERE: &[[&str; 4]] = &[
+    [
+        "in from",
+        "a an the one of our my your that",
+        "another other different",
+        "conversation conversations chat chats thread threads discussion discussions",
+    ],
+    [
+        "in im aus",
+        "einem einer einen dem der den unserem unserer unseren meinem meiner meinen",
+        "andern anderem anderen anderer",
+        "gespräch gespräche gesprächen chat chats thread threads unterhaltung unterhaltungen \
+            konversation konversationen diskussion diskussionen",
+    ],
+    [
+        "en de del",
+        "el la los las uno una de nuestro nuestra nuestros nuestras mi mis ese esa",
+        "otro otra otros otras",
+        "conversación conversaciones chat chats hilo hilos charla charlas discusión discusiones",
+    ],
+    [
+        "dans de d",
+        "un une l d de des le la les notre nos mon ma mes cet cette",
+        "autre autres",
+        "conversation conversations chat chats fil fils discussion discussions",
+    ],
+];
+const MAX_SMALL_WORDS: usize = 3;
+
 fn has(list: &str, word: &str) -> bool {
     list.split(' ').any(|entry| entry == word)
 }
@@ -212,6 +253,30 @@ fn starts_with(words: &[String], sequence: &str) -> bool {
         .all(|expected| words.next().is_some_and(|word| word == expected))
 }
 
+/// The number of words of a phrase for another conversation at the start.
+fn elsewhere_phrase(words: &[String]) -> Option<usize> {
+    ELSEWHERE.iter().find_map(|[before, small, other, noun]| {
+        let is = |at: usize, list: &str| words.get(at).is_some_and(|word| has(list, word));
+        if !is(0, before) {
+            return None;
+        }
+        (1..=1 + MAX_SMALL_WORDS)
+            .take_while(|at| (1..*at).all(|earlier| is(earlier, small)))
+            .find(|at| is(*at, other) && is(at + 1, noun))
+            .map(|at| at + 2)
+    })
+}
+
+fn names_elsewhere(words: &[String]) -> bool {
+    (0..words.len()).any(|at| elsewhere_phrase(&words[at..]).is_some())
+}
+
+/// Whether the word at this place belongs to a phrase for another conversation.
+fn in_elsewhere(words: &[String], at: usize) -> bool {
+    (at.saturating_sub(MAX_SMALL_WORDS + 2)..=at)
+        .any(|start| elsewhere_phrase(&words[start..]).is_some_and(|length| start + length > at))
+}
+
 fn refers_back(words: &[String]) -> bool {
     let any = |list: &str| words.iter().any(|word| has(list, word));
     let tails = || (0..words.len()).map(move |at| &words[at..]);
@@ -233,7 +298,8 @@ fn refers_back(words: &[String]) -> bool {
                 .iter()
                 .any(|sequence| tails().any(|tail| starts_with(tail, sequence)))
     };
-    (words.iter().any(|word| is_noun(word)) && (returns() || was_said()))
+    ((words.iter().any(|word| is_noun(word)) || names_elsewhere(words))
+        && (returns() || was_said()))
         || (OPENING.iter().any(|sequence| starts_with(words, sequence))
             && !search_terms(words).is_empty())
 }
@@ -258,6 +324,7 @@ fn search_terms(words: &[String]) -> Vec<String> {
             && !terms.contains(word)
             && !is_stop(word)
             && !in_phrase(words, at)
+            && !in_elsewhere(words, at)
         {
             terms.push(word.clone());
         }
@@ -279,11 +346,13 @@ pub(crate) fn same_word(one: &str, other: &str) -> bool {
     })
 }
 
-/// A request to go back to something said earlier in this conversation.
+/// A request to go back to something said earlier.
+#[derive(Clone)]
 pub(crate) struct Reference {
     terms: Vec<String>,
     /// The terms name the topic. Otherwise they are only words for an idea.
     named: bool,
+    elsewhere: bool,
 }
 
 impl Reference {
@@ -299,14 +368,27 @@ impl Reference {
             .map(lowercase_words)
             .find(|words| refers_back(words))?;
         let mut terms = search_terms(&sentence);
+        let mut elsewhere = names_elsewhere(&sentence);
         if terms.is_empty() && text.len() <= MAX_SENTENCE_BYTES {
-            terms = search_terms(&lowercase_words(text));
+            let all = lowercase_words(text);
+            terms = search_terms(&all);
+            elsewhere = elsewhere || names_elsewhere(&all);
         }
         let named = !terms.is_empty();
         if !named && sentence.iter().any(|word| has(IDEA, word)) {
             terms = IDEA.split(' ').map(str::to_owned).collect();
         }
-        Some(Self { terms, named })
+        Some(Self {
+            terms,
+            named,
+            elsewhere,
+        })
+    }
+
+    /// The owner explicitly named another conversation. Without that, the
+    /// search never leaves the conversation of the turn.
+    pub(crate) fn asks_elsewhere(&self) -> bool {
+        self.elsewhere
     }
 
     pub(crate) fn is_searchable(&self) -> bool {
@@ -433,10 +515,27 @@ impl Discussion {
         self.at.strftime("%Y-%m-%d").to_string()
     }
 
-    /// Both messages of the only match.
-    fn full_line(&self) -> String {
+    /// The source is only given for another conversation. Its name is data of
+    /// the owner like the quotes.
+    fn line(&self, source: Option<&Source>) -> Map<String, Value> {
         let mut line = Map::new();
         line.insert("date".to_owned(), self.date().into());
+        match source {
+            None => {}
+            Some(Source::Main) => {
+                line.insert("main_conversation".to_owned(), true.into());
+            }
+            Some(Source::Named(name)) => {
+                let name = excerpt(name, 0, SOURCE_NAME);
+                line.insert("conversation_name".to_owned(), name.into());
+            }
+        }
+        line
+    }
+
+    /// Both messages of the only match.
+    fn full_line(&self, source: Option<&Source>) -> String {
+        let mut line = self.line(source);
         for (role, quote) in [("owner", &self.owner), ("assistant", &self.assistant)] {
             if let Some(quote) = quote {
                 line.insert(role.to_owned(), quote.json(&quote.long));
@@ -446,9 +545,8 @@ impl Discussion {
     }
 
     /// Only the message that contains the hit.
-    fn short_line(&self) -> String {
-        let mut line = Map::new();
-        line.insert("date".to_owned(), self.date().into());
+    fn short_line(&self, source: Option<&Source>) -> String {
+        let mut line = self.line(source);
         let hit = [("owner", &self.owner), ("assistant", &self.assistant)]
             .into_iter()
             .find_map(|(role, quote)| Some((role, quote.as_ref().filter(|quote| quote.hit)?)));
@@ -612,7 +710,7 @@ impl Found {
                 "A local word search of this whole conversation found one matching earlier place. \
                  {QUOTES} Continue from there and name the date, so that the owner can correct a \
                  wrong match. {OTHERWISE}\n{}",
-                discussion.full_line()
+                discussion.full_line(None)
             ),
             Self::Several { total, newest } => {
                 let listed = if *total > newest.len() {
@@ -627,7 +725,7 @@ impl Found {
                 );
                 for discussion in newest {
                     body.push('\n');
-                    body.push_str(&discussion.short_line());
+                    body.push_str(&discussion.short_line(None));
                 }
                 body
             }
@@ -649,6 +747,188 @@ impl Found {
         }
         body
     }
+}
+
+/// Where a place was found.
+pub(crate) enum Source {
+    /// The canonical conversation, which has no name of its own.
+    Main,
+    Named(String),
+}
+
+/// The result over the other conversations of the same assistant.
+pub(crate) struct Elsewhere {
+    found: Vec<(Source, Found)>,
+    /// Conversations that were left out, at least this many.
+    unsearched: usize,
+}
+
+/// Search the other open conversations of this assistant, because the owner
+/// asked for them. `read` reads one of them completely, None for the canonical
+/// one, under the grant of the turn. A conversation that is excluded from
+/// memory is not read. Without the canonical one none of them is.
+pub(crate) fn search_elsewhere(
+    directory: &File,
+    record: &PersonalUiaRecord,
+    reference: &Reference,
+    current: &SessionId,
+    mut read: impl FnMut(
+        Option<&ThreadId>,
+        &mut dyn FnMut(AssistantHistoryMessage, Timestamp),
+    ) -> Result<(), HostError>,
+) -> Elsewhere {
+    let mut unsearched = 0;
+    let mut sources = Vec::new();
+    if &record.canonical_session != current {
+        sources.push((Source::Main, None, record.canonical_session.clone()));
+    }
+    let mut named = 0;
+    match open_rows(directory, &record.instance) {
+        Ok(rows) => {
+            for (thread, name) in rows {
+                match ThreadKey::of(record, &thread).map(ThreadKey::session) {
+                    Ok(session) if &session == current => {}
+                    Ok(session) if named < MAX_NAMED_SOURCES => {
+                        named += 1;
+                        sources.push((Source::Named(name), Some(thread), session));
+                    }
+                    _ => unsearched += 1,
+                }
+            }
+        }
+        // Nobody knows how many there are.
+        Err(_) => unsearched += 1,
+    }
+    let remembered = may_remember(directory, &record.canonical_session);
+    let mut found = Vec::new();
+    for (source, thread, session) in sources {
+        if !remembered || !may_remember(directory, &session) {
+            unsearched += 1;
+            continue;
+        }
+        let mut search = Search::new(reference.clone());
+        let outcome = read(thread.as_ref(), &mut |message, at| {
+            search.visit(message, at);
+        });
+        let result = match outcome {
+            Ok(()) => search.finish(),
+            // Whatever was collected before the error does not count.
+            Err(_) => Found::Unavailable,
+        };
+        found.push((source, result));
+    }
+    Elsewhere { found, unsearched }
+}
+
+const NOT_ELSEWHERE: &str = "If the owner's message does not ask for something from another \
+    conversation, ignore this section.";
+const SOURCES: &str = "Each line names its source: `conversation_name` is the name that the owner \
+    gave the conversation, and `main_conversation` is the main one without a name.";
+const ELSEWHERE_UNAVAILABLE: &str = "The other conversations could not be searched just now. Say \
+    so and do not claim that nothing exists.";
+
+impl Elsewhere {
+    /// The best places of all sources, the newest first, and their number.
+    fn best(&self) -> (Vec<(&Source, &Discussion)>, usize) {
+        let mut places: Vec<(&Source, &Discussion)> = Vec::new();
+        let (mut best, mut total) = (0, 0);
+        for (source, found) in &self.found {
+            let (discussions, count) = match found {
+                Found::One(discussion) => (std::slice::from_ref(discussion), 1),
+                Found::Several { total, newest } => (newest.as_slice(), *total),
+                Found::Nothing | Found::Unnamed | Found::Unavailable => continue,
+            };
+            // All places of one source have the same score.
+            let score = discussions.first().map_or(0, |first| first.score);
+            if score < best {
+                continue;
+            }
+            if score > best {
+                best = score;
+                total = 0;
+                places.clear();
+            }
+            total += count;
+            places.extend(discussions.iter().map(|discussion| (source, discussion)));
+        }
+        places.sort_by_key(|(_, discussion)| std::cmp::Reverse(discussion.at));
+        places.truncate(MAX_CANDIDATES);
+        (places, total)
+    }
+
+    /// Text for the model with the same limit as [`Found::body`]. The source of
+    /// a place takes room too, so long quotes are shortened first and then the
+    /// oldest places are left out.
+    pub(crate) fn body(&self) -> String {
+        let failed = self
+            .found
+            .iter()
+            .filter(|(_, found)| matches!(found, Found::Unavailable))
+            .count();
+        let missing = self.unsearched + failed;
+        let incomplete = if missing == 0 {
+            String::new()
+        } else {
+            format!(
+                "At least {missing} of the other conversations could not be searched or are left \
+                 out. Say that the search was incomplete. "
+            )
+        };
+        let (places, total) = self.best();
+        let fits = |body: &String| body.len() <= TurnControl::MAX_PERSONAL_DATA_BYTES;
+        let body = match places.as_slice() {
+            [(source, discussion)] => [
+                discussion.full_line(Some(source)),
+                discussion.short_line(Some(source)),
+            ]
+            .into_iter()
+            .map(|line| {
+                format!(
+                    "A local word search of the owner's other open conversations with this \
+                     assistant found one matching earlier place. {SOURCES} {QUOTES} \
+                     {incomplete}Continue from there and name the source conversation and the \
+                     date, so that the owner can correct a wrong match. {NOT_ELSEWHERE}\n{line}"
+                )
+            })
+            .find(fits),
+            [] if missing > 0 && self.found.len() == failed => None,
+            [] if self.found.is_empty() => Some(format!(
+                "There is no other open conversation with this assistant. Say so and never invent \
+                 an earlier discussion. {NOT_ELSEWHERE}"
+            )),
+            [] => Some(format!(
+                "A local search of the owner's other open conversations with this assistant found \
+                 no matching earlier place. It compares words only. {incomplete}Say that nothing \
+                 was found in the searched conversations and ask for another keyword. Never \
+                 invent an earlier discussion. {NOT_ELSEWHERE}"
+            )),
+            listed => (2..=listed.len())
+                .rev()
+                .map(|count| several(&listed[..count], total, &incomplete))
+                .find(fits),
+        };
+        body.filter(fits)
+            .unwrap_or_else(|| format!("{ELSEWHERE_UNAVAILABLE} {NOT_ELSEWHERE}"))
+    }
+}
+
+fn several(listed: &[(&Source, &Discussion)], total: usize, incomplete: &str) -> String {
+    let shown = if total > listed.len() {
+        format!("Only the {} newest are listed. ", listed.len())
+    } else {
+        String::new()
+    };
+    let mut body = format!(
+        "A local word search of the owner's other open conversations with this assistant found \
+         {total} earlier places that fit equally well. {shown}{SOURCES} {QUOTES} {incomplete}Do \
+         not choose one. Ask which one is meant and give the source conversation, date and gist \
+         of each listed place. {NOT_ELSEWHERE}"
+    );
+    for (source, discussion) in listed {
+        body.push('\n');
+        body.push_str(&discussion.short_line(Some(source)));
+    }
+    body
 }
 
 #[cfg(test)]
@@ -982,5 +1262,253 @@ mod tests {
         let body = search(GARDEN, &[(User, text)]).body();
         assert_eq!(body.lines().count(), 2);
         assert!(!body.contains('\u{2028}'));
+    }
+
+    #[test]
+    fn another_conversation_is_searched_only_when_the_owner_names_one() {
+        for (text, topic) in [
+            (
+                "What did we say about the garden in another conversation?",
+                "garden",
+            ),
+            ("In the other chat we talked about the garden", "garden"),
+            ("Go back to the garden idea in our other thread", "garden"),
+            ("You mentioned a shed in one of our other chats", "shed"),
+            (
+                "Was haben wir über den Garten in einem anderen Gespräch gesagt?",
+                "garten",
+            ),
+            ("Im anderen Chat haben wir den Garten besprochen", "garten"),
+            (
+                "Zurück zur Idee mit dem Garten aus der anderen Unterhaltung",
+                "garten",
+            ),
+            (
+                "¿Qué dijimos sobre el jardín en otra conversación?",
+                "jardín",
+            ),
+            ("En el otro chat hablamos del jardín", "jardín"),
+            (
+                "Revenons à l'idée du jardin dans une autre conversation",
+                "jardin",
+            ),
+            (
+                "Nous avons parlé du jardin dans l\u{2019}autre discussion",
+                "jardin",
+            ),
+        ] {
+            let reference = Reference::parse(text).expect(text);
+            assert!(reference.asks_elsewhere(), "{text}");
+            assert!(reference.named, "{text}");
+            // The words of the phrase never become search terms.
+            assert_eq!(reference.terms, [topic], "{text}");
+        }
+        for text in [
+            GARDEN,
+            "Let's go back to that other idea you told me about",
+            "Zurück zu der anderen Idee",
+            "Volvamos a la otra idea",
+            "Revenons à cette autre idée",
+        ] {
+            let reference = Reference::parse(text).expect(text);
+            assert!(!reference.asks_elsewhere(), "{text}");
+        }
+        // Naming another conversation is no request to go back.
+        for text in [
+            "I will ask that in another chat",
+            "Schreib das bitte in einem anderen Gespräch",
+            "Lo pregunto en otra conversación",
+            "Je demande dans une autre discussion",
+        ] {
+            assert!(Reference::parse(text).is_none(), "{text}");
+        }
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct Store {
+        _root: tempfile::TempDir,
+        path: std::path::PathBuf,
+        directory: File,
+        record: PersonalUiaRecord,
+        threads: Vec<ThreadId>,
+    }
+
+    impl Store {
+        fn new(rows: &[(&str, bool)]) -> TestResult<Self> {
+            let (root, remote, record) = crate::personal_uia_policy::tests::instance()?;
+            let path = remote.join(crate::personal_uia_provision::STORE);
+            let directory = crate::personal_uia_provision::open_private(&path)?;
+            let threads = crate::personal_uia_threads::store_test_threads(
+                &directory,
+                &record.instance,
+                rows,
+            )?;
+            Ok(Self {
+                _root: root,
+                path,
+                directory,
+                record,
+                threads,
+            })
+        }
+
+        /// Every conversation contains the text that `text` gives for it.
+        fn search(
+            &self,
+            current: &SessionId,
+            text: impl Fn(Option<&ThreadId>) -> Result<String, HostError>,
+        ) -> (Elsewhere, Vec<Option<ThreadId>>) {
+            let reference = Reference::parse("Go back to the garden idea in the other chat")
+                .expect("back-reference");
+            let mut read = Vec::new();
+            let found = search_elsewhere(
+                &self.directory,
+                &self.record,
+                &reference,
+                current,
+                |thread, visit| {
+                    read.push(thread.cloned());
+                    let text = text(thread)?;
+                    let day = i64::try_from(read.len()).unwrap_or(1) * 86_400;
+                    let at = Timestamp::from_second(day).unwrap_or(Timestamp::UNIX_EPOCH);
+                    visit(message("m", User, &text), at);
+                    Ok(())
+                },
+            );
+            (found, read)
+        }
+
+        fn exclude(&self, sessions: &[&SessionId]) -> TestResult {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.path.join(".personal-conversation-memory.json");
+            let choice = json!({ "version": 1, "excluded": sessions });
+            std::fs::write(&path, serde_json::to_vec(&choice)?)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_place_elsewhere_carries_its_conversation() -> TestResult {
+        let store = Store::new(&[("Old \"plans\"", false), ("Closed", true), ("New", false)])?;
+        let main = store.record.canonical_session.clone();
+        let old = store.threads[0].clone();
+        let (found, read) = store.search(&main, |thread| {
+            Ok(if thread == Some(&old) {
+                "the garden".to_owned()
+            } else {
+                "hello".to_owned()
+            })
+        });
+        // Neither the current conversation nor an archived one is read.
+        assert_eq!(read, [Some(store.threads[2].clone()), Some(old.clone())]);
+        let body = found.body();
+        let line: Value = serde_json::from_str(body.lines().last().ok_or("line")?)?;
+        assert_eq!(line["conversation_name"], "Old \"plans\"");
+        assert_eq!(line["owner"]["quote"], "the garden");
+        assert!(!body.contains("incomplete"));
+
+        // From a thread the canonical conversation is another one.
+        let session = ThreadKey::of(&store.record, &old)?.session();
+        let (found, read) = store.search(&session, |_| Ok("the garden".to_owned()));
+        assert_eq!(read, [None, Some(store.threads[2].clone())]);
+        let body = found.body();
+        assert!(body.contains("found 2 earlier places"));
+        assert!(body.contains("\"main_conversation\":true"));
+        assert!(body.contains("\"conversation_name\":\"New\""));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_or_excluded_conversation_is_not_an_empty_one() -> TestResult {
+        let store = Store::new(&[("First", false), ("Second", false)])?;
+        let main = store.record.canonical_session.clone();
+        let nothing = |_: Option<&ThreadId>| Ok("hello".to_owned());
+        let (found, _) = store.search(&main, nothing);
+        assert!(found.body().contains("found no matching earlier place"));
+        assert!(!found.body().contains("incomplete"));
+        let failing = store.threads[0].clone();
+        let (found, _) = store.search(&main, |thread| {
+            if thread == Some(&failing) {
+                Err(HostError::Revoked)
+            } else {
+                Ok("hello".to_owned())
+            }
+        });
+        assert!(
+            found
+                .body()
+                .contains("At least 1 of the other conversations")
+        );
+        let (found, _) = store.search(&main, |_| Err(HostError::Revoked));
+        assert!(found.body().starts_with(ELSEWHERE_UNAVAILABLE));
+
+        let session = ThreadKey::of(&store.record, &failing)?.session();
+        store.exclude(&[&session])?;
+        let (found, read) = store.search(&main, nothing);
+        assert_eq!(read, [Some(store.threads[1].clone())]);
+        assert!(
+            found
+                .body()
+                .contains("At least 1 of the other conversations")
+        );
+        // Without the canonical conversation nothing is remembered.
+        store.exclude(&[&main])?;
+        let (found, read) = store.search(&main, nothing);
+        assert!(read.is_empty());
+        assert!(found.body().starts_with(ELSEWHERE_UNAVAILABLE));
+        Ok(())
+    }
+
+    #[test]
+    fn the_longest_single_place_keeps_its_source() {
+        let id = "i".repeat(128);
+        let filler = "\"\\".repeat(1000);
+        let text = format!("{filler} garden shed {filler}");
+        let mut search = Search::new(Reference::parse(GARDEN).expect("back-reference"));
+        for role in [User, Assistant] {
+            search.visit(message(&id, role, &text), Timestamp::UNIX_EPOCH);
+        }
+        let elsewhere = Elsewhere {
+            found: vec![(Source::Named("\"".repeat(80)), search.finish())],
+            unsearched: 7,
+        };
+        let body = elsewhere.body();
+        assert!(body.len() <= TurnControl::MAX_PERSONAL_DATA_BYTES);
+        let line = body.lines().last().expect("line");
+        let line: Value = serde_json::from_str(line).expect("JSON line");
+        assert_eq!(line["conversation_name"], "\"".repeat(80));
+        let quote = line["owner"]["quote"].as_str().expect("quote");
+        assert!(quote.contains("garden shed"));
+    }
+
+    #[test]
+    fn many_conversations_stay_within_the_bounds() -> TestResult {
+        let name = "\u{1F30D}".repeat(80);
+        let rows = vec![(name.as_str(), false); MAX_NAMED_SOURCES + 3];
+        let store = Store::new(&rows)?;
+        let main = store.record.canonical_session.clone();
+        let text = format!("garden {}", "\"\\".repeat(1000));
+        let (found, read) = store.search(&main, |_| Ok(text.clone()));
+        assert_eq!(read.len(), MAX_NAMED_SOURCES);
+        let body = found.body();
+        assert!(body.len() <= TurnControl::MAX_PERSONAL_DATA_BYTES);
+        let listed = body.lines().skip(1).count();
+        assert!((2..=MAX_CANDIDATES).contains(&listed));
+        assert!(body.contains("found 15 earlier places"));
+        assert!(body.contains(&format!("Only the {listed} newest")));
+        assert!(!body.contains(ELSEWHERE_UNAVAILABLE));
+        assert!(body.contains("At least 3 of the other conversations"));
+
+        let store = Store::new(&[])?;
+        let (found, read) = store.search(&main, |_| Ok("hello".to_owned()));
+        assert!(read.is_empty());
+        assert!(
+            found
+                .body()
+                .starts_with("There is no other open conversation")
+        );
+        Ok(())
     }
 }

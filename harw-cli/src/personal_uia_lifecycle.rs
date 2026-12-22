@@ -41,7 +41,8 @@ use crate::{
 const RECEIVER: &str = ".personal-uia-receiver";
 const RECEIVER_REQUIRED: &str =
     "Erzeuge zuerst mit harw uia lifecycle receiver --create eine lokale Zielkennung.";
-const RESTORE_PENDING: &str = "Eine Wiederherstellung ist nicht abgeschlossen. Wiederhole restore mit derselben Bestätigung.";
+const RESTORE_PENDING: &str =
+    "Eine Wiederherstellung ist nicht abgeschlossen. Wiederhole restore mit derselben Bestätigung.";
 
 #[derive(Debug, Args)]
 pub struct LifecycleArgs {
@@ -311,8 +312,7 @@ fn inspect_or_apply(
         if token != exact.to_string() {
             return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
         }
-        let root = target.instance_dir().join("transcripts");
-        let lease = TransferLease::acquire(&root, &target.record().canonical_session)?;
+        let lease = TransferLease::acquire_all(&target.instance_dir(), target.record())?;
         let retained = match change {
             LifecycleChange::Release { checkpoint, .. }
             | LifecycleChange::Accept { checkpoint } => checkpoint,
@@ -378,7 +378,7 @@ fn inspect_or_apply(
                         value["confirmation"] = json!(exact);
                     }
                     Some(token) if token == exact.to_string() => {
-                        if let Some(lease) = &lease {
+                        for lease in lease.iter().flatten() {
                             lease.validate()?;
                         }
                         catalog.change_lifecycle(record, change, epoch, identity)?;

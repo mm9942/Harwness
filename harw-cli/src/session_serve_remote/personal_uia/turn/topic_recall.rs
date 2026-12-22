@@ -1,14 +1,17 @@
 //! Data section for a message that asks to go back to an earlier topic. It
-//! searches only the conversation of this turn, under the turn's own grant.
+//! searches the conversation of this turn, or the other ones of the same
+//! assistant when the owner names one, under the turn's own grant.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use harw_local_host::personal_uia::PersonalForegroundMessage;
 use harw_runtime::{PersonalUiaComposer, personal_data::PersonalDataSection};
-use harw_session_host::{AssistantAdmission, AssistantTurnTarget, HostConnection};
+use harw_session_host::{
+    AssistantAdmission, AssistantTurnTarget, HostConnection, uia_catalog::PersonalUiaRecord,
+};
 
 use super::{Preparation, Submission};
-use crate::personal_uia_topic_recall::{Found, Reference, Search};
+use crate::personal_uia_topic_recall::{Found, Reference, Search, search_elsewhere};
 
 /// An error here would refuse the owner's whole turn, so there is none.
 pub(super) fn prepare(
@@ -32,12 +35,14 @@ pub(super) fn prepare(
     };
     let connection = Arc::clone(connection);
     let admission = admission.clone();
+    let record = submission.record.clone();
+    let home = submission.processor.spec().home.clone();
     Some(Box::new(move || {
-        let found = search(&connection, &admission, &target, reference);
+        let body = search(&connection, &admission, &target, &record, &home, reference);
         let expires_at = admission.expires_at();
         Ok(Some(PersonalDataSection {
             name: "topic-recall",
-            body: found.body(),
+            body,
             // Quoting earlier messages needs the same grant until the send.
             current: Arc::new(move || {
                 connection
@@ -55,10 +60,29 @@ fn search(
     connection: &HostConnection,
     admission: &AssistantAdmission,
     target: &AssistantTurnTarget,
+    record: &PersonalUiaRecord,
+    home: &Path,
     reference: Reference,
-) -> Found {
+) -> String {
     if !reference.is_searchable() {
-        return Found::Unnamed;
+        return Found::Unnamed.body();
+    }
+    // Only an explicit request leaves the conversation of this turn.
+    if reference.asks_elsewhere() {
+        let Ok(directory) = crate::personal_uia_checkpoint::directory(home, &record.instance)
+        else {
+            return Found::Unavailable.body();
+        };
+        return search_elsewhere(
+            &directory,
+            record,
+            &reference,
+            &target.canonical_session,
+            |thread, visit| {
+                connection.search_persistent_uia_thread(admission, target, thread, visit)
+            },
+        )
+        .body();
     }
     let mut search = Search::new(reference);
     let read = connection.search_persistent_uia_history(admission, target, |message, at| {
@@ -69,4 +93,5 @@ fn search(
         // Whatever was collected before the error does not count.
         Err(_) => Found::Unavailable,
     }
+    .body()
 }

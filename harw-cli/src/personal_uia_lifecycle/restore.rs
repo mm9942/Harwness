@@ -171,12 +171,7 @@ fn has(directory: &File, name: &str) -> Result<bool, HostError> {
 }
 
 fn shift(from: &File, name: &str, to: &File, target: &str) -> Result<(), HostError> {
-    rename_noreplace_at(
-        from.as_fd(),
-        Path::new(name),
-        to.as_fd(),
-        Path::new(target),
-    )?;
+    rename_noreplace_at(from.as_fd(), Path::new(name), to.as_fd(), Path::new(target))?;
     Ok(())
 }
 
@@ -492,10 +487,12 @@ impl Stage<'_> {
             file.write_all(piece.bytes)?;
         } else {
             let (root, key) = (self.root, self.key);
-            let bytes =
-                bundle::reseal(piece.kind, piece.path, piece.bytes, &mut |purpose, value| {
-                    custody::import(root, purpose, value, key)
-                })?;
+            let bytes = bundle::reseal(
+                piece.kind,
+                piece.path,
+                piece.bytes,
+                &mut |purpose, value| custody::import(root, purpose, value, key),
+            )?;
             file.write_all(&bytes)?;
         }
         if piece.last {
@@ -767,8 +764,7 @@ impl Site {
             Journal::load(&directory)?.filter(|journal| journal.phase != Phase::Staged)
         {
             // Neither the backup nor its key is needed to go on or back.
-            if journal.next.instance != self.key
-                || confirm != Some(journal.id.to_string().as_str())
+            if journal.next.instance != self.key || confirm != Some(journal.id.to_string().as_str())
             {
                 return Err(unfinished(journal.id));
             }
@@ -1108,8 +1104,7 @@ impl Site {
         let current = plan.current.as_ref().ok_or(HostError::Revoked)?;
         let legacy = plan.slot == StoreSlot::Legacy;
         let root = open_private(directory)?;
-        let lease =
-            TransferLease::acquire(&directory.join("transcripts"), &current.canonical_session)?;
+        let leases = TransferLease::acquire_present(directory, current)?;
         let before = backup::list(&root, legacy)?;
         let memory = personal_uia_memory::whole_memory(&root, current)?;
         // A fact stays forgotten if any side knows that it was.
@@ -1149,7 +1144,9 @@ impl Site {
                 journal.save(&work)?;
                 catalog.begin_restore(Some(record), &plan.next, plan.token)?;
                 // The exchange moves the locked file, so this is its last check.
-                lease.validate()?;
+                for lease in &leases {
+                    lease.validate()?;
+                }
                 swap(&root, &work, &journal)
             })?;
             journal.ended = self.deactivate()?;
@@ -1361,11 +1358,7 @@ fn read_sidecars(path: &Path) -> Result<Vec<(String, Vec<u8>)>, HostError> {
     names(&directory)?
         .into_iter()
         .map(|name| {
-            let file = open_beneath(
-                directory.as_fd(),
-                Path::new(&name),
-                OpenMode::read_only(),
-            )?;
+            let file = open_beneath(directory.as_fd(), Path::new(&name), OpenMode::read_only())?;
             ensure_private_regular(&file)?;
             let mut bytes = Vec::new();
             (&file)
@@ -1766,7 +1759,10 @@ mod tests {
         // This reaches the revision that the restore would have published.
         let resumed =
             catalog.change_lifecycle(&current, LifecycleChange::Resume, number(7)?, None)?;
-        assert_eq!(resumed.config_revision, fixture.journal.next.config_revision);
+        assert_eq!(
+            resumed.config_revision,
+            fixture.journal.next.config_revision
+        );
         fs::write(fixture.path.join("appeared"), b"later")?;
         assert!(!fixture.settle(&catalog)?);
         fixture.assert_old();
@@ -1820,10 +1816,7 @@ mod tests {
         shift(&new, "persona-a", &fixture.root, "persona-a")?;
         for _ in 0..2 {
             place_new(&fixture.root, &fixture.work, &fixture.journal)?;
-            assert_eq!(
-                fixture.read("transcripts/a").as_deref(),
-                Some(&b"new"[..])
-            );
+            assert_eq!(fixture.read("transcripts/a").as_deref(), Some(&b"new"[..]));
         }
         // A name on both sides belongs to somebody else.
         fs::write(fixture.path.join(STAGING).join(NEW).join("persona-a"), b"x")?;

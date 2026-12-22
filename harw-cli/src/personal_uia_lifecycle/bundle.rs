@@ -99,7 +99,9 @@ const NOTEBOOK: (&str, &str) = ("personal-notebook.v1", "workbench");
 /// The seal of each file names the purpose of its store. Those constants are
 /// private to the stores. A wrong name here refuses the file, because the
 /// custody compares it with the recorded binding.
-const SEALED: [(&str, &str); 7] = [
+const SEALED: [(&str, &str); 9] = [
+    ("threads-v1.sealed", "threads"),
+    ("thread-checkpoints-v1.sealed", "thread-checkpoints"),
     (
         "conversation-checkpoint-v1.sealed",
         "conversation-checkpoint",

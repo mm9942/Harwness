@@ -1,28 +1,38 @@
 //! Durable summary of one long personal conversation. It replaces older turns
 //! only in what the model sees, the transcript itself stays complete. The body
 //! is private conversation content: it is stored sealed and never logged. A
-//! conversation that its owner excluded from memory has no stored summary.
+//! conversation that its owner excluded from memory has no stored summary. The
+//! summaries of the named threads are in a file of their own, so neither kind
+//! can replace the other.
 
 use std::{
-    fs::File,
+    ffi::OsStr,
+    fs::{File, TryLockError},
+    io::Read as _,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use harw_fsutil::{
-    EntryType, OpenMode, ensure_private_regular, entry_type_at, open_beneath, same_file_at,
-    unlink_at,
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_private_regular,
+    entry_type_at, open_beneath, same_file_at, unlink_at, write_atomic_at_checked,
 };
 use harw_protocol::uia::AssistantInstanceKey;
 use harw_runtime::PersonalUiaComposer;
-use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
+use harw_session_host::{
+    HostError,
+    uia_catalog::{PersonalUiaRecord, ThreadKey},
+};
 use harw_types::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{
     personal_uia_grant::open_child,
+    personal_uia_memory::custody,
     personal_uia_persona::learning::may_remember,
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::{personal_uia::load_profile, remote_state_dir_for_profile},
@@ -32,8 +42,21 @@ use crate::{
 const FILE: &str = "conversation-checkpoint-v1.sealed";
 const LOCK: &str = ".conversation-checkpoint.lock";
 
-/// The only checkpoint of an assistant. It names its thread, which is the
-/// canonical session. Reading and writing are in the sealed outreach storage.
+const THREADS_VERSION: u8 = 1;
+const THREADS_PURPOSE: &str = "thread-checkpoints";
+const THREADS_FILE: &str = "thread-checkpoints-v1.sealed";
+const THREADS_LOCK: &str = ".thread-checkpoints.lock";
+/// As many as an assistant can have named threads.
+const MAX_THREADS: usize = 64;
+const MAX_PLAINTEXT: usize = 2 * 1024 * 1024;
+const MAX_CIPHERTEXT: u64 = 8 * 1024 * 1024;
+/// Together about 100 ms. The holder writes one file.
+const LOCK_TRIES: u32 = 5;
+const LOCK_POLL: Duration = Duration::from_millis(25);
+
+/// The only checkpoint of the canonical conversation. It names its thread,
+/// which is the canonical session. Reading and writing are in the sealed
+/// outreach storage.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConversationCheckpoint {
@@ -57,37 +80,171 @@ impl ConversationCheckpoint {
     }
 }
 
-/// Whether a summary is stored. This opens and decrypts nothing.
-pub(crate) fn present(instance: &File) -> Result<bool, HostError> {
-    Ok(entry_type_at(instance.as_fd(), Path::new(FILE))?.is_some())
+/// The summary of one named thread.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadRow {
+    thread: SessionId,
+    revision: u64,
+    body: Value,
 }
 
-/// Remove the stored summary without opening its content. This waits for no
-/// running save: a busy lock is an error and the file stays.
+/// The summaries of the named threads, in the order of their last save.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadCheckpoints {
+    version: u8,
+    rows: Vec<ThreadRow>,
+}
+
+impl Default for ThreadCheckpoints {
+    fn default() -> Self {
+        Self {
+            version: THREADS_VERSION,
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl ThreadCheckpoints {
+    fn valid(&self) -> bool {
+        self.version == THREADS_VERSION
+            && self.rows.len() <= MAX_THREADS
+            && self.rows.iter().enumerate().all(|(i, row)| {
+                ThreadKey::from_session(&row.thread).is_some()
+                    && row.revision > 0
+                    && row.body.is_object()
+                    && !self.rows[..i]
+                        .iter()
+                        .any(|other| other.thread == row.thread)
+            })
+    }
+
+    /// This takes no lock. A missing file is an empty list.
+    fn read(instance: &File, key: &AssistantInstanceKey) -> Result<Self, HostError> {
+        let path = Path::new(THREADS_FILE);
+        match entry_type_at(instance.as_fd(), path)? {
+            None => return Ok(Self::default()),
+            Some(EntryType::File) => {}
+            Some(_) => return Err(HostError::Revoked),
+        }
+        let file = open_beneath(instance.as_fd(), path, OpenMode::read_only())?;
+        ensure_private_regular(&file)?;
+        let meta = file.metadata()?;
+        if meta.nlink() != 1 || meta.len() > MAX_CIPHERTEXT {
+            return Err(HostError::Revoked);
+        }
+        let mut sealed = Vec::new();
+        (&file).take(MAX_CIPHERTEXT + 1).read_to_end(&mut sealed)?;
+        let clear = custody::open(instance, THREADS_PURPOSE, &threads_scope(key)?, &sealed)?;
+        if clear.len() > MAX_PLAINTEXT {
+            return Err(HostError::Revoked);
+        }
+        let stored: Self = serde_json::from_slice(&clear).map_err(|_| HostError::Revoked)?;
+        stored.valid().then_some(stored).ok_or(HostError::Revoked)
+    }
+
+    /// Replace the summary of one thread. Without a body it is removed.
+    fn replace(
+        instance: &File,
+        key: &AssistantInstanceKey,
+        thread: &SessionId,
+        body: Option<Value>,
+    ) -> Result<(), HostError> {
+        let lock = locked(instance, THREADS_LOCK, LOCK_TRIES)?;
+        // Derived data: the transcripts still have everything. A damaged older
+        // file is replaced instead of blocking every later save.
+        let mut stored = Self::read(instance, key).unwrap_or_default();
+        let previous = stored
+            .rows
+            .iter()
+            .position(|row| &row.thread == thread)
+            .map(|index| stored.rows.remove(index));
+        let revision = previous.as_ref().map_or(0, |row| row.revision);
+        if previous.as_ref().map(|row| &row.body) == body.as_ref() {
+            return Ok(());
+        }
+        if let Some(body) = body {
+            stored.rows.push(ThreadRow {
+                thread: thread.clone(),
+                revision: revision.checked_add(1).ok_or(HostError::Revoked)?,
+                body,
+            });
+        }
+        let surplus = stored.rows.len().saturating_sub(MAX_THREADS);
+        stored.rows.drain(..surplus);
+        let clear = loop {
+            let clear =
+                Zeroizing::new(serde_json::to_vec(&stored).map_err(|_| HostError::Revoked)?);
+            if clear.len() <= MAX_PLAINTEXT {
+                break clear;
+            }
+            // The thread without a recent save summarises itself again. The
+            // new summary itself is never dropped for an older one.
+            if stored.rows.len() < 2 {
+                return Err(HostError::Revoked);
+            }
+            stored.rows.remove(0);
+        };
+        if !stored.valid() {
+            return Err(HostError::Revoked);
+        }
+        let sealed = custody::seal(instance, THREADS_PURPOSE, &threads_scope(key)?, &clear)?;
+        if sealed.len() as u64 > MAX_CIPHERTEXT {
+            return Err(HostError::Revoked);
+        }
+        match write_atomic_at_checked(
+            instance.as_fd(),
+            OsStr::new(THREADS_FILE),
+            &sealed,
+            AtomicWriteOptions::private(),
+            || {
+                if same_file_at(instance.as_fd(), Path::new(THREADS_LOCK), &lock)? {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                }
+            },
+        )? {
+            AtomicWriteOutcome::Committed => Ok(()),
+            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
+                "conversation summary state is uncertain".into(),
+            )),
+        }
+    }
+}
+
+fn threads_scope(key: &AssistantInstanceKey) -> Result<Vec<u8>, HostError> {
+    serde_json::to_vec(&("harw.personal-uia.thread-checkpoints/v1", THREADS_FILE, key))
+        .map_err(|_| HostError::Revoked)
+}
+
+/// Whether a summary of any conversation is stored. This opens and decrypts
+/// nothing.
+pub(crate) fn present(instance: &File) -> Result<bool, HostError> {
+    for file in [FILE, THREADS_FILE] {
+        if entry_type_at(instance.as_fd(), Path::new(file))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Remove the stored summaries of all conversations without opening their
+/// content. This waits for no running save: a busy lock is an error and its
+/// file stays. The other file is removed all the same.
 pub(crate) fn erase(instance: &File) -> Result<(), HostError> {
-    if !present(instance)? {
+    let canonical = remove(instance, FILE, LOCK);
+    let threads = remove(instance, THREADS_FILE, THREADS_LOCK);
+    canonical.and(threads)
+}
+
+fn remove(instance: &File, file: &str, lock: &str) -> Result<(), HostError> {
+    let (directory, path) = (instance.as_fd(), Path::new(file));
+    if entry_type_at(directory, path)?.is_none() {
         return Ok(());
     }
-    let directory = instance.as_fd();
-    let lock_path = Path::new(LOCK);
-    if entry_type_at(directory, lock_path)?.is_some_and(|kind| kind != EntryType::File) {
-        return Err(HostError::Revoked);
-    }
-    let lock = open_beneath(
-        directory,
-        lock_path,
-        OpenMode {
-            create: true,
-            ..OpenMode::read_write()
-        },
-    )?;
-    ensure_private_regular(&lock)?;
-    lock.try_lock()
-        .map_err(|_| HostError::Busy("conversation summary in use".into()))?;
-    if lock.metadata()?.nlink() != 1 || !same_file_at(directory, lock_path, &lock)? {
-        return Err(HostError::Revoked);
-    }
-    let path = Path::new(FILE);
+    let _lock = locked(instance, lock, 1)?;
     match entry_type_at(directory, path)? {
         None => return Ok(()),
         Some(EntryType::File) => {}
@@ -101,13 +258,43 @@ pub(crate) fn erase(instance: &File) -> Result<(), HostError> {
     Ok(instance.sync_all()?)
 }
 
-/// Connect the composer of one assistant with its sealed checkpoint. This
-/// itself reads and writes nothing.
+/// The exclusive right to change one of the files.
+fn locked(instance: &File, name: &str, tries: u32) -> Result<File, HostError> {
+    let (directory, path) = (instance.as_fd(), Path::new(name));
+    if entry_type_at(directory, path)?.is_some_and(|kind| kind != EntryType::File) {
+        return Err(HostError::Revoked);
+    }
+    let lock = open_beneath(
+        directory,
+        path,
+        OpenMode {
+            create: true,
+            ..OpenMode::read_write()
+        },
+    )?;
+    ensure_private_regular(&lock)?;
+    for attempt in 1.. {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if attempt < tries => std::thread::sleep(LOCK_POLL),
+            Err(_) => return Err(HostError::Busy("conversation summary in use".into())),
+        }
+    }
+    if lock.metadata()?.nlink() != 1 || !same_file_at(directory, path, &lock)? {
+        return Err(HostError::Revoked);
+    }
+    Ok(lock)
+}
+
+/// Connect the composer of one conversation with its sealed checkpoint. The
+/// composer names the conversation, which can be a named thread. This itself
+/// reads and writes nothing.
 pub(crate) fn mount(composer: &PersonalUiaComposer, home: &Path, record: &PersonalUiaRecord) {
     let place = Arc::new(Place {
         home: home.to_path_buf(),
         instance: record.instance.clone(),
-        thread: record.canonical_session.clone(),
+        canonical: record.canonical_session.clone(),
+        thread: composer.binding().canonical_session.clone(),
     });
     let target = Arc::clone(&place);
     composer.keep_checkpoints(
@@ -120,45 +307,77 @@ pub(crate) fn mount(composer: &PersonalUiaComposer, home: &Path, record: &Person
 struct Place {
     home: PathBuf,
     instance: AssistantInstanceKey,
+    canonical: SessionId,
+    /// The canonical session or that of a named thread.
     thread: SessionId,
 }
 
+/// The private directory of an assistant. A missing one is never created.
+pub(crate) fn directory(home: &Path, instance: &AssistantInstanceKey) -> Result<File, HostError> {
+    let profile = harw_home::active_profile_name(home);
+    let remote = remote_state_dir_for_profile(home, &profile).map_err(|_| HostError::NotFound)?;
+    let remote = open_private(&remote)?;
+    let slot = load_profile(&remote)?
+        .slot(instance)
+        .ok_or(HostError::NotFound)?;
+    slot.open_root(&open_child(&remote, STORE)?, instance)
+}
+
 impl Place {
-    /// The private directory of the assistant. A missing one is never created.
     fn directory(&self) -> Result<File, HostError> {
-        let profile = harw_home::active_profile_name(&self.home);
-        let remote = remote_state_dir_for_profile(&self.home, &profile)
-            .map_err(|_| HostError::NotFound)?;
-        let remote = open_private(&remote)?;
-        let slot = load_profile(&remote)?
-            .slot(&self.instance)
-            .ok_or(HostError::NotFound)?;
-        slot.open_root(&open_child(&remote, STORE)?, &self.instance)
+        directory(&self.home, &self.instance)
     }
 
+    /// Without the canonical conversation nothing of this assistant is
+    /// remembered. A thread can also be excluded alone.
     fn load(&self) -> Result<Option<Value>, HostError> {
         let directory = self.directory()?;
-        if !may_remember(&directory, &self.thread) {
-            // The exclusion normally removed the file already.
+        if !may_remember(&directory, &self.canonical) {
+            // The exclusion normally removed the files already.
             let _ = erase(&directory);
             return Ok(None);
         }
-        ConversationCheckpoint::read(&directory, &self.instance)
-            .map(|stored| stored.body_of(&self.thread))
+        if self.thread == self.canonical {
+            return ConversationCheckpoint::read(&directory, &self.instance)
+                .map(|stored| stored.body_of(&self.thread));
+        }
+        if !may_remember(&directory, &self.thread) {
+            let _ = self.forget_thread(&directory);
+            return Ok(None);
+        }
+        Ok(ThreadCheckpoints::read(&directory, &self.instance)?
+            .rows
+            .into_iter()
+            .find(|row| row.thread == self.thread)
+            .map(|row| row.body))
     }
 
     /// An excluded conversation stores nothing. That is no failed save.
     fn save(&self, body: Value) -> Result<(), HostError> {
         let directory = self.directory()?;
-        if !may_remember(&directory, &self.thread) {
+        if !may_remember(&directory, &self.canonical) || !may_remember(&directory, &self.thread) {
             return Ok(());
         }
-        ConversationCheckpoint::replace(&directory, &self.instance, &self.thread, body)?;
+        if self.thread == self.canonical {
+            ConversationCheckpoint::replace(&directory, &self.instance, &self.thread, body)?;
+        } else {
+            ThreadCheckpoints::replace(&directory, &self.instance, &self.thread, Some(body))?;
+        }
         // The owner may have excluded the conversation during the save.
-        if !may_remember(&directory, &self.thread) {
+        if !may_remember(&directory, &self.canonical) {
             erase(&directory)?;
+        } else if !may_remember(&directory, &self.thread) {
+            self.forget_thread(&directory)?;
         }
         Ok(())
+    }
+
+    /// The summaries of the other conversations stay.
+    fn forget_thread(&self, directory: &File) -> Result<(), HostError> {
+        if entry_type_at(directory.as_fd(), Path::new(THREADS_FILE))?.is_none() {
+            return Ok(());
+        }
+        ThreadCheckpoints::replace(directory, &self.instance, &self.thread, None)
     }
 }
 
@@ -215,6 +434,7 @@ mod tests {
                 },
                 instance_id: AssistantInstanceId::parse("first")?,
             },
+            canonical: SessionId::try_from_str("session")?,
             thread: SessionId::try_from_str("session")?,
         };
         let body = json!({ "items": ["a private summary"] });
@@ -245,6 +465,7 @@ mod tests {
         place.save(body.clone())?;
         assert_eq!(place.load()?, Some(body));
         let foreign = Place {
+            canonical: SessionId::try_from_str("other")?,
             thread: SessionId::try_from_str("other")?,
             ..place
         };
@@ -265,6 +486,7 @@ mod tests {
                 },
                 instance_id: AssistantInstanceId::parse("first")?,
             },
+            canonical: SessionId::try_from_str("session")?,
             thread: SessionId::try_from_str("session")?,
         };
         let profile = harw_home::active_profile_name(home);
@@ -317,6 +539,105 @@ mod tests {
         assert_eq!(place.load()?, None);
         place.save(body.clone())?;
         assert_eq!(place.load()?, Some(body));
+        Ok(())
+    }
+
+    /// A named thread of the same assistant.
+    fn thread_of(place: &Place, digit: char) -> Result<Place, Box<dyn std::error::Error>> {
+        let digits: String = std::iter::repeat_n(digit, 64).collect();
+        Ok(Place {
+            home: place.home.clone(),
+            instance: place.instance.clone(),
+            canonical: place.canonical.clone(),
+            thread: SessionId::try_from_str(format!("uia-thread-{digits}"))?,
+        })
+    }
+
+    #[test]
+    fn a_thread_and_the_canonical_conversation_never_replace_each_other() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, store) = mounted(home.path())?;
+        let (one, two) = (thread_of(&place, 'a')?, thread_of(&place, 'b')?);
+        let body = |text: &str| json!({ "items": [text] });
+        place.save(body("main"))?;
+        let canonical = fs::read(store.join(FILE))?;
+        one.save(body("one"))?;
+        two.save(body("two"))?;
+        one.save(body("one again"))?;
+        assert_eq!(fs::read(store.join(FILE))?, canonical);
+        let threads = fs::read(store.join(THREADS_FILE))?;
+        place.save(body("main again"))?;
+        assert_eq!(fs::read(store.join(THREADS_FILE))?, threads);
+        assert_eq!(place.load()?, Some(body("main again")));
+        assert_eq!(one.load()?, Some(body("one again")));
+        assert_eq!(two.load()?, Some(body("two")));
+        assert_eq!(thread_of(&place, 'c')?.load()?, None);
+
+        // Derived data, so a damaged file does not block the next save.
+        private(&store.join(THREADS_FILE), b"damaged")?;
+        assert!(one.load().is_err());
+        one.save(body("one"))?;
+        assert_eq!(one.load()?, Some(body("one")));
+        assert_eq!(place.load()?, Some(body("main again")));
+        Ok(())
+    }
+
+    #[test]
+    fn many_long_summaries_drop_only_the_oldest() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, _store) = mounted(home.path())?;
+        let long = json!({ "items": ["x".repeat(MAX_PLAINTEXT / 2 - 4096)] });
+        let threads = ['a', 'b', 'c'].map(|digit| thread_of(&place, digit));
+        let [one, two, three] = threads;
+        let (one, two, three) = (one?, two?, three?);
+        one.save(long.clone())?;
+        two.save(long.clone())?;
+        assert!(one.load()?.is_some() && two.load()?.is_some());
+        three.save(long.clone())?;
+        assert_eq!(one.load()?, None);
+        assert!(two.load()?.is_some() && three.load()?.is_some());
+        // One that never fits changes nothing.
+        let endless = json!({ "items": ["x".repeat(MAX_PLAINTEXT)] });
+        assert!(one.save(endless).is_err());
+        assert!(two.load()?.is_some() && three.load()?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_exclusion_covers_the_threads_and_one_thread_only_itself() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let (place, store) = mounted(home.path())?;
+        let (one, two) = (thread_of(&place, 'a')?, thread_of(&place, 'b')?);
+        let body = json!({ "items": ["a private summary"] });
+        let switch = store.join(".personal-conversation-memory.json");
+        for conversation in [&place, &one, &two] {
+            conversation.save(body.clone())?;
+        }
+        let excluded = json!({ "version": 1, "excluded": [one.thread.as_str()] });
+        private(&switch, &serde_json::to_vec(&excluded)?)?;
+        assert_eq!(one.load()?, None);
+        one.save(body.clone())?;
+        fs::remove_file(&switch)?;
+        assert_eq!(one.load()?, None);
+        assert_eq!(place.load()?, Some(body.clone()));
+        assert_eq!(two.load()?, Some(body.clone()));
+
+        private(&switch, br#"{"version":1,"excluded":["session"]}"#)?;
+        assert_eq!(two.load()?, None);
+        two.save(body.clone())?;
+        assert!(!store.join(FILE).exists() && !store.join(THREADS_FILE).exists());
+        assert!(!present(&place.directory()?)?);
+
+        // Each file alone counts, and one busy lock does not keep the other.
+        fs::remove_file(&switch)?;
+        two.save(body.clone())?;
+        let directory = place.directory()?;
+        assert!(present(&directory)?);
+        place.save(body)?;
+        let lock = fs::File::open(store.join(LOCK))?;
+        lock.lock()?;
+        assert!(matches!(erase(&directory), Err(HostError::Busy(_))));
+        assert!(store.join(FILE).exists() && !store.join(THREADS_FILE).exists());
         Ok(())
     }
 

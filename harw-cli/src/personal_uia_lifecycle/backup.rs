@@ -473,10 +473,7 @@ pub(super) fn run(
 
     // This can create the lock file, so it happens only after a confirmation
     // and never under the guards.
-    let lease = TransferLease::acquire(
-        &target.instance_dir().join("transcripts"),
-        &target.record().canonical_session,
-    )?;
+    let leases = TransferLease::acquire_all(&target.instance_dir(), target.record())?;
     guarded(target, epoch, identity, |catalog, record| {
         catalog.establish_floor(record, epoch)?;
         match &reviewed.memory {
@@ -503,7 +500,9 @@ pub(super) fn run(
         return Err(HostError::Storage(NOT_WRITTEN.into()));
     }
     guarded(target, epoch, identity, |catalog, record| {
-        lease.validate()?;
+        for lease in &leases {
+            lease.validate()?;
+        }
         // The same review again covers the record, all names and all stamps.
         if look(record, catalog)?.1 != exact {
             return Err(changed());
@@ -537,7 +536,13 @@ mod tests {
     fn a_listing_names_what_stays_behind_and_skips_locks() -> TestResult {
         let vault = Vault::new()?;
         let root = vault.path("instance");
-        for name in ["transcripts", "grants", ".uia-key-outreach", "memory-spaces-1", "jobs"] {
+        for name in [
+            "transcripts",
+            "grants",
+            ".uia-key-outreach",
+            "memory-spaces-1",
+            "jobs",
+        ] {
             fs::create_dir(root.join(name))?;
         }
         for name in [
@@ -557,7 +562,11 @@ mod tests {
         let paths: Vec<_> = listing.files.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(
             paths,
-            ["outreach-v1.sealed", "persona-policy.json", "transcripts/a.jsonl"]
+            [
+                "outreach-v1.sealed",
+                "persona-policy.json",
+                "transcripts/a.jsonl"
+            ]
         );
         assert_eq!(
             listing.not_included,
@@ -609,8 +618,7 @@ mod tests {
         let instance = open_private(&root)?;
         let listing = list(&instance, false)?;
         let place = Place::new(&vault.path("home"), &vault.path("backups").join("one"))?;
-        let (key, _) =
-            place.recovery_key(&vault.path("home"), &vault.path("keys").join("key"))?;
+        let (key, _) = place.recovery_key(&vault.path("home"), &vault.path("keys").join("key"))?;
         fs::write(&file, b"second")?;
 
         let (unfinished, output) = Unfinished::create(&place)?;

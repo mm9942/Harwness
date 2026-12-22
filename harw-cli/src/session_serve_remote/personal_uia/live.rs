@@ -3,9 +3,9 @@
 //! reaches a log or a file, only the committed history has authority.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::Poll,
     time::Duration,
 };
@@ -18,14 +18,15 @@ use harw_core::{
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
-        AssistantCapability, AssistantEffectiveTurn, AssistantInstanceKey, AssistantLiveAction,
-        AssistantLiveCursor, AssistantLiveEnd, AssistantLiveEvent, AssistantLiveFrame,
-        AssistantLiveReply, AssistantLiveRequest, AssistantLiveResult, AssistantLiveStreamId,
-        AssistantProviderError, AssistantQueueChoice, AssistantQueuedMessage, AssistantStopOutcome,
-        AssistantSubmitOutcome, AssistantSubmitV2Outcome, AssistantSubmitV2Request,
-        AssistantTurnPurpose, AssistantTurnRestriction, AssistantWithdrawOutcome,
-        MAX_ASSISTANT_LIVE_BATCH_EVENTS, MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES,
-        MAX_ASSISTANT_LIVE_BUFFER_BYTES, MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
+        AssistantAttachmentRefusal, AssistantCapability, AssistantEffectiveTurn,
+        AssistantInstanceKey, AssistantInstanceRef, AssistantLiveAction, AssistantLiveCursor,
+        AssistantLiveEnd, AssistantLiveEvent, AssistantLiveFrame, AssistantLiveReply,
+        AssistantLiveRequest, AssistantLiveResult, AssistantLiveStreamId, AssistantProviderError,
+        AssistantQueueChoice, AssistantQueuedMessage, AssistantStopOutcome, AssistantSubmitOutcome,
+        AssistantSubmitV2Outcome, AssistantSubmitV2Request, AssistantTurnPurpose,
+        AssistantTurnRestriction, AssistantWithdrawOutcome, MAX_ASSISTANT_LIVE_BATCH_EVENTS,
+        MAX_ASSISTANT_LIVE_BATCH_TEXT_BYTES, MAX_ASSISTANT_LIVE_BUFFER_BYTES,
+        MAX_ASSISTANT_LIVE_DELTA_BYTES, MAX_ASSISTANT_LIVE_QUEUE,
     },
 };
 use harw_session_host::{
@@ -34,11 +35,14 @@ use harw_session_host::{
     AssistantHistoryV2Read, AssistantSubmitHorizon, AssistantSubmitV2Provider,
     AssistantTurnLiveProvider, HostConnection, HostError, canonical_persistent_uia_user_message_id,
 };
-use harw_types::{ContentDigest, ItemId};
+use harw_types::{ContentDigest, ItemId, SessionId, ThreadId};
 use tokio::{sync::watch, time::Instant};
 
-use super::{FleetSubmissions, submission::Message};
-use crate::personal_uia_chat_settings::TurnDefaults;
+use super::{
+    FleetSubmissions,
+    submission::{Message, Submission},
+};
+use crate::{personal_uia_chat_settings::TurnDefaults, personal_uia_threads};
 
 /// Ended turns a reader can still catch up on.
 const MAX_ENDED: usize = 16;
@@ -486,6 +490,48 @@ impl State {
 pub(super) struct Conversation {
     state: Mutex<State>,
     changed: watch::Sender<u64>,
+    /// The named threads of the canonical conversation, by their session. An
+    /// entry needs a listed thread with a reserved session, so the limit of the
+    /// list bounds them. A thread has none of its own.
+    threads: Mutex<HashMap<SessionId, Arc<ThreadRuntime>>>,
+}
+
+/// One named thread: its own live view and queue, and the submission for its
+/// own transcript.
+struct ThreadRuntime {
+    live: Arc<Conversation>,
+    /// Valid only together with exactly the canonical submission it was
+    /// derived from, so a new route or approval also reaches the thread.
+    submission: Mutex<Option<(Weak<Submission>, Arc<Submission>)>>,
+}
+
+impl ThreadRuntime {
+    fn new() -> Result<Self, HostError> {
+        Ok(Self {
+            live: Arc::new(Conversation::new()?),
+            submission: Mutex::default(),
+        })
+    }
+
+    fn cached(&self, parent: &Arc<Submission>) -> Option<Arc<Submission>> {
+        let cached = self
+            .submission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (source, submission) = cached.as_ref()?;
+        source
+            .upgrade()
+            .is_some_and(|source| Arc::ptr_eq(&source, parent))
+            .then(|| Arc::clone(submission))
+    }
+
+    fn keep(&self, parent: &Arc<Submission>, submission: &Arc<Submission>) {
+        *self
+            .submission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((Arc::downgrade(parent), Arc::clone(submission)));
+    }
 }
 
 impl Conversation {
@@ -506,7 +552,20 @@ impl Conversation {
                 checks: Arc::new(()),
             }),
             changed: watch::Sender::new(0),
+            threads: Mutex::default(),
         })
+    }
+
+    /// The runtime of one thread. The caller has confirmed that the thread is
+    /// listed and that its session is reserved.
+    fn thread(&self, session: &SessionId) -> Result<Arc<ThreadRuntime>, HostError> {
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(runtime) = threads.get(session) {
+            return Ok(Arc::clone(runtime));
+        }
+        let runtime = Arc::new(ThreadRuntime::new()?);
+        threads.insert(session.clone(), Arc::clone(&runtime));
+        Ok(runtime)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1004,11 +1063,105 @@ async fn advance(
     Err(HostError::Busy("personal UIA history busy".into()))
 }
 
-/// Serves the second conversation version for all mounted instances. There is
-/// no thread store here, so a thread is never answered from the canonical
-/// conversation.
+/// Serves the second conversation version for all mounted instances. A named
+/// thread has its own transcript, live view and queue. An unknown thread is not
+/// found and never answered from the canonical conversation.
 pub(super) struct Provider {
     pub(super) routes: Arc<FleetSubmissions>,
+}
+
+/// A thread which the instance lists, with its reserved session.
+struct Thread {
+    runtime: Arc<ThreadRuntime>,
+    session: SessionId,
+    archived: bool,
+}
+
+impl Thread {
+    /// `None` if there is no composer for this thread now. Nothing was sent
+    /// then.
+    async fn submission(
+        &self,
+        parent: Arc<Submission>,
+        instance: &AssistantInstanceRef,
+    ) -> Option<Arc<Submission>> {
+        if let Some(cached) = self.runtime.cached(&parent) {
+            return Some(cached);
+        }
+        let (source, instance, session) =
+            (Arc::clone(&parent), instance.clone(), self.session.clone());
+        let submission =
+            tokio::task::spawn_blocking(move || source.for_thread(&instance, &session))
+                .await
+                .ok()?
+                .ok()
+                .map(Arc::new)?;
+        self.runtime.keep(&parent, &submission);
+        Some(submission)
+    }
+}
+
+/// Nothing was sent or stored yet, so contention may be waited out.
+async fn reserve(
+    connection: &HostConnection,
+    admission: &AssistantAdmission,
+    thread: &ThreadId,
+) -> Result<SessionId, HostError> {
+    for _ in 0..COMMIT_ATTEMPTS {
+        match connection
+            .ensure_persistent_uia_thread(admission, thread)
+            .await
+        {
+            Err(HostError::Busy(_)) => tokio::time::sleep(SHORT_WAIT).await,
+            result => return result,
+        }
+    }
+    Err(HostError::Busy("personal UIA thread busy".into()))
+}
+
+impl Provider {
+    /// Whether the thread is archived. `None` is a thread that is not listed.
+    async fn archived(
+        &self,
+        instance: &AssistantInstanceRef,
+        thread: &ThreadId,
+    ) -> Result<Option<bool>, PortError> {
+        let slot = self.routes.slots.get(instance).ok_or(PortError::Revoked)?;
+        let directory = Arc::clone(&slot.instance_state);
+        let (key, thread) = (instance.key.clone(), thread.clone());
+        tokio::task::spawn_blocking(move || personal_uia_threads::find(&directory, &key, &thread))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|found| found.map(|found| found.archived))
+            .ok_or_else(|| PortError::Transport("personal UIA threads are unavailable".into()))
+    }
+
+    /// Only a thread in the sealed list of this admitted instance gets a
+    /// session and a runtime.
+    async fn thread(
+        &self,
+        connection: &HostConnection,
+        admission: &AssistantAdmission,
+        id: &ThreadId,
+    ) -> Result<Thread, PortError> {
+        let instance = admission.instance();
+        let archived = self
+            .archived(instance, id)
+            .await?
+            .ok_or(PortError::NotFound)?;
+        let session = reserve(connection, admission, id).await?;
+        let runtime = self
+            .routes
+            .conversation(instance)
+            .ok_or(PortError::Revoked)?
+            .thread(&session)?;
+        Ok(Thread {
+            runtime,
+            session,
+            archived,
+        })
+    }
 }
 
 impl AssistantTurnLiveProvider for Provider {
@@ -1018,14 +1171,19 @@ impl AssistantTurnLiveProvider for Provider {
         request: AssistantLiveRequest,
     ) -> PortFuture<'_, AssistantLiveReply> {
         Box::pin(async move {
-            if request.thread_id.is_some() {
-                return Err(PortError::NotFound);
-            }
             let instance = visit.admission().instance().clone();
-            let conversation = self
-                .routes
-                .conversation(&instance)
-                .ok_or(PortError::Revoked)?;
+            let conversation = match &request.thread_id {
+                Some(id) => {
+                    let thread = self
+                        .thread(visit.connection(), visit.admission(), id)
+                        .await?;
+                    Arc::clone(&thread.runtime.live)
+                }
+                None => self
+                    .routes
+                    .conversation(&instance)
+                    .ok_or(PortError::Revoked)?,
+            };
             let key = instance.key.clone();
             let connection = Arc::clone(visit.connection());
             let identify = move |request_id: &str| message_id(&key, &connection, request_id);
@@ -1043,12 +1201,15 @@ impl AssistantTurnLiveProvider for Provider {
                     let cursor = conversation.origin();
                     let page = visit
                         .connection()
-                        .read_persistent_uia_history(AssistantHistoryRequest {
-                            instance_id: request.instance_id,
-                            config_revision: request.config_revision,
-                            before: None,
-                            limit: NonZeroU16::MIN,
-                        })
+                        .read_persistent_uia_thread_history(
+                            AssistantHistoryRequest {
+                                instance_id: request.instance_id,
+                                config_revision: request.config_revision,
+                                before: None,
+                                limit: NonZeroU16::MIN,
+                            },
+                            request.thread_id.as_ref(),
+                        )
                         .await?;
                     let head = page.messages.last().map(|message| message.id.clone());
                     AssistantLiveResult::Frames {
@@ -1087,7 +1248,7 @@ impl AssistantTurnLiveProvider for Provider {
             Ok(AssistantLiveReply {
                 instance,
                 config_revision: request.config_revision,
-                thread_id: None,
+                thread_id: request.thread_id,
                 result,
             })
         })
@@ -1101,20 +1262,33 @@ impl AssistantHistoryV2Provider for Provider {
         request: AssistantHistoryV2Query,
     ) -> PortFuture<'_, AssistantHistoryV2Read> {
         Box::pin(async move {
-            if request.thread_id.is_some() {
-                return Err(PortError::NotFound);
+            if let Some(thread) = &request.thread_id {
+                let admission = connection
+                    .admit_persistent_uia(
+                        request.instance_id.clone(),
+                        AssistantCapability::ReadConversation,
+                    )
+                    .await?;
+                self.thread(&connection, &admission, thread).await?;
             }
             let page = connection
-                .read_persistent_uia_history(AssistantHistoryRequest {
-                    instance_id: request.instance_id,
-                    config_revision: request.config_revision,
-                    before: request.before,
-                    limit: request.limit,
-                })
+                .read_persistent_uia_thread_history(
+                    AssistantHistoryRequest {
+                        instance_id: request.instance_id,
+                        config_revision: request.config_revision,
+                        before: request.before,
+                        limit: request.limit,
+                    },
+                    request.thread_id.as_ref(),
+                )
                 .await?;
             // The transcript does not record the purposes of a turn, so they
-            // stay unknown.
-            let details = match self.routes.files(&page.instance) {
+            // stay unknown. A thread has no files.
+            let files = self
+                .routes
+                .files(&page.instance)
+                .filter(|_| request.thread_id.is_none());
+            let details = match files {
                 Some(store) => {
                     store
                         .details(
@@ -1145,12 +1319,20 @@ impl AssistantSubmitV2Provider for Provider {
         cancel: CancelToken,
     ) -> PortFuture<'_, AssistantSubmitV2Outcome> {
         Box::pin(async move {
-            if request.thread_id.is_some() {
-                return Err(PortError::NotFound);
-            }
             let instance = horizon.instance().clone();
-            if instance.key.instance_id != request.instance_id {
+            // The proof is for the conversation that the owner saw.
+            if instance.key.instance_id != request.instance_id
+                || !horizon.selects_thread(request.thread_id.as_ref())
+            {
                 return Err(PortError::Revoked);
+            }
+            // The file store decides by the canonical transcript what is still
+            // in use, so it takes nothing for a thread.
+            if request.thread_id.is_some() && !request.attachments.is_empty() {
+                return Ok(AssistantSubmitV2Outcome::AttachmentRefused {
+                    attachment: None,
+                    reason: AssistantAttachmentRefusal::Unavailable,
+                });
             }
             // An early answer. The model at the start of the turn decides again.
             if !request.attachments.is_empty() {
@@ -1175,10 +1357,21 @@ impl AssistantSubmitV2Provider for Provider {
             }
             let purpose = selected_purpose(&request.text, &request.purposes, None)
                 .ok_or_else(|| PortError::Protocol("invalid personal UIA purpose".into()))?;
-            let conversation = self
-                .routes
-                .conversation(&instance)
-                .ok_or(PortError::Revoked)?;
+            let thread = match &request.thread_id {
+                Some(id) => Some(self.thread(&connection, &admission, id).await?),
+                None => None,
+            };
+            let conversation = match &thread {
+                // An archived thread stays readable and takes no message.
+                Some(thread) if thread.archived => {
+                    return Ok(AssistantSubmitV2Outcome::RefreshRequired);
+                }
+                Some(thread) => Arc::clone(&thread.runtime.live),
+                None => self
+                    .routes
+                    .conversation(&instance)
+                    .ok_or(PortError::Revoked)?,
+            };
             let owner = Owner::new(&instance.key, &connection, &request.request_id)?;
             let (turn, horizon) = match request.queue {
                 AssistantQueueChoice::CurrentHead => match conversation.begin(owner, &cancel) {
@@ -1196,12 +1389,23 @@ impl AssistantSubmitV2Provider for Provider {
                     let Some(turn) = ticket.wait(&connection, &admission, &cancel).await? else {
                         return Ok(AssistantSubmitV2Outcome::Withdrawn);
                     };
+                    // The thread may have been archived while the message
+                    // waited. Nothing was sent yet, so that is certain.
+                    if let Some(id) = &request.thread_id
+                        && !matches!(self.archived(&instance, id).await, Ok(Some(false)))
+                    {
+                        return Ok(AssistantSubmitV2Outcome::RefreshRequired);
+                    }
                     let horizon = advance(&connection, &horizon).await?;
                     (turn, horizon)
                 }
             };
             // The model route may have been replaced while the message waited.
-            let Some(submission) = self.routes.get(&instance) else {
+            let selected = match (self.routes.get(&instance), &thread) {
+                (Some(parent), Some(thread)) => thread.submission(parent, &instance).await,
+                (canonical, _) => canonical,
+            };
+            let Some(submission) = selected else {
                 return Ok(AssistantSubmitV2Outcome::RefreshRequired);
             };
             let files = match submission
@@ -1679,6 +1883,81 @@ mod tests {
         let stopped = TurnEnd::Stopped { user_message: None };
         assert!(stopped.stop_outcome() == AssistantStopOutcome::StoppedBeforeCommit);
         assert!(TurnEnd::RefreshRequired.stop_outcome() == AssistantStopOutcome::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn each_thread_has_its_own_view_and_queue() -> TestResult {
+        let canonical = conversation()?;
+        let [first, second] = ["first", "second"].map(SessionId::from_str);
+        let one = canonical.thread(&first)?;
+        let two = canonical.thread(&second)?;
+        assert!(Arc::ptr_eq(&one, &canonical.thread(&first)?));
+        assert!(!Arc::ptr_eq(&one.live, &two.live));
+
+        // A running thread neither blocks the others nor shows them anything.
+        let turn = begin(&one.live, "one")?;
+        let waiting = enqueue(&one.live, "two")?;
+        let main = begin(&canonical, "main")?;
+        let other = begin(&two.live, "other")?;
+        write(&turn, true, &["private"]);
+        for elsewhere in [&canonical, &two.live] {
+            assert!(!elsewhere.lock().known(&owner("one").message));
+            assert!(!elsewhere.lock().known(&owner("two").message));
+            // A position of one thread means nothing in another one.
+            assert!(uses_history(elsewhere, one.live.origin()));
+        }
+        main.finish(committed());
+        other.finish(committed());
+        assert!(waiting.start(&CancelToken::new()).is_none());
+        turn.finish(committed());
+        assert!(waiting.start(&CancelToken::new()).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_listed_thread_is_found_and_an_archived_one_is_marked() -> TestResult {
+        use crate::{
+            personal_uia_policy::tests::{EPOCH, instance},
+            personal_uia_provision::{STORE, open_private},
+        };
+
+        let (_root, remote, record) = instance().map_err(|_| "instance")?;
+        let directory = open_private(&remote.join(STORE))?;
+        let ids = personal_uia_threads::store_test_threads(
+            &directory,
+            &record.instance,
+            &[("Open", false), ("Closed", true)],
+        )?;
+        let mounted = AssistantInstanceRef {
+            key: record.instance.clone(),
+            coordinator: harw_protocol::uia::CoordinatorRef {
+                epoch: EPOCH,
+                node: record.coordinator_node.clone(),
+                key_fingerprint: record.coordinator_key,
+            },
+        };
+        let slot = super::super::Slot {
+            publication: std::sync::RwLock::default(),
+            instance_state: Arc::new(directory),
+            live: conversation()?,
+            files: None,
+        };
+        let provider = Provider {
+            routes: Arc::new(FleetSubmissions {
+                slots: HashMap::from([(mounted.clone(), Arc::new(slot))]),
+                home: remote.clone(),
+                remote_dir: remote.clone(),
+            }),
+        };
+        let archived = async |id: &ThreadId| provider.archived(&mounted, id).await;
+        assert!(matches!(archived(&ids[0]).await, Ok(Some(false))));
+        assert!(matches!(archived(&ids[1]).await, Ok(Some(true))));
+        let unknown = ThreadId::from_str("thread-unknown");
+        assert!(matches!(archived(&unknown).await, Ok(None)));
+        // A damaged list is not an empty one.
+        std::fs::write(remote.join(STORE).join("threads-v1.sealed"), b"damaged")?;
+        assert!(archived(&ids[0]).await.is_err());
         Ok(())
     }
 

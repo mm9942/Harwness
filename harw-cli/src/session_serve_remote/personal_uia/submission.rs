@@ -34,7 +34,7 @@ use harw_session_host::{
     canonical_persistent_uia_user_message_id,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_types::{ContentDigest, ItemId};
+use harw_types::{ContentDigest, ItemId, SessionId};
 use tokio::sync::Mutex;
 
 use super::live::{self, TurnEnd};
@@ -85,9 +85,66 @@ pub(super) struct Submission {
     /// Files of the mounted conversation. `None` accepts none.
     files: Option<Arc<AssistantAttachmentStore>>,
     image_input: Option<bool>,
+    /// The confirmed destination of the composer, which a thread must share.
+    processor_route: Option<String>,
+    /// A named thread gets no tools, teaches nothing and starts no follow-up.
+    pub(super) in_thread: bool,
 }
 
 impl Submission {
+    /// The same assistant for one named thread. Only the transcript differs, and the destination must be the confirmed one. The record stays the canonical one.
+    pub(super) fn for_thread(
+        &self,
+        instance: &AssistantInstanceRef,
+        session: &SessionId,
+    ) -> Result<Self, String> {
+        const UNAVAILABLE: &str = "Personal UIA thread is unavailable";
+        if session == &self.record.canonical_session || !self.record.may_name_session(session) {
+            return Err(UNAVAILABLE.into());
+        }
+        let route = self.record.model_route.as_ref().ok_or(UNAVAILABLE)?;
+        let config = self.processor.load().map_err(|_| UNAVAILABLE)?;
+        let spec = self.processor.spec().clone();
+        let resolver = crate::secret_store::open_personal_uia_secret_resolver(
+            &spec.home,
+            &config,
+            &route.provider,
+        )?
+        .map(|resolver| Arc::new(resolver) as Arc<dyn SecretResolver + Send + Sync>);
+        let bound = PersonalUiaRecord {
+            canonical_session: session.clone(),
+            ..self.record.clone()
+        };
+        let composer =
+            build_personal_uia_composer(instance, &bound, spec, ModelSource::Configured, resolver)
+                .map_err(|error| error.to_string())?;
+        if composer.recall_processor_route() != self.processor_route.as_deref()
+            || self
+                .follow
+                .as_ref()
+                .is_some_and(|guard| !guard.matches(&self.record, &config))
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        let image_input = composer.image_input();
+        Ok(Self {
+            #[cfg(test)]
+            dispatch: self.dispatch.clone(),
+            composer: Mutex::new(composer),
+            catalog: Arc::clone(&self.catalog),
+            record: self.record.clone(),
+            recall_directory: self.recall_directory.clone(),
+            processor: Arc::clone(&self.processor),
+            dod_watch: self.dod_watch.clone(),
+            follow: self.follow.clone(),
+            remote_dir: self.remote_dir.clone(),
+            files: None,
+            image_input,
+            processor_route: self.processor_route.clone(),
+            in_thread: true,
+        })
+    }
+
     pub(super) fn ready(&self, revision: NonZeroU64) -> bool {
         self.record.is_active()
             && self.record.config_revision == revision
@@ -195,6 +252,7 @@ impl Submission {
             }
         }
         let image_input = composer.image_input();
+        let processor_route = composer.recall_processor_route().map(str::to_owned);
         Ok(Some(Self {
             #[cfg(test)]
             dispatch: TEST_DISPATCH.try_with(Arc::clone).ok(),
@@ -210,6 +268,8 @@ impl Submission {
                 .join(crate::session_serve_remote::REMOTE_DIR_NAME),
             files: None,
             image_input,
+            processor_route,
+            in_thread: false,
         }))
     }
 
@@ -352,7 +412,7 @@ impl Submission {
             purpose,
             context,
         } = message;
-        let learn = context.restriction().is_none();
+        let learn = context.restriction().is_none() && !self.in_thread;
         if self.follow.is_some() && !self.ready(config_revision) {
             let end = if cancel.is_cancelled() {
                 TurnEnd::Stopped { user_message: None }

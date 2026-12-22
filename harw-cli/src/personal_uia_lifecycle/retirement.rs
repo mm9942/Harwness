@@ -625,6 +625,8 @@ fn exports(target: &Target) -> Result<Vec<Holding>, HostError> {
             "assistant-policy-budget-v1.sealed" => "policy_budget",
             "assistant-policy-access-v1.sealed" => "policy_devices",
             "chat-settings-v1.sealed" => "chat_settings",
+            "threads-v1.sealed" => "conversation_threads",
+            "thread-checkpoints-v1.sealed" => "thread_checkpoints",
             "chat-attachments-v1" => "chat_attachments",
             "personal-reflection-v1.sealed" => "look_back",
             "chat-tools-used-v1.sealed" => "chat_tools_used",

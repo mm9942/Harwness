@@ -3,9 +3,11 @@
 //! A transfer must also refuse a writer in this process and must never
 //! truncate the holder or follow a replaced path.
 
+use harw_fsutil::read_dir_names;
+use harw_session_host::uia_catalog::ThreadKey;
 use harw_session_store::lease_path;
 use harw_types::SessionId;
-use std::{fs::TryLockError, path::PathBuf};
+use std::{collections::BTreeSet, ffi::OsStr, fs::TryLockError, path::PathBuf};
 
 use super::*;
 
@@ -45,6 +47,51 @@ fn stamp(dir: &File, name: &Path) -> Result<Option<Stamp>, HostError> {
 }
 
 impl TransferLease {
+    /// One lease for each conversation, also for archived threads. A damaged
+    /// list of threads refuses this.
+    pub(super) fn acquire_all(
+        instance: &Path,
+        record: &PersonalUiaRecord,
+    ) -> Result<Vec<Self>, HostError> {
+        let threads = crate::personal_uia_threads::sessions(&open_private(instance)?, record)?;
+        let root = instance.join("transcripts");
+        std::iter::once(record.canonical_session.clone())
+            .chain(threads)
+            .map(|session| Self::acquire(&root, &session))
+            .collect()
+    }
+
+    /// One lease for the canonical conversation and each thread that has files
+    /// here. A restore must not read the list of threads, because it may be
+    /// what has to be repaired.
+    pub(super) fn acquire_present(
+        instance: &Path,
+        record: &PersonalUiaRecord,
+    ) -> Result<Vec<Self>, HostError> {
+        let root = instance.join("transcripts");
+        // A running first message has a lease but no transcript yet. Both files
+        // of one thread are one session, and a second lease would be refused.
+        let mut names = BTreeSet::new();
+        for name in read_dir_names(open_private(&root)?.as_fd())? {
+            let path = Path::new(&name);
+            if path
+                .extension()
+                .is_some_and(|kind| kind == "jsonl" || kind == "lease")
+                && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+            {
+                names.insert(stem.to_owned());
+            }
+        }
+        let threads = names
+            .into_iter()
+            .map(SessionId::from_str)
+            .filter(|session| ThreadKey::from_session(session).is_some());
+        std::iter::once(record.canonical_session.clone())
+            .chain(threads)
+            .map(|session| Self::acquire(&root, &session))
+            .collect()
+    }
+
     pub(super) fn acquire(root: &Path, session: &SessionId) -> Result<Self, HostError> {
         let directory = open_private(root)?;
         let name = |path: PathBuf| -> Result<PathBuf, HostError> {

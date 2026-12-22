@@ -401,7 +401,7 @@ fn bind_request(
         || binding.instance.key != record.instance
         || binding.config_revision != record.config_revision
         || binding.definition != record.definition
-        || binding.canonical_session != record.canonical_session
+        || !record.may_name_session(&binding.canonical_session)
         || binding.instance.coordinator.node != record.coordinator_node
         || binding.instance.coordinator.key_fingerprint != record.coordinator_key
     {

@@ -25,7 +25,6 @@ fn unavailable() -> HostError {
 
 /// A listed conversation of this instance.
 pub(crate) struct Found {
-    pub(crate) name: String,
     pub(crate) archived: bool,
 }
 
@@ -38,7 +37,6 @@ pub(crate) fn find(
     Ok(storage::read(dir, key)?
         .row(thread.as_str())
         .map(|row| Found {
-            name: row.name.clone(),
             archived: row.archived,
         }))
 }
@@ -70,4 +68,40 @@ pub(crate) fn sessions(
             ThreadKey::of(record, &ThreadId::from_str(row.id.as_str())).map(ThreadKey::session)
         })
         .collect()
+}
+
+/// Store a list with these names and archive states.
+#[cfg(test)]
+pub(crate) fn store_test_threads(
+    dir: &File,
+    key: &AssistantInstanceKey,
+    rows: &[(&str, bool)],
+) -> Result<Vec<ThreadId>, HostError> {
+    let mut threads = storage::Threads::default();
+    for (name, archived) in rows {
+        let id = storage::new_id()?;
+        let digest = harw_types::ContentDigest::of(id.as_str().as_bytes());
+        let mark = storage::Mark {
+            id: digest,
+            content: digest,
+            thread: id.clone(),
+        };
+        let row = storage::Row {
+            id,
+            name: (*name).to_owned(),
+            revision: 1,
+            archived: *archived,
+            created_at: jiff::Timestamp::now(),
+        };
+        threads = threads.commit(row, mark)?;
+    }
+    // An empty list is never stored.
+    if !threads.rows.is_empty() {
+        storage::Writer::begin(dir, key)?.save(&threads, || true)?;
+    }
+    Ok(threads
+        .rows
+        .iter()
+        .map(|row| ThreadId::from_str(row.id.as_str()))
+        .collect())
 }
