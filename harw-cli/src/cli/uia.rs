@@ -75,9 +75,13 @@ pub enum UiaAction {
         #[arg(long, value_name = "ALIAS")]
         host: String,
     },
-    /// Öffnet eine namentlich gewählte persönliche UIA am eingerichteten Onion-Host.
+    /// Öffnet eine persönliche UIA am eingerichteten Onion-Host (--host) oder das
+    /// eigene Gespräch direkt auf diesem Server (--local).
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Chat(crate::attach_cmd::hosted::personal::ChatArgs),
+    /// Erlaubt oder widerruft das eigene Gespräch direkt auf diesem Server.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    LocalAccess(crate::personal_uia_local_access::Args),
     /// Prüft und bestätigt das private PNG-Profilbild einer persönlichen UIA.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Avatar(crate::personal_uia_avatar::Args),
@@ -359,6 +363,7 @@ impl UiaAction {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             Self::Discover { .. }
             | Self::Chat(_)
+            | Self::LocalAccess(_)
             | Self::Avatar(_)
             | Self::WebLogin { .. }
             | Self::ProvisionPersonal { .. }
@@ -409,6 +414,54 @@ mod tests {
                 }
             }) if device == "phone" && instance == "test-personal-uia"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn local_conversation_and_remote_host_exclude_each_other() -> TestResult {
+        let parse = |rest: &[&'static str]| {
+            Cli::try_parse_from(["harw", "uia"].into_iter().chain(rest.iter().copied()))
+        };
+        for accepted in [
+            &["chat"][..],
+            &["chat", "--local"],
+            &["chat", "--local", "status"],
+            &["chat", "--local", "--instance", "uia-example"],
+            &["chat", "--host", "studio"],
+        ] {
+            let cli = parse(accepted).map_err(ctx("conversation"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::Chat(_),
+                })
+            ));
+        }
+        assert!(parse(&["chat", "--local", "--host", "studio"]).is_err());
+        assert!(parse(&["chat", "--local", "send"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_access_is_enabled_for_one_device_and_instance() -> TestResult {
+        let base = ["harw", "uia", "local-access"];
+        let enable = ["enable", "--device", "phone", "--instance", "uia-example"];
+        for rest in [&["status"][..], &["disable"], &enable] {
+            let cli = Cli::try_parse_from(base.into_iter().chain(rest.iter().copied()))
+                .map_err(ctx("local access"))?;
+            let Some(crate::cli::Command::Uia { action }) = cli.command else {
+                return Err(TestError::Missing("uia action"));
+            };
+            assert!(matches!(action, super::UiaAction::LocalAccess(_)));
+            assert!(action.uses_own_configuration_flow());
+        }
+        for incomplete in [&base[..], &["harw", "uia", "local-access", "enable"]] {
+            assert!(Cli::try_parse_from(incomplete.iter().copied()).is_err());
+        }
+        assert!(Cli::try_parse_from(base.into_iter().chain(["enable", "--instance", "x"])).is_err());
+        // There is no way to give the permission an end.
+        let timed = enable.into_iter().chain(["--for", "24h"]);
+        assert!(Cli::try_parse_from(base.into_iter().chain(timed)).is_err());
         Ok(())
     }
 

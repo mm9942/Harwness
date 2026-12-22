@@ -1283,6 +1283,7 @@ mod tests {
         let state = State {
             notes,
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda: Agenda::default(),
             enrolled: vec![binding()?],
             sharing: Vec::new(),

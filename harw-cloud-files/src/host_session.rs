@@ -73,9 +73,15 @@ pub(crate) fn boundary_before(text: &str, at: usize) -> usize {
     at
 }
 
-/// Reads the current Owner role of the device. It is called again for every
-/// decision; its result is never stored.
+/// Reads the current Owner role of the device or, where an enrolment is bound,
+/// whether the device is still enrolled. It is called again for every decision;
+/// its result is never stored.
 pub type OwnerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Without a check nothing is known against the device here.
+pub(crate) fn is_enrolled(check: Option<&OwnerCheck>) -> bool {
+    check.is_none_or(|check| check())
+}
 
 /// The device at the other end. Every value comes from the authenticated
 /// connection, never from a message.
@@ -226,6 +232,9 @@ pub struct HostSession {
     pub(crate) peer: HostPeer,
     pub(crate) recipient: Recipient,
     pub(crate) owner: OwnerCheck,
+    /// Whether the device is still enrolled, asked again for every decision.
+    /// Without it, the caller of a local session checks that itself.
+    pub(crate) enrolled: OnceLock<OwnerCheck>,
     /// Whether a person at the device can confirm writing here.
     consent: bool,
     commands: OnceLock<Arc<dyn HostCommandPort>>,
@@ -242,9 +251,14 @@ impl HostSession {
             recipient: peer.recipient(),
             peer,
             owner,
+            enrolled: OnceLock::new(),
             consent,
             commands: OnceLock::new(),
         }
+    }
+    /// Once per session, before its first request.
+    pub(crate) fn bind_enrolment(&self, check: OwnerCheck) -> bool {
+        self.enrolled.set(check).is_ok()
     }
     /// Once per session. Without a port, commands are not supported.
     pub fn bind_commands(&self, port: Arc<dyn HostCommandPort>) -> bool {
@@ -356,9 +370,11 @@ impl HostSession {
         }
     }
 
-    /// The Owner ceiling of a root publisher, checked with the current role.
+    /// Whether the device is still enrolled, then the Owner ceiling of a root
+    /// publisher, checked with the current role.
     pub(crate) fn admitted(&self) -> bool {
-        self.publisher.allows_role(false) || self.publisher.allows_role((self.owner)())
+        is_enrolled(self.enrolled.get())
+            && (self.publisher.allows_role(false) || self.publisher.allows_role((self.owner)()))
     }
     pub(crate) fn grant(&self, id: &str) -> Result<Export> {
         self.publisher
@@ -1034,6 +1050,36 @@ pub(crate) mod tests {
         let first = AtomicBool::new(false);
         let owner = Arc::new(move || !first.fetch_xor(true, Ordering::SeqCst));
         let session = f.publisher.host_session(peer("phone", 1)?, owner);
+        assert_eq!(f.list(&session, None), refused(HostRefusal::Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_is_refused_on_every_request() -> TestResult {
+        let f = Fixture::new()?;
+        let session = f.phone()?;
+        let enrolled = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&enrolled);
+        assert!(session.bind_enrolment(Arc::new(move || check.load(Ordering::SeqCst))));
+        assert!(!session.bind_enrolment(Arc::new(|| true)));
+        assert!(matches!(f.list(&session, None), HostReply::List { .. }));
+        enrolled.store(false, Ordering::SeqCst);
+        assert_eq!(f.list(&session, None), refused(HostRefusal::Revoked));
+        assert_eq!(
+            session.handle(HostRequest::Exports),
+            refused(HostRefusal::Revoked)
+        );
+        // The caller of a session without a check asks itself.
+        assert!(matches!(f.list(&f.phone()?, None), HostReply::List { .. }));
+        enrolled.store(true, Ordering::SeqCst);
+        assert!(matches!(f.list(&session, None), HostReply::List { .. }));
+
+        // Removed while the folder is read: nothing is released.
+        let session = f.phone()?;
+        let first = AtomicBool::new(false);
+        assert!(session.bind_enrolment(Arc::new(move || {
+            !first.fetch_xor(true, Ordering::SeqCst)
+        })));
         assert_eq!(f.list(&session, None), refused(HostRefusal::Revoked));
         Ok(())
     }

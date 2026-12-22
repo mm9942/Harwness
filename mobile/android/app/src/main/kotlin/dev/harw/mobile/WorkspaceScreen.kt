@@ -110,6 +110,7 @@ internal fun WorkspaceScreen(
                     ConnectionBadge(state)
                 } else {
                     ChatRouteBadge(state)
+                    if (state.local) LocalMemoryProfileBadge(sessionId, enabled = true)
                     SessionChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu) { agentVersion++ }
                     IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
                 }

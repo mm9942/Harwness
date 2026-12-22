@@ -284,10 +284,7 @@ pub(crate) async fn status(hosts: &dyn HostFiles, call: &ToolCall) -> Result<Too
     if args.id.is_none() && (args.stdout_from.is_some() || args.stderr_from.is_some()) {
         return Err(Fault::arguments("stdout_from and stderr_from need id"));
     }
-    let from = (
-        args.stdout_from.unwrap_or(0),
-        args.stderr_from.unwrap_or(0),
-    );
+    let from = (args.stdout_from.unwrap_or(0), args.stderr_from.unwrap_or(0));
     let jobs = hosts
         .status(args.id.as_deref(), from.0, from.1)
         .await
@@ -307,7 +304,11 @@ pub(crate) async fn status(hosts: &dyn HostFiles, call: &ToolCall) -> Result<Too
     let jobs: Vec<Value> = jobs
         .iter()
         .map(|job| match job {
-            HostJob::Command { id, host, output: run } => command_row(id, host, run, output),
+            HostJob::Command {
+                id,
+                host,
+                output: run,
+            } => command_row(id, host, run, output),
             HostJob::Transfer(view) => transfer_row(view),
         })
         .collect();
@@ -525,14 +526,21 @@ mod tests {
         json_of(call(&hosts, &context, HOSTS_RUN_TOOL, arguments).await?)?;
         let state = hosts.state();
         let order = state.runs.first().ok_or_else(missing("run"))?;
-        assert_eq!((order.profile.as_str(), order.folder.as_str()), ("shell", "project"));
+        assert_eq!(
+            (order.profile.as_str(), order.folder.as_str()),
+            ("shell", "project")
+        );
         assert!(matches!(
             &order.command,
             HostCommand::Shell(confirmed) if confirmed.line() == line
         ));
         let asked = state.asked.last().ok_or_else(missing("proposal"))?;
         assert_eq!(
-            (asked.host_name.as_str(), asked.account.as_str(), asked.line.as_str()),
+            (
+                asked.host_name.as_str(),
+                asked.account.as_str(),
+                asked.line.as_str()
+            ),
             ("server", "worker", line)
         );
         Ok(())
@@ -585,7 +593,10 @@ mod tests {
             json!({"text": "\u{20ac}c", "next": 16, "more": false, "not_utf8": false})
         );
         let alone = output_row(b"\xe2\x82", 0, 2);
-        assert_eq!((&alone["next"], &alone["not_utf8"]), (&json!(2), &json!(true)));
+        assert_eq!(
+            (&alone["next"], &alone["not_utf8"]),
+            (&json!(2), &json!(true))
+        );
         let binary = output_row(b"\xffa", 0, 2);
         assert_eq!(binary["text"], json!("\u{fffd}a"));
         assert_eq!(binary["next"], json!(2));
@@ -601,7 +612,15 @@ mod tests {
         let by_id = json!({"id": "command-1", "stdout_from": "0"});
         let error = error_of(call(&hosts, &context, HOSTS_STATUS_TOOL, by_id.clone()).await?)?;
         assert!(error.contains("No command or transfer"), "{error}");
-        error_of(call(&hosts, &context, HOSTS_STATUS_TOOL, json!({"stdout_from": 1})).await?)?;
+        error_of(
+            call(
+                &hosts,
+                &context,
+                HOSTS_STATUS_TOOL,
+                json!({"stdout_from": 1}),
+            )
+            .await?,
+        )?;
 
         hosts.state().jobs = vec![
             output(CommandState::OutcomeUnknown, b"part", 9),
@@ -627,7 +646,8 @@ mod tests {
         assert_eq!(command["stdout"]["next"], json!(4));
         assert_eq!(command["stdout"]["more"], json!(true));
         assert_eq!(command["hint"], json!(NEVER_AGAIN));
-        assert!(transfer["bytes_done"].is_null() && transfer["kind"].is_null());
+        assert_eq!(transfer["kind"], json!("transfer"));
+        assert!(transfer["bytes_done"].is_null() && transfer["transfer"].is_null());
         assert_eq!(transfer["can_continue"], json!(false));
         let list = json_of(call(&hosts, &context, HOSTS_STATUS_TOOL, json!({})).await?)?;
         assert!(list["jobs"][0]["stdout"].is_null(), "only with an id");

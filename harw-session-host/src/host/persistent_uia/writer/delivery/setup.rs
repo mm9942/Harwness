@@ -7,7 +7,7 @@ use harw_protocol::{
     ClientCaps, PortError,
     uia::{
         AssistantCapability as Cap, AssistantSetupHandoff, AssistantSetupReply,
-        AssistantSetupRequest,
+        AssistantSetupRequest, AssistantSetupStepId, AssistantSetupSteps,
     },
 };
 use harw_types::PermissionTier;
@@ -26,6 +26,12 @@ pub trait AssistantSetupProvider: Send + Sync {
     ) -> Result<AssistantSetupProjection, HostError>;
 }
 
+/// The local setup plan. Asked only after every authority, store and notebook
+/// lock is released.
+pub trait AssistantSetupStepsSource: Send + Sync {
+    fn observe(&self, recheck: Option<AssistantSetupStepId>) -> AssistantSetupSteps;
+}
+
 /// Check and hold the original notebook revision and device enrollment for
 /// one synchronous socket poll. Never wait for a contended notebook lock.
 pub trait AssistantNotebookWitness: Send + Sync {
@@ -38,6 +44,8 @@ pub trait AssistantNotebookWitness: Send + Sync {
 /// The redacted value and a local-only, non-transferable witness.
 pub struct AssistantSetupProjection {
     pub handoff: Option<AssistantSetupHandoff>,
+    /// Present only where this enrollment may read the plan.
+    pub steps: Option<Box<dyn AssistantSetupStepsSource>>,
     pub witness: Box<dyn AssistantNotebookWitness>,
 }
 
@@ -148,7 +156,8 @@ impl HostConnection {
         let permit = READERS
             .try_acquire()
             .map_err(|_| HostError::Busy("Assistant setup busy".into()))?;
-        let ((reply, witness), guard) = self
+        let asked = request.clone();
+        let ((mut reply, witness, steps), guard) = self
             .read_status_with_authority(
                 admission,
                 request.config_revision,
@@ -160,6 +169,7 @@ impl HostConnection {
                     }
                     let AssistantSetupProjection {
                         mut handoff,
+                        steps,
                         witness,
                     } = provider.read_setup(bound, record)?;
                     let mut expires_at = bound.expires_at;
@@ -182,10 +192,22 @@ impl HostConnection {
                     reply
                         .validate_for(&request)
                         .map_err(|_| HostError::Revoked)?;
-                    Ok((reply, witness))
+                    let steps = steps.filter(|_| request.include_steps);
+                    Ok((reply, witness, steps))
                 },
             )
             .await?;
+        if let Some(source) = steps {
+            let recheck = asked.recheck;
+            let steps = tokio::task::spawn_blocking(move || source.observe(recheck))
+                .await
+                .map_err(|_| unavailable())?;
+            if let Some(handoff) = &mut reply.handoff {
+                handoff.steps = Some(steps);
+            }
+            reply.checked_at = Timestamp::now();
+            reply.validate_for(&asked).map_err(|_| HostError::Revoked)?;
+        }
         let witness = Box::new(SetupWitness {
             inner: witness,
             expires_at: reply.expires_at,

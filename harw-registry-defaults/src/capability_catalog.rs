@@ -235,6 +235,8 @@ pub mod providers {
     // PL-97 D3: the read-only Harw-DoD tools are `harw-ops` operations; the
     // agent core serves them (no provider crate, no runner feature of its own).
     provider!(DOD, "dod", "harw-ops", "core");
+    // The platform (phone app, CLI) registers these tools; no runner feature exists.
+    provider!(HOSTS, "hosts", "harw-tool-hosts", "core");
     // PL-97 B2: `tool.index` is a `harw-ops` operation as well.
     provider!(TOOL, "tool", "harw-ops", "core");
     provider!(SKILLS, "skills", "harw-registry-defaults", "core");
@@ -444,6 +446,17 @@ pub const CATALOG: &[CapabilityEntry] = &[
     // starts a container and always asks)
     row!("container.images", CONTAINER, Meta),
     row!("container.run", CONTAINER, Shell),
+    // files and commands on the owner's other hosts
+    row!("hosts.list", HOSTS, Network),
+    row!("hosts.find", HOSTS, Network),
+    row!("hosts.read", HOSTS, Network),
+    row!("hosts.status", HOSTS, Network),
+    row!("hosts.edit", HOSTS, Host),
+    row!("hosts.write", HOSTS, Host),
+    row!("hosts.manage", HOSTS, Host),
+    row!("hosts.purge", HOSTS, Host),
+    row!("hosts.copy", HOSTS, Host),
+    row!("hosts.run", HOSTS, Host),
     // fsread (PL-93, PL-97 B4): read-only file system commands beneath the
     // workspace root (`ReadWorkspace`).
     row!("fsread.ls", FSREAD, Read),

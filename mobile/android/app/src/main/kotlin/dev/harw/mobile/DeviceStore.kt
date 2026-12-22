@@ -479,6 +479,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { gatewaySiwcFile.deleteChecked() }.exceptionOrNull(),
             runCatching { followUps.eraseAll() }.exceptionOrNull(),
             runCatching { AndroidPlatformKeystore(context).delete(FollowUpKeySlot) }.exceptionOrNull(),
+            runCatching { AndroidPlatformKeystore(context).delete(CloudTransferKeySlot) }.exceptionOrNull(),
         ).filterNotNull()
         if (failures.isNotEmpty()) {
             val failure = failures.first()

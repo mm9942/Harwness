@@ -140,7 +140,12 @@ fn unseal(key: &Material, mut file: &File) -> Result<State, PortError> {
     if state.previous.len() >= EVENT_WINDOW
         || state.last_event.is_some() != state.last_attempt.is_some()
         || state.registration.as_ref().is_some_and(|r| {
-            state.revision == 0 || r.expires_unix <= 0 || !WakeRequest::valid_token(&r.token.0)
+            state.revision == 0
+                || r.expires_unix <= 0
+                || match &r.token {
+                    Some(token) => !WakeRequest::valid_token(&token.0),
+                    None => r.standing.is_none(),
+                }
         })
     {
         return Err(unavailable());
@@ -299,7 +304,7 @@ impl Slot<'_> {
                 .state
                 .registration
                 .as_ref()
-                .is_some_and(|r| !r.live(now()))
+                .is_some_and(|r| r.ended(now()))
             {
                 return Err(changed());
             }

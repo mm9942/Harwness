@@ -36,6 +36,7 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaCapability as Capability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaLifecycle
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPermissions
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSetup
+import uniffi.harw_mobile_ffi.MobilePersonalUiaSetupStepId
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 
 internal fun managementNotice(status: Status, pause: Boolean?, work: Boolean = false): Int = when (status) {
@@ -103,6 +104,7 @@ internal fun PersonalUiaManagement(
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
+    val shared = LocalSharedSetupSteps.current
     var reading by remember(access, entry.slot, entry.reference) { mutableStateOf<ManagementRead?>(null) }
     fun close() {
         reading?.close()
@@ -119,8 +121,13 @@ internal fun PersonalUiaManagement(
         }
     }
 
-    fun open(page: ManagementPage) {
-        if (reading != null || !idle() || !current()) return
+    fun open(page: ManagementPage, recheck: MobilePersonalUiaSetupStepId? = null) {
+        val previous = reading
+        if (!idle() || !current()) return
+        if (recheck == null) {
+            if (previous != null) return
+        } else if (previous?.page != ManagementPage.Setup || previous.running != null) return
+        previous?.close()
         onProtect()
         val pending = ManagementRead(page)
         reading = pending
@@ -129,7 +136,8 @@ internal fun PersonalUiaManagement(
             try {
                 val grants = if (page == ManagementPage.Permissions) access.permissions(entry) else null
                 if (page == ManagementPage.Lifecycle || page == ManagementPage.Work) review = access.lifecycle(entry)
-                val setup = if (page == ManagementPage.Setup) access.setup(entry) else null
+                val setup = if (page != ManagementPage.Setup) null
+                    else if (recheck == null) access.setup(entry) else access.recheckSetup(entry, recheck)
                 ensureActive()
                 if (reading !== pending || !current()) return@launch
                 val result = review?.status ?: grants?.status ?: setup?.status ?: Status.UNAVAILABLE
@@ -161,6 +169,8 @@ internal fun PersonalUiaManagement(
                 pending.status = Status.UNAVAILABLE
             } finally {
                 review?.review?.close()
+                // Refused, failed or withdrawn: the steps shown elsewhere are no longer confirmed.
+                if (page == ManagementPage.Setup && reading === pending && pending.setup == null) shared?.clear()
                 pending.running = null
             }
         }
@@ -206,7 +216,12 @@ internal fun PersonalUiaManagement(
                 when {
                     status == null -> Text(stringResource(R.string.uia_management_check))
                     status != Status.READY -> Text(stringResource(managementNotice(status, pause, work)))
-                    pending.page == ManagementPage.Setup -> pending.setup?.let { PersonalUiaSetup(it, pending.started) }
+                    pending.page == ManagementPage.Setup -> pending.setup?.let {
+                        PersonalUiaSetup(
+                            it, pending.started,
+                            onRecheck = { step -> open(ManagementPage.Setup, step) }, source = entry.source,
+                        )
+                    }
                     pending.page == ManagementPage.Lifecycle && control != null && pause != null -> {
                         Text(stringResource(R.string.uia_permission_revision, control.grantRevision.toString()))
                         Text(stringResource(R.string.personal_uia_settings_revision, control.configRevision.toString()))

@@ -85,6 +85,7 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
             enrollment: binding.digest,
             proposal,
         }),
+        setup_steps: Vec::new(),
         agenda,
         enrolled: vec![binding.clone()],
         sharing: Vec::new(),

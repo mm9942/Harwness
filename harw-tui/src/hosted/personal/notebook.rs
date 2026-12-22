@@ -73,6 +73,12 @@ pub enum FullNote {
         id: String,
         review: String,
     },
+    /// Which notes and topics are linked with this note. Read only on
+    /// request.
+    Related {
+        id: String,
+        review: String,
+    },
     Preview {
         change: AssistantNotebook2Change,
         review: String,

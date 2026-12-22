@@ -1,5 +1,6 @@
 //! One operator-provisioned registration slot for one exact Owner grant.
-//! A new grant starts unregistered, even if it points at the same device.
+//! A new grant starts unregistered, even if it points at the same device. Only
+//! a standing consent of the same enrollment outlives a restart of the gateway.
 //! The durable event claim deliberately prefers a missed hint over a replay.
 
 mod disk;
@@ -59,7 +60,9 @@ struct Incoming(WakeRequest);
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if let WakeRequest::Register { token, .. } = &mut self.0 {
+        if let WakeRequest::Register { token, .. } | WakeRequest::RegisterStanding { token, .. } =
+            &mut self.0
+        {
             token.zeroize();
         }
     }
@@ -78,13 +81,24 @@ impl Drop for Token {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
-    token: Token,
+    /// Absent only after Google rejected the token of a standing consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<Token>,
     expires_unix: i64,
+    /// The enrollment of a consent without an end. Absent: ends at `expires_unix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standing: Option<ContentDigest>,
 }
 
 impl Registration {
     fn live(&self, at: i64) -> bool {
         self.expires_unix > at && self.expires_unix <= at.saturating_add(MAX_WAKE_TTL_SECS)
+    }
+
+    /// Time ends only a consent with an end. A standing one is merely not
+    /// `live` until its next renewal.
+    fn ended(&self, at: i64) -> bool {
+        self.standing.is_none() && !self.live(at)
     }
 }
 
@@ -130,11 +144,29 @@ impl State {
     }
 
     fn expire(&mut self, at: i64) -> Result<bool, PortError> {
-        if self.registration.as_ref().is_some_and(|r| !r.live(at)) {
+        if self.registration.as_ref().is_some_and(|r| r.ended(at)) {
             self.revoke()?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Extend the lease of a standing consent well before its end, or repair
+    /// one that a changed clock left behind. The caller publishes the result
+    /// under live Owner authority. The revision stays.
+    fn renew(&mut self, at: i64) -> bool {
+        let end = at.saturating_add(MAX_WAKE_TTL_SECS);
+        match &mut self.registration {
+            Some(r)
+                if r.standing.is_some()
+                    && (r.expires_unix <= at.saturating_add(MAX_WAKE_TTL_SECS / 2)
+                        || r.expires_unix > end) =>
+            {
+                r.expires_unix = end;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn claim(&mut self, event: ContentDigest, at: i64) -> bool {
@@ -155,24 +187,69 @@ impl State {
     }
 }
 
+/// The active registration as the delivery loop sees it.
+pub(super) struct Current {
+    pub revision: u64,
+    pub standing: bool,
+    /// False while the phone still has to register a new token.
+    pub deliverable: bool,
+}
+
 pub(super) struct Store {
     disk: disk::Disk,
     binding: ContentDigest,
+    consent: ContentDigest,
 }
 
 impl Store {
-    pub(super) fn open(root: &Path, binding: ContentDigest) -> Result<Self, PortError> {
+    /// `binding` fences every visit of this start. `consent` names only the
+    /// enrollment, so that a standing consent of the same one is taken over.
+    pub(super) fn open(
+        root: &Path,
+        binding: ContentDigest,
+        consent: ContentDigest,
+    ) -> Result<Self, PortError> {
         let disk = disk::Disk::open(root)?;
         {
             let mut slot = disk.lock(Some(binding))?;
             if slot.state.authority != binding {
-                slot.state = State::empty(binding, slot.state.next_revision()?);
+                let mut next = State::empty(binding, slot.state.next_revision()?);
+                let old = &mut slot.state;
+                if old
+                    .registration
+                    .as_ref()
+                    .is_some_and(|r| r.standing == Some(consent))
+                {
+                    // The lease keeps its end, also a past one. The claims stay
+                    // as well, so that no event is replayed.
+                    next.registration = old.registration.take();
+                    next.last_event = old.last_event.take();
+                    next.last_attempt = old.last_attempt.take();
+                    next.previous = std::mem::take(&mut old.previous);
+                }
+                slot.state = next;
                 slot.publish(&mut local)?;
             } else if slot.initial() || slot.state.expire(now())? {
                 slot.publish(&mut local)?;
             }
         }
-        Ok(Self { disk, binding })
+        Ok(Self {
+            disk,
+            binding,
+            consent,
+        })
+    }
+
+    /// End a stored registration without a mount, after its device has
+    /// definitely lost the Owner role.
+    pub(super) fn forget(root: &Path) -> Result<(), PortError> {
+        let disk = disk::Disk::open(root)?;
+        let mut slot = disk.lock(None)?;
+        if slot.state.registration.is_some() {
+            slot.state.revoke()?;
+            slot.publish(&mut local)?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<disk::Slot<'_>, PortError> {
@@ -196,14 +273,22 @@ impl Store {
             // A write observed before expiry cannot resurrect that lease.
             // Its unverified expectation cannot authorize any mutation.
             // Inspection and the periodic local sweep persist the tombstone.
-            if !matches!(&query.0, WakeRequest::Inspect) {
+            if !query.0.is_inspection() {
                 return Err(changed());
             }
             slot.publish(authorize)?;
             return Ok(slot.state.inspect());
         }
+        // A write must meet exactly the lease that the client has inspected.
+        // Only an inspection renews it, as the one commit of its request.
+        if query.0.is_inspection() && slot.state.renew(at) {
+            let reply = slot.state.inspect();
+            reply.validate_for(&query.0)?;
+            slot.publish(authorize)?;
+            return Ok(reply);
+        }
         let mut reply = slot.state.inspect();
-        if matches!(&query.0, WakeRequest::Inspect) {
+        if query.0.is_inspection() {
             gated(authorize, || {
                 slot.current()?;
                 reply.validate_for(&query.0)
@@ -214,8 +299,9 @@ impl Store {
             return Err(changed());
         }
         reply.revision = slot.state.next_revision()?;
-        // Token rotation does not extend the user's original consent.
-        reply.expires_unix = if matches!(&query.0, WakeRequest::Register { .. }) {
+        // Token rotation does not extend the user's original consent. A new
+        // standing consent keeps the current end too, until the host renews it.
+        reply.expires_unix = if query.0.registers() {
             Some(
                 reply
                     .expires_unix
@@ -228,9 +314,17 @@ impl Store {
         slot.state.revision = reply.revision;
         slot.state.registration = match (&mut query.0, reply.expires_unix) {
             (WakeRequest::Register { token, .. }, Some(expires_unix)) => Some(Registration {
-                token: Token(std::mem::take(token)),
+                token: Some(Token(std::mem::take(token))),
                 expires_unix,
+                standing: None,
             }),
+            (WakeRequest::RegisterStanding { token, .. }, Some(expires_unix)) => {
+                Some(Registration {
+                    token: Some(Token(std::mem::take(token))),
+                    expires_unix,
+                    standing: Some(self.consent),
+                })
+            }
             (WakeRequest::Withdraw { .. }, None) => None,
             _ => return Err(changed()),
         };
@@ -240,20 +334,39 @@ impl Store {
 
     /// Sample before collecting changes. A different revision requires a
     /// new baseline, including after a withdrawal or a token rotation.
-    pub(super) fn revision(&self) -> Result<Option<u64>, PortError> {
+    pub(super) fn current(&self) -> Result<Option<Current>, PortError> {
         let mut slot = self.lock()?;
         if slot.state.expire(now())? {
             slot.publish(&mut local)?;
         }
-        Ok(slot
-            .state
-            .registration
-            .as_ref()
-            .map(|_| slot.state.revision))
+        Ok(slot.state.registration.as_ref().map(|r| Current {
+            revision: slot.state.revision,
+            standing: r.standing.is_some(),
+            deliverable: r.token.is_some(),
+        }))
     }
 
-    /// Only a definitive rejection of this exact token may invalidate it.
-    /// An older relay response cannot remove a newer registration.
+    #[cfg(test)]
+    fn revision(&self) -> Result<Option<u64>, PortError> {
+        Ok(self.current()?.map(|slot| slot.revision))
+    }
+
+    /// Extend the lease of this standing consent, if it is due. `authorize`
+    /// must hold the live Owner authority, because time alone proves nothing.
+    pub(super) fn renew(
+        &self,
+        revision: u64,
+        authorize: &mut DodWakeCommit<'_>,
+    ) -> Result<(), PortError> {
+        let mut slot = self.lock()?;
+        if slot.state.revision == revision && slot.state.renew(now()) {
+            slot.publish(authorize)?;
+        }
+        Ok(())
+    }
+
+    /// The full end of this exact registration. A late call cannot remove a
+    /// newer one.
     pub(super) fn invalidate(&self, revision: u64) -> Result<(), PortError> {
         let mut slot = self.lock()?;
         if slot.state.revision == revision && slot.state.registration.is_some() {
@@ -261,6 +374,24 @@ impl Store {
             slot.publish(&mut local)?;
         }
         Ok(())
+    }
+
+    /// Only a definitive rejection of this exact token may remove it. A
+    /// standing consent stays and waits for the next token of the phone, which
+    /// sees the new revision. A consent with an end is over.
+    pub(super) fn reject_token(&self, revision: u64) -> Result<(), PortError> {
+        let mut slot = self.lock()?;
+        if slot.state.revision != revision {
+            return Ok(());
+        }
+        let next = slot.state.next_revision()?;
+        match &mut slot.state.registration {
+            None => return Ok(()),
+            Some(r) if r.standing.is_some() => r.token = None,
+            registration => *registration = None,
+        }
+        slot.state.revision = next;
+        slot.publish(&mut local)
     }
 
     /// The caller prepares the local relay before entering here. `send`
@@ -280,10 +411,19 @@ impl Store {
             return slot.publish(&mut local);
         }
         let Some(event) = event else { return Ok(()) };
-        if slot.state.revision != revision
-            || slot.state.registration.is_none()
-            || !slot.state.claim(event, at)
-        {
+        if slot.state.revision != revision {
+            return Ok(());
+        }
+        match &slot.state.registration {
+            Some(r) if r.token.is_some() => {
+                // A standing lease must be renewed first. Claim nothing until then.
+                if !r.live(at) {
+                    return Err(changed());
+                }
+            }
+            _ => return Ok(()),
+        }
+        if !slot.state.claim(event, at) {
             return Ok(());
         }
         slot.publish(authorize)?;
@@ -293,7 +433,8 @@ impl Store {
             if slot.state.revision != revision || !registration.live(now()) {
                 return Err(changed());
             }
-            send(&registration.token.0, registration.expires_unix)
+            let token = registration.token.as_ref().ok_or_else(changed)?;
+            send(&token.0, registration.expires_unix)
         })
     }
 }

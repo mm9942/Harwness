@@ -37,6 +37,14 @@ enum Operation {
         #[arg(long)]
         id: String,
     },
+    /// Verweise einer Notiz auf andere Notizen und auf sie anzeigen.
+    Related {
+        #[arg(long)]
+        id: String,
+        /// Lesewert related_review aus get.
+        #[arg(long)]
+        review: String,
+    },
     /// Exakten Text von stdin speichern. Revision 0 legt eine neue Notiz an.
     ///
     /// Ohne --structured bleiben Titel, Tags und Checkliste einer vorhandenen Notiz erhalten.
@@ -254,6 +262,9 @@ impl Arguments {
                 }
             }
             Operation::Get { id } => NotebookCommand::Get { id, review: None },
+            Operation::Related { id, review } => {
+                NotebookCommand::Full(FullNote::Related { id, review })
+            }
             Operation::Scheduled(page) => NotebookCommand::Scheduled {
                 offset: page.offset,
                 review: page.review,
@@ -374,6 +385,12 @@ mod tests {
                 InputEdit::Exact(super::Change::Check { index: 0, done: false })
             )
         ));
+        assert!(matches!(
+            request(&["related", "--id", "trip", "--review", "n2.1.2.3.proof"])?,
+            Request::Command(NotebookCommand::Full(super::FullNote::Related { id, .. }), None)
+                if id == "trip"
+        ));
+        assert!(request(&["related", "--id", "trip"]).is_err());
         // A review of the first version never authorizes a complete change.
         assert!(line(&["delete"], "1.2.3.proof", &["--linked", "cancel"]).is_err());
         assert!(line(&["pin"], "1.2.3.proof", &[]).is_err());

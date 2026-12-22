@@ -85,7 +85,7 @@ const KEY_DOMAIN: &str = "harw.personal-uia.local-owner.key/v1";
 const DEVICE_DOMAIN: &str = "harw.personal-uia.local-owner.device/v1";
 
 /// One interface message with its catalog key and its English text.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Text(&'static str, &'static str);
 
 impl Text {
@@ -93,10 +93,18 @@ impl Text {
         tr_for(language, self.0, self.1)
     }
 
-    fn with(self, language: UiLanguage, args: &[(&str, &str)]) -> String {
+    pub(crate) fn with(self, language: UiLanguage, args: &[(&str, &str)]) -> String {
         tr_args_for(language, self.0, self.1, args)
     }
 }
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for Text {}
 
 /// Messages of the local conversation. No message contains an internal error.
 pub(crate) mod text {
@@ -163,6 +171,70 @@ pub(crate) mod text {
         "A message is unconfirmed. Check it with harw uia chat --local receipt. It is never sent again by itself.",
     );
     pub(crate) const HERE: Text = Text("personal.local_here", "This server");
+    pub(crate) const UNSENDABLE: Text = Text(
+        "personal.local_unsendable",
+        "Nothing was sent. A message needs text without control characters and at most 4096 bytes.",
+    );
+    pub(crate) const HINT_OLDER: Text =
+        Text("personal.local_hint_older", "Older messages: --before {id}");
+    pub(crate) const HINT_SEND: Text = Text(
+        "personal.local_hint_send",
+        "To send on this basis: send --review {token}",
+    );
+    pub(crate) const HINT_REMOVE: Text = Text(
+        "personal.local_hint_remove",
+        "To stop tracking this message after checking the history: acknowledge --review {token}",
+    );
+
+    // Shared with the conversation opened through a remote server.
+    pub(crate) const VIEW_CHANGED: Text = Text(
+        "personal.changed",
+        "The reviewed view changed. Reopen the selection or history.",
+    );
+    pub(crate) const UNCERTAIN_SEND: Text = Text(
+        "personal.uncertain",
+        "Delivery unconfirmed. Check the receipt and history. No automatic retry.",
+    );
+    pub(crate) const CONVERSATION: Text = Text("personal.conversation", "Conversation");
+    pub(crate) const YOU: Text = Text("personal.you", "You");
+    pub(crate) const EMPTY: Text = Text("personal.empty", "No visible messages yet.");
+    pub(crate) const TRUNCATED: Text = Text("personal.truncated", "Truncated");
+    pub(crate) const UNREAD: Text = Text("personal.unread", "{count} unread");
+    pub(crate) const AVAILABLE: Text = Text("personal.available", "Available");
+    pub(crate) const CONNECTING: Text = Text("personal.connecting", "Connecting");
+    pub(crate) const OFFLINE: Text = Text("personal.offline", "Offline");
+    pub(crate) const RECEIPT: Text = Text("personal.receipt", "Delivery receipt");
+    pub(crate) const NO_RECEIPT: Text = Text(
+        "personal.no_receipt",
+        "No pending delivery on this device.",
+    );
+    pub(crate) const RECEIPT_PARTIAL: Text = Text(
+        "personal.partial_receipt",
+        "Message saved. The reply is still unconfirmed.",
+    );
+    pub(crate) const RECEIPT_FAILED: Text = Text(
+        "personal.receipt_failed",
+        "Receipt unavailable. Delivery is uncertain.",
+    );
+    pub(crate) const RECEIPT_REMOVED: Text =
+        Text("personal.receipt_removed", "Receipt removed locally.");
+    pub(crate) const COMPLETED: Text = Text("personal.completed", "Completed");
+    pub(crate) const STOPPED: Text = Text(
+        "uia_live.stopped",
+        "Reply stopped. Running jobs continue.",
+    );
+    pub(crate) const WITHDRAWN: Text = Text(
+        "uia_live.withdrawn",
+        "Message withdrawn before it started.",
+    );
+    pub(crate) const QUEUE_FULL: Text = Text(
+        "uia_live.queue_full",
+        "The queue is full. The message was not accepted.",
+    );
+    pub(crate) const FAILED: Text = Text(
+        "uia_live.failed",
+        "No reply was saved. Check the history.",
+    );
 
     pub(super) const PREVIEW: Text = Text(
         "personal.local_access_preview",
@@ -468,6 +540,8 @@ enum Reason {
 pub(crate) struct Verified {
     pub(crate) proof: LocalOwnerProof,
     pub(crate) revision: NonZeroU64,
+    /// The enrolled Owner device the permission stands on.
+    pub(crate) owner: VerifiedUserMembership,
 }
 
 /// Reader of the permission for one profile and one gateway key.
@@ -572,6 +646,7 @@ impl LocalAccess {
                 member: policy.member()?,
             },
             revision: policy.revision,
+            owner: policy.owner.member(),
         }))
     }
 
@@ -970,14 +1045,20 @@ pub(crate) struct GatewayLease(#[allow(dead_code, reason = "holds the lock")] Fi
 /// Held by one direct client for its whole run. Released on drop.
 pub(crate) struct ClientLease(#[allow(dead_code, reason = "holds the lock")] File);
 
-fn try_lease(remote_dir: &Path, name: &str) -> Result<Option<File>, HostError> {
-    let dir = open_private(remote_dir).map_err(|_| unreadable())?;
-    let file = open_lock(&dir, name, true).map_err(|_| unreadable())?;
+/// Take a private lock file without waiting. `None` while it is held.
+pub(crate) fn try_lock(dir: &File, name: &str) -> io::Result<Option<File>> {
+    let file = open_lock(dir, name, true)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(_)) => Err(unreadable()),
+        Err(TryLockError::Error(error)) => Err(error),
     }
+}
+
+fn try_lease(remote_dir: &Path, name: &str) -> Result<Option<File>, HostError> {
+    open_private(remote_dir)
+        .and_then(|dir| try_lock(&dir, name))
+        .map_err(|_| HostError::Storage("a local conversation lock is unusable".into()))
 }
 
 /// Never waits. `None` while another process hosts the conversation.
@@ -1248,6 +1329,12 @@ impl Wire {
             .await
     }
 
+    /// Any reply, without a delivery guard. Only for a stand-in host.
+    #[cfg(test)]
+    pub(crate) async fn answer(&self, reply: &LocalReply) -> io::Result<()> {
+        self.write(&reply_frame(reply)?).await
+    }
+
     pub(crate) async fn uncertain(&self) -> io::Result<()> {
         self.write(&frame(&LocalReply::Uncertain {}, MAX_REPLY_BYTES)?)
             .await
@@ -1516,8 +1603,7 @@ pub(crate) mod tests {
         assert!(fixture.access().verified()?.is_none());
         let verified = fixture.allow()?;
         assert_eq!(verified.proof.uid, effective_uid());
-        assert!(verified.proof.instance == fixture.instance);
-        assert!(fixture.stored()?.owner.member() == fixture.owner);
+        assert!(verified.proof.instance == fixture.instance && verified.owner == fixture.owner);
         assert!(!fs::read_to_string(fixture.file())?.contains("expir"));
         // Allowing the same again changes nothing, not even the revision.
         assert!(matches!(

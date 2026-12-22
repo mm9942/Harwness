@@ -81,7 +81,9 @@ fn public_row(
     view
 }
 
-/// Neither the position nor a digest of the evidence.
+/// Neither the position nor a digest of the evidence. A plan and second
+/// opinions appear only when the host sent them, and the free texts of the
+/// other assistant stay out.
 fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
     let references = |rows: &[AssignedReference]| -> Vec<serde_json::Value> {
         rows.iter()
@@ -93,7 +95,7 @@ fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
             })
             .collect()
     };
-    json!({
+    let mut view = json!({
         "observed_unix": detail.observed_unix, "candidate": detail.candidate,
         "coverage": detail.coverage, "prior": detail.prior,
         "evidence": {
@@ -101,7 +103,31 @@ fn public_detail(detail: &AssignedIncidentDetail) -> serde_json::Value {
             "contradicting": references(&detail.evidence.contradicting),
             "answers_withheld": detail.evidence.answers_withheld,
         },
-    })
+    });
+    if let Some(plan) = &detail.containment {
+        // Explicit nulls, so an unknown value is not read as an empty one.
+        let known = plan.class.is_some() || !plan.protected.is_empty();
+        view["containment"] = json!({
+            "class": plan.class, "protected": known.then_some(&plan.protected),
+            "tasks": plan.impact.tasks, "dimensions": plan.dimensions,
+            "steps": plan.steps, "deadline_unix": plan.deadline_unix,
+        });
+    }
+    if !detail.reviews.is_empty() {
+        let rows: Vec<_> = detail
+            .reviews
+            .iter()
+            .map(|review| {
+                json!({
+                    "author": review.author, "outcome": review.outcome,
+                    "reading": review.reading, "conclusion_included": review.conclusion_included,
+                    "stale": review.stale, "created_unix": review.created_unix,
+                })
+            })
+            .collect();
+        view["reviews"] = json!(rows);
+    }
+    view
 }
 
 impl Chat {
@@ -295,7 +321,7 @@ mod tests {
         assert!(output["detail"].is_null() && output.get("detail").is_some());
 
         let digest = harw_types::ContentDigest::of(b"observation").to_string();
-        let detail: AssignedIncidentDetail = serde_json::from_value(json!({
+        let mut detail: AssignedIncidentDetail = serde_json::from_value(json!({
             "incident": {"instance": item.sentinel, "sequence": item.sequence},
             "observed_unix": 1_800_000_000,
             "candidate": {"state": "none_stored"},
@@ -314,8 +340,46 @@ mod tests {
         // A source without a time stays unknown.
         assert!(row["observed_unix"].is_null());
         assert_eq!(output["detail"]["evidence"]["answers_withheld"], true);
+        // An older host sends neither a plan nor a second opinion.
+        assert!(output["detail"].get("containment").is_none());
+        assert!(output["detail"].get("reviews").is_none());
         let text = output.to_string();
         for hidden in ["private-", &digest, "sequence", "instance"] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
+
+        detail.containment = Some(serde_json::from_value(json!({
+            "dimensions": [], "steps": [], "deadline_unix": 1_800_000_100,
+        }))?);
+        detail.reviews = vec![serde_json::from_value(json!({
+            "author": "second-01", "outcome": "disagrees", "reading": "not_harmful",
+            "findings": ["free model text"], "missing_evidence": ["free model text"],
+            "limitations": ["free model text"], "conclusion_included": true, "stale": false,
+            "created_unix": 1_799_999_000,
+        }))?];
+        let output = public_row(&item, 1, expiry, Some(Some(&detail)));
+        let plan = &output["detail"]["containment"];
+        for unknown in ["class", "protected", "tasks"] {
+            assert!(
+                plan.get(unknown).is_some_and(|value| value.is_null()),
+                "{unknown}"
+            );
+        }
+        assert_eq!(
+            output["detail"]["reviews"],
+            json!([{
+                "author": "second-01", "outcome": "disagrees", "reading": "not_harmful",
+                "conclusion_included": true, "stale": false, "created_unix": 1_799_999_000,
+            }])
+        );
+        let text = output.to_string();
+        for hidden in [
+            "private-",
+            &digest,
+            "sequence",
+            "instance",
+            "free model text",
+        ] {
             assert!(!text.contains(hidden), "{hidden}");
         }
         Ok(())

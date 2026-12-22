@@ -17,6 +17,7 @@ use harw_protocol::endpoint::{
     DiagnosticEvent as Event, DiagnosticEventV2 as EventV2, DiagnosticOperation as Op,
     DiagnosticResult as Reply, DiagnosticStage as Stage, EndpointDescriptor, EndpointKind,
     GrantTerms, LastProgress, MAX_BUNDLE_CAPTURES, MAX_LEASE_SECS, MAX_PAGE_EVENTS, Observed,
+    SessionInspect, SessionOwner,
 };
 use harw_types::{ContentDigest, SessionId, TurnId};
 use tokio_util::sync::CancellationToken;
@@ -358,6 +359,16 @@ impl Window {
 
     fn live(&self, now: Duration) -> bool {
         now < self.deadline && !self.stop.is_cancelled()
+    }
+
+    /// Whether the owner named exactly this chat in the terms.
+    fn inspects(&self, now: Duration, session: &SessionId) -> bool {
+        let operation = Op::InspectV2 {
+            session: session.clone(),
+        };
+        self.live(now)
+            && self.terms.session.as_ref() == Some(session)
+            && self.source.allows_under(&self.terms, &operation)
     }
 
     /// Drop the frozen bundle at its deadline or with the grant.
@@ -829,6 +840,7 @@ impl Window {
                 .as_ref()
                 .filter(|frozen| frozen.digest == digest)
                 .map_or(Reply::Unavailable, Frozen::reply),
+            // The log knows no session, see `DiagnosticLog::remote_inspect`.
             Op::Inspect { .. } | Op::InspectV2 { .. } | Op::Capabilities => Reply::Unavailable,
         }
     }
@@ -953,6 +965,46 @@ impl DiagnosticLog {
             self.note_access(&mut state.journal, viewer, kind, at_ms);
         }
         reply
+    }
+
+    /// Whether the live share of this revision covers this exact session.
+    pub(crate) fn remote_inspects(&self, revision: u64, session: &SessionId) -> bool {
+        let state = self.state();
+        let now = self.origin.elapsed();
+        state.ring.remote.as_ref().is_some_and(|window| {
+            window.source.target.grant_revision == revision && window.inspects(now, session)
+        })
+    }
+
+    /// The one inspection a share may answer. The caller has just read the
+    /// sample, and nothing of this log is part of it.
+    pub(crate) fn remote_inspect(
+        &self,
+        revision: u64,
+        session: &SessionId,
+        sample: Option<(SessionInspect, Option<u64>)>,
+        at_ms: Option<u64>,
+    ) -> Reply {
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        let Some(window) = state.ring.remote.as_ref().filter(|window| {
+            window.source.target.grant_revision == revision && window.inspects(now, session)
+        }) else {
+            return Reply::Unavailable;
+        };
+        let viewer = window.viewer.clone();
+        let Some((inspect, last_event_age_ms)) = sample.filter(|(inspect, _)| {
+            inspect.valid() && inspect.session == *session && inspect.owner == SessionOwner::Device
+        }) else {
+            return Reply::Unavailable;
+        };
+        if let Some(viewer) = viewer {
+            self.note_access(&mut state.journal, viewer, AccessKind::Status, at_ms);
+        }
+        Reply::InspectionV2 {
+            last_event_age_ms,
+            inspect: Box::new(inspect),
+        }
     }
 
     /// Remaining seconds, captures, subscriptions and the capture purposes.
@@ -1149,6 +1201,98 @@ mod tests {
         ] {
             assert_eq!(window.query(Duration::ZERO, operation), Reply::Unavailable);
         }
+        Ok(())
+    }
+
+    fn inspected(
+        session: &SessionId,
+        owner: SessionOwner,
+    ) -> Option<(SessionInspect, Option<u64>)> {
+        let inspect = SessionInspect {
+            session: session.clone(),
+            owner,
+            observed_at: 1,
+            attached: Observed::Unknown,
+            state: Observed::Unknown,
+            stage: Observed::Unknown,
+            approval: Observed::Unknown,
+            workers: Observed::Unknown,
+            jobs: Observed::Unknown,
+            provider_class: Observed::Unknown,
+            provider_stage: Observed::Unknown,
+        };
+        Some((inspect, Some(5)))
+    }
+
+    #[test]
+    fn a_share_answers_for_its_one_named_session() -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::try_from_str("session")?;
+        let other = SessionId::try_from_str("other")?;
+        let device = |id| inspected(id, SessionOwner::Device);
+        for named in [false, true] {
+            let log = DiagnosticLog::default();
+            let mut window = fixture(false)?;
+            window.terms.session = named.then(|| session.clone());
+            let stop = CancellationToken::new();
+            assert!(!log.remote_inspects(2, &session));
+            assert!(log.remote_start(
+                window.source,
+                window.terms,
+                true,
+                stop.clone(),
+                "laptop".into(),
+                false,
+            ));
+            assert_eq!(log.remote_inspects(2, &session), named);
+            assert!(!log.remote_inspects(2, &other) && !log.remote_inspects(3, &session));
+
+            let refused = [
+                (2, &other, device(&other)),
+                (3, &session, device(&session)),
+                (2, &session, None),
+                (2, &session, device(&other)),
+                (2, &session, inspected(&session, SessionOwner::Server)),
+            ];
+            for (revision, id, sample) in refused {
+                let reply = log.remote_inspect(revision, id, sample, Some(1_000));
+                assert_eq!(reply, Reply::Unavailable);
+            }
+            assert!(log.accesses().0.is_empty());
+
+            let reply = log.remote_inspect(2, &session, device(&session), Some(1_000));
+            let rows = log.accesses().0;
+            if named {
+                let (inspect, last_event_age_ms) = device(&session).ok_or("sample")?;
+                assert_eq!(
+                    reply,
+                    Reply::InspectionV2 {
+                        last_event_age_ms,
+                        inspect: Box::new(inspect),
+                    }
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!((rows[0].kind, rows[0].count), (AccessKind::Status, 1));
+                assert_eq!(rows[0].viewer, "laptop");
+            } else {
+                assert_eq!(reply, Reply::Unavailable);
+                assert!(rows.is_empty());
+            }
+            // The log itself still answers no inspection.
+            let direct = Op::InspectV2 {
+                session: session.clone(),
+            };
+            assert_eq!(log.remote_query(2, direct, None), Reply::Unavailable);
+
+            stop.cancel();
+            assert!(!log.remote_inspects(2, &session));
+            let late = log.remote_inspect(2, &session, device(&session), Some(1_000));
+            assert_eq!(late, Reply::Unavailable);
+        }
+
+        let mut window = fixture(false)?;
+        window.terms.session = Some(session.clone());
+        assert!(window.inspects(Duration::from_secs(599), &session));
+        assert!(!window.inspects(Duration::from_secs(600), &session));
         Ok(())
     }
 

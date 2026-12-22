@@ -14,6 +14,7 @@ mod processor;
 mod projection;
 pub(crate) use projection::{AssignedSource, Reader as AssignedReader};
 mod recovery;
+mod reflection;
 pub(crate) mod remote;
 pub(crate) mod reviewer;
 mod state;
@@ -119,7 +120,7 @@ fn withdrawal(action: &Action) -> bool {
                 ..
             }
             | Action::Preferences {
-                action: Preference::Disable(_) | Preference::Clear(_)
+                action: Preference::Disable(_) | Preference::Clear(_) | Preference::Remove { .. }
             }
             | Action::Share {
                 access: DodSharingAccess::Off,

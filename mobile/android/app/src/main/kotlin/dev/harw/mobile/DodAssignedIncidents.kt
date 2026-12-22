@@ -2,14 +2,28 @@ package dev.harw.mobile
 
 import android.os.SystemClock
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAssignedIncident
 import uniffi.harw_mobile_ffi.MobileDodAssignmentAdvice
@@ -19,14 +33,24 @@ import uniffi.harw_mobile_ffi.MobileDodCandidateOperation
 import uniffi.harw_mobile_ffi.MobileDodCandidateProgress
 import uniffi.harw_mobile_ffi.MobileDodCandidateState
 import uniffi.harw_mobile_ffi.MobileDodConsequence
+import uniffi.harw_mobile_ffi.MobileDodContainmentPlan
 import uniffi.harw_mobile_ffi.MobileDodDefenseAction
 import uniffi.harw_mobile_ffi.MobileDodEvidence
 import uniffi.harw_mobile_ffi.MobileDodEvidenceSource
+import uniffi.harw_mobile_ffi.MobileDodPlanStepState
 import uniffi.harw_mobile_ffi.MobileDodPreference
 import uniffi.harw_mobile_ffi.MobileDodPrior
+import uniffi.harw_mobile_ffi.MobileDodProtectedTarget
+import uniffi.harw_mobile_ffi.MobileDodProtectionKind
+import uniffi.harw_mobile_ffi.MobileDodProtectionState
 import uniffi.harw_mobile_ffi.MobileDodRequiredApproval
 import uniffi.harw_mobile_ffi.MobileDodReversibility
+import uniffi.harw_mobile_ffi.MobileDodReview
+import uniffi.harw_mobile_ffi.MobileDodReviewOutcome
+import uniffi.harw_mobile_ffi.MobileDodReviewReading
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
+import uniffi.harw_mobile_ffi.MobileDodStepBlock
+import uniffi.harw_mobile_ffi.MobileDodTargetClass
 import uniffi.harw_mobile_ffi.MobileDodTicket
 import uniffi.harw_mobile_ffi.MobileDodUncertainty
 
@@ -150,6 +174,8 @@ private fun DodAssessment(detail: MobileDodAssignmentDetail?, nowUnix: Long) {
         MobileDodCandidateState.NoneStored -> DodFactRow(recommendation, stringResource(R.string.dod_case_rec_none))
         is MobileDodCandidateState.Stored -> DodRecommendation(recommendation, state.candidate, nowUnix)
     }
+    detail.containment?.let { DodProtection(it, nowUnix) }
+    if (detail.reviews.isNotEmpty()) DodSecondOpinions(detail.reviews, nowUnix)
     DodEvidenceRow(R.string.dod_case_supporting, detail.supporting, detail.answersWithheld, nowUnix)
     DodEvidenceRow(R.string.dod_case_contradicting, detail.contradicting, detail.answersWithheld, nowUnix)
     DodFactRow(
@@ -199,6 +225,132 @@ private fun dodOperationText(operation: MobileDodCandidateOperation): String = w
     MobileDodCandidateOperation.HumanQuestion -> stringResource(R.string.dod_case_op_question)
     is MobileDodCandidateOperation.EnforcementProposal ->
         stringResource(R.string.dod_case_op_enforce, stringResource(operation.action.label()))
+}
+
+/** What the last readback shows for the target. It offers no action, and unknown is never shown as good. */
+@Composable
+private fun DodProtection(plan: MobileDodContainmentPlan, nowUnix: Long) {
+    val current = nowUnix < plan.deadlineUnix
+    val good = if (current) DodTone.Good else DodTone.Neutral
+    val body = MaterialTheme.typography.bodyMedium
+    val unknown = stringResource(R.string.dod_plan_unknown)
+    Text(
+        stringResource(R.string.dod_plan_heading), Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+    )
+    if (!current) Text(stringResource(R.string.dod_case_stale), style = body)
+    Text(
+        stringResource(
+            R.string.dod_plan_target,
+            plan.targetClass?.let { stringResource(it.label()) } ?: unknown,
+            plan.tasks?.toString() ?: unknown,
+        ),
+        style = body,
+    )
+    // An empty list says "none" only while the kind of target is known.
+    if (plan.protectedTargets.isNotEmpty()) {
+        val list = plan.protectedTargets.map { stringResource(it.label()) }.joinToString(", ")
+        DodMarkedText(stringResource(R.string.dod_plan_protected, list), DodTone.Attention)
+    } else {
+        val none = if (plan.targetClass == null) unknown else stringResource(R.string.dod_plan_protected_none)
+        Text(stringResource(R.string.dod_plan_protected, none), style = body)
+    }
+
+    val applied = dodProtectionNames(plan, MobileDodProtectionState.APPLIED)
+    DodMarkedText(
+        stringResource(R.string.dod_plan_applied, applied ?: stringResource(R.string.dod_plan_applied_none)),
+        if (applied == null) DodTone.Neutral else good,
+    )
+    dodProtectionNames(plan, MobileDodProtectionState.NOT_APPLIED)?.let {
+        DodMarkedText(stringResource(R.string.dod_plan_not_applied, it), DodTone.Attention)
+    }
+    dodProtectionNames(plan, MobileDodProtectionState.UNKNOWN)?.let {
+        DodMarkedText(stringResource(R.string.dod_plan_not_known, it), DodTone.Neutral)
+    }
+    val known = plan.protections.filter { it.state != MobileDodProtectionState.UNKNOWN }
+    if (known.isNotEmpty()) {
+        // The oldest reading counts. One without a time leaves the time unknown.
+        val times = known.mapNotNull { it.observedUnix }
+        val read = if (times.size < known.size) stringResource(R.string.dod_case_time_unknown)
+        else dodWhenText(times.min(), nowUnix)
+        Text(stringResource(R.string.dod_plan_checked, read), style = body)
+    }
+
+    plan.steps.forEachIndexed { index, step ->
+        val (text, tone) = when (val state = step.state) {
+            MobileDodPlanStepState.Applied -> stringResource(step.action.doneLabel()) to good
+            MobileDodPlanStepState.AwaitingApproval ->
+                stringResource(R.string.dod_plan_step_ready) to DodTone.Attention
+            MobileDodPlanStepState.Waiting -> stringResource(R.string.dod_plan_step_waiting) to DodTone.Neutral
+            MobileDodPlanStepState.Uncertain ->
+                stringResource(R.string.dod_plan_step_uncertain) to DodTone.Attention
+            is MobileDodPlanStepState.Blocked ->
+                stringResource(R.string.dod_plan_step_blocked, stringResource(state.reason.label())) to
+                    DodTone.Attention
+        }
+        DodMarkedText(
+            stringResource(
+                R.string.dod_plan_step, (index + 1).toString(), stringResource(step.action.label()), text,
+            ),
+            tone,
+        )
+    }
+}
+
+/** Null without a protection in [state]. A partly applied one says so. */
+@Composable
+private fun dodProtectionNames(plan: MobileDodContainmentPlan, state: MobileDodProtectionState): String? =
+    plan.protections.filter { it.state == state }.map { row ->
+        val name = stringResource(row.kind.label())
+        if (row.partial) stringResource(R.string.dod_plan_partly, name) else name
+    }.takeIf { it.isNotEmpty() }?.joinToString(", ")
+
+/** Who gave a second opinion and whether it agrees. The free texts stay out. */
+@Composable
+private fun DodSecondOpinions(reviews: List<MobileDodReview>, nowUnix: Long) {
+    Text(
+        stringResource(R.string.dod_opinion_heading), Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+    )
+    reviews.forEach { review ->
+        val line = listOfNotNull(
+            stringResource(
+                R.string.dod_opinion_row, dodVisibleText(review.author), stringResource(review.outcome.label()),
+                stringResource(review.reading.label()), dodWhenText(review.createdUnix, nowUnix),
+            ),
+            if (review.conclusionIncluded) stringResource(R.string.dod_opinion_informed) else null,
+            if (review.stale) stringResource(R.string.dod_case_mark_stale) else null,
+        ).joinToString(" · ")
+        val tone = when (review.outcome) {
+            MobileDodReviewOutcome.AGREES -> DodTone.Good
+            MobileDodReviewOutcome.DISAGREES -> DodTone.Attention
+            MobileDodReviewOutcome.UNRESOLVED, MobileDodReviewOutcome.NOT_COMPARED -> DodTone.Neutral
+        }
+        DodMarkedText(line, if (review.stale) DodTone.Neutral else tone)
+    }
+}
+
+/** One line with a small mark. The colour only repeats the words, so the mark stays silent. */
+@Composable
+private fun DodMarkedText(text: String, tone: DodTone) {
+    val colors = MaterialTheme.colorScheme
+    val (icon, container, content) = when (tone) {
+        DodTone.Good -> Triple(Icons.Outlined.CheckCircle, colors.tertiaryContainer, colors.onTertiaryContainer)
+        DodTone.Attention ->
+            Triple(Icons.Outlined.Warning, colors.harwAttentionContainer, colors.harwOnAttentionContainer)
+        else -> Triple(Icons.Outlined.Info, colors.surfaceContainerHighest, colors.onSurface)
+    }
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(shape = CircleShape, color = container, contentColor = content) {
+            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
+            }
+        }
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+    }
 }
 
 /** With withheld answers an empty list is unknown, so its value stays null. */
@@ -319,4 +471,62 @@ private fun MobileDodPreference.label(): Int = when (this) {
     MobileDodPreference.SUMMARY_FIRST -> R.string.dod_case_pref_summary
     MobileDodPreference.EXPLAIN_IMPACT -> R.string.dod_case_pref_impact
     MobileDodPreference.EXPLAIN_UNCERTAINTY -> R.string.dod_case_pref_uncertainty
+}
+
+private fun MobileDodTargetClass.label(): Int = when (this) {
+    MobileDodTargetClass.JOB_CGROUP -> R.string.dod_plan_class_job
+    MobileDodTargetClass.SERVICE_GROUP -> R.string.dod_plan_class_service
+    MobileDodTargetClass.SHARED_GROUP -> R.string.dod_plan_class_shared
+    MobileDodTargetClass.UNSUPPORTED -> R.string.dod_plan_class_unsupported
+}
+
+private fun MobileDodProtectedTarget.label(): Int = when (this) {
+    MobileDodProtectedTarget.DEFENSE_SERVICE -> R.string.dod_plan_protected_defense
+    MobileDodProtectedTarget.SYSTEM_SERVICE -> R.string.dod_plan_protected_system
+    MobileDodProtectedTarget.INIT -> R.string.dod_plan_protected_init
+    MobileDodProtectedTarget.USER_MANAGER -> R.string.dod_plan_protected_manager
+    MobileDodProtectedTarget.USER_SESSION -> R.string.dod_plan_protected_session
+}
+
+private fun MobileDodProtectionKind.label(): Int = when (this) {
+    MobileDodProtectionKind.FREEZE_REQUESTED -> R.string.dod_plan_limit_request
+    MobileDodProtectionKind.KERNEL_FROZEN -> R.string.dod_plan_limit_frozen
+    MobileDodProtectionKind.WARDEN_MARKER -> R.string.dod_plan_limit_marker
+    MobileDodProtectionKind.NETWORK_INGRESS -> R.string.dod_plan_limit_ingress
+    MobileDodProtectionKind.NETWORK_EGRESS -> R.string.dod_plan_limit_egress
+    MobileDodProtectionKind.FILESYSTEM -> R.string.dod_plan_limit_files
+    MobileDodProtectionKind.IPC -> R.string.dod_plan_limit_ipc
+    MobileDodProtectionKind.DEVICES -> R.string.dod_plan_limit_devices
+    MobileDodProtectionKind.INHERITED_HANDLES -> R.string.dod_plan_limit_handles
+    MobileDodProtectionKind.PRIOR_SIDE_EFFECTS -> R.string.dod_plan_limit_earlier
+}
+
+/** Only a step seen in the readback is done, and the text says what was seen. */
+private fun MobileDodDefenseAction.doneLabel(): Int = when (this) {
+    MobileDodDefenseAction.FREEZE -> R.string.dod_plan_done_freeze
+    MobileDodDefenseAction.ISOLATE_NETWORK -> R.string.dod_plan_done_isolate
+    MobileDodDefenseAction.THAW, MobileDodDefenseAction.LIFT_ISOLATION, MobileDodDefenseAction.KILL_PROCESS_TREE ->
+        R.string.dod_plan_done_other
+}
+
+private fun MobileDodStepBlock.label(): Int = when (this) {
+    MobileDodStepBlock.TARGET_UNKNOWN -> R.string.dod_plan_block_target
+    MobileDodStepBlock.UNSUPPORTED_TARGET -> R.string.dod_plan_block_kind
+    MobileDodStepBlock.SHARED_TARGET -> R.string.dod_plan_block_shared
+    MobileDodStepBlock.PROTECTED_TARGET -> R.string.dod_plan_block_protected
+    MobileDodStepBlock.EVIDENCE_INCOMPLETE -> R.string.dod_plan_block_evidence
+    MobileDodStepBlock.CONTROL_UNKNOWN -> R.string.dod_plan_block_control
+}
+
+private fun MobileDodReviewOutcome.label(): Int = when (this) {
+    MobileDodReviewOutcome.AGREES -> R.string.dod_opinion_agrees
+    MobileDodReviewOutcome.DISAGREES -> R.string.dod_opinion_disagrees
+    MobileDodReviewOutcome.UNRESOLVED -> R.string.dod_opinion_unresolved
+    MobileDodReviewOutcome.NOT_COMPARED -> R.string.dod_opinion_not_compared
+}
+
+private fun MobileDodReviewReading.label(): Int = when (this) {
+    MobileDodReviewReading.HARMFUL -> R.string.dod_opinion_harmful
+    MobileDodReviewReading.NOT_HARMFUL -> R.string.dod_opinion_harmless
+    MobileDodReviewReading.UNRESOLVED -> R.string.dod_opinion_unsure
 }

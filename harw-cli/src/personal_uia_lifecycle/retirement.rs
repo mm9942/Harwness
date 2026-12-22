@@ -498,7 +498,7 @@ fn token(
 
 /// The caller holds the membership, the catalog and the coordinator epoch.
 /// `transcript` is computed before, because it can take long.
-fn inventory(
+pub(super) fn inventory(
     target: &Target,
     record: &PersonalUiaRecord,
     transcript: &Result<ContentDigest, HostError>,
@@ -980,7 +980,7 @@ fn withdraw_peers(
     peer_holdings(target, record).map(|_| ())
 }
 
-fn pin(target: &Target) -> Result<Option<ContentDigest>, HostError> {
+pub(super) fn pin(target: &Target) -> Result<Option<ContentDigest>, HostError> {
     if target.record().lifecycle.host.is_none() {
         return Ok(None);
     }
@@ -989,8 +989,74 @@ fn pin(target: &Target) -> Result<Option<ContentDigest>, HostError> {
         .ok_or_else(|| HostError::Denied(RECEIVER_REQUIRED.into()))
 }
 
+/// End every right and all open work that a restored state brings along. The
+/// caller holds the guards and the exact paused record. Nothing is sent, run
+/// or requeued, and every step can be repeated after an interruption.
+///
+/// These are the steps of [`Journal::advance`] without a journal and without a
+/// tombstone. They are repeated here so that its saves stay exactly as they
+/// are.
+///
+/// # Errors
+/// An unreadable area, and anything that would still act afterwards.
+pub(super) fn deactivate(
+    target: &Target,
+    catalog: &PersonalUiaCatalog,
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+    transcript: &Result<ContentDigest, HostError>,
+) -> Result<Vec<Value>, HostError> {
+    let before = inventory(target, record, transcript);
+    before.require_readable()?;
+    let work = before.jobs.known().unwrap_or_default();
+    // A job that this host does not have cannot be ended here.
+    let keep: BTreeSet<_> = work
+        .iter()
+        .filter(|item| !item.settleable)
+        .map(|item| item.work.clone())
+        .collect();
+    let mut rows = Vec::new();
+    for item in work {
+        let outcome = if !item.settleable {
+            None
+        } else if item.kind == WorkKind::Notebook {
+            Some(Outcome::Uncertain)
+        } else {
+            Some(settle_work(target, record, epoch, item)?)
+        };
+        rows.push(json!({
+            "work": item.work,
+            "kind": item.kind,
+            "outcome": restored_outcome(item, outcome),
+        }));
+    }
+    target.retire_notebook(catalog, record, epoch, &keep)?;
+    target.stop_outreach(record)?;
+    team::withdraw(target, record)?;
+    withdraw_peers(target, record, epoch)?;
+    let names = work::names(target.remote_dir())?;
+    personal_uia_defense::ending::take_back(target, record, &names)?;
+    personal_uia_memory::ending::take_back(target, record)?;
+    target.withdraw_device_grants()?;
+    inventory(target, record, transcript).require_ended(&keep)?;
+    Ok(rows)
+}
+
+/// Work that had started is never reported as cancelled, because its effect
+/// may already have happened.
+fn restored_outcome(item: &WorkItem, outcome: Option<Outcome>) -> &'static str {
+    match outcome {
+        Some(Outcome::Completed) => "completed",
+        Some(Outcome::Failed) => "failed",
+        Some(Outcome::Cancelled) if item.attempt == 0 && item.state != OpenWorkState::Uncertain => {
+            "cancelled"
+        }
+        _ => "outcome_unknown",
+    }
+}
+
 /// The guards of every lifecycle change, in their normal order.
-fn guarded<T>(
+pub(super) fn guarded<T>(
     target: &Target,
     epoch: NonZeroU64,
     identity: Option<ContentDigest>,
@@ -1188,4 +1254,4 @@ fn unfinished(cause: HostError) -> HostError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

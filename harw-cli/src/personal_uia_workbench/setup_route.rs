@@ -15,7 +15,7 @@ fn proposal_requires_its_own_exact_approval_and_remains_bound_to_the_grant() -> 
         replaces_selection: true,
         personal_context_on_next_start: false,
     };
-    let transfer = Transfer(source, Some(proposal));
+    let transfer = Transfer(source, Some(proposal), false);
     let historical = setup_handoff(&owner.home, &origin, source, None, || true)?;
     let proof = setup_handoff(&owner.home, &origin, transfer, None, || true)?;
     let publish = |target: &Target, approval, live: bool| {

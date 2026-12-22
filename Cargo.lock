@@ -4826,6 +4826,7 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "futures-util",
  "getrandom 0.4.3",
+ "harw-cloud-files",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",
@@ -5934,6 +5935,27 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "harw-tool-hosts"
+version = "0.11.0"
+dependencies = [
+ "harw-authority",
+ "harw-extension-api",
+ "harw-home",
+ "harw-protocol",
+ "harw-registry-defaults",
+ "harw-sealed-files",
+ "harw-test-support",
+ "harw-tool-fs",
+ "harw-tools",
+ "harw-types",
+ "harw-untrusted-text",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

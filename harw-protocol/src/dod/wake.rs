@@ -7,7 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// Upper bound for the complete JSON envelope, including whitespace.
 pub const MAX_WAKE_MESSAGE_BYTES: usize = 8 * 1024;
-/// A new opt-in has a bounded lifetime. Rotations retain its original expiry.
+/// Upper bound of one reported lease. A `Register` consent ends there, and its
+/// rotations retain the original expiry. The host renews the lease of a
+/// `RegisterStanding` consent while the Owner role stands.
 pub const MAX_WAKE_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// The bearer is write-only. Keep the entire request out of diagnostics.
@@ -16,7 +18,18 @@ pub const MAX_WAKE_TTL_SECS: i64 = 24 * 60 * 60;
 pub enum WakeRequest {
     #[serde(deserialize_with = "empty_inspect")]
     Inspect,
+    /// Inspect as a client that knows standing consents. An older host refuses
+    /// this kind without an effect.
+    #[serde(deserialize_with = "empty_inspect")]
+    InspectStanding,
     Register {
+        expected_authority: String,
+        expected_revision: u64,
+        token: String,
+    },
+    /// The owner's consent has no end. The host renews the reported expiry
+    /// while the Owner role stands.
+    RegisterStanding {
         expected_authority: String,
         expected_revision: u64,
         token: String,
@@ -53,6 +66,17 @@ impl WakeRequest {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
     }
 
+    #[must_use]
+    pub fn is_inspection(&self) -> bool {
+        matches!(self, Self::Inspect | Self::InspectStanding)
+    }
+
+    /// Whether this request leaves an active registration behind.
+    #[must_use]
+    pub fn registers(&self) -> bool {
+        matches!(self, Self::Register { .. } | Self::RegisterStanding { .. })
+    }
+
     pub fn validate(&self) -> Result<(), PortError> {
         self.expectation().map(|_| ())
     }
@@ -71,8 +95,13 @@ impl WakeRequest {
 
     fn expectation(&self) -> Result<Option<(&str, u64)>, PortError> {
         let (authority, revision) = match self {
-            Self::Inspect => return Ok(None),
+            Self::Inspect | Self::InspectStanding => return Ok(None),
             Self::Register {
+                expected_authority,
+                expected_revision,
+                token,
+            }
+            | Self::RegisterStanding {
                 expected_authority,
                 expected_revision,
                 token,
@@ -162,11 +191,7 @@ impl WakeReply {
             return Err(invalid());
         }
         if let Some((authority, revision)) = expected {
-            self.validate_successor(
-                authority,
-                revision,
-                matches!(query, WakeRequest::Register { .. }),
-            )?;
+            self.validate_successor(authority, revision, query.registers())?;
         }
         Ok(())
     }

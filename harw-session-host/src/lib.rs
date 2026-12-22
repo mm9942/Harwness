@@ -87,7 +87,7 @@ pub use host::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
     AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
     AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
     AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
     AssistantWorkbenchProvider, ClaimedOwnerObservation, CompletedPersonalUiaReceipt,

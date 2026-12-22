@@ -8,7 +8,8 @@ use harw_protocol::{
 };
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
-    AssistantLinkedSchedule, AssistantNoteContent, AssistantNotebook2Action as FullAction,
+    AssistantLinkedSchedule, AssistantNoteContent, AssistantNoteLink, AssistantNoteRelation,
+    AssistantNotebook2Action as FullAction,
     AssistantNotebook2Change as FullChange, AssistantNotebook2Edit as Edit,
     AssistantNotebook2Result as FullOutcome, AssistantNotebook2Row,
     AssistantScheduleChoice as Choice, RemoteConnectStage,
@@ -56,6 +57,8 @@ enum FullStep {
         revision: u64,
         protected: bool,
     },
+    /// Beside the open note, which stays as observed.
+    Related,
     Renew,
     Preview,
     Confirm,
@@ -75,6 +78,11 @@ fn absent(error: &SdkError) -> bool {
         SdkError::Rollover(RolloverFailure::Unsupported) => true,
         _ => false,
     }
+}
+
+/// An older host answers a read it does not know like a malformed request.
+fn unknown_read(error: &SdkError) -> bool {
+    matches!(error, SdkError::RemoteCall(Call::Protocol))
 }
 
 fn exact(change: FullChange) -> Result<FullChange> {
@@ -98,6 +106,25 @@ fn schedule_rows(rows: &[AssistantLinkedSchedule]) -> Vec<Value> {
         .collect()
 }
 
+/// Without the target. It is opaque and of no use to the browser.
+fn link_rows(rows: &[AssistantNoteLink]) -> Vec<Value> {
+    let text = |revision: Option<u64>| revision.map(|value| value.to_string());
+    rows.iter()
+        .map(|row| {
+            json!({"kind":row.kind,"revision":text(row.revision),
+                "current_revision":text(row.current_revision),"state":row.state})
+        })
+        .collect()
+}
+
+fn relation_rows(rows: &[AssistantNoteRelation]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            json!({"kind":row.kind,"id":row.id,"incoming":row.incoming,"state":row.state})
+        })
+        .collect()
+}
+
 /// A read only release cannot tell why a note is not editable. Only a real
 /// limit of the note itself counts as protection.
 fn full_note(row: &AssistantNotebook2Row, writable: bool) -> Result<(Entry, Value)> {
@@ -113,6 +140,7 @@ fn full_note(row: &AssistantNotebook2Row, writable: bool) -> Result<(Entry, Valu
         "pinned":row.pinned,"archived":row.archived,"protected":entry.protected,
         "tags":row.tags,"checklist_total":row.checklist_total,
         "checklist_done":row.checklist_done,"schedules":row.schedules,
+        "link_state":row.link_state,
     });
     Ok((entry, value))
 }
@@ -219,6 +247,17 @@ impl Notebook {
                     },
                 )
             }
+            Op::Related { note } => {
+                let row = self
+                    .opened
+                    .as_ref()
+                    .filter(|row| row.handle == note)
+                    .ok_or(Failure::Page)?;
+                (
+                    FullAction::Relations { id: row.id.clone() },
+                    FullStep::Related,
+                )
+            }
             Op::Renew {} => {
                 let (action, _) = full.observation.as_ref().ok_or(Failure::Page)?;
                 (action.clone(), FullStep::Renew)
@@ -270,6 +309,19 @@ impl Notebook {
                 full.observation = None;
                 Ok(json!({"status":"changed"}))
             }
+            // Neither the open note nor its observation changes.
+            (
+                FullStep::Related,
+                FullOutcome::Relations {
+                    id,
+                    rows,
+                    removed,
+                    more,
+                },
+            ) => Ok(json!({
+                "status":"related","full":true,"id":id,"supported":true,
+                "rows":relation_rows(&rows),"removed":removed,"more":more,
+            })),
             (FullStep::List, FullOutcome::Notes { rows, next_offset }) => {
                 let FullAction::List {
                     query, archived, ..
@@ -310,7 +362,7 @@ impl Notebook {
                     note,
                     content,
                     schedules,
-                    ..
+                    links,
                 },
             ) => {
                 let (entry, data) = full_note(&note, writable)?;
@@ -335,6 +387,7 @@ impl Notebook {
                 Ok(json!({
                     "status":"note","full":true,"note":data,"text":content.text,
                     "checklist":content.checklist,"schedules":schedule_rows(&schedules),
+                    "links":link_rows(&links),
                 }))
             }
             (
@@ -480,6 +533,10 @@ impl Session {
         };
         let (action, step) = book.full_plan(operation)?;
         let writing = action.writes();
+        let related = match (&action, &step) {
+            (FullAction::Relations { id }, FullStep::Related) => Some(id.clone()),
+            _ => None,
+        };
         let Some(grant) = &self.permissions else {
             return Ok(ControlFlow::Break(json!({"status":"unavailable"})));
         };
@@ -536,6 +593,18 @@ impl Session {
                     *book = Notebook::default();
                     return Ok(ControlFlow::Continue(Op::List { query, archived }));
                 }
+                // The open note stays, and nothing is said about its references.
+                if let Some(id) = &related
+                    && unknown_read(&error)
+                    && let Some(share) = &book.share
+                {
+                    let left = share.until.saturating_duration_since(start).as_millis();
+                    let data = json!({"status":"related","full":true,"id":id,"supported":false,
+                        "rows":[],"removed":0,"more":false,
+                        "writable":share.writable,"valid_ms":left});
+                    self.notebook = std::mem::take(book);
+                    return Ok(ControlFlow::Break(data));
+                }
                 let reason = Failure::from(error);
                 if matches!(reason, Failure::Denied | Failure::Unsupported) {
                     self.refresh_permissions().await?;
@@ -572,6 +641,12 @@ impl Session {
         {
             until = until.min(grant_deadline(start, reply.checked_at, *end)?);
             review_until = Some(until);
+        }
+        // This answer does not confirm the open note again.
+        if related.is_some()
+            && let Some(share) = &book.share
+        {
+            until = until.min(share.until);
         }
         if until <= Instant::now() && !writing {
             return Err(Failure::Page);
@@ -636,12 +711,26 @@ mod tests {
             content: serde_json::from_value(json!({"text":"Buy the ticket"}))
                 .map_err(|_| "content")?,
             schedules: Vec::new(),
-            links: Vec::new(),
+            links: serde_json::from_value(json!([
+                {"kind":"memory","target":"00aa","revision":2,"current_revision":3,"state":"needs_review"},
+                {"kind":"goal","target":"00bb","revision":2,"state":"current"},
+                {"kind":"evidence","state":"withdrawn"},
+            ]))
+            .map_err(|_| "links")?,
         };
         let action = FullAction::Get { id: "trip".into() };
         let data = book
             .full_project(action, step, result, None)
             .map_err(|_| "open")?;
+        let links = [
+            json!({"kind":"memory","revision":"2","current_revision":"3","state":"needs_review"}),
+            json!({"kind":"goal","revision":"2","current_revision":null,"state":"current"}),
+            json!({"kind":"evidence","revision":null,"current_revision":null,"state":"withdrawn"}),
+        ];
+        // The opaque target ends here.
+        if data["links"] != json!(links) {
+            return Err("links");
+        }
         let handle = data["note"]["handle"].as_str().ok_or("handle")?.to_owned();
         Ok((book, handle))
     }
@@ -754,9 +843,38 @@ mod tests {
     }
 
     #[test]
+    fn references_stand_beside_the_open_note() -> TestResult {
+        let (mut book, note) = opened(true)?;
+        assert!(
+            book.full_plan(Op::Related {
+                note: "other".into()
+            })
+            .is_err()
+        );
+        let (action, step) = book
+            .full_plan(Op::Related { note })
+            .map_err(|_| "plan")?;
+        let result = serde_json::from_value(json!({
+            "kind":"relations","id":"trip","removed":1,
+            "rows":[{"kind":"note","id":"hotel","incoming":true,"state":"current"}]
+        }))
+        .map_err(|_| "relations")?;
+        let data = book
+            .full_project(action, step, result, None)
+            .map_err(|_| "project")?;
+        assert_eq!(data["rows"][0]["id"], "hotel");
+        assert_eq!(data["removed"], 1);
+        assert!(book.opened.is_some());
+        assert!(book.full.as_ref().is_some_and(State::settled));
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_call_never_means_a_missing_function() {
         assert!(absent(&SdkError::Rollover(RolloverFailure::Unsupported)));
         assert!(!absent(&SdkError::RemoteCall(Call::AuthorityDenied)));
+        assert!(!unknown_read(&SdkError::RemoteCall(Call::AuthorityDenied)));
+        assert!(unknown_read(&SdkError::RemoteCall(Call::Protocol)));
         assert!(!absent(&SdkError::Rollover(RolloverFailure::Stale)));
     }
 }

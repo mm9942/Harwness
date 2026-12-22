@@ -7,23 +7,38 @@ use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_OBSERVATION_FEATURE,
-    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_CANCEL_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE, ASSISTANT_ATTACHMENT_PUT_FEATURE,
+    ASSISTANT_ATTACHMENT_READ_FEATURE, ASSISTANT_HISTORY_FEATURE,
+    ASSISTANT_HISTORY_OBSERVATION_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_SUBMIT_CANCEL_FEATURE, ASSISTANT_SUBMIT_FEATURE,
 };
-use harw_protocol::methods::{METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_CANCEL};
-use harw_protocol::session_wire::ClientCaps;
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_ATTACHMENT_CAPABILITY, METHOD_ASSISTANT_ATTACHMENT_PUT,
+    METHOD_ASSISTANT_ATTACHMENT_READ, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_CANCEL,
+};
+use harw_protocol::session_wire::{ClientCaps, HelloAck};
 use harw_protocol::uia::{
-    AssistantInstanceRef, AssistantSubmitCancelReply, AssistantSubmitCancelRequest,
-    AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
+    AssistantAttachmentCapabilityReply, AssistantAttachmentCapabilityRequest,
+    AssistantAttachmentContent, AssistantAttachmentId, AssistantAttachmentInfo,
+    AssistantAttachmentMedia, AssistantAttachmentMissing, AssistantAttachmentPutAction,
+    AssistantAttachmentPutReply, AssistantAttachmentPutRequest, AssistantAttachmentPutState,
+    AssistantAttachmentReadReply, AssistantAttachmentReadRequest, AssistantAttachmentRefusal,
+    AssistantInstanceKey, AssistantInstanceRef, AssistantSubmitCancelReply,
+    AssistantSubmitCancelRequest, AssistantSubmitProof, AssistantSubmitReply,
+    AssistantSubmitRequest, MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES,
+    MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES,
 };
-use harw_types::{ContentDigest, SessionId};
-use tokio::sync::watch;
+use harw_types::{ContentDigest, ItemId, SessionId, ThreadId};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
+use crate::assistant_presentation::read_connect_options;
 use crate::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage,
     AssistantHistoryPageWithParts, AssistantHistoryPart, AssistantHistoryPartCursor,
-    AssistantSubmitReceiptHandle, ConnectCancellation, ConnectOptions,
+    AssistantPresentationConnection, AssistantSubmitReceiptHandle, ConnectCancellation,
+    ConnectFailure, ConnectFailureKind, ConnectOptions, ConnectStage,
 };
 
 pub use harw_protocol::uia::{AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
@@ -569,6 +584,621 @@ pub(crate) fn connect_options() -> ConnectOptions {
     // Only the stop runs beside a submission.
     options.limits.max_in_flight = 2;
     options
+}
+
+const FILE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The host reads the text of a complete document before it answers.
+const FILE_FINISH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// The offered features of a file visit, in this order.
+const FILE_FEATURES: [&str; 3] = [
+    ASSISTANT_ATTACHMENT_PUT_FEATURE,
+    ASSISTANT_ATTACHMENT_READ_FEATURE,
+    ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE,
+];
+
+/// One local file to upload. The name is presentation and never a path.
+#[derive(Clone, Copy)]
+pub struct AssistantUploadFile<'a> {
+    pub name: &'a str,
+    pub media: AssistantAttachmentMedia,
+    pub bytes: &'a [u8],
+}
+
+/// An upload the host has begun. It is not bound to a visit, so it continues
+/// on a new one after a reconnect: there the host first names its offset.
+#[derive(Clone)]
+pub struct AssistantUpload {
+    id: AssistantAttachmentId,
+    key: AssistantInstanceKey,
+    config_revision: NonZeroU64,
+    digest: ContentDigest,
+    bytes: u64,
+    offset: u64,
+}
+
+impl AssistantUpload {
+    /// Bytes the host has confirmed.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    fn holds(&self, file: &AssistantUploadFile<'_>) -> bool {
+        self.bytes == file.bytes.len() as u64 && self.digest == ContentDigest::of(file.bytes)
+    }
+}
+
+/// The state of an upload after one confirmed step.
+pub enum AssistantUploadStep {
+    Receiving(AssistantUpload),
+    /// A message must use `attachment.reference()`. The host may have cleaned
+    /// an image, so size and digest can differ from the local file.
+    Ready {
+        attachment: AssistantAttachmentInfo,
+        expires_at: jiff::Timestamp,
+    },
+    Discarded,
+    /// Definite. Nothing of this step was accepted.
+    Refused(AssistantAttachmentRefusal),
+}
+
+/// One recorded file, or the reason why its bytes are gone.
+pub enum AssistantRecordedFile {
+    File {
+        attachment: AssistantAttachmentInfo,
+        bytes: Vec<u8>,
+    },
+    Missing(AssistantAttachmentMissing),
+}
+
+/// One verified carrier that negotiated only the files of a conversation.
+pub struct AssistantAttachmentConnection {
+    channel: AssistantPresentationConnection,
+    exchange: Mutex<()>,
+}
+
+impl AssistantAttachmentConnection {
+    pub(crate) fn connect_options() -> ConnectOptions {
+        let mut options = read_connect_options(
+            "Harwness Assistant files",
+            ASSISTANT_ATTACHMENT_PUT_FEATURE,
+            MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES,
+        );
+        options.features = FILE_FEATURES.map(str::to_owned).to_vec();
+        options.requested_caps = Some(SUBMIT_CAPS);
+        options
+    }
+
+    pub(crate) fn new(channel: AssistantPresentationConnection) -> Self {
+        Self {
+            channel,
+            exchange: Mutex::new(()),
+        }
+    }
+
+    /// Authority epoch reported by the pinned coordinator during negotiation.
+    #[must_use]
+    pub fn coordinator_epoch(&self) -> u64 {
+        self.channel.coordinator_epoch()
+    }
+
+    /// Whether the authenticated server offers no files to this device. The
+    /// text conversation keeps working then. A revocation, a wrong pin, a
+    /// timeout and a network failure are not covered.
+    #[must_use]
+    pub fn is_unavailable(failure: &ConnectFailure) -> bool {
+        failure.stage() == ConnectStage::SessionHello
+            && matches!(
+                failure.kind(),
+                ConnectFailureKind::AuthorityDenied | ConnectFailureKind::UnsupportedRoute
+            )
+    }
+
+    /// Whether this visit may upload files.
+    #[must_use]
+    pub fn can_send(&self) -> bool {
+        self.channel.granted_caps() == SUBMIT_CAPS
+            && self.offers(ASSISTANT_ATTACHMENT_PUT_FEATURE)
+    }
+
+    /// Whether this visit may read recorded files.
+    #[must_use]
+    pub fn can_read(&self) -> bool {
+        self.offers(ASSISTANT_ATTACHMENT_READ_FEATURE)
+    }
+
+    /// Whether the server can say what the selected model accepts.
+    #[must_use]
+    pub fn can_ask(&self) -> bool {
+        self.offers(ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE)
+    }
+
+    fn offers(&self, feature: &str) -> bool {
+        self.channel.has_feature(feature) && self.channel.require_live().is_ok()
+    }
+
+    /// Announce one file. Nothing of its content is sent yet.
+    ///
+    /// # Errors
+    /// Fails before the send without the send right or for an invalid name or
+    /// size. After any lost answer this visit is retired.
+    pub async fn begin(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        file: AssistantUploadFile<'_>,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let digest = ContentDigest::of(file.bytes);
+        let bytes = file.bytes.len() as u64;
+        let action = AssistantAttachmentPutAction::Begin {
+            name: file.name.to_owned(),
+            media: file.media,
+            bytes,
+            digest,
+        };
+        let state = self
+            .put(expected, config_revision, action, cancellation)
+            .await?;
+        Ok(match state {
+            AssistantAttachmentPutState::Receiving { upload, offset, .. } => {
+                AssistantUploadStep::Receiving(AssistantUpload {
+                    id: upload,
+                    key: expected.key.clone(),
+                    config_revision,
+                    digest,
+                    bytes,
+                    offset,
+                })
+            }
+            other => ended(other)?,
+        })
+    }
+
+    /// Send the next part of `file`, the complete local file, at the confirmed
+    /// offset. An unconfirmed part leaves the offset unchanged: ask for the
+    /// status on a new visit then.
+    ///
+    /// # Errors
+    /// Sends nothing for another file or a complete upload.
+    pub async fn advance(
+        &self,
+        expected: &AssistantInstanceRef,
+        upload: &mut AssistantUpload,
+        file: &[u8],
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let part = usize::try_from(upload.offset)
+            .ok()
+            .filter(|_| file.len() as u64 == upload.bytes)
+            .and_then(|offset| file.get(offset..))
+            .and_then(|rest| rest.chunks(MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES).next())
+            .ok_or_else(|| PortError::Protocol("no further part of this file".into()))?;
+        let action = AssistantAttachmentPutAction::Chunk {
+            upload: upload.id,
+            offset: upload.offset,
+            data_b64: encode_base64(part),
+        };
+        self.step(expected, upload, action, cancellation).await
+    }
+
+    /// Learn what the host has accepted, for example after a reconnect.
+    ///
+    /// # Errors
+    /// Fails like [`Self::begin`].
+    pub async fn status(
+        &self,
+        expected: &AssistantInstanceRef,
+        upload: &mut AssistantUpload,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let action = AssistantAttachmentPutAction::Status { upload: upload.id };
+        self.step(expected, upload, action, cancellation).await
+    }
+
+    /// Let the host check the complete file. Repeating this is harmless.
+    ///
+    /// # Errors
+    /// Fails like [`Self::begin`].
+    pub async fn finish(
+        &self,
+        expected: &AssistantInstanceRef,
+        upload: &mut AssistantUpload,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let action = AssistantAttachmentPutAction::Finish { upload: upload.id };
+        self.step(expected, upload, action, cancellation).await
+    }
+
+    /// Cancel an upload, or remove a finished file no message used.
+    ///
+    /// # Errors
+    /// Fails like [`Self::begin`].
+    pub async fn discard(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        upload: AssistantAttachmentId,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let action = AssistantAttachmentPutAction::Discard { upload };
+        ended(
+            self.put(expected, config_revision, action, cancellation)
+                .await?,
+        )
+    }
+
+    /// Upload one whole file. `held` keeps the begun upload across an error:
+    /// pass it again on a new visit, and the upload continues at the offset
+    /// that the host reports. `progress` receives the confirmed bytes.
+    ///
+    /// # Errors
+    /// After an error the host decides what it accepted, see `held`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        file: AssistantUploadFile<'_>,
+        held: &mut Option<AssistantUpload>,
+        progress: &mut (dyn FnMut(u64) + Send),
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        let known = held.take().filter(|upload| {
+            upload.key == expected.key
+                && upload.config_revision == config_revision
+                && upload.holds(&file)
+        });
+        let mut step = None;
+        if let Some(upload) = known {
+            let upload = held.insert(upload);
+            step = match self.status(expected, upload, cancellation).await? {
+                // The host restarted or let it expire. No message used it.
+                AssistantUploadStep::Refused(
+                    AssistantAttachmentRefusal::Unavailable | AssistantAttachmentRefusal::Expired,
+                ) => None,
+                known => Some(known),
+            };
+        }
+        let mut step = match step {
+            Some(step) => step,
+            None => {
+                *held = None;
+                self.begin(expected, config_revision, file, cancellation)
+                    .await?
+            }
+        };
+        // Every confirmed part moves the offset, so this ends.
+        while let AssistantUploadStep::Receiving(upload) = step {
+            progress(upload.offset);
+            let complete = upload.offset == upload.bytes;
+            let upload = held.insert(upload);
+            step = if complete {
+                self.finish(expected, upload, cancellation).await?
+            } else {
+                self.advance(expected, upload, file.bytes, cancellation)
+                    .await?
+            };
+        }
+        *held = None;
+        Ok(step)
+    }
+
+    /// Read one recorded file completely and check it against its digest.
+    ///
+    /// # Errors
+    /// Fails for an unknown message or index and for a file that changes while
+    /// it is read. A removed file is no error.
+    pub async fn read(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        thread: Option<&ThreadId>,
+        item_id: &ItemId,
+        index: u16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantRecordedFile, PortError> {
+        if !self.can_read() {
+            return Err(files_not_offered());
+        }
+        let mut bytes = Vec::new();
+        let mut known: Option<AssistantAttachmentInfo> = None;
+        loop {
+            let request = AssistantAttachmentReadRequest {
+                instance_id: expected.key.instance_id.clone(),
+                config_revision,
+                thread_id: thread.cloned(),
+                item_id: item_id.clone(),
+                index,
+                offset: bytes.len() as u64,
+                expected: known.as_ref().map(|file| file.digest),
+            };
+            request.validate().map_err(|_| invalid_file_request())?;
+            let reply: AssistantAttachmentReadReply = self
+                .call(
+                    expected,
+                    METHOD_ASSISTANT_ATTACHMENT_READ,
+                    &request,
+                    FILE_TIMEOUT,
+                    cancellation,
+                    |reply: &AssistantAttachmentReadReply| reply.validate_for(&request).is_ok(),
+                )
+                .await?;
+            let (attachment, part) = match reply.content {
+                AssistantAttachmentContent::Chunk {
+                    attachment,
+                    data_b64,
+                    ..
+                } => (
+                    attachment,
+                    decode_base64(&data_b64).ok_or_else(invalid_file_reply)?,
+                ),
+                AssistantAttachmentContent::Unavailable { reason } => {
+                    return Ok(AssistantRecordedFile::Missing(reason));
+                }
+            };
+            if part.is_empty() || known.as_ref().is_some_and(|file| *file != attachment) {
+                return Err(invalid_file_reply());
+            }
+            // The validated reply never exceeds the size of the file.
+            bytes.extend_from_slice(&part);
+            if bytes.len() as u64 >= attachment.bytes {
+                if bytes.len() as u64 != attachment.bytes
+                    || ContentDigest::of(&bytes) != attachment.digest
+                {
+                    return Err(invalid_file_reply());
+                }
+                return Ok(AssistantRecordedFile::File { attachment, bytes });
+            }
+            known = Some(attachment);
+        }
+    }
+
+    /// Ask what the currently selected model accepts. Unknown is no refusal.
+    ///
+    /// # Errors
+    /// Fails if the server does not answer this question.
+    pub async fn capability(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantAttachmentCapabilityReply, PortError> {
+        if !self.can_ask() {
+            return Err(files_not_offered());
+        }
+        let request = AssistantAttachmentCapabilityRequest {
+            instance_id: expected.key.instance_id.clone(),
+            config_revision,
+        };
+        self.call(
+            expected,
+            METHOD_ASSISTANT_ATTACHMENT_CAPABILITY,
+            &request,
+            FILE_TIMEOUT,
+            cancellation,
+            |reply: &AssistantAttachmentCapabilityReply| {
+                reply.validate_for(&request).is_ok() && &reply.instance == expected
+            },
+        )
+        .await
+    }
+
+    /// Run one step of a begun upload and adopt the offset of the host.
+    async fn step(
+        &self,
+        expected: &AssistantInstanceRef,
+        upload: &mut AssistantUpload,
+        action: AssistantAttachmentPutAction,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantUploadStep, PortError> {
+        if upload.key != expected.key {
+            return Err(PortError::Denied(
+                "Assistant upload belongs to another conversation".into(),
+            ));
+        }
+        let state = self
+            .put(expected, upload.config_revision, action, cancellation)
+            .await?;
+        match state {
+            AssistantAttachmentPutState::Receiving { offset, .. } => {
+                if offset > upload.bytes {
+                    return Err(invalid_file_reply());
+                }
+                upload.offset = offset;
+                Ok(AssistantUploadStep::Receiving(upload.clone()))
+            }
+            other => ended(other),
+        }
+    }
+
+    async fn put(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        action: AssistantAttachmentPutAction,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantAttachmentPutState, PortError> {
+        if !self.can_send() {
+            return Err(files_not_offered());
+        }
+        let timeout = match action {
+            AssistantAttachmentPutAction::Finish { .. } => FILE_FINISH_TIMEOUT,
+            _ => FILE_TIMEOUT,
+        };
+        let request = AssistantAttachmentPutRequest {
+            instance_id: expected.key.instance_id.clone(),
+            config_revision,
+            action,
+        };
+        request.validate().map_err(|_| invalid_file_request())?;
+        let reply: AssistantAttachmentPutReply = self
+            .call(
+                expected,
+                METHOD_ASSISTANT_ATTACHMENT_PUT,
+                &request,
+                timeout,
+                cancellation,
+                |reply: &AssistantAttachmentPutReply| reply.validate_for(&request).is_ok(),
+            )
+            .await?;
+        Ok(reply.state)
+    }
+
+    /// Send a checked request once, one at a time.
+    async fn call<R: DeserializeOwned>(
+        &self,
+        expected: &AssistantInstanceRef,
+        method: &'static str,
+        request: &impl Serialize,
+        timeout: Duration,
+        cancellation: &ConnectCancellation,
+        valid: impl FnOnce(&R) -> bool,
+    ) -> Result<R, PortError> {
+        let _exchange = self.exchange.lock().await;
+        // Checked after the wait, because the visit can end meanwhile.
+        if cancellation.is_cancelled() {
+            return Err(PortError::Transport("Assistant request cancelled".into()));
+        }
+        self.channel.require_target(expected)?;
+        let mut exchange = FileExchange {
+            channel: &self.channel,
+            answered: false,
+        };
+        let reply: Result<R, PortError> = self
+            .channel
+            .call_assistant_with_timeout(expected, method, request, timeout, cancellation)
+            .await;
+        let result = reply.and_then(|reply| {
+            if valid(&reply) {
+                Ok(reply)
+            } else {
+                Err(invalid_file_reply())
+            }
+        });
+        exchange.answered = matches!(
+            &result,
+            Ok(_) | Err(PortError::Denied(_) | PortError::NotFound | PortError::Busy(_))
+        );
+        result
+    }
+}
+
+/// An unanswered request keeps its slot here. Only a new visit can continue.
+struct FileExchange<'a> {
+    channel: &'a AssistantPresentationConnection,
+    answered: bool,
+}
+
+impl Drop for FileExchange<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.channel.retire();
+        }
+    }
+}
+
+/// Every state in which the host expects no further part.
+fn ended(state: AssistantAttachmentPutState) -> Result<AssistantUploadStep, PortError> {
+    match state {
+        AssistantAttachmentPutState::Ready {
+            attachment,
+            expires_at,
+        } => Ok(AssistantUploadStep::Ready {
+            attachment,
+            expires_at,
+        }),
+        AssistantAttachmentPutState::Discarded { .. } => Ok(AssistantUploadStep::Discarded),
+        AssistantAttachmentPutState::Refused { reason } => Ok(AssistantUploadStep::Refused(reason)),
+        AssistantAttachmentPutState::Receiving { .. } => Err(invalid_file_reply()),
+    }
+}
+
+fn files_not_offered() -> PortError {
+    PortError::Denied("Assistant visit does not offer this file access".into())
+}
+
+fn invalid_file_request() -> PortError {
+    PortError::Protocol("invalid Assistant file request".into())
+}
+
+fn invalid_file_reply() -> PortError {
+    PortError::Protocol("invalid Assistant file reply".into())
+}
+
+/// The files alone, in the offered order. The server may offer fewer methods,
+/// and it may grant a device only the reading.
+pub(crate) fn attachments_negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
+    let mut left = FILE_FEATURES.iter();
+    let acknowledged = !ack.features.is_empty()
+        && ack
+            .features
+            .iter()
+            .all(|name| left.any(|feature| *feature == name.as_str()));
+    ack.host_epoch != 0
+        && offered.features.as_slice() == FILE_FEATURES
+        && offered.requested_caps == Some(SUBMIT_CAPS)
+        && acknowledged
+        && (ack.granted == SUBMIT_CAPS
+            || (ack.granted == ClientCaps::OBSERVE
+                && ack.features.as_slice() == [ASSISTANT_ATTACHMENT_READ_FEATURE]))
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let byte = |at: usize| u32::from(group.get(at).copied().unwrap_or(0));
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for place in 0..4 {
+            text.push(if place <= group.len() {
+                char::from(BASE64[(bits >> (18 - 6 * place)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
+
+/// Accepts only the canonical text of [`encode_base64`].
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let groups = text.len() / 4;
+    let mut bytes = Vec::with_capacity(groups * 3);
+    for (index, group) in text.as_bytes().chunks_exact(4).enumerate() {
+        let padding = if index + 1 == groups {
+            group.iter().rev().take_while(|byte| **byte == b'=').count()
+        } else {
+            0
+        };
+        if padding > 2 {
+            return None;
+        }
+        let mut bits = 0u32;
+        for character in &group[..4 - padding] {
+            let value = match character {
+                b'A'..=b'Z' => character - b'A',
+                b'a'..=b'z' => character - b'a' + 26,
+                b'0'..=b'9' => character - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            bits = bits << 6 | u32::from(value);
+        }
+        let [_, decoded @ ..] = (bits << (6 * padding)).to_be_bytes();
+        let (kept, rest) = decoded.split_at(3 - padding);
+        if rest.iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        bytes.extend_from_slice(kept);
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -1271,6 +1901,397 @@ mod tests {
         }
         assert!(!stop.outcome().await);
         assert!(!conversation.can_stop_submit());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::methods::METHOD_SESSION_HELLO;
+    use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};
+    use harw_protocol::uia::{
+        AssistantAttachmentSupport, AssistantInstanceId, AssistantScope, CoordinatorRef,
+    };
+    use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
+    use harw_session_ws::{Role, WebSocketStream, WsLimits};
+    use harw_types::{NodeId, TenantId};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    type Peer = WebSocketStream<tokio::io::DuplexStream>;
+
+    const REVISION: NonZeroU64 = NonZeroU64::MIN;
+
+    fn selection() -> TestResult<AssistantInstanceRef> {
+        Ok(AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                instance_id: AssistantInstanceId::parse("assistant-1")?,
+                scope: AssistantScope {
+                    issuer: NodeId::try_from_str("issuer")?,
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("tenant")?,
+                    user_id: "owner".into(),
+                },
+            },
+            coordinator: CoordinatorRef {
+                node: NodeId::try_from_str("coordinator")?,
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        })
+    }
+
+    async fn receive<T: DeserializeOwned>(
+        server: &mut Peer,
+        method: &str,
+    ) -> TestResult<(String, T)> {
+        let raw = server.next().await.ok_or("missing request")??;
+        let Inbound::Request(request) = decode(raw, &WsLimits::default())? else {
+            return Err("expected request".into());
+        };
+        assert_eq!(request.method, method);
+        Ok((request.id, serde_json::from_value(request.params)?))
+    }
+
+    async fn answer(server: &mut Peer, id: String, value: impl Serialize) -> TestResult {
+        let reply = ok_response(id, serde_json::to_value(value)?);
+        server.send(encode_response(&reply)?).await?;
+        Ok(())
+    }
+
+    /// A negotiated visit with these methods, and its peer.
+    async fn connect(
+        features: &[&str],
+        granted: ClientCaps,
+    ) -> TestResult<(AssistantAttachmentConnection, Peer)> {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let node = selection()?.coordinator.node;
+        let options = AssistantAttachmentConnection::connect_options();
+        let greet = async {
+            let (id, params) = receive::<HelloParams>(&mut server, METHOD_SESSION_HELLO).await?;
+            assert_eq!(params.features, FILE_FEATURES);
+            assert_eq!(params.requested_caps, Some(SUBMIT_CAPS));
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: features.iter().map(|name| (*name).to_owned()).collect(),
+                host_epoch: 1,
+                granted,
+            };
+            answer(&mut server, id, ack).await
+        };
+        let (remote, greeted) = tokio::join!(
+            crate::conn::start(ws, &options, Some(node.clone()), false),
+            greet
+        );
+        greeted?;
+        let remote = remote?;
+        assert!(
+            remote
+                .exact_hello_ack()
+                .is_some_and(|ack| attachments_negotiated(ack, &options))
+        );
+        let channel = AssistantPresentationConnection::new(
+            remote,
+            node,
+            [2; 32],
+            crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        );
+        Ok((AssistantAttachmentConnection::new(channel), server))
+    }
+
+    async fn put(server: &mut Peer) -> TestResult<(String, AssistantAttachmentPutAction)> {
+        let (id, request) = receive::<AssistantAttachmentPutRequest>(
+            server,
+            METHOD_ASSISTANT_ATTACHMENT_PUT,
+        )
+        .await?;
+        Ok((id, request.action))
+    }
+
+    async fn state(
+        server: &mut Peer,
+        id: String,
+        state: AssistantAttachmentPutState,
+    ) -> TestResult {
+        let reply = AssistantAttachmentPutReply {
+            instance_id: selection()?.key.instance_id,
+            config_revision: REVISION,
+            state,
+        };
+        answer(server, id, reply).await
+    }
+
+    fn handle() -> AssistantAttachmentId {
+        AssistantAttachmentId::from_opaque_digest(ContentDigest::of(b"upload"))
+    }
+
+    fn receiving(offset: u64) -> AssistantAttachmentPutState {
+        AssistantAttachmentPutState::Receiving {
+            upload: handle(),
+            offset,
+            expires_at: jiff::Timestamp::MAX,
+        }
+    }
+
+    fn info(bytes: &[u8]) -> AssistantAttachmentInfo {
+        AssistantAttachmentInfo {
+            id: handle(),
+            name: "notes.txt".into(),
+            media: AssistantAttachmentMedia::Text,
+            bytes: bytes.len() as u64,
+            digest: ContentDigest::of(bytes),
+        }
+    }
+
+    #[test]
+    fn base64_is_strict_and_round_trips() {
+        for (bytes, text) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (&[0xFB, 0xFF, 0xFE], "+//+"),
+        ] {
+            assert_eq!(encode_base64(bytes), text);
+            assert_eq!(decode_base64(text).as_deref(), Some(bytes));
+        }
+        let full: Vec<u8> = (0..MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        assert_eq!(decode_base64(&encode_base64(&full)), Some(full));
+        for text in ["Zg", "Zg=", "Z===", "====", "Zh==", "Zm9=", "Zg==Zg==", "Zm9_", "Zm\n9"] {
+            assert_eq!(decode_base64(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_visit_has_an_ordered_part_of_the_file_methods() {
+        let options = AssistantAttachmentConnection::connect_options();
+        let accepted = |features: &[&str], host_epoch, granted| {
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: features.iter().map(|name| (*name).to_owned()).collect(),
+                host_epoch,
+                granted,
+            };
+            attachments_negotiated(&ack, &options)
+        };
+        let [put, read, ask] = FILE_FEATURES;
+        for features in [&[put, read, ask][..], &[put, read], &[read, ask], &[put]] {
+            assert!(accepted(features, 1, SUBMIT_CAPS));
+            assert!(!accepted(features, 0, SUBMIT_CAPS));
+            assert!(!accepted(features, 1, ClientCaps::OBSERVE));
+            assert!(!accepted(features, 1, ClientCaps::ALL));
+        }
+        assert!(accepted(&[read], 1, ClientCaps::OBSERVE));
+        for features in [
+            &[][..],
+            &[read, put],
+            &[put, put],
+            &[put, ASSISTANT_HISTORY_FEATURE],
+        ] {
+            assert!(!accepted(features, 1, SUBMIT_CAPS));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_continues_at_the_offset_of_the_host() -> TestResult {
+        let expected = selection()?;
+        let cancellation = ConnectCancellation::new();
+        let bytes = vec![b'x'; MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES + 10];
+        let file = AssistantUploadFile {
+            name: "notes.txt",
+            media: AssistantAttachmentMedia::Text,
+            bytes: &bytes,
+        };
+        let mut held = None;
+        let mut seen = Vec::new();
+
+        let (first, mut server) = connect(&FILE_FEATURES, SUBMIT_CAPS).await?;
+        let (result, served) = tokio::join!(
+            first.upload(
+                &expected,
+                REVISION,
+                file,
+                &mut held,
+                &mut |offset| seen.push(offset),
+                &cancellation,
+            ),
+            async {
+                let (id, action) = put(&mut server).await?;
+                assert!(matches!(action, AssistantAttachmentPutAction::Begin { .. }));
+                state(&mut server, id, receiving(0)).await?;
+                let (_, action) = put(&mut server).await?;
+                assert!(matches!(
+                    action,
+                    AssistantAttachmentPutAction::Chunk { offset: 0, .. }
+                ));
+                // The part arrived, but its answer is lost.
+                drop(server);
+                TestResult::Ok(())
+            }
+        );
+        served?;
+        assert!(result.is_err() && !first.can_send());
+        assert!(held.is_some());
+
+        let whole = MAX_ASSISTANT_ATTACHMENT_CHUNK_BYTES as u64;
+        let (second, mut server) = connect(&FILE_FEATURES, SUBMIT_CAPS).await?;
+        let (result, served) = tokio::join!(
+            second.upload(
+                &expected,
+                REVISION,
+                file,
+                &mut held,
+                &mut |offset| seen.push(offset),
+                &cancellation,
+            ),
+            async {
+                let (id, action) = put(&mut server).await?;
+                assert!(matches!(
+                    action,
+                    AssistantAttachmentPutAction::Status { .. }
+                ));
+                state(&mut server, id, receiving(whole)).await?;
+                let (id, action) = put(&mut server).await?;
+                assert!(matches!(
+                    action,
+                    AssistantAttachmentPutAction::Chunk { offset, data_b64, .. }
+                        if offset == whole && data_b64 == encode_base64(&[b'x'; 10])
+                ));
+                state(&mut server, id, receiving(whole + 10)).await?;
+                let (id, action) = put(&mut server).await?;
+                assert!(matches!(
+                    action,
+                    AssistantAttachmentPutAction::Finish { .. }
+                ));
+                let ready = AssistantAttachmentPutState::Ready {
+                    attachment: info(&bytes),
+                    expires_at: jiff::Timestamp::MAX,
+                };
+                state(&mut server, id, ready).await
+            }
+        );
+        served?;
+        assert!(matches!(
+            result?,
+            AssistantUploadStep::Ready { attachment, .. } if attachment == info(&bytes)
+        ));
+        assert!(held.is_none());
+        assert_eq!(seen, [0, whole, whole + 10]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_a_value_and_keeps_the_visit() -> TestResult {
+        let expected = selection()?;
+        let cancellation = ConnectCancellation::new();
+        let file = AssistantUploadFile {
+            name: "notes.txt",
+            media: AssistantAttachmentMedia::Text,
+            bytes: b"text",
+        };
+        let (files, mut server) = connect(&FILE_FEATURES, SUBMIT_CAPS).await?;
+        let (step, served) = tokio::join!(
+            files.begin(&expected, REVISION, file, &cancellation),
+            async {
+                let (id, _) = put(&mut server).await?;
+                let refused = AssistantAttachmentPutState::Refused {
+                    reason: AssistantAttachmentRefusal::StorageFull,
+                };
+                state(&mut server, id, refused).await
+            }
+        );
+        served?;
+        assert!(matches!(
+            step?,
+            AssistantUploadStep::Refused(AssistantAttachmentRefusal::StorageFull)
+        ));
+        let (reply, served) = tokio::join!(
+            files.capability(&expected, REVISION, &cancellation),
+            async {
+                let (id, _) = receive::<AssistantAttachmentCapabilityRequest>(
+                    &mut server,
+                    METHOD_ASSISTANT_ATTACHMENT_CAPABILITY,
+                )
+                .await?;
+                let reply = AssistantAttachmentCapabilityReply {
+                    instance: selection()?,
+                    config_revision: REVISION,
+                    route: None,
+                    images: AssistantAttachmentSupport::Unknown,
+                    documents: AssistantAttachmentSupport::Unknown,
+                };
+                answer(&mut server, id, reply).await
+            }
+        );
+        served?;
+        assert_eq!(reply?.images, AssistantAttachmentSupport::Unknown);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reading_visit_checks_the_whole_file_and_sends_no_upload() -> TestResult {
+        let expected = selection()?;
+        let cancellation = ConnectCancellation::new();
+        let item = ItemId::try_from_str("message")?;
+        let file = AssistantUploadFile {
+            name: "notes.txt",
+            media: AssistantAttachmentMedia::Text,
+            bytes: b"text",
+        };
+        for last in ["part", "PART"] {
+            let read_only = [ASSISTANT_ATTACHMENT_READ_FEATURE];
+            let (files, mut server) = connect(&read_only, ClientCaps::OBSERVE).await?;
+            assert!(files.can_read() && !files.can_send() && !files.can_ask());
+            assert!(matches!(
+                files.begin(&expected, REVISION, file, &cancellation).await,
+                Err(PortError::Denied(_))
+            ));
+            let (result, served) = tokio::join!(
+                files.read(&expected, REVISION, None, &item, 0, &cancellation),
+                async {
+                    for (offset, part) in [(0, "first "), (6, last)] {
+                        let (id, request) = receive::<AssistantAttachmentReadRequest>(
+                            &mut server,
+                            METHOD_ASSISTANT_ATTACHMENT_READ,
+                        )
+                        .await?;
+                        let attachment = info(b"first part");
+                        assert_eq!(request.offset, offset);
+                        assert_eq!(request.expected, (offset > 0).then_some(attachment.digest));
+                        let reply = AssistantAttachmentReadReply {
+                            instance_id: request.instance_id,
+                            config_revision: request.config_revision,
+                            thread_id: None,
+                            item_id: request.item_id,
+                            index: request.index,
+                            content: AssistantAttachmentContent::Chunk {
+                                attachment,
+                                offset,
+                                data_b64: encode_base64(part.as_bytes()),
+                            },
+                        };
+                        answer(&mut server, id, reply).await?;
+                    }
+                    TestResult::Ok(())
+                }
+            );
+            served?;
+            if last == "part" {
+                assert!(matches!(
+                    result?,
+                    AssistantRecordedFile::File { bytes, .. } if bytes == b"first part"
+                ));
+            } else {
+                assert!(matches!(result, Err(PortError::Protocol(_))));
+            }
+        }
         Ok(())
     }
 }

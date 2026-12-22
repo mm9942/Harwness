@@ -11,7 +11,9 @@ use crate::{
     boundary::{denied, raw_directory},
     browse::Publisher,
     change::{Incoming, settle_upload, store_upload, upload_folder, write_error},
-    host_session::{HostSession, PLACE_WAIT, Result, Workers, lock, unavailable},
+    host_session::{
+        HostSession, OwnerCheck, PLACE_WAIT, Result, Workers, is_enrolled, lock, unavailable,
+    },
     policy::{ChangeState, Recipient, UploadEnd, UploadState},
 };
 use harw_fsutil::{ensure_private_regular, mkdir_at, read_dir_names, unlink_at};
@@ -775,8 +777,17 @@ impl Publisher {
     }
 }
 
-/// The right to go on with an open transfer, as it is at this moment.
-fn still_allowed(publisher: &Publisher, upload: &Upload, owner: &dyn Fn() -> bool) -> Result<()> {
+/// The right to go on with an open transfer, as it is at this moment. A device
+/// that is not enrolled any more has none, whatever the policy still says.
+fn still_allowed(
+    publisher: &Publisher,
+    upload: &Upload,
+    owner: &dyn Fn() -> bool,
+    enrolled: Option<&OwnerCheck>,
+) -> Result<()> {
+    if !is_enrolled(enrolled) {
+        return Err(HostRefusal::Revoked);
+    }
     if !publisher.allows_role(false) && !publisher.allows_role(owner()) {
         return Err(HostRefusal::Revoked);
     }
@@ -795,6 +806,7 @@ fn store(
     publisher: &Publisher,
     upload: &Upload,
     owner: &dyn Fn() -> bool,
+    enrolled: Option<&OwnerCheck>,
     digest: [u8; 32],
     abandoned: impl Fn() -> bool,
 ) -> Result<ChangeResult> {
@@ -802,7 +814,7 @@ fn store(
     let write = |file: &mut File| -> Result<()> {
         // This runs in the turn of the change ID, and a cancel removes the row
         // in the same turn. So nothing is published after it was cancelled.
-        still_allowed(publisher, upload, owner)?;
+        still_allowed(publisher, upload, owner, enrolled)?;
         let mut hasher = blake3::Hasher::new();
         let mut unasked = 0;
         for index in 0..plan.parts {
@@ -810,7 +822,7 @@ fn store(
                 return Err(HostRefusal::Busy);
             }
             if unasked >= CHECK_STEP {
-                still_allowed(publisher, upload, owner)?;
+                still_allowed(publisher, upload, owner, enrolled)?;
                 unasked = 0;
             }
             let Some(clear) = upload.stored_part(index) else {
@@ -827,7 +839,12 @@ fn store(
         if hasher.finalize() != digest {
             return Err(HostRefusal::Unsupported);
         }
-        still_allowed(publisher, upload, owner)
+        // Before the last question: writing a large file to the disk takes
+        // long, and the device can be removed in that time.
+        if plan.size > DIRECT {
+            file.sync_all().map_err(|error| write_error(&error))?;
+        }
+        still_allowed(publisher, upload, owner, enrolled)
     };
     upload.done.store(0, Ordering::Relaxed);
     let stored = store_upload(
@@ -953,12 +970,12 @@ impl HostSession {
     }
 
     /// Whether the device may go on with this transfer. Its parts are deleted
-    /// only if the right itself is gone, not if the Owner role is missing at one
-    /// moment.
+    /// only if the right itself is gone, not if the Owner role or the enrolment
+    /// is missing at one moment.
     fn may_continue(&self, upload: &Arc<Upload>) -> Result<()> {
         let publisher = &self.publisher;
         let uploads = &publisher.host.uploads;
-        match still_allowed(publisher, upload, &*self.owner) {
+        match still_allowed(publisher, upload, &*self.owner, self.enrolled.get()) {
             Err(HostRefusal::NotWritable) => {}
             Err(HostRefusal::Reload) => {
                 uploads.end(upload);
@@ -1131,22 +1148,30 @@ impl HostSession {
                 .parts
                 .take(&self.peer, PLACE_WAIT)
                 .ok_or(HostRefusal::Busy)?;
-            return store(&self.publisher, upload, &*self.owner, digest, || false).map(Some);
+            let enrolled = self.enrolled.get();
+            let owner = &*self.owner;
+            return store(&self.publisher, upload, owner, enrolled, digest, || false).map(Some);
         }
         let Some(place) = uploads.finishes.take(&self.peer, Duration::ZERO) else {
             return Ok(None);
         };
         let publisher = Arc::clone(&self.publisher);
         let owner = Arc::clone(&self.owner);
+        let enrolled = self.enrolled.get().cloned();
         let upload = Arc::clone(upload);
         let thread = std::thread::Builder::new()
             .name("files-upload".into())
             .spawn(move || {
                 let _place = place;
                 let _running = Running::new(&publisher);
-                store(&publisher, &upload, &*owner, digest, || {
-                    is_abandoned(&publisher)
-                })
+                store(
+                    &publisher,
+                    &upload,
+                    &*owner,
+                    enrolled.as_ref(),
+                    digest,
+                    || is_abandoned(&publisher),
+                )
             })
             .map_err(unavailable)?;
         *finish = Finish::Running { digest, thread };
@@ -1571,6 +1596,66 @@ mod tests {
         changed(finished(&sent, &session)?)?;
         assert_eq!(fs::read(f.path("large.bin"))?, sent.data);
         assert_eq!(f.audits("upload", "allow")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_removed_during_the_finish_publishes_nothing() -> TestResult {
+        let (f, session) = writable()?;
+        // How many questions of the finishing thread still find the device.
+        let left = Arc::new(AtomicU64::new(0));
+        let budget = Arc::clone(&left);
+        assert!(session.bind_enrolment(Arc::new(move || {
+            std::thread::current().name() != Some("files-upload")
+                || budget
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+        })));
+        let sent = Sent::new("u-1", "large.bin", content(DIRECT as usize + 5));
+        sent.send(&f, &session)?;
+        // It asks at the start, after `CHECK_STEP` and before it publishes.
+        for allowed in 0..3 {
+            left.store(allowed, Ordering::SeqCst);
+            assert_eq!(finished(&sent, &session)?, refused(HostRefusal::Revoked));
+            assert_eq!(left.load(Ordering::SeqCst), 0);
+            assert!(!f.path("large.bin").exists());
+            assert_tidy(&f)?;
+            assert!(sent.has_files(&f) && sent.has_row(&f)?);
+            assert_eq!(f.audits("upload", "deny")? as u64, allowed + 1);
+        }
+        left.store(u64::MAX, Ordering::SeqCst);
+        changed(finished(&sent, &session)?)?;
+        assert_eq!(fs::read(f.path("large.bin"))?, sent.data);
+        assert_eq!(f.audits("upload", "allow")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_keeps_its_parts_but_sends_no_more() -> TestResult {
+        let (f, session) = writable()?;
+        let enrolled = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&enrolled);
+        assert!(session.bind_enrolment(Arc::new(move || check.load(Ordering::SeqCst))));
+        let sent = Sent::new("u-1", "new.bin", content(2 * PART as usize));
+        sent.begin(&f, &session);
+        sent.put(&session, 0)?;
+        enrolled.store(false, Ordering::SeqCst);
+        for reply in [
+            sent.put(&session, 1)?,
+            sent.finish(&session),
+            sent.begin(&f, &session),
+        ] {
+            assert_eq!(reply, refused(HostRefusal::Revoked));
+        }
+        assert!(sent.has_files(&f) && sent.has_row(&f)?);
+        assert!(!f.path("new.bin").exists());
+        enrolled.store(true, Ordering::SeqCst);
+        assert_eq!(missing(sent.begin(&f, &session))?, [(1, 1)]);
+        assert_eq!(sent.put(&session, 1)?, HostReply::PartStored { index: 1 });
+        changed(sent.finish(&session))?;
+        assert_eq!(fs::read(f.path("new.bin"))?, sent.data);
         Ok(())
     }
 

@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use super::{PinnedSource, discovery};
-use crate::{cli::GlobalArgs, output::Printer};
+use super::{PinnedSource, discovery, in_process::personal as local};
+use crate::{cli::GlobalArgs, output::Printer, personal_uia_local_access as local_access};
 use info::LifecycleScope;
 use store::Store;
 
@@ -53,7 +53,11 @@ const UNCERTAIN: &str =
 pub struct ChatArgs {
     /// Eingerichteter Onion-Alias des freigegebenen Koordinators.
     #[arg(long, value_name = "ALIAS")]
-    host: String,
+    host: Option<String>,
+    /// Öffnet das eigene Gespräch direkt auf diesem Server. Vorher einmalig mit
+    /// „uia local-access enable“ erlauben. Ist es erlaubt, geht es auch ohne diese Angabe.
+    #[arg(long, conflicts_with = "host")]
+    local: bool,
     /// Exakte ID aus „uia discover“. Ohne ID gilt die geschützte Auswahl.
     #[arg(long, value_name = "ID")]
     instance: Option<String>,
@@ -254,13 +258,17 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
     {
         return Err(CHANGED.into());
     }
+    let Some(host) = args.host else {
+        let instance = args.instance.as_deref();
+        return run_local(&printer, &home, &profile, args.local, instance, operation);
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|_| UNAVAILABLE)?;
     runtime.block_on(async {
-        let mut chat = Chat::connect(&home, &profile, &args.host, args.instance).await?;
+        let mut chat = Chat::connect(&home, &profile, &host, args.instance).await?;
         let Some(operation) = operation else {
             return chat.interactive().await;
         };
@@ -278,6 +286,52 @@ pub(crate) fn run(global: &GlobalArgs, args: ChatArgs) -> Result<(), String> {
         }
         printer.value(&report.view.text(), report.json)
     })
+}
+
+/// Opens the conversation on this server itself. Without `--local` this is
+/// the default only while the owner allows it. A permission which cannot be
+/// read or does not hold is reported and never replaced by another way.
+fn run_local(
+    printer: &Printer,
+    home: &Path,
+    profile: &str,
+    asked: bool,
+    instance: Option<&str>,
+    operation: Option<Operation>,
+) -> Result<(), String> {
+    let language = crate::onboarding::setup_language(home)?;
+    let say = |text: local_access::Text| text.show(language).to_owned();
+    let permit = local::Permit::read(home, profile, language)?.ok_or_else(|| {
+        say(if asked {
+            local_access::text::OFF
+        } else {
+            local_access::text::NONE
+        })
+    })?;
+    if instance.is_some_and(|instance| !permit.admits(instance)) {
+        return Err(say(local_access::text::INSTANCE));
+    }
+    let operation = match operation {
+        None => local::Operation::Interactive(artifact::selected),
+        Some(Operation::Status) => local::Operation::Status,
+        Some(Operation::History {
+            before,
+            item: None,
+            part: None,
+            follow,
+        }) => local::Operation::History { before, follow },
+        Some(Operation::Send {
+            review,
+            export: None,
+        }) => local::Operation::Send {
+            review,
+            text: read_message()?,
+        },
+        Some(Operation::Receipt) => local::Operation::Receipt,
+        Some(Operation::Acknowledge { review }) => local::Operation::Acknowledge { review },
+        Some(_) => return Err(say(local_access::text::ONLY)),
+    };
+    local::run(printer, permit, operation)
 }
 
 /// Reply of the driver to exactly one [`Command`].
@@ -531,6 +585,7 @@ struct Chat {
     watches: slots::WatchesState,
     policy: slots::PolicyState,
     work_control: slots::WorkControlState,
+    memory_profile: slots::MemoryProfileState,
     /// Live view of the selected conversation.
     live: submit::Live,
     /// The caller manages several servers and takes over a server change.
@@ -611,6 +666,7 @@ impl Chat {
             watches: slots::WatchesState::default(),
             policy: slots::PolicyState::default(),
             work_control: slots::WorkControlState::default(),
+            memory_profile: slots::MemoryProfileState::default(),
             live: submit::Live::default(),
             servers: false,
         })
@@ -684,6 +740,7 @@ impl Chat {
         self.watches = slots::WatchesState::default();
         self.policy = slots::PolicyState::default();
         self.work_control.retire();
+        self.memory_profile = slots::MemoryProfileState::default();
         self.live = submit::Live::default();
     }
 
@@ -1166,6 +1223,10 @@ impl Chat {
             Command::Domain(Domain::WorkList(_) | Domain::WorkControl(_))
         ) {
             self.probe_work_control().await?;
+        }
+        // Best effort, once for each selection. The profile itself is read below.
+        if !matches!(command, Command::Domain(_) | Command::Memory { .. }) {
+            self.probe_memory_profile().await;
         }
         let mut result = match command {
             Command::Open | Command::Directory | Command::Select { .. } | Command::Latest => {

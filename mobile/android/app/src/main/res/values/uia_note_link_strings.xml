@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_note_link_title">Links</string>
+    <string name="uia_note_link_memory">Memory fact</string>
+    <string name="uia_note_link_job">Job</string>
+    <string name="uia_note_link_goal">Goal</string>
+    <string name="uia_note_link_task">Task</string>
+    <string name="uia_note_link_evidence">Research evidence</string>
+    <string name="uia_note_link_current">Current</string>
+    <string name="uia_note_link_changed">Source changed, linked version %1$s, now %2$s</string>
+    <string name="uia_note_link_withdrawn">Source removed</string>
+    <string name="uia_note_link_hidden">Not visible or not checked at the moment</string>
+    <string name="uia_note_link_mark_changed">Linked source changed</string>
+    <string name="uia_note_link_mark_withdrawn">Linked source removed</string>
+    <string name="uia_note_link_hint">Links are made on the owner device. There a note can also become a memory fact or a plan task.</string>
+    <string name="uia_note_link_related">Show references</string>
+    <string name="uia_note_link_incoming">Points here</string>
+    <string name="uia_note_link_outgoing">Points to</string>
+    <string name="uia_note_link_note">Note %1$s</string>
+    <string name="uia_note_link_topic">Research topic %1$s</string>
+    <string name="uia_note_link_removed">Links to deleted notes: %1$s</string>
+    <string name="uia_note_link_more">There are more references.</string>
+    <string name="uia_note_link_none">No references</string>
+    <string name="uia_note_link_unsupported">References could not be read. This server may not offer them.</string>
+</resources>

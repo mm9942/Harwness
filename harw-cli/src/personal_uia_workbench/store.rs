@@ -86,6 +86,9 @@ pub(super) struct State {
     pub(super) notes: Notebook,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) setup_proposal: Option<super::setup::Pending>,
+    /// Enrollments that may read the setup plan, until each one is revoked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) setup_steps: Vec<ContentDigest>,
     pub(super) agenda: Agenda,
     pub(super) enrolled: Vec<Binding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -443,6 +446,7 @@ impl<'a> Session<'a> {
                 state: State {
                     notes: Notebook::new(binding),
                     setup_proposal: None,
+                    setup_steps: Vec::new(),
                     agenda: Agenda::default(),
                     enrolled: Vec::new(),
                     sharing: Vec::new(),
@@ -472,6 +476,10 @@ impl<'a> Session<'a> {
             || state.enrolled.len() > MAX_DEVICES
             || !state.valid_sharing(header.revision)
             || !state.diagnosis.valid(&state.enrolled)
+            || state.setup_steps.iter().enumerate().any(|(index, digest)| {
+                state.setup_steps[..index].contains(digest)
+                    || !state.enrolled.iter().any(|row| row.digest == *digest)
+            })
             || state.wake() != header.wake
             || state.watching() != header.watching
         {
@@ -521,6 +529,10 @@ impl<'a> Session<'a> {
         if !self.state.diagnosis.valid(&self.state.enrolled) {
             return Err(unavailable());
         }
+        let enrolled = &self.state.enrolled;
+        self.state
+            .setup_steps
+            .retain(|digest| enrolled.iter().any(|row| row.digest == *digest));
         let revision = self.next_revision()?;
         if !self.state.valid_sharing(revision) {
             return Err(unavailable());

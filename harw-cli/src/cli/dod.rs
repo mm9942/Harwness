@@ -604,7 +604,7 @@ pub enum DodAssistantAction {
         #[command(flatten)]
         review: DodReview,
     },
-    /// Verwaltet lokale Vorlieben je Feld unter einer gesonderten Lernfreigabe.
+    /// Verwaltet lokale Vorlieben und Lernvorschläge je Feld unter einer gesonderten Lernfreigabe.
     Preferences {
         #[command(subcommand)]
         action: DodPreferenceAction,
@@ -979,6 +979,61 @@ mod tests {
         assert!(reviewer(&["revoke", "--incident", "X"]).is_err());
         assert!(reviewer(&["show", "--incident", "X"]).is_ok());
         assert!(reviewer(&["show", "--incident", "X", "--confirm", "T"]).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn preferences(arguments: &[&str]) -> Result<DodPreferenceAction, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            assistant: DodAssistantArgs,
+        }
+        let scope = "assistant --owner-device d --instance a --rule exec preferences";
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            scope.split_whitespace().chain(arguments.iter().copied()),
+        )?;
+        match parsed.assistant.action {
+            DodAssistantAction::Preferences { action } => Ok(action),
+            _ => Err(clap::Error::new(clap::error::ErrorKind::InvalidSubcommand)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_lesson_needs_an_exact_incident_and_candidate() -> Result<(), clap::Error> {
+        let named = ["--incident", "X", "--candidate", "Y"];
+        for command in ["accept", "reject"] {
+            assert!(preferences(&[&[command][..], &named[..]].concat()).is_ok());
+            assert!(preferences(&[&[command][..], &named[..2]].concat()).is_err());
+            assert!(preferences(&[&[command][..], &named[2..]].concat()).is_err());
+        }
+        assert!(preferences(&["reword", "--lesson", "Y"]).is_ok());
+        assert!(preferences(&["remove", "--lesson", "Y"]).is_ok());
+        assert!(preferences(&["remove"]).is_err());
+
+        let note = ["annotate", "--receipt", "R", "--rationale", "X"];
+        assert!(preferences(&note).is_ok());
+        assert!(preferences(&note[..3]).is_ok());
+        assert!(preferences(&["annotate", "--receipt", "R", "--clear-rationale"]).is_ok());
+        assert!(preferences(&[&note[..], &["--clear-rationale"]].concat()).is_err());
+
+        assert_eq!(
+            preferences(&["review"])?,
+            DodPreferenceAction::Review { incident: None }
+        );
+        assert!(preferences(&["review", "--incident", "X"]).is_ok());
+        assert!(preferences(&["review", "--confirm", "T"]).is_err());
+        for (name, field) in [
+            ("limitation", DodPreferenceField::Limitation),
+            ("incident-lesson", DodPreferenceField::IncidentLesson),
+            ("policy-improvement", DodPreferenceField::PolicyImprovement),
+        ] {
+            let action = preferences(&["enable", "--field", name])?;
+            assert!(
+                matches!(action, DodPreferenceAction::Enable { control, .. } if control.field == field)
+            );
+        }
         Ok(())
     }
 

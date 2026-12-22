@@ -61,6 +61,12 @@ mod owner_execution;
 pub mod revoke;
 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
 pub mod rollover;
+#[cfg(all(
+    target_os = "linux",
+    feature = "onion-files",
+    feature = "onion-operator-command"
+))]
+mod sealed_command;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
 
@@ -350,6 +356,13 @@ pub struct UpgradeHandler {
     personal_uia_submit: OnceLock<Arc<dyn PersonalUiaSubmitPort>>,
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     endpoints: Arc<endpoint::Relay>,
+    /// Commands inside the seal of a Files connection.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "onion-files",
+        feature = "onion-operator-command"
+    ))]
+    commands: OnceLock<Arc<harw_terminal::operator_command::OperatorCommandService>>,
 }
 
 /// Removes a connection from the live table when dropped: after the session
@@ -705,6 +718,12 @@ impl UpgradeHandler {
             personal_uia_submit: OnceLock::new(),
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             endpoints: Arc::default(),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "onion-files",
+                feature = "onion-operator-command"
+            ))]
+            commands: OnceLock::new(),
         }
     }
 
@@ -798,6 +817,15 @@ impl UpgradeHandler {
         let owner_pin = direct.and_then(|(pin, witness)| {
             (channel == ClientChannel::Session && same_device(&witness)).then_some(pin)
         });
+        #[cfg(all(
+            target_os = "linux",
+            feature = "onion-files",
+            feature = "onion-operator-command"
+        ))]
+        let command_witness = onion
+            .as_ref()
+            .filter(|_| channel == ClientChannel::Files)
+            .map(|(_, witness)| witness.clone());
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let files_ingress = onion.and_then(|(ingress, witness)| {
             (ingress.is_client() && same_device(&witness)).then_some(ingress)
@@ -1073,6 +1101,36 @@ impl UpgradeHandler {
                 );
             }
         }
+        // The witness ends with the upgrade, so it is asked here. A device that
+        // may not run commands keeps its Files connection without them.
+        #[cfg(all(
+            target_os = "linux",
+            feature = "onion-files",
+            feature = "onion-operator-command"
+        ))]
+        let commands = self
+            .commands
+            .get()
+            .zip(command_witness)
+            .zip(scope.clone())
+            .and_then(|((service, witness), scope)| {
+                let caller = operator_command::command_caller(
+                    service,
+                    &witness,
+                    &peer,
+                    connection,
+                    port.identity(),
+                )?;
+                Some(operator_command::CommandConnection {
+                    service: Arc::clone(service),
+                    caller,
+                    identity: port.identity().clone(),
+                    host: Arc::clone(&self.host),
+                    mapper: Arc::clone(&self.mapper),
+                    scope,
+                    closed: closed.clone(),
+                })
+            });
         if scope.as_ref().is_some_and(|scope| !scope.current()) {
             return status(StatusCode::SERVICE_UNAVAILABLE, "publication draining");
         }
@@ -1189,6 +1247,14 @@ impl UpgradeHandler {
                     sender
                 });
                 let port = Arc::new(port);
+                // No frame is served before this. The guard fences a staged
+                // owner release when this connection ends.
+                #[cfg(all(
+                    target_os = "linux",
+                    feature = "onion-files",
+                    feature = "onion-operator-command"
+                ))]
+                let _commands = commands.and_then(|commands| sealed_command::bind(commands, &port));
                 let ports = if channel == ClientChannel::Session {
                     HostConnection::bind_direct_owner_connection(&port);
                     Ports::all(Arc::clone(&port))
@@ -1782,6 +1848,13 @@ impl NodeListener {
         if service.node() != self.server.node_id() {
             return Err(ListenerError::Host(
                 "operator command config names a different node".into(),
+            ));
+        }
+        // Only a Files connection from the client Onion ingress can use it.
+        #[cfg(feature = "onion-files")]
+        if self.handler.commands.set(Arc::clone(&service)).is_err() {
+            return Err(ListenerError::Host(
+                "operator commands are already mounted".into(),
             ));
         }
         self.operator_command = Some(operator_command::CommandRoute::new(service));

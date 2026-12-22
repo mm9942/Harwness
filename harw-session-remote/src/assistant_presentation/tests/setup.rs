@@ -174,7 +174,10 @@ async fn setup_rejects_projection_substitution_and_denies_another_read() -> Test
             assert_eq!(req.method, METHOD_SESSION_HELLO);
             let hello: HelloParams = serde_json::from_value(req.params)?;
             assert_eq!(hello.features, ack().features);
-            assert_eq!(hello.wire_minor, PROPOSAL_MINOR);
+            assert_eq!(
+                hello.wire_minor,
+                harw_protocol::channel::ASSISTANT_SETUP_STEPS_MINOR
+            );
             assert_eq!(hello.requested_caps, Some(ClientCaps::OBSERVE));
             server
                 .send(encode_response(&ok_response(req.id, json!(granted)))?)

@@ -32,7 +32,7 @@ pub use writer::{
     AssistantInteractionReceipt, AssistantLearningProvider, AssistantMemoryProvider,
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantOutreachProvider,
     AssistantPlanningProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
     AssistantSubmitStatus, AssistantTurnTarget, AssistantTurnWriter, AssistantWorkbenchProjection,
     AssistantWorkbenchProvider, MAX_ASSISTANT_HISTORY_MESSAGES,
     canonical_persistent_uia_user_message_id,

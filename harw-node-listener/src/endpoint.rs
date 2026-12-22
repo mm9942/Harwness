@@ -17,7 +17,8 @@ use harw_protocol::{
         DiagnosticDomain, DiagnosticOperation, DiagnosticRequester, DiagnosticResult,
         DiagnosticRights, DiagnosticViewer, EndpointDelivery, EndpointDescriptor, EndpointDescriptorV2,
         EndpointFeature, EndpointKind, EndpointPresence, EndpointRef, EndpointRequest,
-        EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, StandingEnd, context,
+        EndpointResponse, GrantTerms, INVITATION_SECS, MAX_ENDPOINTS, SessionOwner, StandingEnd,
+        context,
     },
 };
 use harw_session_host::{HostConnection, membership::VerifiedUserMembership as Member};
@@ -25,7 +26,7 @@ use harw_session_ws::{
     dispatch::CarrierDecisionGate,
     response_guard::{PrivateResponse, PrivateResponseGuard},
 };
-use harw_types::NodeId;
+use harw_types::{NodeId, SessionId};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{ClientStreamScope, identity::IdentityMapper};
@@ -394,6 +395,33 @@ fn capabilities(row: EndpointDescriptorV2, terms: GrantTerms) -> Option<Diagnost
         })
 }
 
+/// The terms as a viewer may see them. An older one refuses the session field
+/// and would lose its visit. [`EndpointRequest::SharedSession`] names it.
+fn shown_terms(terms: &GrantTerms) -> GrantTerms {
+    GrantTerms {
+        session: None,
+        ..terms.clone()
+    }
+}
+
+/// The same for the standing grants which a viewer holds.
+fn shown_grants(mut response: EndpointResponse) -> EndpointResponse {
+    if let EndpointResponse::StandingGrants { grants, .. } = &mut response {
+        for row in grants {
+            row.terms.session = None;
+        }
+    }
+    response
+}
+
+/// A phone describes only a session which runs on it, never one of a server.
+fn own_session(result: &DiagnosticResult) -> bool {
+    match result {
+        DiagnosticResult::InspectionV2 { inspect, .. } => inspect.owner == SessionOwner::Device,
+        _ => true,
+    }
+}
+
 fn same_owner(first: &Member, second: &Member) -> bool {
     first.tenant == second.tenant
         && first.user_id == second.user_id
@@ -656,7 +684,7 @@ impl Grant {
             let meter = self.meter.lock().ok()?;
             (meter.tracked, meter.started, meter.seen_ms?)
         };
-        describe(
+        let mut row = describe(
             issuer,
             &self.target,
             endpoint,
@@ -668,7 +696,20 @@ impl Grant {
             },
             seen_ms,
             self.terms.rights,
-        )
+        )?;
+        // Only the grant of a phone can name a session.
+        if tracked && self.terms.session.is_some() {
+            row.features.push(EndpointFeature::Inspect);
+        }
+        row.valid().then_some(row)
+    }
+
+    /// The session which this viewer may inspect, once the phone serves.
+    fn shared_session(&self) -> Option<SessionId> {
+        self.terms
+            .session
+            .clone()
+            .filter(|_| self.terms.rights.read && self.started())
     }
 
     /// Reads the membership registry, so never call it under the relay's own
@@ -1299,9 +1340,18 @@ impl Binding {
                 now,
                 &mut proof,
             )?,
-            EndpointRequest::StandingGrants => self.standing_grants(&member, now, &mut proof)?,
+            EndpointRequest::StandingGrants => {
+                shown_grants(self.standing_grants(&member, now, &mut proof)?)
+            }
             EndpointRequest::WithdrawStanding { id } => {
                 self.withdraw_standing(&member, id, now).await?
+            }
+            EndpointRequest::SharedSession { target } => {
+                let grant = self.shared_grant(&member, &target, now, &mut proof)?.0;
+                EndpointResponse::SharedSession {
+                    target,
+                    session: grant.shared_session(),
+                }
             }
         };
         let carrier = Arc::clone(&self.carrier);
@@ -1367,7 +1417,8 @@ impl Binding {
                     ) => {}
             (Some(answer), Some(pending), None)
                 if answer.sequence == local.sequence
-                    && answer.result.valid_for(&pending.operation) =>
+                    && answer.result.valid_for(&pending.operation)
+                    && own_session(&answer.result) =>
             {
                 remember_lease(&mut local.leases, &pending, &answer.result, now)?;
                 // A disconnected requester gets no replay or buffered history.
@@ -1420,6 +1471,33 @@ impl Binding {
             sequence: local.sequence,
             operation,
         })
+    }
+
+    /// The live share of one phone for exactly this viewer.
+    fn shared_grant(
+        &self,
+        member: &Member,
+        target: &EndpointRef,
+        now: Instant,
+        proof: &mut DeliveryProof,
+    ) -> Result<(Arc<Grant>, EndpointDescriptor), PortError> {
+        if target.route_epoch != self.carrier.route_epoch() {
+            return Err(PortError::NotFound);
+        }
+        let grant = self
+            .relay
+            .directory(now)?
+            .grants
+            .iter()
+            .find(|row| row.descriptor.target == *target && row.viewer == *member)
+            .cloned()
+            .ok_or(PortError::NotFound)?;
+        let endpoint = grant
+            .visible(member, &self.carrier)
+            .filter(|endpoint| self.readable(endpoint.domain))
+            .ok_or(PortError::NotFound)?;
+        proof.include(&grant, &grant.target);
+        Ok((grant, endpoint))
     }
 
     async fn query(
@@ -1478,19 +1556,7 @@ impl Binding {
             .map_err(|_| PortError::NotFound)?;
         }
         let now = Instant::now();
-        let grant = self
-            .relay
-            .directory(now)?
-            .grants
-            .iter()
-            .find(|row| row.descriptor.target == *target && row.viewer == *member)
-            .cloned()
-            .ok_or(PortError::NotFound)?;
-        let endpoint = grant
-            .visible(member, &self.carrier)
-            .filter(|endpoint| self.readable(endpoint.domain))
-            .ok_or(PortError::NotFound)?;
-        proof.include(&grant, &grant.target);
+        let (grant, endpoint) = self.shared_grant(member, target, now, proof)?;
         if !grant.admit_query(now) || !grant.started() {
             return Ok(DiagnosticResult::Busy);
         }
@@ -1498,7 +1564,7 @@ impl Binding {
             let issuer = self.relay.issuer.get().ok_or(PortError::NotFound)?;
             return grant
                 .described(issuer, &endpoint)
-                .and_then(|row| capabilities(row, grant.terms.clone()))
+                .and_then(|row| capabilities(row, shown_terms(&grant.terms)))
                 .ok_or(PortError::NotFound);
         }
         if !grant.terms.allows(&operation) || !grant.understands(&operation) {
@@ -1532,7 +1598,8 @@ mod tests {
     use harw_protocol::{
         endpoint::{
             BUNDLE_FORMAT, BundleManifest, CapturePurpose, CaptureState, CorrelationId,
-            DiagnosticBundle, DiagnosticDestination, MAX_EVENT_V2_BYTES,
+            DiagnosticBundle, DiagnosticDestination, MAX_EVENT_V2_BYTES, Observed, SessionInspect,
+            StandingRow,
         },
         uia::AssistantInstanceId,
     };
@@ -1736,6 +1803,100 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_offers_the_inspection_of_its_named_session_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let (viewer, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let issuer = NodeId::try_from_str("gateway")?;
+        let session = SessionId::try_from_str("session")?;
+        for (tracked, named, offered) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut source = Arc::into_inner(grant(
+                &viewer,
+                &phone,
+                Meter::new(now, tracked),
+                now + Duration::from_secs(60),
+            )?)
+            .ok_or("shared")?;
+            source.terms.session = named.then(|| session.clone());
+            assert!(source.shared_session().is_none());
+            source.meter.lock().map_err(|_| "meter")?.started = true;
+            assert_eq!(source.shared_session(), source.terms.session);
+            let row = source
+                .described(&issuer, &source.descriptor)
+                .ok_or("reachable")?;
+            assert_eq!(row.features.contains(&EndpointFeature::Inspect), offered);
+            assert_eq!(
+                row.allows(&DiagnosticOperation::InspectV2 {
+                    session: session.clone(),
+                }),
+                offered
+            );
+            // No answer names the session inside the terms.
+            let answer = capabilities(row, shown_terms(&source.terms)).ok_or("capabilities")?;
+            assert!(!serde_json::to_string(&answer)?.contains("session"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_sees_no_session_in_its_standing_grants() -> Result<(), Box<dyn std::error::Error>> {
+        let (laptop, phone) = (member("laptop", 1)?, member("phone", 2)?);
+        let shown = shown_grants(EndpointResponse::StandingGrants {
+            viewer: viewer(&laptop),
+            grants: vec![StandingRow {
+                id: 1,
+                node: phone.node,
+                device: phone.device,
+                domain: DiagnosticDomain::Stream,
+                terms: GrantTerms {
+                    session: Some(SessionId::try_from_str("session")?),
+                    ..GrantTerms::legacy(false)
+                },
+                since: 5,
+                target: None,
+            }],
+            truncated: false,
+        });
+        assert!(matches!(
+            &shown,
+            EndpointResponse::StandingGrants { grants, .. }
+                if grants.len() == 1 && grants[0].terms == GrantTerms::legacy(false)
+        ));
+        assert!(shown.valid_for(&EndpointRequest::StandingGrants));
+        Ok(())
+    }
+
+    #[test]
+    fn a_phone_cannot_present_a_session_of_a_server() -> Result<(), Box<dyn std::error::Error>> {
+        let inspection = |owner| {
+            Ok::<_, Box<dyn std::error::Error>>(DiagnosticResult::InspectionV2 {
+                last_event_age_ms: None,
+                inspect: Box::new(SessionInspect {
+                    session: SessionId::try_from_str("session")?,
+                    owner,
+                    observed_at: 1,
+                    attached: Observed::Unknown,
+                    state: Observed::Unknown,
+                    stage: Observed::Unknown,
+                    approval: Observed::Unknown,
+                    workers: Observed::Unknown,
+                    jobs: Observed::Unknown,
+                    provider_class: Observed::Unknown,
+                    provider_stage: Observed::Unknown,
+                }),
+            })
+        };
+        assert!(own_session(&inspection(SessionOwner::Device)?));
+        assert!(!own_session(&inspection(SessionOwner::Server)?));
+        assert!(own_session(&DiagnosticResult::Unavailable));
+        Ok(())
+    }
+
+    #[test]
     fn exact_owner_keeps_device_node_key_and_membership_separate()
     -> Result<(), Box<dyn std::error::Error>> {
         let first = Member {
@@ -1922,6 +2083,9 @@ mod tests {
                 target: target.clone(),
             },
             EndpointRequest::WithdrawStanding { id: 1 },
+            EndpointRequest::SharedSession {
+                target: target.clone(),
+            },
             query(DiagnosticOperation::BundlePreview {
                 captures: Vec::new(),
                 destination: DiagnosticDestination::File,

@@ -726,8 +726,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun loadSavedSetup() {
         change { it.copy(setupPending = true) }
         scope.launch {
-            val pending = try {
-                withContext(Dispatchers.IO) { storageLock.withLock { store.hasPendingReset() } }
+            val (pending, enrolled) = try {
+                withContext(Dispatchers.IO) {
+                    storageLock.withLock { store.hasPendingReset() to store.hasSavedIdentity() }
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 change { it.cleanupCheckFailed(statusText(R.string.connection_status_cleanup_check_failed)) }
@@ -736,6 +738,11 @@ internal class HarwConnection(private val context: Context, private val localBac
             if (pending) {
                 beginForgetSetup()
                 change { it.copy(setupPending = false) }
+                return@launch
+            }
+            // A reset removes its marker before the transfers, so it can have ended in between.
+            if (!localBackend && !enrolled && setupRemovalFailed { cloudTransfers.eraseLeftovers() }) {
+                change { it.cleanupCheckFailed(statusText(R.string.connection_status_setup_removal_failed)) }
                 return@launch
             }
             try {
@@ -1503,6 +1510,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         opened: (String, String?) -> Unit,
         notice: (String) -> Unit,
         uiaId: String? = null,
+        memoryProfile: uniffi.harw_mobile_ffi.MobileLocalMemoryProfile =
+            uniffi.harw_mobile_ffi.MobileLocalMemoryProfile.LOCAL_INDEPENDENT,
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
@@ -1537,6 +1546,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                             else native.setSessionModelOnLink(created.sessionId, model, visit.link)
                         }
                         if (uias != null) {
+                            if (memoryProfile != uniffi.harw_mobile_ffi.MobileLocalMemoryProfile.LOCAL_INDEPENDENT) {
+                                uias.setSessionMemoryProfile(created.sessionId, memoryProfile)
+                            }
                             val selected = uiaId ?: assigned?.let { uias.projectDefaultUia(it)?.id }
                             if (selected != null) uias.setSessionUia(created.sessionId, selected)
                         }

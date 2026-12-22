@@ -383,8 +383,9 @@ impl HostedTitleJob {
     ///
     /// # Arguments
     /// - `first_user_message` (`String`): erste Nutzernachricht des Chats.
-    /// - `model` (`Option<String>`): in der Session gewähltes Modell; `None` =
-    ///   das feste Modell des Providers.
+    /// - `model` (`Option<String>`): Modell, mit dem der Chat läuft; `None` =
+    ///   das feste Modell des Providers. Ohne beides und ohne Pin gibt es
+    ///   keinen Versuch.
     ///
     /// # Concurrency
     /// Erfordert einen laufenden `tokio`-Executor-Kontext beim Aufruf.

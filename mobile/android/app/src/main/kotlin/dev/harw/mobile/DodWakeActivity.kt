@@ -58,8 +58,8 @@ internal fun DodWakeDestination(
     fun current(): Boolean {
         val opened = grant ?: return false
         val live = connection.dodWake.status.value
-        return unlocked() && !dodWakeSuppressed && opened.current(dodWakeNow()) && !live.rotating &&
-            live.grant == opened && visit != null && visit == DodWakeVisit.of(connection.state.value)
+        return unlocked() && !dodWakeSuppressed && opened.current(dodWakeNow()) && (opened.standing || !live.rotating) &&
+            opened.sameConsent(live.grant) && visit != null && visit == DodWakeVisit.of(connection.state.value)
     }
     DisposableEffect(route) { onDispose { authorization.cancel() } }
     LaunchedEffect(route) {

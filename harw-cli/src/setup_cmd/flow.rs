@@ -119,6 +119,10 @@ pub struct PlanArgs {
     #[arg(long, value_name = "ID")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server: Option<String>,
+    /// Bei handoff auch die Schritte des Einrichtungsplans mit genau diesem Gerät teilen, bis zum Widerruf.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) share_steps: bool,
 }
 
 // Keep the comparison separate from the selection identity, so that a
@@ -189,6 +193,7 @@ impl PlanArgs {
             project: None,
             space: None,
             server: None,
+            share_steps: false,
         }
     }
 
@@ -434,6 +439,7 @@ impl Identifiers {
                 .definition
                 .is_some_and(|definition| args.definition.is_some() != definition)
             || (args.expect_proposal.is_some() && args.goal != Goal::SelectUia)
+            || (args.share_steps && args.goal != Goal::Handoff)
             || args.device.is_some() != self.device
             || args.instance.is_some() != self.instance
             || args.source_receipt.is_some() != self.source

@@ -2456,6 +2456,7 @@ mod link_tests {
         let state = State {
             notes,
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda,
             enrolled: Vec::new(),
             sharing: Vec::new(),
@@ -2732,6 +2733,7 @@ mod wake_tests {
         let mut state = State {
             notes: Notebook::new(scope),
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda: Agenda::default(),
             enrolled: vec![binding.clone()],
             sharing: Vec::new(),

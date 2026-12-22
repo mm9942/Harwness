@@ -76,9 +76,12 @@ pub use reviews::{
     MobileAutomationChange, MobileAutomationEnd, MobileAutomationKind, MobileAutomationResearch,
     MobileAutomationRow, MobileAutomationRule, MobileAutomationSource, MobileAutomationStatus,
     MobileAutomationStep, MobileAutomationTiming, MobileAutomationView, MobileLearningProposal,
-    MobileLearningScope, MobileLearningValue, MobileMemoryAccess, MobileMemoryMessage,
-    MobileMemoryPick, MobileMemoryPickStatus, MobileMemoryPicks, MobileMemoryRight,
-    MobileMemoryRow, MobileMemorySource, MobileOutreachChange, MobileOutreachContact,
+    MobileLearningScope, MobileLearningValue, MobileMemoryAccess, MobileMemoryDisclosure,
+    MobileMemoryMessage, MobileMemoryPick, MobileMemoryPickStatus, MobileMemoryPicks,
+    MobileMemoryPreset, MobileMemoryProcessor, MobileMemoryProfile, MobileMemoryProfileChoice,
+    MobileMemoryProfileScope, MobileMemoryProfileSource, MobileMemoryRetention, MobileMemoryRight,
+    MobileMemoryRow, MobileMemorySource, MobileMemorySourceKind, MobileMemorySourceResidence,
+    MobileMemoryTranscriptResidence, MobileOutreachChange, MobileOutreachContact,
     MobilePersonalUiaOwnerCommand, MobilePersonalUiaOwnerPage, MobilePersonalUiaOwnerResult,
     MobilePersonalUiaOwnerReview, MobilePlanningItem, MobilePlanningSummary,
     MobileReviewedSchedule, MobileScheduleChange, MobileSharedMemoryGrant,
@@ -87,7 +90,11 @@ pub use reviews::{
 };
 mod workbench;
 pub use setup::{
-    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupProposal,
+    MobilePersonalUiaSetup, MobilePersonalUiaSetupHealth, MobilePersonalUiaSetupPlanState,
+    MobilePersonalUiaSetupProposal, MobilePersonalUiaSetupStep, MobilePersonalUiaSetupStepAction,
+    MobilePersonalUiaSetupStepId, MobilePersonalUiaSetupStepReason,
+    MobilePersonalUiaSetupStepState, MobilePersonalUiaSetupStepTarget, MobilePersonalUiaSetupSteps,
+    MobilePersonalUiaSetupTopology,
 };
 pub use slots::{
     MobileBlockedReason, MobileChatSettingsBudget, MobileChatSettingsBudgetRow,

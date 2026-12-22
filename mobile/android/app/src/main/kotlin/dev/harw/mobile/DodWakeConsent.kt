@@ -30,60 +30,86 @@ internal fun dodWakeHint(
 internal fun dodWakeNow() = System.currentTimeMillis() / 1000L
 
 /** Only an exact positive response can establish or rotate a lease. An
- * ambiguous write never infers consent from the next inspection. */
+ * ambiguous write never infers consent from the next inspection.
+ *
+ * A [standing] consent has no end. [authority], [revision] and [expires] then
+ * only name the last known registration, which the app and the node renew. */
 internal data class DodWakeGrant(
     val scopeKey: String,
     val authority: String,
     val revision: ULong,
     val issued: Long,
     val expires: Long,
+    val standing: Boolean = false,
 ) {
     init {
         require(LocalDigest.matches(scopeKey) && OpaqueHex.matches(authority))
-        require(issued > 0 && expires > issued && expires - issued <= MaxWakeSeconds)
+        require(issued > 0 && expires > issued && (standing || expires - issued <= MaxWakeSeconds))
     }
 
-    fun current(now: Long) = now in issued until expires
+    fun current(now: Long) = standing || now in issued until expires
+
+    /** The node still holds this standing consent, perhaps under a registration that needs a renewal. */
+    fun held(key: String, remote: MobileDodWakeState) =
+        standing && scopeKey == key && remote.standing && remote.expiresUnix != null
 
     fun matches(key: String, remote: MobileDodWakeState, now: Long) =
         scopeKey == key && remote.authority == authority && revision == remote.revision &&
-            remote.expiresUnix == expires && current(now)
+            if (standing) held(key, remote) else remote.expiresUnix == expires && current(now)
+
+    /** A silent renewal changes the registration, never the consent. */
+    fun sameConsent(other: DodWakeGrant?) =
+        if (standing) other?.standing == true && other.scopeKey == scopeKey && other.issued == issued
+        else this == other
+
+    /** How long a shown reminder may stay. */
+    fun noticeMillis(now: Long) = (if (standing) MaxWakeSeconds else expires - now) * 1000L
 
     companion object {
         fun accepted(
             key: String, offer: MobileDodWakeState, result: MobileDodWakeState, now: Long,
-            previous: DodWakeGrant? = null,
+            previous: DodWakeGrant? = null, standing: Boolean = false,
         ): DodWakeGrant? {
             val end = result.expiresUnix ?: return null
-            if (previous != null && !previous.matches(key, offer, now)) return null
+            if (standing && !offer.standing) return null
+            if (previous?.standing == true) {
+                if (!standing || !previous.held(key, offer)) return null
+            } else if (previous != null && (!previous.matches(key, offer, now) || end != previous.expires)) return null
             if (!OpaqueHex.matches(offer.authority) || result.authority != offer.authority ||
                 offer.revision == ULong.MAX_VALUE || result.revision != offer.revision + 1uL ||
-                now <= 0 || end <= now || end - now > MaxWakeSeconds ||
-                (previous != null && end != previous.expires)
+                now <= 0 || end <= now || end - now > MaxWakeSeconds
             ) return null
-            return DodWakeGrant(key, result.authority, result.revision, previous?.issued ?: now, end)
+            // Only a corrected clock can lie before the start of a consent.
+            val issued = minOf(previous?.issued ?: now, now)
+            return DodWakeGrant(key, result.authority, result.revision, issued, end, standing)
         }
     }
 }
 
 /** Encrypted, single selected enrollment. Replay state survives process death.
- * No token, provider hint, host name, finding, question or deep link is saved. */
+ * No token, provider hint, host name, finding, question or deep link is saved.
+ *
+ * A [withdrawn] row is no consent. It only remembers that the node has not yet
+ * confirmed the end of a standing registration. */
 internal data class DodWakeConsent(
     val grant: DodWakeGrant,
     val rotate: Boolean = false,
     val lastPost: Long = 0,
     val seen: List<String> = emptyList(),
     val notice: UUID? = null,
+    val withdrawn: Boolean = false,
 ) {
     init {
         require(seen.size <= MaxHints && seen.all(LocalDigest::matches) && seen.distinct().size == seen.size)
-        require(if (seen.isEmpty()) lastPost == 0L && notice == null else grant.current(lastPost))
+        require(if (seen.isEmpty()) lastPost == 0L && notice == null else lastPost > 0 && grant.current(lastPost))
         require(!rotate || notice == null)
+        require(!withdrawn || (grant.standing && notice == null))
     }
 
     fun receive(hint: String, now: Long): DodWakeConsent? {
-        if (rotate || !grant.current(now) || !OpaqueHex.matches(hint) ||
-            (lastPost != 0L && now - lastPost < 60L)
+        // A last reminder in the future comes from a corrected clock and blocks nothing.
+        if (withdrawn || rotate || !grant.current(now) || !OpaqueHex.matches(hint) ||
+            (lastPost != 0L && now - lastPost in 0L until 60L)
         ) return null
         val digest = Base64.getUrlEncoder().withoutPadding().encodeToString(
             MessageDigest.getInstance("SHA-256").digest(hint.encodeToByteArray()),
@@ -93,19 +119,24 @@ internal data class DodWakeConsent(
     }
 
     fun consume(link: String?, now: Long): DodWakeConsent? {
-        if (rotate || notice == null || !grant.current(now) || link != dodWakeLink(notice)) return null
+        if (withdrawn || rotate || notice == null || !grant.current(now) || link != dodWakeLink(notice)) return null
         return copy(notice = null)
     }
 
     fun encode(): ByteArray {
         val buffer = ByteArrayOutputStream()
         DataOutputStream(buffer).use {
-            it.writeInt(1)
+            // A consent with an end keeps the layout of older versions of the app.
+            it.writeInt(if (grant.standing) 2 else 1)
             it.writeUTF(grant.scopeKey)
             it.writeUTF(grant.authority)
             it.writeLong(grant.revision.toLong())
             it.writeLong(grant.issued)
             it.writeLong(grant.expires)
+            if (grant.standing) {
+                it.writeBoolean(true)
+                it.writeBoolean(withdrawn)
+            }
             it.writeBoolean(rotate)
             it.writeLong(lastPost)
             it.writeInt(seen.size)
@@ -119,16 +150,24 @@ internal data class DodWakeConsent(
         fun decode(bytes: ByteArray): DodWakeConsent {
             require(bytes.size <= MaxDodWakeBytes)
             return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-                require(input.readInt() == 1)
-                val grant = DodWakeGrant(input.readUTF(), input.readUTF(), input.readLong().toULong(),
-                    input.readLong(), input.readLong())
-                val rotate = input.readUnsignedByte().also { require(it in 0..1) } == 1
+                fun flag() = input.readUnsignedByte().also { require(it in 0..1) } == 1
+                val version = input.readInt().also { require(it in 1..2) }
+                val scopeKey = input.readUTF()
+                val authority = input.readUTF()
+                val revision = input.readLong().toULong()
+                val issued = input.readLong()
+                val expires = input.readLong()
+                val standing = version == 2
+                if (standing) require(flag())
+                val withdrawn = standing && flag()
+                val grant = DodWakeGrant(scopeKey, authority, revision, issued, expires, standing)
+                val rotate = flag()
                 val last = input.readLong()
                 val count = input.readInt().also { require(it in 0..MaxHints) }
                 val seen = List(count) { input.readUTF() }
                 val notice = input.readUTF().takeIf(String::isNotEmpty)?.let { UUID.fromString(it) }
                 require(input.read() == -1)
-                DodWakeConsent(grant, rotate, last, seen, notice)
+                DodWakeConsent(grant, rotate, last, seen, notice, withdrawn)
             }
         }
     }

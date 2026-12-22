@@ -38,6 +38,8 @@ fn event(i: u64, answer: TriageAnswer) -> Decision {
         },
         expires_unix: 80,
         usage: DodDecisionUse::Normal,
+        rationale: None,
+        outcome: None,
     }
 }
 
@@ -90,6 +92,7 @@ fn populated(a: &Assignment, expires_unix: i64) -> TestResult<Preferences> {
             expires_unix,
             pinned: false,
             rows: vec![],
+            lessons: Vec::new(),
         });
     }
     for (i, d) in a.decisions.iter().enumerate() {

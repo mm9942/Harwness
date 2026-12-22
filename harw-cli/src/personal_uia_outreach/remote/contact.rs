@@ -470,7 +470,7 @@ mod tests {
         Ok(serde_json::from_value(json!({
             "device": device, "binding": ContentDigest::of(device.as_bytes()),
             "expires_at": Timestamp::MAX, "revision": revision, "writable": true,
-            "can_watch": false, "watching": false, "key": [key; 32], "contact": contact,
+            "can_watch": false, "watching": false, "key": vec![key; 32], "contact": contact,
         }))?)
     }
 

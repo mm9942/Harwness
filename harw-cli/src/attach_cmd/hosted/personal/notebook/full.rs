@@ -10,11 +10,13 @@ use harw_tui::hosted::personal::{
 };
 use harwness_sdk::{
     ASSISTANT_REMINDER_BYTES, AssistantAutomationKind as Kind, AssistantAutomationStatus as Status,
-    AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent,
-    AssistantNotebook2Action as Action, AssistantNotebook2Change as Change,
-    AssistantNotebook2Edit as Edit, AssistantNotebook2Reply as Reply, AssistantNotebook2Request,
+    AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
+    AssistantNoteLinkKind as LinkKind, AssistantNoteLinkState as LinkState, AssistantNoteRelation,
+    AssistantNoteRelationKind, AssistantNotebook2Action as Action,
+    AssistantNotebook2Change as Change, AssistantNotebook2Edit as Edit,
+    AssistantNotebook2Reply as Reply, AssistantNotebook2Request,
     AssistantNotebook2Result as Outcome, AssistantNotebook2Row, AssistantScheduleChoice as Choice,
-    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -72,6 +74,11 @@ fn absent(error: &SdkError) -> bool {
         SdkError::Rollover(RolloverFailure::Unsupported) => true,
         _ => false,
     }
+}
+
+/// An older host answers a read it does not know like a malformed request.
+fn unknown_read(error: &SdkError) -> bool {
+    matches!(error, SdkError::RemoteCall(RemoteCallErrorKind::Protocol))
 }
 
 /// One answered request with the start of its validity.
@@ -154,6 +161,10 @@ impl Chat {
             FullNote::Get { id, review } => {
                 let bound = self.full_verify(&context, &review, Scope::FullRead)?;
                 (Action::Get { id }, bound)
+            }
+            FullNote::Related { id, review } => {
+                let bound = self.full_verify(&context, &review, Scope::FullRead)?;
+                (Action::Relations { id }, bound)
             }
             FullNote::Preview { change, review } => {
                 let scope = if change.expected == 0 {
@@ -287,7 +298,7 @@ impl Chat {
                 Zeroizing::new(serde_json::to_vec(change).map_err(|_| CHANGED)?).len()
                     <= MAX_ASSISTANT_REVIEW_MESSAGE_BYTES - ENVELOPE_BYTES
             }
-            Action::List { .. } | Action::Get { .. } => true,
+            Action::List { .. } | Action::Get { .. } | Action::Relations { .. } => true,
         };
         if !fits || request.validate().is_err() {
             return Err(self
@@ -331,6 +342,17 @@ impl Chat {
                     && absent(&error) =>
             {
                 return Ok(None);
+            }
+            // This says nothing about the references themselves.
+            Err(error)
+                if matches!(request.action, Action::Relations { .. }) && unknown_read(&error) =>
+            {
+                return Err(self
+                    .label(
+                        "personal.notes_link_unsupported",
+                        "This server does not offer references between notes.",
+                    )
+                    .into());
             }
             Err(_) => return Err(failure.into()),
         };
@@ -385,10 +407,78 @@ impl Chat {
                 note.schedules
             ));
         }
+        match note.link_state {
+            Some(LinkState::NeedsReview) => parts.push(
+                self.label("personal.notes_link_review", "Linked source changed")
+                    .to_owned(),
+            ),
+            Some(LinkState::Withdrawn) => parts.push(
+                self.label("personal.notes_link_gone", "Linked source removed")
+                    .to_owned(),
+            ),
+            Some(LinkState::Current) | None => {}
+        }
         if !note.editable {
             parts.push(self.label("personal.notes_read", "Read only").to_owned());
         }
         parts.join(" · ")
+    }
+
+    /// Kind and state only. The opaque target of the host is never shown.
+    fn link_row(&self, link: &AssistantNoteLink) -> String {
+        let kind = match link.kind {
+            LinkKind::Memory => self.label("personal.notes_link_memory", "Memory fact"),
+            LinkKind::Job => self.label("personal.notes_link_job", "Job"),
+            LinkKind::Goal => self.label("personal.notes_link_goal", "Goal"),
+            LinkKind::Task => self.label("personal.notes_link_task", "Task"),
+            LinkKind::Evidence => self.label("personal.notes_link_evidence", "Research evidence"),
+        };
+        let state = match (link.state, link.revision, link.current_revision) {
+            (LinkState::Withdrawn, ..) => self
+                .label("personal.notes_link_withdrawn", "Source removed")
+                .to_owned(),
+            (LinkState::NeedsReview, Some(linked), Some(current)) => self.translated(
+                "personal.notes_link_changed",
+                "Source changed, linked revision {linked}, now {current}",
+                &[
+                    ("linked", linked.to_string().as_str()),
+                    ("current", current.to_string().as_str()),
+                ],
+            ),
+            (LinkState::NeedsReview, ..) => self
+                .label("personal.notes_link_review", "Linked source changed")
+                .to_owned(),
+            (LinkState::Current, _, None) => self
+                .label(
+                    "personal.notes_link_hidden",
+                    "Not visible or not checked at the moment",
+                )
+                .to_owned(),
+            (LinkState::Current, ..) => self
+                .label("personal.notes_link_current", "Current")
+                .to_owned(),
+        };
+        format!("{kind} · {state}")
+    }
+
+    fn relation_row(&self, row: &AssistantNoteRelation) -> String {
+        let direction = if row.incoming {
+            self.label("personal.notes_link_incoming", "Points here")
+        } else {
+            self.label("personal.notes_link_outgoing", "Points to")
+        };
+        let kind = match row.kind {
+            AssistantNoteRelationKind::Note => self.label("personal.notes_link_note", "Note"),
+            AssistantNoteRelationKind::Topic => {
+                self.label("personal.notes_link_topic", "Research topic")
+            }
+        };
+        let mut text = format!("{direction} · {kind} · {}", row.id);
+        if row.state == LinkState::NeedsReview {
+            text.push_str(" · ");
+            text.push_str(self.label("personal.notes_link_review", "Linked source changed"));
+        }
+        text
     }
 
     fn linked_row(&self, row: &AssistantLinkedSchedule) -> String {
@@ -634,11 +724,32 @@ impl Chat {
                     note,
                     content,
                     schedules,
-                    ..
+                    links,
                 },
             ) => {
+                // Even the opaque value of a target stays out of the output.
+                if let Some(rows) = report
+                    .json
+                    .pointer_mut("/data/result/links")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for row in rows.iter_mut().filter_map(|row| row.as_object_mut()) {
+                        row.remove("target");
+                    }
+                }
                 let seals = (review, context, reply.writable);
-                self.full_view(&mut report, note, content, schedules, seals)?;
+                self.full_view(&mut report, note, content, (schedules, links), seals)?;
+            }
+            (
+                Action::Relations { .. },
+                Outcome::Relations {
+                    id,
+                    rows,
+                    removed,
+                    more,
+                },
+            ) => {
+                self.relations(&mut report, (id, rows), (*removed, *more), &follow);
             }
             (
                 Action::Preview { change },
@@ -764,6 +875,55 @@ impl Chat {
         Ok(report)
     }
 
+    fn relations(
+        &self,
+        report: &mut Report,
+        (id, found): (&str, &[AssistantNoteRelation]),
+        (removed, more): (u16, bool),
+        follow: &str,
+    ) {
+        report.view.rows.push(format!(
+            "{} · {id}",
+            self.label("personal.notes_link_title", "Links")
+        ));
+        if found.is_empty() && removed == 0 {
+            report.view.rows.push(
+                self.label("personal.notes_link_none", "No references")
+                    .to_owned(),
+            );
+        }
+        report
+            .view
+            .rows
+            .extend(found.iter().map(|row| self.relation_row(row)));
+        if removed > 0 {
+            report.view.rows.push(format!(
+                "{}: {removed}",
+                self.label("personal.notes_link_removed", "Links to deleted notes")
+            ));
+        }
+        if more {
+            report.view.rows.push(
+                self.label("personal.notes_link_more", "There are more references.")
+                    .to_owned(),
+            );
+        }
+        let mut open = self.open_note(id, follow.to_owned());
+        open.label = format!("{} · {id}", open.label);
+        report.view.options.push(open);
+        // Two notes that link to each other appear twice, but open once.
+        let mut offered = vec![id];
+        for row in found {
+            if row.kind != AssistantNoteRelationKind::Note || offered.contains(&row.id.as_str()) {
+                continue;
+            }
+            offered.push(&row.id);
+            let mut open = self.open_note(&row.id, follow.to_owned());
+            open.label = format!("{} · {}", open.label, row.id);
+            report.view.options.push(open);
+        }
+    }
+
     fn guarded(&self) -> &'static str {
         self.label(
             "personal.notes_protected",
@@ -784,7 +944,7 @@ impl Chat {
         report: &mut Report,
         note: &AssistantNotebook2Row,
         content: &AssistantNoteContent,
-        schedules: &[AssistantLinkedSchedule],
+        (schedules, links): (&[AssistantLinkedSchedule], &[AssistantNoteLink]),
         (review, context, writable): (Review, &str, bool),
     ) -> Result<(), String> {
         let rows = &mut report.view.rows;
@@ -807,7 +967,30 @@ impl Chat {
             );
             rows.extend(schedules.iter().map(|row| self.linked_row(row)));
         }
+        if !links.is_empty() {
+            rows.push(self.label("personal.notes_link_title", "Links").to_owned());
+            rows.extend(links.iter().map(|link| self.link_row(link)));
+        }
+        rows.push(
+            self.label(
+                "personal.notes_link_hint",
+                "Links are made on the owner device. There a note can also become a memory fact or a plan task.",
+            )
+            .to_owned(),
+        );
         let (id, expected) = (&note.id, note.revision);
+        let follow = seal(review, context, Scope::FullRead)?;
+        report.json["data"]["related_review"] = json!(follow);
+        report
+            .cli_notes
+            .push(format!("related --id {id} --review {follow}"));
+        report.view.options.push(option(
+            self.label("personal.notes_link_related", "Show references"),
+            Command::Notebook(NotebookCommand::Full(FullNote::Related {
+                id: id.clone(),
+                review: follow,
+            })),
+        ));
         // The reminder review still covers plain notes only.
         if note.author == AssistantNoteAuthor::Owner
             && !note.archived
@@ -900,7 +1083,6 @@ fn preview(change: Change, review: String) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harwness_sdk::RemoteCallErrorKind;
     use jiff::SignedDuration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -955,7 +1137,7 @@ mod tests {
             SdkError::RemoteCall(RemoteCallErrorKind::AuthorityRevoked),
             SdkError::Rollover(RolloverFailure::Stale),
         ] {
-            assert!(!absent(&error));
+            assert!(!absent(&error) && !unknown_read(&error));
         }
     }
 }

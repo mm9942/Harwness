@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_note_link_title">Verknüpfungen</string>
+    <string name="uia_note_link_memory">Gespeicherter Fakt</string>
+    <string name="uia_note_link_job">Job</string>
+    <string name="uia_note_link_goal">Ziel</string>
+    <string name="uia_note_link_task">Aufgabe</string>
+    <string name="uia_note_link_evidence">Recherchebeleg</string>
+    <string name="uia_note_link_current">Aktuell</string>
+    <string name="uia_note_link_changed">Quelle geändert, verknüpft mit Version %1$s, jetzt %2$s</string>
+    <string name="uia_note_link_withdrawn">Quelle entfernt</string>
+    <string name="uia_note_link_hidden">Derzeit nicht sichtbar oder nicht geprüft</string>
+    <string name="uia_note_link_mark_changed">Verknüpfte Quelle geändert</string>
+    <string name="uia_note_link_mark_withdrawn">Verknüpfte Quelle entfernt</string>
+    <string name="uia_note_link_hint">Verknüpfungen entstehen am Eigentümergerät. Dort lässt sich eine Notiz auch als Fakt speichern oder als Aufgabe anlegen.</string>
+    <string name="uia_note_link_related">Verweise anzeigen</string>
+    <string name="uia_note_link_incoming">Verweist hierher</string>
+    <string name="uia_note_link_outgoing">Verweist auf</string>
+    <string name="uia_note_link_note">Notiz %1$s</string>
+    <string name="uia_note_link_topic">Forschungsthema %1$s</string>
+    <string name="uia_note_link_removed">Verknüpfungen zu gelöschten Notizen: %1$s</string>
+    <string name="uia_note_link_more">Es gibt weitere Verweise.</string>
+    <string name="uia_note_link_none">Keine Verweise</string>
+    <string name="uia_note_link_unsupported">Die Verweise waren nicht lesbar. Vielleicht bietet dieser Server sie nicht an.</string>
+</resources>

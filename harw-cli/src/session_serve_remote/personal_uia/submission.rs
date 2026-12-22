@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -19,11 +19,17 @@ use harw_local_host::{
 };
 use harw_protocol::{
     PortError,
-    uia::{AssistantInstanceKey, AssistantInstanceRef, AssistantProviderError},
+    uia::{
+        AssistantAttachmentRef, AssistantAttachmentRefusal, AssistantInstanceKey,
+        AssistantInstanceRef, AssistantProviderError,
+    },
 };
-use harw_runtime::{ModelSource, PersonalUiaComposer, SecretResolver};
+use harw_runtime::{
+    ModelSource, PersonalFileAuthority, PersonalMessageFiles, PersonalUiaComposer, SecretResolver,
+};
 use harw_session_host::{
-    AssistantAdmission, AssistantSubmitHorizon, HostConnection,
+    AssistantAdmission, AssistantAttachmentRefused, AssistantAttachmentStore,
+    AssistantSubmitHorizon, AssistantTurnFiles, HostConnection,
     canonical_persistent_uia_user_message_id,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
@@ -74,6 +80,9 @@ pub(super) struct Submission {
     /// Pinned at the mount, so a switched profile changes no limit and no
     /// restriction of this conversation.
     remote_dir: PathBuf,
+    /// Files of the mounted conversation. `None` accepts none.
+    files: Option<Arc<AssistantAttachmentStore>>,
+    image_input: Option<bool>,
 }
 
 impl Submission {
@@ -167,6 +176,7 @@ impl Submission {
                 return Err("Personal UIA profile destination changed during setup".into());
             }
         }
+        let image_input = composer.image_input();
         Ok(Some(Self {
             #[cfg(test)]
             dispatch: TEST_DISPATCH.try_with(Arc::clone).ok(),
@@ -180,7 +190,92 @@ impl Submission {
             remote_dir: profile
                 .join(crate::session_serve::STATE_DIR_NAME)
                 .join(crate::session_serve_remote::REMOTE_DIR_NAME),
+            files: None,
+            image_input,
         }))
+    }
+
+    /// The store belongs to the mount and outlives a change of the model.
+    pub(super) fn with_files(mut self, files: Option<Arc<AssistantAttachmentStore>>) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Whether the selected model takes images. `None` is unknown.
+    pub(super) const fn image_input(&self) -> Option<bool> {
+        self.image_input
+    }
+
+    /// Answer early, before a message waits in the queue. This changes nothing,
+    /// and [`Self::open_files`] decides again with the model of that time.
+    pub(super) async fn check_files(
+        &self,
+        connection: &Arc<HostConnection>,
+        refs: &[AssistantAttachmentRef],
+    ) -> Result<Result<(), AssistantAttachmentRefused>, PortError> {
+        match &self.files {
+            Some(store) => store.check(connection, refs, self.image_input).await,
+            None if refs.is_empty() => Ok(Ok(())),
+            None => Ok(Err(NO_FILES)),
+        }
+    }
+
+    /// Check and load the new files of one message, and make the files of the
+    /// conversation available to its turn.
+    pub(super) async fn open_files(
+        &self,
+        connection: &Arc<HostConnection>,
+        admission: &AssistantAdmission,
+        request_id: &str,
+        refs: &[AssistantAttachmentRef],
+    ) -> Result<Result<Option<Arc<AssistantTurnFiles>>, AssistantAttachmentRefused>, PortError>
+    {
+        let Some(store) = &self.files else {
+            return Ok(if refs.is_empty() {
+                Ok(None)
+            } else {
+                Err(NO_FILES)
+            });
+        };
+        let item = ItemId::try_from_str(request_id)
+            .ok()
+            .and_then(|id| {
+                canonical_persistent_uia_user_message_id(
+                    &admission.instance().key,
+                    connection.identity(),
+                    &id,
+                )
+                .ok()
+            })
+            .ok_or_else(|| PortError::Protocol("invalid personal UIA message ID".into()))?;
+        let opened = store
+            .open_turn(connection, admission, item, refs, self.image_input)
+            .await?;
+        Ok(opened.map(|files| Some(Arc::new(files))))
+    }
+}
+
+const NO_FILES: AssistantAttachmentRefused = AssistantAttachmentRefused {
+    attachment: None,
+    reason: AssistantAttachmentRefusal::Unavailable,
+};
+
+/// The files of one turn for its model calls. The turn itself owns them, so a
+/// dropped turn leaves nothing in the composer.
+struct TurnFiles(Weak<AssistantTurnFiles>);
+
+impl PersonalFileAuthority for TurnFiles {
+    fn files(&self, messages: &[ItemId]) -> Vec<PersonalMessageFiles> {
+        self.0
+            .upgrade()
+            .map(|files| files.files(messages))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|files| PersonalMessageFiles {
+                images: files.images,
+                context: files.context,
+            })
+            .collect()
     }
 }
 
@@ -206,6 +301,28 @@ impl Submission {
         horizon: AssistantSubmitHorizon,
         turn: live::Turn,
         message: Message,
+        cancel: CancelToken,
+    ) -> Result<TurnEnd, PortError> {
+        let files = self
+            .open_files(&connection, &admission, &message.request_id, &[])
+            .await?
+            .map_err(|_| PortError::Denied("personal files unavailable".into()))?;
+        Box::pin(self.compose_with_files(
+            connection, admission, horizon, turn, message, files, cancel,
+        ))
+        .await
+    }
+
+    /// Like [`Self::compose`], with the opened files of this same message.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn compose_with_files(
+        &self,
+        connection: Arc<HostConnection>,
+        admission: AssistantAdmission,
+        horizon: AssistantSubmitHorizon,
+        turn: live::Turn,
+        message: Message,
+        files: Option<Arc<AssistantTurnFiles>>,
         cancel: CancelToken,
     ) -> Result<TurnEnd, PortError> {
         // `turn` stays a parameter: an early return releases the composer
@@ -364,6 +481,18 @@ impl Submission {
             None
         };
         composer.tools_next_turn(tools);
+        composer.files_next_turn(files.as_ref().map(|files| {
+            Arc::new(TurnFiles(Arc::downgrade(files))) as Arc<dyn PersonalFileAuthority>
+        }));
+        // From here on a dropped turn leaves its files bound. A later look
+        // into the transcript decides about them.
+        if let Some(files) = &files
+            && files.bind().await.is_err()
+        {
+            drop(composer);
+            turn.finish(TurnEnd::RefreshRequired);
+            return Ok(TurnEnd::RefreshRequired);
+        }
         // The limits decide only here. An admitted reply runs to its end. A
         // stop or a refusal until now sent and stored nothing.
         let _ = composer.take_meter();
@@ -380,6 +509,9 @@ impl Submission {
         {
             Ok(budget) => budget,
             Err(end) => {
+                if let Some(files) = &files {
+                    files.release().await;
+                }
                 drop(composer);
                 turn.finish(end.clone());
                 return Ok(end);
@@ -443,6 +575,10 @@ impl Submission {
         // non-Sync composer may reach the await.
         let meter = composer.take_meter();
         account(budget, meter.model_calls, meter.tokens, started.elapsed()).await;
+        if let Some(files) = &files {
+            let (stored, refused) = file_outcome(&outcome);
+            files.settle(stored, refused).await;
+        }
         let catalog = Arc::clone(&self.catalog);
         let instance = admission.instance().clone();
         let current = tokio::task::spawn_blocking(move || catalog.read_for_coordinator(&instance))
@@ -558,6 +694,24 @@ async fn account(budget: TurnBudget, model_calls: u64, tokens: Option<u64>, elap
             tokens,
         };
         budget.settle(usage, elapsed).await;
+    }
+}
+
+/// Whether the user message is certainly stored, and whether the provider
+/// refused the request for good, so that its files must not be repeated.
+fn file_outcome(outcome: &PersonalForegroundOutcome) -> (bool, bool) {
+    match outcome {
+        PersonalForegroundOutcome::Completed(_) => (true, false),
+        PersonalForegroundOutcome::Uncertain(_) => (false, false),
+        PersonalForegroundOutcome::Unanswered { user_message, end } => (
+            user_message.is_some(),
+            matches!(
+                end,
+                Err(CoreError::Model(
+                    ModelError::RequestFailed(_) | ModelError::ContextLength { .. }
+                ))
+            ),
+        ),
     }
 }
 
@@ -739,6 +893,36 @@ mod tests {
         ));
         assert_eq!(limited.tokens()?, (None, None));
         Ok(())
+    }
+
+    #[test]
+    fn only_a_final_refusal_withholds_files_and_only_a_known_message_keeps_them() {
+        let unanswered = |user: Option<&str>, error| PersonalForegroundOutcome::Unanswered {
+            user_message: user.map(ItemId::from_str),
+            end: Err(CoreError::Model(error)),
+        };
+        let text = || "too many images".to_owned();
+        for (outcome, expected) in [
+            (
+                unanswered(Some("user-1"), ModelError::RequestFailed(text())),
+                (true, true),
+            ),
+            (
+                unanswered(Some("user-1"), ModelError::ContextLength { message: text() }),
+                (true, true),
+            ),
+            (
+                unanswered(Some("user-1"), ModelError::Timeout { message: text() }),
+                (true, false),
+            ),
+            (unanswered(None, ModelError::Cancelled), (false, false)),
+            (
+                PersonalForegroundOutcome::Uncertain(CoreError::TurnRejected("fixture".into())),
+                (false, false),
+            ),
+        ] {
+            assert_eq!(file_outcome(&outcome), expected);
+        }
     }
 
     fn failed(error: ModelError) -> Option<AssistantProviderError> {

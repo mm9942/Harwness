@@ -92,6 +92,7 @@ impl Notebook {
             | Op::PreviewFullCreate { .. }
             | Op::PreviewFull { .. }
             | Op::ApplyFull { .. }
+            | Op::Related { .. }
             | Op::Runs { .. }
             | Op::SaveRun { .. } => return Err(Failure::Review),
             Op::List { query, archived } => (

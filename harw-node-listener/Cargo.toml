@@ -16,7 +16,7 @@ live-onion-terminal-rollover = ["live-onion-rollover", "onion-terminal", "harw-s
 live-onion-operator-rollover = ["live-onion-terminal-rollover", "onion-operator-command", "harw-session-remote/operator-command"]
 live-onion-rollover = ["onion-rollover", "harw-onion/service", "harw-session-remote/onion"]
 live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
-onion-files = ["dep:harw-onion", "dep:getrandom", "harw-session-host/onion-files", "harw-session-ws/private-payload-logs"]
+onion-files = ["dep:harw-onion", "dep:harw-cloud-files", "dep:getrandom", "harw-session-host/onion-files", "harw-session-ws/private-payload-logs"]
 onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
 onion-operator-command = ["dep:harw-onion", "harw-terminal/operator-command", "harw-session-ws/terminal-wire", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
 read-only-workspace-tools = ["harw-session-host/read-only-workspace-tools"]
@@ -48,6 +48,7 @@ chacha20poly1305 = { version = "0.11.0", optional = true }
 getrandom = { version = "0.4.3", features = ["std"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+harw-cloud-files = { path = "../harw-cloud-files", optional = true }
 harw-terminal = { path = "../harw-terminal", optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }

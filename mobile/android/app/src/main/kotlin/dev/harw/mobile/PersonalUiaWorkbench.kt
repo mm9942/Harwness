@@ -55,6 +55,10 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaChecklistItem
 import uniffi.harw_mobile_ffi.MobilePersonalUiaFullNote
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteChange as NoteChange
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteContent
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLink
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLinkKind as LinkKind
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteLinkState as LinkState
+import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteRelation
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteSchedule
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteScheduleChoice as ScheduleChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaNoteScheduleKind as LinkedKind
@@ -106,6 +110,8 @@ private class WorkbenchReview(val reply: Response, val started: Long) {
 
 private class WorkbenchWindow {
     var page by mutableStateOf<WorkbenchReview?>(null)
+    /** The note to which the shown references belong. It is still the page. */
+    var opened by mutableStateOf<Outcome.FullNote?>(null)
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
     var status by mutableStateOf<Int?>(null)
@@ -119,6 +125,7 @@ private class WorkbenchWindow {
         running = null
         page?.close()
         page = null
+        opened = null
         query = ""
         archived = false
         status = null
@@ -202,7 +209,9 @@ internal fun PersonalUiaWorkbench(
             }
             else -> Unit
         }
+        val opened = expected?.reply?.result as? Outcome.FullNote ?: window.opened
         window.page = null
+        window.opened = null
         window.status = null
         window.writing = command.writesNote()
         val started = SystemClock.elapsedRealtime()
@@ -219,6 +228,7 @@ internal fun PersonalUiaWorkbench(
                             window.status = R.string.uia_management_unavailable
                         } else {
                             if (command is Command.FullNotes) window.full = result.result !is Outcome.Notes
+                            if (result.result is Outcome.Related) window.opened = opened
                             window.page = WorkbenchReview(result, started)
                             pending = null
                         }
@@ -266,6 +276,7 @@ internal fun PersonalUiaWorkbench(
             if (remaining <= 0L) {
                 page.close()
                 window.page = null
+                window.opened = null
                 window.query = ""
                 window.archived = false
                 window.status = R.string.uia_notes_expired
@@ -274,7 +285,8 @@ internal fun PersonalUiaWorkbench(
             delay(minOf(1_000L, remaining))
         }
     }
-    val outcome = page?.reply?.result
+    val related = page?.reply?.result as? Outcome.Related
+    val outcome = if (related == null) page?.reply?.result else window.opened
     var adding by remember(page) { mutableStateOf(false) }
     var id by remember(page) { mutableStateOf("") }
     var text by remember(page) { mutableStateOf((outcome as? Outcome.Note)?.text.orEmpty()) }
@@ -364,7 +376,7 @@ internal fun PersonalUiaWorkbench(
                             }
                         }
                         outcome is Outcome.FullNote -> FullNoteDetails(
-                            outcome, page?.reply?.writable == true, enabled = idle(),
+                            outcome, related, page?.reply?.writable == true, enabled = idle(),
                             onEdit = { editing = true }, onBack = ::back, onCommand = ::send,
                         )
                         outcome is Outcome.ChangeReview -> {
@@ -498,6 +510,11 @@ private fun FullNoteSummary(row: MobilePersonalUiaFullNote, writable: Boolean, s
     if (row.checklistTotal > 0u) Text(stringResource(R.string.uia_notes_checklist_progress,
         row.checklistDone.toString(), row.checklistTotal.toString()))
     if (row.schedules > 0u) Text(stringResource(R.string.uia_notes_linked, row.schedules.toString()))
+    when (row.linkState) {
+        LinkState.NEEDS_REVIEW -> Text(stringResource(R.string.uia_note_link_mark_changed))
+        LinkState.WITHDRAWN -> Text(stringResource(R.string.uia_note_link_mark_withdrawn))
+        LinkState.CURRENT, LinkState.NOT_VISIBLE, null -> Unit
+    }
     if (writable && !row.editable) Text(stringResource(R.string.uia_notes_locked))
     if (showExcerpt) Text(row.excerpt)
 }
@@ -505,7 +522,7 @@ private fun FullNoteSummary(row: MobilePersonalUiaFullNote, writable: Boolean, s
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FullNoteDetails(
-    result: Outcome.FullNote, writable: Boolean, enabled: Boolean,
+    result: Outcome.FullNote, related: Outcome.Related?, writable: Boolean, enabled: Boolean,
     onEdit: () -> Unit, onBack: () -> Unit, onCommand: (Command) -> Unit,
 ) {
     val note = result.note
@@ -527,6 +544,10 @@ private fun FullNoteDetails(
         }
     }
     LinkedSchedules(result.schedules)
+    NoteLinks(result.links)
+    if (related == null) OutlinedButton(enabled = enabled, onClick = { onCommand(Command.Related) }) {
+        Text(stringResource(R.string.uia_note_link_related))
+    } else NoteRelations(related, enabled, onCommand)
     if (editable) FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -679,6 +700,69 @@ private fun LinkedSchedules(rows: List<MobilePersonalUiaNoteSchedule>) {
             else stringResource(R.string.uia_schedule_next, personalUiaTimestamp(due)))
         if (row.busy) Text(stringResource(R.string.uia_notes_linked_busy))
     }
+}
+
+@Composable
+private fun NoteLinks(rows: List<MobilePersonalUiaNoteLink>) {
+    if (rows.isNotEmpty()) {
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_note_link_title), style = MaterialTheme.typography.titleSmall)
+    }
+    rows.forEach { row ->
+        val linked = row.revision
+        val now = row.currentRevision
+        Text(stringResource(row.kind.linkLabel()) + " · " +
+            if (row.state == LinkState.NEEDS_REVIEW && linked != null && now != null) {
+                stringResource(R.string.uia_note_link_changed, linked.toString(), now.toString())
+            } else stringResource(row.state.linkLabel()))
+    }
+    Text(stringResource(R.string.uia_note_link_hint), style = MaterialTheme.typography.bodySmall)
+}
+
+/** A linked note opens through the ordinary list, which checks access again. */
+@Composable
+private fun NoteRelations(result: Outcome.Related, enabled: Boolean, onCommand: (Command) -> Unit) {
+    if (!result.available) {
+        Text(stringResource(R.string.uia_note_link_unsupported))
+        return
+    }
+    if (result.rows.isEmpty() && result.removed.toInt() == 0) Text(stringResource(R.string.uia_note_link_none))
+    RelationRows(R.string.uia_note_link_outgoing, result.rows.filterNot { it.incoming }, enabled, onCommand)
+    RelationRows(R.string.uia_note_link_incoming, result.rows.filter { it.incoming }, enabled, onCommand)
+    if (result.removed.toInt() > 0) {
+        Text(stringResource(R.string.uia_note_link_removed, result.removed.toString()))
+    }
+    if (result.more) Text(stringResource(R.string.uia_note_link_more))
+}
+
+@Composable
+private fun RelationRows(
+    title: Int, rows: List<MobilePersonalUiaNoteRelation>, enabled: Boolean, onCommand: (Command) -> Unit,
+) {
+    if (rows.isEmpty()) return
+    Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+    rows.forEach { row ->
+        if (row.topic) Text(stringResource(R.string.uia_note_link_topic, row.id))
+        else TextButton(enabled = enabled, onClick = { onCommand(Command.Notes(row.id, true)) }) {
+            Text(stringResource(R.string.uia_note_link_note, row.id))
+        }
+        if (row.state == LinkState.NEEDS_REVIEW) Text(stringResource(R.string.uia_note_link_mark_changed))
+    }
+}
+
+private fun LinkKind.linkLabel() = when (this) {
+    LinkKind.MEMORY -> R.string.uia_note_link_memory
+    LinkKind.JOB -> R.string.uia_note_link_job
+    LinkKind.GOAL -> R.string.uia_note_link_goal
+    LinkKind.TASK -> R.string.uia_note_link_task
+    LinkKind.EVIDENCE -> R.string.uia_note_link_evidence
+}
+
+private fun LinkState.linkLabel() = when (this) {
+    LinkState.CURRENT -> R.string.uia_note_link_current
+    LinkState.NEEDS_REVIEW -> R.string.uia_note_link_mark_changed
+    LinkState.WITHDRAWN -> R.string.uia_note_link_withdrawn
+    LinkState.NOT_VISIBLE -> R.string.uia_note_link_hidden
 }
 
 private fun LinkedKind.linkedLabel() = when (this) {

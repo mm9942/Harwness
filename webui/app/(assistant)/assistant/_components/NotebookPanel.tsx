@@ -2,7 +2,7 @@ import { useState, type JSX } from "react";
 
 import {
   linkedKinds, linkedStates, noteContent, noteId, noteText, scheduleKinds, scheduleStates,
-  type ChecklistItem, type LinkedSchedule, type Notebook, type NotebookCommand, type NoteContent,
+  type ChecklistItem, type LinkedSchedule, type Note, type Notebook, type NotebookCommand, type NoteContent,
   type NoteEdit, type Notes, type Opened, type Schedule,
 } from "@/lib/assistantNotebook";
 import type { Run } from "./useAssistant";
@@ -96,6 +96,86 @@ function LinkedList({ rows }: { rows: LinkedSchedule[] }) {
         {row.busy && " · Ausführung läuft"}</small>
     </li>)}
   </ul>;
+}
+
+const linkKinds = {
+  memory: "Gespeicherter Fakt", job: "Job", goal: "Ziel", task: "Aufgabe", evidence: "Recherchebeleg",
+};
+const linkMarks = { current: "", needs_review: "Quelle geändert", withdrawn: "Quelle entfernt" };
+type NoteLink = {
+  kind: keyof typeof linkKinds; state: keyof typeof linkMarks;
+  revision: string | null; current_revision: string | null;
+};
+
+function linkRevision(value: unknown) {
+  return value === null || (typeof value === "string" && /^[1-9]\d{0,19}$/.test(value));
+}
+
+// Undefined means that the rows cannot be read, not that there are none.
+function noteLinks(page: Opened): NoteLink[] | undefined {
+  const rows = (page as Opened & { links?: unknown }).links ?? [];
+  if (!Array.isArray(rows) || rows.length > 16) return undefined;
+  const valid = rows.every((row: NoteLink | null) => !!row
+    && typeof row.kind === "string" && Object.hasOwn(linkKinds, row.kind)
+    && typeof row.state === "string" && Object.hasOwn(linkMarks, row.state)
+    && linkRevision(row.revision) && linkRevision(row.current_revision));
+  return valid ? rows as NoteLink[] : undefined;
+}
+
+function linkText(link: NoteLink) {
+  if (link.state === "withdrawn") return "Quelle entfernt";
+  if (link.state === "needs_review") {
+    return link.revision !== null && link.current_revision !== null
+      ? "Quelle geändert, verknüpft mit Revision " + link.revision + ", jetzt " + link.current_revision
+      : "Quelle geändert";
+  }
+  return link.current_revision === null ? "Derzeit nicht sichtbar oder nicht geprüft" : "Aktuell";
+}
+
+function linkMark(row: Note) {
+  const state = (row as Note & { link_state?: unknown }).link_state;
+  return typeof state === "string" && Object.hasOwn(linkMarks, state) ? linkMarks[state as keyof typeof linkMarks] : "";
+}
+
+function NoteLinks({ page }: { page: Opened }) {
+  const links = noteLinks(page);
+  return <>
+    <h4>Verknüpfungen</h4>
+    {!links ? <p>Verknüpfungen nicht lesbar</p> : links.length ? <ul className="assistant-list">
+      {links.map((link, index) => <li key={index}>
+        <strong>{linkKinds[link.kind]}</strong><small>{linkText(link)}</small>
+      </li>)}
+    </ul> : <p>Keine Verknüpfungen mit Fakten, Jobs, Zielen, Aufgaben oder Belegen.</p>}
+    <p>Verknüpfungen entstehen am Eigentümergerät. Dort lässt sich eine Notiz auch als Fakt speichern oder als Aufgabe anlegen.</p>
+  </>;
+}
+
+function Related({ page, invoke, busy }: { page: Opened; invoke: Invoke; busy: boolean }) {
+  const related = page.related;
+  if (!related) {
+    return <button disabled={busy} onClick={() => invoke({ op: "related", note: page.note.handle })}>Verweise anzeigen</button>;
+  }
+  if (!related.supported) return <p role="status">Dieser Server bietet Verweise zwischen Notizen nicht an.</p>;
+  return <>
+    <h4>Verweise</h4>
+    {!related.rows.length && !related.removed && <p>Keine Verweise.</p>}
+    {!!related.rows.length && <ul className="assistant-list">
+      {related.rows.map(row => {
+        const text = <>
+          <strong>{row.incoming ? "Verweist hierher" : "Verweist auf"} · {row.kind === "note" ? "Notiz" : "Forschungsthema"}{" "}
+            <bdi>{row.id}</bdi></strong>
+          {row.state === "needs_review" && <small>Quelle geändert</small>}
+        </>;
+        return <li key={row.kind + row.id + row.incoming}>
+          {row.kind === "note"
+            ? <button disabled={busy} onClick={() => invoke({ op: "list", query: row.id, archived: true })}>{text}</button>
+            : text}
+        </li>;
+      })}
+    </ul>}
+    {related.removed > 0 && <p>Verknüpfungen zu gelöschten Notizen: {related.removed}</p>}
+    {related.more && <p>Es gibt weitere Verweise.</p>}
+  </>;
 }
 
 function Checklist({ items }: { items: ChecklistItem[] }) {
@@ -270,6 +350,8 @@ function FullNote({ page, invoke, busy, editable }: {
       <h4>Verknüpfte Termine</h4>
       <LinkedList rows={page.schedules} />
     </>}
+    <NoteLinks page={page} />
+    <Related page={page} busy={busy} invoke={invoke} />
     {editable && <div className="assistant-bar">
       <button disabled={busy} onClick={() => preview({ kind: "pin", pinned: !note.pinned })}>
         {note.pinned ? "Lösen" : "Anheften"}</button>
@@ -394,7 +476,8 @@ export function NotebookPanel({ view, busy, pending, run, host, remind, dismiss 
             <small><bdi>{row.id}</bdi> · Revision {row.revision} · {when(row.updated_at)}
               {row.pinned && " · Angeheftet"}{row.archived && " · Archiviert"}{row.protected && " · Geschützt"}
               {!!row.checklist_total && " · " + row.checklist_done + " von " + row.checklist_total + " erledigt"}
-              {!!row.schedules && " · Termine: " + row.schedules}</small>
+              {!!row.schedules && " · Termine: " + row.schedules}
+              {linkMark(row) && " · " + linkMark(row)}</small>
             {!!row.tags?.length && <small>Tags: <bdi>{row.tags.join(", ")}</bdi></small>}
             <small>{row.excerpt}</small>
           </button>

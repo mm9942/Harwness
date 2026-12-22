@@ -70,6 +70,9 @@ pub(super) fn show(locked: &Locked<'_>, frame: &Frame) -> Result<Value> {
                 "position":d.position,"request_id":d.receipt.request.request_id,"accepted_unix":d.receipt.accepted_unix}))
         }).collect::<Vec<_>>();
         let mut view=json!({"field":p.field,"active":at<p.expires_unix,"pinned":p.pinned,"observations":rows});
+        if learns(p.field) && at<p.expires_unix {
+            view["lessons"]=json!(p.lessons.iter().map(Lesson::view).collect::<Vec<_>>());
+        }
         show_end(&mut view,"expires_unix",p.expires_unix);
         view
     }).collect::<Vec<_>>();
@@ -198,18 +201,13 @@ impl Preferences {
             .any(|policy| policy.expires_unix > at && one_off(policy, decision))
     }
 
-    /// Reviewed choices to explain in the chat, one entry per live field. A
-    /// chat has no receipt of the current operator, so this only accepts
-    /// decisions of one person and names none of them. None without such a
-    /// person. Unlike [`advice`] it never accompanies a proposal.
-    pub(in crate::personal_uia_defense) fn reviewed(
+    /// The usable decisions, as long as they all belong to one person. None
+    /// for several people and for none. One-off decisions are left out.
+    pub(super) fn attributable<'s>(
         &self,
-        a: &Assignment,
+        a: &'s Assignment,
         at: i64,
-    ) -> Option<Value> {
-        a.grant
-            .as_ref()
-            .filter(|grant| grant.learn && at < grant.expires_unix)?;
+    ) -> Option<Vec<&'s Decision>> {
         let usable: Vec<_> = a
             .decisions
             .iter()
@@ -221,16 +219,50 @@ impl Preferences {
         if usable.iter().any(|d| d.actor != actor) {
             return None;
         }
-        let prior: Vec<_> = usable
-            .into_iter()
-            .filter(|d| {
-                !self
-                    .fields
-                    .iter()
-                    .any(|p| p.expires_unix > at && one_off(p, d))
-            })
+        Some(
+            usable
+                .into_iter()
+                .filter(|d| !self.is_one_off(d, at))
+                .collect(),
+        )
+    }
+
+    /// Reviewed choices to explain in the chat, one entry per live field, then
+    /// accepted lessons as kinds and counts only. A chat has no receipt of the
+    /// current operator, so this only accepts decisions of one person and
+    /// names none of them. None without such a person and without a lesson.
+    /// Unlike [`advice`] it never accompanies a proposal. This can leave the
+    /// machine, so no text, note, id, digest or incident belongs in here.
+    pub(in crate::personal_uia_defense) fn reviewed(
+        &self,
+        a: &Assignment,
+        at: i64,
+    ) -> Option<Value> {
+        let grant = a
+            .grant
+            .as_ref()
+            .filter(|grant| grant.learn && at < grant.expires_unix)?;
+        let lessons: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|p| p.expires_unix > at && !p.lessons.is_empty())
+            .map(counted)
             .collect();
-        let fields: Vec<_> = self
+        let Some(prior) = self.attributable(a, at) else {
+            if lessons.is_empty() {
+                return None;
+            }
+            let mut fields = Vec::new();
+            if !a.decisions.is_empty() {
+                let mut entry =
+                    json!({"field":Field::DecisionPattern, "confidence":"not_attributable"});
+                show_end(&mut entry, "valid_until_unix", grant.expires_unix);
+                fields.push(entry);
+            }
+            fields.extend(lessons);
+            return Some(json!(fields));
+        };
+        let mut fields: Vec<_> = self
             .fields
             .iter()
             .filter_map(|p| {
@@ -239,19 +271,66 @@ impl Preferences {
                 Some(view)
             })
             .collect();
+        fields.extend(lessons);
         Some(json!(fields))
     }
 }
 
+/// The lessons of one field without anything that names a case or a text.
+fn counted(policy: &Policy) -> Value {
+    let rows: Vec<_> = policy
+        .lessons
+        .iter()
+        .map(|lesson| {
+            let candidate = &lesson.candidate;
+            let mut row = json!(candidate.kind);
+            row["support"] = json!(candidate.sources.len());
+            row["conflicts"] = json!(candidate.conflicts.len());
+            row["confidence"] = json!(candidate.confidence());
+            row
+        })
+        .collect();
+    let mut view = json!({"field":policy.field, "lessons":rows});
+    show_end(&mut view, "valid_until_unix", policy.expires_unix);
+    view
+}
+
+/// Accepted lessons of other incidents, beside the unchanged proposal.
+pub(super) fn accepted(
+    preferences: &Preferences,
+    incident: Option<ContentDigest>,
+    at: i64,
+) -> Option<Value> {
+    let lessons: Vec<_> = preferences
+        .fields
+        .iter()
+        .filter(|p| p.expires_unix > at)
+        .flat_map(|p| &p.lessons)
+        .filter(|lesson| Some(lesson.candidate.incident) != incident)
+        .map(Lesson::view)
+        .collect();
+    (!lessons.is_empty()).then(|| json!({"lessons":lessons, "changes_proposal":false}))
+}
+
+/// `incident` is the record of this finding, None while it is unknown.
 pub(in crate::personal_uia_defense) fn advice(
     result: &mut Value,
     locked: &Locked<'_>,
     action: &Action,
     frame: &Frame,
     evidence: &Evidence,
+    incident: Option<ContentDigest>,
 ) -> Result<()> {
     let a = locked.current.current(&locked.principal)?;
     let at = now();
+    if a.grant
+        .as_ref()
+        .is_some_and(|g| g.learn && g.recommend && at < g.expires_unix)
+        && locked.rule == a.principal.rule
+        && let Some(lessons) = accepted(&locked.current.preferences, incident, at)
+    {
+        result["accepted_lessons"] = lessons;
+    }
     if !a
         .grant
         .as_ref()
@@ -328,6 +407,8 @@ mod reviewed_tests {
             expires_unix: 80,
             usage: DodDecisionUse::Normal,
             actor: Some(ContentDigest::of(b"operator")),
+            rationale: None,
+            outcome: None,
         }
     }
 
@@ -354,6 +435,7 @@ mod reviewed_tests {
             expires_unix: 70,
             pinned: false,
             rows,
+            lessons: Vec::new(),
         });
         Ok((a, preferences))
     }

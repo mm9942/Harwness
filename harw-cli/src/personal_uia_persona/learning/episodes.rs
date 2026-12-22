@@ -4,7 +4,7 @@
 //! the transcript does not tell which turns may teach.
 
 use std::{
-    collections::BTreeSet,
+    collections::HashSet,
     ops::Range,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
 };
@@ -102,7 +102,7 @@ fn final_text(content: &[ContentPart]) -> Zeroizing<String> {
 fn scan(
     session: &SessionId,
     records: impl Iterator<Item = Result<TranscriptRecord, SessionStoreError>>,
-    wanted: &BTreeSet<ItemId>,
+    wanted: &HashSet<ItemId>,
 ) -> Result<Vec<MarkedTurn>, HostError> {
     let mut turns: Vec<MarkedTurn> = Vec::new();
     let mut open: Option<Open> = None;
@@ -164,7 +164,7 @@ impl Target {
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
-        wanted: &BTreeSet<ItemId>,
+        wanted: &HashSet<ItemId>,
     ) -> Result<Vec<MarkedTurn>, HostError> {
         if wanted.is_empty() {
             return Ok(Vec::new());
@@ -275,7 +275,7 @@ mod tests {
         let wanted = wanted
             .iter()
             .map(|id| ItemId::try_from_str(*id))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .collect::<Result<HashSet<_>, _>>()?;
         let session = SessionId::try_from_str("session")?;
         Ok(scan(&session, records.into_iter().map(Ok), &wanted)?)
     }

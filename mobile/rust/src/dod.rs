@@ -803,6 +803,13 @@ pub struct MobileDodAssignmentDetail {
     /// Current gaps. Empty means that no gap is known.
     pub coverage: Vec<MobileDodUncertainty>,
     pub prior: MobileDodPrior,
+    /// The current containment plan. None when none is stored, current or
+    /// released, and on an older server.
+    #[uniffi(default = None)]
+    pub containment: Option<MobileDodContainmentPlan>,
+    /// Second opinions, oldest first. They change nothing.
+    #[uniffi(default = [])]
+    pub reviews: Vec<MobileDodReview>,
 }
 
 /// An unreadable record is not an empty one.
@@ -938,6 +945,154 @@ pub enum MobileDodPreference {
     ExplainUncertainty,
 }
 
+/// The containment plan without its target. It only proposes: nothing here
+/// approves or starts a step.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodContainmentPlan {
+    /// None is an unknown kind.
+    pub target_class: Option<MobileDodTargetClass>,
+    /// Empty means that none is known only while the class is known.
+    pub protected_targets: Vec<MobileDodProtectedTarget>,
+    /// None is unknown, not zero.
+    pub tasks: Option<u64>,
+    /// Always all ten. One that the server left out is unknown.
+    pub protections: Vec<MobileDodProtection>,
+    pub steps: Vec<MobileDodPlanStep>,
+    pub deadline_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodProtection {
+    pub kind: MobileDodProtectionKind,
+    pub state: MobileDodProtectionState,
+    /// Only with `NotApplied`. A partly applied limit is never applied.
+    pub partial: bool,
+    /// None is an unknown time.
+    pub observed_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodPlanStep {
+    pub action: MobileDodDefenseAction,
+    pub state: MobileDodPlanStepState,
+}
+
+/// A second opinion without its free texts.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodReview {
+    pub author: String,
+    pub outcome: MobileDodReviewOutcome,
+    pub reading: MobileDodReviewReading,
+    /// The author knew the first assessment.
+    pub conclusion_included: bool,
+    /// The facts have moved on since.
+    pub stale: bool,
+    pub created_unix: i64,
+}
+
+/// What the target is. An unknown one is None.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodTargetClass {
+    /// The own group of one job.
+    JobCgroup,
+    /// One service, application or container.
+    ServiceGroup,
+    /// Holds several of them.
+    SharedGroup,
+    Unsupported,
+}
+
+/// Something a measure would hit and that must keep running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodProtectedTarget {
+    DefenseService,
+    SystemService,
+    Init,
+    UserManager,
+    UserSession,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodProtectionKind {
+    FreezeRequested,
+    KernelFrozen,
+    WardenMarker,
+    NetworkIngress,
+    NetworkEgress,
+    Filesystem,
+    Ipc,
+    Devices,
+    InheritedHandles,
+    PriorSideEffects,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodProtectionState {
+    Applied,
+    NotApplied,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodPlanStepState {
+    /// Ready for the independent human path, not approved.
+    AwaitingApproval,
+    /// Only from a readback.
+    Applied,
+    /// An earlier step is not applied.
+    Waiting,
+    /// The outcome of an earlier action is not settled.
+    Uncertain,
+    Blocked {
+        reason: MobileDodStepBlock,
+    },
+}
+
+/// Why a step is not possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodStepBlock {
+    TargetUnknown,
+    UnsupportedTarget,
+    SharedTarget,
+    ProtectedTarget,
+    EvidenceIncomplete,
+    ControlUnknown,
+}
+
+/// Compared with the first assessment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodReviewOutcome {
+    Agrees,
+    Disagrees,
+    Unresolved,
+    NotCompared,
+}
+
+/// How the author reads the evidence. Never a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodReviewReading {
+    Harmful,
+    NotHarmful,
+    Unresolved,
+}
+
+/// Every protection in wire order.
+const PROTECTIONS: [dod::incident::ContainmentDimension; 10] = {
+    use dod::incident::ContainmentDimension as Wire;
+    [
+        Wire::FreezeRequested,
+        Wire::KernelFrozen,
+        Wire::WardenMarker,
+        Wire::NetworkIngress,
+        Wire::NetworkEgress,
+        Wire::Filesystem,
+        Wire::Ipc,
+        Wire::Devices,
+        Wire::InheritedHandles,
+        Wire::PriorSideEffects,
+    ]
+};
+
 impl From<dod::AssignedIncidentDetail> for MobileDodAssignmentDetail {
     fn from(detail: dod::AssignedIncidentDetail) -> Self {
         let evidence = detail.evidence;
@@ -951,6 +1106,8 @@ impl From<dod::AssignedIncidentDetail> for MobileDodAssignmentDetail {
             answers_withheld: evidence.answers_withheld,
             coverage: detail.coverage.into_iter().map(Into::into).collect(),
             prior: detail.prior.into(),
+            containment: detail.containment.map(Into::into),
+            reviews: detail.reviews.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1113,6 +1270,158 @@ impl From<dod::incident::EvidenceSource> for MobileDodEvidenceSource {
             Wire::OperatorAnswer => Self::OperatorAnswer,
             Wire::PreservedSnapshot => Self::PreservedSnapshot,
             Wire::IsolatedAnalysis => Self::IsolatedAnalysis,
+        }
+    }
+}
+
+impl From<dod::containment_plan::AssignedContainment> for MobileDodContainmentPlan {
+    fn from(plan: dod::containment_plan::AssignedContainment) -> Self {
+        let dimensions = plan.dimensions;
+        Self {
+            target_class: plan.class.map(Into::into),
+            protected_targets: plan.protected.into_iter().map(Into::into).collect(),
+            tasks: plan.impact.tasks,
+            protections: PROTECTIONS
+                .into_iter()
+                .map(|kind| {
+                    let row = dimensions.iter().find(|row| row.dimension == kind);
+                    MobileDodProtection {
+                        kind: kind.into(),
+                        state: row
+                            .map_or(MobileDodProtectionState::Unknown, |row| row.state.into()),
+                        partial: row.is_some_and(|row| row.partial),
+                        observed_unix: row.and_then(|row| row.observed_unix),
+                    }
+                })
+                .collect(),
+            steps: plan
+                .steps
+                .into_iter()
+                .map(|step| MobileDodPlanStep {
+                    action: step.action.into(),
+                    state: step.status.into(),
+                })
+                .collect(),
+            deadline_unix: plan.deadline_unix,
+        }
+    }
+}
+
+impl From<dod::AssignedReview> for MobileDodReview {
+    fn from(review: dod::AssignedReview) -> Self {
+        Self {
+            author: review.author,
+            outcome: review.outcome.into(),
+            reading: review.reading.into(),
+            conclusion_included: review.conclusion_included,
+            stale: review.stale,
+            created_unix: review.created_unix,
+        }
+    }
+}
+
+impl From<dod::containment_plan::TargetClass> for MobileDodTargetClass {
+    fn from(class: dod::containment_plan::TargetClass) -> Self {
+        use dod::containment_plan::TargetClass as Wire;
+        match class {
+            Wire::JobCgroup => Self::JobCgroup,
+            Wire::ServiceGroup => Self::ServiceGroup,
+            Wire::SharedGroup => Self::SharedGroup,
+            Wire::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+impl From<dod::containment_plan::ProtectedTarget> for MobileDodProtectedTarget {
+    fn from(target: dod::containment_plan::ProtectedTarget) -> Self {
+        use dod::containment_plan::ProtectedTarget as Wire;
+        match target {
+            Wire::DefenseService => Self::DefenseService,
+            Wire::SystemService => Self::SystemService,
+            Wire::Init => Self::Init,
+            Wire::UserManager => Self::UserManager,
+            Wire::UserSession => Self::UserSession,
+        }
+    }
+}
+
+impl From<dod::incident::ContainmentDimension> for MobileDodProtectionKind {
+    fn from(dimension: dod::incident::ContainmentDimension) -> Self {
+        use dod::incident::ContainmentDimension as Wire;
+        match dimension {
+            Wire::FreezeRequested => Self::FreezeRequested,
+            Wire::KernelFrozen => Self::KernelFrozen,
+            Wire::WardenMarker => Self::WardenMarker,
+            Wire::NetworkIngress => Self::NetworkIngress,
+            Wire::NetworkEgress => Self::NetworkEgress,
+            Wire::Filesystem => Self::Filesystem,
+            Wire::Ipc => Self::Ipc,
+            Wire::Devices => Self::Devices,
+            Wire::InheritedHandles => Self::InheritedHandles,
+            Wire::PriorSideEffects => Self::PriorSideEffects,
+        }
+    }
+}
+
+impl From<dod::incident::DimensionState> for MobileDodProtectionState {
+    fn from(state: dod::incident::DimensionState) -> Self {
+        use dod::incident::DimensionState as Wire;
+        match state {
+            Wire::Applied => Self::Applied,
+            Wire::NotApplied => Self::NotApplied,
+            Wire::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<dod::containment_plan::PlanStepState> for MobileDodPlanStepState {
+    fn from(state: dod::containment_plan::PlanStepState) -> Self {
+        use dod::containment_plan::PlanStepState as Wire;
+        match state {
+            Wire::AwaitingApproval => Self::AwaitingApproval,
+            Wire::Applied => Self::Applied,
+            Wire::Waiting => Self::Waiting,
+            Wire::Uncertain => Self::Uncertain,
+            Wire::Blocked { reason } => Self::Blocked {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+impl From<dod::containment_plan::StepBlock> for MobileDodStepBlock {
+    fn from(reason: dod::containment_plan::StepBlock) -> Self {
+        use dod::containment_plan::StepBlock as Wire;
+        match reason {
+            Wire::TargetUnknown => Self::TargetUnknown,
+            Wire::UnsupportedTarget => Self::UnsupportedTarget,
+            Wire::SharedTarget => Self::SharedTarget,
+            Wire::ProtectedTarget => Self::ProtectedTarget,
+            Wire::EvidenceIncomplete => Self::EvidenceIncomplete,
+            Wire::ControlUnknown => Self::ControlUnknown,
+        }
+    }
+}
+
+impl From<dod::incident::ReviewOutcome> for MobileDodReviewOutcome {
+    fn from(outcome: dod::incident::ReviewOutcome) -> Self {
+        use dod::incident::ReviewOutcome as Wire;
+        match outcome {
+            Wire::Agrees => Self::Agrees,
+            Wire::Disagrees => Self::Disagrees,
+            Wire::Unresolved => Self::Unresolved,
+            Wire::NotCompared => Self::NotCompared,
+        }
+    }
+}
+
+impl From<dod::incident::ReviewReading> for MobileDodReviewReading {
+    fn from(reading: dod::incident::ReviewReading) -> Self {
+        use dod::incident::ReviewReading as Wire;
+        match reading {
+            Wire::Harmful => Self::Harmful,
+            Wire::NotHarmful => Self::NotHarmful,
+            Wire::Unresolved => Self::Unresolved,
         }
     }
 }
@@ -2479,6 +2788,8 @@ mod tests {
                     omitted: 2,
                     preferences: vec![MobileDodPreference::EvidenceFirst],
                 },
+                containment: None,
+                reviews: Vec::new(),
             }]
         );
     }
@@ -2522,8 +2833,10 @@ mod tests {
     /// Both sides use the same names, so a swapped arm shows up here.
     #[test]
     fn every_detail_value_keeps_its_meaning() {
+        use dod::containment_plan::{PlanStepState, ProtectedTarget, StepBlock, TargetClass};
         use dod::incident::{
-            Consequence, EvidenceSource, RequiredApproval, Reversibility, Uncertainty,
+            Consequence, DimensionState, EvidenceSource, RequiredApproval, Reversibility,
+            ReviewOutcome, ReviewReading, Uncertainty,
         };
         use dod::{AssignedOperation, CandidateProgress, ReviewedPreference, TriageAnswer};
         use harw_types::dod_audit::DefenseAction;
@@ -2610,6 +2923,131 @@ mod tests {
                 AssignedOperation::EnforcementProposal { action },
             ]);
         }
+        same::<_, MobileDodTargetClass>(&[
+            TargetClass::JobCgroup,
+            TargetClass::ServiceGroup,
+            TargetClass::SharedGroup,
+            TargetClass::Unsupported,
+        ]);
+        same::<_, MobileDodProtectedTarget>(&[
+            ProtectedTarget::DefenseService,
+            ProtectedTarget::SystemService,
+            ProtectedTarget::Init,
+            ProtectedTarget::UserManager,
+            ProtectedTarget::UserSession,
+        ]);
+        same::<_, MobileDodProtectionKind>(&PROTECTIONS);
+        same::<_, MobileDodProtectionState>(&[
+            DimensionState::Applied,
+            DimensionState::NotApplied,
+            DimensionState::Unknown,
+        ]);
+        same::<_, MobileDodPlanStepState>(&[
+            PlanStepState::AwaitingApproval,
+            PlanStepState::Applied,
+            PlanStepState::Waiting,
+            PlanStepState::Uncertain,
+        ]);
+        let blocks = [
+            StepBlock::TargetUnknown,
+            StepBlock::UnsupportedTarget,
+            StepBlock::SharedTarget,
+            StepBlock::ProtectedTarget,
+            StepBlock::EvidenceIncomplete,
+            StepBlock::ControlUnknown,
+        ];
+        same::<_, MobileDodStepBlock>(&blocks);
+        for reason in blocks {
+            same::<_, MobileDodPlanStepState>(&[PlanStepState::Blocked { reason }]);
+        }
+        same::<_, MobileDodReviewOutcome>(&[
+            ReviewOutcome::Agrees,
+            ReviewOutcome::Disagrees,
+            ReviewOutcome::Unresolved,
+            ReviewOutcome::NotCompared,
+        ]);
+        same::<_, MobileDodReviewReading>(&[
+            ReviewReading::Harmful,
+            ReviewReading::NotHarmful,
+            ReviewReading::Unresolved,
+        ]);
+    }
+
+    #[test]
+    fn a_plan_names_every_protection_and_a_review_leaves_out_its_texts() {
+        let mut wire = detail_wire(
+            serde_json::json!({"state": "none_stored"}),
+            serde_json::json!({"state": "not_granted"}),
+        );
+        let old = details(vec![wire.clone()]).remove(0);
+        assert_eq!((old.containment, old.reviews), (None, Vec::new()));
+
+        wire["containment"] = serde_json::json!({
+            "dimensions": [{
+                "dimension": "network_egress", "state": "not_applied", "partial": true,
+                "desired": true, "observed_unix": 28,
+            }],
+            "steps": [{
+                "action": "freeze",
+                "terms": {
+                    "consequence": "pauses_processes", "reversibility": "reversible",
+                    "approval": "signed_operator_action", "verification": ["kernel_frozen_state"],
+                },
+                "status": {"state": "blocked", "reason": "target_unknown"},
+            }],
+            "deadline_unix": 40,
+        });
+        wire["reviews"] = serde_json::json!([{
+            "author": "second-01", "outcome": "disagrees", "reading": "not_harmful",
+            "findings": ["free model text"], "omitted": 1, "conclusion_included": true,
+            "stale": false, "created_unix": 29,
+        }]);
+        let detail = details(vec![wire]).remove(0);
+        assert!(!format!("{detail:?}").contains("free model text"));
+        let plan = detail.containment.unwrap();
+        assert_eq!((plan.target_class, plan.tasks), (None, None));
+        assert!(plan.protected_targets.is_empty());
+        assert_eq!(plan.deadline_unix, 40);
+        assert_eq!(
+            plan.steps,
+            vec![MobileDodPlanStep {
+                action: MobileDodDefenseAction::Freeze,
+                state: MobileDodPlanStepState::Blocked {
+                    reason: MobileDodStepBlock::TargetUnknown,
+                },
+            }]
+        );
+        assert_eq!(plan.protections.len(), 10);
+        let (unknown, known): (Vec<_>, Vec<_>) = plan
+            .protections
+            .into_iter()
+            .partition(|row| row.state == MobileDodProtectionState::Unknown);
+        assert_eq!(unknown.len(), 9);
+        assert!(
+            unknown
+                .iter()
+                .all(|row| !row.partial && row.observed_unix.is_none())
+        );
+        assert_eq!(
+            known,
+            vec![MobileDodProtection {
+                kind: MobileDodProtectionKind::NetworkEgress,
+                state: MobileDodProtectionState::NotApplied,
+                partial: true,
+                observed_unix: Some(28),
+            }]
+        );
+        assert_eq!(
+            detail.reviews,
+            vec![MobileDodReview {
+                author: "second-01".into(),
+                outcome: MobileDodReviewOutcome::Disagrees,
+                reading: MobileDodReviewReading::NotHarmful,
+                conclusion_included: true,
+                stale: false,
+                created_unix: 29,
+            }]
+        );
     }
 
     #[test]

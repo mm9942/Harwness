@@ -1502,6 +1502,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::LocalAccess(args) => personal_uia_local_access::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::WebLogin {
                 host,
                 origin,

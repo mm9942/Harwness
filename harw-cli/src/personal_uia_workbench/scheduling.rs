@@ -265,9 +265,7 @@ fn enroll(
         .state
         .scheduling
         .iter()
-        .find(|row| {
-            &row.binding == binding && row.config_revision == owner.record.config_revision
-        })
+        .find(|row| &row.binding == binding && row.config_revision == owner.record.config_revision)
         .ok_or_else(|| {
             denied("Dieses Gerät zuerst mit scheduling --access on für Termine freigeben.")
         })?;
@@ -510,6 +508,7 @@ mod tests {
         let mut state = State {
             notes,
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda,
             enrolled: vec![binding()?],
             sharing: vec![Sharing {
@@ -547,6 +546,7 @@ mod tests {
         let mut state = State {
             notes: Notebook::new(scope),
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda: Agenda::default(),
             enrolled: vec![binding.clone(), other.binding.clone()],
             sharing: Vec::new(),

@@ -68,6 +68,13 @@ impl SealedSession {
     pub fn bind_commands(&self, port: Arc<dyn HostCommandPort>) -> bool {
         self.session.bind_commands(port)
     }
+    /// Asks before every decision, also in an upload that finishes in the
+    /// background, whether the device is still enrolled. Once per session,
+    /// before its first frame. The check must answer `false` when it cannot
+    /// find out, and must not hold the publisher or the host.
+    pub fn bind_enrolment(&self, check: OwnerCheck) -> bool {
+        self.session.bind_enrolment(check)
+    }
     /// An error only means that no frame can be built at all.
     pub fn frame(&self, frame: &SealedFileFrame) -> Result<SealedFileFrame, FileWireError> {
         match self.answer(frame).map(FrameBody::into_frame) {
@@ -123,7 +130,10 @@ mod tests {
     use super::*;
     use crate::host_session::tests::{Fixture, TestResult, peer, refused};
     use harw_sealed_files::visit::{ClientStep, ClientVisit};
-    use std::{fs, sync::atomic::Ordering};
+    use std::{
+        fs,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
     const HOST_KEY: [u8; 32] = [9; 32];
 
@@ -252,6 +262,29 @@ mod tests {
         let other = sealed(&f)?;
         let (_, request) = client.seal_record(&HostRequest::Exports.encode()?)?;
         assert!(exchange(&other, FrameBody::Record(request))? == FrameBody::Refused);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_opens_no_visit_and_gets_no_answer() -> TestResult {
+        let f = Fixture::new()?;
+        let session = sealed(&f)?;
+        let enrolled = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&enrolled);
+        assert!(session.bind_enrolment(Arc::new(move || check.load(Ordering::SeqCst))));
+        let mut client = visit(&session)?;
+        assert!(matches!(
+            ask(&session, &mut client, HostRequest::Exports)?,
+            HostReply::Exports { .. }
+        ));
+        enrolled.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ask(&session, &mut client, HostRequest::Exports)?,
+            refused(HostRefusal::Revoked)
+        );
+        let removed = sealed(&f)?;
+        assert!(removed.bind_enrolment(Arc::new(|| false)));
+        assert!(visit(&removed).is_err());
         Ok(())
     }
 

@@ -951,7 +951,8 @@ impl Alive {
     }
 
     async fn ended(&self) {
-        let _ = self.flag.subscribe().wait_for(|live| !*live).await;
+        let mut live = self.flag.subscribe();
+        let _ = live.wait_for(|live| !*live).await;
     }
 }
 
@@ -1537,11 +1538,14 @@ impl LocalConversation {
 
     /// Resolves when another process took over the conversation. This host is
     /// drained then and never opens again by itself.
-    pub(crate) async fn replaced(&self) {
-        while self.desk.host.admits_owner_epoch(self.epoch) {
-            sleep(LOCAL_EPOCH_CHECK).await;
+    pub(crate) fn replaced(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (host, epoch) = (Arc::clone(&self.desk.host), self.epoch);
+        async move {
+            while host.admits_owner_epoch(epoch) {
+                sleep(LOCAL_EPOCH_CHECK).await;
+            }
+            host.drain(0);
         }
-        self.desk.host.drain(0);
     }
 
     /// The caller has dropped its end, so a running turn is already cancelled.
@@ -1798,4 +1802,544 @@ pub(crate) fn load_config(remote: &File) -> Result<Option<Config>, HostError> {
 
 fn unavailable() -> HostError {
     HostError::Storage("personal UIA presentation configuration is unavailable".into())
+}
+
+#[cfg(test)]
+mod local_tests {
+    use std::{
+        os::unix::fs::DirBuilderExt as _,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use harw_protocol::uia::{AssistantEffectiveTurn, AssistantTurnPurpose, DefinitionRef};
+    use harw_session_host::{
+        AssistantHistoryRequest, AssistantHistoryV2Details, AssistantHistoryV2Provider,
+        AssistantHistoryV2Read, AssistantPresentationProvider, AssistantSubmitV2Provider,
+        record::RecordStore,
+    };
+
+    use super::*;
+    use crate::personal_uia_local_access::{
+        tests::{Fixture, PROFILE, TestResult},
+        try_claim_host,
+    };
+
+    /// Reads the real transcript and confirms every message without a model.
+    #[derive(Default)]
+    struct Conversation {
+        sent: AtomicU64,
+    }
+
+    impl AssistantHistoryV2Provider for Conversation {
+        fn read(
+            &self,
+            connection: Arc<HostConnection>,
+            request: AssistantHistoryV2Query,
+        ) -> PortFuture<'_, AssistantHistoryV2Read> {
+            Box::pin(async move {
+                let page = connection
+                    .read_persistent_uia_history(AssistantHistoryRequest {
+                        instance_id: request.instance_id,
+                        config_revision: request.config_revision,
+                        before: request.before,
+                        limit: request.limit,
+                    })
+                    .await?;
+                let details = page
+                    .messages
+                    .iter()
+                    .map(|_| AssistantHistoryV2Details::default())
+                    .collect();
+                Ok(AssistantHistoryV2Read { page, details })
+            })
+        }
+    }
+
+    impl AssistantSubmitV2Provider for Conversation {
+        fn submit(
+            &self,
+            _: Arc<HostConnection>,
+            _: AssistantSubmitHorizon,
+            _: AssistantSubmitV2Request,
+            _: CancelToken,
+        ) -> PortFuture<'_, AssistantSubmitV2Outcome> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let id = |name: &str| {
+                    ItemId::try_from_str(name).map_err(|_| PortError::Protocol("id".into()))
+                };
+                Ok(AssistantSubmitV2Outcome::Completed {
+                    user_message: id("user")?,
+                    assistant_message: id("assistant")?,
+                    turn: AssistantEffectiveTurn {
+                        purposes: vec![AssistantTurnPurpose::Converse],
+                        restriction: None,
+                    },
+                })
+            })
+        }
+    }
+
+    struct Shown(DefinitionRef);
+
+    impl AssistantPresentationProvider for Shown {
+        fn read_presentation(
+            &self,
+            instance: &AssistantInstanceRef,
+            _: &VerifiedUserMembership,
+            _: bool,
+        ) -> Result<Option<AssistantPresentationSnapshot>, HostError> {
+            Ok(Some(AssistantPresentationSnapshot {
+                instance: instance.clone(),
+                display_name: "Example".into(),
+                description: None,
+                avatar: None,
+                definition: self.0.clone(),
+                config_revision: NonZeroU64::MIN,
+                availability: AssistantAvailability::Available,
+                last_verified_unix: NonZeroU64::MIN,
+                capabilities: vec![
+                    AssistantCapability::Discover,
+                    AssistantCapability::ReadConversation,
+                ],
+                unread_count: None,
+            }))
+        }
+    }
+
+    struct Gateway {
+        access: Fixture,
+        desk: LocalDesk,
+        conversation: Arc<Conversation>,
+        grants: Arc<LocalGrants>,
+        instance: AssistantInstanceRef,
+        /// Grant of the enrolled phone.
+        phone: NonZeroU64,
+        serving: Arc<watch::Sender<bool>>,
+    }
+
+    impl Gateway {
+        fn open() -> TestResult<Self> {
+            let access = Fixture::new()?;
+            for name in ["host", "catalog", "transcripts", "grants"] {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(access.dir().join(name))?;
+            }
+            let host = Arc::new(SessionHost::open(
+                HostConfig::new(access.dir().join("host")),
+                Arc::new(NoOrdinaryTurns),
+                Arc::new(MemoryTranscripts::new()),
+                Arc::new(MemoryApprovals::new()),
+            )?);
+            let (node, key) = access.coordinator.clone();
+            let instance = AssistantInstanceRef {
+                key: access.instance.clone(),
+                coordinator: CoordinatorRef {
+                    node: node.clone(),
+                    key_fingerprint: key,
+                    epoch: NonZeroU64::new(host.epoch()).ok_or("epoch")?,
+                },
+            };
+            let store = PersonalUiaGrantStore::open(
+                &access.dir().join("grants"),
+                instance.clone(),
+                access.registry.clone(),
+            )?;
+            let phone = store.grant(&access.owner, None, UNTIL_REVOKED, &LocalGrants::RIGHTS)?;
+            let grants = Arc::new(LocalGrants {
+                fleet: FleetGrants {
+                    stores: HashMap::from([(instance.clone(), store)]),
+                    remote: access.dir().to_owned(),
+                },
+                local: access.access(),
+            });
+            let definition = DefinitionRef {
+                id: "harwness.agent.fixture-uia@1".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"definition"),
+            };
+            let catalog = Arc::new(PersonalUiaCatalog::open(&access.dir().join("catalog"))?);
+            catalog.compare_and_set(
+                None,
+                &PersonalUiaRecord {
+                    instance: instance.key.clone(),
+                    coordinator_node: node.clone(),
+                    coordinator_key: key,
+                    canonical_session: SessionId::try_from_str("personal-session")?,
+                    definition: definition.clone(),
+                    config_revision: NonZeroU64::MIN,
+                    model_route: None,
+                    profile_policy: None,
+                    created_at: None,
+                    lifecycle: Default::default(),
+                },
+            )?;
+            host.install_user_memberships(access.registry.clone())?;
+            host.install_persistent_uia_admission(
+                AssistantTrust {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: key,
+                    coordinator: node,
+                    coordinator_key_fingerprint: key,
+                },
+                grants.clone(),
+            )?;
+            let transcripts = TranscriptStore::new(&access.dir().join("transcripts"));
+            host.install_persistent_uia_writers(
+                catalog,
+                vec![(instance.clone(), Arc::new(transcripts))],
+            )?;
+            let conversation = Arc::new(Conversation::default());
+            host.install_persistent_uia_history_v2(conversation.clone())?;
+            host.install_persistent_uia_submit_v2(conversation.clone())?;
+            host.install_persistent_uia_presentation(Arc::new(Shown(definition)))?;
+            host.install_persistent_uia_local(Arc::new(access.access()))?;
+            let serving = Arc::new(watch::channel(true).0);
+            let running = Arc::clone(&serving);
+            let desk = LocalDesk {
+                host,
+                mount: LocalMount {
+                    access: access.access(),
+                    instances: Arc::from([instance.clone()]),
+                },
+                serving: Arc::new(move || *running.borrow()),
+            };
+            Ok(Self {
+                access,
+                desk,
+                conversation,
+                grants,
+                instance,
+                phone,
+                serving,
+            })
+        }
+
+        fn dial(&self) -> TestResult<Wire> {
+            let (client, served) = UnixStream::pair()?;
+            tokio::spawn(self.desk.clone().receive(served));
+            Ok(Wire::new(client))
+        }
+
+        async fn greet(&self, profile: &str, instance: &str) -> TestResult<(Wire, LocalReply)> {
+            let wire = self.dial()?;
+            let open = LocalRequest::Open {
+                version: WIRE_VERSION,
+                profile: profile.into(),
+                instance: AssistantInstanceId::parse(instance)?,
+            };
+            let reply = ask(&wire, &open).await?;
+            Ok((wire, reply))
+        }
+
+        async fn visit(&self) -> TestResult<Wire> {
+            match self.greet(PROFILE, "uia-example").await? {
+                (wire, LocalReply::Opened { .. }) => Ok(wire),
+                _ => Err("the owner was refused".into()),
+            }
+        }
+
+        async fn refusal(&self, profile: &str, instance: &str) -> TestResult<Refusal> {
+            match self.greet(profile, instance).await? {
+                (_, LocalReply::Refused { code }) => Ok(code),
+                _ => Err("expected a refusal".into()),
+            }
+        }
+    }
+
+    async fn ask(wire: &Wire, request: &LocalRequest) -> TestResult<LocalReply> {
+        wire.ask(request).await?;
+        Ok(wire.reply().await?.ok_or("closed")?)
+    }
+
+    async fn newest(wire: &Wire) -> TestResult<u64> {
+        let request = LocalRequest::History {
+            before: None,
+            limit: NonZeroU16::MIN,
+        };
+        match ask(wire, &request).await? {
+            LocalReply::History {
+                proof: Some(proof), ..
+            } => Ok(proof),
+            _ => Err("missing page".into()),
+        }
+    }
+
+    fn submit(proof: u64, id: &str) -> LocalRequest {
+        LocalRequest::Submit {
+            proof,
+            request_id: id.into(),
+            text: "hello".into(),
+        }
+    }
+
+    #[test]
+    fn each_side_decides_only_for_its_own_members() -> TestResult {
+        let gateway = Gateway::open()?;
+        let verified = gateway.access.allow()?;
+        let (grants, instance) = (&gateway.grants, &gateway.instance);
+        let (local, phone) = (&verified.proof.member, &gateway.access.owner);
+
+        let grant = grants.current_grant(instance, local)?.ok_or("local")?;
+        assert_eq!(grant.capabilities, LocalGrants::RIGHTS);
+        assert!(grant.settings_scope.is_none() && grant.lifecycle_scope.is_none());
+        assert_eq!(grant.expires_at, UNTIL_REVOKED);
+        // The device store knows nothing of the local member.
+        assert!(grants.fleet.current_grant(instance, local)?.is_none());
+
+        let ran = |member: &VerifiedUserMembership, revision, capability| {
+            let mut ran = false;
+            let result = grants.with_current_delivery(
+                instance,
+                member,
+                revision,
+                UNTIL_REVOKED,
+                capability,
+                &mut || {
+                    ran = true;
+                    Ok(())
+                },
+            );
+            result.is_ok() && ran
+        };
+        let read = AssistantCapability::ReadConversation;
+        assert!(ran(local, verified.revision, read));
+        assert!(!ran(
+            local,
+            verified.revision,
+            AssistantCapability::ObserveActivity
+        ));
+        let mut never =
+            || -> Result<(), HostError> { Err(HostError::Denied("must not run".into())) };
+        assert!(matches!(
+            grants.with_current_notebook_delivery(
+                instance,
+                local,
+                verified.revision,
+                UNTIL_REVOKED,
+                &mut never,
+            ),
+            Err(HostError::Revoked)
+        ));
+        let soon = Timestamp::now();
+        assert!(matches!(
+            grants.with_current_send(instance, local, verified.revision, soon, &mut never),
+            Err(HostError::Revoked)
+        ));
+
+        // Withdrawing ends the local side and leaves the phone alone.
+        gateway.access.withdraw()?;
+        assert!(grants.current_grant(instance, local)?.is_none());
+        assert!(!ran(local, verified.revision, read));
+        assert!(grants.current_grant(instance, phone)?.is_some());
+        assert!(ran(phone, gateway.phone, read));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_conversation_names_one_fixed_reason() -> TestResult {
+        let gateway = Gateway::open()?;
+        assert_eq!(gateway.refusal(PROFILE, "uia-example").await?, Refusal::Off);
+        // Allowed while the gateway runs. No restart is needed.
+        gateway.access.allow()?;
+        gateway.visit().await?;
+        assert_eq!(
+            gateway.refusal("work", "uia-example").await?,
+            Refusal::WrongProfile
+        );
+        assert_eq!(
+            gateway.refusal(PROFILE, "uia-other").await?,
+            Refusal::WrongInstance
+        );
+        gateway
+            .access
+            .devices
+            .mark_revoked(&gateway.access.owner.device)?;
+        assert_eq!(
+            gateway.refusal(PROFILE, "uia-example").await?,
+            Refusal::Changed
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_proof_sends_exactly_one_message() -> TestResult {
+        let gateway = Gateway::open()?;
+        gateway.access.allow()?;
+        let wire = gateway.visit().await?;
+        let sent = || gateway.conversation.sent.load(Ordering::SeqCst);
+
+        // Without a page there is nothing to send on.
+        assert!(matches!(
+            ask(&wire, &submit(1, "early")).await?,
+            LocalReply::Refused { .. }
+        ));
+        let old = newest(&wire).await?;
+        let proof = newest(&wire).await?;
+        assert!(matches!(
+            ask(&wire, &submit(old, "stale")).await?,
+            LocalReply::Refused { .. }
+        ));
+        assert_eq!(sent(), 0);
+        assert!(matches!(
+            ask(&wire, &submit(proof, "used-up")).await?,
+            LocalReply::Refused { .. }
+        ));
+        let proof = newest(&wire).await?;
+        assert!(matches!(
+            ask(&wire, &submit(proof, "first")).await?,
+            LocalReply::Submitted {
+                outcome: AssistantSubmitV2Outcome::Completed { .. }
+            }
+        ));
+        assert!(matches!(
+            ask(&wire, &submit(proof, "second")).await?,
+            LocalReply::Refused { .. }
+        ));
+        assert_eq!(sent(), 1);
+        // Only the message which was really tried got its origin recorded.
+        assert_eq!(known_origins(gateway.access.dir()).len(), 1);
+
+        // The numbers of one connection mean nothing on another one.
+        let proof = newest(&wire).await?;
+        let other = gateway.visit().await?;
+        assert!(matches!(
+            ask(&other, &submit(proof, "third")).await?,
+            LocalReply::Refused { .. }
+        ));
+        assert_eq!(sent(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawing_and_shutdown_end_an_open_connection() -> TestResult {
+        let gateway = Gateway::open()?;
+        gateway.access.allow()?;
+        let wire = gateway.visit().await?;
+        newest(&wire).await?;
+        gateway.access.withdraw()?;
+        let status = ask(&wire, &LocalRequest::Status {}).await?;
+        assert!(matches!(
+            status,
+            LocalReply::Refused { code: Refusal::Off }
+        ));
+
+        gateway.access.allow()?;
+        let wire = gateway.visit().await?;
+        gateway.serving.send_replace(false);
+        let status = ask(&wire, &LocalRequest::Status {}).await?;
+        assert!(matches!(status, LocalReply::Refused { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_phone_and_this_server_share_the_session_but_no_message_id() -> TestResult {
+        let gateway = Gateway::open()?;
+        gateway.access.allow()?;
+        let live: Serving = Arc::new(|| true);
+        let connection = gateway
+            .desk
+            .host
+            .connect_persistent_uia_local(
+                rustix::process::geteuid().as_raw(),
+                Arc::clone(&live),
+                local_gate(gateway.access.dir(), live),
+            )
+            .await?;
+        let local = connection.identity().clone();
+        let mut phone = local.clone();
+        phone.device = Some(gateway.access.owner.device.clone());
+        phone.authenticated_node = Some(gateway.access.owner.node.clone());
+        phone.authenticated_key_fingerprint = Some(gateway.access.owner.key_fingerprint);
+        let client = ItemId::try_from_str("same-request")?;
+        let id = |identity| {
+            canonical_persistent_uia_user_message_id(&gateway.instance.key, identity, &client)
+        };
+        assert_ne!(id(&local)?, id(&phone)?);
+        assert_eq!(id(&local)?, id(&local)?);
+
+        // Both read the one mounted conversation, not a copy.
+        let read = connection
+            .persistent_uia_history_v2(AssistantHistoryV2Query {
+                instance_id: gateway.instance.key.instance_id.clone(),
+                config_revision: NonZeroU64::MIN,
+                thread_id: None,
+                before: None,
+                limit: NonZeroU16::MIN,
+            })
+            .await?;
+        assert!(read.page.instance == gateway.instance);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_socket_needs_the_lease_and_removes_only_itself() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let gateway = Gateway::open()?;
+        gateway.access.allow()?;
+        let path = gateway.access.dir().join(DIRECTORY).join(SOCKET);
+        let (_stop, shutdown) = watch::channel(false);
+        let parked = tokio::spawn(std::future::pending::<()>());
+        let start = |lease: &Option<GatewayLease>| {
+            let host = Arc::clone(&gateway.desk.host);
+            let mount = gateway.desk.mount.clone();
+            mount.start(host, shutdown.clone(), parked.abort_handle(), lease)
+        };
+        assert!(start(&None).is_none() && !path.exists());
+
+        let lease = try_claim_host(gateway.access.dir())?;
+        let service = start(&lease).ok_or("socket")?;
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        let wire = Wire::new(UnixStream::connect(&path).await?);
+        let open = LocalRequest::Open {
+            version: WIRE_VERSION,
+            profile: PROFILE.into(),
+            instance: gateway.instance.key.instance_id.clone(),
+        };
+        assert!(matches!(
+            ask(&wire, &open).await?,
+            LocalReply::Opened { .. }
+        ));
+
+        // A later socket at the same place belongs to somebody else.
+        std::fs::remove_file(&path)?;
+        let later = UnixListener::bind(&path)?;
+        drop(service);
+        assert!(path.exists());
+        drop(later);
+        let service = start(&lease).ok_or("a stale own socket is replaced")?;
+        drop(service);
+        assert!(!path.exists());
+
+        // Anything which is no socket stays, and nothing is served.
+        std::fs::write(&path, b"")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert!(start(&lease).is_none() && path.exists());
+        parked.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_opening_ends_the_first_host() -> TestResult {
+        let gateway = Gateway::open()?;
+        let host = &gateway.desk.host;
+        let epoch = NonZeroU64::new(host.epoch()).ok_or("epoch")?;
+        let state = gateway.access.dir().join("host");
+        assert!(host.admits_owner_epoch(epoch));
+        let second = SessionHost::open(
+            HostConfig::new(state.clone()),
+            Arc::new(NoOrdinaryTurns),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
+        )?;
+        assert!(second.epoch() > epoch.get());
+        assert!(!host.admits_owner_epoch(epoch));
+        assert_eq!(
+            RecordStore::new(&state).durable_epoch()?.get(),
+            second.epoch()
+        );
+        Ok(())
+    }
 }

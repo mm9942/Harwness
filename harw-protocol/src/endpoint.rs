@@ -35,6 +35,9 @@ pub const BUNDLE_FORMAT: u16 = 1;
 pub const MAX_BUNDLE_BYTES: usize = 6 * 1024;
 /// Captures which one bundle describes.
 pub const MAX_BUNDLE_CAPTURES: usize = 4;
+/// Without a new step for this long a running turn counts as standing still.
+/// The comparison of two sources uses the same limit.
+pub const QUIET_MS: u64 = 10_000;
 
 /// The verified directory with presence. Released hosts refuse a second
 /// feature name in hello, so this name appears only in an acknowledgement.
@@ -193,7 +196,10 @@ impl EndpointDescriptor {
                 DiagnosticOperation::StartCaptureV2 { duration_secs, .. } => {
                     *duration_secs <= self.remaining_secs
                 }
-                DiagnosticOperation::InspectV2 { .. } => self.kind == EndpointKind::Server,
+                // A phone answers only for the session named in the terms.
+                DiagnosticOperation::InspectV2 { .. } => {
+                    self.kind == EndpointKind::Server || terms.session.is_some()
+                }
                 DiagnosticOperation::StartCorrelated { duration_secs, .. } => {
                     correlates(self.kind, self.domain) && *duration_secs <= self.remaining_secs
                 }
@@ -289,6 +295,11 @@ pub struct GrantTerms {
     pub sensitivity: DiagnosticSensitivity,
     pub max_events: u16,
     pub max_bytes: u32,
+    /// The one session of a phone which may be inspected, chosen on that
+    /// phone. A server names its session elsewhere and leaves this empty. An
+    /// older viewer refuses the field, so the host never passes it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
 }
 
 impl GrantTerms {
@@ -311,6 +322,7 @@ impl GrantTerms {
             },
             max_events: if allow_capture { MAX_CAPTURE_EVENTS } else { 0 },
             max_bytes: if allow_capture { MAX_CAPTURE_BYTES } else { 0 },
+            session: None,
         }
     }
 
@@ -331,6 +343,10 @@ impl GrantTerms {
             } else {
                 self.max_events == 0 && self.max_bytes == 0
             }
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|session| self.rights.read && visible_identifier(session.as_str()))
     }
 
     /// Rights and budgets only. The descriptor states the remaining time.
@@ -362,9 +378,11 @@ impl GrantTerms {
                 | DiagnosticOperation::Unsubscribe { .. } => self.rights.subscribe,
                 DiagnosticOperation::Status
                 | DiagnosticOperation::Snapshot { .. }
-                | DiagnosticOperation::Inspect { .. }
-                | DiagnosticOperation::InspectV2 { .. }
                 | DiagnosticOperation::Capabilities => self.rights.read,
+                DiagnosticOperation::Inspect { session }
+                | DiagnosticOperation::InspectV2 { session } => {
+                    self.rights.read && self.session.as_ref().is_none_or(|exact| exact == session)
+                }
                 // Valid terms with this right also name a file as destination.
                 DiagnosticOperation::BundlePreview { .. }
                 | DiagnosticOperation::BundleExport { .. } => self.rights.export,
@@ -589,11 +607,14 @@ impl EndpointDescriptorV2 {
                         && operation.valid()
                         && correlates(self.kind, self.domain)
                 }
+                // The host checks the exact session of a phone against the
+                // terms, as it does with the budgets.
                 DiagnosticOperation::InspectV2 { .. } => {
                     self.protocol >= 2
                         && self.rights.read
-                        && self.kind == EndpointKind::Server
                         && operation.valid()
+                        && (self.kind == EndpointKind::Server
+                            || self.features.contains(&EndpointFeature::Inspect))
                 }
                 DiagnosticOperation::BundlePreview { retention_secs, .. } => {
                     self.protocol >= 2
@@ -652,7 +673,8 @@ pub enum DiagnosticOperation {
         max_events: u16,
         max_bytes: u32,
     },
-    /// Everything known about one shared session. Requires v2 and a server.
+    /// Everything known about one shared session. Requires v2, and a server or
+    /// a phone whose terms name this session.
     InspectV2 {
         session: SessionId,
     },
@@ -1004,6 +1026,35 @@ pub enum ProviderClass {
     Remote,
 }
 
+/// Why a session does not move. A closed name which every viewer derives by
+/// itself. It is never sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    Approval,
+    Question,
+    Child,
+    Queue,
+    /// The model request was sent, but nothing came back yet.
+    ModelStart,
+    /// The model answered and then went quiet.
+    ModelOutput,
+    /// The turn runs, but no new step was seen for [`QUIET_MS`].
+    NoProgress,
+    Connection,
+    Interrupted,
+    Failed,
+    Closed,
+}
+
+/// The value unless it belongs to an earlier turn or model round.
+fn current<T>(observed: &Observed<T>) -> Option<&T> {
+    match observed {
+        Observed::Stale { .. } => None,
+        _ => observed.value(),
+    }
+}
+
 /// Why the one shared session waits. No text, title or name of a tool,
 /// model or provider is included.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1040,6 +1091,67 @@ impl SessionInspect {
                 .provider_stage
                 .value()
                 .is_none_or(|stage| stage.is_provider())
+    }
+
+    /// The proven reason why the session does not move. `None` without one, so
+    /// look at `state` to tell "not waiting" from "unknown". The age is the
+    /// `last_event_age_ms` of the same answer.
+    #[must_use]
+    pub fn wait_reason(&self, last_event_age_ms: Option<u64>) -> Option<WaitReason> {
+        let state = current(&self.state);
+        match state {
+            Some(HostedState::Closed) => return Some(WaitReason::Closed),
+            Some(HostedState::Failed) => return Some(WaitReason::Failed),
+            Some(HostedState::Interrupted) => return Some(WaitReason::Interrupted),
+            _ => {}
+        }
+        let stage = current(&self.stage);
+        if let Some(Some(pending)) = current(&self.approval) {
+            return Some(match pending.kind {
+                ApprovalClass::Question => WaitReason::Question,
+                ApprovalClass::Command | ApprovalClass::Patch | ApprovalClass::Tool => {
+                    WaitReason::Approval
+                }
+            });
+        }
+        if state == Some(&HostedState::WaitingForApproval)
+            || stage == Some(&DiagnosticStage::WaitingForApproval)
+        {
+            return Some(WaitReason::Approval);
+        }
+        if state == Some(&HostedState::WaitingForChild) {
+            return Some(WaitReason::Child);
+        }
+        if matches!(
+            stage,
+            Some(
+                DiagnosticStage::Detached
+                    | DiagnosticStage::Reattach
+                    | DiagnosticStage::ConnectionError
+                    | DiagnosticStage::Disconnected
+            )
+        ) {
+            return Some(WaitReason::Connection);
+        }
+        match state {
+            Some(HostedState::Queued { .. }) => Some(WaitReason::Queue),
+            Some(HostedState::Running) => {
+                let quiet = |age: Option<u64>| age.is_some_and(|age| age >= QUIET_MS);
+                let model = current(&self.provider_stage);
+                if model == Some(&DiagnosticStage::ProviderRequestStarted)
+                    && quiet(self.provider_stage.age_ms())
+                {
+                    Some(WaitReason::ModelStart)
+                } else if !quiet(last_event_age_ms) {
+                    None
+                } else if model == Some(&DiagnosticStage::ProviderFirstByte) {
+                    Some(WaitReason::ModelOutput)
+                } else {
+                    Some(WaitReason::NoProgress)
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1611,6 +1723,12 @@ pub enum EndpointRequest {
     ActFor {
         requester: DiagnosticRequester,
     },
+    /// Which session of this phone may the viewer inspect? Answered by the
+    /// host from the grant, never by the phone. Ask only for a row with
+    /// [`EndpointFeature::Inspect`]. An older host refuses it as unknown.
+    SharedSession {
+        target: EndpointRef,
+    },
 }
 
 #[must_use]
@@ -1689,7 +1807,7 @@ impl EndpointRequest {
                         EndpointPresence::Starting | EndpointPresence::Suspended
                     )
             }
-            Self::Withdraw { target } => target.valid(),
+            Self::Withdraw { target } | Self::SharedSession { target } => target.valid(),
             Self::OfferStanding {
                 runtime_epoch,
                 grant_revision,
@@ -1738,7 +1856,9 @@ impl EndpointRequest {
             | Self::Poll { .. }
             | Self::StandingPeers
             | Self::OfferStanding { .. }
-            | Self::WithdrawStanding { .. } => false,
+            | Self::WithdrawStanding { .. }
+            // A person names the session to an assistant.
+            | Self::SharedSession { .. } => false,
         }
     }
 
@@ -1758,6 +1878,7 @@ impl EndpointRequest {
                 | Self::WithdrawStanding { .. }
                 | Self::Extend
                 | Self::ActFor { .. }
+                | Self::SharedSession { .. }
                 | Self::Query {
                     operation: DiagnosticOperation::Capabilities
                         | DiagnosticOperation::StartCaptureV2 { .. }
@@ -1843,6 +1964,11 @@ pub enum EndpointResponse {
     /// The visit now takes only what [`EndpointRequest::fits_requester`]
     /// allows.
     ActingFor,
+    /// `None` states that the grant names no session.
+    SharedSession {
+        target: EndpointRef,
+        session: Option<SessionId>,
+    },
 }
 
 /// Whether an accepted share is exactly the one that was offered.
@@ -2019,11 +2145,11 @@ impl EndpointResponse {
                     && viewer.valid()
                     && *sequence != 0
                     && operation.valid()
+                    // The phone compares the session of a full inspection with
+                    // its own terms.
                     && !matches!(
                         operation,
-                        DiagnosticOperation::Inspect { .. }
-                            | DiagnosticOperation::InspectV2 { .. }
-                            | DiagnosticOperation::Capabilities
+                        DiagnosticOperation::Inspect { .. } | DiagnosticOperation::Capabilities
                     )
             }
             (
@@ -2059,6 +2185,12 @@ impl EndpointResponse {
                 },
             ) => target == exact && presence == expected,
             (Self::Withdrawn { target }, Req::Withdraw { target: exact }) => target == exact,
+            (Self::SharedSession { target, session }, Req::SharedSession { target: exact }) => {
+                target == exact
+                    && session
+                        .as_ref()
+                        .is_none_or(|session| visible_identifier(session.as_str()))
+            }
             _ => false,
         }
     }
@@ -2513,16 +2645,238 @@ mod tests {
             operation: operation.clone(),
         };
         assert!(request.valid() && request.requires_v2());
-        let command = EndpointResponse::Command {
+        let poll = EndpointRequest::Poll {
             target: row.target.clone(),
-            viewer: viewer()?,
-            sequence: 1,
-            operation,
-        };
-        assert!(!command.valid_for(&EndpointRequest::Poll {
-            target: row.target,
             completed: None,
+        };
+        // Only a phone polls. It compares the session with its own terms.
+        for (operation, allowed) in [
+            (operation, true),
+            (
+                DiagnosticOperation::Inspect {
+                    session: SessionId::try_from_str("session")?,
+                },
+                false,
+            ),
+            (DiagnosticOperation::Capabilities, false),
+        ] {
+            let command = EndpointResponse::Command {
+                target: row.target.clone(),
+                viewer: viewer()?,
+                sequence: 1,
+                operation,
+            };
+            assert_eq!(command.valid_for(&poll), allowed);
+        }
+        Ok(())
+    }
+
+    fn naming(session: &str) -> Result<GrantTerms, Box<dyn std::error::Error>> {
+        Ok(GrantTerms {
+            session: Some(SessionId::try_from_str(session)?),
+            ..GrantTerms::legacy(false)
+        })
+    }
+
+    #[test]
+    fn terms_without_a_session_keep_their_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let rights =
+            r#""rights":{"read":true,"subscribe":true,"capture":false,"export":false,"action":false}"#;
+        let rest = r#""destinations":["viewer"],"sensitivity":"status","max_events":0,"max_bytes":0"#;
+        assert_eq!(
+            serde_json::to_string(&GrantTerms::legacy(false))?,
+            format!("{{{rights},{rest}}}")
+        );
+        let terms = naming("session")?;
+        let text = serde_json::to_string(&terms)?;
+        assert_eq!(text, format!(r#"{{{rights},{rest},"session":"session"}}"#));
+        assert_eq!(serde_json::from_str::<GrantTerms>(&text)?, terms);
+        assert_eq!(
+            serde_json::from_str::<GrantTerms>(&format!("{{{rights},{rest}}}"))?,
+            GrantTerms::legacy(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_phone_is_inspected_for_the_one_named_session_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let full = |session: &str| {
+            Ok::<_, Box<dyn std::error::Error>>(DiagnosticOperation::InspectV2 {
+                session: SessionId::try_from_str(session)?,
+            })
+        };
+        let short = DiagnosticOperation::Inspect {
+            session: SessionId::try_from_str("session")?,
+        };
+        let terms = naming("session")?;
+        assert!(terms.valid() && terms.allows(&full("session")?));
+        assert!(!terms.allows(&full("other")?));
+        assert!(terms.allows(&DiagnosticOperation::Status));
+        for wrong in ["a\nb", " session"] {
+            assert!(!naming(wrong).is_ok_and(|terms| terms.valid()));
+        }
+        let mut unreadable = terms.clone();
+        unreadable.rights.read = false;
+        assert!(!unreadable.valid() && !unreadable.allows(&full("session")?));
+
+        let mut row = phone("phone")?;
+        let v1 = row.to_v1();
+        assert!(v1.allows_under(&terms, &full("session")?));
+        assert!(!v1.allows_under(&terms, &full("other")?));
+        assert!(!v1.allows_under(&terms, &short));
+        assert!(!v1.allows_under(&GrantTerms::legacy(false), &full("session")?));
+        assert!(!v1.allows(&short) && !v1.allows(&full("session")?));
+
+        assert!(!row.allows(&full("session")?));
+        row.features.push(EndpointFeature::Inspect);
+        assert!(row.valid() && row.allows(&full("session")?) && !row.allows(&short));
+        row.protocol = 1;
+        assert!(!row.allows(&full("session")?));
+
+        let grant = StandingGrant {
+            terms,
+            ..standing(false)?
+        };
+        assert!(grant.valid() && offer_standing(grant).valid());
+        Ok(())
+    }
+
+    #[test]
+    fn the_host_names_the_shared_session_of_one_target() -> Result<(), Box<dyn std::error::Error>> {
+        let request = EndpointRequest::SharedSession {
+            target: target("phone")?,
+        };
+        let reference = r#"{"node":"phone","runtime_epoch":3,"grant_revision":4,"route_epoch":5}"#;
+        assert_eq!(
+            serde_json::to_string(&request)?,
+            format!(r#"{{"request":"shared_session","target":{reference}}}"#)
+        );
+        assert!(request.valid() && request.requires_v2());
+        let answer = |name: &str, session| {
+            Ok::<_, Box<dyn std::error::Error>>(EndpointResponse::SharedSession {
+                target: target(name)?,
+                session,
+            })
+        };
+        let session = SessionId::try_from_str("session")?;
+        let named = answer("phone", Some(session.clone()))?;
+        assert_eq!(
+            serde_json::to_string(&named)?,
+            format!(r#"{{"response":"shared_session","target":{reference},"session":"session"}}"#)
+        );
+        assert!(named.valid_for(&request) && answer("phone", None)?.valid_for(&request));
+        assert!(!answer("other", Some(session))?.valid_for(&request));
+        assert!(!named.valid_for(&EndpointRequest::Withdraw {
+            target: target("phone")?,
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wait_reason_needs_a_current_proof() -> Result<(), Box<dyn std::error::Error>> {
+        use DiagnosticStage as Stage;
+        use WaitReason as Reason;
+        fn known<T>(value: T) -> Observed<T> {
+            Observed::Known { value, age_ms: 0 }
+        }
+        let of = |state, stage| {
+            Ok::<_, Box<dyn std::error::Error>>(SessionInspect {
+                state,
+                stage,
+                approval: Observed::Unknown,
+                jobs: Observed::Unknown,
+                provider_stage: Observed::Unknown,
+                ..inspection("session")?
+            })
+        };
+        for (state, reason) in [
+            (HostedState::Idle, None),
+            (HostedState::Running, None),
+            (HostedState::WaitingForApproval, Some(Reason::Approval)),
+            (HostedState::WaitingForChild, Some(Reason::Child)),
+            (HostedState::Queued { depth: 2 }, Some(Reason::Queue)),
+            (HostedState::Interrupted, Some(Reason::Interrupted)),
+            (HostedState::Failed, Some(Reason::Failed)),
+            (HostedState::Closed, Some(Reason::Closed)),
+        ] {
+            let inspect = of(known(state), Observed::Unknown)?;
+            assert_eq!(inspect.wait_reason(None), reason);
+        }
+        assert_eq!(
+            of(Observed::Unknown, Observed::Unknown)?.wait_reason(Some(u64::MAX)),
+            None
+        );
+        let stale = of(
+            Observed::Stale {
+                value: HostedState::Failed,
+                age_ms: 0,
+            },
+            Observed::Stale {
+                value: Stage::ConnectionError,
+                age_ms: 0,
+            },
+        )?;
+        assert_eq!(stale.wait_reason(Some(QUIET_MS)), None);
+
+        for stage in [
+            Stage::Detached,
+            Stage::Reattach,
+            Stage::ConnectionError,
+            Stage::Disconnected,
+        ] {
+            let inspect = of(Observed::Unknown, known(stage))?;
+            assert_eq!(inspect.wait_reason(None), Some(Reason::Connection));
+        }
+
+        let mut waiting = of(known(HostedState::Running), Observed::Unknown)?;
+        for (kind, reason) in [
+            (ApprovalClass::Question, Reason::Question),
+            (ApprovalClass::Command, Reason::Approval),
+            (ApprovalClass::Patch, Reason::Approval),
+            (ApprovalClass::Tool, Reason::Approval),
+        ] {
+            let pending = Some(PendingApproval {
+                id: ApprovalId::try_from_str("approval")?,
+                kind,
+            });
+            waiting.approval = Observed::Partial {
+                value: pending.clone(),
+                age_ms: 0,
+            };
+            assert_eq!(waiting.wait_reason(None), Some(reason));
+            waiting.approval = Observed::Stale {
+                value: pending,
+                age_ms: 0,
+            };
+            assert_eq!(waiting.wait_reason(None), None);
+        }
+
+        let mut running = of(known(HostedState::Running), Observed::Unknown)?;
+        assert_eq!(running.wait_reason(Some(QUIET_MS - 1)), None);
+        assert_eq!(
+            running.wait_reason(Some(QUIET_MS)),
+            Some(Reason::NoProgress)
+        );
+        let model = |value, age_ms| Observed::Known { value, age_ms };
+        running.provider_stage = model(Stage::ProviderRequestStarted, QUIET_MS - 1);
+        assert_eq!(running.wait_reason(None), None);
+        running.provider_stage = model(Stage::ProviderRequestStarted, QUIET_MS);
+        assert_eq!(running.wait_reason(None), Some(Reason::ModelStart));
+        running.provider_stage = model(Stage::ProviderFirstByte, QUIET_MS);
+        assert_eq!(running.wait_reason(Some(0)), None);
+        assert_eq!(
+            running.wait_reason(Some(QUIET_MS)),
+            Some(Reason::ModelOutput)
+        );
+        running.provider_stage = Observed::Stale {
+            value: Stage::ProviderRequestStarted,
+            age_ms: QUIET_MS,
+        };
+        assert_eq!(
+            running.wait_reason(Some(QUIET_MS)),
+            Some(Reason::NoProgress)
+        );
         Ok(())
     }
 
@@ -3520,6 +3874,9 @@ mod tests {
             Req::StandingPeers,
             offer_standing(standing(true)?),
             Req::WithdrawStanding { id: 7 },
+            Req::SharedSession {
+                target: target("phone")?,
+            },
         ] {
             assert!(request.valid() && !request.fits_requester(), "{request:?}");
         }

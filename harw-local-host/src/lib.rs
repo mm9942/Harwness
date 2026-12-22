@@ -393,6 +393,10 @@ pub fn enable_child_relay(assembly: &RuntimeAssembly) {
 /// assembly is built, because the build binds the session to its project. A
 /// binding that cannot be read counts as a project with its own memory: then
 /// only the chat's own model or an explicit choice sees the text.
+///
+/// The chat's own model is the one selected in the session, else the one its
+/// turns use without a selection: the pin of `model` or, for a router, which
+/// has none, the configured `default_model` of its default provider.
 #[must_use]
 pub fn hosted_title_job(
     assembly: &RuntimeAssembly,
@@ -409,6 +413,9 @@ pub fn hosted_title_job(
         harw_session_store::session_part(sessions_root, session_id),
         Ok(None)
     );
+    let own_model = model
+        .pinned_model_id()
+        .or_else(|| config.harness.default_model.clone());
     let records = RecordStore::new(host_state_dir);
     let id = session_id.clone();
     let job = HostedTitleJob {
@@ -424,7 +431,7 @@ pub fn hosted_title_job(
         still_open: Arc::new(move || is_untitled_and_open(&records, &id)),
     };
     Some(Box::new(move |prompt: TitlePrompt| {
-        job.spawn(prompt.first_message, prompt.model);
+        job.spawn(prompt.first_message, prompt.model.or(own_model));
     }))
 }
 
@@ -2789,27 +2796,39 @@ mod tests {
         Ok(())
     }
 
-    /// Answers every call with the same text and counts the title requests. It
-    /// names a model, which a title job needs.
-    #[derive(Default)]
-    struct NamedModel(std::sync::atomic::AtomicUsize);
+    /// [`config_in`] with a default model, as every real profile has one.
+    fn config_with_default_model(root: &Path) -> TestResult<LocalHostConfig> {
+        let config = config_in(root)?;
+        std::fs::write(
+            config.home.join("profiles/default/config.toml"),
+            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\ndefault_model = \"named-model\"\n",
+        )?;
+        Ok(config)
+    }
 
-    impl NamedModel {
-        fn title_requests(&self) -> usize {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
+    /// Answers every call with the same text and notes the model of each title
+    /// request. It pins no model, like the router of a real host.
+    #[derive(Default)]
+    struct RoutedModel(std::sync::Mutex<Vec<Option<String>>>);
+
+    impl RoutedModel {
+        fn title_requests(&self) -> Vec<Option<String>> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         }
     }
 
-    impl ModelProvider for NamedModel {
+    impl ModelProvider for RoutedModel {
         fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
             if request.system_prompt.starts_with("Erzeuge einen Titel") {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request.model_id.map(|id| id.as_str().to_owned()));
             }
             Box::pin(async { Ok(harw_core::ModelResponse::text("Garden plan")) })
-        }
-
-        fn pinned_model_id(&self) -> Option<String> {
-            Some("named-model".to_owned())
         }
     }
 
@@ -2828,8 +2847,8 @@ mod tests {
         use std::time::Duration;
 
         let temp = tempfile::tempdir()?;
-        let model = Arc::new(NamedModel::default());
-        let host = LocalHost::open_client(config_in(temp.path())?, model.clone())?;
+        let model = Arc::new(RoutedModel::default());
+        let host = LocalHost::open_client(config_with_default_model(temp.path())?, model.clone())?;
         let port = host.connect_owner()?;
         port.hello(hello()).await?;
         let id = port.create(CreateParams::default()).await?.session_id;
@@ -2845,7 +2864,9 @@ mod tests {
         })
         .await??;
         assert_eq!(title, "Garden plan");
-        assert_eq!(model.title_requests(), 1);
+        // The model the chat's own turns use, and only one request.
+        let once = [Some("named-model".to_owned())];
+        assert_eq!(model.title_requests(), once);
 
         port.rename(RenameParams {
             session_id: id.clone(),
@@ -2854,8 +2875,11 @@ mod tests {
         .await?;
         let (_, second) = settled_turn(&port, &id, "second question").await?;
         drop(second);
-        assert_eq!(listed_title(&port, &id).await?.as_deref(), Some("Own title"));
-        assert_eq!(model.title_requests(), 1);
+        assert_eq!(
+            listed_title(&port, &id).await?.as_deref(),
+            Some("Own title")
+        );
+        assert_eq!(model.title_requests(), once);
         host.shutdown();
         Ok(())
     }
@@ -2863,8 +2887,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_title_given_at_creation_needs_no_title_job() -> TestResult {
         let temp = tempfile::tempdir()?;
-        let model = Arc::new(NamedModel::default());
-        let host = LocalHost::open_client(config_in(temp.path())?, model.clone())?;
+        let model = Arc::new(RoutedModel::default());
+        let host = LocalHost::open_client(config_with_default_model(temp.path())?, model.clone())?;
         let port = host.connect_owner()?;
         port.hello(hello()).await?;
         let id = port
@@ -2882,7 +2906,7 @@ mod tests {
             listed_title(&port, &id).await?.as_deref(),
             Some("Given title")
         );
-        assert_eq!(model.title_requests(), 0);
+        assert!(model.title_requests().is_empty());
         host.shutdown();
         Ok(())
     }

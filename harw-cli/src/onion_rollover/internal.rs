@@ -1248,7 +1248,10 @@ impl AgentProbeTrial {
         if let Some(error) = failure
             && self.status_failure != failure
         {
-            tracing::warn!(error, "required Agent recipient status could not be retained");
+            tracing::warn!(
+                error,
+                "required Agent recipient status could not be retained"
+            );
         }
         self.status_failure = failure;
     }
@@ -1311,7 +1314,8 @@ impl AgentProbeTrial {
             if generation <= peer.joined_high_water {
                 continue;
             }
-            let Ok((staged, committed)) = super::store::recorded_progress(&peer.journal, generation)
+            let Ok((staged, committed)) =
+                super::store::recorded_progress(&peer.journal, generation)
             else {
                 return Ok(None);
             };
@@ -1717,8 +1721,8 @@ mod tests {
     fn additional_recipients_are_optional_controller_settings() -> serde_json::Result<()> {
         let scope = serde_json::json!({
             "deployment": "deployment", "service": "internal-service", "plane": "internal",
-            "node": "owner", "transport_fingerprint": [1; 32], "tenant": "tenant",
-            "recipient_node": "agent", "recipient_fingerprint": [2; 32],
+            "node": "owner", "transport_fingerprint": vec![1; 32], "tenant": "tenant",
+            "recipient_node": "agent", "recipient_fingerprint": vec![2; 32],
             "enrollment_revision": 3, "policy_revision": 4,
             "authority_id": "authority", "authority_version": 1,
         });

@@ -21,7 +21,9 @@ use {
         AssistantAutomationAction as RunsAction, AssistantAutomationKind, AssistantAutomationReply,
         AssistantAutomationRequest, AssistantAutomationResult as RunsOutcome,
         AssistantAutomationStatus, AssistantChecklistItem, AssistantEvidenceState,
-        AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteRow,
+        AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
+        AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRelation,
+        AssistantNoteRelationKind, AssistantNoteRow,
         AssistantNotebook2Action as NotebookAction, AssistantNotebook2Change,
         AssistantNotebook2Edit as Edit, AssistantNotebook2Reply, AssistantNotebook2Request,
         AssistantNotebook2Result as NotebookOutcome, AssistantNotebook2Row,
@@ -86,6 +88,9 @@ pub enum MobilePersonalUiaWorkbenchCommand {
         choice: MobilePersonalUiaNoteScheduleChoice,
     },
     ApplyChange,
+    /// Which notes and topics are linked with the open full note. The note
+    /// stays open.
+    Related,
     /// Completed runs of one schedule. `Open` on a page of schedules reads the
     /// same.
     Runs {
@@ -133,6 +138,18 @@ pub enum MobilePersonalUiaWorkbenchResult {
         note: MobilePersonalUiaFullNote,
         content: MobilePersonalUiaNoteContent,
         schedules: Vec<MobilePersonalUiaNoteSchedule>,
+        links: Vec<MobilePersonalUiaNoteLink>,
+    },
+    /// Answers `Related`. The review still belongs to the open full note.
+    Related {
+        id: String,
+        /// False if the references could not be read, for example because
+        /// this server does not offer them. The rows are then empty.
+        available: bool,
+        rows: Vec<MobilePersonalUiaNoteRelation>,
+        /// Links of this note to deleted notes.
+        removed: u16,
+        more: bool,
     },
     /// The host accepted this preview and nothing was changed yet. Revision
     /// zero is a new note. The schedules are those to which the choice applies.
@@ -270,6 +287,45 @@ pub struct MobilePersonalUiaFullNote {
     pub editable: bool,
     /// Active schedules that use this note.
     pub schedules: u16,
+    /// Most severe link state. None if the host reported no links.
+    #[uniffi(default = None)]
+    pub link_state: Option<MobilePersonalUiaNoteLinkState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteLinkKind {
+    Memory,
+    Job,
+    Goal,
+    Task,
+    Evidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaNoteLinkState {
+    Current,
+    NeedsReview,
+    Withdrawn,
+    /// Not visible or not checked now. This never means that it is gone.
+    NotVisible,
+}
+
+/// The target itself stays on the host.
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaNoteLink {
+    pub kind: MobilePersonalUiaNoteLinkKind,
+    pub revision: Option<u64>,
+    pub current_revision: Option<u64>,
+    pub state: MobilePersonalUiaNoteLinkState,
+}
+
+/// Another note or a research topic. A topic only ever points here.
+#[derive(Clone, uniffi::Record)]
+pub struct MobilePersonalUiaNoteRelation {
+    pub topic: bool,
+    pub id: String,
+    pub incoming: bool,
+    pub state: MobilePersonalUiaNoteLinkState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -406,6 +462,7 @@ struct Binding {
     grant: NonZeroU64,
     sharing: NonZeroU64,
     valid_until: Instant,
+    expires_at: jiff::Timestamp,
     writable: bool,
     page: Page,
 }
@@ -1013,6 +1070,56 @@ impl From<AssistantNotebook2Row> for MobilePersonalUiaFullNote {
             pinned: row.pinned,
             editable: row.editable,
             schedules: row.schedules,
+            link_state: row.link_state.map(Into::into),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantNoteLinkState> for MobilePersonalUiaNoteLinkState {
+    fn from(state: AssistantNoteLinkState) -> Self {
+        match state {
+            AssistantNoteLinkState::Current => Self::Current,
+            AssistantNoteLinkState::NeedsReview => Self::NeedsReview,
+            AssistantNoteLinkState::Withdrawn => Self::Withdrawn,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantNoteLink> for MobilePersonalUiaNoteLink {
+    fn from(link: AssistantNoteLink) -> Self {
+        use AssistantNoteLinkKind as Kind;
+        use MobilePersonalUiaNoteLinkKind as MobileKind;
+        let hidden =
+            link.state == AssistantNoteLinkState::Current && link.current_revision.is_none();
+        Self {
+            kind: match link.kind {
+                Kind::Memory => MobileKind::Memory,
+                Kind::Job => MobileKind::Job,
+                Kind::Goal => MobileKind::Goal,
+                Kind::Task => MobileKind::Task,
+                Kind::Evidence => MobileKind::Evidence,
+            },
+            revision: link.revision,
+            current_revision: link.current_revision,
+            state: if hidden {
+                MobilePersonalUiaNoteLinkState::NotVisible
+            } else {
+                link.state.into()
+            },
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantNoteRelation> for MobilePersonalUiaNoteRelation {
+    fn from(row: AssistantNoteRelation) -> Self {
+        Self {
+            topic: row.kind == AssistantNoteRelationKind::Topic,
+            id: row.id,
+            incoming: row.incoming,
+            state: row.state.into(),
         }
     }
 }
@@ -1108,6 +1215,12 @@ impl MobilePersonalUiaVisit {
                 return self
                     .runs(started, saved.grant, sharing, action, Some(saved.valid_until))
                     .await;
+            }
+            if matches!(
+                (&saved.page, &command),
+                (Page::FullNote { .. }, Command::Related)
+            ) {
+                return self.related(started, saved).await;
             }
             if saved.page.full() {
                 let step = saved.notebook_action(command, started)?;
@@ -1418,6 +1531,75 @@ impl MobilePersonalUiaVisit {
         self.project_notebook(started, (action, item), reply)
     }
 
+    /// Read the references beside the open note. Its page, and what it still
+    /// allows, does not change and does not last longer.
+    async fn related(
+        &self,
+        started: Instant,
+        saved: Binding,
+    ) -> Result<MobilePersonalUiaWorkbench, Status> {
+        let Page::FullNote { id, .. } = &saved.page else {
+            return Err(Status::RefreshRequired);
+        };
+        let id = id.clone();
+        let left = saved
+            .valid_until
+            .checked_duration_since(started)
+            .and_then(|left| u64::try_from(left.as_millis()).ok())
+            .filter(|left| *left > 0)
+            .ok_or(Status::RefreshRequired)?;
+        let request = AssistantNotebook2Request {
+            instance: self.reader.expected.clone(),
+            definition: self.definition.clone(),
+            config_revision: self.config_revision,
+            grant_revision: saved.grant,
+            sharing_revision: Some(saved.sharing),
+            action: NotebookAction::Relations { id: id.clone() },
+        };
+        request.validate().map_err(|_| Status::Denied)?;
+        let mut proof = Proof {
+            grant: saved.grant,
+            sharing: saved.sharing,
+            writable: saved.writable,
+            expires_at: saved.expires_at,
+            valid_for_millis: left,
+        };
+        let (available, rows, removed, more) = match self
+            .exchange_notebook2(request, (false, Some(saved.valid_until)))
+            .await
+        {
+            Ok(reply) => {
+                let NotebookOutcome::Relations {
+                    rows,
+                    removed,
+                    more,
+                    ..
+                } = reply.result
+                else {
+                    return Err(Status::Unavailable);
+                };
+                if reply.writable != saved.writable {
+                    return Err(Status::RefreshRequired);
+                }
+                proof.valid_for_millis =
+                    left.min(super::valid_interval(reply.checked_at, reply.expires_at));
+                (true, rows, removed, more)
+            }
+            // An older host refuses this read as malformed. That says nothing
+            // about the references.
+            Err(Status::Unavailable | Status::Unsupported) => (false, Vec::new(), 0, false),
+            Err(status) => return Err(status),
+        };
+        let result = MobilePersonalUiaWorkbenchResult::Related {
+            id,
+            available,
+            rows: rows.into_iter().map(Into::into).collect(),
+            removed,
+            more,
+        };
+        self.publish(started, proof, result, Some(saved.page))
+    }
+
     fn project_notebook(
         &self,
         started: Instant,
@@ -1459,7 +1641,7 @@ impl MobilePersonalUiaVisit {
                     note,
                     content,
                     schedules,
-                    ..
+                    links,
                 },
                 NotebookAction::Get { .. },
             ) => {
@@ -1478,6 +1660,7 @@ impl MobilePersonalUiaVisit {
                         note: (*note).into(),
                         content: content.into(),
                         schedules: schedules.into_iter().map(Into::into).collect(),
+                        links: links.into_iter().map(Into::into).collect(),
                     },
                     Some(page),
                 )
@@ -1591,6 +1774,7 @@ impl MobilePersonalUiaVisit {
                     grant: proof.grant,
                     sharing: proof.sharing,
                     valid_until,
+                    expires_at: proof.expires_at,
                     writable: proof.writable,
                     page,
                 })),
@@ -1649,6 +1833,7 @@ mod tests {
             grant: NonZeroU64::MIN,
             sharing: NonZeroU64::MIN,
             valid_until: Instant::now() + Duration::from_secs(90),
+            expires_at: jiff::Timestamp::MAX,
             writable,
             page,
         }
@@ -2129,6 +2314,35 @@ mod tests {
         ] {
             assert!(!older_server(status));
         }
+    }
+
+    #[test]
+    fn a_link_out_of_sight_is_neither_current_nor_gone() {
+        use MobilePersonalUiaNoteLinkState as View;
+        let link = |state, current_revision| {
+            let target = (state != AssistantNoteLinkState::Withdrawn).then(|| "00aa".to_owned());
+            MobilePersonalUiaNoteLink::from(AssistantNoteLink {
+                kind: AssistantNoteLinkKind::Task,
+                target,
+                revision: Some(2),
+                current_revision,
+                state,
+            })
+            .state
+        };
+        assert_eq!(
+            link(AssistantNoteLinkState::Current, Some(2)),
+            View::Current
+        );
+        assert_eq!(link(AssistantNoteLinkState::Current, None), View::NotVisible);
+        assert_eq!(
+            link(AssistantNoteLinkState::NeedsReview, Some(3)),
+            View::NeedsReview
+        );
+        assert_eq!(
+            link(AssistantNoteLinkState::Withdrawn, None),
+            View::Withdrawn
+        );
     }
 
     #[test]

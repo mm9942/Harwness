@@ -60,7 +60,7 @@ impl Documents {
             entry["joined_record"] = json!(ANCHOR);
             entry["genesis_high_water"] = 1.into();
             entry["joined_lineage"] = json!(ANCHOR);
-            entry["retained_checkpoint"] = json!([7; 32]);
+            entry["retained_checkpoint"] = json!(vec![7; 32]);
             entry["provision"] = false.into();
             entry["reconcile"] = false.into();
             required.push(entry);
@@ -197,7 +197,7 @@ fn any_difference_between_the_documents_is_refused() -> TestResult {
         ("directory", |d| {
             d.settings["recipients"][1]["exchange_directory"] = "/other".into();
         }),
-        ("anchor", |d| d.roster["anchor"] = json!([3; 32])),
+        ("anchor", |d| d.roster["anchor"] = json!(vec![3; 32])),
         ("version", |d| d.roster["version"] = 9.into()),
     ];
     let root = directory()?;

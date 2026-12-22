@@ -609,8 +609,9 @@ internal class CloudTransferFiles(
                 val document = documents.find(at.uri) ?: return
                 // An unknown size does not count as empty.
                 if (!started && !at.fresh && document.size != 0L) return
-                // A paused or stopped transfer ends here as well and still needs its place.
-                if (removing()) documents.delete(document) else documents.output(at.uri).finish()
+                // A paused or stopped transfer ends here as well and still needs its place. Whoever wrote
+                // only empties it, because [removing] can mean another transfer: a cancel opens a new sink.
+                if (removing() && !started) documents.delete(document) else documents.output(at.uri).finish()
             }
         }
 

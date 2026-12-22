@@ -114,6 +114,38 @@ fn steps_view(steps: &AssistantSetupSteps) -> Value {
 
 /// One row of the overview. `detail` is None when the host does not offer it,
 /// and null in the result when it released or confirmed nothing.
+/// A plan and second opinions appear only when the host sent them. The free
+/// texts of the other assistant stay out.
+fn detail_view(detail: &AssignedIncidentDetail) -> Value {
+    let mut view = json!({
+        "observed_unix":detail.observed_unix, "candidate":detail.candidate,
+        "coverage":detail.coverage, "evidence":detail.evidence, "prior":detail.prior,
+    });
+    if let Some(plan) = &detail.containment {
+        // Explicit nulls, so an unknown value is not read as an empty one.
+        let known = plan.class.is_some() || !plan.protected.is_empty();
+        view["containment"] = json!({
+            "class":plan.class, "protected":known.then_some(&plan.protected),
+            "tasks":plan.impact.tasks, "dimensions":plan.dimensions,
+            "steps":plan.steps, "deadline_unix":plan.deadline_unix,
+        });
+    }
+    if !detail.reviews.is_empty() {
+        view["reviews"] = detail
+            .reviews
+            .iter()
+            .map(|review| {
+                json!({
+                    "author":review.author, "outcome":review.outcome, "reading":review.reading,
+                    "conclusion_included":review.conclusion_included, "stale":review.stale,
+                    "created_unix":review.created_unix,
+                })
+            })
+            .collect();
+    }
+    view
+}
+
 fn assignment_view(
     row: &AssignedIncident,
     review: Option<String>,
@@ -126,10 +158,7 @@ fn assignment_view(
         "expires":row.expires_unix, "review":review,
     });
     if let Some(detail) = detail {
-        view["detail"] = json!(detail.map(|detail| json!({
-            "observed_unix":detail.observed_unix, "candidate":detail.candidate,
-            "coverage":detail.coverage, "evidence":detail.evidence, "prior":detail.prior,
-        })));
+        view["detail"] = json!(detail.map(detail_view));
     }
     view
 }

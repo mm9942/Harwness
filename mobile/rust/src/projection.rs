@@ -70,6 +70,8 @@ pub(crate) struct SessionState {
     running_turn: Option<TurnId>,
     /// Last turn whose end this phone saw. Late frames cannot reopen it.
     ended_turn: Option<TurnId>,
+    /// End of the provider wait of the running turn. Live-only, never replayed.
+    rate_limit_until: Option<i64>,
     context: TurnContext,
     retain_context_on_refresh: bool,
     /// The pending refresh follows the end of a turn, so an attach that still
@@ -370,6 +372,7 @@ impl SessionState {
         self.clear_owner_status_scope();
         self.ready = false;
         self.replay_target = None;
+        self.rate_limit_until = None;
         self.invalidate_approval_visit();
         self.approval_replay_incomplete = false;
         self.granted = ClientCaps::NONE;
@@ -535,6 +538,7 @@ impl SessionState {
         self.partial = None;
         self.live_reasoning = None;
         self.context.active = false;
+        self.rate_limit_until = None;
     }
 
     fn end_turn(&mut self, turn_id: &TurnId) {
@@ -558,6 +562,7 @@ impl SessionState {
         self.partial = None;
         self.running_turn = None;
         self.ended_turn = None;
+        self.rate_limit_until = None;
         self.context = TurnContext::default();
         self.retain_context_on_refresh = false;
         self.refresh_after_turn_end = false;
@@ -752,6 +757,7 @@ impl SessionState {
             SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. })
             | SessionFrame::Session(SessionEvent::TurnStarted { turn_id, .. }) => {
                 self.running_turn = Some(turn_id.clone());
+                self.rate_limit_until = None;
                 self.last_turn_aborted = false;
                 if self
                     .live_reasoning
@@ -797,7 +803,18 @@ impl SessionState {
                 item: TurnItem::AssistantMessage(_),
             }) => {
                 self.partial = None;
+                self.rate_limit_until = None;
                 self.clear_visible_reasoning(turn_id);
+            }
+            // The first answer text ends a wait.
+            SessionFrame::Turn(TurnEvent::AssistantDelta { .. }) => self.rate_limit_until = None,
+            SessionFrame::RateLimit { retry_after_ms } => {
+                // Zero means due now; only an absent value ends the wait.
+                self.rate_limit_until = (*retry_after_ms).map(|ms| {
+                    jiff::Timestamp::now()
+                        .as_millisecond()
+                        .saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
+                });
             }
             SessionFrame::Turn(TurnEvent::ItemAdded {
                 turn_id,
@@ -812,6 +829,7 @@ impl SessionState {
                 self.approvals.clear_visible();
                 self.approval_replay_incomplete = false;
                 self.running_turn = None;
+                self.rate_limit_until = None;
                 return FrameAction::Closed;
             }
             SessionFrame::Session(SessionEvent::SessionError { message, .. })
@@ -1586,6 +1604,7 @@ impl SessionState {
             } else {
                 Vec::new()
             },
+            rate_limit_until_millis: self.rate_limit_until.filter(|_| online && !self.closed),
         }
     }
 }
@@ -3512,6 +3531,106 @@ mod tests {
             .into_iter()
             .map(|row| row.id)
             .collect()
+    }
+
+    fn wait(ms: Option<u64>) -> SessionFrame {
+        SessionFrame::RateLimit { retry_after_ms: ms }
+    }
+
+    fn now_millis() -> i64 {
+        jiff::Timestamp::now().as_millisecond()
+    }
+
+    /// A ready chat whose running turn t1 waits for the provider.
+    fn waiting() -> SessionState {
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, wait(Some(20_000)));
+        assert!(state.rate_limit_until.is_some());
+        state
+    }
+
+    #[test]
+    fn a_rate_limit_wait_shows_its_end_and_keeps_the_turn_cancellable() {
+        let mut state = ready(HostedState::Running);
+        feed(&mut state, 1, started());
+        let shown_rows = rows(&state);
+        let before = now_millis();
+        feed(&mut state, 2, wait(Some(20_000)));
+        let shown = snapshot(&state);
+        assert!(
+            shown
+                .rate_limit_until_millis
+                .is_some_and(|until| until >= before + 20_000)
+        );
+        assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+        assert!(shown.can_interrupt);
+        assert_eq!(rows(&state), shown_rows);
+        let offline = state.snapshot(&SessionId::from_str("s1"), false);
+        assert_eq!(offline.rate_limit_until_millis, None);
+    }
+
+    #[test]
+    fn a_new_wait_replaces_the_old_one_and_zero_means_due() {
+        let mut state = waiting();
+        let before = now_millis();
+        feed(&mut state, 3, wait(Some(5_000)));
+        let after = now_millis();
+        assert!(
+            snapshot(&state)
+                .rate_limit_until_millis
+                .is_some_and(|until| (before + 5_000..=after + 5_000).contains(&until))
+        );
+        feed(&mut state, 4, wait(Some(0)));
+        let after = now_millis();
+        assert!(
+            snapshot(&state)
+                .rate_limit_until_millis
+                .is_some_and(|until| until <= after)
+        );
+        feed(&mut state, 5, wait(Some(u64::MAX)));
+        assert_eq!(snapshot(&state).rate_limit_until_millis, Some(i64::MAX));
+        feed(&mut state, 6, wait(None));
+        assert_eq!(snapshot(&state).rate_limit_until_millis, None);
+    }
+
+    #[test]
+    fn a_rate_limit_wait_ends_with_the_turn_the_answer_or_the_attachment() {
+        let ending = [
+            start_of("t2"),
+            session_start("t2"),
+            delta("t1", "Hi"),
+            answer("t1", "a1", "Hi"),
+            turn(TurnEvent::TurnCompleted {
+                turn_id: TurnId::from_str("t1"),
+                usage: Default::default(),
+            }),
+            aborted("t1"),
+            turn(TurnEvent::TurnFailed {
+                turn_id: TurnId::from_str("t1"),
+                reason: "limit".into(),
+                retryable: false,
+            }),
+            SessionFrame::Session(SessionEvent::SessionError {
+                session_id: SessionId::from_str("s1"),
+                message: "turn failed (limit)".into(),
+                retryable: false,
+            }),
+        ];
+        for frame in ending {
+            let mut state = waiting();
+            feed(&mut state, 3, frame);
+            // The field, as a refresh would hide a stale value in the snapshot.
+            assert_eq!(state.rate_limit_until, None);
+        }
+        let mut state = waiting();
+        reattach(&mut state, at(3));
+        assert_eq!(state.rate_limit_until, None);
+
+        // The end of another turn says nothing about this wait.
+        let mut state = waiting();
+        feed(&mut state, 3, aborted("t0"));
+        assert!(state.rate_limit_until.is_some());
     }
 
     #[test]

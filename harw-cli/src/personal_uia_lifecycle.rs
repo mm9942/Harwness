@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use clap::{Args, Subcommand};
@@ -18,8 +18,11 @@ use harw_session_host::{
 };
 use harw_session_store::TranscriptStore;
 
+mod backup;
+mod bundle;
 mod handover;
 use handover::TransferLease;
+mod restore;
 pub(crate) mod retirement;
 use harw_types::{ContentDigest, DeviceId, PermissionTier};
 use retirement::{OpenWork, RetirementChoices};
@@ -38,6 +41,7 @@ use crate::{
 const RECEIVER: &str = ".personal-uia-receiver";
 const RECEIVER_REQUIRED: &str =
     "Erzeuge zuerst mit harw uia lifecycle receiver --create eine lokale Zielkennung.";
+const RESTORE_PENDING: &str = "Eine Wiederherstellung ist nicht abgeschlossen. Wiederhole restore mit derselben Bestätigung.";
 
 #[derive(Debug, Args)]
 pub struct LifecycleArgs {
@@ -75,6 +79,12 @@ enum Operation {
     /// Übernimmt den unveränderten Datenträger nach einem Gateway-Epochenwechsel.
     /// Die Instanz bleibt bis zur ausdrücklichen Aktivierung pausiert.
     Accept(Change),
+    /// Sichert den vollständigen privaten Zustand einer pausierten Instanz verschlüsselt.
+    /// Freigaben, Zugangsdaten und lokale Schlüssel sind nie enthalten.
+    Backup(BackupArgs),
+    /// Prüft eine Sicherung und stellt sie auf Bestätigung wieder her. Die Instanz
+    /// ist danach pausiert und hat keine Freigaben. Nichts wird gesendet oder wiederholt.
+    Restore(RestoreArgs),
 }
 
 #[derive(Debug, Args)]
@@ -108,6 +118,34 @@ struct RetireArgs {
     /// Lässt diese offene Arbeit unverändert. Mehrfach möglich.
     #[arg(long, value_name = "WORK_ID")]
     keep_work: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct BackupArgs {
+    #[command(flatten)]
+    change: Change,
+    /// Neue Datei außerhalb des Harwness-Verzeichnisses, nicht im Ordner des Schlüssels.
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    /// Wiederherstellungsschlüssel aus harw uia memory … spaces backup create-recovery-key.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    #[command(flatten)]
+    change: Change,
+    /// Vorhandene Sicherung.
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    /// Wiederherstellungsschlüssel dieser Sicherung.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
+    /// Bestätigt, dass kein anderes Gateway mit dieser Instanz mehr läuft oder
+    /// starten kann. Erforderlich, wenn die Instanz hier fehlt.
+    #[arg(long)]
+    previous_coordinator_retired: bool,
 }
 
 impl RetireArgs {
@@ -144,6 +182,8 @@ impl Operation {
             | Self::ResumeWork(change)
             | Self::Retire(RetireArgs { change, .. })
             | Self::Release { change, .. }
+            | Self::Backup(BackupArgs { change, .. })
+            | Self::Restore(RestoreArgs { change, .. })
             | Self::Accept(change) => Some((&change.selection, change.confirm.as_deref())),
         }
     }
@@ -151,7 +191,10 @@ impl Operation {
     fn change(&self, target: &Target) -> Result<Option<LifecycleChange>, HostError> {
         Ok(Some(match self {
             Self::Status(_) | Self::PauseWork(_) | Self::ResumeWork(_) => return Ok(None),
-            Self::Receiver { .. } => return Err(HostError::Revoked),
+            // These have their own command and are never a plain transition.
+            Self::Receiver { .. } | Self::Backup(_) | Self::Restore(_) => {
+                return Err(HostError::Revoked);
+            }
             Self::Pause(_) => LifecycleChange::Pause,
             Self::Resume(_) => LifecycleChange::Resume,
             Self::Retire(_) => LifecycleChange::Retire,
@@ -194,6 +237,8 @@ pub(crate) fn run_json(global: &GlobalArgs, args: LifecycleArgs) -> Result<Value
                 .ok_or(RECEIVER_REQUIRED)?;
             json!({"version": 1, "receiver_id": id})
         }
+        // The instance can be missing here, so it is not opened first.
+        Operation::Restore(args) => restore::run(&home, &args)?,
         operation => {
             let (selected, confirm) = operation.selection().ok_or(INVALID_CONFIRMATION)?;
             let device =
@@ -239,6 +284,17 @@ fn inspect_or_apply(
         }
         Ok(())
     };
+    if !matches!(operation, Operation::Status(_)) {
+        target.with_current_catalog(|catalog, record| {
+            if catalog.restore_pending(&record.instance)? {
+                return Err(HostError::Busy(RESTORE_PENDING.into()));
+            }
+            Ok(())
+        })?;
+    }
+    if let Operation::Backup(args) = operation {
+        return backup::run(target, args, confirm, epoch, identity);
+    }
     if let Operation::Retire(args) = operation {
         return retirement::run(target, &args.choices()?, confirm, epoch, identity);
     }
@@ -305,6 +361,9 @@ fn inspect_or_apply(
                     return Ok(value);
                 }
                 let Some(change) = change else {
+                    // Unreadable stays null, which is not the same as false.
+                    value["restore_pending"] =
+                        json!(catalog.restore_pending(&record.instance).ok());
                     return Ok(value);
                 };
                 require_local_writer(target)?;

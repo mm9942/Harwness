@@ -447,7 +447,7 @@ pub(super) async fn run(home: &Path, target: &Target, args: &Args) -> Result<Val
 }
 
 /// Withdraws the permission to investigate when the assistant is retired.
-pub(super) fn retire(directory: &std::fs::File) -> Result<(), HostError> {
+pub(super) fn retire(directory: &std::fs::File) -> Result<()> {
     requester::retire(directory)
 }
 

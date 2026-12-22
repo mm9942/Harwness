@@ -1,9 +1,16 @@
-//! Receipt adapter for an explicit, exact owner preference. Ordinary text
-//! never opens storage, marks a field dirty or causes a second model turn.
+//! Receipt adapter for an explicit, exact owner preference, and the mark that
+//! a completed turn may be a source of the daily look back. Ordinary text
+//! never marks a field dirty or causes a second model turn. It is marked only
+//! while the owner has the look back switched on, and otherwise writes nothing.
+//! The caller parses only messages that may teach. A message without a mark is
+//! never a source, because the transcript does not tell the difference.
 
 use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::AssistantOwnerWorkReference;
-use harw_session_host::AssistantAdmission;
+use harw_session_host::{
+    AssistantAdmission, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+};
+use harw_session_store::TranscriptStore;
 
 use super::*;
 
@@ -36,17 +43,17 @@ impl Queued {
     }
 }
 
-pub(crate) struct Signal {
-    client_request_id: ItemId,
-    text_digest: ContentDigest,
+/// One closed preference command of the owner.
+#[derive(Clone)]
+struct Directive {
     code: ContentDigest,
     slot: Slot,
     value: PreferenceValue,
     replaces: Option<ContentDigest>,
 }
 
-impl Signal {
-    pub(crate) fn parse(text: &str, request: &ItemId) -> Option<Self> {
+impl Directive {
+    fn parse(text: &str) -> Option<Self> {
         if text.len() > 256 || !text.starts_with('/') {
             return None;
         }
@@ -65,8 +72,6 @@ impl Signal {
             return None;
         }
         Some(Self {
-            client_request_id: request.clone(),
-            text_digest: ContentDigest::of(text.as_bytes()),
             code,
             slot,
             value,
@@ -74,9 +79,87 @@ impl Signal {
         })
     }
 
+    /// Names the setting in the ledger of the look back, never its value.
+    fn slot_key(&self) -> Result<String, HostError> {
+        Ok(format!("{}/{}", key(self.slot.field)?, key(self.slot.scope)?))
+    }
+}
+
+/// What became of a directive.
+enum Reconciled {
+    /// Applied, queued for a review, already known or no longer valid.
+    Settled,
+    /// The queue is full. `opened_gap` if this message made the slot incomplete.
+    Waits { opened_gap: bool },
+}
+
+#[derive(Clone)]
+pub(crate) struct Signal {
+    client_request_id: ItemId,
+    text_digest: ContentDigest,
+    directive: Option<Directive>,
+}
+
+impl Signal {
+    /// None only for a message without text.
+    pub(crate) fn parse(text: &str, request: &ItemId) -> Option<Self> {
+        (!text.trim().is_empty()).then(|| Self {
+            client_request_id: request.clone(),
+            text_digest: ContentDigest::of(text.as_bytes()),
+            directive: Directive::parse(text),
+        })
+    }
+
+    /// Note the message before it is sent, so that a stop between the reply
+    /// and [`Self::after_commit`] loses nothing. The turn never depends on it.
+    pub(crate) async fn announce(
+        &self,
+        home: PathBuf,
+        admission: AssistantAdmission,
+        config_revision: NonZeroU64,
+        user_message: ItemId,
+    ) {
+        let signal = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let device = &admission.member().device;
+            let target = Target::open_mounted(&home, device, admission.instance())
+                .map_err(|_| HostError::Revoked)?;
+            if target.member() != admission.member() {
+                return Err(HostError::Revoked);
+            }
+            target.with_current_work_directory_at_live_epoch(|directory, catalog, record, _| {
+                let slot = signal.slot_key()?;
+                if !target.wants_turn(directory, record, slot.is_some())?
+                    || !catalog.policy(record)?.settings.memory_capture
+                    || !may_remember(directory, &record.canonical_session)
+                    || record.config_revision != config_revision
+                {
+                    return Ok(());
+                }
+                target.expect_turn(
+                    directory,
+                    record,
+                    admission.instance(),
+                    (&signal.client_request_id, &user_message),
+                    signal.text_digest,
+                    slot,
+                )
+            })
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            // No device, field, content or source metadata in diagnostics.
+            tracing::debug!("Personal UIA message was not noted before its reply.");
+        }
+    }
+
+    fn slot_key(&self) -> Result<Option<String>, HostError> {
+        self.directive.as_ref().map(Directive::slot_key).transpose()
+    }
+
     /// The caller already committed the pair. Failure here cannot make the
     /// conversation appear unsent. The exact exported pair remains replayable
-    /// through the owner command if the host stops before reconciliation.
+    /// through the owner command, and the look back replays a noted directive.
     pub(crate) async fn after_commit(
         self,
         home: PathBuf,
@@ -97,10 +180,22 @@ impl Signal {
                 text_digest: self.text_digest,
             };
             source.validate().map_err(|_| HostError::Revoked)?;
+            let device = &admission.member().device;
+            // Ordinary text ends here while nothing wants it.
+            if self.directive.is_none() {
+                let mounted = Target::open_mounted(&home, device, admission.instance())
+                    .map_err(|_| HostError::Revoked)?;
+                let wanted = mounted.with_current_work_directory(|directory, record| {
+                    mounted.wants_turn(directory, record, false)
+                })?;
+                if !wanted {
+                    return Ok(());
+                }
+            }
             let target = handle
                 .block_on(Target::open(
                     &home,
-                    &admission.member().device,
+                    device,
                     Some(source.instance.key.instance_id.as_str()),
                 ))
                 .map_err(|_| HostError::Revoked)?;
@@ -111,6 +206,21 @@ impl Signal {
                 if !catalog.policy(record)?.settings.memory_capture {
                     return Ok(());
                 }
+                let send = target.current_send_grant()?;
+                if send.revision != admission.grant_revision()
+                    || send.expires_at != admission.expires_at()
+                    || source.instance.coordinator.epoch != epoch
+                {
+                    return Err(HostError::Revoked);
+                }
+                let slot = self.slot_key()?;
+                // A missing mark only means that the turn is no source.
+                if mark(&target, (directory, catalog, record, epoch), &source, slot).is_err() {
+                    tracing::debug!("Personal UIA turn was not marked as a source.");
+                }
+                let Some(directive) = &self.directive else {
+                    return Ok(());
+                };
                 let (snapshot, state) = store::load_learning(directory, record)?;
                 let ctx = Context {
                     home: &home,
@@ -122,14 +232,15 @@ impl Signal {
                     snapshot,
                     state,
                 };
-                let send = target.current_send_grant()?;
-                if send.revision != admission.grant_revision()
-                    || send.expires_at != admission.expires_at()
-                    || source.instance.coordinator.epoch != epoch
-                {
-                    return Err(HostError::Revoked);
+                match directive.reconcile(&ctx, &source, false)? {
+                    Reconciled::Settled => {
+                        target.settle_directive(directory, record, &source.user_message)
+                    }
+                    Reconciled::Waits { opened_gap: true } => {
+                        target.note_gap(directory, record, &source.user_message)
+                    }
+                    Reconciled::Waits { opened_gap: false } => Ok(()),
                 }
-                self.reconcile(&ctx, source)
             })
         })
         .await;
@@ -138,25 +249,68 @@ impl Signal {
             tracing::debug!("Preference receipt not consumed. Owner replay is available.");
         }
     }
+}
 
+/// Mark one completed pair after its receipt was verified once. An excluded
+/// conversation gets no mark. The caller has checked the member and the grant.
+fn mark(
+    target: &Target,
+    (directory, catalog, record, epoch): (
+        &File,
+        &PersonalUiaCatalog,
+        &PersonalUiaRecord,
+        NonZeroU64,
+    ),
+    source: &AssistantOwnerWorkReference,
+    slot: Option<String>,
+) -> Result<(), HostError> {
+    if !target.wants_turn(directory, record, slot.is_some())?
+        || !may_remember(directory, &record.canonical_session)
+    {
+        return Ok(());
+    }
+    if !crate::personal_uia_memory::matches_source(source, record, epoch) {
+        return Err(HostError::Revoked);
+    }
+    let receipt = read_persistent_uia_completed_receipt(
+        catalog,
+        record,
+        &TranscriptStore::new(&target.instance_dir().join("transcripts")),
+        target.member(),
+        PersonalUiaReceiptRequest {
+            client_request_id: &source.client_request_id,
+            user_message: &source.user_message,
+            assistant_message: &source.assistant_message,
+            text_digest: source.text_digest,
+        },
+    )?;
+    let done = (receipt.user_sequence(), receipt.witness_digest());
+    target.mark_turn(directory, record, source, slot, done)?;
+    Ok(())
+}
+
+impl Directive {
+    /// A `delayed` message is never applied at once, because the owner may have
+    /// edited the Persona since. It waits for a review instead.
     fn reconcile(
         &self,
         ctx: &Context<'_>,
-        source: AssistantOwnerWorkReference,
-    ) -> Result<(), HostError> {
-        let apply = ctx.authorized(self.slot, |policy| {
+        source: &AssistantOwnerWorkReference,
+        delayed: bool,
+    ) -> Result<Reconciled, HostError> {
+        let outcome = ctx.authorized(self.slot, |policy| {
             if self.code != policy.code {
-                return Err(HostError::Revoked);
+                return Ok(Some(Reconciled::Settled));
             }
-            let event = ctx.message(&source, policy, self.value, self.replaces)?;
+            let event = ctx.message(source, policy, self.value, self.replaces)?;
             let due = match ctx.state.preflight(event, policy, Timestamp::now()) {
-                Ok(Some(_)) => return Ok(false),
+                Ok(Some(_)) => return Ok(Some(Reconciled::Settled)),
                 Ok(None) => true,
                 Err(HostError::Busy(_)) => false,
                 Err(error) => return Err(error),
             };
-            if due && policy.mode == Mode::Automatic {
-                return Ok(true);
+            if due && policy.mode == Mode::Automatic && !delayed {
+                return Ok(None);
             }
             if ctx
                 .state
@@ -164,15 +318,17 @@ impl Signal {
                 .iter()
                 .any(|entry| entry.event.id == event.id)
             {
-                return Ok(false);
+                return Ok(Some(Reconciled::Settled));
             }
             let mut next = ctx.state.clone();
             let now = Timestamp::now();
             next.pending.retain(|row| !row.expired(now));
-            if next.pending.len() >= MAX_PENDING {
-                // Coverage is explicitly incomplete. Do not advance the
-                // cursor when the original receipt must be replayed manually.
-                next.incomplete.insert(self.slot);
+            let outcome = if next.pending.len() >= MAX_PENDING {
+                // Coverage is explicitly incomplete. The noted message is
+                // replayed once there is room again.
+                Reconciled::Waits {
+                    opened_gap: next.incomplete.insert(self.slot),
+                }
             } else {
                 next.pending.push(Queued {
                     event,
@@ -182,27 +338,120 @@ impl Signal {
                     sensitivity: Sensitivity::default(),
                     valid_until: (policy.expires_at != Timestamp::MAX).then_some(policy.expires_at),
                 });
-            }
+                Reconciled::Settled
+            };
             if next != ctx.state {
                 ctx.write(next, ctx.snapshot.fields.clone(), event.id)?;
             }
-            Ok(false)
+            Ok(Some(outcome))
         })?;
-        if apply {
-            ctx.observe(
-                event::Input::Message {
-                    slot: self.slot,
-                    source: &source,
-                    value: self.value,
-                    replaces: self.replaces,
-                },
-                false,
-                false,
-                None,
-                &mut None,
-            )?;
+        if let Some(outcome) = outcome {
+            return Ok(outcome);
         }
-        Ok(())
+        ctx.observe(
+            event::Input::Message {
+                slot: self.slot,
+                source,
+                value: self.value,
+                replaces: self.replaces,
+            },
+            false,
+            false,
+            None,
+            &mut None,
+        )?;
+        Ok(Reconciled::Settled)
+    }
+}
+
+impl Target {
+    /// Consume a noted directive later, with its text from the canonical
+    /// conversation. `closes_gap` says that no other noted message of this
+    /// setting waits and that one of them had made it incomplete. True means
+    /// that the message is settled.
+    pub(crate) fn replay_directive(
+        &self,
+        home: &Path,
+        source: &AssistantOwnerWorkReference,
+        text: &str,
+        closes_gap: bool,
+    ) -> Result<bool, HostError> {
+        source.validate().map_err(|_| HostError::Revoked)?;
+        let directive = Directive::parse(text).ok_or(HostError::Revoked)?;
+        if ContentDigest::of(text.as_bytes()) != source.text_digest {
+            return Err(HostError::Revoked);
+        }
+        let settled = self.with_current_work_directory_at_live_epoch(
+            |directory, catalog, record, epoch| {
+                if !catalog.policy(record)?.settings.memory_capture
+                    || !crate::personal_uia_memory::matches_source(source, record, epoch)
+                {
+                    return Err(HostError::Revoked);
+                }
+                let (snapshot, state) = store::load_learning(directory, record)?;
+                // Before the check of a policy: a known message stays known,
+                // even if its receipt now has another witness.
+                let id = event::message_event(record, &source.user_message)?;
+                if state.checks.iter().any(|check| check.id == id)
+                    || state.pending.iter().any(|row| row.event.id == id)
+                {
+                    return Ok(true);
+                }
+                let ctx = Context {
+                    home,
+                    target: self,
+                    directory,
+                    catalog,
+                    record,
+                    epoch,
+                    snapshot,
+                    state,
+                };
+                let outcome = directive.reconcile(&ctx, source, true)?;
+                Ok(matches!(outcome, Reconciled::Settled))
+            },
+        )?;
+        if settled && closes_gap {
+            self.close_gap(home, directive.slot, source)?;
+        }
+        Ok(settled)
+    }
+
+    /// Nothing noted waits for this setting any more, so it is complete again.
+    fn close_gap(
+        &self,
+        home: &Path,
+        slot: Slot,
+        source: &AssistantOwnerWorkReference,
+    ) -> Result<(), HostError> {
+        self.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
+            let (snapshot, state) = store::load_learning(directory, record)?;
+            if !state.incomplete.contains(&slot) {
+                return Ok(());
+            }
+            let ctx = Context {
+                home,
+                target: self,
+                directory,
+                catalog,
+                record,
+                epoch,
+                snapshot,
+                state,
+            };
+            if !ctx.active() {
+                return Err(HostError::Revoked);
+            }
+            crate::personal_uia_cycle::require_local_writer(self)?;
+            let send = self.current_send_grant()?;
+            self.with_current_recall_grant(&send, || {
+                let mut next = ctx.state.clone();
+                next.incomplete.remove(&slot);
+                let receipt = event::message_event(record, &source.user_message)?;
+                ctx.write(next, ctx.snapshot.fields.clone(), receipt)?;
+                Ok(())
+            })
+        })
     }
 }
 
@@ -257,7 +506,10 @@ mod tests {
         let id = ItemId::new();
         let code = ContentDigest::of(b"approved");
         let text = format!("/prefer {code} converse communication-style concise");
-        assert!(Signal::parse(&text, &id).is_some());
+        let directive = |text: &str| Signal::parse(text, &id).and_then(|signal| signal.directive);
+        assert!(directive(&text).is_some_and(|parsed| {
+            parsed.code == code && parsed.replaces.is_none() && parsed.slot.valid()
+        }));
         for other in [
             format!("quoting {text}"),
             format!("{text} once"),
@@ -268,7 +520,13 @@ mod tests {
             format!("/prefer {code} instance self-description verified-checkpoint"),
             "please keep this answer short".to_owned(),
         ] {
-            assert!(Signal::parse(&other, &id).is_none());
+            assert!(directive(&other).is_none());
+            // Still a message that the look back may read.
+            assert!(Signal::parse(&other, &id).is_some_and(|signal| {
+                signal.text_digest == ContentDigest::of(other.as_bytes())
+                    && signal.client_request_id == id
+            }));
         }
+        assert!(Signal::parse(" \n", &id).is_none());
     }
 }

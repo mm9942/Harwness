@@ -989,6 +989,9 @@ mod tests {
     /// Grund: Provider über der Host-Freigabe- bzw. Container-Verdrahtung.
     const HOST_WIRING: &str = "provider over the session's host-permit or container wiring \
         (harw-runtime); no state-free spec";
+    /// Grund: Werkzeuge für andere Hosts brauchen die Verbindung der Plattform.
+    const HOSTS_WIRING: &str = "provider over the platform's HostFiles (phone core or SDK); \
+        no state-free spec";
     /// Grund: der Browser-Provider entsteht nur in der Composition-Root.
     const BROWSER_FEATURE: &str = "the composition root builds the browser provider from the \
         `[browser]` config over a Firefox host (feature `browser`); no state-free spec";
@@ -1019,6 +1022,16 @@ mod tests {
         ("agent.message", RUNTIME_TOOL),
         ("agent.cancel", RUNTIME_TOOL),
         ("agent.grant", RUNTIME_TOOL),
+        ("hosts.list", HOSTS_WIRING),
+        ("hosts.find", HOSTS_WIRING),
+        ("hosts.read", HOSTS_WIRING),
+        ("hosts.status", HOSTS_WIRING),
+        ("hosts.edit", HOSTS_WIRING),
+        ("hosts.write", HOSTS_WIRING),
+        ("hosts.manage", HOSTS_WIRING),
+        ("hosts.purge", HOSTS_WIRING),
+        ("hosts.copy", HOSTS_WIRING),
+        ("hosts.run", HOSTS_WIRING),
         ("agent.revoke_grant", RUNTIME_TOOL),
         ("parent.message", RUNTIME_TOOL),
         ("work_driver.report", RUNTIME_TOOL),

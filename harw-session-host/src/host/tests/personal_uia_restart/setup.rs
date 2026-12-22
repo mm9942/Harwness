@@ -69,6 +69,7 @@ impl AssistantSetupProvider for Provider {
                     personal_context_on_next_start: true,
                 }),
             }),
+            steps: None,
             witness: Box::new(Witness(self.current.clone())),
         })
     }

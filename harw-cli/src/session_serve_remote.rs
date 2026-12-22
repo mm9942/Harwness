@@ -814,12 +814,7 @@ impl PeerPolicyGate {
 
     fn with_reserved<T>(&self, use_it: impl FnOnce(&mut Reserved) -> T) -> T {
         // The sets only grow, so a poisoned one is still a valid refusal list.
-        use_it(
-            &mut self
-                .reserved
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        use_it(&mut self.reserved.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn current(&self) -> bool {
@@ -1620,12 +1615,16 @@ pub(crate) async fn start_remote_ingress(
     let factory = if config.private_remote_writer {
         factory
     } else {
-        let profile_dir = harw_home::profile_dir(
-            &config.home,
-            &harw_home::active_profile_name(&config.home),
-        )
-        .map_err(|error| format!("remote session jobs: profile directory: {error}"))?;
+        let profile_dir =
+            harw_home::profile_dir(&config.home, &harw_home::active_profile_name(&config.home))
+                .map_err(|error| format!("remote session jobs: profile directory: {error}"))?;
         factory.with_agent_job_store(Arc::new(harw_session_store::JobStore::new(&profile_dir)))
+    };
+    // A chat names itself. The private writer never gets this extra request.
+    let factory = if config.private_remote_writer {
+        factory
+    } else {
+        factory.with_title_records(config.remote_dir().join("host"))
     };
     let driver_config = CoreDriverConfig::new(sessions_root);
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
@@ -2166,12 +2165,7 @@ async fn start_remote_composed(
                     server.local_public_key(),
                 )
                 .and_then(|effects| {
-                    crate::device_access::mount(
-                        &config.home,
-                        &remote_dir,
-                        &host,
-                        Arc::new(effects),
-                    )
+                    crate::device_access::mount(&config.home, &remote_dir, &host, Arc::new(effects))
                 });
                 match worker {
                     Ok(worker) => device_requests = Some(worker),
@@ -5492,8 +5486,7 @@ mod tests {
                         })
                     })
                     .collect();
-                let added: Result<(), String> =
-                    devices.iter().try_for_each(|new| add(&gate, new));
+                let added: Result<(), String> = devices.iter().try_for_each(|new| add(&gate, new));
                 done.store(true, Ordering::Release);
                 let steady = readers
                     .into_iter()

@@ -193,8 +193,6 @@ export const reversibilities = {
 export const approvals = {
   owner_review: "deine Prüfung",
   operator_answer: "eine Antwort auf die Originalfrage",
-  preserved_snapshot: "Gesicherter Beleg",
-  isolated_analysis: "Isolierte Auswertung",
   signed_operator_action: "eine unterschriebene Operatoraktion",
 };
 
@@ -223,6 +221,8 @@ export const sources = {
   defense_receipt: "Schutzbeleg",
   triage_verdict: "Prüfergebnis",
   operator_answer: "Operatorantwort",
+  preserved_snapshot: "Gesicherter Beleg",
+  isolated_analysis: "Isolierte Auswertung",
 };
 
 export const answers = {
@@ -236,6 +236,74 @@ export const preferences = {
   summary_first: "Zusammenfassung zuerst",
   explain_impact: "Auswirkungen erklären",
   explain_uncertainty: "Unsicherheit erklären",
+};
+
+export const targetClasses = {
+  job_cgroup: "ein einzelner Auftrag",
+  service_group: "ein Dienst, eine App oder ein Container",
+  shared_group: "eine Gruppe mit mehreren Diensten",
+  unsupported: "eine nicht unterstützte Art",
+};
+
+export const protectedTargets = {
+  defense_service: "Sicherheitsdienst",
+  system_service: "Systemdienst",
+  init: "Startprozess des Systems",
+  user_manager: "Dienstverwaltung des Benutzers",
+  user_session: "Benutzersitzung",
+};
+
+// All ten. One that the server left out is unknown.
+export const limits = {
+  freeze_requested: "Anhalten angefordert",
+  kernel_frozen: "Prozesse angehalten",
+  warden_marker: "Haltemarkierung des Sicherheitsdienstes",
+  network_ingress: "Sperre für eingehende Verbindungen",
+  network_egress: "Sperre für ausgehende Verbindungen",
+  filesystem: "Begrenzung des Dateizugriffs",
+  ipc: "Begrenzung des Kontakts zu anderen Programmen",
+  devices: "Begrenzung des Gerätezugriffs",
+  inherited_handles: "Begrenzung bereits geöffneter Dateien",
+  prior_side_effects: "Eindämmung früherer Auswirkungen",
+};
+
+export const limitStates = { applied: "Aktiv", not_applied: "Nicht aktiv", unknown: "Unbekannt" };
+
+// Only a readback makes a step applied.
+export const doneSteps = {
+  freeze: "erledigt. Ein neuer Blick auf das Ziel zeigt angehaltene Prozesse.",
+  isolate_network: "erledigt. Ein neuer Blick auf das Ziel zeigt das Netzwerk in beide Richtungen gesperrt.",
+  thaw: "erledigt. Ein neuer Blick auf das Ziel bestätigt es.",
+  lift_isolation: "erledigt. Ein neuer Blick auf das Ziel bestätigt es.",
+  kill_process_tree: "erledigt. Ein neuer Blick auf das Ziel bestätigt es.",
+};
+
+export const openSteps = {
+  awaiting_approval: "bereit, aber nicht freigegeben. Nur die eingetragene genehmigende Person kann ihn bestätigen, nicht diese Ansicht.",
+  waiting: "nicht begonnen. Zuerst kommt der Schritt davor.",
+  uncertain: "Ergebnis unbekannt. Eine frühere Aktion ist nicht geklärt.",
+};
+
+export const stepBlocks = {
+  target_unknown: "das Ziel ist unbekannt",
+  unsupported_target: "diese Art von Ziel wird nicht unterstützt",
+  shared_target: "es würde auch andere Dienste treffen",
+  protected_target: "es würde etwas treffen, das weiterlaufen muss",
+  evidence_incomplete: "die Belege sind unvollständig",
+  control_unknown: "der aktuelle Schutz ist unbekannt",
+};
+
+export const reviewOutcomes = {
+  agrees: "stimmt der ersten Einschätzung zu",
+  disagrees: "widerspricht der ersten Einschätzung",
+  unresolved: "kann nicht sagen, ob die erste Einschätzung stimmt",
+  not_compared: "nicht verglichen, es gab keine erste Einschätzung zu denselben Fakten",
+};
+
+export const reviewReadings = {
+  harmful: "hält es für schädlich",
+  not_harmful: "hält es für harmlos",
+  unresolved: "kann nicht sagen, ob es schädlich ist",
 };
 
 type Uncertainty = keyof typeof uncertainties;
@@ -261,10 +329,29 @@ export type Prior =
       state: "compared"; omitted?: number; preferences?: (keyof typeof preferences)[];
       decisions?: { answer: keyof typeof answers; decided_unix: number; pinned: boolean }[];
     };
+export type PlanStep = {
+  action: keyof typeof actions;
+  status: { state: "applied" | keyof typeof openSteps } | { state: "blocked"; reason: keyof typeof stepBlocks };
+};
+// Null is unknown, never empty or zero.
+export type Containment = {
+  class: keyof typeof targetClasses | null; protected: (keyof typeof protectedTargets)[] | null;
+  tasks: number | null; steps: PlanStep[]; deadline_unix: number;
+  dimensions: {
+    dimension: keyof typeof limits; state: keyof typeof limitStates; partial: boolean; observed_unix?: number | null;
+  }[];
+};
+export type Review = {
+  author: string; outcome: keyof typeof reviewOutcomes; reading: keyof typeof reviewReadings;
+  conclusion_included: boolean; stale: boolean; created_unix: number;
+};
+
 // Context for reading only. The gateway omits an empty list.
 export type Detail = {
   observed_unix: number; candidate: Candidate; coverage?: Uncertainty[]; prior: Prior;
   evidence: { supporting?: Reference[]; contradicting?: Reference[]; answers_withheld: boolean };
+  // Missing on an older host and when nothing is stored.
+  containment?: Containment; reviews?: Review[];
 };
 
 type Occurrence = {
@@ -404,11 +491,37 @@ function validPrior(value: Prior) {
       known(answers, item.answer) && second(item.decided_unix) && typeof item.pinned === "boolean");
 }
 
+function validContainment(value: Containment) {
+  return (value.class === null || known(targetClasses, value.class))
+    && (value.protected === null || (Array.isArray(value.protected)
+      && value.protected.length <= Object.keys(protectedTargets).length
+      && value.protected.every(item => known(protectedTargets, item))))
+    && (value.tasks === null || (Number.isSafeInteger(value.tasks) && value.tasks >= 0))
+    && Array.isArray(value.dimensions) && value.dimensions.length <= 10
+    && new Set(value.dimensions.map(row => row.dimension)).size === value.dimensions.length
+    && value.dimensions.every(row => known(limits, row.dimension) && known(limitStates, row.state)
+      && typeof row.partial === "boolean" && (!row.partial || row.state === "not_applied")
+      && (row.observed_unix == null || Number.isSafeInteger(row.observed_unix)))
+    && Array.isArray(value.steps) && value.steps.length <= 4
+    && value.steps.every(({ action, status }) => known(actions, action)
+      && (status.state === "applied" || known(openSteps, status.state)
+        || (status.state === "blocked" && known(stepBlocks, status.reason))))
+    && second(value.deadline_unix);
+}
+
+function validReview(value: Review) {
+  return label(value.author) && known(reviewOutcomes, value.outcome) && known(reviewReadings, value.reading)
+    && typeof value.conclusion_included === "boolean" && typeof value.stale === "boolean"
+    && second(value.created_unix);
+}
+
 function validDetail(value: Detail) {
   return second(value.observed_unix) && validCandidate(value.candidate) && validPrior(value.prior)
     && reasons(value.coverage) && typeof value.evidence.answers_withheld === "boolean"
     && list(value.evidence.supporting, 16, validReference)
-    && list(value.evidence.contradicting, 16, validReference);
+    && list(value.evidence.contradicting, 16, validReference)
+    && (value.containment === undefined || validContainment(value.containment))
+    && list(value.reviews, 2, validReview);
 }
 
 export function readIncidents(data: unknown, original: boolean): Incidents {

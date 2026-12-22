@@ -8,7 +8,7 @@ use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-pub(super) fn paused_record(name: &str) -> TestResult<PersonalUiaRecord> {
+pub(in crate::personal_uia_lifecycle) fn paused_record(name: &str) -> TestResult<PersonalUiaRecord> {
     let node = NodeId::try_from_str("coordinator")?;
     Ok(PersonalUiaRecord {
         created_at: None,
@@ -330,4 +330,27 @@ fn a_journal_continues_only_its_own_reviewed_record() -> TestResult {
     fs::write(&path, b"{\"version\":1}")?;
     assert!(Journal::read(&directory, &record.instance).is_err());
     Ok(())
+}
+
+#[test]
+fn restored_work_that_had_started_is_never_reported_as_cancelled() {
+    let queued = WorkItem {
+        state: OpenWorkState::Queued,
+        attempt: 0,
+        ..item("a", true)
+    };
+    let row = |item: &WorkItem, outcome| restored_outcome(item, outcome);
+    assert_eq!(row(&queued, Some(Outcome::Cancelled)), "cancelled");
+    assert_eq!(row(&queued, None), "outcome_unknown");
+    let started = item("b", true);
+    for outcome in [Outcome::Cancelled, Outcome::Stopped, Outcome::Uncertain] {
+        assert_eq!(row(&started, Some(outcome)), "outcome_unknown");
+    }
+    assert_eq!(row(&started, Some(Outcome::Completed)), "completed");
+    let uncertain = WorkItem {
+        state: OpenWorkState::Uncertain,
+        attempt: 0,
+        ..started
+    };
+    assert_eq!(row(&uncertain, Some(Outcome::Cancelled)), "outcome_unknown");
 }

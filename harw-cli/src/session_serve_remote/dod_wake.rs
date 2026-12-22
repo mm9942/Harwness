@@ -8,10 +8,7 @@ mod store;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use harw_protocol::{
-    PortError,
-    dod::{SnapshotRequest, WakeRequest},
-};
+use harw_protocol::{PortError, dod::SnapshotRequest};
 use harw_runtime::dod_watch::DodOwnerHandle;
 use harw_session_host::{
     SessionHost,
@@ -91,9 +88,20 @@ fn configure(
         return Ok(None);
     }
     settings.check_location(config)?;
-    let policy = Policy::open(config, &settings, pins)?;
+    let policy = match Policy::open(config, &settings, pins) {
+        Ok(policy) => policy,
+        Err(error) => {
+            // A standing consent must not wait on disk for a later return of
+            // the role. Any other failure proves nothing and keeps it.
+            if Policy::owner_ended(config, &settings) {
+                Store::forget(&settings.directory)?;
+            }
+            return Err(error);
+        }
+    };
     let binding = policy.binding(settings.revision, node, public_key, host.epoch())?;
-    let store = Store::open(&settings.directory, binding)?;
+    let consent = policy.consent(settings.revision, node, public_key)?;
+    let store = Store::open(&settings.directory, binding, consent)?;
     let registration = Arc::new(Registration {
         policy,
         store,
@@ -150,8 +158,8 @@ impl Registration {
     fn provider(self: &Arc<Self>) -> DodWakeProvider {
         let registration = Arc::clone(self);
         Arc::new(move |member, request, commit| {
-            let register = matches!(request, WakeRequest::Register { .. });
-            let inspect = matches!(request, WakeRequest::Inspect);
+            let register = request.registers();
+            let inspect = request.is_inspection();
             let result = registration.store.apply(request, &mut |effect| {
                 commit(&mut || {
                     registration.policy.check(member)?;
@@ -169,9 +177,13 @@ impl Registration {
         })
     }
 
+    /// A consent with an end ends with this start of the gateway as well. A
+    /// standing one stays for the next start.
     fn clear(&self) -> Result<(), PortError> {
-        if let Some(revision) = self.store.revision()? {
-            self.store.invalidate(revision)?;
+        if let Some(slot) = self.store.current()?
+            && !slot.standing
+        {
+            self.store.invalidate(slot.revision)?;
         }
         Ok(())
     }
@@ -249,14 +261,29 @@ impl Mount {
         previous: Option<Baseline>,
     ) -> Result<Option<Baseline>, PortError> {
         let Registration { store, policy, .. } = self.registration.as_ref();
-        let Some(revision) = store.revision()? else {
+        let Some(slot) = store.current()? else {
             return Ok(None);
         };
+        let revision = slot.revision;
         if !running.active() {
             return Ok(None);
         }
-        if !policy.same_enrollment() {
+        if policy.owner_lost() {
             store.invalidate(revision)?;
+            return Ok(None);
+        }
+        if !policy.same_enrollment() {
+            if !slot.standing {
+                store.invalidate(revision)?;
+                return Ok(None);
+            }
+            // Without proof of an unchanged owner nothing is sent, but nothing
+            // is forgotten either.
+            if !policy.adopt() {
+                return Ok(None);
+            }
+        }
+        if !slot.deliverable {
             return Ok(None);
         }
         let mut guard = |effect: &mut dyn FnMut() -> Result<(), PortError>| {
@@ -273,6 +300,7 @@ impl Mount {
         if !admitted(guard(&mut || Ok(())))? {
             return Ok(previous);
         }
+        store.renew(revision, &mut guard)?;
         let snapshot = crate::dod_session_view::snapshot(
             &self.home,
             SnapshotRequest {
@@ -307,7 +335,7 @@ impl Mount {
         if submitted {
             match relay.finish() {
                 Outcome::Invalid => {
-                    store.invalidate(revision)?;
+                    store.reject_token(revision)?;
                     return Ok(None);
                 }
                 Outcome::Unavailable => {

@@ -8,6 +8,10 @@
 //! exact owner device. It continues while the app is connected, also in the
 //! background, until it is withdrawn. Its leases stay short. A lost connection
 //! ends the lease and never the grant, and no sleeping app is woken for it.
+//!
+//! A share can name one normal chat of this phone, and only its closed state is
+//! ever read. A standing grant keeps that name, but the chat is readable only
+//! while the app attaches it, that is unlocked and in front.
 
 use std::{
     sync::{
@@ -18,7 +22,7 @@ use std::{
 };
 
 use harw_protocol::{
-    PortError,
+    HostedState, PortError,
     endpoint::{
         ApprovalClass, CapturePurpose, CaptureState, CorrelationId, DiagnosticDestination,
         DiagnosticOperation as Op, DiagnosticResult as Reply, DiagnosticRights,
@@ -26,7 +30,7 @@ use harw_protocol::{
         EndpointDescriptor, EndpointDescriptorV2, EndpointFeature, EndpointKind, EndpointPresence,
         EndpointRef, EndpointRequest as Request, EndpointResponse as Response, GrantTerms,
         MAX_LEASE_SECS, Observed, PendingApproval, ProviderClass, SessionInspect, SessionOwner,
-        StandingEnd, StandingGrant, WorkCounts, valid_code,
+        StandingEnd, StandingGrant, WaitReason, WorkCounts, valid_code,
     },
 };
 use harw_session_remote::EndpointConnection;
@@ -41,7 +45,8 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
     ConnectionPhase, ConnectionRoute, Domain, Link, LocalNode, MobileCore, MobileError,
-    ServerProfile, Shared, ValidatedProfile, route::OptionalOnionRoute,
+    ServerProfile, Shared, ValidatedProfile, local_assistant_sessions::LocalSessionExposure,
+    route::OptionalOnionRoute,
 };
 use crate::{
     MobileSessionState, SessionCursor,
@@ -175,6 +180,15 @@ impl Row {
             Some(detail) => detail.allows(operation),
             None => self.base.allows(operation),
         }
+    }
+
+    /// A phone whose owner shares the state of one chat.
+    fn shares_session(&self) -> bool {
+        self.base.kind == EndpointKind::Android
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.features.contains(&EndpointFeature::Inspect))
     }
 
     /// Chosen from the directory before sending. A v1 host rejects the full
@@ -381,6 +395,22 @@ pub enum MobileEndpointProvider {
     Remote,
 }
 
+/// The closed reasons why a session does not move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileEndpointWaitReason {
+    Approval,
+    Question,
+    Child,
+    Queue,
+    ModelStart,
+    ModelOutput,
+    NoProgress,
+    Connection,
+    Interrupted,
+    Failed,
+    Closed,
+}
+
 /// Why one session waits. A value is None if and only if its mark is Unknown,
 /// except `approval`, where None with another mark means that no request is
 /// pending.
@@ -404,6 +434,12 @@ pub struct MobileEndpointInspection {
     pub provider_class_mark: MobileEndpointMark,
     pub provider_stage: Option<MobileEndpointStage>,
     pub provider_stage_mark: MobileEndpointMark,
+    /// Waiting inputs. None unless `state` is Queued.
+    #[uniffi(default = None)]
+    pub queue_depth: Option<u32>,
+    /// None is no proof that the session works, see `state`.
+    #[uniffi(default = None)]
+    pub reason: Option<MobileEndpointWaitReason>,
 }
 
 /// One diagnosis file, complete and exactly as it is saved.
@@ -603,7 +639,7 @@ impl MobileEndpointReply {
                 inspect,
             } => {
                 result.last_event_age_ms = last_event_age_ms;
-                result.inspection = Some((*inspect).into());
+                result.inspection = Some(inspected(*inspect, last_event_age_ms));
             }
             Reply::Capabilities {
                 protocol,
@@ -646,6 +682,10 @@ impl MobileEndpointReply {
         result
     }
 }
+
+/// The chat which a share may name, and which can be read right now. No other
+/// lock is taken while this one is held.
+type Exposed = Mutex<Option<Arc<LocalSessionExposure>>>;
 
 struct Pending {
     id: u64,
@@ -826,13 +866,15 @@ impl Carrier {
         })
     }
 
-    /// Serve until the visit ends for any reason.
+    /// Serve until the visit ends for any reason. Only the chat in `exposed`
+    /// can be inspected.
     async fn hold(
         &self,
         target: EndpointRef,
         viewer: DiagnosticViewer,
         window: &CancellationToken,
         standing: Option<u64>,
+        exposed: &Exposed,
     ) -> Option<StandingEnd> {
         tokio::select! {
             biased;
@@ -842,8 +884,23 @@ impl Carrier {
                 self.parting.cancelled().await;
                 tokio::time::sleep(FAREWELL).await;
             }=>None,
-            end=self.serve(target,viewer,window,standing)=>end,
+            end=self.serve(target,viewer,window,standing,exposed)=>end,
         }
+    }
+
+    /// The state of the one shared chat. The share is checked again after the
+    /// chat was read.
+    async fn inspect(&self, session: &SessionId, exposed: &Exposed) -> Reply {
+        let diagnostics = &self.shared.diagnostics;
+        if !diagnostics.remote_inspects(self.revision, session) {
+            return Reply::Unavailable;
+        }
+        let exposure = locked(exposed).clone();
+        let sample = match exposure {
+            Some(exposure) if exposure.session() == session => exposure.sample().await,
+            _ => None,
+        };
+        diagnostics.remote_inspect(self.revision, session, sample, clock())
     }
 
     /// `standing` is the id of the grant behind a standing share. Each served
@@ -854,6 +911,7 @@ impl Carrier {
         viewer: DiagnosticViewer,
         window: &CancellationToken,
         standing: Option<u64>,
+        exposed: &Exposed,
     ) -> Option<StandingEnd> {
         let diagnostics = &self.shared.diagnostics;
         if self.connection.supports_v2() {
@@ -922,7 +980,11 @@ impl Carrier {
                     ..
                 }) if requester == viewer && previous.checked_add(1) == Some(sequence) => {
                     previous = sequence;
-                    let result = diagnostics.remote_query(self.revision, operation, clock());
+                    let result = if let Op::InspectV2 { session } = &operation {
+                        self.inspect(session, exposed).await
+                    } else {
+                        diagnostics.remote_query(self.revision, operation, clock())
+                    };
                     completed = Some(EndpointDelivery { sequence, result });
                 }
                 _ => break,
@@ -1105,8 +1167,9 @@ impl MobileEndpointVisit {
     }
 
     /// With `allow_export` the viewer may also save one reviewed diagnosis
-    /// file. Only a v2 relay can state this right.
-    #[uniffi::method(default(allow_export = false))]
+    /// file. With `exposure` it may also read the state of that one chat. Only
+    /// a v2 relay can state them.
+    #[uniffi::method(default(allow_export = false, exposure = None))]
     pub async fn share(
         &self,
         review_id: u64,
@@ -1115,6 +1178,7 @@ impl MobileEndpointVisit {
         duration_secs: u16,
         allow_subscribe: bool,
         allow_export: bool,
+        exposure: Option<Arc<LocalSessionExposure>>,
     ) -> Result<(), MobileError> {
         let carrier = Arc::clone(&self.carrier);
         // One share per phone. The relay would refuse a second one anyway.
@@ -1122,8 +1186,16 @@ impl MobileEndpointVisit {
             return Err(MobileError::Disconnected);
         }
         // A v1 relay does not know the display and would lose the share. It
-        // cannot state the export right either.
-        if (domain == Domain::Ui || allow_export) && !carrier.connection.supports_v2() {
+        // cannot state the export right or a chat either.
+        if (domain == Domain::Ui || allow_export || exposure.is_some())
+            && !carrier.connection.supports_v2()
+        {
+            return Err(MobileError::Disconnected);
+        }
+        if exposure
+            .as_ref()
+            .is_some_and(|exposure| !exposure.eligible())
+        {
             return Err(MobileError::Disconnected);
         }
         let pending = self
@@ -1143,6 +1215,10 @@ impl MobileEndpointVisit {
             terms.rights.export = true;
             terms.destinations.push(DiagnosticDestination::File);
         }
+        // An older relay refuses the name. It is never offered without it.
+        terms.session = exposure
+            .as_ref()
+            .map(|exposure| exposure.session().clone());
         // A v1 relay cannot state every term. The local window enforces them.
         let offer = if carrier.connection.supports_v2() {
             Request::OfferV2 {
@@ -1185,6 +1261,9 @@ impl MobileEndpointVisit {
                 pending.viewer.device.to_string(),
                 false,
             )
+            || exposure
+                .as_ref()
+                .is_some_and(|exposure| !exposure.expose())
         {
             carrier.stop();
             return Err(MobileError::Disconnected);
@@ -1192,12 +1271,14 @@ impl MobileEndpointVisit {
         carrier.serving.store(true, Ordering::Release);
         let runtime = carrier.runtime.clone();
         runtime.spawn(async move {
+            let exposed = Exposed::new(exposure);
             tokio::select! {
                 biased;
                 ()=tokio::time::sleep_until(deadline)=>{},
-                _=carrier.hold(target,pending.viewer,&window,None)=>{},
+                _=carrier.hold(target,pending.viewer,&window,None,&exposed)=>{},
             }
             carrier.stop();
+            hide(&exposed);
         });
         Ok(())
     }
@@ -1251,7 +1332,8 @@ impl MobileEndpointVisit {
 
     /// The caller can only return a row of this live authenticated visit.
     /// Captures and subscriptions have independent IDs. Reconcile a lost
-    /// start/stop response with CaptureStatus on the original ID.
+    /// start/stop response with CaptureStatus on the original ID. Inspect on a
+    /// phone needs no session. The server names the one which it shares.
     pub async fn query(
         &self,
         source: MobileEndpoint,
@@ -1280,6 +1362,13 @@ impl MobileEndpointVisit {
             Action::StartCapture => Op::StartCapture { id, duration_secs },
             Action::StopCapture => Op::StopCapture { id },
             Action::CaptureStatus => Op::CaptureStatus { id },
+            Action::Inspect if session.is_none() && row.shares_session() => {
+                let Some(session) = self.shared_session(&row).await else {
+                    return unavailable();
+                };
+                // Never the short read, which no phone answers.
+                Op::InspectV2 { session }
+            }
             Action::Inspect => {
                 let Some(session) =
                     session.and_then(|id| harw_types::SessionId::try_from_str(&id).ok())
@@ -1466,6 +1555,17 @@ impl MobileEndpointVisit {
             .iter()
             .find(|row| MobileEndpoint::visible(row, viewer) == *source)
             .cloned()
+    }
+
+    /// The one chat which the owner of this phone shares.
+    async fn shared_session(&self, row: &Row) -> Option<SessionId> {
+        let request = Request::SharedSession {
+            target: row.base.target.clone(),
+        };
+        match self.carrier.rpc(request).await {
+            Ok(Response::SharedSession { target, session }) if target == row.base.target => session,
+            _ => None,
+        }
     }
 
     async fn send(&self, row: Row, operation: Op) -> MobileEndpointReply {
@@ -1764,6 +1864,9 @@ pub struct MobileStandingGrant {
     pub allow_subscribe: bool,
     pub allow_capture: bool,
     pub since_ms: u64,
+    /// The one chat whose state may be read, too.
+    #[uniffi(default = None)]
+    pub session: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -1776,6 +1879,9 @@ pub struct MobileStandingStatus {
     pub ended_device: Option<String>,
     /// The end of a grant is not stored yet. It is tried again.
     pub unsaved: bool,
+    /// The chat of the grant can be read right now.
+    #[uniffi(default = false)]
+    pub session_readable: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -1841,6 +1947,14 @@ pub enum MobileStandingWithdrawal {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// No device reads this chat any more.
+fn hide(exposed: &Exposed) {
+    let exposure = locked(exposed).take();
+    if let Some(exposure) = exposure {
+        exposure.hide();
+    }
 }
 
 /// The wall clock, if it is readable.
@@ -1909,7 +2023,7 @@ enum Visited {
 }
 
 /// Lock order: `saving`, `held`, then the diagnostic log or the core state.
-/// The store is called with `saving` only.
+/// `exposed` is the last one. The store is called with `saving` only.
 struct Standing {
     shared: Arc<Shared>,
     local: LocalNode,
@@ -1925,6 +2039,8 @@ struct Standing {
     candidates: Mutex<Vec<Candidate>>,
     /// One lookup of own devices at a time.
     lookup: Arc<Semaphore>,
+    /// The chat of the grant while the app is unlocked and in front.
+    exposed: Exposed,
 }
 
 impl Standing {
@@ -2108,6 +2224,7 @@ impl Standing {
         let Some(carrier) = carrier else {
             return self.save(false);
         };
+        hide(&self.exposed);
         if let Some(carrier) = carrier {
             carrier.leave(Farewell::Withdrawn);
         }
@@ -2132,6 +2249,7 @@ impl Standing {
             held.carrier = None;
             held.unsaved = true;
         }
+        hide(&self.exposed);
         locked(&OVER).push(id);
         self.save_blocking(true).await
     }
@@ -2212,6 +2330,7 @@ impl Standing {
                 grant.viewer.clone(),
                 &window,
                 Some(grant.id),
+                &self.exposed,
             )
             .await;
         let Some(reason) = end else {
@@ -2319,6 +2438,36 @@ impl Standing {
         if let Some(carrier) = carrier {
             carrier.stop();
         }
+        hide(&self.exposed);
+    }
+
+    /// Replaces the readable chat. A new one needs a grant which names it.
+    fn attach(&self, exposure: Option<Arc<LocalSessionExposure>>) -> bool {
+        hide(&self.exposed);
+        let Some(exposure) = exposure else {
+            return true;
+        };
+        // Nothing can read it before it is in `exposed`.
+        if !exposure.expose() {
+            return false;
+        }
+        let previous = {
+            let held = locked(&self.held);
+            let named = held.document.grant.as_ref().is_some_and(|grant| {
+                !self.stop.is_cancelled() && grant.terms.session.as_ref() == Some(exposure.session())
+            });
+            // Under `held`, so that a withdrawal meanwhile finds it.
+            named.then(|| locked(&self.exposed).replace(Arc::clone(&exposure)))
+        };
+        match previous {
+            Some(Some(previous)) => previous.hide(),
+            Some(None) => {}
+            None => {
+                exposure.hide();
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -2397,6 +2546,7 @@ impl MobileCore {
             }),
             candidates: Mutex::default(),
             lookup: Arc::new(Semaphore::new(1)),
+            exposed: Exposed::default(),
         });
         if revived {
             inner.dirty.notify_one();
@@ -2420,14 +2570,23 @@ impl MobileStandingDiagnosis {
     }
 
     /// Call only after a fresh app PIN or device lock. Export and actions are
-    /// never included. This blocks until the grant is stored.
+    /// never included. This blocks until the grant is stored. With `exposure`
+    /// the grant names that chat, see [`Self::attach_session`].
+    #[uniffi::method(default(exposure = None))]
     pub fn grant(
         &self,
         review_id: u64,
         domain: Domain,
         allow_capture: bool,
         allow_subscribe: bool,
+        exposure: Option<Arc<LocalSessionExposure>>,
     ) -> Result<(), MobileError> {
+        if exposure
+            .as_ref()
+            .is_some_and(|exposure| !exposure.eligible())
+        {
+            return Err(MobileError::Disconnected);
+        }
         let candidate = {
             let mut candidates = locked(&self.inner.candidates);
             let index = candidates
@@ -2439,17 +2598,26 @@ impl MobileStandingDiagnosis {
         if candidate.until <= Instant::now() {
             return Err(MobileError::Disconnected);
         }
+        let mut terms = StandingGrant::terms(allow_capture, allow_subscribe);
+        terms.session = exposure.map(|exposure| exposure.session().clone());
         let grant = StandingGrant {
             id: nonce()?,
             viewer: candidate.viewer,
             domain: domain.into(),
-            terms: StandingGrant::terms(allow_capture, allow_subscribe),
+            terms,
             since: clock().ok_or(MobileError::Disconnected)?,
         };
         if !grant.valid() {
             return Err(MobileError::Disconnected);
         }
         self.inner.install(grant, candidate.server)
+    }
+
+    /// Let the granted chat be read while the app is unlocked and in front.
+    /// `None` hides it again, and the grant itself stays. False if the chat
+    /// does not fit the grant or is gone.
+    pub fn attach_session(&self, exposure: Option<Arc<LocalSessionExposure>>) -> bool {
+        self.inner.attach(exposure)
     }
 
     /// Local access has ended when this returns. False means that the end is
@@ -2491,6 +2659,9 @@ impl MobileStandingDiagnosis {
             .ended
             .map(|ended| (ended.reason.into(), ended.device.to_string()))
             .unzip();
+        let exposure = locked(&self.inner.exposed).clone();
+        let session_readable = phase == MobileStandingPhase::Sharing
+            && exposure.is_some_and(|exposure| exposure.eligible());
         MobileStandingStatus {
             phase,
             grant: document.grant.map(Into::into),
@@ -2498,6 +2669,7 @@ impl MobileStandingDiagnosis {
             ended,
             ended_device,
             unsaved,
+            session_readable,
         }
     }
 
@@ -2529,6 +2701,7 @@ impl From<StandingGrant> for MobileStandingGrant {
             allow_subscribe: grant.terms.rights.subscribe,
             allow_capture: grant.terms.rights.capture,
             since_ms: grant.since,
+            session: grant.terms.session.map(|session| session.to_string()),
         }
     }
 }
@@ -2764,55 +2937,76 @@ fn observed<T, U>(
     (value, mark)
 }
 
-impl From<SessionInspect> for MobileEndpointInspection {
-    fn from(inspect: SessionInspect) -> Self {
-        let at = inspect.observed_at;
-        let (attached, attached_mark) = observed(inspect.attached, at, |attached| attached);
-        let (state, state_mark) = observed(inspect.state, at, |state| {
-            crate::types::mobile_state(&state)
-        });
-        let (stage, stage_mark) = observed(inspect.stage, at, Into::into);
-        let (approval, approval_mark) = observed(inspect.approval, at, |pending| {
-            pending.map(MobileEndpointApproval::from)
-        });
-        let (workers, workers_mark) = observed(inspect.workers, at, Into::into);
-        let (jobs, jobs_mark) = observed(inspect.jobs, at, Into::into);
-        let (provider_class, provider_class_mark) =
-            observed(inspect.provider_class, at, Into::into);
-        let (provider_stage, provider_stage_mark) =
-            observed(inspect.provider_stage, at, Into::into);
-        Self {
-            session: inspect.session.to_string(),
-            owner: inspect.owner.into(),
-            attached,
-            attached_mark,
-            state,
-            state_mark,
-            stage,
-            stage_mark,
-            approval: approval.flatten(),
-            approval_mark,
-            workers,
-            workers_mark,
-            jobs,
-            jobs_mark,
-            provider_class,
-            provider_class_mark,
-            provider_stage,
-            provider_stage_mark,
+impl From<WaitReason> for MobileEndpointWaitReason {
+    fn from(reason: WaitReason) -> Self {
+        match reason {
+            WaitReason::Approval => Self::Approval,
+            WaitReason::Question => Self::Question,
+            WaitReason::Child => Self::Child,
+            WaitReason::Queue => Self::Queue,
+            WaitReason::ModelStart => Self::ModelStart,
+            WaitReason::ModelOutput => Self::ModelOutput,
+            WaitReason::NoProgress => Self::NoProgress,
+            WaitReason::Connection => Self::Connection,
+            WaitReason::Interrupted => Self::Interrupted,
+            WaitReason::Failed => Self::Failed,
+            WaitReason::Closed => Self::Closed,
         }
+    }
+}
+
+/// The age belongs to the same answer. It proves that a turn makes no progress.
+fn inspected(inspect: SessionInspect, last_event_age_ms: Option<u64>) -> MobileEndpointInspection {
+    let reason = inspect.wait_reason(last_event_age_ms).map(Into::into);
+    // The shown state has no depth.
+    let queue_depth = match inspect.state.value() {
+        Some(HostedState::Queued { depth }) => Some(*depth),
+        _ => None,
+    };
+    let at = inspect.observed_at;
+    let (attached, attached_mark) = observed(inspect.attached, at, |attached| attached);
+    let (state, state_mark) = observed(inspect.state, at, |state| {
+        crate::types::mobile_state(&state)
+    });
+    let (stage, stage_mark) = observed(inspect.stage, at, Into::into);
+    let (approval, approval_mark) = observed(inspect.approval, at, |pending| {
+        pending.map(MobileEndpointApproval::from)
+    });
+    let (workers, workers_mark) = observed(inspect.workers, at, Into::into);
+    let (jobs, jobs_mark) = observed(inspect.jobs, at, Into::into);
+    let (provider_class, provider_class_mark) = observed(inspect.provider_class, at, Into::into);
+    let (provider_stage, provider_stage_mark) = observed(inspect.provider_stage, at, Into::into);
+    MobileEndpointInspection {
+        session: inspect.session.to_string(),
+        owner: inspect.owner.into(),
+        attached,
+        attached_mark,
+        state,
+        state_mark,
+        stage,
+        stage_mark,
+        approval: approval.flatten(),
+        approval_mark,
+        workers,
+        workers_mark,
+        jobs,
+        jobs_mark,
+        provider_class,
+        provider_class_mark,
+        provider_stage,
+        provider_stage_mark,
+        queue_depth,
+        reason,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::{
-        endpoint::{
-            BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticBundle, DiagnosticDomain,
-            DiagnosticEvent, DiagnosticEventV2, LastProgress,
-        },
-        session_wire::HostedState,
+    use crate::core::local_assistant_sessions::exposure::tests::{exposed, open_chats};
+    use harw_protocol::endpoint::{
+        BUNDLE_FORMAT, BundleManifest, CorrelatedPage, DiagnosticBundle, DiagnosticDomain,
+        DiagnosticEvent, DiagnosticEventV2, LastProgress,
     };
     use harw_types::{ApprovalId, DeviceId, TenantId};
 
@@ -3235,13 +3429,48 @@ mod tests {
             age_ms: 7,
         };
         let at = inspect.observed_at;
-        let none = MobileEndpointInspection::from(inspect.clone());
+        let none = super::inspected(inspect.clone(), None);
         assert!(none.approval.is_none());
         assert!(none.approval_mark == mark(MobileEndpointCertainty::Known, at - 7));
         inspect.approval = Observed::Unknown;
-        let unknown = MobileEndpointInspection::from(inspect);
+        let unknown = super::inspected(inspect, None);
         assert!(unknown.approval.is_none());
         assert!(unknown.approval_mark == mark(MobileEndpointCertainty::Unknown, at));
+        Ok(())
+    }
+
+    #[test]
+    fn an_inspection_names_its_queue_and_its_reason() -> Result<(), Box<dyn std::error::Error>> {
+        use MobileEndpointWaitReason as Reason;
+        let state = |state| Observed::Known {
+            value: state,
+            age_ms: 5,
+        };
+        let mut inspect = inspected()?;
+        let shown = super::inspected(inspect.clone(), None);
+        assert_eq!(shown.reason, Some(Reason::Approval));
+        assert_eq!(shown.queue_depth, None);
+
+        inspect.approval = Observed::Unknown;
+        inspect.stage = Observed::Unknown;
+        inspect.state = state(HostedState::Queued { depth: 4 });
+        let reply = MobileEndpointReply::from_reply(Reply::InspectionV2 {
+            last_event_age_ms: None,
+            inspect: Box::new(inspect.clone()),
+        });
+        let shown = reply.inspection.ok_or("inspection")?;
+        assert_eq!(shown.reason, Some(Reason::Queue));
+        assert_eq!(shown.queue_depth, Some(4));
+
+        // Without the age of the last step nothing proves that a turn hangs.
+        inspect.state = state(HostedState::Running);
+        for (age, reason) in [(None, None), (Some(60_000), Some(Reason::NoProgress))] {
+            let shown = super::inspected(inspect.clone(), age);
+            assert_eq!((shown.reason, shown.queue_depth), (reason, None));
+        }
+        inspect.state = Observed::Unknown;
+        let shown = super::inspected(inspect, Some(60_000));
+        assert!(shown.state.is_none() && shown.reason.is_none());
         Ok(())
     }
 
@@ -3386,7 +3615,7 @@ mod tests {
         let later = Instant::now() + REVIEW;
         reviewed(&standing, 1, later)?;
         reviewed(&standing, 2, later)?;
-        standing.grant(1, Domain::Stream, true, false)?;
+        standing.grant(1, Domain::Stream, true, false, None)?;
         let stored = store.grant(&core).ok_or("grant")?;
         assert!(stored.viewer == viewer()? && stored.terms == StandingGrant::terms(true, false));
         let status = standing.status();
@@ -3394,7 +3623,7 @@ mod tests {
         let shown = status.grant.ok_or("grant")?;
         assert!(shown.device == "viewer-device" && shown.allow_capture && !shown.allow_subscribe);
         // One grant only, and a review is used once.
-        assert!(standing.grant(2, Domain::Stream, false, false).is_err());
+        assert!(standing.grant(2, Domain::Stream, false, false, None).is_err());
 
         store.broken.store(true, Ordering::Release);
         assert!(!standing.withdraw());
@@ -3423,15 +3652,15 @@ mod tests {
         reviewed(&standing, 2, now + REVIEW)?;
         reviewed(&standing, 3, now + REVIEW)?;
         for id in [0, 1, 4] {
-            assert!(standing.grant(id, Domain::Chat, false, true).is_err());
+            assert!(standing.grant(id, Domain::Chat, false, true, None).is_err());
         }
         store.broken.store(true, Ordering::Release);
-        assert!(standing.grant(2, Domain::Chat, false, true).is_err());
+        assert!(standing.grant(2, Domain::Chat, false, true, None).is_err());
         let status = standing.status();
         assert!(status.grant.is_none() && status.unsaved);
         store.broken.store(false, Ordering::Release);
-        assert!(standing.grant(2, Domain::Chat, false, true).is_err());
-        standing.grant(3, Domain::Chat, false, true)?;
+        assert!(standing.grant(2, Domain::Chat, false, true, None).is_err());
+        standing.grant(3, Domain::Chat, false, true, None)?;
         assert!(!standing.status().unsaved);
 
         // Storage is not touched after the end of this owner.
@@ -3442,12 +3671,70 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_names_one_chat_which_only_the_open_app_attaches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let core = phone()?;
+        let local = phone()?;
+        open_chats(&local, &["chat", "other"])?;
+        let chat = exposed(&local, "chat").ok_or("chat")?;
+        let other = exposed(&local, "other").ok_or("other")?;
+        let store = Arc::new(Memory::default());
+        let standing = core.standing_diagnosis(store.clone())?;
+        assert!(!standing.attach_session(Some(Arc::clone(&chat))));
+        assert!(!chat.inspectable());
+
+        let later = Instant::now() + REVIEW;
+        reviewed(&standing, 1, later)?;
+        reviewed(&standing, 2, later)?;
+        standing.grant(1, Domain::Chat, false, true, Some(Arc::clone(&chat)))?;
+        // The grant alone does not make the chat readable.
+        assert!(!chat.inspectable());
+        let stored = store.grant(&core).ok_or("grant")?;
+        assert_eq!(stored.terms.session.as_ref(), Some(chat.session()));
+        let shown = standing.status().grant.ok_or("grant")?;
+        assert_eq!(shown.session.as_deref(), Some("chat"));
+
+        assert!(!standing.attach_session(Some(Arc::clone(&other))));
+        assert!(!other.inspectable());
+        assert!(standing.attach_session(Some(Arc::clone(&chat))));
+        assert!(chat.inspectable());
+        // Attached, but nobody is connected.
+        assert!(!standing.status().session_readable);
+        // A replacement hides the old object, and None only hides.
+        let again = exposed(&local, "chat").ok_or("chat")?;
+        assert!(standing.attach_session(Some(Arc::clone(&again))));
+        assert!(!chat.inspectable() && again.inspectable());
+        assert!(standing.attach_session(None) && !again.inspectable());
+        assert!(standing.status().grant.is_some());
+
+        assert!(standing.attach_session(Some(Arc::clone(&again))));
+        assert!(standing.withdraw() && !again.inspectable());
+        assert!(!standing.attach_session(Some(Arc::clone(&again))));
+
+        // A chat which is gone uses up no review.
+        open_chats(&local, &["other"])?;
+        let gone = standing.grant(2, Domain::Chat, false, true, Some(again));
+        assert!(gone.is_err());
+        standing.grant(2, Domain::Chat, false, true, None)?;
+        let stored = store.grant(&core).ok_or("grant")?;
+        assert_eq!(stored.terms.session, None);
+        // Exactly the document of an app which knows no chats.
+        let text = locked(&store.document).clone().ok_or("document")?;
+        assert!(!text.contains("session"));
+        drop(standing);
+        let standing = core.standing_diagnosis(store.clone())?;
+        let shown = standing.status().grant.ok_or("grant")?;
+        assert_eq!(shown.session, None);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_definite_end_removes_the_grant() -> Result<(), Box<dyn std::error::Error>> {
         let core = phone()?;
         let store = Arc::new(Memory::default());
         let standing = core.standing_diagnosis(store.clone())?;
         reviewed(&standing, 1, Instant::now() + REVIEW)?;
-        standing.grant(1, Domain::Onion, false, true)?;
+        standing.grant(1, Domain::Onion, false, true, None)?;
         let id = store.grant(&core).ok_or("grant")?.id;
         standing.inner.settle(id, MobileStandingPhase::Waiting);
         assert!(standing.status().grant.is_some());

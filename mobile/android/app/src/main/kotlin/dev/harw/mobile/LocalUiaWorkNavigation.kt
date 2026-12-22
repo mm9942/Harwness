@@ -204,6 +204,7 @@ internal fun LocalUiaWorkConversation(
         Column(Modifier.fillMaxSize()) {
             HarwHeader(workTitle(link.title), onBack = onBack) {
                 ChatRouteBadge(state)
+                if (state.local) LocalMemoryProfileBadge(link.sessionId, enabled = true)
                 SessionChatSettings(state, workWindow, link.sessionId, workSession, connection, agentVersion, archiveMenu) { agentVersion++ }
             }
             SessionConversation(

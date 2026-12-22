@@ -1290,6 +1290,10 @@ internal fun SessionConversation(
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
+            ChatWaitNotice(
+                snapshot?.rateLimitUntilMillis?.takeIf { active && replyRunning && !stopping },
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+            )
             val head = snapshot?.head
             // Tippen und Bilder anhaengen gehen immer (ausser echt nur lesend); nur Senden wartet.
             val composerEnabled = access != ConversationAccess.Offline && access != ConversationAccess.ReadOnly
@@ -1616,11 +1620,13 @@ internal fun SessionConversation(
                         }
                     }
                     if (state.local && !viewingHistory) {
-                        DeviceMemoryComposerBar(
-                            window.deviceMemory, fileSlot, DeviceMemoryTarget.Session(sessionId),
-                            enabled = composerEnabled && !draft.sending && !draft.uncertain,
-                            refresh = listOf(generation, turnId, agentVersion, imagePickers.model.name),
-                        )
+                        LocalSessionMemory(sessionId, onWithheld = { window.deviceMemory.clear(fileSlot) }) {
+                            DeviceMemoryComposerBar(
+                                window.deviceMemory, fileSlot, DeviceMemoryTarget.Session(sessionId),
+                                enabled = composerEnabled && !draft.sending && !draft.uncertain,
+                                refresh = listOf(generation, turnId, agentVersion, imagePickers.model.name),
+                            )
+                        }
                     }
                     if (imageTarget != null) ChatImageTargetLine(imageTarget)
                     val uploading = draft.attempt?.id?.takeIf { draft.sending && draft.images.isNotEmpty() }

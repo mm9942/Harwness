@@ -110,6 +110,9 @@ internal class PersonalUiaAccess(
     suspend fun setup(entry: PersonalUiaEntry) =
         if (matchesSelection(entry)) visit.setup().takeIf { matchesSelection(entry) } else null
 
+    suspend fun recheckSetup(entry: PersonalUiaEntry, step: uniffi.harw_mobile_ffi.MobilePersonalUiaSetupStepId) =
+        if (matchesSelection(entry)) visit.recheckSetup(step).takeIf { matchesSelection(entry) } else null
+
     suspend fun workList(
         entry: PersonalUiaEntry, filter: uniffi.harw_mobile_ffi.MobilePersonalUiaWorkFilter?, after: String?, background: Boolean,
     ) = if (matchesSelection(entry)) visit.workPage(filter, after, background).takeIf { matchesSelection(entry) } else null

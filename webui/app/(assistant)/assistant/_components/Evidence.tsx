@@ -6,6 +6,7 @@ import {
   stepTargets, stepTitles, uncertainties,
   type Candidate, type Detail, type Incidents, type Operation, type Prior, type Proposal, type Reference, type Setup,
   type SetupStep, type SetupSteps,
+  doneSteps, limits, openSteps, protectedTargets, reviewOutcomes, reviewReadings, stepBlocks, targetClasses, type Containment, type PlanStep, type Review,
 } from "@/lib/assistantEvidence";
 import type { Run } from "./useAssistant";
 
@@ -204,6 +205,55 @@ function PriorDecisions({ value }: { value: Prior }) {
   </>;
 }
 
+// The colour only repeats the words.
+const good = "🟢", look = "🟡", open = "⚪";
+
+function stepLine({ action, status }: PlanStep, done: string): [string, string] {
+  if (status.state === "applied") return [done, doneSteps[action]];
+  if (status.state === "blocked") return [look, `nicht möglich, ${stepBlocks[status.reason]}`];
+  return [status.state === "waiting" ? open : look, openSteps[status.state]];
+}
+
+/** What the last readback shows. Unknown and outdated are never marked as good. */
+function Protection({ value, observed }: { value: Containment; observed: number }) {
+  const outdated = observed >= value.deadline_unix;
+  const done = outdated ? open : good;
+  const rows = (Object.keys(limits) as (keyof typeof limits)[]).map(key => {
+    const row = value.dimensions.find(item => item.dimension === key);
+    return { name: limits[key] + (row?.partial ? " (nur teilweise)" : ""), state: row?.state ?? "unknown" };
+  });
+  const names = (state: string) => rows.filter(row => row.state === state).map(row => row.name).join(", ");
+  const applied = names("applied"), missing = names("not_applied"), unknown = names("unknown");
+  const times = value.dimensions.filter(row => row.state !== "unknown").map(row => row.observed_unix ?? 0);
+  const oldest = Math.min(...times);
+  return <>
+    <h5>Schutz des Ziels</h5>
+    {outdated && <p>Veraltet: Fakten oder Frist haben sich geändert.</p>}
+    <p>Ziel: {value.class ? targetClasses[value.class] : "unbekannt"} · Laufende Aufgaben: {value.tasks ?? "unbekannt"}</p>
+    <p>{!!value.protected?.length && `${look} `}Muss weiterlaufen: {value.protected === null ? "unbekannt"
+      : value.protected.map(key => protectedTargets[key]).join(", ") || "nichts bekannt"}</p>
+    <p>{applied ? done : open} Aktiv: {applied || "nichts bestätigt"}</p>
+    {missing && <p>{look} Nicht aktiv: {missing}</p>}
+    {unknown && <p>{open} Unbekannt: {unknown}</p>}
+    {times.length > 0 && <p>Stand gelesen: {oldest > 0 ? <Time value={oldest} /> : "Zeit unbekannt"}</p>}
+    {value.steps.map((step, index) => {
+      const [mark, text] = stepLine(step, done);
+      return <p key={step.action}>{mark} Schritt {index + 1}, {actions[step.action]}: {text}</p>;
+    })}
+  </>;
+}
+
+function SecondOpinions({ rows }: { rows: Review[] }) {
+  return <>
+    <h5>Zweite Meinungen</h5>
+    {rows.map((row, index) => <p key={index}>
+      {row.stale ? open : row.outcome === "agrees" ? good : row.outcome === "disagrees" ? look : open}{" "}
+      <bdi>{row.author}</bdi>: {reviewOutcomes[row.outcome]} · {reviewReadings[row.reading]} · <Time value={row.created_unix} />
+      {row.conclusion_included && " · kannte die erste Einschätzung"}{row.stale && " · veraltet"}
+    </p>)}
+  </>;
+}
+
 /** Context beside a case. It has no action and preselects no answer. */
 function Assessment({ value }: { value: Detail | null }) {
   if (value === null) return <p>Für diesen Vorfall sind keine Details freigegeben oder bestätigt.</p>;
@@ -211,6 +261,8 @@ function Assessment({ value }: { value: Detail | null }) {
   return <section>
     <h4>Einschätzung zu diesem Vorfall</h4>
     <Recommendation value={value.candidate} />
+    {value.containment && <Protection value={value.containment} observed={value.observed_unix} />}
+    {!!value.reviews?.length && <SecondOpinions rows={value.reviews} />}
     <References title="Stützende Belege" rows={evidence.supporting} />
     <References title="Widersprechende Belege" rows={evidence.contradicting} withheld={evidence.answers_withheld} />
     <p>{coverage.length ? `Aktuelle Lücken: ${reasonText(coverage)}` : "Keine bekannte Lücke in den aktuellen Daten"}</p>

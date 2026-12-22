@@ -224,6 +224,64 @@ fn binding_tracks_service_identity_epoch_and_operator_revision() -> Test {
 }
 
 #[test]
+fn a_standing_enrollment_ignores_restarts_but_no_changed_identity() -> Test {
+    let temp = tempfile::tempdir()?;
+    let fx = Fixture::new(temp.path())?;
+    let mut policy = fx.open()?;
+    let revision = fx.settings.revision;
+    let node = NodeId::try_from_str("gateway")?;
+    let original = policy.consent(revision, &node, &GATEWAY)?;
+    assert_ne!(
+        original,
+        policy.binding(revision, &node, &GATEWAY, fx.host.epoch())?
+    );
+    let path = fx.config.remote_dir().join(REGISTRY_FILE);
+    let replacement = fx.config.remote_dir().join("replacement");
+    fixture_key(&replacement, &fs::read(&path)?)?;
+    fs::rename(replacement, path)?;
+    assert_eq!(original, fx.open()?.consent(revision, &node, &GATEWAY)?);
+    for changed in [
+        policy.consent(ContentDigest::of(b"next"), &node, &GATEWAY)?,
+        policy.consent(revision, &NodeId::try_from_str("other")?, &GATEWAY)?,
+        policy.consent(revision, &node, &PHONE)?,
+    ] {
+        assert_ne!(original, changed);
+    }
+    assert!(policy.consent(revision, &node, &[]).is_err());
+    policy.member.issued_revision += 1;
+    assert_ne!(original, policy.consent(revision, &node, &GATEWAY)?);
+    Ok(())
+}
+
+#[test]
+fn only_a_definite_loss_ends_a_consent_of_a_failed_start() -> Test {
+    let temp = tempfile::tempdir()?;
+    let fx = Fixture::new(temp.path())?;
+    let ended = || Policy::owner_ended(&fx.config, &fx.settings);
+    let policy = fx.open()?;
+    assert!(!ended() && !policy.owner_lost());
+
+    let path = fx.config.remote_dir().join(MEMBERS);
+    let valid = fs::read(&path)?;
+    fs::write(&path, b"{")?;
+    assert!(fx.open().is_err());
+    assert!(!ended() && !policy.owner_lost());
+
+    let mut members: serde_json::Value = serde_json::from_slice(&valid)?;
+    members["revision"] = 2.into();
+    members["bindings"][0]["revoked_revision"] = 2.into();
+    fs::write(&path, serde_json::to_vec(&members)?)?;
+    assert!(ended() && policy.owner_lost() && !policy.adopt());
+    fs::write(&path, &valid)?;
+    assert!(!ended() && !policy.owner_lost());
+
+    let devices = DeviceRegistry::new(&fx.config.remote_dir());
+    devices.set_tier(&policy.member.device, PermissionTier::Operator)?;
+    assert!(ended() && policy.owner_lost() && !policy.adopt());
+    Ok(())
+}
+
+#[test]
 fn identical_replacements_and_a_directory_swap_retire_consent() -> Test {
     let temp = tempfile::tempdir()?;
     let fx = Fixture::new(temp.path())?;

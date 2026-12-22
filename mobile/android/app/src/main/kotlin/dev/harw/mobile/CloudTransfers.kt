@@ -482,6 +482,14 @@ internal class CloudTransfers(context: Context, private val scope: CoroutineScop
         }
     }
 
+    /** Ends an [erase] that the end of the app interrupted. Only for a device without an identity. */
+    suspend fun eraseLeftovers() {
+        val left = withContext(Dispatchers.IO) {
+            directory.exists() || keptPlaces().isNotEmpty() || AndroidPlatformKeystore(app).contains(CloudTransferKeySlot)
+        }
+        if (left) erase()
+    }
+
     // ---- for the job and the service ----
 
     /** Keeps the run alive until [letGo], and starts it if there is none. */

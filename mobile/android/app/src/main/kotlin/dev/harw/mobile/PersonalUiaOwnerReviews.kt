@@ -48,12 +48,13 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     is Command.PreviewReminder, is Command.ReminderNotes, is Command.PreviewSchedulePause,
     is Command.PreviewScheduleCancel, is Command.PreviewSnooze,
     Command.Learning, Command.Memory, Command.Planning, Command.Next,
-    Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant,
+    Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant, Command.MemoryProfile,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask -> false
     is Command.Automation -> step.changesSchedule()
     Command.SaveSuggestion, Command.ConfirmSchedule, Command.ConfirmOutreach, Command.ConfirmPlan, is Command.Decide, is Command.Create, is Command.Update,
     is Command.Forget, is Command.Revoke, is Command.Select,
-    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared -> true
+    is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
+    is Command.SelectMemoryProfile -> true
 }
 
 internal class OwnerActions(
@@ -135,6 +136,7 @@ internal fun PersonalUiaOwnerReviews(
         window.notice = null
         window.writing = command.writesOwnerState()
         if (command.changesMemory()) access.memoryPicks.expire()
+        if (command is Command.Select || command is Command.SelectMemoryProfile) forgetMemoryProfileLabel(entry.slot)
         val failure = if (window.writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
         val started = SystemClock.elapsedRealtime()
         val job = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -374,6 +376,7 @@ private fun OwnerResults(
         is Outcome.SharedMemory -> SharedMemoryView(result, actions)
         is Outcome.SharedSpace -> SharedMemorySpace(result, actions)
         is Outcome.SharedPreview -> SharedMemoryPreview(result, actions)
+        is Outcome.MemoryProfile -> MemoryProfileView(result, actions)
         is Outcome.Applied -> {
             Text(stringResource(R.string.owner_applied, result.revision.toString()))
             if (result.replay) Text(stringResource(R.string.uia_notes_replay))

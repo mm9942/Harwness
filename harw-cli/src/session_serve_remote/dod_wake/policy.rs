@@ -329,6 +329,22 @@ fn policy_text(dir: &File, file: PolicyFile) -> Option<String> {
     (text.len() as u64 <= MAX_POLICY_BYTES).then_some(text)
 }
 
+/// Whether the registry still holds an Owner role with a fitting membership.
+/// `None` when any policy file is missing, unreadable or being written. That
+/// is unknown and proves no loss.
+fn owner_row(remote: &Path, fits: impl Fn(&VerifiedUserMembership) -> bool) -> Option<bool> {
+    enrollment(&open_private(remote).ok()?).ok()?;
+    let rows = Registry::open(remote.to_owned())
+        .ok()?
+        .access_members()
+        .ok()?;
+    Some(rows.iter().any(|row| {
+        !row.ended
+            && row.record.tier == PermissionTier::Owner
+            && row.member.as_ref().is_some_and(&fits)
+    }))
+}
+
 /// Shared identity generation only. No wake or DoD authority crosses domains.
 /// Strict on purpose: here every change counts, also one of this gateway.
 pub(in crate::session_serve_remote) fn enrollment_revision(
@@ -342,7 +358,8 @@ pub(super) struct Policy {
     home: PathBuf,
     path: PathBuf,
     directory: File,
-    enrolled: Sample,
+    /// Where the chain of own changes starts. Only [`Self::adopt`] moves it.
+    enrolled: Mutex<Sample>,
     pins: Arc<PeerPolicyGate>,
     member: VerifiedUserMembership,
 }
@@ -372,7 +389,7 @@ impl Policy {
             home: config.home.clone(),
             path,
             directory,
-            enrolled,
+            enrolled: Mutex::new(enrolled),
             pins,
             member,
         };
@@ -390,6 +407,7 @@ impl Policy {
         let pin =
             harw_node_transport::node_key_fingerprint(public_key).ok_or(PortError::Revoked)?;
         let mount = self.directory.metadata().map_err(|_| PortError::Revoked)?;
+        let enrolled = *self.enrolled.lock().map_err(|_| PortError::Revoked)?;
         let member = &self.member;
         let material = serde_json::to_vec(&(
             "harw.mobile.dod.wake.v1",
@@ -398,7 +416,7 @@ impl Policy {
             pin,
             epoch,
             (mount.dev(), mount.ino()),
-            self.enrolled,
+            enrolled,
             member.tenant.as_str(),
             member.device.as_str(),
             member.node.as_str(),
@@ -408,6 +426,84 @@ impl Policy {
         ))
         .map_err(|_| PortError::Revoked)?;
         Ok(ContentDigest::of(&material))
+    }
+
+    /// The enrollment that a standing consent belongs to. Unlike
+    /// [`Self::binding`] it outlives a restart and rewritten policy files, but
+    /// no other key, device, membership issuance or operator revision.
+    pub(super) fn consent(
+        &self,
+        revision: ContentDigest,
+        node: &NodeId,
+        public_key: &[u8],
+    ) -> Result<ContentDigest, PortError> {
+        let pin =
+            harw_node_transport::node_key_fingerprint(public_key).ok_or(PortError::Revoked)?;
+        let member = &self.member;
+        let material = serde_json::to_vec(&(
+            "harw.mobile.dod.wake.standing.v1",
+            revision,
+            node.as_str(),
+            pin,
+            member.tenant.as_str(),
+            member.device.as_str(),
+            member.node.as_str(),
+            member.key_fingerprint,
+            &member.user_id,
+            member.issued_revision,
+        ))
+        .map_err(|_| PortError::Revoked)?;
+        Ok(ContentDigest::of(&material))
+    }
+
+    /// The device has definitely lost the Owner role, its membership or its
+    /// key. A busy or unreadable policy is no answer.
+    pub(super) fn owner_lost(&self) -> bool {
+        let Ok(_guard) = lock_current_remote(&self.path, &self.directory) else {
+            return false;
+        };
+        self.standing() != Standing::Writing
+            && owner_row(&self.path, |member| member == &self.member) == Some(false)
+    }
+
+    /// The same answer for a gateway whose start could not open the policy.
+    pub(super) fn owner_ended(config: &RemoteServeConfig, settings: &Settings) -> bool {
+        let path = config.remote_dir();
+        let Ok(directory) = open_private(&path) else {
+            return false;
+        };
+        let Ok(_guard) = lock_current_remote(&path, &directory) else {
+            return false;
+        };
+        owner_row(&path, |member| settings.grant.matches_member(member)) == Some(false)
+    }
+
+    /// Follow a foreign edit that left the Owner role, the membership and the
+    /// key of this device untouched. Only a standing consent may ask for this.
+    /// Anything else, also a replaced directory, changes nothing.
+    pub(super) fn adopt(&self) -> bool {
+        let Ok(_guard) = lock_current_remote(&self.path, &self.directory) else {
+            return false;
+        };
+        if !self.pins.current()
+            || self.pins.fingerprint(self.member.node.as_str()) != Some(self.member.key_fingerprint)
+            || remote_state_dir(&self.home).ok().as_ref() != Some(&self.path)
+        {
+            return false;
+        }
+        let Ok(before) = enrollment(&self.directory) else {
+            return false;
+        };
+        if owner_row(&self.path, |member| member == &self.member) != Some(true)
+            || !enrollment(&self.directory).is_ok_and(|after| after == before)
+        {
+            return false;
+        }
+        let Ok(mut enrolled) = self.enrolled.lock() else {
+            return false;
+        };
+        *enrolled = before;
+        true
     }
 
     /// The caller already holds both human policy and membership guards.
@@ -436,6 +532,7 @@ impl Policy {
     /// A rewritten policy or replacement directory invalidates old consent,
     /// even if the operator immediately restores the old display values. Only
     /// the recorded changes of this gateway do not, nor one that is running.
+    /// See [`Self::adopt`] for a standing consent.
     pub(super) fn same_enrollment(&self) -> bool {
         self.standing() != Standing::Changed
     }
@@ -450,7 +547,11 @@ impl Policy {
         if (mounted.dev(), mounted.ino()) != (current.dev(), current.ino()) {
             return Standing::Changed;
         }
-        self.pins.own.standing(&self.directory, &self.enrolled)
+        // Copied, so that this lock is never held together with the chain.
+        let Some(enrolled) = self.enrolled.lock().ok().map(|sample| *sample) else {
+            return Standing::Changed;
+        };
+        self.pins.own.standing(&self.directory, &enrolled)
     }
 
     /// Run `effect` at most once under the live authority of the device.
@@ -755,6 +856,39 @@ mod own_change_tests {
         assert!(step.is_some());
         f.replace(PolicyFile::Registry)?;
         drop(step);
+        assert!(!f.holds());
+        Ok(())
+    }
+
+    #[test]
+    fn a_standing_consent_follows_only_a_harmless_foreign_edit() -> Test {
+        let f = Fixture::new()?;
+        for file in [PolicyFile::Registry, PolicyFile::Members, PolicyFile::Peers] {
+            f.replace(file)?;
+            assert!(!f.holds() && !f.policy.owner_lost());
+            assert!(f.policy.adopt());
+            assert!(f.holds());
+        }
+        // The chain of own changes continues from the adopted state.
+        f.add_device()?;
+        f.change_role(PermissionTier::Operator)?;
+        assert!(f.holds() && !f.policy.owner_lost());
+
+        // An unreadable file proves neither a loss nor the role.
+        let members = f.remote.join(PolicyFile::Members.name());
+        let valid = fs::read(&members)?;
+        fixture_key(&f.remote.join("replacement"), b"{")?;
+        fs::rename(f.remote.join("replacement"), &members)?;
+        assert!(!f.policy.owner_lost() && !f.policy.adopt());
+        fs::remove_file(&members)?;
+        assert!(!f.policy.owner_lost() && !f.policy.adopt());
+        fixture_key(&members, &valid)?;
+        assert!(f.policy.adopt() && f.holds());
+
+        // A foreign loss of the role is definite and cannot be adopted.
+        let phone = &f.policy.member.device;
+        DeviceRegistry::new(&f.remote).set_role(phone, PermissionTier::Operator, None)?;
+        assert!(f.policy.owner_lost() && !f.policy.adopt());
         assert!(!f.holds());
         Ok(())
     }

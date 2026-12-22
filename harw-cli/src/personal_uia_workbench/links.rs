@@ -77,7 +77,10 @@ impl<'a> Sight<'a> {
         let jobs = JobStore::new(&profile);
         let row = match jobs.get(id) {
             Ok(row) => row,
-            Err(SessionStoreError::JobNotFound { .. }) => return Err(Standing::Gone),
+            // Without the store itself nothing proves that the job was removed.
+            Err(SessionStoreError::JobNotFound { .. }) if jobs.root().is_dir() => {
+                return Err(Standing::Gone);
+            }
             Err(_) => return unknown,
         };
         if row.scope.tenant() != &self.member.tenant

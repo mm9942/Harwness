@@ -2,6 +2,8 @@
 //! SessionHost owns the turn, durable transcript, cursors and approval actor.
 
 mod line;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(in crate::attach_cmd::hosted) mod personal;
 mod pin;
 #[cfg(target_os = "linux")]
 mod plan_status;

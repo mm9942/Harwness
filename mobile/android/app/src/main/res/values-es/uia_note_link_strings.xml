@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_note_link_title">Enlaces</string>
+    <string name="uia_note_link_memory">Dato guardado</string>
+    <string name="uia_note_link_job">Trabajo</string>
+    <string name="uia_note_link_goal">Objetivo</string>
+    <string name="uia_note_link_task">Tarea</string>
+    <string name="uia_note_link_evidence">Prueba de investigación</string>
+    <string name="uia_note_link_current">Actual</string>
+    <string name="uia_note_link_changed">Fuente modificada, versión enlazada %1$s, ahora %2$s</string>
+    <string name="uia_note_link_withdrawn">Fuente eliminada</string>
+    <string name="uia_note_link_hidden">No visible o sin comprobar en este momento</string>
+    <string name="uia_note_link_mark_changed">Fuente enlazada modificada</string>
+    <string name="uia_note_link_mark_withdrawn">Fuente enlazada eliminada</string>
+    <string name="uia_note_link_hint">Los enlaces se crean en el dispositivo del propietario. Allí una nota también puede guardarse como dato o convertirse en tarea del plan.</string>
+    <string name="uia_note_link_related">Mostrar referencias</string>
+    <string name="uia_note_link_incoming">Apunta aquí</string>
+    <string name="uia_note_link_outgoing">Apunta a</string>
+    <string name="uia_note_link_note">Nota %1$s</string>
+    <string name="uia_note_link_topic">Tema de investigación %1$s</string>
+    <string name="uia_note_link_removed">Enlaces a notas eliminadas: %1$s</string>
+    <string name="uia_note_link_more">Hay más referencias.</string>
+    <string name="uia_note_link_none">Sin referencias</string>
+    <string name="uia_note_link_unsupported">No se pudieron leer las referencias. Es posible que este servidor no las ofrezca.</string>
+</resources>

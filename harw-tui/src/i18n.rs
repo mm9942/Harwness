@@ -109,6 +109,10 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
         "uia_defense",
         include_str!("locales/assistant/uia_defense.json"),
     ),
+    (
+        "uia_setup_steps",
+        include_str!("locales/assistant/uia_setup_steps.json"),
+    ),
     ("tool_chrome", include_str!("locales/tool_chrome.json")),
     (
         "activity_chrome",

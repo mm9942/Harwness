@@ -444,6 +444,7 @@ mod tests {
         let mut state = State {
             notes: Notebook::new(AssistantScope::from_catalog_digest(scope)),
             setup_proposal: None,
+            setup_steps: Vec::new(),
             agenda: Agenda::default(),
             enrolled: vec![binding.clone()],
             sharing: Vec::new(),

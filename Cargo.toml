@@ -168,6 +168,8 @@ members = [
     # Retention core: age/count/bytes sweeps and the declared data-class registry.
     "harw-context-ledger",
     "harw-tool-container-run",
+    # Assistant tools for files and commands on the owner's other hosts.
+    "harw-tool-hosts",
     "harw-retention",
     # Reines Dev-Gerüst (define_test_error!, Temp-Pfade); nur als dev-dependency.
     "harw-test-support",

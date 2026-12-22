@@ -367,6 +367,26 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             legacy_features = Some(&features[..1]);
             ClientCaps::OBSERVE
         }
+        [base, proposal, steps]
+            if base == harw_protocol::channel::ASSISTANT_SETUP_FEATURE
+                && proposal == harw_protocol::channel::ASSISTANT_SETUP_PROPOSAL_FEATURE
+                && steps == harw_protocol::channel::ASSISTANT_SETUP_STEPS_FEATURE =>
+        {
+            let minor = harw_protocol::channel::ASSISTANT_SETUP_STEPS_MINOR;
+            let exact = match ack.features.len() {
+                0 | 1 => None,
+                2 => Some(harw_protocol::channel::ASSISTANT_SETUP_PROPOSAL_MINOR),
+                _ => Some(minor),
+            };
+            if !(1..=minor).contains(&ack.wire_minor)
+                || exact.is_some_and(|exact| exact != ack.wire_minor)
+            {
+                return false;
+            }
+            legacy_features = Some(&features[..1]);
+            without_observations = Some(&features[..2]);
+            ClientCaps::OBSERVE
+        }
         [base, extra]
             if base == harw_protocol::endpoint::FEATURE
                 && extra == harw_protocol::endpoint::FEATURE_V2 =>

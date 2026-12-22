@@ -2,7 +2,10 @@
 //! notification, policy, control, model, command or privileged service port.
 //! All rows live in the same fenced commit as their original decision.
 
+mod lessons;
 mod projection;
+pub(super) use lessons::suggest;
+use lessons::{Lesson, MAX_DECLINED, MAX_LESSONS, learns};
 pub(super) use projection::{actor, advice, retained};
 
 use std::collections::BTreeSet;
@@ -19,6 +22,7 @@ use crate::cli::{
 use harw_protocol::dod::{AnswerReceipt, FindingBasis};
 use serde::{Deserialize, Serialize};
 
+const MAX_FIELDS: usize = 6;
 const MAX_SOURCES: usize = 12;
 const MAX_TOMBSTONES: usize = 256;
 
@@ -55,6 +59,9 @@ struct Policy {
     expires_unix: i64,
     pinned: bool,
     rows: Vec<Observation>,
+    /// Only for the fields of lessons, which have no rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lessons: Vec<Lesson>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +71,10 @@ pub(super) struct Preferences {
     /// Retractions survive grant replacement and reassignment. They contain
     /// no answer or action. The scope of the state file is the owner and rule.
     removed: BTreeSet<ContentDigest>,
+    /// Ids of rejected and removed lessons, oldest first. They survive as well
+    /// and use no room of `removed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declined: Vec<ContentDigest>,
 }
 
 fn enrollment(a: &Assignment) -> Result<ContentDigest> {
@@ -81,7 +92,9 @@ fn enrollment(a: &Assignment) -> Result<ContentDigest> {
     ))
 }
 
-fn source(decision: &Decision) -> Result<ContentDigest> {
+/// Links stored observations and lessons to their decision. A note or an
+/// outcome of the decision is no part of it.
+pub(super) fn source(decision: &Decision) -> Result<ContentDigest> {
     digest(&(
         "harw.dod.preference.source/v1",
         &decision.receipt,
@@ -125,7 +138,7 @@ fn matching<'s>(decisions: &'s [Decision], observation: &Observation) -> Result<
 
 impl Preferences {
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.removed.is_empty()
+        self.fields.is_empty() && self.removed.is_empty() && self.declined.is_empty()
     }
 
     pub fn reset(&mut self) {
@@ -148,7 +161,11 @@ impl Preferences {
         // An exhausted ledger may refuse a new observation, never a clear.
         let committed = self.fields.iter().map(|p| p.rows.len()).sum::<usize>()
             + state.assignment.as_ref().map_or(0, |a| a.decisions.len());
-        if self.fields.len() > 3 || self.removed.len() + committed > MAX_TOMBSTONES {
+        if self.fields.len() > MAX_FIELDS
+            || self.removed.len() + committed > MAX_TOMBSTONES
+            || self.declined.len() > MAX_DECLINED
+            || self.declined.iter().collect::<BTreeSet<_>>().len() != self.declined.len()
+        {
             return Err(HostError::Revoked);
         }
         if let Some(a) = &state.assignment {
@@ -169,8 +186,19 @@ impl Preferences {
                 || policy.expires_unix <= 0
                 || policy.expires_unix > a.grant.as_ref().ok_or(HostError::Revoked)?.expires_unix
                 || policy.rows.len() > MAX_SOURCES
+                || policy.lessons.len() > MAX_LESSONS
             {
                 return Err(HostError::Revoked);
+            }
+            // The kind fixes the field, so an observation field holds none.
+            for (position, lesson) in policy.lessons.iter().enumerate() {
+                if policy.lessons[..position]
+                    .iter()
+                    .any(|other| other.candidate.id == lesson.candidate.id)
+                    || !lesson.valid(policy.field, a, state.revision)?
+                {
+                    return Err(HostError::Revoked);
+                }
             }
             for (position, row) in policy.rows.iter().enumerate() {
                 let d = matching(&a.decisions, row)?;
@@ -197,6 +225,7 @@ impl Preferences {
         let key = source(decision)?;
         for policy in &mut self.fields {
             policy.rows.retain(|row| row.source != key);
+            policy.lessons.retain(|lesson| !lesson.names(key));
         }
         if forget {
             self.removed.insert(tombstone(&decision.receipt, None)?);
@@ -216,8 +245,12 @@ impl Preferences {
             self.removed.insert(tombstone(&d.receipt, Some(field))?);
         }
         policy.rows.clear();
+        let lessons = std::mem::take(&mut policy.lessons);
         if disable {
             self.fields.remove(position);
+        }
+        for lesson in lessons {
+            self.decline(lesson.candidate.id);
         }
         Ok(())
     }
@@ -282,6 +315,16 @@ impl Preferences {
             ));
         }
         p.rows.push(row);
+        // An excluded precedent supports no lesson either.
+        if *value == Choice::OneOff {
+            let mut removed = 0;
+            for policy in &mut self.fields {
+                let before = policy.lessons.len();
+                policy.lessons.retain(|lesson| !lesson.relies_on(source));
+                removed += before - policy.lessons.len();
+            }
+            view["removed_lessons"] = json!(removed);
+        }
         Ok(view)
     }
 }
@@ -324,6 +367,11 @@ fn selected(
 ) -> Result<(State, DodOccurrence)> {
     session.locked(|locked| {
         let a = session.require(&locked, &locked.current)?;
+        if learns(field) {
+            return Err(denied(
+                "Dieses Feld nimmt nur geprüfte Lernvorschläge aus preferences review auf.",
+            ));
+        }
         let policy = locked
             .current
             .preferences
@@ -412,6 +460,12 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
                 json!({"field":control.field}),
             )
         }),
+        Change::Review { .. }
+        | Change::Accept { .. }
+        | Change::Reject { .. }
+        | Change::Reword { .. }
+        | Change::Remove { .. }
+        | Change::Annotate { .. } => lessons::run(session, change),
         _ => {
             let state = session.locked(|locked| {
                 session.require(&locked, &locked.current)?;
@@ -457,6 +511,7 @@ pub(super) fn run(session: &Session<'_>, change: &Change) -> Result<Value> {
                             expires_unix: end,
                             pinned: false,
                             rows: Vec::new(),
+                            lessons: Vec::new(),
                         };
                         next.preferences.fields.push(policy);
                         let mut view = json!({"field":control.field});

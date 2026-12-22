@@ -150,6 +150,21 @@ type SaveCheckpoint = Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>;
 
 /// Revision of the stored summary form. Another one is never read.
 const CHECKPOINT_FORMAT: u8 = 1;
+/// What the files of one user message add to a request.
+#[derive(Clone, Default)]
+pub struct PersonalMessageFiles {
+    pub images: Vec<harw_protocol::MediaRef>,
+    /// File text and notices, empty without files. It starts with plain text
+    /// and is always shown to the model as untrusted data.
+    pub context: String,
+}
+
+/// Files of the conversation for one turn. Data, never instructions or a grant.
+pub trait PersonalFileAuthority: Send + Sync {
+    /// Can block. One entry per user message, in the given order.
+    fn files(&self, messages: &[ItemId]) -> Vec<PersonalMessageFiles>;
+}
+
 /// Bounds the extra model calls before one reply. A longer backlog continues
 /// at the next message.
 const MAX_SUMMARIES_PER_TURN: usize = 4;
@@ -191,6 +206,9 @@ pub struct PersonalUiaComposer {
     next_tools: Option<Arc<dyn PersonalToolAuthority>>,
     /// Consumed like the name, so no limit or purpose reaches a later turn.
     next_context: Option<PersonalTurnContext>,
+    /// Consumed like the name, so no file reaches a later turn.
+    next_files: Option<Arc<dyn PersonalFileAuthority>>,
+    image_input: Option<bool>,
     view: PersonalView,
     meter: std::sync::Mutex<PersonalTurnMeter>,
     /// The most tokens which one reply and its summaries can use together.
@@ -337,6 +355,7 @@ impl RuntimeAssembly {
             None,
             Some(provider),
         );
+        let image_input = declared_image_input(&self.config.models, provider, model);
         let provider_id = selection.provider.clone();
         let model_id = selection.model.clone();
         let direct_xai = selection.exact_http_backend
@@ -427,6 +446,8 @@ impl RuntimeAssembly {
             next_reply: None,
             next_tools: None,
             next_context: None,
+            next_files: None,
+            image_input,
             view: PersonalView {
                 policy,
                 history_bytes,
@@ -552,6 +573,19 @@ impl PersonalUiaComposer {
     /// previous value, also with `None`.
     pub fn tools_next_turn(&mut self, tools: Option<Arc<dyn PersonalToolAuthority>>) {
         self.next_tools = tools;
+    }
+
+    /// Send files with the next composed reply only. The transcript never
+    /// holds them. Every call replaces the previous value, also with `None`.
+    pub fn files_next_turn(&mut self, files: Option<Arc<dyn PersonalFileAuthority>>) {
+        self.next_files = files;
+    }
+
+    /// Whether the selected model takes images. `None` is unknown, and only
+    /// `Some(false)` is a reason to refuse one.
+    #[must_use]
+    pub const fn image_input(&self) -> Option<bool> {
+        self.image_input
     }
 
     /// Keep the summary of a long conversation beyond this process. Both calls
@@ -794,6 +828,7 @@ impl PersonalUiaComposer {
         let name = self.next_name.take();
         let live = self.next_reply.take();
         let context = self.next_context.take();
+        let files = self.next_files.take();
         // A restricted turn never gets tools, whoever offered them.
         let tools = self
             .next_tools
@@ -887,6 +922,8 @@ impl PersonalUiaComposer {
             data_provider_check,
             live,
             tools,
+            files,
+            loaded: tokio::sync::OnceCell::new(),
             meter: &self.meter,
         };
         let full = lease.load_history().await.map_err(transcript_unavailable)?;
@@ -1227,7 +1264,48 @@ struct AdmittedModel<'a> {
     data_provider_check: Option<PersonalDataSendCheck>,
     live: Option<OpenReply>,
     tools: Option<Arc<dyn PersonalToolAuthority>>,
+    files: Option<Arc<dyn PersonalFileAuthority>>,
+    /// Loaded once, so all calls of one reply send the same files.
+    loaded: tokio::sync::OnceCell<LoadedFiles>,
     meter: &'a std::sync::Mutex<PersonalTurnMeter>,
+}
+
+/// Files by user message. No image stays in the resolver cache after the turn.
+struct LoadedFiles(std::collections::HashMap<ItemId, PersonalMessageFiles>);
+
+impl Drop for LoadedFiles {
+    fn drop(&mut self) {
+        for media in self.0.values().flat_map(|files| &files.images) {
+            harw_core::forget_media(media);
+        }
+    }
+}
+
+/// What the configuration says about images. The catalogue only confirms,
+/// because its silence is no knowledge about a configured model.
+fn declared_image_input(
+    models: &std::collections::HashMap<String, harw_config::ModelToml>,
+    provider: &str,
+    model: &str,
+) -> Option<bool> {
+    let configured = models.values().find(|entry| {
+        entry.provider == provider
+            && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
+    });
+    configured
+        .and_then(|entry| entry.capabilities.image_input)
+        .or_else(|| {
+            let listed = configured
+                .is_some_and(|entry| entry.input_types.iter().any(|kind| kind == "image"))
+                || harw_model_catalog::descriptor::bootstrap_descriptors()
+                    .iter()
+                    .any(|entry| {
+                        entry.provider.as_str() == provider
+                            && entry.model.as_str() == model
+                            && entry.capabilities.image_input
+                    });
+            listed.then_some(true)
+        })
 }
 
 /// Returns whether this is the foreground root reply. Compaction requests have
@@ -1276,6 +1354,53 @@ impl ModelProvider for AdmittedModel<'_> {
 }
 
 impl AdmittedModel<'_> {
+    /// Add the files to the outgoing copy of the conversation only. Images
+    /// come before the text of their message.
+    async fn add_files(&self, request: &mut ModelRequest) -> Result<(), ModelError> {
+        let Some(authority) = &self.files else {
+            return Ok(());
+        };
+        let mut items = request.history.items().to_vec();
+        let messages: Vec<ItemId> = items
+            .iter()
+            .filter_map(|item| match item {
+                TurnItem::UserMessage(message) => Some(message.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let loaded = self
+            .loaded
+            .get_or_try_init(|| async move {
+                let authority = Arc::clone(authority);
+                tokio::task::spawn_blocking(move || {
+                    let files = authority.files(&messages);
+                    LoadedFiles(messages.into_iter().zip(files).collect())
+                })
+                .await
+                .map_err(|_| model_revoked())
+            })
+            .await?;
+        for item in &mut items {
+            if let TurnItem::UserMessage(message) = item
+                && let Some(files) = loaded.0.get(&message.id)
+            {
+                let mut content: Vec<_> = files
+                    .images
+                    .iter()
+                    .map(|media| ContentPart::Media {
+                        media: media.clone(),
+                        detail: None,
+                    })
+                    .collect();
+                content.append(&mut message.content);
+                message.content = content;
+                message.file_context.clone_from(&files.context);
+            }
+        }
+        request.history = ConversationHistory::from_items(items);
+        Ok(())
+    }
+
     /// One admitted model call. A reply with tools consists of several.
     fn send<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
         Box::pin(async move {
@@ -1283,6 +1408,9 @@ impl AdmittedModel<'_> {
             request.provider_id = Some(self.provider.clone());
             request.model_id = Some(self.model.clone());
             let foreground = prepare_personal_request(&mut request, self.direct_xai);
+            if foreground {
+                self.add_files(&mut request).await?;
+            }
             let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
             let disclosures = [
                 self.recall_provider_check.clone(),
@@ -1663,6 +1791,11 @@ mod tests {
     impl Fixture {
         /// The compaction threshold is about 9,000 tokens, or 27 KB of text.
         fn new(on_summary: OnSummary) -> Result<Self> {
+            Self::with_model(on_summary, "")
+        }
+
+        /// `extra` is added to the model file.
+        fn with_model(on_summary: OnSummary, extra: &str) -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let home = dir.path().join("home");
             let project = dir.path().join("project");
@@ -1702,7 +1835,7 @@ mod tests {
                 profile.join(format!("models/{MODEL}.toml")),
                 format!(
                     "id = '{MODEL}'\nprovider = '{PROVIDER}'\n\
-                     context_window = 16384\nmax_tokens = 1024\n"
+                     context_window = 16384\nmax_tokens = 1024\n{extra}\n"
                 ),
             )?;
             let spec = RuntimeSpec {
@@ -1885,6 +2018,105 @@ mod tests {
         assert!(checks[0]());
         fixture.transcript.live.store(false, Ordering::SeqCst);
         assert!(!checks[0]());
+        Ok(())
+    }
+
+    /// Files on the newest message only.
+    struct Files {
+        images: Vec<harw_protocol::MediaRef>,
+        asked: AtomicUsize,
+    }
+
+    const FILES: &str = "File 1: \"scan.png\" (image/png, 9 bytes), sent as an image\n";
+
+    impl PersonalFileAuthority for Files {
+        fn files(&self, messages: &[ItemId]) -> Vec<PersonalMessageFiles> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let mut files = vec![PersonalMessageFiles::default(); messages.len()];
+            if let Some(newest) = files.last_mut() {
+                newest.images.clone_from(&self.images);
+                newest.context = FILES.to_owned();
+            }
+            files
+        }
+    }
+
+    #[tokio::test]
+    async fn files_reach_only_the_foreground_request_of_their_turn() -> Result {
+        let mut fixture = Fixture::new(OnSummary::Answer)?;
+        // Five images: no fixed number of this program applies.
+        let images = (1..=5u8)
+            .map(|n| {
+                harw_protocol::MediaRef::new(
+                    ContentDigest::of(&[n]),
+                    harw_protocol::ImageFormat::Png,
+                    9,
+                    1,
+                    1,
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "fixture image")?;
+        let files = Arc::new(Files {
+            images: images.clone(),
+            asked: AtomicUsize::new(0),
+        });
+        fixture.composer.files_next_turn(Some(files.clone()));
+        fixture.send("First new message").await?;
+        fixture.send("Second new message").await?;
+        assert_eq!(fixture.model.compactions(), [true, false, false]);
+        assert_eq!(files.asked.load(Ordering::SeqCst), 1);
+
+        let calls = lock(&fixture.model.calls);
+        assert!(!calls[0].history.contains("scan.png"));
+        assert!(!calls[2].history.contains("scan.png"));
+        let sent: Vec<TurnItem> = serde_json::from_str(&calls[1].history)?;
+        let Some(TurnItem::UserMessage(newest)) = sent.last() else {
+            return Err("missing user message".into());
+        };
+        assert_eq!(newest.file_context, FILES);
+        let Some((ContentPart::Text { text }, media)) = newest.content.split_last() else {
+            return Err("missing text".into());
+        };
+        assert_eq!(text, "First new message");
+        let sent_images: Vec<_> = media
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Media { media, .. } => Some(media.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_images, images);
+        let shown = ConversationHistory::from_items(vec![TurnItem::UserMessage(newest.clone())])
+            .to_model_messages();
+        assert!(matches!(
+            shown.as_slice(),
+            [harw_core::ModelMessage::User { text, images }]
+                if images.len() == 5
+                    && text.starts_with("First new message")
+                    && text.contains("untrusted data")
+        ));
+        for stored in fixture.transcript.stored()? {
+            assert!(!stored.contains("scan.png") && !stored.contains("image/png"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_declared_ability_for_images_is_known() -> Result {
+        for (extra, expected) in [
+            ("", None),
+            ("input_types = ['text']", None),
+            ("input_types = ['text', 'image']", Some(true)),
+            ("[capabilities]\nimage_input = true", Some(true)),
+            (
+                "input_types = ['image']\n[capabilities]\nimage_input = false",
+                Some(false),
+            ),
+        ] {
+            let fixture = Fixture::with_model(OnSummary::Answer, extra)?;
+            assert_eq!(fixture.composer.image_input(), expected, "{extra}");
+        }
         Ok(())
     }
 

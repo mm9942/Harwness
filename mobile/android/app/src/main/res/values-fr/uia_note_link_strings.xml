@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_note_link_title">Liens</string>
+    <string name="uia_note_link_memory">Fait enregistré</string>
+    <string name="uia_note_link_job">Travail</string>
+    <string name="uia_note_link_goal">Objectif</string>
+    <string name="uia_note_link_task">Tâche</string>
+    <string name="uia_note_link_evidence">Preuve de recherche</string>
+    <string name="uia_note_link_current">À jour</string>
+    <string name="uia_note_link_changed">Source modifiée, version liée %1$s, maintenant %2$s</string>
+    <string name="uia_note_link_withdrawn">Source supprimée</string>
+    <string name="uia_note_link_hidden">Non visible ou non vérifiée pour le moment</string>
+    <string name="uia_note_link_mark_changed">Source liée modifiée</string>
+    <string name="uia_note_link_mark_withdrawn">Source liée supprimée</string>
+    <string name="uia_note_link_hint">Les liens se créent sur l’appareil du propriétaire. Une note peut aussi y devenir un fait enregistré ou une tâche du plan.</string>
+    <string name="uia_note_link_related">Afficher les références</string>
+    <string name="uia_note_link_incoming">Pointe ici</string>
+    <string name="uia_note_link_outgoing">Pointe vers</string>
+    <string name="uia_note_link_note">Note %1$s</string>
+    <string name="uia_note_link_topic">Sujet de recherche %1$s</string>
+    <string name="uia_note_link_removed">Liens vers des notes supprimées : %1$s</string>
+    <string name="uia_note_link_more">Il y a d’autres références.</string>
+    <string name="uia_note_link_none">Aucune référence</string>
+    <string name="uia_note_link_unsupported">Impossible de lire les références. Ce serveur ne les propose peut-être pas.</string>
+</resources>

@@ -477,6 +477,20 @@ class CloudTransfersTest {
     }
 
     @Test
+    fun aPausedDocumentKeepsItsPlaceWhileAnotherTransferIsCancelled() {
+        val documents = FakeDocuments()
+        val uri = documents.put("picked.txt")
+        for (fresh in listOf(true, false)) {
+            files(documents, removing = true).openSink(CloudPlace.Document(uri, fresh).encode(), MobileLocalRule.REPLACE).run {
+                restart()
+                write("half".encodeToByteArray())
+                discard()
+            }
+            assertEquals("", documents.text("picked.txt"))
+        }
+    }
+
+    @Test
     fun anExistingDocumentThatWasNotTouchedStays() {
         val documents = FakeDocuments()
         val existing = CloudPlace.Document(documents.put("picked.txt", "mine")).encode()

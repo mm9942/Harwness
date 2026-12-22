@@ -227,6 +227,10 @@ pub struct SessionSnapshot {
     /// Latest observed revision per root or child plan, newest observation first.
     #[uniffi(default = [])]
     pub plan_updates: Vec<MobileSessionPlanUpdate>,
+    /// End of the provider rate-limit wait of the running turn, on this phone's
+    /// clock in Unix milliseconds. A past time means the retry is due. None = no wait.
+    #[uniffi(default = None)]
+    pub rate_limit_until_millis: Option<i64>,
 }
 
 /// A validated action summary on this session stream. It grants no operation.

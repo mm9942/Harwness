@@ -553,6 +553,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 CompositionLocalProvider(
                                     LocalDeviceMemoryProtection provides ::preparePrivateWindow,
                                     LocalAssistantSetupQuestion provides window.setupQuestion,
+                                    LocalSharedSetupSteps provides window.sharedSetupSteps,
                                 ) {
                                     Workspace()
                                 }
@@ -1918,6 +1919,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onImageError = { if (currentDraft()) window.newChatError(it) },
                     onStartLocal = { startLocalChatHost() },
                     onTemporaryChat = ::openTemporaryChat,
+                    onMemoryProfile = { if (currentDraft()) window.newChatMemoryProfile(it) },
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
@@ -1931,6 +1933,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 projectKey = draft.projectKey,
                                 model = draft.model,
                                 uiaId = draft.uiaId,
+                                memoryProfile = draft.memoryProfile,
                                 opened = opened@{ id, assigned ->
                                     if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@opened
                                     val sessionSlot = ChatFileSlot(fileSlot.owner, id)
@@ -2474,6 +2477,8 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val personalDocument = PersonalDocumentPicker()
     val localUiaOpening = LocalUiaOpening()
     val setupQuestion = AssistantSetupQuestion()
+    /** Setup steps an assistant shared last. Only in memory. */
+    val sharedSetupSteps = SharedSetupSteps()
     /** The normal start that has not been decided yet. Never saved: a restored window does not land. */
     var assistantStart by mutableStateOf<AssistantStartIntent?>(null)
     /** An accepted link has set its target. Workspace then closes the page that would cover it. */
@@ -2694,6 +2699,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         if (draft.operatorCommandOwner == null && draft.text.isNotEmpty()) {
             parkedNewChats[draft.local] = NewChatDraft(
                 local = draft.local, text = draft.text, uiaId = draft.uiaId, model = draft.model,
+                memoryProfile = draft.memoryProfile,
             )
         }
         newChat = null
@@ -2719,6 +2725,9 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     fun newChatProject(key: String?) { newChat = newChat?.copy(projectKey = key) }
 
     fun newChatModel(model: String?) { newChat = newChat?.copy(model = model) }
+    fun newChatMemoryProfile(profile: uniffi.harw_mobile_ffi.MobileLocalMemoryProfile) {
+        newChat = newChat?.copy(memoryProfile = profile)
+    }
 
     fun newChatUia(uiaId: String?) {
         val draft = newChat ?: return

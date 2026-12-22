@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 use crate::cli::DodDecisionUse;
 
 use super::{
-    Action, Frame, Result, commit, containment, denied, digest, processor, recovery, show_end,
+    Action, Frame, Result, commit, containment, denied, digest, processor, recovery, reflection,
+    show_end,
     state::{Assignment, Locked, MAX_DECISIONS, now},
 };
 
@@ -43,6 +44,12 @@ pub(super) struct Decision {
     pub(super) usage: DodDecisionUse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) actor: Option<ContentDigest>,
+    /// The owner's own note. It is shown locally and never leaves this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rationale: Option<String>,
+    /// Read from verified receipts of the incident. None is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) outcome: Option<reflection::DecisionOutcome>,
 }
 
 impl Decision {
@@ -52,6 +59,11 @@ impl Decision {
             && self.position.valid()
             && self.receipt.request.ticket.owner_epoch == a.source.dispatcher
             && self.receipt.accepted_unix < self.expires_unix
+            && self.rationale.as_deref().is_none_or(reflection::note)
+            && self
+                .outcome
+                .as_ref()
+                .is_none_or(reflection::DecisionOutcome::valid)
             && a.grant
                 .as_ref()
                 .is_some_and(|g| g.learn && g.expires_unix == self.expires_unix)
@@ -60,6 +72,7 @@ impl Decision {
     /// For display only. The stored form keeps the exact end.
     pub fn view(&self) -> Value {
         let mut view = json!(self);
+        view["outcome"] = json!(self.outcome);
         show_end(&mut view, "expires_unix", self.expires_unix);
         view
     }
@@ -715,6 +728,8 @@ fn remember(
         expires_unix: grant.expires_unix,
         usage: DodDecisionUse::Normal,
         actor: Some(super::preferences::actor(frame, receipt)?),
+        rationale: None,
+        outcome: None,
     };
     if assignment.decisions.iter().any(|d| {
         d.receipt.request.request_id == receipt_id || d.receipt.request.ticket == request.ticket
@@ -780,6 +795,9 @@ pub(super) fn present(
         .ok_or_else(|| incident_error(IncidentError::Storage))
         .and_then(|owner| observe_incident(owner, locked, frame, evidence, now()));
     if matches!(action, Action::Observe(_)) {
+        if let Ok(incident) = &observed {
+            super::preferences::suggest(&mut result, locked, a, incident.record());
+        }
         result["incident"] = observed.map_or_else(
             |_| json!({"state":"unknown"}),
             |incident| {
@@ -815,7 +833,8 @@ pub(super) fn present(
             "valid_until_unix":valid_until, "evidence_digest":digest(evidence)?,
             "requires_current_operator_authority":true,
         });
-        super::preferences::advice(&mut result, locked, action, frame, evidence)?;
+        let own = observed.as_ref().ok().map(|incident| incident.record().id);
+        super::preferences::advice(&mut result, locked, action, frame, evidence, own)?;
         let mut incident = observed?;
         frame.revalidate(&a.source)?;
         a.authorize(&locked.principal, action, now())?;
@@ -867,6 +886,7 @@ pub(super) fn present(
             view["stored"] = json!(stored);
             view
         });
+        super::preferences::suggest(&mut result, locked, a, incident.record());
         result["incident"] = json!(incident.record().view(now()));
         return Ok(result);
     }
@@ -881,6 +901,9 @@ pub(super) fn present(
         result["recovery"] = recovery::view(locked, record);
         result["recovery"]["reconcile_original_receipt"] =
             json!(evidence.unresolved() || !evidence.receipt_fresh);
+    }
+    if let Ok(incident) = &observed {
+        super::preferences::suggest(&mut result, locked, a, incident.record());
     }
     result["incident"] = observed.map_or_else(
         |_| json!({"state":"unknown"}),

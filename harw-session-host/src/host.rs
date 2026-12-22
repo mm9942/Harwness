@@ -1709,19 +1709,35 @@ impl HostInner {
         Ok(slot)
     }
 
+    /// Stored title of a chat a person started. Without a profile share the
+    /// sidecar lies beside the driver's own journal.
+    fn stored_title(&self, record: &HostedSessionRecord) -> Option<String> {
+        if !record.fresh_human_origin {
+            return None;
+        }
+        let root = match &self.profile {
+            Some(_) => self
+                .share_for(record.tenant.as_ref())?
+                .index
+                .sessions_root()
+                .to_path_buf(),
+            None => {
+                self.driver
+                    .archive_journal_binding(&record.session_id)
+                    .ok()?
+                    .root
+            }
+        };
+        meta::load(&root, &record.session_id)
+            .ok()
+            .flatten()
+            .filter(|stored| stored.title_source != TitleSource::Fallback)
+            .and_then(|stored| stored.title)
+    }
+
     fn summary(&self, state: &SlotState) -> SessionSummary {
         let record = &state.record;
-        let stored_title = record
-            .fresh_human_origin
-            .then(|| self.share_for(record.tenant.as_ref()))
-            .flatten()
-            .and_then(|share| {
-                meta::load(share.index.sessions_root(), &record.session_id)
-                    .ok()
-                    .flatten()
-            })
-            .filter(|stored| stored.title_source != TitleSource::Fallback)
-            .and_then(|stored| stored.title);
+        let stored_title = self.stored_title(record);
         SessionSummary {
             session_id: record.session_id.clone(),
             title: stored_title.or_else(|| record.title.clone()),
@@ -3366,8 +3382,9 @@ impl HostConnection {
         ) else {
             return;
         };
-        // Asked again for every decision; a demotion acts on the next one. It
-        // must not hold the host: a finishing upload keeps this closure.
+        // Both are asked again for every decision; a demotion or a removal acts
+        // on the next one. They must not hold the host: a finishing upload keeps
+        // these closures.
         let owner: harw_cloud_files::OwnerCheck = {
             let enrolled = Arc::clone(&enrolled);
             Arc::new(move || enrolled(true))
@@ -3395,6 +3412,9 @@ impl HostConnection {
         };
         let sealed = publisher
             .sealed_session(peer, owner)
+            // A finishing upload keeps this check too. Without it, v2 is not
+            // offered.
+            .filter(|session| session.bind_enrolment(Arc::clone(&enrolled)))
             .map(|session| Arc::new(sealed_files::Visit::new(session)));
         self.files_session = Some(FilesSession {
             session: Arc::new(tokio::sync::Mutex::new(session)),
@@ -4275,7 +4295,10 @@ impl HostConnection {
                 Some(slot) => self.host.summary(&*slot.lock()?),
                 None => SessionSummary {
                     session_id: record.session_id.clone(),
-                    title: record.title.clone(),
+                    title: self
+                        .host
+                        .stored_title(&record)
+                        .or_else(|| record.title.clone()),
                     tenant: record.tenant.clone(),
                     state: record.state.clone(),
                     attached: 0,
@@ -8392,7 +8415,7 @@ pub use persistent_uia::{
     AssistantLearningProvider, AssistantMemoryProvider, AssistantNotebookDeliveryGuard,
     AssistantNotebookWitness, AssistantOutreachProvider, AssistantPlanningProvider,
     AssistantPresentationProvider, AssistantSchedulingProvider, AssistantSendGate,
-    AssistantSetupProjection, AssistantSetupProvider, AssistantSubmitHorizon,
+    AssistantSetupProjection, AssistantSetupProvider, AssistantSetupStepsSource, AssistantSubmitHorizon,
     AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, AssistantWorkbenchProjection,
     AssistantWorkbenchProvider, CompletedPersonalUiaReceipt, MAX_ASSISTANT_HISTORY_MESSAGES,

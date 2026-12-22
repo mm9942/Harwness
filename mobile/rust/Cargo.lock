@@ -3602,6 +3602,7 @@ version = "0.11.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
+ "harw-cloud-files",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",

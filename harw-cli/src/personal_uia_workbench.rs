@@ -354,11 +354,23 @@ pub(crate) fn setup_handoff(
             .map_err(|_| unavailable())?;
         // A fresh transfer may add a separately approved comparison to
         // the latest immutable note. It cannot revive a previous handoff.
-        if pending.is_some() && setup::latest(&session.state).map(|(_, id)| id) != Some(source) {
+        if (pending.is_some() || transfer.2)
+            && setup::latest(&session.state).map(|(_, id)| id) != Some(source)
+        {
             return Err(HostError::Revoked);
         }
-        if !receipt.replay || (pending.is_some() && pending != session.state.setup_proposal) {
-            session.state.setup_proposal = pending;
+        let share = transfer.2 && !session.state.setup_steps.contains(&binding.digest);
+        if !receipt.replay
+            || share
+            || (pending.is_some() && pending != session.state.setup_proposal)
+        {
+            // A replay that only adds the share keeps an existing proposal.
+            if !receipt.replay || pending.is_some() {
+                session.state.setup_proposal = pending;
+            }
+            if share {
+                session.state.setup_steps.push(binding.digest);
+            }
             owner.require_live(until)?;
             if !current() {
                 return Err(HostError::Revoked);
@@ -408,6 +420,7 @@ pub(crate) fn verify_setup_handoff(
         let note = session.state.notes.get(&id).ok_or(HostError::Revoked)?;
         if readback != proof
             || (pending.is_some() && pending != session.state.setup_proposal)
+            || (transfer.2 && !session.state.setup_steps.contains(&binding.digest))
             || note.current.revision != 1
             || note.current.content.as_ref() != Some(&content)
             || note.current.author != (Author::Setup { receipt: source })

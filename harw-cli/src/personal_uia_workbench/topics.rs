@@ -988,6 +988,7 @@ mod tests {
                 state: State {
                     notes: Notebook::new(AssistantScope::from_catalog_digest(scope)),
                     setup_proposal: None,
+                    setup_steps: Vec::new(),
                     agenda: Agenda::default(),
                     enrolled: Vec::new(),
                     sharing: Vec::new(),

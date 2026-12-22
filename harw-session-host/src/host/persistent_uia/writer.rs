@@ -1,6 +1,7 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
 mod activity;
+mod attachments;
 mod persona_revision;
 mod work_driver_activity;
 pub use work_driver_activity::{AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
@@ -13,6 +14,10 @@ pub use interaction::{
 mod live;
 mod receipt;
 pub use activity::AssistantJobStatusProvider;
+pub use attachments::{
+    AssistantAttachmentRefused, AssistantAttachmentStore, AssistantAttachmentVault,
+    AssistantDocumentText, AssistantStoredFiles, AssistantTurnFiles,
+};
 pub use delivery::{
     AssistantApprovalsProvider, AssistantAttachmentCapabilityProvider,
     AssistantAttachmentPutProvider, AssistantAttachmentReadProvider, AssistantAutomationProvider,
@@ -33,7 +38,7 @@ pub use delivery::{
 };
 pub use delivery::{
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,
-    AssistantSetupProvider,
+    AssistantSetupProvider, AssistantSetupStepsSource,
 };
 pub use delivery::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 pub use receipt::{AssistantSubmitStatus, canonical_persistent_uia_user_message_id};

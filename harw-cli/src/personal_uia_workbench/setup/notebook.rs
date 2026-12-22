@@ -10,15 +10,20 @@
 
 use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
-use harw_knowledge::workbench::assistant::{Author, ChecklistItem, Note, NoteChange, NoteContent};
+use harw_knowledge::workbench::assistant::{
+    Author, ChecklistItem, Note, NoteChange, NoteContent,
+    link::{Kind as LinkKind, Source as LinkSource, State as LinkState, Target as LinkTarget},
+};
 use harw_ops::workbench::agenda::{
     Action, Binding, Delta, Entry, LinkChoice, Notification, Question, Status,
 };
 use harw_protocol::uia::{
-    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_SCHEDULES, ASSISTANT_NOTEBOOK2_PAGE,
-    ASSISTANT_WORKBENCH_PAGE as PAGE, AssistantAutomationKind, AssistantAutomationStatus,
-    AssistantChecklistItem, AssistantInstanceRef, AssistantLinkedSchedule, AssistantNoteAuthor,
-    AssistantNoteContent, AssistantNoteRow, AssistantNotebook2Action as FullAction,
+    ASSISTANT_DOMAIN_REVIEW_SECS, ASSISTANT_NOTE_RELATIONS, ASSISTANT_NOTE_SCHEDULES,
+    ASSISTANT_NOTEBOOK2_PAGE, ASSISTANT_WORKBENCH_PAGE as PAGE, AssistantAutomationKind,
+    AssistantAutomationStatus, AssistantChecklistItem, AssistantInstanceRef,
+    AssistantLinkedSchedule, AssistantNoteAuthor, AssistantNoteContent, AssistantNoteLink,
+    AssistantNoteLinkKind, AssistantNoteLinkState, AssistantNoteRelation,
+    AssistantNoteRelationKind, AssistantNoteRow, AssistantNotebook2Action as FullAction,
     AssistantNotebook2Change, AssistantNotebook2Edit as Edit, AssistantNotebook2Reply,
     AssistantNotebook2Request, AssistantNotebook2Result as FullReply, AssistantNotebook2Row,
     AssistantScheduleChoice, AssistantScheduleKind as Kind, AssistantScheduleRow,
@@ -28,14 +33,17 @@ use harw_protocol::uia::{
 use harw_session_host::{
     AssistantAdmission, AssistantNotebook2Provider, AssistantNotebookWitness,
     AssistantWorkbenchProjection, AssistantWorkbenchProvider, HostError, SessionHost,
-    uia_catalog::PersonalUiaRecord,
+    membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
 };
 use harw_types::{ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use super::super::commands::{AppliedNote, StageError, StagedNote, stage_note};
+use super::super::{
+    commands::{AppliedNote, StageError, StagedNote, stage_note},
+    links::{self, Sight},
+};
 use super::{Fleet, Opened, Snapshot, Source, State, Witness, standing_approval};
 
 impl AssistantWorkbenchProvider for Fleet {
@@ -342,6 +350,7 @@ impl AssistantNotebook2Provider for Notebook2 {
         source.notebook2(
             opened,
             record,
+            admission.member(),
             request,
             &self.key,
             admission.expires_at(),
@@ -379,10 +388,12 @@ impl Source {
         host.install_persistent_uia_notebook2(Arc::new(Notebook2 { key, sources }))
     }
 
+    #[allow(clippy::too_many_arguments)] // One admitted request with its fixed trust inputs.
     fn notebook2(
         &self,
         opened: Opened<'_>,
         record: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
         request: &AssistantNotebook2Request,
         key: &[u8; 32],
         expires_at: Timestamp,
@@ -431,10 +442,25 @@ impl Source {
             sharing_revision,
         };
         let (result, until) = match &request.action {
-            FullAction::List { .. } | FullAction::Get { .. } => (
-                read(&session.state, scope, &binding, writable, &request.action)?,
-                expires_at,
-            ),
+            FullAction::List { .. } | FullAction::Get { .. } | FullAction::Relations { .. } => {
+                let sight = Sight {
+                    home: &self.home,
+                    remote: &self.remote,
+                    directory: &self.directory,
+                    profile: &self.profile,
+                    record,
+                    member,
+                    binding: &binding,
+                    epoch: self.instance.coordinator.epoch,
+                };
+                // For this answer only. A read never saves the notebook.
+                links::look(&sight, &mut session.state);
+                let state = &session.state;
+                (
+                    read(state, scope, &binding, writable, key, &request.action)?,
+                    expires_at,
+                )
+            }
             FullAction::Preview { change } => decide(
                 &mut session.state,
                 &seal,
@@ -589,6 +615,9 @@ fn linked(
                 Status::Cancelled => AssistantAutomationStatus::Cancelled,
                 Status::Finished => AssistantAutomationStatus::Finished,
                 Status::Expired => AssistantAutomationStatus::Expired,
+                Status::SourceChanged if entry.source_forgotten(&state.notes) => {
+                    AssistantAutomationStatus::SourceForgotten
+                }
                 Status::SourceChanged => AssistantAutomationStatus::SourceChanged,
                 Status::Revoked => AssistantAutomationStatus::Revoked,
             },
@@ -599,9 +628,122 @@ fn linked(
     Ok(Linked { own, locked })
 }
 
+fn link_state(state: LinkState) -> AssistantNoteLinkState {
+    match state {
+        LinkState::Current => AssistantNoteLinkState::Current,
+        LinkState::NeedsReview => AssistantNoteLinkState::NeedsReview,
+        LinkState::Withdrawn => AssistantNoteLinkState::Withdrawn,
+    }
+}
+
+/// The links of a note without any name. The target is an opaque value that
+/// ends with this process, so it only tells two links apart. Links to other
+/// notes are answered by `related`.
+fn wire_links(
+    note: &Note,
+    key: &[u8; 32],
+    scope: ContentDigest,
+) -> Result<Vec<AssistantNoteLink>, HostError> {
+    let mut rows = Vec::new();
+    for link in &note.links {
+        let kind = match link.kind {
+            LinkKind::Note => continue,
+            LinkKind::Memory => AssistantNoteLinkKind::Memory,
+            LinkKind::Job => AssistantNoteLinkKind::Job,
+            LinkKind::Goal => AssistantNoteLinkKind::Goal,
+            LinkKind::Task => AssistantNoteLinkKind::Task,
+            LinkKind::Evidence => AssistantNoteLinkKind::Evidence,
+        };
+        let target = link
+            .target
+            .as_ref()
+            .map(|target| {
+                let named = serde_json::to_vec(&(
+                    "harw.personal-uia.notebook2.link/v1",
+                    scope,
+                    target,
+                ))
+                .map(Zeroizing::new)
+                .map_err(|_| HostError::Revoked)?;
+                let hash = blake3::keyed_hash(key, &named).to_hex();
+                Ok::<_, HostError>(hash.chars().take(16).collect::<String>())
+            })
+            .transpose()?;
+        // A run has no revisions of its own.
+        let pinned = target.is_some() && link.kind != LinkKind::Evidence;
+        rows.push(AssistantNoteLink {
+            kind,
+            revision: pinned.then_some(link.revision),
+            current_revision: link.current.filter(|_| target.is_some()),
+            target,
+            state: link_state(link.state()),
+        });
+    }
+    Ok(rows)
+}
+
+fn worst(links: &[AssistantNoteLink]) -> Option<AssistantNoteLinkState> {
+    links
+        .iter()
+        .map(|link| link.state)
+        .max_by_key(|state| *state as u8)
+}
+
+/// Notes this note links to, and the notes and research topics that link to
+/// it. Only on request, because it searches the whole notebook.
+fn related(state: &State, id: &str) -> Result<FullReply, HostError> {
+    let key = WorkId::try_from_str(id).map_err(|_| HostError::NotFound)?;
+    let note = state
+        .notes
+        .get(&key)
+        .filter(|note| !setup_note(note) && note.current.content.is_some())
+        .ok_or(HostError::NotFound)?;
+    // A setup receipt keeps its own channel and is not even named here.
+    let shown = |id: &WorkId| {
+        !id.as_str().starts_with("setup-")
+            && state.notes.get(id).is_none_or(|note| !setup_note(note))
+    };
+    let mut rows = Vec::new();
+    let mut removed = 0_u16;
+    for link in note.links.iter().filter(|link| link.kind == LinkKind::Note) {
+        match &link.target {
+            Some(LinkTarget::Note { id }) if shown(id) => rows.push(AssistantNoteRelation {
+                kind: AssistantNoteRelationKind::Note,
+                id: id.as_str().to_owned(),
+                incoming: false,
+                state: link_state(link.state()),
+            }),
+            Some(_) => {}
+            None => removed += 1,
+        }
+    }
+    for (source, linked) in state.notes.pointing_to(&key) {
+        let (kind, id) = match source {
+            LinkSource::Note(id) if !shown(&id) => continue,
+            LinkSource::Note(id) => (AssistantNoteRelationKind::Note, id),
+            LinkSource::Topic(id) => (AssistantNoteRelationKind::Topic, id),
+        };
+        rows.push(AssistantNoteRelation {
+            kind,
+            id: id.as_str().to_owned(),
+            incoming: true,
+            state: link_state(linked),
+        });
+    }
+    let more = rows.len() > ASSISTANT_NOTE_RELATIONS;
+    rows.truncate(ASSISTANT_NOTE_RELATIONS);
+    Ok(FullReply::Relations {
+        id: id.to_owned(),
+        rows,
+        removed,
+        more,
+    })
+}
+
 fn full_row(
     note: &Note,
     linked: &Linked,
+    link_state: Option<AssistantNoteLinkState>,
     writable: bool,
 ) -> Result<AssistantNotebook2Row, HostError> {
     let current = &note.current;
@@ -626,7 +768,7 @@ fn full_row(
         pinned: current.pinned,
         editable: writable && matches!(current.author, Author::Owner) && !linked.locked,
         schedules: count(linked.own.len())?,
-        link_state: None,
+        link_state,
     })
 }
 
@@ -635,6 +777,7 @@ fn read(
     scope: ContentDigest,
     binding: &Binding,
     writable: bool,
+    key: &[u8; 32],
     action: &FullAction,
 ) -> Result<FullReply, HostError> {
     match action {
@@ -652,7 +795,11 @@ fn read(
             let rows = visible
                 .by_ref()
                 .take(ASSISTANT_NOTEBOOK2_PAGE)
-                .map(|note| full_row(note, &linked(state, scope, binding, &note.id)?, writable))
+                .map(|note| {
+                    let links = worst(&wire_links(note, key, scope)?);
+                    let linked = linked(state, scope, binding, &note.id)?;
+                    full_row(note, &linked, links, writable)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(FullReply::Notes {
                 next_offset: visible
@@ -663,16 +810,17 @@ fn read(
             })
         }
         FullAction::Get { id } => {
-            let key = WorkId::try_from_str(id).map_err(|_| HostError::NotFound)?;
+            let name = WorkId::try_from_str(id).map_err(|_| HostError::NotFound)?;
             let note = state
                 .notes
-                .get(&key)
+                .get(&name)
                 .filter(|note| !setup_note(note))
                 .ok_or(HostError::NotFound)?;
             let body = note.current.content.as_ref().ok_or(HostError::NotFound)?;
-            let linked = linked(state, scope, binding, &key)?;
+            let linked = linked(state, scope, binding, &name)?;
+            let links = wire_links(note, key, scope)?;
             Ok(FullReply::Note {
-                note: Box::new(full_row(note, &linked, writable)?),
+                note: Box::new(full_row(note, &linked, worst(&links), writable)?),
                 content: AssistantNoteContent {
                     title: body.title.clone(),
                     text: body.text.clone(),
@@ -687,9 +835,10 @@ fn read(
                         .collect(),
                 },
                 schedules: linked.own,
-                links: Vec::new(),
+                links,
             })
         }
+        FullAction::Relations { id } => related(state, id),
         FullAction::Preview { .. } | FullAction::Apply { .. } => Err(HostError::Revoked),
     }
 }
@@ -993,6 +1142,7 @@ mod full_tests {
                 state: State {
                     notes: Notebook::new(AssistantScope::from_catalog_digest(scope)),
                     setup_proposal: None,
+                    setup_steps: Vec::new(),
                     agenda: Agenda::default(),
                     enrolled: Vec::new(),
                     sharing: Vec::new(),
@@ -1053,7 +1203,14 @@ mod full_tests {
                     )?
                     .0
                 }
-                read_only => read(&state, self.scope, &self.binding, true, read_only)?,
+                read_only => read(
+                    &state,
+                    self.scope,
+                    &self.binding,
+                    true,
+                    &[7; 32],
+                    read_only,
+                )?,
             };
             let request = AssistantNotebook2Request {
                 instance: self.instance.clone(),
@@ -1332,6 +1489,139 @@ mod full_tests {
         ));
         let row = fixture.state.agenda.find(&id).ok_or("schedule")?;
         assert!(row.reservation.is_some() && row.detached.is_some());
+        Ok(())
+    }
+
+    fn link(target: LinkTarget, revision: u64, pin: Option<ContentDigest>) -> NoteChange {
+        NoteChange::Link {
+            target,
+            basis: false,
+            revision,
+            pin,
+        }
+    }
+
+    #[test]
+    fn links_travel_as_kind_and_state_without_any_name() -> TestResult {
+        use harw_knowledge::workbench::assistant::link::Standing;
+        let mut fixture = Fixture::created()?;
+        let key = WorkId::try_from_str("trip")?;
+        let project = ContentDigest::of(b"project");
+        let fact = LinkTarget::Memory {
+            space: "privatespace".into(),
+            fact: "privatefact".into(),
+        };
+        let gone = LinkTarget::Memory {
+            space: "privatespace".into(),
+            fact: "forgotten".into(),
+        };
+        let task = LinkTarget::Task {
+            project,
+            plan: "privateplan".into(),
+            id: "privatetask".into(),
+        };
+        let run = LinkTarget::Evidence {
+            schedule: WorkId::try_from_str("privatewatch")?,
+            run: WorkId::try_from_str("work:1")?,
+        };
+        let pin = Some(ContentDigest::of(b"text"));
+        let changes = [
+            link(fact, 1, None),
+            link(gone, 1, None),
+            link(task, 4, pin),
+            link(run, 1, None),
+        ];
+        for (change, expected) in changes.into_iter().zip(1..) {
+            fixture.state.notes.apply(&key, expected, change, fixture.now)?;
+        }
+        fixture.state.notes.settle_links(|link| match &link.target {
+            Some(LinkTarget::Memory { fact, .. }) if fact == "forgotten" => Standing::Gone,
+            Some(LinkTarget::Memory { .. }) => Standing::Live(2),
+            Some(LinkTarget::Evidence { .. }) => Standing::Live(1),
+            _ => Standing::Unknown,
+        });
+        let before = serde_json::to_vec(&fixture.state)?;
+        // `call` also checks the answer like a remote device does.
+        let reply = fixture.call(get())?;
+        let text = serde_json::to_string(&reply)?;
+        for name in ["private", "forgotten", "work:1", &project.to_string()] {
+            assert!(!text.contains(name), "{name}");
+        }
+        let FullReply::Note { note, links, .. } = reply else {
+            return Err("no note".into());
+        };
+        let states: Vec<_> = links
+            .iter()
+            .map(|row| (row.state, row.revision, row.current_revision))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (AssistantNoteLinkState::NeedsReview, Some(1), Some(2)),
+                (AssistantNoteLinkState::Withdrawn, None, None),
+                (AssistantNoteLinkState::Current, Some(4), None),
+                (AssistantNoteLinkState::Current, None, Some(1)),
+            ]
+        );
+        assert_eq!(note.link_state, Some(AssistantNoteLinkState::Withdrawn));
+        assert_eq!(serde_json::to_vec(&fixture.state)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn references_name_notes_and_topics_but_never_a_setup_receipt() -> TestResult {
+        let mut fixture = Fixture::created()?;
+        let receipt = ContentDigest::of(b"bootstrap");
+        let setup = WorkId::try_from_str(&format!("setup-{receipt}"))?;
+        fixture.state.notes.apply(
+            &setup,
+            0,
+            NoteChange::Create {
+                author: Author::Setup { receipt },
+                content: super::super::setup_content(receipt),
+            },
+            fixture.now,
+        )?;
+        let (trip, hotel) = (
+            WorkId::try_from_str("trip")?,
+            WorkId::try_from_str("hotel")?,
+        );
+        let mut create = change(0, Edit::Save { content: content() }, None);
+        create.id = "hotel".into();
+        fixture.apply(&create)?;
+        let to = |id: &WorkId| link(LinkTarget::Note { id: id.clone() }, 1, None);
+        for (from, expected, target) in [
+            (&trip, 1, &hotel),
+            (&trip, 2, &setup),
+            (&hotel, 1, &trip),
+            (&setup, 1, &trip),
+        ] {
+            fixture
+                .state
+                .notes
+                .apply(from, expected, to(target), fixture.now)?;
+        }
+        let read = |id: &str| FullAction::Relations { id: id.into() };
+        let FullReply::Relations {
+            rows,
+            removed: 0,
+            more: false,
+            ..
+        } = fixture.call(read("trip"))?
+        else {
+            return Err("no references".into());
+        };
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.incoming))
+            .collect();
+        assert_eq!(seen, [("hotel", false), ("hotel", true)]);
+        assert!(fixture.call(read(setup.as_str())).is_err());
+        // A note link is not one of the typed links of the note itself.
+        let FullReply::Note { note, links, .. } = fixture.call(get())? else {
+            return Err("no note".into());
+        };
+        assert!(links.is_empty() && note.link_state.is_none());
         Ok(())
     }
 

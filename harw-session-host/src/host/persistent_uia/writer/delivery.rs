@@ -26,7 +26,7 @@ pub use review::{
 };
 pub use setup::{
     AssistantNotebookDeliveryGuard, AssistantNotebookWitness, AssistantSetupProjection,
-    AssistantSetupProvider,
+    AssistantSetupProvider, AssistantSetupStepsSource,
 };
 pub use workbench::{AssistantWorkbenchProjection, AssistantWorkbenchProvider};
 mod inbox;

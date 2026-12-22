@@ -2,8 +2,9 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_protocol::uia::{
-    AssistantInstanceId, AssistantSharedMemoryAction as Shared, AssistantSharedMemoryPurpose,
-    AssistantSharedMemoryRight,
+    AssistantInstanceId, AssistantMemoryNarrowing, AssistantMemoryPreset,
+    AssistantMemoryProfileAction, AssistantSharedMemoryAction as Shared,
+    AssistantSharedMemoryPurpose, AssistantSharedMemoryRight,
 };
 use harw_types::ContentDigest;
 use harwness_sdk::{ASSISTANT_MEMORY_BYTES, ASSISTANT_PLANNING_TEXT_BYTES};
@@ -93,6 +94,42 @@ enum MemoryAction {
     },
     /// Speicher prüfen, die mehrere eigene Assistenten gemeinsam nutzen.
     Shared(SharedMemory),
+    /// Prüfen und festlegen, was sich dieses Gespräch auf diesem Gerät merken darf.
+    Profile(MemoryProfile),
+}
+
+#[derive(Debug, Args)]
+struct MemoryProfile {
+    #[command(subcommand)]
+    action: ProfileAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileAction {
+    /// Speicher, Modell und Verlauf dieses Gesprächs ohne Inhalte anzeigen.
+    Show {
+        #[arg(long)]
+        review: Option<String>,
+    },
+    /// Nur bereits genutzte Speicher behalten oder wieder der Geräteauswahl folgen.
+    /// Zwischen Assistenten geteilte Speicher sind nicht betroffen.
+    Select {
+        /// Der Speicherauswahl dieses Geräts folgen.
+        #[arg(long, conflicts_with_all = ["no_memory", "read", "write"], required_unless_present_any = ["no_memory", "read", "write"])]
+        follow: bool,
+        /// Keinen ausgewählten Speicher nutzen.
+        #[arg(long, conflicts_with_all = ["read", "write"])]
+        no_memory: bool,
+        #[arg(long)]
+        read: Vec<String>,
+        #[arg(long)]
+        write: Option<String>,
+        /// Nur angeben, wenn die Ansicht es so zeigt.
+        #[arg(long)]
+        automatic_recall: bool,
+        #[command(flatten)]
+        guard: Guard,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -333,6 +370,38 @@ impl Memory {
             }) => {
                 let action = action.command()?;
                 return Ok((Fact::Shared { action }, review, confirm));
+            }
+            MemoryAction::Profile(MemoryProfile { action }) => {
+                return Ok(match action {
+                    ProfileAction::Show { review } => (
+                        Fact::Profile {
+                            action: AssistantMemoryProfileAction::Inspect,
+                        },
+                        review,
+                        None,
+                    ),
+                    // Without `follow` an empty choice means no memory.
+                    ProfileAction::Select {
+                        follow,
+                        no_memory: _,
+                        read,
+                        write,
+                        automatic_recall,
+                        guard,
+                    } => (
+                        Fact::Profile {
+                            action: AssistantMemoryProfileAction::Select {
+                                expected: guard.revision,
+                                preset: AssistantMemoryPreset::CloudPersonal,
+                                automatic_recall,
+                                narrowed: (!follow)
+                                    .then_some(AssistantMemoryNarrowing { read, write }),
+                            },
+                        },
+                        Some(guard.review),
+                        guard.confirm,
+                    ),
+                });
             }
             MemoryAction::Save(Record { space, fact, guard }) => (
                 Fact::Save {

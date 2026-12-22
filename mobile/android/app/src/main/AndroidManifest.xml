@@ -137,6 +137,14 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
+            android:name=".CloudTransferJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".CloudTransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
             android:name=".HarwPushService"
             android:exported="false">
             <intent-filter>
@@ -175,6 +183,9 @@
         </provider>
         <receiver
             android:name=".ModelDownloadReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".CloudTransferReceiver"
             android:exported="false" />
         <receiver
             android:name=".ConnectionBootReceiver"

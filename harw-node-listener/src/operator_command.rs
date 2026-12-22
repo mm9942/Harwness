@@ -7,20 +7,25 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
-use harw_node_transport::{owner_process_channel_binding_of, peer_of};
+use harw_node_transport::{
+    AuthenticatedPeer, OwnerProcessChannelBinding, owner_process_channel_binding_of, peer_of,
+};
 use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::fleet_process::{C1Origin, ProcessAdmission, ProcessAuthorizer, ProcessCurrent};
 use harw_protocol::operator_command::{
     Client, CommandSpec, Hello, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal,
     SUBPROTOCOL, Server, decode,
 };
-use harw_session_host::{ApplicationAudit, ConnectionId};
+use harw_session_host::{ApplicationAudit, ClientIdentity, ConnectionId, SessionHost};
 use harw_session_ws::upgrade;
+use harw_terminal::OwnerExecutionGate;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
     OperatorCommandSubmission,
 };
-use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
+use harw_types::{
+    AuthStrength, DeviceId, NodeId, PermissionTier, PrincipalKind, TenantId, TrustZone,
+};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,14 +36,192 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+use crate::owner_execution::OwnerConnection;
 use crate::{
-    ClientStreamScope, LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, status,
+    ClientStreamScope, IdentityMapper, LiveGuard, OnionIngress, UpgradeHandler,
+    node_ingress_enabled, status,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_TURN: Duration = Duration::from_millis(25);
 const FLEET_OFFER_WAIT: Duration = Duration::from_secs(60);
+
+/// The device of one accepted connection. Which profiles it may use is decided
+/// only by the command grants of the service.
+#[derive(Clone)]
+pub(crate) struct CommandCaller {
+    tenant: TenantId,
+    device: DeviceId,
+    peer_node: NodeId,
+    key_fingerprint: [u8; 32],
+}
+
+/// The one admission check of both command routes. The witness ends with the
+/// HTTP upgrade, so call this before it.
+pub(crate) fn command_caller(
+    service: &OperatorCommandService,
+    witness: &OwnerProcessChannelBinding,
+    peer: &AuthenticatedPeer,
+    connection: ConnectionId,
+    identity: &ClientIdentity,
+) -> Option<CommandCaller> {
+    if witness.is_dialer() || !witness.is_live() || witness.peer() != peer {
+        return None;
+    }
+    caller_of(
+        service.requires_owner(),
+        &peer.node_id,
+        witness.verified_peer_key_fingerprint(),
+        connection,
+        identity,
+    )
+}
+
+fn caller_of(
+    requires_owner: bool,
+    proved_node: &NodeId,
+    proved_key: Option<[u8; 32]>,
+    connection: ConnectionId,
+    identity: &ClientIdentity,
+) -> Option<CommandCaller> {
+    let (Some(tenant), Some(device), Some(peer_node), Some(key_fingerprint)) = (
+        identity.tenant.clone(),
+        identity.device.clone(),
+        identity.authenticated_node.clone(),
+        identity.authenticated_key_fingerprint,
+    ) else {
+        return None;
+    };
+    if identity.connection != connection
+        || peer_node != *proved_node
+        || key_fingerprint == [0; 32]
+        || proved_key != Some(key_fingerprint)
+        || identity.principal.kind() != PrincipalKind::Human
+        || requires_owner && identity.principal.tier() != PermissionTier::Owner
+        || identity.agent.is_some()
+        || identity.zone != TrustZone::Remote
+        || identity.strength != AuthStrength::MutualTls
+    {
+        return None;
+    }
+    Some(CommandCaller {
+        tenant,
+        device,
+        peer_node,
+        key_fingerprint,
+    })
+}
+
+/// What a command route knows about its accepted connection.
+pub(crate) struct CommandConnection {
+    pub(crate) service: Arc<OperatorCommandService>,
+    pub(crate) caller: CommandCaller,
+    pub(crate) identity: ClientIdentity,
+    pub(crate) host: Arc<SessionHost>,
+    pub(crate) mapper: Arc<dyn IdentityMapper>,
+    pub(crate) scope: Arc<ClientStreamScope>,
+    pub(crate) closed: watch::Receiver<bool>,
+}
+
+impl CommandConnection {
+    /// `connected` tells whether the host still knows this connection. The
+    /// returned guard must end with the connection.
+    pub(crate) fn authority(
+        self,
+        connected: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (CommandAuthority, Option<OwnerConnection>) {
+        let Self {
+            service,
+            caller,
+            identity,
+            host,
+            mapper,
+            scope,
+            closed,
+        } = self;
+        let requires_owner = service.requires_owner();
+        // Shell expressions need the Owner tier in both execution scopes. The
+        // mapper rechecks this tier with every currentness check below.
+        let owner = identity.principal.tier() == PermissionTier::Owner;
+        let (release_gate, owner_connection) = if requires_owner {
+            let (gate, connection) = crate::owner_execution::gate(
+                Arc::clone(&host),
+                identity.clone(),
+                Arc::clone(&mapper),
+                Arc::clone(&scope),
+                closed.clone(),
+                |mapper, identity| mapper.operator_command_identity_current(identity),
+            );
+            (Some(gate), Some(connection))
+        } else {
+            (None, None)
+        };
+        let availability_host = Arc::clone(&host);
+        let availability_scope = Arc::clone(&scope);
+        let available: ProcessCurrent = Arc::new(move || {
+            availability_scope.current()
+                && !availability_host.is_draining()
+                && node_ingress_enabled(&availability_host)
+        });
+        // The mapper rereads enrollment and matches the original tier and key.
+        let current: ProcessCurrent = Arc::new(move || {
+            !*closed.borrow()
+                && closed.has_changed().is_ok()
+                && scope.current()
+                && !host.is_draining()
+                && node_ingress_enabled(&host)
+                && connected()
+                && (!requires_owner || identity.principal.tier() == PermissionTier::Owner)
+                && mapper.operator_command_identity_current(&identity)
+        });
+        let authority = CommandAuthority {
+            service,
+            caller,
+            current,
+            available,
+            release_gate,
+            owner,
+        };
+        (authority, owner_connection)
+    }
+}
+
+/// Everything that is asked again for each command of one connection.
+#[derive(Clone)]
+pub(crate) struct CommandAuthority {
+    pub(crate) service: Arc<OperatorCommandService>,
+    caller: CommandCaller,
+    current: ProcessCurrent,
+    pub(crate) available: ProcessCurrent,
+    release_gate: Option<Arc<OwnerExecutionGate>>,
+    owner: bool,
+}
+
+impl CommandAuthority {
+    /// The access holds one of the few command places of its device.
+    pub(crate) fn admit(&self) -> Result<OperatorCommandAccess, Refusal> {
+        let identity = OperatorCommandIdentity {
+            tenant: self.caller.tenant.clone(),
+            device: self.caller.device.clone(),
+            peer_node: self.caller.peer_node.clone(),
+            key_fingerprint: self.caller.key_fingerprint,
+            node: self.service.node().clone(),
+        };
+        let current = Arc::clone(&self.current);
+        let access = if let Some(gate) = &self.release_gate {
+            self.service
+                .admit_with_owner_gate(identity, current, Arc::clone(gate))?
+        } else {
+            self.service.admit(identity, current)?
+        };
+        Ok(if self.owner {
+            access.with_shell_expressions()
+        } else {
+            access
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CommandRoute {
@@ -82,32 +265,16 @@ impl CommandRoute {
             return status(StatusCode::FORBIDDEN, "");
         };
         let requires_owner = self.service.requires_owner();
-        let (Some(tenant), Some(device), Some(peer_node), Some(key_fingerprint)) = (
-            identity.tenant.clone(),
-            identity.device.clone(),
-            identity.authenticated_node.clone(),
-            identity.authenticated_key_fingerprint,
-        ) else {
+        let Some(caller) = command_caller(&self.service, &witness, &peer, connection, &identity)
+        else {
             return status(StatusCode::FORBIDDEN, "");
         };
-        if identity.connection != connection
-            || peer_node != peer.node_id
-            || key_fingerprint == [0; 32]
-            || witness.verified_peer_key_fingerprint() != Some(key_fingerprint)
-            || identity.principal.kind() != PrincipalKind::Human
-            || requires_owner && identity.principal.tier() != PermissionTier::Owner
-            || identity.agent.is_some()
-            || identity.zone != TrustZone::Remote
-            || identity.strength != AuthStrength::MutualTls
-        {
-            return status(StatusCode::FORBIDDEN, "");
-        }
         if let Err(error) = upgrade::validate_upgrade_for(&request, PATH, SUBPROTOCOL) {
             return upgrade::rejection_response(&error);
         }
         let Some(closed) = handler.live.register_channel(
             connection,
-            device.clone(),
+            caller.device.clone(),
             harw_protocol::channel::ClientChannel::OperatorCommand,
         ) else {
             return status(StatusCode::TOO_MANY_REQUESTS, "");
@@ -116,45 +283,24 @@ impl CommandRoute {
             live: handler.live.clone(),
             connection,
         };
-        // Shell expressions need the Owner tier in both execution scopes. The
-        // mapper rechecks this tier with every currentness check below.
-        let owner = identity.principal.tier() == PermissionTier::Owner;
         let Ok(port) = handler.host.connect(identity) else {
             return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
         let audit = host
-            .application_audit(Some(&tenant))
+            .application_audit(Some(&caller.tenant))
             .for_identity(port.identity());
-        let mapper = Arc::clone(&handler.mapper);
-        let revoked = closed.clone();
-        let carrier = scope.clone();
-        let current_host = Arc::clone(&host);
-        let (release_gate, owner_connection) = if requires_owner {
-            let (gate, connection) = crate::owner_execution::gate(
-                Arc::clone(&host),
-                port.identity().clone(),
-                Arc::clone(&mapper),
-                scope.clone(),
-                closed.clone(),
-                |mapper, identity| mapper.operator_command_identity_current(identity),
-            );
-            (Some(gate), Some(connection))
-        } else {
-            (None, None)
-        };
-        // The mapper rereads enrollment and matches the original tier and key.
-        let current = Arc::new(move || {
-            !*revoked.borrow()
-                && revoked.has_changed().is_ok()
-                && carrier.current()
-                && !current_host.is_draining()
-                && node_ingress_enabled(&current_host)
-                && port.identity_is_current()
-                && (!requires_owner || port.identity().principal.tier() == PermissionTier::Owner)
-                && mapper.operator_command_identity_current(port.identity())
-        });
-        let service = self.service;
+        let key_fingerprint = caller.key_fingerprint;
+        let (authority, owner_connection) = CommandConnection {
+            service: self.service,
+            caller,
+            identity: port.identity().clone(),
+            host: Arc::clone(&host),
+            mapper: Arc::clone(&handler.mapper),
+            scope: Arc::clone(&scope),
+            closed: closed.clone(),
+        }
+        .authority(move || port.identity_is_current());
         let fleet = self
             .fleet
             .get()
@@ -163,49 +309,23 @@ impl CommandRoute {
             .map(|authorizer| FleetIngress {
                 authorizer,
                 origin: C1Origin {
-                    tenant: tenant.clone(),
-                    device: device.clone(),
-                    node: peer_node.clone(),
+                    tenant: authority.caller.tenant.clone(),
+                    device: authority.caller.device.clone(),
+                    node: authority.caller.peer_node.clone(),
                     fingerprint: key_fingerprint,
                 },
                 current: {
-                    let current = current.clone();
+                    let current = authority.current.clone();
                     let scope = scope.clone();
                     Arc::new(move || scope.current() && current())
                 },
-                target: service.node().clone(),
+                target: authority.service.node().clone(),
             });
-        let identity = OperatorCommandIdentity {
-            tenant,
-            device,
-            peer_node,
-            key_fingerprint,
-            node: service.node().clone(),
-        };
-        let availability_host = Arc::clone(&host);
-        let availability_scope = Arc::clone(&scope);
-        let available: ProcessCurrent = Arc::new(move || {
-            availability_scope.current()
-                && !availability_host.is_draining()
-                && node_ingress_enabled(&availability_host)
-        });
-        let access = match blocking(move || {
-            if let Some(gate) = release_gate {
-                service.admit_with_owner_gate(identity, current, gate)
-            } else {
-                service.admit(identity, current)
-            }
-        })
-        .await
-        {
+        let available = Arc::clone(&authority.available);
+        let access = match blocking(move || authority.admit()).await {
             Ok(access) => access,
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
-        };
-        let access = if owner {
-            access.with_shell_expressions()
-        } else {
-            access
         };
         let ready = access.clone();
         if let Err(error) = blocking(move || ready.ready()).await {
@@ -461,7 +581,9 @@ async fn settle<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn command_event(result: &Result<OperatorCommandSubmission, Refusal>) -> ApplicationEvent {
+pub(crate) fn command_event(
+    result: &Result<OperatorCommandSubmission, Refusal>,
+) -> ApplicationEvent {
     match result {
         Ok(submission) if submission.run.is_some() => ApplicationEvent::CommandAdmitted,
         // This could be a replay or a persisted refusal. A status-only
@@ -708,3 +830,122 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod caller_tests {
+    use harw_session_host::{AgentPrincipal, ToolGrant, caps_for_tier};
+    use harw_types::{ApprovalActor, IngressSurface, Principal};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    const KEY: [u8; 32] = [7; 32];
+    const CONNECTION: ConnectionId = ConnectionId(41);
+
+    fn principal(kind: PrincipalKind, tier: PermissionTier) -> Principal {
+        Principal::trusted_ingress(kind, "device:phone", IngressSurface::Gateway, tier)
+    }
+
+    fn identity() -> Result<ClientIdentity, Box<dyn std::error::Error + Send + Sync>> {
+        let tier = PermissionTier::Operator;
+        Ok(ClientIdentity {
+            principal: principal(PrincipalKind::Human, tier),
+            tenant: Some(TenantId::try_from_str("tenant")?),
+            caps: caps_for_tier(tier),
+            device: Some(DeviceId::try_from_str("phone")?),
+            authenticated_node: Some(NodeId::try_from_str("phone-node")?),
+            authenticated_key_fingerprint: Some(KEY),
+            actor: ApprovalActor::Operator { id: "phone".into() },
+            label: "phone".into(),
+            zone: TrustZone::Remote,
+            strength: AuthStrength::MutualTls,
+            connection: CONNECTION,
+            agent: None,
+        })
+    }
+
+    #[test]
+    fn a_proved_human_device_is_the_caller() -> TestResult {
+        let node = NodeId::try_from_str("phone-node")?;
+        let caller = caller_of(false, &node, Some(KEY), CONNECTION, &identity()?)
+            .ok_or("caller expected")?;
+        assert_eq!(caller.tenant.as_str(), "tenant");
+        assert_eq!(caller.device.as_str(), "phone");
+        assert_eq!(caller.peer_node, node);
+        assert_eq!(caller.key_fingerprint, KEY);
+        Ok(())
+    }
+
+    #[test]
+    fn every_other_identity_is_refused() -> TestResult {
+        let node = NodeId::try_from_str("phone-node")?;
+        let changes: [(&str, fn(&mut ClientIdentity)); 11] = [
+            ("tenant", |identity| identity.tenant = None),
+            ("device", |identity| identity.device = None),
+            ("node", |identity| identity.authenticated_node = None),
+            ("other node", |identity| {
+                identity.authenticated_node = NodeId::try_from_str("other-node").ok();
+            }),
+            ("key", |identity| {
+                identity.authenticated_key_fingerprint = None;
+            }),
+            ("other key", |identity| {
+                identity.authenticated_key_fingerprint = Some([8; 32]);
+            }),
+            ("connection", |identity| {
+                identity.connection = ConnectionId(42);
+            }),
+            ("model", |identity| {
+                identity.principal = principal(PrincipalKind::Model, PermissionTier::Owner);
+            }),
+            ("agent", |identity| {
+                identity.agent = Some(AgentPrincipal {
+                    id: "agent:uia".into(),
+                    role: harw_protocol::AgentRole::UserInterface,
+                    parent: None,
+                    tools: ToolGrant::none(),
+                });
+            }),
+            ("zone", |identity| identity.zone = TrustZone::Local),
+            ("strength", |identity| {
+                identity.strength = AuthStrength::PeerCredential;
+            }),
+        ];
+        for (name, change) in changes {
+            let mut identity = identity()?;
+            change(&mut identity);
+            assert!(
+                caller_of(false, &node, Some(KEY), CONNECTION, &identity).is_none(),
+                "{name}"
+            );
+        }
+        for kind in [PrincipalKind::Operation, PrincipalKind::Channel] {
+            let mut identity = identity()?;
+            identity.principal = principal(kind, PermissionTier::Owner);
+            assert!(caller_of(false, &node, Some(KEY), CONNECTION, &identity).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_key_must_be_the_one_of_the_channel() -> TestResult {
+        let node = NodeId::try_from_str("phone-node")?;
+        let mut identity = identity()?;
+        for proved in [None, Some([8; 32]), Some([0; 32])] {
+            assert!(caller_of(false, &node, proved, CONNECTION, &identity).is_none());
+        }
+        identity.authenticated_key_fingerprint = Some([0; 32]);
+        assert!(caller_of(false, &node, Some([0; 32]), CONNECTION, &identity).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_host_needs_the_owner_tier() -> TestResult {
+        let node = NodeId::try_from_str("phone-node")?;
+        let mut identity = identity()?;
+        assert!(caller_of(true, &node, Some(KEY), CONNECTION, &identity).is_none());
+        identity.principal = principal(PrincipalKind::Human, PermissionTier::Owner);
+        assert!(caller_of(true, &node, Some(KEY), CONNECTION, &identity).is_some());
+        Ok(())
+    }
+}

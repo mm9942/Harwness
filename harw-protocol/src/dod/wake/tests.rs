@@ -210,3 +210,63 @@ fn mutation_preserves_the_original_opt_in_expiry_without_retaining_a_token() {
     next.authority = "b".repeat(64);
     assert!(next.validate_change_after(&active, false).is_err());
 }
+
+#[test]
+fn standing_kinds_are_separate_and_keep_every_bound_of_a_lease() -> Result<(), serde_json::Error> {
+    let standing = |token: String| WakeRequest::RegisterStanding {
+        expected_authority: "a".repeat(64),
+        expected_revision: 2,
+        token,
+    };
+    let token = "x".repeat(32);
+    assert_eq!(
+        serde_json::to_value(WakeRequest::InspectStanding)?,
+        json!({"kind":"inspect_standing"})
+    );
+    let wire = json!({"kind":"register_standing","expected_authority":"a".repeat(64),"expected_revision":2,"token":token.clone()});
+    assert_eq!(serde_json::to_value(standing(token.clone()))?, wire);
+    assert!(serde_json::from_value::<WakeRequest>(wire)? == standing(token.clone()));
+    assert!(matches!(
+        serde_json::from_value(json!({"kind":"inspect_standing"}))?,
+        WakeRequest::InspectStanding
+    ));
+    for bad in [
+        json!({"kind":"inspect_standing","token":"x"}),
+        json!({"kind":"inspect_standing","expected_revision":0}),
+        json!({"kind":"register_standing","token":"x"}),
+        json!({"kind":"register_standing","token":"x","expected_authority":"a".repeat(64),"expected_revision":1,"expires_unix":1}),
+    ] {
+        assert!(serde_json::from_value::<WakeRequest>(bad).is_err());
+    }
+    for bad in ["x".repeat(31), "x".repeat(4097), "x/".repeat(32)] {
+        assert!(standing(bad).validate().is_err());
+    }
+    let request = standing(token);
+    assert!(request.registers() && !request.is_inspection());
+    assert!(WakeRequest::InspectStanding.is_inspection());
+    assert!(!WakeRequest::InspectStanding.registers());
+
+    let now = 1_800_000_000;
+    let reply = |revision, expires_unix| WakeReply {
+        authority: "a".repeat(64),
+        revision,
+        expires_unix,
+    };
+    let end = Some(now + MAX_WAKE_TTL_SECS);
+    for revision in [0, 1, 2, 3, 4, u64::MAX] {
+        assert_eq!(
+            reply(revision, end).validate_at(&request, now).is_ok(),
+            revision == 3
+        );
+        assert!(reply(revision, None).validate_at(&request, now).is_err());
+    }
+    // A consent without an end never reports a longer lease.
+    let beyond = reply(3, Some(now + MAX_WAKE_TTL_SECS + 1));
+    assert!(beyond.validate_at(&request, now).is_err());
+    assert!(
+        beyond
+            .validate_at(&WakeRequest::InspectStanding, now)
+            .is_err()
+    );
+    Ok(())
+}
