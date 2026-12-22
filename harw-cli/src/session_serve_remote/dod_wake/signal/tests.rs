@@ -101,7 +101,11 @@ fn question(revision: u64) -> QuestionRow {
 fn repeats_removals_and_reordering_do_not_wake() {
     let mut page = snapshot();
     let empty = current(&page);
-    page.findings = vec![finding(3, "critical"), finding(2, "high"), finding(1, "medium")];
+    page.findings = vec![
+        finding(3, "critical"),
+        finding(2, "high"),
+        finding(1, "medium"),
+    ];
     let first = current(&page);
     assert_eq!(first.occurrences.len(), 2);
     let batch = first.added_since(&empty).expect("two urgent additions");
@@ -275,20 +279,52 @@ fn explicit_coverage_loss_is_stable_across_counter_changes() {
         errors_reported: true,
         reason: None,
     });
+    page.expected_sensors = Some(vec!["net".into()]);
     let baseline = current(&page);
     assert!(baseline.occurrences.is_empty());
+    assert!(baseline.losses.is_empty());
     page.inbox.as_mut().unwrap().coverage_gap = true;
+    let gap = current(&page);
+    assert!(gap.added_since(&baseline).is_some());
+    let mut recovered = page.clone();
+    page.health_written_unix = Some(NOW);
     page.coverage.as_mut().unwrap().filesystem = CoverageState::Missing;
     page.coverage.as_mut().unwrap().landlock = LandlockState::Failed;
     page.sensors[0].state = SensorState::Retrying;
     let lost = current(&page);
-    assert_eq!(lost.occurrences.len(), 4);
-    assert!(lost.added_since(&baseline).is_some());
+    assert_eq!(lost.occurrences.len(), 1);
+    assert_eq!(lost.losses.len(), 3);
+    let first_loss = lost.added_since(&gap).expect("initial losses");
+    page.as_of_unix += 1;
+    page.inbox.as_mut().unwrap().as_of_unix = NOW + 1;
+    page.health_written_unix = Some(NOW + 1);
     page.sensors[0].state = SensorState::Degraded;
     page.sensors[0].errors += 1;
     page.sensors[0].reason = Some("private detail".into());
-    assert!(current(&page).added_since(&lost).is_none());
-    assert!(baseline.added_since(&lost).is_none());
+    let unchanged = current(&page);
+    assert!(unchanged.added_since(&lost).is_none());
+    let mut missing = page.clone();
+    missing.sensors.clear();
+    assert_eq!(current(&missing).losses, unchanged.losses);
+    missing.sensors_truncated = true;
+    assert!(observe(&missing, NOW + 1).is_none());
+    missing.expected_sensors = None;
+    assert_eq!(current(&missing).losses.len(), 2);
+    recovered.as_of_unix = NOW + 2;
+    recovered.inbox.as_mut().unwrap().as_of_unix = NOW + 2;
+    recovered.health_written_unix = Some(NOW + 2);
+    let restored = current(&recovered);
+    assert!(restored.added_since(&unchanged).is_none());
+    page.as_of_unix = NOW + 3;
+    page.inbox.as_mut().unwrap().as_of_unix = NOW + 3;
+    page.health_written_unix = Some(NOW + 3);
+    let later = current(&page);
+    assert_ne!(
+        later
+            .added_since(&restored)
+            .expect("a new loss after recovery"),
+        first_loss,
+    );
 }
 
 #[test]
@@ -301,13 +337,17 @@ fn only_recent_recorded_failures_in_a_valid_audit_can_wake() {
         action: DefenseAction::Freeze,
         outcome,
     };
-    page.defense_audit = Some(DefenseAudit::capture(NOW, false, vec![
-        row(1, NOW, DefenseOutcome::RecordedExecution),
-        row(2, NOW, DefenseOutcome::Unresolved),
-        row(3, 1, DefenseOutcome::RecordedFailure),
-        row(4, NOW, DefenseOutcome::RecordedFailure),
-        row(5, NOW, DefenseOutcome::NoEffect),
-    ]));
+    page.defense_audit = Some(DefenseAudit::capture(
+        NOW,
+        false,
+        vec![
+            row(1, NOW, DefenseOutcome::RecordedExecution),
+            row(2, NOW, DefenseOutcome::Unresolved),
+            row(3, 1, DefenseOutcome::RecordedFailure),
+            row(4, NOW, DefenseOutcome::RecordedFailure),
+            row(5, NOW, DefenseOutcome::NoEffect),
+        ],
+    ));
     let selected = current(&page);
     assert_eq!(selected.occurrences.len(), 2);
     assert!(selected.added_since(&baseline).is_some());

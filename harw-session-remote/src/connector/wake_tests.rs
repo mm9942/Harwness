@@ -5,7 +5,7 @@ use super::*;
 use crate::RemotePort;
 use harw_protocol::{
     SessionPort,
-    dod::{OverviewRequest, WakeRequest},
+    dod::{OverviewRequest, WakeReply, WakeRequest},
     methods::{METHOD_DOD_WAKE, METHOD_SESSION_HELLO},
     session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR, error_codes, features},
 };
@@ -30,6 +30,30 @@ async fn request(ws: &mut Socket) -> TestResult<harw_protocol::RequestEnvelope> 
         return Err("expected request".into());
     };
     Ok(request)
+}
+
+async fn inspect(port: &RemotePort, socket: &mut Socket, revision: u64) -> TestResult {
+    let expected = WakeReply {
+        authority: "a".repeat(64),
+        revision,
+        expires_unix: None,
+    };
+    let peer = async {
+        let frame = request(socket).await?;
+        assert_eq!(frame.method, METHOD_DOD_WAKE);
+        let query: WakeRequest = serde_json::from_value(frame.params)?;
+        assert!(matches!(query, WakeRequest::Inspect));
+        let response = ok_response(frame.id, serde_json::to_value(&expected)?);
+        socket.send(encode_response(&response)?).await?;
+        TestResult::<()>::Ok(())
+    };
+    let (observed, reply) = timeout(WAIT, async {
+        tokio::join!(port.dod_wake(WakeRequest::Inspect), peer)
+    })
+    .await?;
+    reply?;
+    assert!(observed? == expected);
+    Ok(())
 }
 
 async fn open(
@@ -123,6 +147,7 @@ async fn wake_is_private_bounded_and_never_replayed_after_retirement() -> TestRe
     let route = ConnectCancellation::new();
     let (server, result, mut socket) = open(ack(), &route).await?;
     let port = RemotePort::new(result?);
+    assert!(!format!("{port:?}").contains(features::DOD_WAKE_V1));
     assert!(matches!(
         port.dod_snapshot(Default::default()).await,
         Err(PortError::Denied(_))
@@ -139,6 +164,12 @@ async fn wake_is_private_bounded_and_never_replayed_after_retirement() -> TestRe
             expected_revision: 0,
             token: token.clone(),
         };
+        // No preflight and no reuse after the preceding refused write.
+        assert!(matches!(
+            port.clone().dod_wake(register.clone()).await,
+            Err(PortError::Denied(_))
+        ));
+        inspect(&port, &mut socket, 0).await?;
         let peer = async {
             let frame = request(&mut socket).await?;
             assert_eq!(frame.method, METHOD_DOD_WAKE);
@@ -167,6 +198,7 @@ async fn wake_is_private_bounded_and_never_replayed_after_retirement() -> TestRe
             (true, PortError::Protocol(_)) | (false, PortError::Denied(_))
         ));
     }
+    inspect(&port, &mut socket, 1).await?;
     let pending = port.dod_wake(WakeRequest::Withdraw {
         expected_authority: "a".repeat(64),
         expected_revision: 1,
@@ -189,6 +221,77 @@ async fn wake_is_private_bounded_and_never_replayed_after_retirement() -> TestRe
     assert!(port.connection().route_retired());
     assert!(port.dod_wake(WakeRequest::Inspect).await.is_err());
     assert_eq!(server.gate.calls.load(Ordering::SeqCst), 1);
+    assert!(!matches!(
+        timeout(WAIT, socket.next()).await?,
+        Some(Ok(Message::Text(_)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_validates_the_authority_and_cancellation_retires_the_private_writer() -> TestResult {
+    let (_server, result, mut socket) = open(ack(), &ConnectCancellation::new()).await?;
+    let port = RemotePort::new(result?);
+    let invalid = WakeRequest::Register {
+        expected_authority: "a".repeat(64),
+        expected_revision: 0,
+        token: "short".into(),
+    };
+    assert!(matches!(
+        port.dod_wake(invalid).await,
+        Err(PortError::Protocol(_))
+    ));
+    let withdraw = |authority: &str, revision| WakeRequest::Withdraw {
+        expected_authority: authority.repeat(64),
+        expected_revision: revision,
+    };
+    for changed in [withdraw("b", 1), withdraw("a", 0)] {
+        inspect(&port, &mut socket, 1).await?;
+        assert!(matches!(
+            port.clone().dod_wake(changed).await,
+            Err(PortError::Denied(_))
+        ));
+        assert!(matches!(
+            port.dod_wake(withdraw("a", 1)).await,
+            Err(PortError::Denied(_))
+        ));
+    }
+    inspect(&port, &mut socket, 1).await?;
+    let peer = async {
+        let frame = request(&mut socket).await?;
+        let query: WakeRequest = serde_json::from_value(frame.params)?;
+        assert!(matches!(
+            query,
+            WakeRequest::Withdraw { expected_authority, expected_revision: 1 } if expected_authority == "a".repeat(64)
+        ));
+        let foreign = WakeReply {
+            authority: "b".repeat(64),
+            revision: 2,
+            expires_unix: None,
+        };
+        socket
+            .send(encode_response(&ok_response(
+                frame.id,
+                serde_json::to_value(foreign)?,
+            ))?)
+            .await?;
+        TestResult::<()>::Ok(())
+    };
+    let client = async {
+        assert!(matches!(
+            port.dod_wake(withdraw("a", 1)).await,
+            Err(PortError::Protocol(_))
+        ));
+        TestResult::<()>::Ok(())
+    };
+    timeout(WAIT, async { tokio::try_join!(peer, client) }).await??;
+    let mut pending = port.dod_wake(WakeRequest::Inspect);
+    tokio::select! {
+        _ = &mut pending => return Err("unconfirmed operation returned early".into()),
+        received = request(&mut socket) => assert_eq!(received?.method, METHOD_DOD_WAKE),
+    }
+    drop(pending);
+    assert!(port.connection().check_session_link(WAIT).is_err());
     assert!(!matches!(
         timeout(WAIT, socket.next()).await?,
         Some(Ok(Message::Text(_)))

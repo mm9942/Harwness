@@ -140,7 +140,9 @@ impl State {
     fn claim(&mut self, event: ContentDigest, at: i64) -> bool {
         if self.last_event == Some(event)
             || self.previous.contains(&event)
-            || self.last_attempt.is_some_and(|last| at < last.saturating_add(MIN_INTERVAL_SECS))
+            || self
+                .last_attempt
+                .is_some_and(|last| at < last.saturating_add(MIN_INTERVAL_SECS))
         {
             return false;
         }
@@ -212,7 +214,11 @@ impl Store {
         reply.revision = slot.state.next_revision()?;
         // Token rotation does not extend the user's original consent.
         reply.expires_unix = if matches!(&query.0, WakeRequest::Register { .. }) {
-            Some(reply.expires_unix.unwrap_or(at.saturating_add(MAX_WAKE_TTL_SECS)))
+            Some(
+                reply
+                    .expires_unix
+                    .unwrap_or(at.saturating_add(MAX_WAKE_TTL_SECS)),
+            )
         } else {
             None
         };
@@ -237,7 +243,11 @@ impl Store {
         if slot.state.expire(now())? {
             slot.publish(&mut local)?;
         }
-        Ok(slot.state.registration.as_ref().map(|_| slot.state.revision))
+        Ok(slot
+            .state
+            .registration
+            .as_ref()
+            .map(|_| slot.state.revision))
     }
 
     /// Only a definitive rejection of this exact token may invalidate it.

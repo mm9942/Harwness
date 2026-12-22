@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// Upper bound for the complete JSON envelope, including whitespace.
 pub const MAX_WAKE_MESSAGE_BYTES: usize = 8 * 1024;
-/// The host chooses the expiration, including on token rotation.
+/// A new opt-in has a bounded lifetime. Rotations retain its original expiry.
 pub const MAX_WAKE_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// The bearer is write-only. Keep the entire request out of diagnostics.
@@ -95,7 +95,7 @@ impl WakeRequest {
 }
 
 /// Revision zero is an unused slot. A withdrawn or expired registration
-/// keeps its revision, so stale requests cannot restore an older token.
+/// retains a nonzero revision so stale requests cannot restore an older token.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeReply {
@@ -112,6 +112,38 @@ impl WakeReply {
         self.validate_at(query, jiff::Timestamp::now().as_second())
     }
 
+    /// Validate a mutation against the inspection on this same visit, after
+    /// the request bearer has been consumed. An active lease can rotate its
+    /// token only within the originally approved lifetime.
+    pub fn validate_change_after(&self, inspected: &Self, registering: bool) -> Result<(), PortError> {
+        let now = jiff::Timestamp::now().as_second();
+        inspected.validate_at(&WakeRequest::Inspect, now)?;
+        self.validate_at(&WakeRequest::Inspect, now)?;
+        self.validate_successor(&inspected.authority, inspected.revision, registering)?;
+        if registering
+            && inspected.expires_unix.is_some()
+            && self.expires_unix != inspected.expires_unix
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn validate_successor(
+        &self,
+        authority: &str,
+        revision: u64,
+        registering: bool,
+    ) -> Result<(), PortError> {
+        if authority != self.authority
+            || revision.checked_add(1) != Some(self.revision)
+            || self.expires_unix.is_some() != registering
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn validate_at(&self, query: &WakeRequest, now: i64) -> Result<(), PortError> {
         let expected = query.expectation()?;
         if !digest_hex(&self.authority) {
@@ -125,12 +157,12 @@ impl WakeReply {
         {
             return Err(invalid());
         }
-        if let Some((authority, revision)) = expected
-            && (authority != self.authority
-                || revision.checked_add(1) != Some(self.revision)
-                || self.expires_unix.is_some() != matches!(query, WakeRequest::Register { .. }))
-        {
-            return Err(invalid());
+        if let Some((authority, revision)) = expected {
+            self.validate_successor(
+                authority,
+                revision,
+                matches!(query, WakeRequest::Register { .. }),
+            )?;
         }
         Ok(())
     }

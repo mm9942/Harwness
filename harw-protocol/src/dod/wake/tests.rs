@@ -176,3 +176,37 @@ fn matching_revision_does_not_transfer_consent_to_a_different_authority() {
         );
     }
 }
+
+#[test]
+fn mutation_preserves_the_original_opt_in_expiry_without_retaining_a_token() {
+    let now = jiff::Timestamp::now().as_second();
+    let empty = WakeReply {
+        authority: "a".repeat(64),
+        revision: 0,
+        expires_unix: None,
+    };
+    let active = WakeReply {
+        authority: empty.authority.clone(),
+        revision: 1,
+        expires_unix: Some(now + 600),
+    };
+    assert!(active.validate_change_after(&empty, true).is_ok());
+    assert!(active.validate_change_after(&empty, false).is_err());
+    let mut next = WakeReply {
+        revision: 2,
+        ..active.clone()
+    };
+    assert!(next.validate_change_after(&active, true).is_ok());
+    for changed in [now + 599, now + 601, now + 3600] {
+        next.expires_unix = Some(changed);
+        assert!(next.validate_change_after(&active, true).is_err());
+    }
+    next.expires_unix = None;
+    assert!(next.validate_change_after(&active, false).is_ok());
+    assert!(next.validate_change_after(&active, true).is_err());
+    next.revision = 3;
+    assert!(next.validate_change_after(&active, false).is_err());
+    next.revision = 2;
+    next.authority = "b".repeat(64);
+    assert!(next.validate_change_after(&active, false).is_err());
+}

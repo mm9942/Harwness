@@ -46,22 +46,37 @@ impl Settings {
         let [Some(grant), Some(directory), Some(revision)] = values else {
             return Err(PortError::Revoked);
         };
-        let grant = grant.to_str().and_then(DodReadGrant::parse).ok_or(PortError::Revoked)?;
-        let read = get(READ).as_deref().and_then(|v| v.to_str()).and_then(DodReadGrant::parse)
+        let grant = grant
+            .to_str()
+            .and_then(DodReadGrant::parse)
+            .ok_or(PortError::Revoked)?;
+        let read = get(READ)
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .and_then(DodReadGrant::parse)
             .ok_or(PortError::Revoked)?;
         let value = revision.to_str().ok_or(PortError::Revoked)?;
         let revision: ContentDigest = value.parse().map_err(|_| PortError::Revoked)?;
         let directory = PathBuf::from(directory);
-        if !grant.same_scope(&read) || value != revision.to_string()
-            || value.bytes().all(|b| b == b'0') || !directory.is_absolute()
+        if !grant.same_scope(&read)
+            || value != revision.to_string()
+            || value.bytes().all(|b| b == b'0')
+            || !directory.is_absolute()
         {
             return Err(PortError::Revoked);
         }
-        Ok(Some(Self { grant, directory, revision }))
+        Ok(Some(Self {
+            grant,
+            directory,
+            revision,
+        }))
     }
 
     pub(super) fn check_location(&self, config: &RemoteServeConfig) -> Result<(), PortError> {
-        let path = self.directory.canonicalize().map_err(|_| PortError::Revoked)?;
+        let path = self
+            .directory
+            .canonicalize()
+            .map_err(|_| PortError::Revoked)?;
         if path != self.directory || path.parent().is_none() {
             return Err(PortError::Revoked);
         }
@@ -92,7 +107,12 @@ fn generation(dir: &File, name: &str) -> Result<Generation, PortError> {
     if !m.is_file() || m.nlink() != 1 || m.mode() & 0o022 != 0 {
         return Err(PortError::Revoked);
     }
-    Ok(Generation { dev: m.dev(), ino: m.ino(), seconds: m.ctime(), nanos: m.ctime_nsec() })
+    Ok(Generation {
+        dev: m.dev(),
+        ino: m.ino(),
+        seconds: m.ctime(),
+        nanos: m.ctime_nsec(),
+    })
 }
 
 fn enrollment(dir: &File) -> Result<[Generation; 3], PortError> {
@@ -126,38 +146,63 @@ impl Policy {
         let member = Registry::open(path.clone())
             .and_then(|registry| registry.owner_provisioning_membership(&device))
             .map_err(|_| PortError::Revoked)?;
-        if !settings.grant.matches_member(&member) || pins.expected.is_none()
+        if !settings.grant.matches_member(&member)
+            || pins.expected.is_none()
             || pins.fingerprints.get(member.node.as_str()) != Some(&member.key_fingerprint)
             || member.issued_revision == 0
         {
             return Err(PortError::Revoked);
         }
-        let policy = Self { home: config.home.clone(), path, directory, enrolled, pins, member };
+        let policy = Self {
+            home: config.home.clone(),
+            path,
+            directory,
+            enrolled,
+            pins,
+            member,
+        };
         policy.check(&policy.member)?;
         Ok(policy)
     }
 
     pub(super) fn binding(
-        &self, revision: ContentDigest, node: &NodeId, public_key: &[u8], epoch: u64,
+        &self,
+        revision: ContentDigest,
+        node: &NodeId,
+        public_key: &[u8],
+        epoch: u64,
     ) -> Result<ContentDigest, PortError> {
-        let pin = harw_node_transport::node_key_fingerprint(public_key).ok_or(PortError::Revoked)?;
+        let pin =
+            harw_node_transport::node_key_fingerprint(public_key).ok_or(PortError::Revoked)?;
         let mount = self.directory.metadata().map_err(|_| PortError::Revoked)?;
         let member = &self.member;
         let material = serde_json::to_vec(&(
-            "harw.mobile.dod.wake.v1", revision, node.as_str(), pin, epoch,
-            (mount.dev(), mount.ino()), self.enrolled,
-            member.tenant.as_str(), member.device.as_str(), member.node.as_str(),
-            member.key_fingerprint, &member.user_id, member.issued_revision,
-        )).map_err(|_| PortError::Revoked)?;
+            "harw.mobile.dod.wake.v1",
+            revision,
+            node.as_str(),
+            pin,
+            epoch,
+            (mount.dev(), mount.ino()),
+            self.enrolled,
+            member.tenant.as_str(),
+            member.device.as_str(),
+            member.node.as_str(),
+            member.key_fingerprint,
+            &member.user_id,
+            member.issued_revision,
+        ))
+        .map_err(|_| PortError::Revoked)?;
         Ok(ContentDigest::of(&material))
     }
 
     /// The caller already holds both human policy and membership guards.
     pub(super) fn check(&self, member: &VerifiedUserMembership) -> Result<(), PortError> {
-        if member != &self.member || !self.pins.current()
+        if member != &self.member
+            || !self.pins.current()
             || remote_state_dir(&self.home).ok().as_ref() != Some(&self.path)
             || !self.same_enrollment()
-            || !active_device(&self.path, member).is_ok_and(|device| device.tier == PermissionTier::Owner)
+            || !active_device(&self.path, member)
+                .is_ok_and(|device| device.tier == PermissionTier::Owner)
         {
             return Err(PortError::Revoked);
         }
@@ -167,8 +212,12 @@ impl Policy {
     /// A rewritten policy or replacement directory invalidates old consent,
     /// even if the operator immediately restores the old display values.
     pub(super) fn same_enrollment(&self) -> bool {
-        let Ok(current) = open_private(&self.path).and_then(|file| file.metadata()) else { return false; };
-        let Ok(mounted) = self.directory.metadata() else { return false; };
+        let Ok(current) = open_private(&self.path).and_then(|file| file.metadata()) else {
+            return false;
+        };
+        let Ok(mounted) = self.directory.metadata() else {
+            return false;
+        };
         (mounted.dev(), mounted.ino()) == (current.dev(), current.ino())
             && enrollment(&self.directory).is_ok_and(|now| now == self.enrolled)
     }
@@ -178,7 +227,8 @@ impl Policy {
         host: &SessionHost,
         effect: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        let _guard = lock_current_remote(&self.path, &self.directory).map_err(|_| PortError::Revoked)?;
+        let _guard =
+            lock_current_remote(&self.path, &self.directory).map_err(|_| PortError::Revoked)?;
         host.with_current_dod_wake_device(&self.member, &mut || {
             self.check(&self.member)?;
             effect()

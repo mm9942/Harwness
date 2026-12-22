@@ -138,6 +138,20 @@ und nach dem Update.
    Netzwechsel und Widerruf eines einzelnen Knotens. Die Übersicht
    bietet keine Antwort an. Einzelchat und Warnungen bleiben beim
    ursprünglichen Profil.
+7. **M6 · Hintergrundhinweise** nur mit lokalen Attrappen für Firebase
+   und Relay prüfen. Kein echter Versand. Ohne Einwilligung bleiben
+   nur direkte Hinweise aktiv. Prüfe bei einer aktiven, verwalteten
+   Onion-Verbindung den separaten Schalter unter **Benachrichtigungen
+   für diesen Knoten**. Prüfe Abbruch, fehlende Play-Dienste, gesperrte
+   Benachrichtigungen, Netzwechsel, Tokenwechsel und Ablauf nach spätestens
+   24 Stunden. Simuliere doppelte, zu schnelle und fehlerhafte Hinweise
+   sowie Doze und erzwungenes Beenden. Auf dem Sperrbildschirm darf nur
+   ein allgemeiner Hinweis stehen. Ein Tipp darf keine Verbindung starten.
+   Erst nach Entsperren und erneuter Prüfung derselben Freigabe darf der
+   aktuelle Posteingang erscheinen. Schalte offline aus und prüfe auch
+   manuelles Trennen, Profilwechsel, Pinwechsel, Löschen und Widerruf.
+   Der Update-Kanal bleibt unverändert. Ohne Hinweis bleibt der
+   Posteingang bei der nächsten autorisierten Verbindung verfügbar.
 
 Wiederhole kritische Bestätigungen mit TalkBack, großer Schrift und schmalem
 Fenster auf Deutsch, Englisch, Französisch und Spanisch.

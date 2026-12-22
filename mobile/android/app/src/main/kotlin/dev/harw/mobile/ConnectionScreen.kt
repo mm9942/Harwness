@@ -94,6 +94,7 @@ internal fun ConnectionScreen(
     onManageChatgpt: () -> Unit,
     onOpenPersonalUia: (() -> Unit)? = null,
     statusHubActions: @Composable () -> Unit = {},
+    wakeControls: @Composable () -> Unit = {},
 ) {
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -356,6 +357,7 @@ internal fun ConnectionScreen(
                     enabled = state.canSetUp && !state.hasConnection && !state.stopping,
                     onClick = { adminDialog = true },
                 ) { Text("Mit Admin-Konto einrichten") }
+                wakeControls()
                 val localStarting = localState.phase == ConnectionPhase.CONNECTING ||
                     localState.phase == ConnectionPhase.RECONNECTING
                 OutlinedButton(

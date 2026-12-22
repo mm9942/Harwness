@@ -193,6 +193,7 @@ internal class DodPushRegistration(
                 true
             }
             if (accepted && current(visit, ticket)) {
+                dodWakeSuppressed = false
                 mutable.value = DodWakeStatus(visit, grant, result)
                 scheduleExpiry(grant)
             }
@@ -208,6 +209,7 @@ internal class DodPushRegistration(
      * is independent of the best-effort, exact-revision withdrawal on the old link. */
     fun retire(): Job {
         val ticket = ++epoch
+        dodWakeSuppressed = true
         expiry?.cancel()
         val native = core()
         val link = states.value.dodLinkGeneration
@@ -247,7 +249,7 @@ internal class DodPushRegistration(
     suspend fun open(link: String?, visit: DodWakeVisit): DodWakeGrant? {
         val native = core() ?: return null
         val ticket = epoch
-        if (!current(visit, ticket)) return null
+        if (!current(visit, ticket) || dodWakeSuppressed) return null
         return try {
             val grant = disk {
                 val next = readDodWake()?.consume(link, dodWakeNow()) ?: return@disk null

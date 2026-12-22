@@ -3,7 +3,7 @@
 
 use super::{ConnectOptions, PortError, RequestEnvelope, features};
 #[cfg(feature = "onion-files")]
-use harw_protocol::dod::WakeRequest;
+use harw_protocol::dod::{WakeReply, WakeRequest};
 #[cfg(feature = "onion-files")]
 use zeroize::Zeroize;
 
@@ -96,6 +96,26 @@ impl Drop for Outgoing {
 }
 
 #[cfg(feature = "onion-files")]
+pub(crate) struct WakeCall<'a> {
+    slot: tokio::sync::MutexGuard<'a, Option<WakeReply>>,
+    inspected: Option<WakeReply>,
+}
+
+#[cfg(feature = "onion-files")]
+impl WakeCall<'_> {
+    pub(crate) fn accept(mut self, query: &WakeRequest, reply: &WakeReply) -> Result<(), PortError> {
+        reply.validate_for(query)?;
+        if matches!(query, WakeRequest::Inspect) {
+            *self.slot = Some(reply.clone());
+        } else {
+            let inspected = self.inspected.as_ref().ok_or(PortError::Revoked)?;
+            reply.validate_change_after(inspected, matches!(query, WakeRequest::Register { .. }))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "onion-files")]
 impl super::RemoteConnection {
     pub(crate) fn wake_negotiated(&self) -> bool {
         self.authenticated_node().is_some()
@@ -104,5 +124,34 @@ impl super::RemoteConnection {
             && self.exact_hello_ack().is_some_and(|ack| {
                 super::ClientChannel::Dod.negotiated_domain_method(super::METHOD_DOD_WAKE, ack)
             })
+    }
+
+    /// There is one outstanding observation across every port wrapping this
+    /// socket. Every attempt consumes it, including a failed or cancelled write.
+    /// Only a new, checked Inspect reply can populate the slot again.
+    pub(crate) fn begin_wake(&self, query: &WakeRequest) -> Result<WakeCall<'_>, PortError> {
+        let inspection = self
+            .wake_inspection
+            .as_deref()
+            .filter(|_| {
+                self.isolated_domain == Some(super::ClientChannel::Dod) && self.wake_negotiated()
+            })
+            .ok_or_else(|| PortError::Denied("DoD wake not negotiated".into()))?;
+        self.require_live()?;
+        let mut slot = inspection
+            .try_lock()
+            .map_err(|_| PortError::Busy("DoD wake request pending".into()))?;
+        let inspected = slot.take();
+        query.validate()?;
+        if !matches!(query, WakeRequest::Inspect)
+            && !inspected
+                .as_ref()
+                .is_some_and(|seen| query.matches_inspection(seen))
+        {
+            return Err(PortError::Denied(
+                "Current DoD wake inspection required".into(),
+            ));
+        }
+        Ok(WakeCall { slot, inspected })
     }
 }

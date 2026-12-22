@@ -128,5 +128,6 @@ internal fun DodAlertControls(connection: HarwConnection, scope: DodAlertScope, 
             }
         }
         feedback?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
+        DodWakeControls(connection, scope)
     }
 }

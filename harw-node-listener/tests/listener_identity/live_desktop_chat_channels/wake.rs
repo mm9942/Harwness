@@ -78,6 +78,18 @@ impl Visit {
         options.features = vec![features::DOD_WAKE_V1.into()];
         let mut lease = None;
         let purpose = SessionId::new();
+        assert!(matches!(
+            owner
+                .acquire_channel(
+                    ClientChannel::Dod,
+                    purpose.as_str().as_bytes(),
+                    options.clone(),
+                    Instant::now() + NETWORK,
+                    cancel,
+                )
+                .await,
+            Err(RolloverError::Unsupported)
+        ));
         let connection = owner
             .acquire_visit(
                 ClientChannel::Dod,

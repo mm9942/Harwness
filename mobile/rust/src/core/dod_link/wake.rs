@@ -57,11 +57,14 @@ impl MobileCore {
         expected_authority: String,
         token: String,
     ) -> Result<MobileDodWakeState, MobileError> {
-        self.dod_wake(expected_link, WakeRequest::Register {
-            expected_authority,
-            expected_revision,
-            token,
-        })
+        self.dod_wake(
+            expected_link,
+            WakeRequest::Register {
+                expected_authority,
+                expected_revision,
+                token,
+            },
+        )
     }
 
     /// Withdraw this exact registration. A newer consent cannot be removed by a stale call.
@@ -71,10 +74,13 @@ impl MobileCore {
         expected_revision: u64,
         expected_authority: String,
     ) -> Result<MobileDodWakeState, MobileError> {
-        self.dod_wake(expected_link, WakeRequest::Withdraw {
-            expected_authority,
-            expected_revision,
-        })
+        self.dod_wake(
+            expected_link,
+            WakeRequest::Withdraw {
+                expected_authority,
+                expected_revision,
+            },
+        )
     }
 }
 
@@ -96,7 +102,8 @@ impl MobileCore {
             dod.generation() == expected_link
                 && dod.dedicated_only
                 && dod.profile.same_route_authority(&anchor.profile)
-        }) || !anchor.current(&shared) {
+        }) || !anchor.current(&shared)
+        {
             return Err(MobileError::Disconnected);
         }
         if link.backend.host_epoch() == 0
@@ -109,28 +116,38 @@ impl MobileCore {
         self.run(async move {
             let dod = link.dod.as_ref().ok_or(MobileError::Disconnected)?;
             let _active = dod.wake.try_lock().map_err(|_| busy())?;
-            let mount = shared.dialer.managed_for(&anchor.profile, &local).ok_or_else(denied)?;
+            let mount = shared
+                .dialer
+                .managed_for(&anchor.profile, &local)
+                .ok_or_else(denied)?;
             if !mount.owner.matches_recipient(&local.identity) || !anchor.current(&shared) {
                 return Err(MobileError::Disconnected);
             }
-            let route = shared.dialer.auxiliary_onion_route(&anchor.profile)
-                .map_err(connect_error)?.lifetime;
+            let route = shared
+                .dialer
+                .auxiliary_onion_route(&anchor.profile)
+                .map_err(connect_error)?
+                .lifetime;
             let cancellation = link.stop.child_token();
             let _stop = cancellation.clone().drop_guard();
 
             let visit = async {
                 let mut lease = None;
                 let purpose = SessionId::new();
-                let connection = shared.dialer.acquire_managed(
-                    &anchor.profile,
-                    &mount,
-                    ClientChannel::Dod,
-                    purpose.as_str().as_bytes(),
-                    options(),
-                    DIAL_DEADLINE,
-                    &cancellation,
-                    Some(&mut lease),
-                ).await.map_err(connect_error)?;
+                let connection = shared
+                    .dialer
+                    .acquire_managed(
+                        &anchor.profile,
+                        &mount,
+                        ClientChannel::Dod,
+                        purpose.as_str().as_bytes(),
+                        options(),
+                        DIAL_DEADLINE,
+                        &cancellation,
+                        Some(&mut lease),
+                    )
+                    .await
+                    .map_err(connect_error)?;
                 // Retire only this visit on every return, timeout or cancellation.
                 let _lease = lease.ok_or_else(denied)?;
                 if connection.authenticated_node() != Some(&anchor.profile.expected_node)
@@ -143,9 +160,14 @@ impl MobileCore {
                     report_bearer_revocation(&link, &port)?;
                     if route.is_retired()
                         || !anchor.current(&shared)
-                        || !shared.dialer.managed_for(&anchor.profile, &local)
+                        || !shared
+                            .dialer
+                            .managed_for(&anchor.profile, &local)
                             .is_some_and(|active| Arc::ptr_eq(&active, &mount))
-                        || port.connection().check_session_link(SESSION_SILENCE).is_err()
+                        || port
+                            .connection()
+                            .check_session_link(SESSION_SILENCE)
+                            .is_err()
                     {
                         return Err(MobileError::Disconnected);
                     }
@@ -188,12 +210,16 @@ where
     current()?;
     let read = tokio::time::timeout(REQUEST_DEADLINE, call(WakeRequest::Inspect)).await;
     current()?;
-    let inspected = read.map_err(|_| unavailable())?.map_err(|error| match error {
-        PortError::Denied(_) | PortError::Revoked => denied(),
-        PortError::Busy(_) => busy(),
-        _ => unavailable(),
-    })?;
-    inspected.validate_for(&WakeRequest::Inspect).map_err(|_| unavailable())?;
+    let inspected = read
+        .map_err(|_| unavailable())?
+        .map_err(|error| match error {
+            PortError::Denied(_) | PortError::Revoked => denied(),
+            PortError::Busy(_) => busy(),
+            _ => unavailable(),
+        })?;
+    inspected
+        .validate_for(&WakeRequest::Inspect)
+        .map_err(|_| unavailable())?;
     if matches!(request.query(), WakeRequest::Inspect) {
         return Ok(inspected);
     }
@@ -202,11 +228,12 @@ where
     }
     // RemotePort validates the response against the original guarded request
     // before erasing it. Do not retain a second token copy across the RPC.
+    let registering = matches!(request.query(), WakeRequest::Register { .. });
     current()?;
     let reply = tokio::time::timeout(REQUEST_DEADLINE, call(request.into_inner())).await;
     current()?;
     match reply {
-        Ok(Ok(reply)) => Ok(reply),
+        Ok(Ok(reply)) if reply.validate_change_after(&inspected, registering).is_ok() => Ok(reply),
         Ok(Err(PortError::Denied(_) | PortError::Revoked)) => Err(denied()),
         Ok(Err(PortError::Busy(_))) => Err(busy()),
         _ => Err(MobileError::Ambiguous {
@@ -228,13 +255,19 @@ fn connect_error(error: ConnectFailure) -> MobileError {
 }
 
 fn denied() -> MobileError {
-    MobileError::Denied { detail: "DoD wake grant or registration unavailable".into() }
+    MobileError::Denied {
+        detail: "DoD wake grant or registration unavailable".into(),
+    }
 }
 
 fn unavailable() -> MobileError {
-    MobileError::Transport { detail: "DoD wake visit unavailable".into() }
+    MobileError::Transport {
+        detail: "DoD wake visit unavailable".into(),
+    }
 }
 
 fn busy() -> MobileError {
-    MobileError::Busy { detail: "DoD wake operation in progress".into() }
+    MobileError::Busy {
+        detail: "DoD wake operation in progress".into(),
+    }
 }

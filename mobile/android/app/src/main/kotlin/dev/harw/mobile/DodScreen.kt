@@ -417,6 +417,7 @@ internal fun DodScreen(
         notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
         if (snapshot == null || ready == null) {
             item { DodUnavailable(state, read, loading) }
+            if (allowOverview && scope == null) item { DodWakeControls(connection) }
         } else {
             val reportedSensors = dodReportedSensors(snapshot.health, snapshot.sensors, snapshot.sensorsTruncated)
                 .takeIf { snapshot.healthStale == false }

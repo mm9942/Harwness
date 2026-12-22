@@ -94,13 +94,19 @@ def account(project):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
-                or info.st_mode & 0o077 or not 0 < info.st_size <= 16384):
+        # systemd either gives the service ownership or grants it a read
+        # ACL on a root-owned credential. stat reports that ACL mask as 0440.
+        mode = stat.S_IMODE(info.st_mode)
+        private = mode == 0o400 and info.st_uid in (0, os.geteuid())
+        manager_acl = mode == 0o440 and info.st_uid == info.st_gid == 0
+        if (not stat.S_ISREG(info.st_mode) or not (private or manager_acl)
+                or not 0 < info.st_size <= 16384):
             raise ValueError
         data = json.loads(source.read(16384).decode("utf-8"), object_pairs_hook=unique_object)
     if (data["type"] != "service_account" or data["project_id"] != project
             or data["client_email"] != f"harw-dod-wake@{project}.iam.gserviceaccount.com"
-            or data["token_uri"] != OAUTH_URL or data.get("universe_domain", "googleapis.com") != "googleapis.com"):
+            or data["token_uri"] != OAUTH_URL
+            or data.get("universe_domain", "googleapis.com") != "googleapis.com"):
         raise ValueError
     return {key: data[key] for key in (
         "type", "project_id", "client_email", "token_uri", "private_key_id", "private_key"
@@ -151,15 +157,17 @@ def provider_reply(project, response):
     if response.status not in (200, 404):
         return UNAVAILABLE
     obj = json.loads(response.data.decode("utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(obj, dict):
+        return UNAVAILABLE
     if response.status == 200:
         name = obj.get("name")
         prefix = f"projects/{project}/messages/"
-        if (isinstance(name, str) and name.startswith(prefix)
+        if ("error" not in obj and isinstance(name, str) and name.startswith(prefix)
                 and re.fullmatch(r"[a-zA-Z0-9_.:%-]+", name[len(prefix):])):
             return b"accepted\n"
     else:
         error = obj.get("error")
-        if (isinstance(error, dict) and type(error.get("code")) is int
+        if (set(obj) == {"error"} and isinstance(error, dict) and type(error.get("code")) is int
                 and error["code"] == 404 and error.get("status") == "NOT_FOUND"
                 and error.get("details") == [{"@type": FCM_ERROR, "errorCode": "UNREGISTERED"}]):
             return b"invalid\n"

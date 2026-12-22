@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_channel">DoD · Hintergrundhinweise</string>
+    <string name="dod_wake_public">Entsperre Harw, um den Posteingang zu prüfen.</string>
+    <string name="dod_wake_label">Hintergrundhinweise über Google (FCM)</string>
+    <string name="dod_wake_disabled">Aus. Direkte Hinweise nur bei bestehender Verbindung.</string>
+    <string name="dod_wake_rotating">Das Gerätetoken hat sich geändert. Die App wartet auf dieselbe autorisierte Verbindung.</string>
+    <string name="dod_wake_until">Registriert bis %1$s. Zustellung ohne Gewähr.</string>
+    <string name="dod_wake_expired">Die Registrierung ist abgelaufen. Schalte die Hinweise für eine neue Registrierung wieder ein.</string>
+    <string name="dod_wake_changed">Freigabe oder Registrierung geändert. Prüfe sie vor dem erneuten Einschalten.</string>
+    <string name="dod_wake_offline">Keine autorisierte DoD-Verbindung. Verbinde dich manuell, um den Posteingang zu prüfen.</string>
+    <string name="dod_wake_unavailable">Registrierung nicht verfügbar. Prüfe die verwaltete Onion-Verbindung und die gesonderte DoD-Freigabe.</string>
+    <string name="dod_wake_failed">Registrierung nicht bestätigt. Prüfe Google Play-Dienste und den Knoten, dann erneut den Status.</string>
+    <string name="dod_wake_unconfirmed">Auf diesem Telefon aus. Der Knoten konnte das Entfernen nicht bestätigen. Die Registrierung läuft innerhalb von 24 Stunden ab.</string>
+    <string name="dod_wake_check">Registrierung prüfen</string>
+    <string name="dod_wake_enable">Für dieses Telefon aktivieren</string>
+    <string name="dod_wake_consent">Knoten %1$s\n\nHarw gibt das Firebase-Token dieses Telefons für höchstens 24 Stunden an den Knoten und dessen eigenes DoD-Relay weiter. Google erhält Zustellmetadaten und einen zufälligen Hinweis außerhalb von Tor. Befunde und Rückfragen bleiben auf dem Knoten.\n\nHinweise können sich verspäten oder ausbleiben. Ein Tipp öffnet den Posteingang erst nach dem Entsperren und Prüfen der Freigabe. Manuelles Trennen schaltet die Hinweise aus.</string>
+</resources>

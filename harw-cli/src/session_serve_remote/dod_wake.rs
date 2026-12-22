@@ -1,0 +1,262 @@
+//! Optional single-device wake delivery. The ordinary DoD feed, questions
+//! and decision receipts do not depend on the presence of a relay.
+
+mod policy;
+mod relay;
+mod signal;
+mod store;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use harw_protocol::{
+    PortError,
+    dod::{SnapshotRequest, WakeRequest},
+};
+use harw_runtime::dod_watch::DodOwnerHandle;
+use harw_session_host::{
+    SessionHost,
+    dod_read::{DodReadOptions, DodWakeProvider},
+};
+use harw_types::NodeId;
+use tokio::{
+    sync::{Notify, watch},
+    task::{AbortHandle, JoinHandle},
+};
+
+use self::{
+    policy::{Policy, Settings},
+    relay::{Handoff, Outcome},
+    signal::Observation,
+    store::Store,
+};
+use super::{PeerPolicyGate, RemoteServeConfig};
+
+const PERIOD: Duration = Duration::from_secs(30);
+
+struct Registration {
+    policy: Policy,
+    store: Store,
+    changed: Notify,
+}
+
+pub(super) struct Mount {
+    home: PathBuf,
+    owner: DodOwnerHandle,
+    registration: Arc<Registration>,
+}
+
+pub(super) fn mount(
+    config: &RemoteServeConfig,
+    host: &SessionHost,
+    pins: Arc<PeerPolicyGate>,
+    node: &NodeId,
+    public_key: &[u8],
+) -> Option<Mount> {
+    match configure(config, host, pins, node, public_key) {
+        Ok(mount) => mount,
+        Err(_) => {
+            tracing::warn!(
+                "DoD wake disabled, check operator grant, current enrollment and private storage"
+            );
+            None
+        }
+    }
+}
+
+fn configure(
+    config: &RemoteServeConfig,
+    host: &SessionHost,
+    pins: Arc<PeerPolicyGate>,
+    node: &NodeId,
+    public_key: &[u8],
+) -> Result<Option<Mount>, PortError> {
+    let Some(settings) = Settings::read()? else {
+        return Ok(None);
+    };
+    let owner = config.dod_watch.clone().ok_or(PortError::Revoked)?;
+    settings.check_location(config)?;
+    let policy = Policy::open(config, &settings, pins)?;
+    let binding = policy.binding(settings.revision, node, public_key, host.epoch())?;
+    let store = Store::open(&settings.directory, binding)?;
+    let registration = Arc::new(Registration {
+        policy,
+        store,
+        changed: Notify::new(),
+    });
+    host.install_dod_wake(settings.grant, registration.provider())
+        .map_err(|_| PortError::Revoked)?;
+    Ok(Some(Mount {
+        home: config.home.clone(),
+        owner,
+        registration,
+    }))
+}
+
+impl Registration {
+    fn provider(self: &Arc<Self>) -> DodWakeProvider {
+        let registration = Arc::clone(self);
+        Arc::new(move |member, request, commit| {
+            let register = matches!(request, WakeRequest::Register { .. });
+            let inspect = matches!(request, WakeRequest::Inspect);
+            let result = registration.store.apply(request, &mut |effect| {
+                commit(&mut || {
+                    registration.policy.check(member)?;
+                    // Keep withdrawal available even during a relay outage.
+                    if register && !relay::configured() {
+                        return Err(PortError::Busy("DoD wake relay unavailable".into()));
+                    }
+                    effect()
+                })
+            })?;
+            if !inspect {
+                registration.changed.notify_one();
+            }
+            Ok(result)
+        })
+    }
+
+    fn clear(&self) -> Result<(), PortError> {
+        if let Some(revision) = self.store.revision()? {
+            self.store.invalidate(revision)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Running {
+    host: Arc<SessionHost>,
+    shutdown: watch::Receiver<bool>,
+    listener: AbortHandle,
+}
+
+impl Running {
+    fn active(&self) -> bool {
+        !self.listener.is_finished()
+            && !self.host.is_draining()
+            && !*self.shutdown.borrow()
+            && self.shutdown.has_changed().is_ok()
+    }
+}
+
+struct Baseline {
+    revision: u64,
+    observation: Observation,
+}
+
+impl Mount {
+    pub(super) fn start(
+        self,
+        host: Arc<SessionHost>,
+        shutdown: watch::Receiver<bool>,
+        listener: AbortHandle,
+    ) -> JoinHandle<()> {
+        tokio::spawn(Arc::new(self).run(Running {
+            host,
+            shutdown,
+            listener,
+        }))
+    }
+
+    async fn run(self: Arc<Self>, mut running: Running) {
+        let mut baseline = None;
+        let mut failed = false;
+        while running.active() {
+            let mount = Arc::clone(&self);
+            let current = running.clone();
+            let pass = tokio::task::spawn_blocking(move || mount.tick(&current, baseline)).await;
+            baseline = match pass {
+                Ok(Ok(new)) => {
+                    failed = false;
+                    new
+                }
+                _ => {
+                    if !failed && running.active() {
+                        tracing::warn!("Optional DoD wake delivery unavailable");
+                    }
+                    failed = true;
+                    None
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = running.shutdown.changed() => break,
+                () = self.registration.changed.notified() => {},
+                () = tokio::time::sleep(PERIOD) => {},
+            }
+        }
+        // Also fence an interrupted shutdown via the next host epoch.
+        let _ = tokio::task::spawn_blocking(move || self.registration.clear()).await;
+    }
+
+    fn tick(
+        &self,
+        running: &Running,
+        previous: Option<Baseline>,
+    ) -> Result<Option<Baseline>, PortError> {
+        let Registration { store, policy, .. } = self.registration.as_ref();
+        let Some(revision) = store.revision()? else {
+            return Ok(None);
+        };
+        if !running.active() {
+            return Ok(None);
+        }
+        if !policy.same_enrollment() {
+            store.invalidate(revision)?;
+            return Ok(None);
+        }
+        let mut guard = |effect: &mut dyn FnMut() -> Result<(), PortError>| {
+            policy.with_owner(&running.host, &mut || {
+                if !running.active() {
+                    return Err(PortError::Revoked);
+                }
+                effect()
+            })
+        };
+        guard(&mut || Ok(()))?;
+        let snapshot = crate::dod_session_view::snapshot(
+            &self.home,
+            SnapshotRequest {
+                include_inbox: true,
+                ..Default::default()
+            },
+            DodReadOptions::default(),
+            Some(&self.owner),
+        )?;
+        let Some(observation) = signal::observe(&snapshot, jiff::Timestamp::now().as_second())
+        else {
+            return Ok(None);
+        };
+        let event = previous
+            .filter(|old| old.revision == revision)
+            .and_then(|old| observation.added_since(&old.observation));
+        let next = Some(Baseline {
+            revision,
+            observation,
+        });
+        if event.is_none() || !running.active() {
+            return Ok(next);
+        }
+        let mut relay = Handoff::connect()?;
+        let mut submitted = false;
+        store.dispatch(revision, event, &mut guard, |token, expiry| {
+            relay.submit(token, expiry)?;
+            submitted = true;
+            Ok(())
+        })?;
+        // Never hold the slot or any policy lock across a remote response.
+        if submitted {
+            match relay.finish() {
+                Outcome::Invalid => {
+                    store.invalidate(revision)?;
+                    return Ok(None);
+                }
+                Outcome::Unavailable => {
+                    return Err(PortError::Busy("DoD wake relay unavailable".into()));
+                }
+                Outcome::Accepted => {}
+            }
+        }
+        Ok(next)
+    }
+}

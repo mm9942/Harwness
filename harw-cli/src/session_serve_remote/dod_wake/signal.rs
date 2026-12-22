@@ -21,6 +21,8 @@ const MAX_CAPTURE_AGE_SECS: u64 = 30;
 pub(super) struct Observation {
     owner: ContentDigest,
     as_of_unix: i64,
+    health_written_unix: i64,
+    losses: BTreeSet<ContentDigest>,
     occurrences: BTreeSet<ContentDigest>,
     questions: BTreeMap<ContentDigest, i64>,
     partial_questions: bool,
@@ -30,7 +32,10 @@ impl Observation {
     /// Only additions can wake. A new owner or a clock rollback starts a
     /// silent baseline, just like the first successful observation.
     pub(super) fn added_since(&self, previous: &Self) -> Option<ContentDigest> {
-        if self.owner != previous.owner || self.as_of_unix < previous.as_of_unix {
+        if self.owner != previous.owner
+            || self.as_of_unix < previous.as_of_unix
+            || self.health_written_unix < previous.health_written_unix
+        {
             return None;
         }
         let questions = self.questions.iter().filter_map(|(key, opened)| {
@@ -40,9 +45,18 @@ impl Observation {
                 && (!previous.partial_questions || *opened > previous.as_of_unix))
                 .then_some(key)
         });
-        let added: Vec<_> = self.occurrences.difference(&previous.occurrences)
+        let mut added: Vec<_> = self
+            .occurrences
+            .difference(&previous.occurrences)
             .chain(questions)
+            .copied()
             .collect();
+        // A later loss after recovery must have its own durable claim.
+        // Compare stable keys first so each new report of an ongoing loss
+        // does not generate another candidate.
+        for key in self.losses.difference(&previous.losses) {
+            added.push(digest("loss", (self.health_written_unix, key))?);
+        }
         if added.is_empty() {
             return None;
         }
@@ -97,11 +111,14 @@ pub(super) fn observe(snapshot: &Snapshot, now_unix: i64) -> Option<Observation>
         }
     }
     if let Some(page) = &inbox.journal
-        && !page.gap && !page.more
+        && !page.gap
+        && !page.more
     {
         for row in &page.rows {
-            if matches!(row.kind, DispatchEventKind::Starved | DispatchEventKind::SourceGap)
-                && recent(row.at_unix, inbox.as_of_unix)
+            if matches!(
+                row.kind,
+                DispatchEventKind::Starved | DispatchEventKind::SourceGap
+            ) && recent(row.at_unix, inbox.as_of_unix)
             {
                 occurrences.insert(digest("dispatch", row.sequence)?);
             }
@@ -111,8 +128,10 @@ pub(super) fn observe(snapshot: &Snapshot, now_unix: i64) -> Option<Observation>
         // Snapshot validation verifies the independent audit projection.
         // A recent publication can also contain much older outcomes.
         for row in &audit.rows {
-            if matches!(row.outcome, DefenseOutcome::RecordedFailure | DefenseOutcome::NoEffect)
-                && recent(row.issued_unix, audit.written_unix)
+            if matches!(
+                row.outcome,
+                DefenseOutcome::RecordedFailure | DefenseOutcome::NoEffect
+            ) && recent(row.issued_unix, audit.written_unix)
             {
                 occurrences.insert(digest("defense", row)?);
             }
@@ -121,9 +140,31 @@ pub(super) fn observe(snapshot: &Snapshot, now_unix: i64) -> Option<Observation>
     if inbox.coverage_gap {
         occurrences.insert(digest("owner-gap", ())?);
     }
+    Some(Observation {
+        owner: digest("owner", &inbox.owner_epoch)?,
+        as_of_unix: inbox.as_of_unix,
+        health_written_unix: written,
+        losses: health_losses(snapshot)?,
+        occurrences,
+        questions,
+        partial_questions: inbox.pending_total as usize > inbox.questions.len(),
+    })
+}
+
+fn health_losses(snapshot: &Snapshot) -> Option<BTreeSet<ContentDigest>> {
+    let mut losses = BTreeSet::new();
     for sensor in &snapshot.sensors {
         if matches!(sensor.state, SensorState::Degraded | SensorState::Retrying) {
-            occurrences.insert(digest("sensor", &sensor.id)?);
+            losses.insert(digest("sensor", &sensor.id)?);
+        }
+    }
+    // Validation permits this inventory only for complete, current reports.
+    // Keep the same loss key as a retrying or degraded sensor.
+    if let Some(expected) = &snapshot.expected_sensors {
+        for id in expected {
+            if !snapshot.sensors.iter().any(|sensor| &sensor.id == id) {
+                losses.insert(digest("sensor", id)?);
+            }
         }
     }
     if let Some(coverage) = snapshot.coverage {
@@ -133,21 +174,18 @@ pub(super) fn observe(snapshot: &Snapshot, now_unix: i64) -> Option<Observation>
             ("docker_cgroupfs", coverage.docker_cgroupfs),
             ("ipc_listener", coverage.ipc_listener),
         ] {
-            if matches!(state, CoverageState::Degraded | CoverageState::Missing | CoverageState::Stale) {
-                occurrences.insert(digest("coverage", name)?);
+            if matches!(
+                state,
+                CoverageState::Degraded | CoverageState::Missing | CoverageState::Stale
+            ) {
+                losses.insert(digest("coverage", name)?);
             }
         }
         if coverage.landlock == LandlockState::Failed {
-            occurrences.insert(digest("coverage", "landlock")?);
+            losses.insert(digest("coverage", "landlock")?);
         }
     }
-    Some(Observation {
-        owner: digest("owner", &inbox.owner_epoch)?,
-        as_of_unix: inbox.as_of_unix,
-        occurrences,
-        questions,
-        partial_questions: inbox.pending_total as usize > inbox.questions.len(),
-    })
+    Some(losses)
 }
 
 #[cfg(test)]

@@ -153,6 +153,8 @@ mod writer_readiness_lane;
 pub(crate) mod personal_uia;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod uia_model_owner;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod dod_wake;
 
 #[cfg(all(unix, feature = "onion-agent-tools"))]
 pub(crate) mod agent_tools;
@@ -766,6 +768,8 @@ pub struct RemoteIngress {
     profile_watch: Option<personal_uia::RunningWatch>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     personal_events: Option<personal_uia::EventDrivers>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    wake_driver: Option<JoinHandle<()>>,
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -989,6 +993,8 @@ impl RemoteIngress {
             profile_watch,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             personal_events,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            wake_driver,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -996,6 +1002,10 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(driver) = wake_driver {
+            let _ = driver.await;
+        }
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(drivers) = personal_events {
             drivers.join().await;
@@ -1541,6 +1551,8 @@ async fn start_remote_composed(
     }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     mount_mobile_dod(config, &host, assigned, &authenticated_local_node, server.local_public_key())?;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let wake = dod_wake::mount(config, &host, Arc::clone(&pins), &authenticated_local_node, server.local_public_key());
     let mapper: Arc<dyn IdentityMapper> = Arc::new(PolicyIdentityMapper {
         mapper: RegistryIdentityMapper::new(&remote_dir),
         pins: Arc::clone(&pins),
@@ -1688,6 +1700,8 @@ async fn start_remote_composed(
         follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle())
     });
     #[cfg(all(target_os = "linux", feature = "onion"))]
+    let wake_driver = wake.map(|mount| mount.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
+    #[cfg(all(target_os = "linux", feature = "onion"))]
     let personal_events = personal_uia_events.map(|mount| {
         mount.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle())
     });
@@ -1717,6 +1731,8 @@ async fn start_remote_composed(
         profile_watch,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         personal_events,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        wake_driver,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]

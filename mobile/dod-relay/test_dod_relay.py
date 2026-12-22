@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 import dod_relay as relay
 
@@ -147,6 +149,8 @@ class RelayTest(unittest.TestCase):
             self.exchange(status=404, response={"error": {**UNREGISTERED, **change}})
         duplicate = b'{"error":null,"error":' + relay.compact(UNREGISTERED) + b"}"
         self.exchange(status=404, response=duplicate)
+        for status in (200, 404):
+            self.exchange(status=status, response={**SUCCESS, "error": UNREGISTERED})
 
     def test_ambiguous_responses_never_claim_success_or_retry(self):
         for body in (b"", b"bad", b" " * 32769, {}, {"name": "projects/other/messages/x"}):
@@ -220,6 +224,15 @@ class AccountTest(unittest.TestCase):
             self.assertEqual(relay.bearer(PROJECT), "Bearer fake")
         factory.assert_called_once_with(self.document, scopes=["https://www.googleapis.com/auth/firebase.messaging"])
         factory.return_value.refresh.assert_called_once_with(relay.oauth_request)
+
+    def test_manager_credential_acl_mask_requires_root_ownership(self):
+        self.write()
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o440, st_uid=0, st_gid=0, st_size=1024)
+        with patch.object(relay.os, "fstat", return_value=info):
+            self.assertEqual(relay.account(PROJECT), self.document)
+            info.st_gid = 991
+            with self.assertRaises(ValueError):
+                relay.account(PROJECT)
 
 
 if __name__ == "__main__":

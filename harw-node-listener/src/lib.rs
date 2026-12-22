@@ -348,7 +348,7 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         if !self.scope.current() {
             return Err(CloseReason::Draining);
         }
-        if !self.port.client_domain_current() {
+        if !self.port.client_domain_current() || !self.port.dod_wake_current() {
             return Err(CloseReason::Revoked);
         }
         Ok(())
@@ -368,7 +368,9 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         if !current {
             return Err(CloseReason::Draining);
         }
-        if !self.port.client_domain_current() {
+        // This covers the hello acknowledgement and refusals as well as
+        // the successful RPCs whose write polls hold the full host guard.
+        if !self.port.client_domain_current() || !self.port.dod_wake_current() {
             return Err(CloseReason::Revoked);
         }
         Ok(())
@@ -380,6 +382,14 @@ impl ConnectionAdmission for ClientConnectionAdmission {
             let retired = async {
                 if matches!(self.channel, ClientChannel::Assistant | ClientChannel::Endpoint) || self.channel.domain_route().is_some() {
                     self.scope.current_retired().await;
+                } else if self.channel == ClientChannel::Dod {
+                    // Negotiation happens after this future starts. Revisit
+                    // the method at cutover so a wake mutation never inherits
+                    // the reply drain granted to older snapshot readers.
+                    self.scope.current_retired().await;
+                    if !self.port.dod_wake_armed() {
+                        self.scope.retired().await;
+                    }
                 } else {
                     self.scope.retired().await;
                 }
@@ -387,6 +397,7 @@ impl ConnectionAdmission for ClientConnectionAdmission {
             tokio::select! {
                 biased;
                 _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
+                () = retired => CloseReason::Draining,
                 () = async {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -398,7 +409,6 @@ impl ConnectionAdmission for ClientConnectionAdmission {
                         }).await.unwrap_or(false) { break; }
                     }
                 }, if self.channel == ClientChannel::Dod => CloseReason::Revoked,
-                () = retired => CloseReason::Draining,
             }
         })
     }

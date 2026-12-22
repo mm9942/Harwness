@@ -687,6 +687,8 @@ pub enum DodError {
     Invalid,
     /// The local durable receipt failed before dispatch.
     Storage(String),
+    /// A registration change may have committed. Inspect before any new change.
+    WakeOutcomeUnknown,
     /// The saved request requires receipt lookup after a dispatched answer.
     OutcomeUnknown {
         /// Original request ID for recovery.
@@ -710,6 +712,9 @@ impl fmt::Display for DodError {
             Self::Invalid => f.write_str("Invalid DoD receipt or protocol data"),
             Self::Storage(detail) => {
                 write!(f, "Could not durably save the triage answer. {detail}")
+            }
+            Self::WakeOutcomeUnknown => {
+                f.write_str("DoD wake outcome unknown. Inspect the registration before changing it.")
             }
             Self::OutcomeUnknown {
                 request_id,

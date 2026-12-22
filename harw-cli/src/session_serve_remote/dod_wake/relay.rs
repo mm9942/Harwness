@@ -4,7 +4,10 @@
 use std::{
     io::{Read, Write},
     net::Shutdown,
-    os::unix::{fs::{FileTypeExt as _, MetadataExt as _}, net::UnixStream},
+    os::unix::{
+        fs::{FileTypeExt as _, MetadataExt as _},
+        net::UnixStream,
+    },
     time::{Duration, Instant},
 };
 
@@ -45,12 +48,10 @@ fn unavailable() -> PortError {
 
 pub(super) fn configured() -> bool {
     ["/run", RUN].into_iter().all(|dir| {
-        std::fs::symlink_metadata(dir).is_ok_and(|m| {
-            m.file_type().is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0
-        })
+        std::fs::symlink_metadata(dir)
+            .is_ok_and(|m| m.file_type().is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
     }) && std::fs::symlink_metadata(PATH).is_ok_and(|m| {
-        m.file_type().is_socket() && m.uid() == 0 && m.nlink() == 1
-            && m.mode() & 0o7777 == 0o660
+        m.file_type().is_socket() && m.uid() == 0 && m.nlink() == 1 && m.mode() & 0o7777 == 0o660
     })
 }
 
@@ -67,7 +68,8 @@ impl Handoff {
             SocketType::STREAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
             None,
-        ).map_err(|_| unavailable())?;
+        )
+        .map_err(|_| unavailable())?;
         net::connect(&fd, &addr).map_err(|_| unavailable())?;
         let peer = net::sockopt::socket_peercred(&fd).map_err(|_| unavailable())?;
         if peer.uid.as_raw() != 0 || peer.pid.as_raw_pid() != 1 || !configured() {
@@ -76,33 +78,46 @@ impl Handoff {
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(|_| unavailable())?;
         let hint = data_encoding::HEXLOWER.encode(&random);
-        Ok(Self { socket: fd.into(), hint })
+        Ok(Self {
+            socket: fd.into(),
+            hint,
+        })
     }
 
     /// The caller holds the grant, policy and current registration. Use
     /// exactly one nonblocking write. A partial frame has no newline and can
     /// never be forwarded. Wait for the response only after releasing locks.
-    pub(super) fn submit(&mut self, token: &str, registration_expiry: i64) -> Result<(), PortError> {
+    pub(super) fn submit(
+        &mut self,
+        token: &str,
+        registration_expiry: i64,
+    ) -> Result<(), PortError> {
         let now = jiff::Timestamp::now().as_second();
         let expires_unix = registration_expiry.min(now.saturating_add(TTL));
-        if now <= 0 || expires_unix <= now
-            || !(32..=4096).contains(&token.len())
-            || !token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-        {
+        if now <= 0 || expires_unix <= now || !harw_protocol::dod::WakeRequest::valid_token(token) {
             return Err(PortError::Revoked);
         }
         // Leave no reallocated token-bearing Vec behind on growth.
         let mut frame = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
-        serde_json::to_writer(&mut *frame, &Envelope {
-            version: 1, token, hint: &self.hint, expires_unix,
-        }).map_err(|_| unavailable())?;
+        serde_json::to_writer(
+            &mut *frame,
+            &Envelope {
+                version: 1,
+                token,
+                hint: &self.hint,
+                expires_unix,
+            },
+        )
+        .map_err(|_| unavailable())?;
         frame.push(b'\n');
         if frame.len() > MAX_FRAME
             || self.socket.write(&frame).map_err(|_| unavailable())? != frame.len()
         {
             return Err(unavailable());
         }
-        self.socket.shutdown(Shutdown::Write).map_err(|_| unavailable())
+        self.socket
+            .shutdown(Shutdown::Write)
+            .map_err(|_| unavailable())
     }
 
     pub(super) fn finish(mut self) -> Outcome {
@@ -139,7 +154,13 @@ mod tests {
     fn fixture() -> io::Result<(Handoff, UnixStream)> {
         let (socket, other) = UnixStream::pair()?;
         socket.set_nonblocking(true)?;
-        Ok((Handoff { socket, hint: "a1".repeat(32) }, other))
+        Ok((
+            Handoff {
+                socket,
+                hint: "a1".repeat(32),
+            },
+            other,
+        ))
     }
 
     #[test]
@@ -153,9 +174,12 @@ mod tests {
         relay.read_to_end(&mut request)?;
         assert!(request.len() < MAX_FRAME && request.ends_with(b"\n"));
         let envelope = serde_json::from_slice::<serde_json::Value>(&request)?;
-        assert!(envelope == serde_json::json!({
-            "version":1, "token":token, "expires_unix":expiry, "hint":"a1".repeat(32)
-        }));
+        assert!(
+            envelope
+                == serde_json::json!({
+                    "version":1, "token":token, "expires_unix":expiry, "hint":"a1".repeat(32)
+                })
+        );
         relay.write_all(b"accepted\n")?;
         relay.shutdown(Shutdown::Write)?;
         assert!(client.finish() == Outcome::Accepted);
@@ -165,8 +189,11 @@ mod tests {
     #[test]
     fn only_exact_unregistration_reply_retires_a_token() -> io::Result<()> {
         for (frame, permanent) in [
-            ("invalid\n", true), ("invalid\naccepted\n", false),
-            ("invalid", false), ("unavailable\n", false), ("", false),
+            ("invalid\n", true),
+            ("invalid\naccepted\n", false),
+            ("invalid", false),
+            ("unavailable\n", false),
+            ("", false),
         ] {
             let (client, mut relay) = fixture()?;
             relay.write_all(frame.as_bytes())?;

@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -14,12 +15,16 @@ internal fun subscribeUpdatePush() {
     }
 }
 
-/**
- * Push trägt nur den Hinweis "neue Version" (data: type=update); die Details holt die App selbst vom eigenen
- * Update-Dienst, damit nichts Inhaltliches über Google läuft.
- */
+/** Updates retain their existing topic. A DoD hint has its own private,
+ * device-only path. It cannot start a connection or carry event details. */
 internal class HarwPushService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
+        if (message.data["type"] == "dod_wake") {
+            val sender = runCatching { FirebaseApp.getInstance().options.gcmSenderId }.getOrNull()
+            val hint = dodWakeHint(message.data, message.from, sender, message.notification != null) ?: return
+            receiveDodWake(applicationContext, hint)
+            return
+        }
         if (message.data["type"] != "update") return
         Thread {
             val info = AppUpdates.fetchLatest() ?: return@Thread
@@ -29,5 +34,10 @@ internal class HarwPushService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         subscribeUpdatePush()
+        // Never queue a raw token. After authorization, request the SDK's latest
+        // value so an out-of-order callback cannot roll the registration back.
+        if (markDodWakeRotation(applicationContext)) {
+            mainExecutor.execute { (application as HarwApplication).existingConnection?.dodWake?.tokenChanged() }
+        }
     }
 }

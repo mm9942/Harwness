@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_channel">DoD · Background reminders</string>
+    <string name="dod_wake_public">Unlock Harw to check your inbox.</string>
+    <string name="dod_wake_label">Background reminders via Google (FCM)</string>
+    <string name="dod_wake_disabled">Off. Direct alerts only while connected.</string>
+    <string name="dod_wake_rotating">The device token changed. Waiting for the same authorized connection.</string>
+    <string name="dod_wake_until">Registered until %1$s. Delivery is not guaranteed.</string>
+    <string name="dod_wake_expired">The registration expired. Enable reminders again to renew.</string>
+    <string name="dod_wake_changed">The grant or registration changed. Review it before enabling reminders again.</string>
+    <string name="dod_wake_offline">No authorized DoD connection. Connect manually to check your inbox.</string>
+    <string name="dod_wake_unavailable">Registration unavailable. Check the managed Onion connection and the separate DoD grant.</string>
+    <string name="dod_wake_failed">Could not confirm registration. Check Google Play services and the node, then check the status again.</string>
+    <string name="dod_wake_unconfirmed">Off on this phone. The node could not confirm removal. The registration expires within 24 hours.</string>
+    <string name="dod_wake_check">Check registration</string>
+    <string name="dod_wake_enable">Enable for this phone</string>
+    <string name="dod_wake_consent">Node %1$s\n\nFor up to 24 hours, Harw shares this phone’s Firebase token with the node and its dedicated DoD relay. Google receives delivery metadata and a random hint outside Tor. Findings and questions stay on the node.\n\nReminders can be delayed or lost. A tap opens the inbox only after unlock and an authorized connection check. Manual disconnect turns reminders off.</string>
+</resources>

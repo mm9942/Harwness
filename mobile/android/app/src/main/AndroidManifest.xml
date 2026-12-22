@@ -75,6 +75,11 @@
             android:name=".SessionWindowActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".DodWakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".HarwVpnService"

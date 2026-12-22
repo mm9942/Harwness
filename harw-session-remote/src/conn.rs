@@ -624,6 +624,8 @@ pub struct RemoteConnection {
     #[cfg(feature = "onion-files")]
     pub(crate) authenticated_key: Option<[u8; 32]>,
     #[cfg(feature = "onion-files")]
+    wake_inspection: Option<Box<tokio::sync::Mutex<Option<harw_protocol::dod::WakeReply>>>>,
+    #[cfg(feature = "onion-files")]
     pub(crate) pinned_domains: Option<PinnedDomains>,
     #[cfg(feature = "onion-files")]
     pub(crate) domain_scope: std::sync::Mutex<std::sync::Weak<DomainVisit>>,
@@ -1037,6 +1039,8 @@ where
         isolated_domain: None,
         #[cfg(feature = "onion-files")]
         authenticated_key: None,
+        #[cfg(feature = "onion-files")]
+        wake_inspection: private_wake.then(Box::default),
         #[cfg(feature = "onion-files")]
         pinned_domains: None,
         #[cfg(feature = "onion-files")]

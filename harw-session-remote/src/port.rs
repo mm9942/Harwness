@@ -378,19 +378,14 @@ impl SessionPort for RemotePort {
         use harw_protocol::{channel::ClientChannel, methods::METHOD_DOD_WAKE};
         let guarded = crate::GuardedWakeRequest::new(request);
         Box::pin(async move {
-            if self.connection.isolated_domain != Some(ClientChannel::Dod)
-                || !self.connection.wake_negotiated()
-            {
-                return Err(harw_protocol::PortError::Denied("DoD wake not negotiated".into()));
-            }
             let request = guarded.query();
-            request.validate().map_err(redact)?;
+            let visit = self.connection.begin_wake(request).map_err(redact)?;
             // domain_call owns the in-flight slot and retires only this
             // visit on cancellation. It never redials or retries a write.
             let reply: harw_protocol::dod::WakeReply = self
                 .domain_call(ClientChannel::Dod, METHOD_DOD_WAKE, request)
                 .await.map_err(redact)?;
-            reply.validate_for(request).map_err(redact)?;
+            visit.accept(request, &reply).map_err(redact)?;
             self.connection.require_live().map_err(redact)?;
             Ok(reply)
         })

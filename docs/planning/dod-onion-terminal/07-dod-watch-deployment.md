@@ -1,7 +1,8 @@
 # DoD mobile owner — activation and limits (draft)
 
-This is the committed source path, not a deployment or verified release.
-See 05-verification.md for test evidence and remaining work.
+This draft describes the source implementation. Deployment and release
+verification remain pending. See [verification](05-verification.md) for
+test evidence and remaining work.
 
 ## Explicit opt-in
 
@@ -42,8 +43,61 @@ read-only inspection. The owner is disabled by default; enabling it without
 the standard protected export layout refuses owner startup. Never widen the
 export permissions to make a test pass. The server validates current
 authenticated identity and revocation on reads and answers, and requires
-the separate answer grant before making any change. Local Android device
+the separate answer grant to resolve a question. Local Android device
 authentication is a UI gate, not remotely attested Warden approval.
+
+## Optional background wake notifications (M6)
+
+Leave all three wake variables unset for direct-only DoD notifications.
+Enabling Firebase Cloud Messaging (FCM) permits Google traffic outside Tor.
+Google receives the target token, project, timing and a random wake hint.
+The message carries no evidence or approval. The pinned connection remains
+the source for the inbox and all decisions.
+
+### Operator setup
+
+1. Follow the [isolated relay instructions](../../../mobile/dod-relay/README.md)
+   for the existing Firebase project. Use a dedicated DoD service account
+   and the systemd socket at `/run/harw-dod-relay/wake.sock`. Keep the update
+   publisher's credentials and topic separate.
+2. Create an empty, private directory owned by the gateway service with mode
+   0700 at the path below. Keep it outside the workspace, Harw home, profiles
+   and launcher state. It holds the encrypted registration and its key.
+   Never export, back up or restore this directory.
+3. Configure all three variables together in the gateway service environment
+   and restart the gateway. Copy the exact `HARW_DOD_MOBILE_READ_GRANT` for
+   one enrolled, pinned Owner device. For the revision, generate 32 fresh
+   random bytes and encode them as 64 lowercase hexadecimal characters.
+
+```text
+HARW_DOD_MOBILE_WAKE_GRANT="<tenant> <device> <node> <64-lowercase-hex-key-fingerprint>"
+HARW_DOD_MOBILE_WAKE_DIRECTORY=/var/lib/harw-dod-relay-registration
+HARW_DOD_MOBILE_WAKE_REVISION="<fresh 64 lowercase hex characters>"
+```
+
+To disable, remove all three variables, restart the gateway and disable the
+relay. Rotate the revision every time you re-enable this path. A changed
+revision, gateway epoch, enrollment, membership or pin file requires fresh
+phone consent, even if the device name stays the same.
+
+### On the phone
+
+Connect to the pinned node over managed Onion, allow Android notifications
+and open **DoD → Notifications for this node**. Switch on **Background
+reminders via Google (FCM)**, verify the node and tap **Enable for this
+phone**. Consent lasts at most 24 hours. Token rotation preserves the
+original expiry. Switch reminders off while connected to request withdrawal.
+Manual disconnect also turns them off. An offline withdrawal suppresses
+reminders locally. If withdrawal is unconfirmed, the gateway may still
+send until expiry or operator revocation.
+
+The gateway polls every 30 seconds. Its first current snapshot establishes
+a silent baseline. Later [eligible changes](../../../harw-cli/src/session_serve_remote/dod_wake/signal.rs)
+can trigger one combined wake, with at least 30 seconds between attempts
+and no replay of missed wakes.
+Delivery can be delayed, duplicated or lost. Unlock and reconnect to check
+the inbox. Without Play Services, notification permission or a working
+relay, use the direct connection.
 
 ## Durable behavior
 
@@ -72,8 +126,9 @@ healthy. Inbox `source_current` requires a recent verified export read and
 health report. Consult individual sensor rows for coverage and degradation. A valid answer must match the persisted epoch, finding ID, digest
 and revision. Exact same request retry returns a retained durable receipt;
 the first valid answer wins. After receipt retention expires, do not
-assume ambiguous historic operations succeeded. Mobile state is in-memory
-and fenced by profile/device/connection generation; no offline send queue.
+assume ambiguous historic operations succeeded. Mobile views are fenced by
+profile, device and connection generation. Android stores wake consent
+separately from these views. There is no offline answer queue.
 
 ## Available and not yet available
 
@@ -82,9 +137,9 @@ verdicts, bounded dispatcher history, recent incident membership, operator
 questions and durable receipts. The existing connection service issues
 generic private notifications for new high findings, coverage loss,
 questions and dispatcher starvation/gaps while connected. No security
-evidence is placed in notification extras. Disconnect/revoke invalidates
-the scope. There is no independent FCM delivery, token registration, or
-delivery guarantee while disconnected. No real device testing yet.
+evidence is placed in notification extras. Disconnect or revocation
+invalidates the connected scope. The optional relay and phone delivery
+still need deployment and real-device acceptance.
 
 Allow current / Treat as low skip the current dispatcher triage; Triage
 normally may queue work. Neither changes original Sentinel evidence,

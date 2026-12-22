@@ -321,7 +321,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             })
         }
         super.onCreate(savedInstanceState)
-        if (window.remoteTerminal != null) preparePrivateWindow()
+        if (window.remoteTerminal != null || this is DodWakeActivity) preparePrivateWindow()
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey)
             ?: (privateWindow && intent.getBooleanExtra(SelectedLocalBackendKey, false))
         viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") ?: privateWindow
@@ -429,6 +429,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 }
                             }
                         }
+                    } else if (this@MainActivity is DodWakeActivity) {
+                        // Keep the normal app PIN gate. Never mount Workspace's
+                        // automatic connection effect on a wake notification tap.
+                        DodWakeDestination(cloud, dodAuthorization, this@MainActivity.wakeLink, ::finish)
                     } else {
                         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             EndpointDisclosureBar(cloud.endpointAccess)
@@ -1525,6 +1529,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 ConnectionScreen(
                     state = cloudState,
                     localState = localState,
+                    wakeControls = { DodWakeControls(cloud) },
                     notificationDenied = notificationDenied,
                     canGoBack = settingsRoute == SettingsRoute.Connection &&
                         (localOnlyHome || localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
