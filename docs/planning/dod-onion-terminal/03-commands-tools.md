@@ -152,11 +152,16 @@ Quote target or workspace paths that contain spaces.
 /remote-workspace read /private/workspace-target.toml notes.txt
 /remote-workspace list-dir /private/workspace-target.toml docs
 /remote-workspace cancel
+/remote-workspace use /private/workspace-target.toml
+/remote-workspace status
+/remote-workspace stop
 ```
 
 The TUI displays the selected gateway and session with each result. A result
 stays in the current view and is excluded from session history, exports and
 the model's context.
+
+`/remote-workspace use` offers the folder to the agent of this chat as `remote_workspace.read` and `remote_workspace.list`, starting with the next message. What the agent reads goes to the model of the chat. Only the operator selects the folder. The selection ends with the connection, with `stop`, and when the chat is replaced by `/new` or `/resume`; nothing reconnects by itself and no call falls back to a local path. Plan and Explore mode hide the tools. In a local terminal chat with a chosen agent (`--agent` or `active_agent_definition`) the two tools are not available yet, because that agent sees only the tools its definition names; `use` then answers that the rules do not allow it and does not connect. One-shot runs and hosted sessions do offer them when the agent may use `fs.read` or `fs.list`. In a hosted session `use` takes an absolute path, returns at once, and `status` shows the result.
 
 Rust embedders can enable `harwness-sdk/remote-workspace`. Construct a
 `WorkspaceAgentTarget` from the exact listener Onion address, independent

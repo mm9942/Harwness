@@ -246,8 +246,9 @@ pub use core::session_board::{
 pub use core::uia_model::MobileUiaModelAccess;
 #[cfg(feature = "onion")]
 pub use core::workspace::{
-    MobileWorkspaceAgent, MobileWorkspaceError, MobileWorkspacePin, MobileWorkspaceRead,
-    MobileWorkspaceSource, MobileWorkspaceTarget, MobileWorkspaceTools, MobileWorkspaceVisit,
+    MobileAgentWorkspace, MobileWorkspaceAgent, MobileWorkspaceError, MobileWorkspacePin,
+    MobileWorkspaceRead, MobileWorkspaceSource, MobileWorkspaceTarget, MobileWorkspaceTools,
+    MobileWorkspaceVisit, local_agent_workspace, stop_local_agent_workspace,
 };
 pub use core::{MobileApprovalAuthorization, MobileCore, MobileInterruptOutcome};
 pub use dod::{
@@ -364,8 +365,8 @@ pub use models::{
 };
 pub use monitor::{MonitorGap, MonitorJob, MonitorSession, MonitorSnapshot};
 pub use overview::{
-    OverviewAgent, OverviewAgentDef, OverviewAgents, OverviewJob, OverviewJobDetail,
-    OverviewJobEvent, OverviewJobs, OverviewSelectedAgent,
+    OverviewAgent, OverviewAgentDef, OverviewAgentGraph, OverviewAgents, OverviewGraphAgent,
+    OverviewJob, OverviewJobDetail, OverviewJobEvent, OverviewJobs, OverviewSelectedAgent,
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
 pub use providers::{MobileImageInput, ProviderStore, activate_local_model, active_local_model};

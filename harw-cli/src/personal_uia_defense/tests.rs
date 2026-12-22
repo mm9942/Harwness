@@ -140,6 +140,7 @@ fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
         "preferences clear --field decision-pattern",
         "preferences remove --lesson X",
         "share --access off",
+        "checks withdraw",
     ] {
         assert!(withdraws(line)?, "{line}");
     }
@@ -163,6 +164,8 @@ fn only_commands_which_take_something_back_count_as_withdrawal() -> TestResult {
         "preferences reject --incident X --candidate Y",
         "preferences reword --lesson X",
         "preferences annotate --receipt R",
+        "checks show",
+        "checks allow --permission 1 --source 1 --status",
     ] {
         assert!(!withdraws(line)?, "{line}");
     }

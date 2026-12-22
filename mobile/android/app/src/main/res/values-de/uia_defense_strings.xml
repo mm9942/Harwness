@@ -67,10 +67,10 @@
     <string name="uia_defense_duty_learn_detail">Verwendet nur die erste Regel.</string>
     <string name="uia_defense_duty_notify">Freiwillige Meldungen senden</string>
     <string name="uia_defense_duty_notify_detail">Hält sich an Abstand, Schwere und Ruhezeit.</string>
-    <string name="uia_defense_duty_correlate">Zusammengehörige Befunde verbinden</string>
-    <string name="uia_defense_duty_correlate_detail">Erkennt gemeinsame Ursachen.</string>
-    <string name="uia_defense_duty_diagnose">Ursache suchen</string>
-    <string name="uia_defense_duty_diagnose_detail">Untersucht einen Befund genauer.</string>
+    <string name="uia_defense_duty_correlate">Vorfälle mit eigenen Chats, Aufträgen und Terminals verknüpfen</string>
+    <string name="uia_defense_duty_correlate_detail">Unsichere Verknüpfungen sind gekennzeichnet. Nachrichten, Befehle und Ausgaben sind nie enthalten.</string>
+    <string name="uia_defense_duty_diagnose">Von Ihnen erlaubte Prüfungen lesend ausführen</string>
+    <string name="uia_defense_duty_diagnose_detail">Startet nichts, bevor Sie zusätzlich im Terminal die Quellen wählen.</string>
     <string name="uia_defense_duty_chat_evidence">Belege im Chat besprechen</string>
     <string name="uia_defense_duty_chat_evidence_detail">Darf freigegebene Belege im Gespräch nennen. Ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port der Befunde.</string>
     <string name="uia_defense_duty_custody">Beweisprotokoll führen</string>

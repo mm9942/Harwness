@@ -67,10 +67,10 @@
     <string name="uia_defense_duty_learn_detail">Utilise uniquement la première règle.</string>
     <string name="uia_defense_duty_notify">Envoyer des messages facultatifs</string>
     <string name="uia_defense_duty_notify_detail">Respecte l’intervalle, la gravité et les heures calmes.</string>
-    <string name="uia_defense_duty_correlate">Relier les constats</string>
-    <string name="uia_defense_duty_correlate_detail">Reconnaît les causes communes.</string>
-    <string name="uia_defense_duty_diagnose">Chercher la cause</string>
-    <string name="uia_defense_duty_diagnose_detail">Examine un constat de plus près.</string>
+    <string name="uia_defense_duty_correlate">Relier les incidents à vos chats, tâches et terminaux</string>
+    <string name="uia_defense_duty_correlate_detail">Les liens incertains sont signalés. Aucun message, commande ou résultat n\'est inclus.</string>
+    <string name="uia_defense_duty_diagnose">Exécuter les vérifications en lecture seule que vous avez autorisées</string>
+    <string name="uia_defense_duty_diagnose_detail">Ne démarre rien tant que vous n\'avez pas aussi choisi les sources dans le terminal.</string>
     <string name="uia_defense_duty_chat_evidence">Discuter des preuves dans le chat</string>
     <string name="uia_defense_duty_chat_evidence_detail">Peut mentionner des preuves autorisées dans la conversation. Si le modèle choisi est aussi celui du chat, il reçoit les identifiants, heures, capteur, service, conteneur et port des constats.</string>
     <string name="uia_defense_duty_custody">Tenir le registre des preuves</string>

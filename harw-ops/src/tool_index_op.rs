@@ -990,6 +990,8 @@ mod tests {
     const HOST_WIRING: &str = "provider over the session's host-permit or container wiring \
         (harw-runtime); no state-free spec";
     /// Grund: Werkzeuge für andere Hosts brauchen die Verbindung der Plattform.
+    const REMOTE_FOLDER: &str =
+        "provider over the remote folder the user selected (harw-local-host); no state-free spec";
     const HOSTS_WIRING: &str = "provider over the platform's HostFiles (phone core or SDK); \
         no state-free spec";
     /// Grund: der Browser-Provider entsteht nur in der Composition-Root.
@@ -1032,6 +1034,8 @@ mod tests {
         ("hosts.purge", HOSTS_WIRING),
         ("hosts.copy", HOSTS_WIRING),
         ("hosts.run", HOSTS_WIRING),
+        ("remote_workspace.read", REMOTE_FOLDER),
+        ("remote_workspace.list", REMOTE_FOLDER),
         ("agent.revoke_grant", RUNTIME_TOOL),
         ("parent.message", RUNTIME_TOOL),
         ("work_driver.report", RUNTIME_TOOL),

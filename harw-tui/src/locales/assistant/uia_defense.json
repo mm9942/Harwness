@@ -552,28 +552,28 @@
     "hi": "वैकल्पिक संदेश भेजना"
   },
   "uia_defense.duty_correlate": {
-    "en": "Connect related findings",
-    "de": "Zusammengehörige Befunde verbinden",
-    "es": "Relacionar hallazgos",
-    "fr": "Relier les constats",
-    "pt": "Relacionar achados",
-    "ja": "関連する検出を結び付ける",
-    "zh-CN": "关联相关发现",
-    "ko": "관련 발견 연결",
-    "vi": "Liên kết các phát hiện liên quan",
-    "hi": "संबंधित निष्कर्ष जोड़ना"
+    "en": "Link incidents to your chats, jobs and terminals",
+    "de": "Vorfälle mit eigenen Chats, Aufträgen und Terminals verknüpfen",
+    "es": "Vincular incidentes con sus chats, tareas y terminales",
+    "fr": "Relier les incidents à vos chats, tâches et terminaux",
+    "pt": "Ligar incidentes aos seus chats, tarefas e terminais",
+    "ja": "インシデントを自分のチャット、ジョブ、端末に結び付ける",
+    "zh-CN": "将事件与您的聊天、任务和终端关联",
+    "ko": "인시던트를 내 채팅, 작업, 터미널과 연결",
+    "vi": "Liên kết sự cố với cuộc trò chuyện, tác vụ và terminal của bạn",
+    "hi": "घटनाओं को अपनी चैट, कार्यों और टर्मिनल से जोड़ना"
   },
   "uia_defense.duty_diagnose": {
-    "en": "Look for the cause",
-    "de": "Ursache suchen",
-    "es": "Buscar la causa",
-    "fr": "Chercher la cause",
-    "pt": "Procurar a causa",
-    "ja": "原因を調べる",
-    "zh-CN": "查找原因",
-    "ko": "원인 찾기",
-    "vi": "Tìm nguyên nhân",
-    "hi": "कारण खोजना"
+    "en": "Run read-only checks you allowed",
+    "de": "Von Ihnen erlaubte Prüfungen lesend ausführen",
+    "es": "Ejecutar comprobaciones de solo lectura que usted permitió",
+    "fr": "Exécuter les vérifications en lecture seule que vous avez autorisées",
+    "pt": "Executar verificações somente leitura que você permitiu",
+    "ja": "許可済みの読み取り専用の確認を実行する",
+    "zh-CN": "运行您允许的只读检查",
+    "ko": "허용한 읽기 전용 검사 실행",
+    "vi": "Chạy các kiểm tra chỉ đọc mà bạn đã cho phép",
+    "hi": "आपकी अनुमति वाली केवल-पढ़ने की जाँचें चलाना"
   },
   "uia_defense.duty_chat_evidence": {
     "en": "Discuss evidence in the chat (if the chosen model is also the chat model, it receives ids, times, sensor, service, container and port)",

@@ -61,11 +61,28 @@ Each of these can be repeated, up to 16 entries each. The rule in `--rule` count
 
 Runs and tokens count for the whole assignment. They do not renew with time, a new assignment starts new counters. A run that asks the chosen model reserves up to 4096 tokens in full before the call and keeps them after a failure. It also counts against `--max-runs` and `--cadence-secs`. With `--retain-secs`, a grant with `--learn` needs its own `--expires-at` within that time. Mandatory High and Critical alerts ignore all of these limits.
 
-Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. Of these, `--correlate` and `--diagnose` only record your permission today.
+Five further grant options need an assignment with stored limits: `--notify`, `--correlate`, `--diagnose`, `--chat-evidence` and `--custody`. All of them are off by default and end when you withdraw the grant.
 
 `--notify` lets the assistant put one message into its inbox when a new incident appears in the assigned area, or when an incident it already reported gets a later finding. Only findings after you gave the permission count. The severity floor, quiet hours and minimum interval above apply, and so do a contact pause and the assistant policy. A message that was reserved is never sent again by itself. Mandatory High and Critical alerts are sent independently of it.
 
 `--chat-evidence` lets the assistant explain assigned findings in its chat, but only if the assignment names exactly the chat model and its current endpoint as `--processor`. Otherwise the chat only says that its model is not released. The `grant` preview and `show` list the additional fields as `chat_fields`. In the chat, the assistant only reads and explains.
+
+`--correlate` links an incident to what the device in `--owner-device` did on this gateway: its own chats, jobs and terminals. A link is `exact` if the observation names this finding. It is `uncertain` if it only concerns the same terminal or chat afterwards, and its cause then stays `unconfirmed`. Chats of projects with their own memory never appear. A link contains no message, command or output. Only the gateway which holds the local dispatcher can observe this, and only since its last start.
+
+`--diagnose` alone starts nothing. You also choose which sources the assistant may read by itself when a new finding arrives. First give the assistant its diagnostic permission with `harw uia notebook diagnose requester allow` and read its revision and sources with `requester show`. Then:
+
+    harw dod assistant "${scope[@]}" checks allow --permission "$REVISION" --source 1 --status
+    harw dod assistant "${scope[@]}" checks allow --permission "$REVISION" --source 1 --status --confirm "$CHECKS_CONFIRM"
+    harw dod assistant "${scope[@]}" checks show
+    harw dod assistant "${scope[@]}" checks withdraw
+
+- `--source` is the position in that permission, starting with 1. Choose at least one of `--status`, `--progress` and `--inspect-session`.
+- `--max-queries` (12), `--max-secs` (45) and `--budget` (4 checks within 24 hours) only narrow the diagnostic permission. Each check also counts against `--max-runs` and `--cadence-secs`.
+- A new finding of an incident starts at most one check. It is never repeated, also not after an unknown outcome.
+- The result numbers its sources from 0. Source N is entry N of `permission_sources`, counted from 0, in the permission with `permission_revision`.
+- Nothing is recorded unless you add `--capture` and also approve one recording with `requester approve-capture`.
+- What goes beyond the permission becomes an entry in `check_proposals`. It starts and grants nothing. `--no-escalate` turns these entries off.
+- Without `--expires-at` the permission lasts until you withdraw it. A new `assign`, `grant` or `revoke` and a new diagnostic permission end it as well. If you withdraw it while a check runs, its result is dropped.
 
 Analysis, learning and preferences work only for the leading rule, which is the rule given in `--rule` when the assignment was created. Nothing in this section can isolate, stop, release, answer or sign anything.
 

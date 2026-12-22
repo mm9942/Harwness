@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agent_tree_title">Agenten und Jobs</string>
+    <string name="agent_tree_loading">Agenten und Jobs werden gelesen…</string>
+    <string name="agent_tree_unsupported">Dieser Host zeigt die Agenten und Jobs eines Chats nicht an.</string>
+    <string name="agent_tree_refused">Die Agenten und Jobs dieses Chats sind nicht verfügbar.</string>
+    <string name="agent_tree_stale">Diese Ansicht ist möglicherweise veraltet. Sie wird erneut gelesen.</string>
+    <string name="agent_tree_truncated">Nicht angezeigte Agenten: %1$s</string>
+    <string name="agent_tree_jobs_heading">Jobs</string>
+    <string name="agent_tree_jobs_truncated">Dieser Chat hat möglicherweise mehr Jobs als aufgeführt.</string>
+    <string name="agent_tree_jobs_unknown">Der Host kann die Jobs dieses Chats nicht nennen.</string>
+    <string name="agent_tree_jobs_empty">Dieser Chat hat keine Jobs.</string>
+    <string name="agent_tree_flat">Dieser Host listet die Agenten ohne ihre Beziehungen auf.</string>
+    <string name="agent_tree_flat_empty">In diesem Chat läuft kein Unteragent.</string>
+    <string name="agent_tree_orphan">übergeordneter Agent unbekannt</string>
+    <string name="agent_tree_state_cancelled">abgebrochen</string>
+    <string name="agent_tree_tokens">%1$s Tokens</string>
+</resources>

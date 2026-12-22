@@ -772,6 +772,28 @@ impl SessionHost {
         self.inner.scoped_application_audit(tenant)
     }
 
+    /// What this enrolled owner device did itself on this host, linked to the
+    /// findings of `snapshot`. Never the window of the local operator. None if
+    /// this host cannot observe it. Blocks on the evidence source.
+    #[must_use]
+    pub fn owner_dod_activity(
+        &self,
+        member: &crate::membership::VerifiedUserMembership,
+        snapshot: &harw_protocol::dod::Snapshot,
+    ) -> Option<harw_protocol::dod::ApplicationWindow> {
+        if self.is_draining() {
+            return None;
+        }
+        let service = self.inner.application_audit.get()?.upgrade()?;
+        // Without this source nothing can name a finding. That is unknown.
+        let targets = (service.observations.as_ref()?)(snapshot);
+        let shown = self.inner.own_ordinary_sessions(member);
+        service
+            .application
+            .owner_window(member, &shown, self.epoch(), snapshot, &targets)
+            .filter(|_| !self.is_draining())
+    }
+
     /// Point-in-time liveness of a locally composed owner grant.
     #[must_use]
     pub fn admits_owner_epoch(&self, expected: std::num::NonZeroU64) -> bool {
@@ -1623,6 +1645,29 @@ impl HostInner {
             .lock()
             .map(|slots| slots.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// The chats which this device started and which belong to no part of a
+    /// project. An ended chat stays, a temporary one is left out. What cannot
+    /// be verified is left out as well.
+    fn own_ordinary_sessions(
+        &self,
+        member: &crate::membership::VerifiedUserMembership,
+    ) -> Vec<SessionId> {
+        let owner = format!("device:{}", member.device.as_str());
+        self.all_slots()
+            .into_iter()
+            .filter(|slot| {
+                self.is_ordinary_session(&slot.id)
+                    && slot.lock().is_ok_and(|state| {
+                        !state.ephemeral
+                            && state.record.owner_agent.is_none()
+                            && state.record.owner_principal == owner
+                            && state.record.tenant.as_ref() == Some(&member.tenant)
+                    })
+            })
+            .map(|slot| slot.id.clone())
+            .collect()
     }
 
     /// Close every attachment matching `pick` with a final frame and drop the

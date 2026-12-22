@@ -2,6 +2,7 @@
 //! Gilt fuer jede aktive Verbindung, Cloud-Gateway wie On-Device-Host; die Berechtigungen (observe/steer) und
 //! die Mandantenpruefung liegen beim Host.
 
+use harw_protocol::agent_tree::{AgentActivity, AgentGraph, AgentGraphParams, AgentTreeNode};
 use harw_protocol::channel::{JobAction, JobProgress, JobView};
 use harw_protocol::session_wire::{
     AgentDefinition, AgentSelectParams, AgentStopParams, AgentsListParams, AgentsListResult,
@@ -17,6 +18,8 @@ const NO_OVERVIEW_DETAIL: &str =
     "Server kennt keine Jobs- und Agenten-Übersicht (Feature overview fehlt)";
 const NO_AGENT_SELECT_DETAIL: &str =
     "Server kennt keine Agentenauswahl (Feature agent_select_v1 fehlt)";
+const NO_AGENT_GRAPH_DETAIL: &str =
+    "Server kennt keinen Agentenbaum (Feature agent_graph_v1 fehlt)";
 /// Laengster Agentenname in Bytes, wie beim Host.
 const MAX_AGENT_NAME_BYTES: usize = 200;
 
@@ -79,6 +82,43 @@ pub struct OverviewAgent {
     pub started_ms: u64,
     pub tool_calls: u32,
     pub can_stop: bool,
+}
+
+/// Ein Knoten im Agentenbaum eines Chats. Unbekannte Werte bleiben `None`, nie 0.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct OverviewGraphAgent {
+    pub agent_id: String,
+    pub parent: Option<String>,
+    pub depth: u32,
+    pub role: String,
+    /// `running|waiting|done|failed|cancelled`.
+    pub state: String,
+    pub task: Option<String>,
+    pub current_tool: Option<String>,
+    pub started_ms: Option<u64>,
+    pub tool_calls: Option<u32>,
+    pub tokens: Option<u64>,
+    pub model: Option<String>,
+    pub job_id: Option<String>,
+}
+
+/// Agenten und Jobs eines Chats (`agents.graph`). Nur zum Anzeigen.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct OverviewAgentGraph {
+    pub revision: String,
+    /// Uhrzeit des Hosts bei diesem Lesen.
+    pub checked_ms: u64,
+    /// Inhalt wie bei der mitgeschickten Revision; die Listen sind dann leer.
+    pub unchanged: bool,
+    /// Der Baum in Vorordnung, die Wurzel zuerst.
+    pub agents: Vec<OverviewGraphAgent>,
+    /// Agenten ohne bekannten Elternteil, jeweils mit ihren Nachkommen.
+    pub orphans: Vec<OverviewGraphAgent>,
+    /// Nicht aufgefuehrte Agenten.
+    pub omitted: u64,
+    /// `None` = unbekannt, nie "keine".
+    pub jobs: Option<Vec<OverviewJob>>,
+    pub jobs_truncated: bool,
 }
 
 /// Eine startbare Agentendefinition (Bibliothek).
@@ -192,6 +232,65 @@ impl From<RunningAgent> for OverviewAgent {
             started_ms: agent.started_ms,
             tool_calls: agent.tool_calls,
             can_stop: agent.can_stop,
+        }
+    }
+}
+
+impl From<AgentTreeNode> for OverviewGraphAgent {
+    fn from(node: AgentTreeNode) -> Self {
+        let state = match node.activity {
+            AgentActivity::Working => "running",
+            AgentActivity::WaitingOnChildren { .. } | AgentActivity::Idle => "waiting",
+            AgentActivity::Completed => "done",
+            AgentActivity::Failed { .. } => "failed",
+            AgentActivity::Cancelled => "cancelled",
+        };
+        Self {
+            agent_id: node.id,
+            parent: node.parent,
+            depth: node.depth,
+            role: node.role,
+            state: state.to_owned(),
+            task: node.task,
+            current_tool: node.last_milestone,
+            started_ms: node
+                .started_at
+                .and_then(|at| u64::try_from(at.as_millisecond()).ok()),
+            tool_calls: node.tool_calls,
+            tokens: node.tokens,
+            model: node.model,
+            job_id: node.job_work_id,
+        }
+    }
+}
+
+impl From<AgentGraph> for OverviewAgentGraph {
+    fn from(graph: AgentGraph) -> Self {
+        let (nodes, tree_omitted) = graph
+            .tree
+            .map_or_else(|| (Vec::new(), 0), |tree| (tree.nodes, tree.omitted));
+        let omitted = u64::try_from(tree_omitted)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(graph.orphans_omitted));
+        Self {
+            revision: graph.revision,
+            checked_ms: u64::try_from(graph.checked_at.as_millisecond())
+                .unwrap_or(0),
+            unchanged: graph.unchanged,
+            agents: nodes.into_iter().map(Into::into).collect(),
+            orphans: graph.orphans.into_iter().map(Into::into).collect(),
+            omitted,
+            // Der Baum bietet keine Aktion an.
+            jobs: graph.jobs.map(|rows| {
+                rows.into_iter()
+                    .map(|row| OverviewJob {
+                        can_cancel: false,
+                        can_retry: false,
+                        ..OverviewJob::from(row)
+                    })
+                    .collect()
+            }),
+            jobs_truncated: graph.jobs_truncated,
         }
     }
 }
@@ -442,6 +541,37 @@ impl MobileCore {
         run_result(result, jiff::Timestamp::now())
     }
 
+    /// Liefert die aktive Verbindung den Agentenbaum eines Chats? Nie ein Fehler.
+    pub fn agent_graph_supported(&self) -> bool {
+        self.feature_granted(features::AGENT_GRAPH_V1)
+    }
+
+    /// `agents.graph`: Agenten und Jobs eines Chats; `after` ist die schon gezeigte Revision.
+    pub fn agent_graph_on_link(
+        &self,
+        session_id: String,
+        after: Option<String>,
+        expected_link: Option<String>,
+    ) -> Result<OverviewAgentGraph, MobileError> {
+        let session_id = SessionId::try_from_str(session_id).map_err(|_| MobileError::Session {
+            detail: "Invalid session ID".to_owned(),
+        })?;
+        let params = AgentGraphParams { session_id, after };
+        let asked = params.clone();
+        let graph = feature_call(
+            self,
+            features::AGENT_GRAPH_V1,
+            NO_AGENT_GRAPH_DETAIL,
+            false,
+            expected_link.as_deref(),
+            move |port| port.agent_graph(asked),
+        )?;
+        graph.validate(&params).map_err(|_| MobileError::Session {
+            detail: "Invalid agent graph response".to_owned(),
+        })?;
+        Ok(graph.into())
+    }
+
     /// Laesst sich auf der aktiven Verbindung der Agent eines Chats waehlen? Nie ein Fehler.
     pub fn agent_selection_supported(&self) -> bool {
         self.feature_granted(features::AGENT_SELECT_V1)
@@ -542,6 +672,35 @@ mod tests {
         let old: AgentsListResult = serde_json::from_str(r#"{"running":[],"library":[]}"#)?;
         let agents = OverviewAgents::from(old);
         assert!(agents.startable.is_empty() && agents.selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_jobs_of_a_graph_stay_unknown() -> Result<(), serde_json::Error> {
+        let unknown: AgentGraph = serde_json::from_str(
+            r#"{"revision":"r1","checked_at":"2026-01-01T00:00:00Z","jobs":null}"#,
+        )?;
+        let mut none = unknown.clone();
+        none.jobs = Some(Vec::new());
+        assert!(OverviewAgentGraph::from(unknown).jobs.is_none());
+        assert!(
+            OverviewAgentGraph::from(none)
+                .jobs
+                .is_some_and(|jobs| jobs.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_of_a_graph_offer_no_action() -> Result<(), serde_json::Error> {
+        let graph: AgentGraph = serde_json::from_str(concat!(
+            r#"{"revision":"r1","checked_at":"2026-01-01T00:00:00Z","jobs":[{"#,
+            r#""work_id":"w1","kind":"worker","state":"running","title":"t","#,
+            r#""submitted_ms":1,"attempts":1,"can_cancel":true,"can_retry":true}]}"#,
+        ))?;
+        let jobs = OverviewAgentGraph::from(graph).jobs.unwrap_or_default();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs.iter().all(|job| !job.can_cancel && !job.can_retry));
         Ok(())
     }
 

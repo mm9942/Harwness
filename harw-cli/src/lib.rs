@@ -1067,7 +1067,11 @@ fn legacy_hint(old: &str, new: &str) {
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
 /// Chat selbst.
 fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String> {
-    run_chat_entry_with_workspace(global, chat_args, None)
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    let remote_workspace = chat_args.remote_workspace.clone();
+    #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+    let remote_workspace = None;
+    run_chat_entry_with_workspace(global, chat_args, remote_workspace)
 }
 
 fn run_chat_entry_with_workspace(
@@ -1226,6 +1230,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 prompt: Some(args.prompt.join(" ")),
                 resume: None,
                 all: false,
+                #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+                remote_workspace: None,
             },
             #[cfg(all(unix, feature = "onion-agent-tools-client"))]
             args.remote_workspace,
@@ -1239,6 +1245,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     prompt: None,
                     resume: Some(Some(id)),
                     all: false,
+                    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+                    remote_workspace: None,
                 },
             ),
             None => Ok(()),
@@ -3114,8 +3122,7 @@ pub(crate) fn build_plan_services(
 
     // Die Pfade eines Teils enthalten dessen Kennung; sie steht in keinem Log
     // und keiner Meldung.
-    let part =
-        *project_home == harw_home::project::ProjectHome::for_part(project_home.dir.clone());
+    let part = *project_home == harw_home::project::ProjectHome::for_part(project_home.dir.clone());
     project_home.ensure().map_err(|error| {
         if part {
             "Das Gedächtnis des Projekts konnte nicht geöffnet werden".to_owned()
@@ -3471,12 +3478,8 @@ pub(crate) fn build_plan_home_services(
     project_home: &harw_home::project::ProjectHome,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
-    let services = build_plan_services(
-        project_home,
-        config,
-        DEFAULT_PLAN_SPACE,
-        DEFAULT_GOAL_SPACE,
-    )?;
+    let services =
+        build_plan_services(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
     let Some(plan) = services.plan else {
         return Ok(None);
     };

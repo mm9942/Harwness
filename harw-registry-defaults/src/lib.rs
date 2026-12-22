@@ -195,6 +195,10 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     "hosts.find",
     "hosts.read",
     "hosts.status",
+    // Nur vorhanden, solange der Mensch einen freigegebenen Remote-Ordner
+    // gewählt hat. Das Gateway prüft jeden Aufruf erneut; `ask` fragt weiter.
+    "remote_workspace.read",
+    "remote_workspace.list",
     // Lesende Dateisystem-Werkzeuge (`harw-tool-fs`).
     //
     // `fs.search` bleibt vorerst auto-freigegeben: der Symlink-Escape-Befund
@@ -1101,8 +1105,7 @@ impl ApprovalHandler for DefaultApprovalPolicy {
         // auf anderen Hosts entscheidet nie der Klassifizierer.
         let gate = match (mode, &rule_decision) {
             (ApprovalMode::Delegated, None)
-                if requires_approval
-                    && !OUTSIDE_WORKSPACE_TOOLS.contains(&call.name.as_str()) =>
+                if requires_approval && !OUTSIDE_WORKSPACE_TOOLS.contains(&call.name.as_str()) =>
             {
                 self.auto_gate.clone()
             }
@@ -1368,6 +1371,7 @@ mod tests {
             "device_search",
         ]);
         read_only_surface.extend_from_slice(&HOST_READ_TOOLS);
+        read_only_surface.extend_from_slice(&["remote_workspace.read", "remote_workspace.list"]);
         read_only_surface.extend_from_slice(NON_PAUSING_ORCHESTRATION_OPERATIONS);
         // Lesende Wissenswerkzeuge (Plan Teil D): von der Composition-Root
         // registriert, nicht über ein Profil — die Rechteklasse jedes Namens

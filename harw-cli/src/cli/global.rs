@@ -299,6 +299,10 @@ pub struct ChatArgs {
     /// Bietet bei `--resume` die Sitzungen aller Projekte statt nur des aktuellen an.
     #[arg(long, default_value_t = false)]
     pub all: bool,
+    /// Lässt den Agenten dieses Chats den Remote-Ordner dieses privaten Profils lesen.
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    #[arg(long, value_name = "DATEI", value_hint = ValueHint::FilePath)]
+    pub remote_workspace: Option<PathBuf>,
 }
 
 /// Argumente für eine einmalige Anfrage ohne interaktive Oberfläche (`harw exec`).

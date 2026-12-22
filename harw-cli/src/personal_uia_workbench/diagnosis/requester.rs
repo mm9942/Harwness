@@ -31,11 +31,13 @@ use harw_protocol::{
 
 use super::{
     investigate::{InvestigationRequest, InvestigationState},
+    investigator::Refused,
     report::{Investigation, Symptom},
     *,
 };
 use crate::{
     diagnose::{EndpointPin, InvestigationVisit, random_id},
+    personal_uia_defense::CheckLimits,
     personal_uia_provision::{INVALID_CONFIRMATION, open_private},
     personal_uia_workbench::notebook_scope,
 };
@@ -197,6 +199,46 @@ impl UiaDiagnosticGrant {
                 }
                 (Some(_), None) => false,
             }
+    }
+
+    /// The part of this stored permission which one check may use. The limit
+    /// of 24 hours stays as it is, because it is compared with all reads.
+    pub(super) fn narrowed(&self, limits: &CheckLimits) -> std::result::Result<Self, Refused> {
+        let wanted = |operation: Operation| match operation {
+            Operation::Session => limits.session,
+            Operation::Status => limits.status,
+            Operation::Progress => limits.progress,
+        };
+        let complete = [Operation::Session, Operation::Status, Operation::Progress]
+            .into_iter()
+            .all(|operation| !wanted(operation) || self.operations.contains(&operation));
+        if self.revision != limits.permission || !complete {
+            return Err(Refused::NotAllowed);
+        }
+        let narrow = Self {
+            endpoints: limits
+                .sources
+                .iter()
+                .map(|index| self.endpoints.get(*index).cloned())
+                .collect::<Option<_>>()
+                .ok_or(Refused::NotAllowed)?,
+            session: self.session.clone().filter(|_| limits.session),
+            operations: self
+                .operations
+                .iter()
+                .copied()
+                .filter(|operation| wanted(*operation))
+                .collect(),
+            capture: self.capture.filter(|_| limits.capture),
+            ..self.clone()
+        };
+        if !narrow.valid() {
+            return Err(Refused::NotAllowed);
+        }
+        if narrow.planned() > limits.max_queries {
+            return Err(Refused::Budget);
+        }
+        Ok(narrow)
     }
 }
 
@@ -363,10 +405,7 @@ impl State {
 
     /// Whether the investigation under `grant` may go on.
     fn allows(&self, grant: &UiaDiagnosticGrant, now: Timestamp) -> bool {
-        grant.current(now)
-            && self
-                .granted(now)
-                .is_some_and(|stored| grant.within(stored))
+        grant.current(now) && self.granted(now).is_some_and(|stored| grant.within(stored))
     }
 
     /// Record the end. Without a result it was withdrawn.
@@ -1094,6 +1133,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn one_check_gets_only_its_part_of_the_permission() -> TestResult {
+        let stored = grant()?;
+        let limits = || CheckLimits {
+            permission: stored.revision,
+            sources: vec![1],
+            session: false,
+            status: true,
+            progress: false,
+            max_queries: 1,
+            max_secs: 45,
+            capture: false,
+        };
+        let part = stored.narrowed(&limits()).map_err(|_| "refused")?;
+        assert!(part.narrows(&stored));
+        assert_eq!(part.endpoints, stored.endpoints[1..]);
+        assert_eq!(part.max_queries, stored.max_queries);
+        assert!(part.session.is_none() && part.capture.is_none());
+        let refused = |limits: CheckLimits| stored.narrowed(&limits).err();
+        for beyond in [
+            CheckLimits {
+                permission: NonZeroU64::MAX,
+                ..limits()
+            },
+            CheckLimits {
+                sources: vec![2],
+                ..limits()
+            },
+            CheckLimits {
+                progress: true,
+                ..limits()
+            },
+        ] {
+            assert_eq!(refused(beyond), Some(Refused::NotAllowed));
+        }
+        let more = CheckLimits {
+            sources: vec![0, 1],
+            ..limits()
+        };
+        assert_eq!(refused(more), Some(Refused::Budget));
+        let recording = CheckLimits {
+            capture: true,
+            ..limits()
+        };
+        let part = stored.narrowed(&recording).map_err(|_| "refused")?;
+        assert!(part.capture.is_some() && part.narrows(&stored));
+        Ok(())
+    }
+
+    #[test]
     fn reads_are_charged_before_use_and_never_given_back() -> TestResult {
         let scope = ContentDigest::of(b"scope");
         let grant = grant()?;
@@ -1179,7 +1267,12 @@ pub(super) mod tests {
             change(&mut wider);
             assert!(!wider.narrows(&stored), "{wider:?}");
         }
-        let mut wider = [stored.clone(), stored.clone(), stored.clone(), stored.clone()];
+        let mut wider = [
+            stored.clone(),
+            stored.clone(),
+            stored.clone(),
+            stored.clone(),
+        ];
         wider[0].instance = AssistantInstanceId::parse("other")?;
         wider[1].session = Some(SessionId::try_from_str("other")?);
         wider[2].expires = Some(at(101)?);

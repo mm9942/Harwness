@@ -30,7 +30,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /agent, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /agent, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /remote-workspace use <file>|status|stop (local session only), /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 const SERVER_VISIBILITY: &str = "The server decrypts, processes and stores this session; the selected model provider receives what is sent to the model. Onion/TLS protects transport only, not against the server or provider.";
 
 fn source_label(source: &dyn HostedConnector) -> String {

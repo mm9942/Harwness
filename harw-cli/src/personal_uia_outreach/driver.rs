@@ -44,7 +44,7 @@ use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 use crate::{
-    personal_uia_defense::{AssignedReader, AssignedSource},
+    personal_uia_defense::{AssignedReader, AssignedSource, Following},
     personal_uia_grant::Target,
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Expiry, Refusal, Usage, Want,
@@ -52,7 +52,7 @@ use crate::{
     personal_uia_provision::{STORE, open_private},
     personal_uia_recall::ProcessorRoutePolicy,
     personal_uia_workbench::{
-        Recorded,
+        Investigator, Recorded, Refused,
         setup::{Source, identity},
         with_recorded,
     },
@@ -1225,7 +1225,7 @@ struct SecurityPass<'a> {
 impl SecurityPass<'_> {
     /// At most one message per assignment. A failure of one does not stop the
     /// others.
-    fn run(&self) -> Result<(), HostError> {
+    fn notify(&self) -> Result<(), HostError> {
         let duties = self.duties()?;
         self.align(&duties)?;
         if duties.is_empty() {
@@ -1245,6 +1245,74 @@ impl SecurityPass<'_> {
         } else {
             Ok(())
         }
+    }
+
+    /// Links and checks come last, so that no optional message of this pass
+    /// waits for them. A failure of one part does not stop the other.
+    fn run(&self) -> Result<(), HostError> {
+        let notified = self.notify();
+        let followed = self.follow();
+        if deferred(&notified) && deferred(&followed) {
+            Ok(())
+        } else {
+            Err(storage::invalid())
+        }
+    }
+
+    fn follow(&self) -> Result<(), HostError> {
+        let mut failed = false;
+        for (member, grant) in notices::authorized_writers(self.source, self.record)? {
+            if !deferred(&self.follow_device(&member, grant.expires_at.as_second())) {
+                failed = true;
+            }
+        }
+        if failed {
+            Err(storage::invalid())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Holds no guard, because a check builds its own runtime and can last
+    /// longer than a minute.
+    fn follow_device(&self, member: &VerifiedUserMembership, until: i64) -> Result<(), HostError> {
+        let instance = &self.source.instance;
+        if !Following::wanted(self.remote, &self.reader(member, until), instance)? {
+            return Ok(());
+        }
+        let page = self.findings.page()?;
+        if page.findings.is_empty() {
+            return Ok(());
+        }
+        let opened = {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(Target::open(
+                &self.source.home,
+                &member.device,
+                Some(instance.key.instance_id.as_str()),
+            ))
+        };
+        let Ok(target) = opened else {
+            return Ok(());
+        };
+        if !self.host.admits_owner_epoch(instance.coordinator.epoch) {
+            return Err(HostError::Revoked);
+        }
+        let investigator = Investigator::local(&target);
+        Following {
+            target: &target,
+            snapshot: page,
+            activity: &|| self.host.owner_dod_activity(member, page),
+            check: &|limits| {
+                investigator
+                    .as_ref()
+                    .ok_or(Refused::NotAllowed)?
+                    .check(limits)
+            },
+        }
+        .run()
     }
 
     fn reader<'r>(&'r self, member: &'r VerifiedUserMembership, until: i64) -> AssignedReader<'r> {

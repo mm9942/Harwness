@@ -15,7 +15,7 @@ use super::{
 use crate::diagnose::{CLEANUP, CaptureFit, Failure, InvestigationVisit};
 
 /// Everything together, with the connections and the end of a recording.
-const LIMIT: Duration = Duration::from_secs(90);
+pub(super) const LIMIT: Duration = Duration::from_secs(90);
 /// A recording needs this much beyond its own time.
 const CAPTURE_SLACK: Duration = Duration::from_secs(10);
 
@@ -83,13 +83,14 @@ async fn authority(
 ///
 /// `Storage` means that the outcome is unknown. Every other error means that
 /// nothing was sent.
-pub(crate) async fn run_investigation(
+pub(super) async fn run_within(
     home: &Path,
     target: &Target,
     grant: &UiaDiagnosticGrant,
     request: InvestigationRequest,
+    limit: Duration,
 ) -> Result<InvestigationReceipt> {
-    let until = Instant::now() + LIMIT - CLEANUP;
+    let until = Instant::now() + limit.min(LIMIT).saturating_sub(CLEANUP);
     let (before, directory) = authority(home, target, grant).await?;
     let reservation = Reservation::open(&directory, before.scope, grant, &request)?;
     let id = reservation.id;
@@ -108,6 +109,16 @@ pub(crate) async fn run_investigation(
         observed_at: Timestamp::now(),
         investigation,
     })
+}
+
+/// [`run_within`] with the general limit.
+pub(crate) async fn run_investigation(
+    home: &Path,
+    target: &Target,
+    grant: &UiaDiagnosticGrant,
+    request: InvestigationRequest,
+) -> Result<InvestigationReceipt> {
+    run_within(home, target, grant, request, LIMIT).await
 }
 
 fn unclear() -> HostError {

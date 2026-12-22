@@ -205,6 +205,7 @@ internal fun LocalUiaWorkConversation(
             HarwHeader(workTitle(link.title), onBack = onBack) {
                 ChatRouteBadge(state)
                 if (state.local) LocalMemoryProfileBadge(link.sessionId, enabled = true)
+                AgentTreeButton(connection, state, link.sessionId)
                 SessionChatSettings(state, workWindow, link.sessionId, workSession, connection, agentVersion, archiveMenu) { agentVersion++ }
             }
             SessionConversation(

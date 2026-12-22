@@ -1603,13 +1603,18 @@ async fn open_local_with_tools(
 
     let config = home.local_host_config();
     let projects_root = Some(home.projects_dir());
+    #[cfg(feature = "onion")]
+    let remote_folder = Some(crate::core::workspace::local_agent_folder());
+    #[cfg(not(feature = "onion"))]
+    let remote_folder = None;
     let host = tokio::task::spawn_blocking(move || {
-        harw_local_host::LocalHost::open_phone_with_projects(
+        harw_local_host::LocalHost::open_phone_with_remote_folder(
             config,
             model,
             contributors,
             surface,
             projects_root,
+            remote_folder,
         )
     })
     .await

@@ -237,6 +237,12 @@ pub mod providers {
     provider!(DOD, "dod", "harw-ops", "core");
     // The platform (phone app, CLI) registers these tools; no runner feature exists.
     provider!(HOSTS, "hosts", "harw-tool-hosts", "core");
+    provider!(
+        REMOTE_WORKSPACE,
+        "remote_workspace",
+        "harw-local-host",
+        "core"
+    );
     // PL-97 B2: `tool.index` is a `harw-ops` operation as well.
     provider!(TOOL, "tool", "harw-ops", "core");
     provider!(SKILLS, "skills", "harw-registry-defaults", "core");
@@ -457,6 +463,8 @@ pub const CATALOG: &[CapabilityEntry] = &[
     row!("hosts.purge", HOSTS, Host),
     row!("hosts.copy", HOSTS, Host),
     row!("hosts.run", HOSTS, Host),
+    row!("remote_workspace.read", REMOTE_WORKSPACE, Network),
+    row!("remote_workspace.list", REMOTE_WORKSPACE, Network),
     // fsread (PL-93, PL-97 B4): read-only file system commands beneath the
     // workspace root (`ReadWorkspace`).
     row!("fsread.ls", FSREAD, Read),

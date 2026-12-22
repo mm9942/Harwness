@@ -125,6 +125,7 @@ internal fun agentStateLabel(state: String): Int? = when (state) {
     "waiting" -> R.string.overview_agent_waiting
     "done" -> R.string.overview_agent_done
     "failed" -> R.string.overview_agent_failed
+    "cancelled" -> R.string.agent_tree_state_cancelled
     else -> null
 }
 
@@ -585,6 +586,7 @@ internal fun AgentsOverviewScreen(
     var selectable by remember(visit) { mutableStateOf<Boolean?>(null) }
     // Not bound to the current visit: if the connection drops meanwhile, the result must still be shown.
     var starting by remember { mutableStateOf<Pair<OverviewVisit, OverviewAgentDef>?>(null) }
+    var treeOf by remember(visit) { mutableStateOf<String?>(null) }
     val handOff = remember { HandOffDesk.of(HandOffDesk.Overview) }
     var handOffOpen by remember { mutableStateOf(false) }
     var loadError by remember(visit) { mutableStateOf<String?>(null) }
@@ -637,6 +639,9 @@ internal fun AgentsOverviewScreen(
             },
             onDismiss = { starting = null },
         )
+    }
+    treeOf?.let { id ->
+        if (visit != null) AgentTreeDialog(connection, visit, id) { treeOf = null }
     }
 
     confirming?.takeIf { visit != null }?.let { agent ->
@@ -732,6 +737,7 @@ internal fun AgentsOverviewScreen(
                         null
                     },
                     onOpenSession = { if (visit != null) onOpenSession(agent.sessionId, visit) },
+                    onOpenTree = { treeOf = agent.sessionId },
                 )
             }
             item { OverviewSection(stringResource(R.string.overview_library, agents.library.size)) }
@@ -758,6 +764,7 @@ private fun OverviewSection(text: String) {
     Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RunningAgentCard(
     agent: OverviewAgent,
@@ -765,6 +772,7 @@ private fun RunningAgentCard(
     stopping: Boolean,
     onStop: (() -> Unit)?,
     onOpenSession: () -> Unit,
+    onOpenTree: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = colors.surfaceVariant) {
@@ -790,8 +798,9 @@ private fun RunningAgentCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onOpenSession) { Text(stringResource(R.string.overview_open_session)) }
+                TextButton(onClick = onOpenTree) { Text(stringResource(R.string.agent_tree_title)) }
                 if (onStop != null) {
                     TextButton(onClick = onStop, enabled = !stopping) {
                         Text(

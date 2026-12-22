@@ -12,19 +12,20 @@ use std::{
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_session_host::{
-    AssistantAdmission, HostError,
-    membership::VerifiedUserMembership,
-    uia_catalog::PersonalUiaRecord,
-    uia_grants::UNTIL_REVOKED,
+    AssistantAdmission, HostError, membership::VerifiedUserMembership,
+    uia_catalog::PersonalUiaRecord, uia_grants::UNTIL_REVOKED,
 };
 use jiff::Timestamp;
 
 use super::{
-    Result, Target,
-    investigate::{InvestigationReceipt, InvestigationRequest, run_investigation},
-    requester::{State, read},
+    Result, Symptom, Target,
+    investigate::{
+        InvestigationReceipt, InvestigationRequest, InvestigationState, LIMIT, run_within,
+    },
+    requester::{State, UiaDiagnosticGrant, read},
 };
 use crate::{
+    personal_uia_defense::{CheckLimits, Checked},
     personal_uia_grant::require_delegate_owner,
     personal_uia_provision::{STORE, open_private},
     personal_uia_workbench::{notebook_scope, setup::identity},
@@ -34,6 +35,8 @@ use crate::{
 
 /// Ends what the network still holds after the result is there.
 const SHUTDOWN: Duration = Duration::from_secs(2);
+/// A recording leaves this much for the reads before it.
+const CAPTURE_ROOM: Duration = Duration::from_secs(30);
 
 /// What can be investigated now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +115,7 @@ impl Investigator {
         })
     }
 
-    /// Only for listing the offer of this assistant.
+    /// For listing the offer of this assistant and for its checks of findings.
     pub(crate) fn local(target: &Target) -> Option<Self> {
         Some(Self {
             home: target.home().to_owned(),
@@ -189,10 +192,52 @@ impl Investigator {
         let now = Timestamp::now();
         let state = self.permitted(now).ok_or(Refused::NotAllowed)?;
         let grant = state.granted(now).ok_or(Refused::NotAllowed)?;
+        self.send(&state, grant, request, LIMIT)
+    }
+
+    /// One check for a security finding within the bounds the owner set for
+    /// it. Blocks like [`Self::investigate`] and is never repeated.
+    pub(crate) fn check(&self, limits: &CheckLimits) -> std::result::Result<Checked, Refused> {
+        let now = Timestamp::now();
+        let state = self.permitted(now).ok_or(Refused::NotAllowed)?;
+        let grant = state
+            .granted(now)
+            .ok_or(Refused::NotAllowed)?
+            .narrowed(limits)?;
+        let limit = Duration::from_secs(u64::from(limits.max_secs));
+        // Without enough time the approval stays unused.
+        let capture = grant.capture.is_some_and(|permit| {
+            Duration::from_secs(u64::from(permit.seconds)) + CAPTURE_ROOM <= limit
+        });
+        let request = InvestigationRequest {
+            symptom: Symptom::Other,
+            capture,
+        };
+        let receipt = self.send(&state, &grant, request, limit)?;
+        let result = receipt
+            .investigation
+            .as_ref()
+            .and_then(|result| serde_json::to_value(result).ok())
+            .ok_or(Refused::Unknown)?;
+        Ok(Checked {
+            partial: receipt.state == InvestigationState::Partial,
+            observed_unix: receipt.observed_at.as_second(),
+            result,
+        })
+    }
+
+    /// Starts within `limit` what the stored state still affords.
+    fn send(
+        &self,
+        state: &State,
+        grant: &UiaDiagnosticGrant,
+        request: InvestigationRequest,
+        limit: Duration,
+    ) -> std::result::Result<InvestigationReceipt, Refused> {
         if request.capture && grant.capture.is_none() {
             return Err(Refused::NotAllowed);
         }
-        if !state.affords(grant, now) {
+        if !state.affords(grant, Timestamp::now()) {
             return Err(Refused::Budget);
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -207,7 +252,7 @@ impl Investigator {
             if !self.same(&target) {
                 return Err(Refused::NotAllowed);
             }
-            Ok(run_investigation(&self.home, &target, grant, request).await?)
+            Ok(run_within(&self.home, &target, grant, request, limit).await?)
         });
         runtime.shutdown_timeout(SHUTDOWN);
         let receipt = outcome?;

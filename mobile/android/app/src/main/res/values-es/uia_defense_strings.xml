@@ -67,10 +67,10 @@
     <string name="uia_defense_duty_learn_detail">Usa solo la primera regla.</string>
     <string name="uia_defense_duty_notify">Enviar mensajes opcionales</string>
     <string name="uia_defense_duty_notify_detail">Respeta el intervalo, la gravedad y las horas de silencio.</string>
-    <string name="uia_defense_duty_correlate">Relacionar hallazgos</string>
-    <string name="uia_defense_duty_correlate_detail">Reconoce causas comunes.</string>
-    <string name="uia_defense_duty_diagnose">Buscar la causa</string>
-    <string name="uia_defense_duty_diagnose_detail">Examina un hallazgo con más detalle.</string>
+    <string name="uia_defense_duty_correlate">Vincular incidentes con sus chats, tareas y terminales</string>
+    <string name="uia_defense_duty_correlate_detail">Los vínculos inciertos están marcados. No incluye mensajes, comandos ni resultados.</string>
+    <string name="uia_defense_duty_diagnose">Ejecutar comprobaciones de solo lectura que usted permitió</string>
+    <string name="uia_defense_duty_diagnose_detail">No inicia nada hasta que también elija las fuentes en el terminal.</string>
     <string name="uia_defense_duty_chat_evidence">Comentar las pruebas en el chat</string>
     <string name="uia_defense_duty_chat_evidence_detail">Puede mencionar pruebas autorizadas en la conversación. Si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto de los hallazgos.</string>
     <string name="uia_defense_duty_custody">Llevar el registro de pruebas</string>

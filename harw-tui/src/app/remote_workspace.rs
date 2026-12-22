@@ -105,6 +105,9 @@ fn parse(raw: &str) -> Option<Result<Command, String>> {
 }
 
 struct Pending {
+    /// A finished [`RemoteWorkspaceAction::Use`] has chosen the folder, which
+    /// a later cancel does not take back.
+    selects: bool,
     cancel: CancelToken,
     response: oneshot::Receiver<Result<String, String>>,
 }
@@ -213,13 +216,18 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
                 )),
                 RemoteWorkspaceAction::Stop | RemoteWorkspaceAction::Status => None,
             };
+            let selects = request.action == RemoteWorkspaceAction::Use;
             let operation = runner(request, cancel.clone());
             let (send, response) = oneshot::channel();
             tokio::spawn(async move {
                 let _ = send.send(operation.await);
                 waker.schedule_frame();
             });
-            app.remote_workspace.pending = Some(Pending { cancel, response });
+            app.remote_workspace.pending = Some(Pending {
+                selects,
+                cancel,
+                response,
+            });
             if let Some(started) = started {
                 show(app, started);
             }
@@ -239,7 +247,7 @@ pub(super) fn poll(app: &mut ChatApp) -> bool {
         Err(TryRecvError::Empty) => return false,
         Err(TryRecvError::Closed) => Err("Remote workspace task stopped.".to_owned()),
     };
-    let cancelled = pending.cancel.is_cancelled();
+    let cancelled = pending.cancel.is_cancelled() && !(pending.selects && result.is_ok());
     app.remote_workspace.pending = None;
     if cancelled {
         show(app, "Remote workspace request cancelled.");
@@ -395,10 +403,53 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_after_the_choice_still_shows_what_the_agent_can_read() -> TestResult {
+        use harw_types::cancel::CancelReason;
+
+        use crate::test_support::TestError;
+
+        let mut app = test_chat_app()?;
+        for (selects, result, shown) in [
+            (true, Ok("folder is selected"), "folder is selected"),
+            (true, Err("stopped"), "request cancelled"),
+            (false, Ok("remote contents"), "request cancelled"),
+        ] {
+            let cancel = CancelToken::new();
+            cancel.cancel(CancelReason::User);
+            let (send, response) = tokio::sync::oneshot::channel();
+            assert!(
+                send.send(result.map(str::to_owned).map_err(str::to_owned))
+                    .is_ok()
+            );
+            app.remote_workspace.pending = Some(Pending {
+                selects,
+                cancel,
+                response,
+            });
+            assert!(super::poll(&mut app));
+            assert!(app.remote_workspace.pending.is_none());
+            let cell = app
+                .conversation
+                .cells
+                .last()
+                .ok_or(TestError::Missing("workspace answer"))?;
+            let text: String = cell
+                .display_lines(120, crate::style::Theme::Dark)
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .map(|span| span.content.into_owned())
+                .collect();
+            assert!(text.contains(shown), "{shown}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replacing_the_view_cancels_its_local_workspace_request() {
         let cancel = CancelToken::new();
         let (_send, response) = tokio::sync::oneshot::channel();
         drop(Pending {
+            selects: false,
             cancel: cancel.clone(),
             response,
         });

@@ -150,8 +150,10 @@ const de = {
     recover: ["Wiederherstellung vorbereiten", "Plant den Weg zurück zum Normalbetrieb."],
     learn: ["Aus Befunden lernen", "Verwendet nur die erste Regel."],
     notify: ["Freiwillige Meldungen senden", "Hält sich an Abstand, Schwere und Ruhezeit."],
-    correlate: ["Zusammengehörige Befunde verbinden", "Erkennt gemeinsame Ursachen."],
-    diagnose: ["Ursache suchen", "Untersucht einen Befund genauer."],
+    correlate:
+      ["Vorfälle mit eigenen Chats, Aufträgen und Terminals verknüpfen", "Unsichere Verknüpfungen sind gekennzeichnet. Nachrichten, Befehle und Ausgaben sind nie enthalten."],
+    diagnose:
+      ["Von Ihnen erlaubte Prüfungen lesend ausführen", "Startet nichts, bevor Sie zusätzlich im Terminal die Quellen wählen."],
     chat_evidence: ["Belege im Chat besprechen", "Darf freigegebene Belege im Gespräch nennen. Ist das gewählte Modell auch das Chatmodell, erhält es Kennungen, Zeiten, Sensor, Dienst, Container und Port der Befunde."],
     custody: ["Beweisprotokoll führen", "Hält fest, wer welchen Beleg gesehen hat."],
   } satisfies Record<Duty, [string, string]> as Record<Duty, readonly [string, string]>,
@@ -251,8 +253,10 @@ const en: Texts = {
     recover: ["Prepare the recovery", "Plans the way back to normal operation."],
     learn: ["Learn from findings", "Uses the first rule only."],
     notify: ["Send optional messages", "Follows the interval, severity and quiet hours."],
-    correlate: ["Connect related findings", "Recognizes common causes."],
-    diagnose: ["Look for the cause", "Examines a finding more closely."],
+    correlate:
+      ["Link incidents to your chats, jobs and terminals", "Uncertain links are marked. No message, command or output is included."],
+    diagnose:
+      ["Run read-only checks you allowed", "Starts nothing until you also choose the sources in the terminal."],
     chat_evidence: ["Discuss evidence in the chat", "May mention released evidence in the conversation. If the chosen model is also the chat model, it receives ids, times, sensor, service, container and port of the findings."],
     custody: ["Keep the evidence record", "Records who has seen which evidence."],
   },
@@ -347,8 +351,10 @@ const es: Texts = {
     recover: ["Preparar la recuperación", "Planifica la vuelta al funcionamiento normal."],
     learn: ["Aprender de los hallazgos", "Usa solo la primera regla."],
     notify: ["Enviar mensajes opcionales", "Respeta el intervalo, la gravedad y las horas de silencio."],
-    correlate: ["Relacionar hallazgos", "Reconoce causas comunes."],
-    diagnose: ["Buscar la causa", "Examina un hallazgo con más detalle."],
+    correlate:
+      ["Vincular incidentes con sus chats, tareas y terminales", "Los vínculos inciertos están marcados. No incluye mensajes, comandos ni resultados."],
+    diagnose:
+      ["Ejecutar comprobaciones de solo lectura que usted permitió", "No inicia nada hasta que también elija las fuentes en el terminal."],
     chat_evidence: ["Comentar las pruebas en el chat", "Puede mencionar pruebas autorizadas en la conversación. Si el modelo elegido es también el del chat, recibe identificadores, horas, sensor, servicio, contenedor y puerto de los hallazgos."],
     custody: ["Llevar el registro de pruebas", "Anota quién ha visto cada prueba."],
   },
@@ -443,8 +449,10 @@ const fr: Texts = {
     recover: ["Préparer la remise en état", "Planifie le retour au fonctionnement normal."],
     learn: ["Apprendre des constats", "Utilise uniquement la première règle."],
     notify: ["Envoyer des messages facultatifs", "Respecte l’intervalle, la gravité et les heures calmes."],
-    correlate: ["Relier les constats", "Reconnaît les causes communes."],
-    diagnose: ["Chercher la cause", "Examine un constat de plus près."],
+    correlate:
+      ["Relier les incidents à vos chats, tâches et terminaux", "Les liens incertains sont signalés. Aucun message, commande ou résultat n'est inclus."],
+    diagnose:
+      ["Exécuter les vérifications en lecture seule que vous avez autorisées", "Ne démarre rien tant que vous n'avez pas aussi choisi les sources dans le terminal."],
     chat_evidence: ["Discuter des preuves dans le chat", "Peut mentionner des preuves autorisées dans la conversation. Si le modèle choisi est aussi celui du chat, il reçoit les identifiants, heures, capteur, service, conteneur et port des constats."],
     custody: ["Tenir le registre des preuves", "Note qui a consulté chaque preuve."],
   },
