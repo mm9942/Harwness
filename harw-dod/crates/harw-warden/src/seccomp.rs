@@ -126,6 +126,7 @@ pub const DENIED_ACTION: SeccompAction = SeccompAction::Errno(DENIED_ERRNO);
 const PRCTL_SET_NAME: [u64; 1] = [libc::PR_SET_NAME.unsigned_abs() as u64];
 
 /// `socket(AF_NETLINK, …)`: nftables-Netlink des `nft`-Kindprozesses.
+#[cfg(any(test, doc))]
 const SOCKET_AF_NETLINK: [u64; 1] = [libc::AF_NETLINK.unsigned_abs() as u64];
 
 /// `unlinkat(dirfd, name, 0)`: nur Dateien entfernen (Eindämmungsmarker), nie
@@ -134,6 +135,7 @@ const UNLINKAT_FILES_ONLY: [u64; 1] = [0];
 
 /// `kill(pid, SIGKILL)`: ein `nft`-Kind, das seine Frist überschreitet,
 /// beenden (`crate::isolation`, `NFT_TIMEOUT`). Kein anderes Signal.
+#[cfg(any(test, doc))]
 const KILL_SIGKILL: [u64; 1] = [libc::SIGKILL.unsigned_abs() as u64];
 
 /// Bedingung an die Argumente eines erlaubten Systemaufrufs.
@@ -324,6 +326,7 @@ fn legacy_base_syscalls() -> Vec<AllowedSyscall> {
 ///
 /// # Returns
 /// Die Liste für die Zielarchitektur.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn nft_subprocess_syscalls() -> Vec<AllowedSyscall> {
     let mut list = vec![
@@ -363,7 +366,7 @@ pub fn nft_subprocess_syscalls() -> Vec<AllowedSyscall> {
 }
 
 // x86_64-Altaufrufe von glibc-`posix_spawn`, Lader und nftables.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(test, doc), target_arch = "x86_64"))]
 fn legacy_nft_subprocess_syscalls() -> Vec<AllowedSyscall> {
     vec![
         AllowedSyscall::any("vfork", libc::SYS_vfork),
@@ -377,7 +380,7 @@ fn legacy_nft_subprocess_syscalls() -> Vec<AllowedSyscall> {
 }
 
 // Andere Architekturen kennen diese Altaufrufe nicht.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(any(test, doc), not(target_arch = "x86_64")))]
 fn legacy_nft_subprocess_syscalls() -> Vec<AllowedSyscall> {
     Vec::new()
 }

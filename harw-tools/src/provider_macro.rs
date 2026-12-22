@@ -823,6 +823,7 @@ mod tests {
         // Unguarded-Tool haben diese Consts nicht (Rückfall auf `None`).
         const ACTIVITY: Option<ActivityDescriptor> = Some(ALPHA_ACTIVITY);
         const SKILL: Option<&'static str> = Some("alpha-tools");
+        const MODEL_DESCRIPTION: Option<&'static str> = Some("Read a value.");
 
         fn spec() -> ToolSpec {
             dummy_spec(Self::NAME, "reads something")
@@ -896,6 +897,33 @@ mod tests {
     crate::tool_provider_core! {
         /// Zweiter Provider, der ein Tool ohne Berechtigung enthält.
         struct MixedToolProvider { AlphaTool, UnguardedTool }
+    }
+
+    /// Die Kurzbeschreibung für das Modell lässt die vollständige Spezifikation unverändert.
+    #[test]
+    fn test_tool_provider_core_model_help_is_specific_to_each_declared_tool() {
+        let brief = dummy_spec(AlphaTool::NAME, "Read a value.");
+        assert_eq!(
+            TestToolProvider::tool_model_spec(AlphaTool::NAME),
+            Some(brief.clone())
+        );
+        assert_eq!(
+            MixedToolProvider::tool_model_spec(AlphaTool::NAME),
+            Some(brief)
+        );
+        assert_eq!(TestToolProvider::tool_model_spec(BetaTool::NAME), None);
+        assert_eq!(
+            MixedToolProvider::tool_model_spec(UnguardedTool::NAME),
+            None
+        );
+        assert_eq!(TestToolProvider::tool_model_spec("test.missing"), None);
+        assert_eq!(
+            TestToolProvider::tool_specs(),
+            vec![
+                dummy_spec(AlphaTool::NAME, "reads something"),
+                BetaTool::spec()
+            ]
+        );
     }
 
     /// Die Namensliste folgt der Deklarationsreihenfolge.
@@ -1100,6 +1128,7 @@ mod tests {
         const NAME: &'static str = "test.stateful";
         const PARALLEL_SAFE: bool = true;
         const PERMISSION: Option<Permission> = Some(Permission::ReadWorkspace);
+        const MODEL_DESCRIPTION: Option<&'static str> = Some("Read the counter.");
 
         fn new(state: &Counter) -> Self {
             Self { label: state.label }
@@ -1136,6 +1165,12 @@ mod tests {
         let provider = StatefulProvider::new(Counter { label: "gamma" });
 
         assert_eq!(provider.state(), &Counter { label: "gamma" });
+        assert_eq!(
+            StatefulProvider::tool_model_spec(StatefulTool::NAME),
+            Some(dummy_spec(StatefulTool::NAME, "Read the counter."))
+        );
+        assert_eq!(StatefulProvider::tool_model_spec(BetaTool::NAME), None);
+        assert_eq!(StatefulProvider::tool_model_spec(AlphaTool::NAME), None);
         assert_eq!(
             StatefulProvider::TOOL_NAMES,
             &["test.stateful", "test.beta"]

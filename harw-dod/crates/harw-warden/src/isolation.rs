@@ -128,10 +128,13 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(any(test, doc))]
 use std::time::Duration;
 
 use harw_dod_warden::{ActionAllowlist, NetworkIsolator, WardenError, WardenResult};
-use harw_dod_warden_proto::{CgroupKernelId, CgroupTarget};
+#[cfg(any(test, doc))]
+use harw_dod_warden_proto::CgroupKernelId;
+use harw_dod_warden_proto::CgroupTarget;
 use harw_types::CgroupId;
 
 use crate::seccomp::AllowedSyscall;
@@ -139,12 +142,15 @@ use crate::seccomp::AllowedSyscall;
 mod readback;
 
 /// Adressfamilie der eigenen nftables-Tabelle (IPv4 und IPv6 gemeinsam).
+#[cfg(any(test, doc))]
 pub const NFT_TABLE_FAMILY: &str = "inet";
 
 /// Name der eigenen nftables-Tabelle; keine andere Tabelle wird berührt.
+#[cfg(any(test, doc))]
 pub const NFT_TABLE_NAME: &str = "harw_warden";
 
 /// Vorgabepfad des `nft`-Binarys.
+#[cfg(any(test, doc))]
 pub const DEFAULT_NFT_BINARY: &str = "/usr/sbin/nft";
 
 /// Einhängepunkt der cgroup-v2-Hierarchie; `nft` erwartet cgroup-Pfade
@@ -162,24 +168,26 @@ pub const NETWORK_ACTION_KINDS: [&str; 2] = ["isolate-network", "lift-isolation"
 
 /// `std::process::Stdio::null()` öffnet diese Datei für Standard-Ein- und
 /// -Ausgabe des Kindprozesses.
+#[cfg(any(test, doc))]
 const DEV_NULL: &str = "/dev/null";
 
 /// Obergrenze für die geloggte `nft`-Fehlerausgabe in Zeichen.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const MAX_LOGGED_STDERR: usize = 2048;
 
 /// Obergrenze für die gelesene `nft`-Fehlerausgabe in Bytes.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const MAX_READ_STDERR: u64 = 16_384;
 
 /// Längste Laufzeit eines `nft`-Aufrufs. Der Warden hält während des
 /// Aufrufs seine Eingriffssperre; ein hängendes `nft` (Netlink-Stau, eine
 /// Sandbox-Ablehnung, die es warten lässt) darf weder spätere Anfragen noch
 /// den Hold-Timer für immer blockieren.
+#[cfg(any(test, doc))]
 pub const NFT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Abstand, in dem auf das Ende des `nft`-Kindprozesses geprüft wird.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const NFT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Ob die Allowlist eine Netzaktion erlaubt (dann braucht der Warden ein
@@ -221,6 +229,7 @@ pub struct SandboxNeeds {
 }
 
 /// Eine nftables-Änderung der eigenen Tabelle, unabhängig vom Transport.
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NftOperation<'a> {
     /// Isoliert die cgroup (idempotent, eine Transaktion).
@@ -245,6 +254,7 @@ pub enum NftOperation<'a> {
 /// # Concurrency
 /// Implementierungen müssen `Send + Sync` sein, damit der Isolator in
 /// `harw_dod_warden::WardenParts` passt.
+#[cfg(any(test, doc))]
 pub trait NetfilterBackend {
     /// Stabiler Kurzname für Logs.
     ///
@@ -318,6 +328,7 @@ impl NftCgroupTarget {
     ///
     /// # Returns
     /// Den Pfad, z. B. `harw.slice/job-1`.
+    #[cfg(any(test, doc))]
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
@@ -333,11 +344,13 @@ impl NftCgroupTarget {
     }
 
     // Name der Basiskette am `output`-Hook.
+    #[cfg(any(test, doc))]
     fn output_chain(&self) -> String {
         format!("o_{}", self.chain_stem)
     }
 
     // Name der Basiskette am `input`-Hook.
+    #[cfg(any(test, doc))]
     fn input_chain(&self) -> String {
         format!("i_{}", self.chain_stem)
     }
@@ -390,11 +403,13 @@ fn parent_segments(cgroup_root: &Path) -> Option<Vec<String>> {
 }
 
 /// Hängt Tokens an einen Argumentvektor an.
+#[cfg(any(test, doc))]
 fn push_all(args: &mut Vec<String>, tokens: &[&str]) {
     args.extend(tokens.iter().map(|t| (*t).to_owned()));
 }
 
 /// `add table inet harw_warden ;`
+#[cfg(any(test, doc))]
 fn push_add_table(args: &mut Vec<String>) {
     push_all(
         args,
@@ -403,6 +418,7 @@ fn push_add_table(args: &mut Vec<String>) {
 }
 
 /// `add chain inet harw_warden <chain> { type filter hook <hook> priority 0 ; policy accept ; } ;`
+#[cfg(any(test, doc))]
 fn push_add_base_chain(args: &mut Vec<String>, chain: &str, hook: &str) {
     push_all(
         args,
@@ -418,6 +434,7 @@ fn push_add_base_chain(args: &mut Vec<String>, chain: &str, hook: &str) {
 }
 
 /// `<verb> chain inet harw_warden <chain> ;`
+#[cfg(any(test, doc))]
 fn push_chain_cmd(args: &mut Vec<String>, verb: &str, chain: &str) {
     push_all(
         args,
@@ -437,6 +454,7 @@ fn push_chain_cmd(args: &mut Vec<String>, verb: &str, chain: &str) {
 ///
 /// # Returns
 /// Die Argumente in Aufrufreihenfolge.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn isolate_command_args(target: &NftCgroupTarget) -> Vec<String> {
     let mut args = Vec::new();
@@ -487,6 +505,7 @@ pub fn isolate_command_args(target: &NftCgroupTarget) -> Vec<String> {
 ///
 /// # Returns
 /// Die Argumente in Aufrufreihenfolge.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn release_command_args(target: &NftCgroupTarget) -> Vec<String> {
     let mut args = Vec::new();
@@ -513,7 +532,7 @@ pub fn release_command_args(target: &NftCgroupTarget) -> Vec<String> {
 ///
 /// # Returns
 /// `add table inet harw_warden ; delete table inet harw_warden`.
-#[cfg(test)]
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn release_all_command_args() -> Vec<String> {
     let mut args = Vec::new();
@@ -534,6 +553,7 @@ pub fn release_all_command_args() -> Vec<String> {
 ///
 /// # Returns
 /// Den passenden Fehler.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn classify_nft_failure(status: Option<i32>, stderr: &str) -> io::Error {
     if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
@@ -558,18 +578,21 @@ pub fn classify_nft_failure(status: Option<i32>, stderr: &str) -> io::Error {
 /// Siehe Moduldoku, Abschnitt „Der heutige Weg“. Hält nur den Pfad zum
 /// `nft`-Binary. Der Kindprozess erbt Landlock und seccomp; sein Bedarf
 /// steht in [`NetfilterBackend::sandbox_needs`].
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NftCommandBackend {
     nft_binary: PathBuf,
     timeout: Duration,
 }
 
+#[cfg(any(test, doc))]
 impl Default for NftCommandBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, doc))]
 impl NftCommandBackend {
     /// Baut das Backend für [`DEFAULT_NFT_BINARY`].
     ///
@@ -737,7 +760,7 @@ impl NftCommandBackend {
 /// # Errors
 /// `ErrorKind::TimedOut` nach Ablauf der Frist; jeder Fehler von
 /// `try_wait` (das Kind wird dann ebenfalls beendet und eingesammelt).
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn wait_or_kill(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -760,7 +783,7 @@ fn wait_or_kill(
 }
 
 // Wartet höchstens `timeout`; `Ok(None)`, wenn das Kind dann noch läuft.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn wait_with_deadline(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -779,7 +802,7 @@ fn wait_with_deadline(
 
 // Beendet ein hängendes Kind und sammelt es ein; Fehler nur auf `debug`
 // (das Kind kann inzwischen von selbst geendet haben).
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn kill_and_reap(child: &mut std::process::Child) {
     if let Err(error) = child.kill() {
         tracing::debug!(error = %error, "could not kill the nft child");
@@ -789,6 +812,7 @@ fn kill_and_reap(child: &mut std::process::Child) {
     }
 }
 
+#[cfg(any(test, doc))]
 impl NetfilterBackend for NftCommandBackend {
     fn name(&self) -> &'static str {
         "nft-subprocess"
@@ -834,6 +858,7 @@ impl NetfilterBackend for NftCommandBackend {
 /// erst dann eine [`NftOperation`] an das Backend. Hält nur das Backend und
 /// die Elternsegmente zwischen cgroup-v2-Einhängepunkt und den verwalteten
 /// cgroups.
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NftNetworkIsolator<B = NftCommandBackend> {
     backend: B,
@@ -843,12 +868,14 @@ pub struct NftNetworkIsolator<B = NftCommandBackend> {
     cgroup_parent: Option<Vec<String>>,
 }
 
+#[cfg(any(test, doc))]
 impl Default for NftNetworkIsolator {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, doc))]
 impl NftNetworkIsolator {
     /// Baut einen Isolator für cgroup-Pfade relativ zu [`CGROUP2_MOUNT`]
     /// mit [`NftCommandBackend::new`].
@@ -918,6 +945,7 @@ impl NftNetworkIsolator {
     }
 }
 
+#[cfg(any(test, doc))]
 impl<B: NetfilterBackend> NftNetworkIsolator<B> {
     /// Baut einen Isolator mit einem beliebigen Backend.
     ///
@@ -1003,6 +1031,7 @@ impl<B: NetfilterBackend> NftNetworkIsolator<B> {
     }
 }
 
+#[cfg(any(test, doc))]
 impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     /// Trennt die cgroup vom Netz (ein- und ausgehend).
     ///

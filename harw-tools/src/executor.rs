@@ -648,6 +648,28 @@ mod tests {
     }
 
     #[test]
+    fn test_discovery_result_is_scoped_to_the_selected_execution_context() -> TestResult {
+        let base = make_ctx("discovery_result_scope")?;
+        let selected = base
+            .clone()
+            .with_tool_discovery(ToolDiscoveryResponse::StaleCursor);
+        let next = selected
+            .clone()
+            .with_tool_discovery(ToolDiscoveryResponse::InvalidQuery);
+
+        assert!(base.tool_discovery().is_none());
+        assert!(matches!(
+            selected.tool_discovery(),
+            Some(ToolDiscoveryResponse::StaleCursor)
+        ));
+        assert!(matches!(
+            next.tool_discovery(),
+            Some(ToolDiscoveryResponse::InvalidQuery)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn test_new_context_has_no_cancel_token() -> TestResult {
         let ctx = make_ctx("new_context_has_no_cancel_token")?;
 

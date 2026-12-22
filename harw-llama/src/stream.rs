@@ -172,11 +172,13 @@ impl OutputSplitter {
 }
 
 /// Reassembles UTF-8 text from byte pieces that may split a character.
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Default)]
 pub(crate) struct Utf8Stream {
     buf: Vec<u8>,
 }
 
+#[cfg(any(feature = "engine", test))]
 impl Utf8Stream {
     /// Appends `bytes` and returns the longest decodable prefix.
     pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
