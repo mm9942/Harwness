@@ -7,8 +7,8 @@ use harw_protocol::uia::MAX_PROFILE_ASSISTANTS;
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
     AssistantAvailability, AssistantPresentationClient, AssistantPresentationSnapshot,
-    ConnectionProfile, DiscoveryLimit, DiscoveryPage, DiscoveryRequest, NodeContext,
-    NodeCredentials, NodeSigner, SigningError,
+    ConnectionProfile, DiscoveryCursor, DiscoveryLimit, DiscoveryPage, DiscoveryRequest,
+    NodeContext, NodeCredentials, NodeSigner, SigningError,
 };
 use serde::Serialize;
 
@@ -215,54 +215,75 @@ async fn collect(
 
 pub(super) async fn snapshots(
     current: impl AsyncFn() -> Result<(), String>,
-    fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, String>,
+    mut fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, String>,
 ) -> Result<Vec<AssistantPresentationSnapshot>, String> {
-    roster(current, fetch, || INVALID.to_owned()).await
-}
-
-/// Shared CLI and browser cursor walk. A caller must revalidate the local
-/// device and session on both sides of each SDK visit.
-pub(crate) async fn roster<E>(
-    current: impl AsyncFn() -> Result<(), E>,
-    mut fetch: impl AsyncFnMut(DiscoveryRequest) -> Result<DiscoveryPage, E>,
-    invalid: impl Fn() -> E,
-) -> Result<Vec<AssistantPresentationSnapshot>, E> {
-    let mut request = DiscoveryRequest {
-        cursor: None,
-        limit: DiscoveryLimit::try_from(DISCOVERY_PAGE_SIZE).map_err(|_| invalid())?,
-    };
-    let mut seen = Vec::new();
-    let mut rows: Vec<AssistantPresentationSnapshot> = Vec::new();
+    let mut roster = Roster::start().ok_or(INVALID)?;
     loop {
         current().await?;
-        let page = fetch(request.clone()).await?;
+        let page = fetch(roster.request().clone()).await?;
         current().await?;
-        page.validate_for(&request).map_err(|_| invalid())?;
-        if (request.cursor.is_some() && page.entries.is_empty())
-            || rows.len() + page.entries.len() > MAX_PROFILE_ASSISTANTS
-        {
-            return Err(invalid());
+        if let Some(rows) = roster.accept(page).map_err(|_| INVALID)? {
+            return Ok(rows);
         }
-        // The SDK opens a dedicated visit per page. Bind all visits to one
-        // directory and epoch before releasing any names to the terminal.
+    }
+}
+
+/// Accumulate one complete, consistent directory. The caller must revalidate
+/// its session on both sides of each visit before passing a page to accept().
+pub(crate) struct Roster {
+    request: DiscoveryRequest,
+    seen: Vec<DiscoveryCursor>,
+    rows: Vec<AssistantPresentationSnapshot>,
+}
+
+impl Roster {
+    pub(crate) fn start() -> Option<Self> {
+        Some(Self {
+            request: DiscoveryRequest {
+                cursor: None,
+                limit: DiscoveryLimit::try_from(DISCOVERY_PAGE_SIZE).ok()?,
+            },
+            seen: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    pub(crate) fn request(&self) -> &DiscoveryRequest {
+        &self.request
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        page: DiscoveryPage,
+    ) -> Result<Option<Vec<AssistantPresentationSnapshot>>, ()> {
+        page.validate_for(&self.request).map_err(|_| ())?;
+        if (self.request.cursor.is_some() && page.entries.is_empty())
+            || self.rows.len() + page.entries.len() > MAX_PROFILE_ASSISTANTS
+        {
+            return Err(());
+        }
+        // Each page opens a dedicated SDK visit. Bind them all to one
+        // directory and epoch before releasing any names to either client.
         for entry in page.entries {
-            if rows.iter().any(|old| {
+            if self.rows.iter().any(|old| {
                 old.instance.key.scope != entry.instance.key.scope
                     || old.instance.coordinator != entry.instance.coordinator
                     || old.instance.key.instance_id == entry.instance.key.instance_id
             }) {
-                return Err(invalid());
+                return Err(());
             }
-            rows.push(entry);
+            self.rows.push(entry);
         }
-        let Some(next) = page.next else { break };
-        if rows.len() == MAX_PROFILE_ASSISTANTS || seen.contains(&next) {
-            return Err(invalid());
+        let Some(next) = page.next else {
+            return Ok(Some(std::mem::take(&mut self.rows)));
+        };
+        if self.rows.len() == MAX_PROFILE_ASSISTANTS || self.seen.contains(&next) {
+            return Err(());
         }
-        seen.push(next.clone());
-        request.cursor = Some(next);
+        self.seen.push(next.clone());
+        self.request.cursor = Some(next);
+        Ok(None)
     }
-    Ok(rows)
 }
 
 fn json_report(rows: &[Row]) -> serde_json::Value {

@@ -25,7 +25,7 @@ use harw_web::assistant::{
 use harwness_sdk::{
     AssistantAvailability, AssistantCapability as Capability, AssistantPermissionsReply,
     AssistantPresentationClient as Client, AssistantPresentationSnapshot as Snapshot,
-    DiscoveryRequest, PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind as Call,
+    PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind as Call,
     RemoteConnectErrorKind as Connect, RolloverFailure, SdkError,
 };
 use serde_json::{Value, json};
@@ -271,7 +271,11 @@ impl Bridge {
             }
             return Err(Failure::Review);
         }
-        let result = session.run(&self.home, access, request.command).await;
+        // Keep the outer web operation small even for commands which open
+        // multiple authenticated visits or stream a conversation.
+        let operation: std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> =
+            Box::pin(session.run(&self.home, access, request.command));
+        let result = operation.await;
         if session.verify(&self.home).await.is_err() {
             *guard = None;
             let _ = access.clear();
@@ -728,21 +732,15 @@ impl Session {
     }
 
     async fn discover(&mut self, home: &Path) -> Result<Value> {
-        // The browser's Send future must not borrow a roster callback across
-        // an await. Each page owns its request and shares the same session.
-        let session: &Session = self;
-        let snapshots = discovery::roster(
-            move || session.verify(home),
-            move |request: DiscoveryRequest| async move {
-                session
-                    .client
-                    .discover(&request)
-                    .await
-                    .map_err(Failure::from)
-            },
-            || Failure::Denied,
-        )
-        .await?;
+        let mut roster = discovery::Roster::start().ok_or(Failure::Denied)?;
+        let snapshots = loop {
+            self.verify(home).await?;
+            let page = self.client.discover(roster.request()).await?;
+            self.verify(home).await?;
+            if let Some(rows) = roster.accept(page).map_err(|_| Failure::Denied)? {
+                break rows;
+            }
+        };
         let mut rows = Vec::with_capacity(snapshots.len());
         for view in snapshots {
             if self
