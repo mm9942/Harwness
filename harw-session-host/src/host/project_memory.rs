@@ -5,6 +5,7 @@
 //! A connection without the feature never learns that such a project or one of
 //! its chats exists: every gate here answers as if there were none.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,14 +21,18 @@ use harw_protocol::project_memory::{
     ProjectMemoryTarget, ProjectMemoryUpdateParams, ProjectMemoryView,
 };
 use harw_protocol::session_wire::{PageParams, ProjectsParams};
-use harw_protocol::{ClientCaps, HostedState, PortError};
-use harw_session_store::session_part;
+use harw_protocol::{
+    ClientCaps, FrameEnvelope, HostedState, PortError, SessionEvent, SessionFrame,
+};
+use harw_session_store::{meta, session_part};
 use harw_types::{PermissionTier, PrincipalKind, SessionId};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{HostConnection, HostError, HostInner, ProfileRow, ProfileShare, ShareMode, SlotState};
+use super::{
+    HostConnection, HostError, HostInner, ProfileRow, ProfileShare, ShareMode, Slot, SlotState,
+};
 use crate::index::{
     Admitted, ProfilePage, ProjectMemoryAuthority, ProjectMemoryOutcome, ProjectPage,
     ResolvedProject,
@@ -43,6 +48,7 @@ const DENIED_MOVE: &str =
     "a chat cannot move into or out of a project with its own memory; start a new chat there";
 const BUSY_REQUEST: &str = "another project memory request is running";
 const BUSY_CHAT: &str = "a chat of this project is still running";
+const CLOSED_WITH_PROJECT: &str = "deleted with its project";
 
 /// Feature state of one connection.
 pub(super) struct Visit {
@@ -135,8 +141,8 @@ type Run<P, T> = fn(
     Admitted<'_>,
 ) -> Result<ProjectMemoryOutcome<T>, HostError>;
 
-/// The changed project in a result, if there is one.
-type Changed<T> = fn(&T) -> Option<&ProjectMemoryView>;
+/// What the host does with its own chats after a finished change.
+type After<P, T> = fn(&HostInner, &ProfileShare, &P, &T);
 
 fn host_error() -> PortError {
     PortError::Transport("host error".into())
@@ -171,6 +177,119 @@ impl HostInner {
         self.profile
             .as_ref()
             .is_none_or(|share| matches!(session_part(share.index.sessions_root(), id), Ok(None)))
+    }
+
+    fn refresh_after(&self, share: &ProfileShare, change: &ProjectMemoryChange) {
+        if let Some(memory) = changed_view(change) {
+            self.refresh_project_chats(share, memory);
+        }
+    }
+
+    /// Forgets the hosted chats of `part` after their files were deleted. A chat
+    /// that is in use again keeps its record.
+    fn drop_project_chats(&self, share: &ProfileShare, part: &PartId) {
+        let root = share.index.sessions_root();
+        let mut chats: HashSet<SessionId> = self
+            .all_slots()
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        match self.records.list() {
+            Ok(records) => chats.extend(records.into_iter().map(|record| record.session_id)),
+            Err(_) => tracing::warn!("session host: records of deleted chats were not listed"),
+        }
+        chats.retain(|id| {
+            matches!(session_part(root, id), Ok(Some(bound)) if bound.as_str() == part.as_str())
+        });
+        for id in chats {
+            if let Some(slot) = self.loaded_slot(&id)
+                && !self.close_deleted_chat(&slot)
+            {
+                tracing::warn!("session host: a deleted chat is in use and was kept");
+                continue;
+            }
+            // Before the slot, so that nobody loads the record once more.
+            if !self.remove_chat_record(&id) {
+                continue;
+            }
+            if let Ok(mut slots) = self.slots.lock() {
+                slots.remove(&id);
+            }
+            if let Ok(mut creators) = self.execution_creators.lock() {
+                creators.remove(&id);
+            }
+        }
+    }
+
+    /// The record goes last: as long as it exists, the next start tries again.
+    fn remove_chat_record(&self, id: &SessionId) -> bool {
+        let removed = self
+            .records
+            .remove_limits(id)
+            .and_then(|()| self.records.remove(id));
+        if removed.is_err() {
+            tracing::warn!("session host: the record of a deleted chat was not removed");
+        }
+        removed.is_ok()
+    }
+
+    /// Forgets chats whose files were deleted with their project while this
+    /// host could not follow: the deletion was interrupted, or another process
+    /// did it. Runs once before the first connection.
+    ///
+    /// The metadata of a bound chat is written before its record. So a record
+    /// without metadata and without any message belongs to a deleted chat. That
+    /// also holds after the project was started again, empty. A chat that was
+    /// kept has its metadata. Whatever cannot be read keeps its record.
+    pub(super) fn forget_deleted_project_chats(&self) {
+        let Some(share) = &self.profile else {
+            return;
+        };
+        let root = share.index.sessions_root();
+        let Ok(records) = self.records.list() else {
+            tracing::warn!("session host: records of deleted chats were not listed");
+            return;
+        };
+        for record in records {
+            let id = &record.session_id;
+            if matches!(session_part(root, id), Ok(Some(_)))
+                && matches!(meta::load(root, id), Ok(None))
+                && matches!(self.transcripts.head(id), Ok(0))
+            {
+                self.remove_chat_record(id);
+            }
+        }
+    }
+
+    /// Ends the chat for everyone who still holds its slot. `false` if it is in
+    /// use; nothing was changed then.
+    fn close_deleted_chat(&self, slot: &Slot) -> bool {
+        let Ok(mut state) = slot.lock() else {
+            return false;
+        };
+        if occupied(&state) || self.driver.has_running_agents(&slot.id) {
+            return false;
+        }
+        if self.forget_driver_state(&slot.id).is_err() {
+            tracing::warn!("session host: chat context of a deleted chat was not dropped");
+        }
+        state.core_dropped();
+        state.background_ready = false;
+        state.set_state(HostedState::Closed);
+        // From here on no holder of this slot can save the record again.
+        state.ephemeral = true;
+        let cursor = state.head_cursor();
+        for entry in state.attachments.drain(..) {
+            entry.queue.close(Some(FrameEnvelope {
+                session_id: slot.id.clone(),
+                cursor,
+                frame: SessionFrame::Session(SessionEvent::SessionClosed {
+                    session_id: slot.id.clone(),
+                    reason: Some(CLOSED_WITH_PROJECT.into()),
+                }),
+            }));
+        }
+        true
     }
 
     /// Idle chats of a changed project rebuild their context with the next
@@ -316,7 +435,7 @@ impl HostConnection {
                 |authority, params, confirmed, admitted| {
                     authority.create(params, confirmed, admitted)
                 },
-                |_| None,
+                |_, _, _, _| {},
             )
             .await?;
         let result = match settled {
@@ -375,7 +494,7 @@ impl HostConnection {
                 |authority, params, confirmed, admitted| {
                     authority.update(params, confirmed, admitted)
                 },
-                changed_view,
+                |host, share, _, change| host.refresh_after(share, change),
             )
             .await?;
         finish_change(settled, &target, Some(expected))
@@ -400,7 +519,7 @@ impl HostConnection {
                 |authority, params, confirmed, admitted| {
                     authority.relink(params, confirmed, admitted)
                 },
-                changed_view,
+                |host, share, _, change| host.refresh_after(share, change),
             )
             .await?;
         finish_change(settled, &target, None)
@@ -412,8 +531,9 @@ impl HostConnection {
     ) -> Result<ProjectMemoryChange, PortError> {
         self.admit_project_memory()?;
         params.validate()?;
-        if params.confirmation.is_some() {
-            // Before the confirmation is spent, so the owner can repeat it.
+        if params.confirmation.is_some() || params.delete_chats {
+            // Before the confirmation is spent, so the owner can repeat it. And
+            // nobody confirms the deletion of a chat that still runs.
             self.host
                 .check_project_chats_idle(self.project_memory_share()?, &params.part_id)?;
         }
@@ -428,7 +548,12 @@ impl HostConnection {
                 |authority, params, confirmed, admitted| {
                     authority.delete(params, confirmed, admitted)
                 },
-                changed_view,
+                |host, share, params, change| {
+                    host.refresh_after(share, change);
+                    if params.delete_chats && changed_view(change).is_some() {
+                        host.drop_project_chats(share, &params.part_id);
+                    }
+                },
             )
             .await?;
         finish_change(settled, &target, Some(expected))
@@ -462,7 +587,7 @@ impl HostConnection {
         params: P,
         confirmation: Option<ProjectConfirmation>,
         run: Run<P, T>,
-        changed: Changed<T>,
+        after: After<P, T>,
     ) -> Result<(Settled<T>, bool), HostError>
     where
         P: Serialize + Send + 'static,
@@ -501,10 +626,8 @@ impl HostConnection {
                 Ok(())
             };
             let outcome = run(authority, &params, confirmed, &admitted)?;
-            if let ProjectMemoryOutcome::Done(result) = &outcome
-                && let Some(memory) = changed(result)
-            {
-                host.refresh_project_chats(share, memory);
+            if let ProjectMemoryOutcome::Done(result) = &outcome {
+                after(&host, share, &params, result);
             }
             Ok::<_, HostError>(outcome)
         })
@@ -679,16 +802,17 @@ mod tests {
     use harw_protocol::{
         ApprovalRequest, GatewayPort as _, ImageFormat, MediaRef, SessionPort as _,
     };
-    use harw_session_store::meta;
+    use harw_session_store::{RecordKind, TranscriptRecord};
     use harw_types::{
-        ApprovalId, ContentDigest, ItemId, ReviewDecision, RiskLevel, TenantId, TurnId, WorkId,
+        ApprovalId, ContentDigest, ItemId, ReviewDecision, RiskLevel, TenantId, ThreadRef, TurnId,
+        WorkId,
     };
 
     use super::*;
     use crate::approvals::{ApprovalBackend as _, MemoryApprovals};
     use crate::driver::{
-        CancelSignal, DriverFuture, EventSink, ExecutionAdmission, LiveAgent, Setting, TurnDriver,
-        TurnInput, TurnOutcome,
+        CancelSignal, DriverFuture, EventSink, ExecutionAdmission, LiveAgent, SessionLimits,
+        Setting, TurnDriver, TurnInput, TurnOutcome,
     };
     use crate::host::{HostConfig, SessionHost, count};
     use crate::identity::test_identity::{scoped, uia};
@@ -977,13 +1101,25 @@ mod tests {
     }
 
     struct Fixture {
-        _state: tempfile::TempDir,
+        state: tempfile::TempDir,
         _profile: tempfile::TempDir,
         host: SessionHost,
         driver: Arc<QuietDriver>,
         index: Arc<Scripted>,
         approvals: Arc<MemoryApprovals>,
         tenant: TenantId,
+    }
+
+    fn share(mode: ShareMode, tenant: &TenantId, index: &Arc<Scripted>) -> ProfileShare {
+        ProfileShare {
+            settings: ShareSettings {
+                mode,
+                tenant: tenant.clone(),
+                legacy_rows: 10,
+                listener_tier: PermissionTier::Owner,
+            },
+            index: Arc::clone(index) as Arc<dyn ProfileIndex>,
+        }
     }
 
     fn fixture(mode: ShareMode) -> TestResult<Fixture> {
@@ -1002,18 +1138,10 @@ mod tests {
             Arc::new(MemoryTranscripts::new()),
             Arc::clone(&approvals) as Arc<dyn crate::approvals::ApprovalBackend>,
             crate::tool_host::ToolHost::disabled(),
-            ProfileShare {
-                settings: ShareSettings {
-                    mode,
-                    tenant: tenant.clone(),
-                    legacy_rows: 10,
-                    listener_tier: PermissionTier::Owner,
-                },
-                index: Arc::clone(&index) as Arc<dyn ProfileIndex>,
-            },
+            share(mode, &tenant, &index),
         )?;
         Ok(Fixture {
-            _state: state,
+            state,
             _profile: profile,
             host,
             driver,
@@ -1769,6 +1897,138 @@ mod tests {
         assert_eq!(fx.driver.forgotten.load(Ordering::SeqCst), 1);
         assert!(!slot.lock()?.core_outdated);
         assert_eq!(slot.lock()?.driver_head, None);
+        Ok(())
+    }
+
+    fn deletion(delete_chats: bool) -> TestResult<ProjectMemoryDeleteParams> {
+        Ok(ProjectMemoryDeleteParams {
+            target: ProjectMemoryTarget {
+                project_key: KEY.into(),
+                instance_id: None,
+            },
+            project_id: ProjectId::parse(&"1".repeat(32))?,
+            part_id: PartId::parse(&"2".repeat(64))?,
+            expected_revision: 1,
+            name: "Garden".into(),
+            delete_chats,
+            confirmation: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_running_chat_refuses_its_deletion_before_anyone_confirms_it() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        fx.bound_chat(&owner).await?;
+
+        fx.driver.running.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            owner.run_project_memory_delete(deletion(true)?).await,
+            Err(PortError::Busy(_))
+        ));
+        // Without the chats only the confirmed request is checked, as before.
+        assert!(matches!(
+            owner.run_project_memory_delete(deletion(false)?).await?,
+            ProjectMemoryChange::ConfirmationRequired { .. }
+        ));
+        assert_eq!(fx.writes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_chats_leave_the_host_and_kept_ones_stay() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        let id = fx.bound_chat(&owner).await?;
+        let ordinary = owner.create(CreateParams::default()).await?.session_id;
+        let (_, mut frames) = owner.attach(attach_to(&id)).await?;
+        let inner = &fx.host.inner;
+        let held = inner.slot(&id)?;
+        inner.records.save_limits(&id, &SessionLimits::default())?;
+
+        for (delete_chats, gone) in [(false, false), (true, true)] {
+            let mut params = deletion(delete_chats)?;
+            let ProjectMemoryChange::ConfirmationRequired { challenge } =
+                owner.run_project_memory_delete(params.clone()).await?
+            else {
+                return Err("expected a confirmation request".into());
+            };
+            params.confirmation = Some(challenge.confirmation);
+            let change = owner.run_project_memory_delete(params).await?;
+            assert!(matches!(change, ProjectMemoryChange::Applied { .. }));
+            assert_eq!(inner.records.load(&id)?.is_none(), gone);
+            assert_eq!(inner.loaded_slot(&id).is_none(), gone);
+        }
+        assert!(inner.records.load_limits(&id)?.is_none());
+        assert!(matches!(inner.slot(&id), Err(HostError::NotFound)));
+        assert!(inner.records.load(&ordinary)?.is_some());
+        assert!(inner.loaded_slot(&ordinary).is_some());
+
+        // Whoever still holds the slot can neither use nor store it.
+        assert_eq!(held.lock()?.record.state, HostedState::Closed);
+        inner.save(&mut *held.lock()?);
+        assert!(inner.records.load(&id)?.is_none());
+        let mut closed = false;
+        while let Some(frame) = frames.next().await? {
+            closed |= matches!(
+                frame.frame,
+                SessionFrame::Session(SessionEvent::SessionClosed { .. })
+            );
+        }
+        assert!(closed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_start_forgets_only_the_chats_that_were_deleted() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        let owner = fx.granted().await?;
+        let deleted = fx.bound_chat(&owner).await?;
+        let described = fx.bound_chat(&owner).await?;
+        let written = fx.bound_chat(&owner).await?;
+        let damaged = fx.bound_chat(&owner).await?;
+        let ordinary = owner.create(CreateParams::default()).await?.session_id;
+        let root = &fx.index.root;
+        let kept = [&described, &written, &damaged, &ordinary];
+        let records = &fx.host.inner.records;
+        for id in kept.into_iter().chain([&deleted]) {
+            records.save_limits(id, &SessionLimits::default())?;
+        }
+        // An earlier process deleted the files and then ended.
+        for id in [&deleted, &written] {
+            std::fs::remove_file(meta::meta_path(root, id))?;
+        }
+        std::fs::write(meta::meta_path(root, &damaged), b"{")?;
+        assert!(meta::load(root, &ordinary)?.is_none());
+        let transcripts = MemoryTranscripts::new();
+        transcripts.append(TranscriptRecord::new(
+            written.clone(),
+            ThreadRef::from_str("root"),
+            0,
+            jiff::Timestamp::now(),
+            RecordKind::Turn,
+            serde_json::Value::Null,
+        ));
+
+        // The project is usable again, so its chats have a badge.
+        assert!(fx.index.session_badge(&deleted)?.is_some());
+        let restarted = SessionHost::open_with_profile(
+            HostConfig::new(fx.state.path().to_path_buf()),
+            Arc::clone(&fx.driver) as Arc<dyn TurnDriver>,
+            Arc::new(transcripts),
+            Arc::clone(&fx.approvals) as Arc<dyn crate::approvals::ApprovalBackend>,
+            crate::tool_host::ToolHost::disabled(),
+            share(ShareMode::Continue, &fx.tenant, &fx.index),
+        )?;
+        let records = &restarted.inner.records;
+        assert!(records.load(&deleted)?.is_none());
+        assert!(records.load_limits(&deleted)?.is_none());
+        for id in kept {
+            assert!(records.load(id)?.is_some());
+            assert!(records.load_limits(id)?.is_some());
+        }
+        // Still no ordinary chat.
+        assert_eq!(session_part(root, &deleted)?, Some(part()?));
         Ok(())
     }
 }

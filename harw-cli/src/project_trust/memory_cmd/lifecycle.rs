@@ -5,7 +5,6 @@
 //! mit demselben Befehl fortsetzen. Bis dahin bleibt das Gedächtnis gesperrt.
 
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use harw_home::project_registry::{
@@ -23,8 +22,7 @@ use harw_home::{
 use harw_job_runtime::JobState;
 use harw_memory::{ProjectPartError, ProjectPartStore};
 use harw_session_store::{
-    CancelRequest, JobListQuery, JobStore, ProjectRelink, meta, part_sessions_root,
-    relink_sessions,
+    CancelRequest, JobListQuery, JobStore, ProjectRelink, meta, relink_sessions,
 };
 use harw_types::ApprovalActor;
 
@@ -99,7 +97,9 @@ pub(in crate::project_trust) fn create(
 
 /// Ob die Registry den Ordner nennt; unlesbar zählt als ja.
 fn is_registered(home: &Path, folder: &Path) -> bool {
-    load_registry(home).map_or(true, |registry| record_at(registry.as_ref(), folder).is_some())
+    load_registry(home).map_or(true, |registry| {
+        record_at(registry.as_ref(), folder).is_some()
+    })
 }
 
 fn record_at<'a>(
@@ -566,8 +566,7 @@ fn moved(
     let mut fresh = resumed.is_none();
     let mut work = match resumed {
         Some(work) => work,
-        None => begin(record.revision)
-            .map_err(|text| if open { locked(text) } else { text })?,
+        None => begin(record.revision).map_err(|text| if open { locked(text) } else { text })?,
     };
     let linked = loop {
         rewrite_sessions(home, &work).map_err(locked)?;
@@ -799,7 +798,8 @@ impl Part {
     /// Schritt ist wiederholbar. `part.v1` und die Zuordnungen der Chats bleiben,
     /// damit kein Chat später als gewöhnlicher gilt.
     fn tear_down(&self, place: &Place, include_chats: bool) -> Result<(), String> {
-        if self.record()?.is_some() {
+        let started = self.record()?.is_some();
+        if started {
             self.store
                 .begin_delete(&self.id, &self.project)
                 .map_err(withhold_parts)?;
@@ -807,19 +807,22 @@ impl Part {
             if self.has_open_chat(place)? {
                 return Err(OPEN_CHAT.to_owned());
             }
-            self.store.finish_delete(&self.id).map_err(withhold_parts)?;
         }
         if include_chats {
             let part =
                 harw_session_store::PartId::parse(self.id.as_str()).map_err(withhold_parts)?;
             for root in sessions::profile_roots(&place.home, &place.profile)? {
-                if let Some(chats) = part_sessions_root(&root, &part).map_err(withhold_parts)? {
-                    // Der Pfad enthält den Teil, also nur die Art des Fehlers.
-                    empty_directory(&chats).map_err(|error| {
-                        format!("Die Chats lassen sich nicht löschen: {}.", error.kind())
-                    })?;
-                }
+                harw_session_store::part_chats::delete_part_chats(&root, &part).map_err(
+                    // Der Pfad enthält den Teil, also nur eine allgemeine Meldung.
+                    |_| {
+                        "Die Chats lassen sich nicht löschen. Beende offene Chats dieses Projekts und wiederhole den Befehl."
+                            .to_owned()
+                    },
+                )?;
             }
+        }
+        if started {
+            self.store.finish_delete(&self.id).map_err(withhold_parts)?;
         }
         Ok(())
     }
@@ -870,22 +873,4 @@ fn stop_jobs(part_dir: &Path) -> Result<(), String> {
             None => return Ok(()),
         }
     }
-}
-
-/// Leert `directory`, ohne symbolischen Links zu folgen. Das Verzeichnis selbst
-/// bleibt.
-fn empty_directory(directory: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let removed = if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())
-        } else {
-            std::fs::remove_file(entry.path())
-        };
-        match removed {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
-    std::fs::File::open(directory)?.sync_all()
 }

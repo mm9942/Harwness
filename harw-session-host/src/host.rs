@@ -396,6 +396,8 @@ struct SlotState {
     /// Open approvals of child agents, and closed ones until their timeout is
     /// recorded. They never park the root turn.
     child_approvals: Vec<agent_sessions::ChildApproval>,
+    /// Stops asked for by an assistant that wait for the end of this turn.
+    control_stops: Vec<session_control::PendingStop>,
 }
 
 impl SlotState {
@@ -425,6 +427,7 @@ impl SlotState {
             background_retry: false,
             background_base: None,
             child_approvals: Vec::new(),
+            control_stops: Vec::new(),
         }
     }
 }
@@ -497,6 +500,8 @@ struct HostInner {
     fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
     persistent_uia: std::sync::OnceLock<persistent_uia::MountedAssistantAuthority>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
+    /// Taken before a slot lock by controls of an assistant.
+    session_control: session_control::Gate,
 }
 
 /// The persistent session host. Cheap to clone.
@@ -582,7 +587,7 @@ impl SessionHost {
                 "session host: interrupted sessions from previous epoch"
             );
         }
-        Ok(Self {
+        let host = Self {
             inner: Arc::new(HostInner {
                 config,
                 epoch,
@@ -626,8 +631,11 @@ impl SessionHost {
                 fleet_turns: std::sync::OnceLock::new(),
                 persistent_uia: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
+                session_control: session_control::Gate::default(),
             }),
-        })
+        };
+        host.inner.forget_deleted_project_chats();
+        Ok(host)
     }
 
     /// Install a separated creation-only authority after protected startup.
@@ -2587,6 +2595,7 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
         } else {
             outcome
         };
+    session_control::settle_stops(host, &mut state, outcome);
     match outcome {
         TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
@@ -8546,6 +8555,7 @@ mod profile_journals;
 mod project_memory;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod sealed_files;
+pub mod session_control;
 mod session_files;
 pub use endpoint_diagnostics::{
     EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,

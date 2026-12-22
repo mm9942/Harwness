@@ -101,7 +101,8 @@ pub struct WorkStart {
     pub path: PathBuf,
 }
 
-/// The separately granted sight of hosted sessions. Never a right to act.
+/// The separately granted access to hosted sessions. Steering and stopping
+/// exist only for chats that were selected one by one.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionAccess {
@@ -111,8 +112,8 @@ pub struct SessionAccess {
 }
 
 impl SessionAccess {
-    /// Steering and cancelling have no effect on this host, so they are never
-    /// stored. A stored right without an effect would later grow by itself.
+    /// The two rights to act never cover all sessions, because that would
+    /// include future ones. Neither follows from another right.
     #[must_use]
     pub fn valid(&self) -> bool {
         use AssistantSessionRight::{
@@ -122,7 +123,9 @@ impl SessionAccess {
             && self.rights.iter().enumerate().all(|(index, right)| {
                 let grantable = match right {
                     ObserveMetadata | ReadHistory | Follow | ApprovalNotices => true,
-                    Steer | Cancel => false,
+                    Steer | Cancel => {
+                        matches!(self.scope, AssistantSessionScope::Selected { .. })
+                    }
                 };
                 grantable && !self.rights[..index].contains(right)
             })
@@ -1430,7 +1433,10 @@ pub fn valid_starts(start: &[WorkStart]) -> bool {
 #[must_use]
 pub fn valid_start_name(name: &str) -> bool {
     (1..=80).contains(&name.len())
-        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -1723,13 +1729,8 @@ mod tests {
         let retired = store.revoke(&member.device, revision)?;
         assert!(!store.manages_devices(&member, retired, forever, &record)?);
         all.retain(|capability| *capability != ManageDevices);
-        let ordinary = store.try_publish_lifecycle_grant(
-            &member,
-            Some(retired),
-            forever,
-            &all,
-            &record,
-        )?;
+        let ordinary =
+            store.try_publish_lifecycle_grant(&member, Some(retired), forever, &all, &record)?;
         assert!(!store.manages_devices(&member, ordinary, forever, &record)?);
         Ok(())
     }
@@ -1793,22 +1794,20 @@ mod tests {
             capabilities.extend_from_slice(extra);
             capabilities
         };
-        let issue = |expected,
-                     expires_at,
-                     capabilities: &[AssistantCapability],
-                     start: &[WorkStart]| {
-            store.try_publish_control_grant(
-                &member,
-                expected,
-                expires_at,
-                capabilities,
-                HostRights {
-                    start,
-                    ..HostRights::default()
-                },
-                &record,
-            )
-        };
+        let issue =
+            |expected, expires_at, capabilities: &[AssistantCapability], start: &[WorkStart]| {
+                store.try_publish_control_grant(
+                    &member,
+                    expected,
+                    expires_at,
+                    capabilities,
+                    HostRights {
+                        start,
+                        ..HostRights::default()
+                    },
+                    &record,
+                )
+            };
 
         // No other publisher, no timed form, no partial basis, no empty right.
         for right in [CancelTasks, SteerTasks] {
@@ -2016,16 +2015,11 @@ mod tests {
     ) -> TestResult<bool> {
         let reported = store.answers_approvals(member, revision, UNTIL_REVOKED, record)?;
         let mut ran = false;
-        let outcome = store.with_current_approval_right(
-            member,
-            revision,
-            UNTIL_REVOKED,
-            record,
-            &mut || {
+        let outcome =
+            store.with_current_approval_right(member, revision, UNTIL_REVOKED, record, &mut || {
                 ran = true;
                 Ok(())
-            },
-        );
+            });
         assert_eq!((outcome.is_ok(), ran), (reported, reported));
         Ok(reported)
     }
@@ -2046,19 +2040,17 @@ mod tests {
             capabilities.extend_from_slice(extra);
             capabilities
         };
-        let issue = |expected,
-                     expires_at,
-                     capabilities: &[AssistantCapability],
-                     rights: HostRights<'_>| {
-            store.try_publish_control_grant(
-                &member,
-                expected,
-                expires_at,
-                capabilities,
-                rights,
-                &record,
-            )
-        };
+        let issue =
+            |expected, expires_at, capabilities: &[AssistantCapability], rights: HostRights<'_>| {
+                store.try_publish_control_grant(
+                    &member,
+                    expected,
+                    expires_at,
+                    capabilities,
+                    rights,
+                    &record,
+                )
+            };
 
         // No timed form, no partial basis and no grant without any right.
         assert!(issue(None, expiry, &WATCHER, ANSWER).is_err());
@@ -2164,16 +2156,10 @@ mod tests {
         let mut ran = false;
         assert!(
             store
-                .with_current_approval_right(
-                    &member,
-                    revision,
-                    UNTIL_REVOKED,
-                    &record,
-                    &mut || {
-                        ran = true;
-                        Ok(())
-                    },
-                )
+                .with_current_approval_right(&member, revision, UNTIL_REVOKED, &record, &mut || {
+                    ran = true;
+                    Ok(())
+                },)
                 .is_err()
         );
         assert!(!ran);
@@ -2266,23 +2252,29 @@ mod tests {
         };
         let seen = |revision| store.session_access(&member, revision, forever, &record);
 
-        // No timed form, no partial basis, no right to act and no empty list.
+        // No timed form, no partial basis and no empty list.
         assert!(issue(None, expiry, &WATCHER, &access).is_err());
         for missing in 0..WATCHER.len() {
             let mut partial = WATCHER.to_vec();
             partial.remove(missing);
             assert!(issue(None, forever, &partial, &access).is_err());
         }
-        for rights in [
-            vec![],
-            vec![Steer],
-            vec![Follow, Cancel],
-            vec![Follow, Follow],
-        ] {
-            let refused = SessionAccess {
+        // The rights to act need sessions that were selected one by one.
+        for rights in [vec![Steer], vec![Cancel], vec![Follow, Steer, Cancel]] {
+            let selected = SessionAccess {
                 rights,
                 scope: access.scope.clone(),
             };
+            assert!(selected.valid());
+        }
+        let all = AssistantSessionScope::All {};
+        for (rights, scope) in [
+            (vec![], access.scope.clone()),
+            (vec![Follow, Follow], access.scope.clone()),
+            (vec![Steer], all.clone()),
+            (vec![Follow, Cancel], all),
+        ] {
+            let refused = SessionAccess { rights, scope };
             assert!(!refused.valid());
             assert!(issue(None, forever, &WATCHER, &refused).is_err());
         }
@@ -2390,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_session_access_is_optional_but_complete_and_never_acts() -> TestResult {
+    fn stored_session_access_is_optional_but_complete_and_never_acts_on_all() -> TestResult {
         let (directory, instance, member, roster) = fixture()?;
         let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
         let record = active_record(&instance)?;
@@ -2430,6 +2422,7 @@ mod tests {
         }
         let mut acting = stored;
         acting["session_access"]["rights"] = serde_json::json!(["follow", "steer"]);
+        acting["session_access"]["scope"] = serde_json::to_value(AssistantSessionScope::All {})?;
         std::fs::write(&path, serde_json::to_vec(&acting)?)?;
         assert!(store.current_grant(&instance, &member).is_err());
         Ok(())
@@ -2459,32 +2452,19 @@ mod tests {
 
         // The outer delivery holds the store lock shared the whole time.
         let mut outcome = None;
-        store.with_current_notebook_delivery(
-            &instance,
-            &member,
-            manager,
-            forever,
-            &mut || {
-                assert_eq!(end(&missing, plain)?, None);
-                assert_eq!(end(&target.device, wrong)?, None);
-                assert!(end(&member.device, manager).is_err());
-                assert!(
-                    store
-                        .revoke_for_manager(
-                            &target,
-                            plain,
-                            forever,
-                            &record,
-                            &member.device,
-                            manager
-                        )
-                        .is_err()
-                );
-                outcome = end(&target.device, plain)?;
-                assert_eq!(end(&target.device, plain)?, None);
-                Ok(())
-            },
-        )?;
+        store.with_current_notebook_delivery(&instance, &member, manager, forever, &mut || {
+            assert_eq!(end(&missing, plain)?, None);
+            assert_eq!(end(&target.device, wrong)?, None);
+            assert!(end(&member.device, manager).is_err());
+            assert!(
+                store
+                    .revoke_for_manager(&target, plain, forever, &record, &member.device, manager)
+                    .is_err()
+            );
+            outcome = end(&target.device, plain)?;
+            assert_eq!(end(&target.device, plain)?, None);
+            Ok(())
+        })?;
         let tombstone = outcome.ok_or("nothing revoked")?;
         assert_eq!(tombstone, wrong);
         assert_eq!(end(&target.device, tombstone)?, None);
@@ -2493,11 +2473,7 @@ mod tests {
 
         // A new local approval still has to name the tombstone.
         for stale in [None, Some(plain)] {
-            assert!(
-                store
-                    .grant(&target, stale, forever, &MANAGER[..3])
-                    .is_err()
-            );
+            assert!(store.grant(&target, stale, forever, &MANAGER[..3]).is_err());
         }
         store.grant(&target, Some(tombstone), forever, &MANAGER[..3])?;
 
@@ -3279,7 +3255,8 @@ mod tests {
     #[test]
     fn try_grant_never_waits_for_another_handle() -> TestResult {
         let (directory, instance, member, roster) = fixture()?;
-        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
         let other = PersonalUiaGrantStore::open(directory.path(), instance, roster)?;
         let expiry = Timestamp::now().checked_add(MAX_TIMED_GRANT)?;
         let held = other.mutation_lock(true)?;
@@ -3388,8 +3365,9 @@ mod tests {
     fn an_old_grant_copied_back_after_a_revocation_is_not_current() -> TestResult {
         let (directory, instance, member, roster) = fixture()?;
         let catalog = catalog_directory()?;
-        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
-            .with_floor(pinned(&catalog)?)?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
+                .with_floor(pinned(&catalog)?)?;
         let list = PersonalUiaGrantStore::from_maintenance_directory(
             pinned(&directory)?,
             instance.key.clone(),
@@ -3460,8 +3438,9 @@ mod tests {
     fn floors_change_neither_session_access_nor_a_store_without_them() -> TestResult {
         let (directory, instance, member, roster) = fixture()?;
         let catalog = catalog_directory()?;
-        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
-            .with_floor(pinned(&catalog)?)?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?
+                .with_floor(pinned(&catalog)?)?;
         let record = active_record(&instance)?;
         let access = sight()?;
         let revision = store.try_publish_control_grant(

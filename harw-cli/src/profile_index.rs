@@ -60,6 +60,7 @@ use harw_session_host::index::{
     ProfileSessionSelection, ProjectMemoryAuthority, ProjectMemoryOutcome, ProjectPage,
     ResolvedProject, ThreadOrigin, decode_cursor, encode_cursor,
 };
+use harw_session_store::part_chats::{check_part_chats_idle, delete_part_chats};
 use harw_session_store::{
     PartId as SessionPart, SessionStoreError, TranscriptStore, list_sessions, meta,
     part_sessions_root, session_part,
@@ -79,6 +80,7 @@ const MAX_FOLDER_ENTRIES: usize = 1024;
 const MAX_CREATE_REQUESTS: usize = 64;
 /// Längster Ordnername eines vom Client angelegten Projekts.
 const MAX_SLUG: usize = 40;
+const BUSY_PART_CHATS: &str = "a chat of this project still runs or waits for an approval";
 
 /// Optionen aus `SharePlan` (session_listener.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2054,18 +2056,47 @@ impl FsProfileIndex {
         steps.run(|| finish_relink(home, &work.project, &work.operation))
     }
 
-    /// Führt ein beschlossenes Löschen zu Ende. Jeder Schritt ist wiederholbar.
+    /// Alle Speicher, aus denen die Chats von `part` zu löschen sind. Ändert nichts und
+    /// lehnt ab, solange in einem davon ein Chat läuft oder wartet.
+    fn idle_chat_roots(
+        &self,
+        scope: &ProjectScope,
+        part: &harw_memory::PartId,
+    ) -> Result<Vec<PathBuf>, Stop> {
+        let part = SessionPart::parse(part.as_str()).map_err(|_| Stop::Unavailable)?;
+        let roots = self.session_roots(scope).ok_or(Stop::Unavailable)?;
+        for root in &roots {
+            check_part_chats_idle(root, &part).map_err(|error| match error {
+                SessionStoreError::LeaseHeld { .. } | SessionStoreError::LockContended { .. } => {
+                    Stop::Refused(HostError::Busy(BUSY_PART_CHATS.to_owned()))
+                }
+                _ => Stop::Unavailable,
+            })?;
+        }
+        Ok(roots)
+    }
+
+    /// Führt ein beschlossenes Löschen zu Ende. Jeder Schritt ist wiederholbar. `chats`
+    /// sind die Speicher, deren Chats des Teils mitgehen; ohne sie bleiben alle.
     fn finish_part_delete(
         scope: &ProjectScope,
         steps: &mut Steps<'_>,
         id: &ProjectId,
         part: &harw_memory::PartId,
         operation: &OperationId,
+        chats: Option<&[PathBuf]>,
     ) -> Result<ProjectRecord, Stop> {
         let (home, principal) = (&scope.home, &scope.principal);
         let store = scope.part_store();
         let project = harw_memory::ProjectId::parse(id.as_str()).map_err(|_| Stop::Uncertain)?;
         steps.run(|| store.begin_delete(part, &project))?;
+        // Erst jetzt ist der Teil zu und kein neuer Chat mehr möglich.
+        if let Some(roots) = chats {
+            let sessions = SessionPart::parse(part.as_str()).map_err(|_| Stop::Uncertain)?;
+            for root in roots {
+                steps.run(|| delete_part_chats(root, &sessions))?;
+            }
+        }
         steps.run(|| store.finish_delete(part))?;
         steps.run(|| confirm_part_teardown(home, id, principal, operation))?;
         steps.run(|| finish_delete(home, id, principal, operation, &scope.part_base))
@@ -2115,11 +2146,16 @@ impl FsProfileIndex {
                     project,
                     principal,
                     delete,
-                } if principal == scope.principal && !delete.include_chats => {
+                } if principal == scope.principal => {
                     let part = harw_home::PartId::derive(&project, &principal);
                     harw_memory::PartId::parse(part.as_str())
                         .map_err(|_| Stop::Unavailable)
                         .and_then(|part| {
+                            // Ist ein Speicher nicht bestimmbar, bleibt das Löschen offen.
+                            let chats = delete
+                                .include_chats
+                                .then(|| self.session_roots(scope).ok_or(Stop::Unavailable))
+                                .transpose()?;
                             Self::ensure_part(scope, &mut steps, &project, &part)?;
                             Self::finish_part_delete(
                                 scope,
@@ -2127,6 +2163,7 @@ impl FsProfileIndex {
                                 &project,
                                 &part,
                                 &delete.operation,
+                                chats.as_deref(),
                             )
                         })
                 }
@@ -2556,9 +2593,7 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         };
         let part = record.part_id(&scope.principal);
         let active = record.effective_policy(&scope.principal).part_state == PartState::Active;
-        // Chats bleiben: für sie gibt es noch keinen sicheren Löschweg.
-        if params.delete_chats
-            || part.as_str() != params.part_id.as_str()
+        if part.as_str() != params.part_id.as_str()
             || params.name != record.name
             || record.pending.is_some()
             || !active
@@ -2567,6 +2602,15 @@ impl ProjectMemoryAuthority for FsProfileIndex {
         }
         let Ok(part) = harw_memory::PartId::parse(part.as_str()) else {
             return change_outcome(Err(Stop::Unavailable));
+        };
+        // Vor der Rückfrage und noch einmal mit der Bestätigung, vor dem ersten Schritt.
+        let chats = match params
+            .delete_chats
+            .then(|| self.idle_chat_roots(scope, &part))
+            .transpose()
+        {
+            Ok(chats) => chats,
+            Err(stop) => return change_outcome(Err(stop)),
         };
         if !confirmed {
             return Ok(ProjectMemoryOutcome::ConfirmFirst);
@@ -2582,11 +2626,17 @@ impl ProjectMemoryAuthority for FsProfileIndex {
                     &scope.principal,
                     params.expected_revision,
                     &params.name,
-                    false,
+                    params.delete_chats,
                 )
             })?;
-            let deleted =
-                Self::finish_part_delete(scope, &mut steps, &record.id, &part, &operation)?;
+            let deleted = Self::finish_part_delete(
+                scope,
+                &mut steps,
+                &record.id,
+                &part,
+                &operation,
+                chats.as_deref(),
+            )?;
             Ok(Self::record_view(scope, deleted))
         })())
     }
@@ -3040,9 +3090,9 @@ mod tests {
     use std::error::Error;
     use std::time::{Duration, Instant};
 
-    use harw_session_store::SessionPurpose;
     use harw_session_store::record::{RecordKind, TranscriptRecord};
     use harw_session_store::store::TranscriptStore;
+    use harw_session_store::{HolderKind, SessionLease, SessionPurpose};
     use harw_types::ThreadRef;
 
     use super::*;
@@ -4843,13 +4893,13 @@ mod tests {
         };
         assert!(is_unavailable(&shared.index.delete(&params, true, &admit)?));
         params.name = "Garden".to_owned();
-        params.delete_chats = true;
-        assert!(is_unavailable(&shared.index.delete(&params, true, &admit)?));
-        params.delete_chats = false;
-        assert!(matches!(
-            shared.index.delete(&params, false, &admit)?,
-            ProjectMemoryOutcome::ConfirmFirst
-        ));
+        for delete_chats in [true, false] {
+            params.delete_chats = delete_chats;
+            assert!(matches!(
+                shared.index.delete(&params, false, &admit)?,
+                ProjectMemoryOutcome::ConfirmFirst
+            ));
+        }
         assert!(shared.view(&view.project_key)? == view);
 
         let deleted = applied(shared.index.delete(&params, true, &admit)?)?;
@@ -4858,6 +4908,109 @@ mod tests {
         assert!(shared.index.workdir(&id)?.is_none());
         assert!(shared.index.resolve_project("garden")?.is_none());
         assert!(folder.is_dir());
+        // Nicht mitgewählt, also noch da.
+        let transcript = TranscriptStore::new(&shared.sessions).transcript_path(&id)?;
+        assert!(transcript.is_file());
+        Ok(())
+    }
+
+    /// Löschen des Projekts `view` samt seiner Chats.
+    fn deletion_with_chats(
+        view: &ProjectMemoryView,
+    ) -> Result<wire::ProjectMemoryDeleteParams, Box<dyn Error>> {
+        Ok(wire::ProjectMemoryDeleteParams {
+            target: target(&view.project_key),
+            project_id: view.project_id.clone().ok_or("project id missing")?,
+            part_id: view.part_id.clone().ok_or("part id missing")?,
+            expected_revision: view.revision,
+            name: view.label.clone(),
+            delete_chats: true,
+            confirmation: None,
+        })
+    }
+
+    #[test]
+    fn the_chats_of_a_project_go_with_it_when_chosen() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let gone = shared.session(&shared.parent.join("garden"), "sess-garden")?;
+        shared.isolated("Orchard")?;
+        let other = shared.session(&shared.parent.join("orchard"), "sess-orchard")?;
+        let notes = shared.world.folder("projects/notes")?;
+        let ordinary = shared.session(&notes, "sess-notes")?;
+        let store = TranscriptStore::new(&shared.sessions);
+        let path = store.transcript_path(&gone)?;
+
+        let params = deletion_with_chats(&view)?;
+        let deleted = applied(shared.index.delete(&params, true, &admit)?)?;
+        assert!(deleted.state == ProjectMemoryState::Deleted);
+        assert!(!path.exists());
+        assert!(!path.with_file_name("sess-garden.meta.json").exists());
+        // Der Chat bleibt seinem Teil zugeordnet und wird nie zu einem gewöhnlichen.
+        assert!(session_part(&shared.sessions, &gone)?.is_some());
+        for kept in [&other, &ordinary] {
+            assert!(store.transcript_path(kept)?.is_file());
+            assert!(shared.index.workdir(kept)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_chat_in_use_keeps_the_project_unchanged() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let id = shared.session(&shared.parent.join("garden"), "sess-garden")?;
+        let lease = SessionLease::acquire(&shared.sessions, &id, HolderKind::Gateway)?;
+        let params = deletion_with_chats(&view)?;
+        for confirmed in [false, true] {
+            assert!(matches!(
+                shared.index.delete(&params, confirmed, &admit),
+                Err(HostError::Busy(_))
+            ));
+        }
+        assert!(shared.view(&view.project_key)? == view);
+        drop(lease);
+        applied(shared.index.delete(&params, true, &admit)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_deletion_with_chats_is_finished_at_the_next_start() -> TestResult {
+        let shared = Shared::new()?;
+        let view = shared.isolated("Garden")?;
+        let id = shared.session(&shared.parent.join("garden"), "sess-garden")?;
+        let path = TranscriptStore::new(&shared.sessions).transcript_path(&id)?;
+        // Verliert die Zulassung, sobald das Löschen beschlossen ist.
+        let begun = || {
+            shared
+                .view(&view.project_key)
+                .is_ok_and(|now| now.state != ProjectMemoryState::Isolated)
+        };
+        let admitted = || {
+            if begun() {
+                Err(HostError::Revoked)
+            } else {
+                Ok(())
+            }
+        };
+        let params = deletion_with_chats(&view)?;
+        assert!(matches!(
+            shared.index.delete(&params, true, &admitted)?,
+            ProjectMemoryOutcome::Done(ProjectMemoryChange::Unknown)
+        ));
+        assert!(begun());
+        assert!(path.is_file());
+
+        // Noch in Benutzung: der nächste Start lässt alles stehen.
+        let lease = SessionLease::acquire(&shared.sessions, &id, HolderKind::Tui)?;
+        shared.index.resume_project_memory();
+        assert!(path.is_file());
+        assert!(shared.view(&view.project_key)?.state != ProjectMemoryState::Deleted);
+        drop(lease);
+
+        shared.index.resume_project_memory();
+        assert!(!path.exists());
+        assert!(shared.view(&view.project_key)?.state == ProjectMemoryState::Deleted);
         Ok(())
     }
 

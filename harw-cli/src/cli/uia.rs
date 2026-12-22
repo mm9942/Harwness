@@ -9,8 +9,8 @@ fn context_session_id(id: &str) -> Result<String, String> {
         .ok_or_else(|| "Ungültige Sitzungskennung.".to_owned())
 }
 
-/// Was ein Gerät von den gewählten Sitzungen sieht. Keines dieser Rechte
-/// schließt ein anderes ein, und keines ändert eine Sitzung.
+/// Was ein Gerät mit den gewählten Sitzungen darf. Keines dieser Rechte
+/// schließt ein anderes ein. Nur `steer` und `cancel` greifen in eine Sitzung ein.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SessionAccessArg {
@@ -22,6 +22,11 @@ pub enum SessionAccessArg {
     Follow,
     /// Hinweise auf offene Freigaben, ohne sie beantworten zu können.
     ApprovalNotices,
+    /// Eine Anweisung in den Chat schicken. Sie läuft mit den Rechten dieses Chats. Nur für
+    /// einzeln gewählte Sitzungen.
+    Steer,
+    /// Die laufende Antwort des Chats beenden. Nur für einzeln gewählte Sitzungen.
+    Cancel,
 }
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -32,6 +37,8 @@ impl From<SessionAccessArg> for harw_protocol::uia::AssistantSessionRight {
             SessionAccessArg::History => Self::ReadHistory,
             SessionAccessArg::Follow => Self::Follow,
             SessionAccessArg::ApprovalNotices => Self::ApprovalNotices,
+            SessionAccessArg::Steer => Self::Steer,
+            SessionAccessArg::Cancel => Self::Cancel,
         }
     }
 }
@@ -458,7 +465,9 @@ mod tests {
         for incomplete in [&base[..], &["harw", "uia", "local-access", "enable"]] {
             assert!(Cli::try_parse_from(incomplete.iter().copied()).is_err());
         }
-        assert!(Cli::try_parse_from(base.into_iter().chain(["enable", "--instance", "x"])).is_err());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["enable", "--instance", "x"])).is_err()
+        );
         // There is no way to give the permission an end.
         let timed = enable.into_iter().chain(["--for", "24h"]);
         assert!(Cli::try_parse_from(base.into_iter().chain(timed)).is_err());
@@ -799,8 +808,7 @@ mod tests {
                 }
             }) if allow_session_access.is_empty()
         ));
-        // A selection needs a right, only one selection is possible, and no
-        // value can act on a session.
+        // A selection needs a right, and only one selection is possible.
         let basis = base.into_iter().chain(required);
         for (args, valid) in [
             (&["--allow-session=s1"][..], false),
@@ -826,11 +834,11 @@ mod tests {
                 false,
             ),
             (
-                &["--allow-session-access=steer", "--allow-all-sessions"][..],
-                false,
+                &["--allow-session-access=steer", "--allow-session=s1"][..],
+                true,
             ),
             (
-                &["--allow-session-access=cancel", "--allow-all-sessions"][..],
+                &["--allow-session-access=stop", "--allow-session=s1"][..],
                 false,
             ),
         ] {

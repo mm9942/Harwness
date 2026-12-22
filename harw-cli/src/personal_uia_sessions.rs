@@ -242,9 +242,7 @@ impl Sessions<'_> {
         let updated_at = row.updated_at.min(checked);
         Row {
             session: row.session_id.clone(),
-            revision: u64::try_from(row.updated_at.as_millisecond())
-                .unwrap_or_default()
-                .max(1),
+            revision: harw_session_host::host::session_control::session_revision(row.updated_at),
             name: shown(row.title.as_deref()),
             state: self.state(row),
             created_at: (row.created_at <= updated_at).then_some(row.created_at),
@@ -308,9 +306,7 @@ impl Sessions<'_> {
         Ok(Followed {
             next: oldest.last().map_or(after, |message| message.sequence),
             // Closed before the read, so that no message can be missing.
-            ended: !more
-                && before.state == HostedState::Closed
-                && row.state == HostedState::Closed,
+            ended: !more && before.state == HostedState::Closed && row.state == HostedState::Closed,
             state: self.state(&row),
             state_at: row.updated_at.min(checked),
             rows: oldest
@@ -997,10 +993,7 @@ mod tests {
             .iter()
             .map(|row| (row.session.as_str(), row.requested_at))
             .collect();
-        assert_eq!(
-            found,
-            [("s2", at(2000)?), ("s1", first), ("s1", second)]
-        );
+        assert_eq!(found, [("s2", at(2000)?), ("s1", first), ("s1", second)]);
         assert!(!serde_json::to_string(&rows)?.contains("request-"));
         // The same approval keeps its token.
         assert!(notices(&ALL)? == rows);

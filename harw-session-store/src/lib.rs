@@ -41,6 +41,7 @@ pub mod injection;
 pub mod job_store;
 pub mod lease;
 pub mod meta;
+pub mod part_chats;
 pub mod reader;
 pub mod record;
 pub mod retention;

@@ -594,7 +594,7 @@ policy. It ends with the access of that device.
 harw uia grant-personal --device D --instance UIA --read-conversation --send-messages --observe-activity --allow-session-access observe,history --allow-session SESSION
 ```
 
-`observe` shows name, state and times. `history` adds the messages without tools, files and reasoning. `follow` reads along, and `approval-notices` shows that an approval is open without letting the device answer it. Name up to 32 sessions with `--allow-session`, or use `--allow-all-sessions` for all present and future ones. The permission holds until you revoke it. A new grant replaces the previous one, so repeat every permission the device should keep. The first run only shows a preview.
+`observe` shows name, state and times. `history` adds the messages without tools, files and reasoning. `follow` reads along, and `approval-notices` shows that an approval is open without letting the device answer it. `steer` sends an instruction into a chat, visible there and with the rights of that chat. `cancel` ends its running reply. Both work only for sessions named with `--allow-session`. Name up to 32 sessions with `--allow-session`, or use `--allow-all-sessions` for all present and future ones. The permission holds until you revoke it. A new grant replaces the previous one, so repeat every permission the device should keep. The first run only shows a preview.
 
 ### Compare the answers of several assistants
 

@@ -429,13 +429,14 @@ pub(crate) struct LocalRights<'a> {
     pub(crate) sessions: SessionChoice<'a>,
 }
 
-/// The option values of the rights to see sessions, in the stored order.
-/// Steering and cancelling a session cannot be granted.
-const SESSION_RIGHTS: [(AssistantSessionRight, &str); 4] = [
+/// The option values of the rights over sessions, in the stored order.
+const SESSION_RIGHTS: [(AssistantSessionRight, &str); 6] = [
     (AssistantSessionRight::ObserveMetadata, "observe"),
     (AssistantSessionRight::ReadHistory, "history"),
     (AssistantSessionRight::Follow, "follow"),
     (AssistantSessionRight::ApprovalNotices, "approval-notices"),
+    (AssistantSessionRight::Steer, "steer"),
+    (AssistantSessionRight::Cancel, "cancel"),
 ];
 
 /// The chosen sight of sessions in one canonical order, so that the preview
@@ -457,6 +458,17 @@ fn session_access(choice: SessionChoice<'_>) -> Result<Option<SessionAccess>, St
     }
     if choice.all && !choice.selected.is_empty() {
         return Err("Wähle entweder --allow-session oder --allow-all-sessions.".into());
+    }
+    let acts = |right: &AssistantSessionRight| {
+        matches!(
+            right,
+            AssistantSessionRight::Steer | AssistantSessionRight::Cancel
+        )
+    };
+    if choice.all && choice.rights.iter().any(acts) {
+        return Err(
+            "steer und cancel erfordern einzeln gewählte Sitzungen mit --allow-session ID.".into(),
+        );
     }
     let scope = if choice.all {
         AssistantSessionScope::All {}
@@ -2405,7 +2417,7 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
     .join(", ")
 }
 
-/// Exactly which sessions a device may see, and how much of them.
+/// Exactly which sessions a device may see or act on, and how.
 fn session_access_text(access: &SessionAccess) -> String {
     use AssistantSessionRight::{
         ApprovalNotices, Cancel, Follow, ObserveMetadata, ReadHistory, Steer,
@@ -2419,9 +2431,8 @@ fn session_access_text(access: &SessionAccess) -> String {
             ReadHistory => "Gesprächsverlauf lesen",
             Follow => "laufend mitverfolgen",
             ApprovalNotices => "Hinweise auf offene Freigaben erhalten",
-            // Both are refused before a preview. Never show them as harmless.
-            Steer => "steuern",
-            Cancel => "abbrechen",
+            Steer => "Anweisungen hineinschicken",
+            Cancel => "die laufende Antwort beenden",
         })
         .collect();
     let scope = match &access.scope {
@@ -2437,13 +2448,18 @@ fn session_access_text(access: &SessionAccess) -> String {
     } else {
         ""
     };
+    let steer = if access.rights.contains(&Steer) {
+        "\nEine Anweisung erscheint sichtbar im Chat und läuft mit den Rechten dieses Chats. Offene Freigaben beantwortet sie nie."
+    } else {
+        ""
+    };
     let follow = if access.rights.contains(&Follow) && !access.rights.contains(&ReadHistory) {
         "\nOhne das Recht auf den Gesprächsverlauf zeigt das Mitverfolgen nur den Status."
     } else {
         ""
     };
     format!(
-        "\nSitzungen dieses Servers: {}\nFreigegebene Sitzungen: {scope}{notices}{follow}",
+        "\nSitzungen dieses Servers: {}\nFreigegebene Sitzungen: {scope}{notices}{steer}{follow}",
         rights.join(", ")
     )
 }
@@ -3204,8 +3220,10 @@ mod tests {
         assert!(choose(&[Follow], &["s1"], true).is_err());
         assert!(choose(&[Follow], &[""], false).is_err());
         for acting in [Steer, Cancel] {
-            assert!(choose(&[acting], &["s1"], false).is_err());
-            assert!(choose(&[Follow, acting], &["s1"], false).is_err());
+            let access = some(choose(&[acting], &["s1"], false))?;
+            assert!(access.rights == [acting]);
+            assert!(choose(&[acting], &[], true).is_err());
+            assert!(choose(&[Follow, acting], &[], true).is_err());
         }
         let many: Vec<String> = (0..=ASSISTANT_SESSION_SELECTION)
             .map(|index| format!("session-{index}"))
@@ -3273,7 +3291,8 @@ mod tests {
         let device = DeviceId::try_from_str("phone").map_err(ctx("device"))?;
         let token = ContentDigest::of(b"token").to_string();
         let notices = some(choose(&[ApprovalNotices, Follow], &[], true))?;
-        for access in [&access, &notices] {
+        let acting = some(choose(&[Cancel, Steer], &["s1"], false))?;
+        for access in [&access, &notices, &acting] {
             let action = chosen(ChosenTerm::UntilRevoked, PermissionTier::Owner, access)
                 .map_err(ctx("owner until revoked"))?;
             let shown = confirm_command(
@@ -3315,6 +3334,9 @@ mod tests {
         let text = session_access_text(&notices);
         assert!(text.contains("alle Sitzungen dieses Servers, auch künftige"));
         assert!(text.contains("erlaubt nie") && text.contains("nur den Status"));
+        let text = session_access_text(&acting);
+        assert!(text.contains("Anweisungen hineinschicken, die laufende Antwort beenden"));
+        assert!(text.contains("mit den Rechten dieses Chats"));
         Ok(())
     }
 
