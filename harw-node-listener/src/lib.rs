@@ -67,6 +67,12 @@ pub mod rollover;
     feature = "onion-operator-command"
 ))]
 mod sealed_command;
+#[cfg(all(
+    target_os = "linux",
+    feature = "onion-files",
+    feature = "onion-operator-command"
+))]
+pub use sealed_command::DeviceCommands;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
 
@@ -1850,7 +1856,7 @@ impl NodeListener {
                 "operator command config names a different node".into(),
             ));
         }
-        // Only a Files connection from the client Onion ingress can use it.
+        // A Files connection from the client Onion ingress and `DeviceCommands` use it.
         #[cfg(feature = "onion-files")]
         if self.handler.commands.set(Arc::clone(&service)).is_err() {
             return Err(ListenerError::Host(

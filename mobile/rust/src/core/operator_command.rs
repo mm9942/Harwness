@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+#[cfg(all(unix, feature = "local-host", feature = "android-vpn"))]
+use harw_node_transport::LocalNode;
 use harw_protocol::operator_command::valid_expression;
 use harw_session_remote::{ConnectFailure, ConnectFailureKind};
 use harwness_sdk::{
@@ -21,11 +23,16 @@ use harwness_sdk::{
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use super::{ConnectionRoute, Dialer, MobileCore, ValidatedProfile, route::OptionalOnionRoute};
+use super::{
+    ConnectionRoute, Dialer, MobileCore, ValidatedProfile, cloud_files::MobileTransfers,
+    route::OptionalOnionRoute,
+};
 use crate::ServerProfile;
 
 mod capture;
 mod receipts;
+#[cfg(all(unix, feature = "local-host"))]
+mod sealed;
 use capture::OutputCapture;
 use receipts::{ReceiptStore, StoredReceipt};
 
@@ -222,6 +229,9 @@ pub struct MobileCommandStatus {
     pub stderr_bytes: u64,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    /// Whether this answer came over the sealed route.
+    #[uniffi(default = false)]
+    pub sealed: bool,
 }
 
 /// The private view of one selection. Its retirement cancels only C1 operations.
@@ -237,6 +247,11 @@ pub struct MobileCommandSource {
     receipts: ReceiptStore,
     link_stop: CancellationToken,
     visit_stop: CancellationToken,
+    /// Without it new commands take the direct route.
+    #[cfg(all(unix, feature = "local-host"))]
+    files: Option<sealed::CommandFiles>,
+    #[cfg(all(unix, feature = "local-host", feature = "android-vpn"))]
+    local: LocalNode,
 }
 
 #[uniffi::export]
@@ -249,6 +264,36 @@ impl MobileCore {
         target: ServerProfile,
         private_directory: String,
     ) -> Result<Arc<MobileCommandSource>> {
+        self.command_source(anchor, target, private_directory, None)
+    }
+
+    /// Like [`Self::operator_command_source`], but commands take the sealed route wherever
+    /// the source offers it. The keys come from `transfers`, which this does not keep open.
+    /// A build without sealed commands uses the direct route.
+    pub fn operator_command_source_with_files(
+        &self,
+        anchor: ServerProfile,
+        target: ServerProfile,
+        private_directory: String,
+        transfers: Arc<MobileTransfers>,
+    ) -> Result<Arc<MobileCommandSource>> {
+        self.command_source(anchor, target, private_directory, Some(transfers))
+    }
+}
+
+impl MobileCore {
+    fn command_source(
+        &self,
+        anchor: ServerProfile,
+        target: ServerProfile,
+        private_directory: String,
+        transfers: Option<Arc<MobileTransfers>>,
+    ) -> Result<Arc<MobileCommandSource>> {
+        #[cfg(all(unix, feature = "local-host"))]
+        let files =
+            transfers.map(|transfers| sealed::CommandFiles::new(&transfers, &anchor, &target));
+        #[cfg(not(all(unix, feature = "local-host")))]
+        drop(transfers);
         let anchor =
             ValidatedProfile::new(anchor).map_err(|_| MobileCommandError::ForeignSource)?;
         let target =
@@ -317,6 +362,10 @@ impl MobileCore {
             receipts: ReceiptStore::new(PathBuf::from(private_directory))?,
             link_stop,
             visit_stop: CancellationToken::new(),
+            #[cfg(all(unix, feature = "local-host"))]
+            files,
+            #[cfg(all(unix, feature = "local-host", feature = "android-vpn"))]
+            local: self.local.clone(),
         });
         source.require_live()?;
         Ok(source)
@@ -348,39 +397,82 @@ impl MobileCommandSource {
         }
     }
 
-    async fn connected(&self) -> Result<OperatorCommandConnection> {
+    /// For a new command, or for the status or cancellation of a saved receipt.
+    async fn connected(
+        &self,
+        receipt: Option<&OperatorCommandReceipt>,
+    ) -> Result<OperatorCommandConnection> {
         self.require_live()?;
         let connection = self
-            .live(MobileCommandError::SourceChanged, async {
-                #[cfg(all(unix, feature = "android-vpn"))]
-                if self.managed {
-                    let deadline = tokio::time::Instant::now() + super::route::ONION_DIAL_TIMEOUT;
-                    return Box::pin(
-                        self.client
-                            .connect_managed_before(deadline, &self.visit_stop),
-                    )
-                    .await
-                    .map_err(MobileCommandError::from);
-                }
-                let stream = self
-                    .dialer
-                    .dial_operator_command(&self.route, &self.target)
-                    .await?;
-                self.client
-                    .connect_over(
-                        stream,
-                        &super::route::onion_transport_options(),
-                        &self.visit_stop,
-                    )
-                    .await
-                    .map_err(MobileCommandError::from)
-            })
+            .live(
+                MobileCommandError::SourceChanged,
+                Box::pin(self.dial(receipt)),
+            )
             .await??;
         self.require_live()?;
         if connection.node_id() != self.client.node_id() {
             return Err(MobileCommandError::ForeignSource);
         }
         Ok(connection)
+    }
+
+    /// A receipt decides its route alone. Without one the source is asked for the sealed
+    /// route first, and only its clear no leads to the direct one.
+    async fn dial(
+        &self,
+        receipt: Option<&OperatorCommandReceipt>,
+    ) -> Result<OperatorCommandConnection> {
+        #[cfg(all(unix, feature = "local-host"))]
+        if receipt.is_none_or(OperatorCommandReceipt::is_sealed)
+            && let Some(files) = &self.files
+        {
+            #[cfg(feature = "android-vpn")]
+            let mounted = self.dialer.managed_for(&self.target, &self.local);
+            if let Some(connection) = files.connect(&self.client, receipt).await? {
+                return Ok(connection);
+            }
+            // A Files visit also ends as withdrawn when the phone's own managed route changes
+            // under it. That is no answer of the source.
+            #[cfg(feature = "android-vpn")]
+            if self
+                .dialer
+                .managed_for(&self.target, &self.local)
+                .as_ref()
+                .map(Arc::as_ptr)
+                != mounted.as_ref().map(Arc::as_ptr)
+            {
+                return Err(MobileCommandError::SourceChanged);
+            }
+        }
+        if receipt.is_some_and(OperatorCommandReceipt::is_sealed) {
+            return Err(MobileCommandError::Unavailable);
+        }
+        self.dial_direct().await
+    }
+
+    async fn dial_direct(&self) -> Result<OperatorCommandConnection> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if self.managed {
+            let deadline = tokio::time::Instant::now() + super::route::ONION_DIAL_TIMEOUT;
+            return Box::pin(
+                self.client
+                    .connect_managed_before(deadline, &self.visit_stop),
+            )
+            .await
+            .map_err(MobileCommandError::from);
+        }
+        let stream = self
+            .dialer
+            .dial_operator_command(&self.route, &self.target)
+            .await?;
+        self.client
+            .connect_over(
+                stream,
+                &super::route::onion_transport_options(),
+                &self.visit_stop,
+            )
+            .await
+            .map_err(MobileCommandError::from)
     }
 
     async fn receipt_operation(
@@ -394,7 +486,7 @@ impl MobileCommandSource {
             // Source mismatches and invalid receipt documents fail before network activity.
             let entry = source.receipts.load(&source.client, &id)?;
             let receipt = entry.receipt()?;
-            let mut connection = source.connected().await?;
+            let mut connection = source.connected(Some(&receipt)).await?;
             let operation = async {
                 if cancel {
                     connection.cancel(&receipt).await
@@ -437,7 +529,7 @@ impl MobileCommandSource {
     pub async fn catalog(self: Arc<Self>) -> Result<Arc<MobileCommandCatalog>> {
         let source = self.clone();
         on_runtime(&self.runtime, async move {
-            let connection = source.connected().await?;
+            let connection = source.connected(None).await?;
             Ok(Arc::new(MobileCommandCatalog {
                 source,
                 profiles: connection
@@ -644,9 +736,9 @@ impl MobileCommandRun {
                 return Err(MobileCommandError::Invalid);
             }
             *state = RunState::Finished;
-            let mut connection = run.source.connected().await?;
-            let client = &run.source.client;
-            // The stored receipt names the profile and folder, never the text.
+            let mut connection = run.source.connected(None).await?;
+            // The connection fixes the route, which the stored receipt names with the profile
+            // and folder, never the text.
             let (mut intent, id, cwd) = match &run.reviewed {
                 Reviewed::Fixed(profile) => {
                     require_reviewed_profile(
@@ -655,7 +747,7 @@ impl MobileCommandRun {
                     )?;
                     run.source.require_live()?;
                     let intent =
-                        client.prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
+                        connection.prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
                     (intent, &profile.id, &profile.cwd)
                 }
                 Reviewed::Expression {
@@ -667,7 +759,7 @@ impl MobileCommandRun {
                         return Err(MobileCommandError::ProfileChanged);
                     }
                     run.source.require_live()?;
-                    let intent = client.prepare_expression(profile, cwd, expression)?;
+                    let intent = connection.prepare_expression(profile, cwd, expression)?;
                     (intent, &profile.id, cwd)
                 }
             };

@@ -232,6 +232,11 @@ impl CommandTarget {
                 .map_err(|error| error.to_string())?,
             None => client,
         };
+        // Without its file keys a command ends here: only the host's own answer
+        // may choose the direct route.
+        #[cfg(all(unix, feature = "onion-files-client"))]
+        let client =
+            client.with_sealed_files(crate::host_files::sealed_home(&enrollment.state_dir).await?);
         Ok(Self {
             enrollment,
             client,
@@ -261,6 +266,21 @@ impl CommandTarget {
         let connection = self
             .client
             .connect()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.check_current()?;
+        Ok(connection)
+    }
+
+    /// For the status or cancellation of a saved receipt, which names its route.
+    async fn connect_receipt(
+        &self,
+        receipt: &OperatorCommandReceipt,
+    ) -> Result<OperatorCommandConnection, String> {
+        self.verify_enrollment().await?;
+        let connection = self
+            .client
+            .connect_receipt(receipt)
             .await
             .map_err(|error| error.to_string())?;
         self.check_current()?;
@@ -424,7 +444,13 @@ pub(crate) fn run(
                 .validate_receipt(receipt)
                 .map_err(receipt_error)?;
         }
-        let mut connection = target.connect().await?;
+        let mut connection = match action {
+            OperatorCommandAction::Status { receipt, .. }
+            | OperatorCommandAction::Cancel { receipt, .. } => {
+                target.connect_receipt(receipt).await?
+            }
+            _ => target.connect().await?,
+        };
         match action {
             OperatorCommandAction::Profiles { .. } => {
                 target.require_same_identity()?;
@@ -510,8 +536,7 @@ async fn run_command(
     }) {
         return Err("The selected node did not admit this exact command profile, directory and argument vector".into());
     }
-    let intent = target
-        .client
+    let intent = connection
         .prepare(execution_profile, workspace, argv)
         .map_err(|error| error.to_string())?;
     submit_intent(target, connection, intent).await
@@ -554,10 +579,6 @@ async fn run_expression(
         )?;
     // The server closes a connection that stays idle during the review.
     drop(connection);
-    let intent = target
-        .client
-        .prepare_expression(&profile, workspace, expression)
-        .map_err(|error| error.to_string())?;
     let shown = visible_expression(expression);
     eprintln!(
         "Shell expression\nNode: {}\nProfile: {}\nAccount: {}\nWorkspace: {}\nInterpreter: {:?}\nFull text:\n{}",
@@ -588,6 +609,9 @@ async fn run_expression(
             "The shell expression profile changed during the review. Nothing was sent".into(),
         );
     }
+    let intent = connection
+        .prepare_expression(&profile, workspace, expression)
+        .map_err(|error| error.to_string())?;
     submit_intent(target, connection, intent).await
 }
 
@@ -718,7 +742,7 @@ async fn request_cancel(
     target: &CommandTarget,
     receipt: &OperatorCommandReceipt,
 ) -> Result<OperatorCommandStatus, String> {
-    let mut connection = target.connect().await?;
+    let mut connection = target.connect_receipt(receipt).await?;
     target.verify_enrollment().await?;
     let status = connection.cancel(receipt).await.map_err(receipt_error)?;
     target.verify_enrollment().await?;
@@ -737,7 +761,7 @@ fn receipt_error(error: OperatorCommandError) -> String {
 
 fn summary(status: &OperatorCommandStatus) -> String {
     format!(
-        "{} {} {} {:?} exit={:?} signal={:?} stdout={}{} stderr={}{}",
+        "{} {} {} {:?} exit={:?} signal={:?} stdout={}{} stderr={}{}{}",
         status.receipt.token(),
         status.profile,
         status.cwd,
@@ -747,7 +771,8 @@ fn summary(status: &OperatorCommandStatus) -> String {
         status.stdout_bytes,
         if status.stdout_truncated { "+" } else { "" },
         status.stderr_bytes,
-        if status.stderr_truncated { "+" } else { "" }
+        if status.stderr_truncated { "+" } else { "" },
+        if status.sealed { " route=sealed" } else { "" },
     )
 }
 

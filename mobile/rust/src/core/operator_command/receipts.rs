@@ -75,6 +75,7 @@ impl StoredReceipt {
             stderr_bytes: status.stderr_bytes,
             stdout_truncated: status.stdout_truncated,
             stderr_truncated: status.stderr_truncated,
+            sealed: status.sealed,
         })
     }
 }

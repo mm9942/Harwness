@@ -106,6 +106,7 @@
     <string name="fleet_screen_state_outcome_unknown">Outcome unknown</string>
     <string name="fleet_screen_command_exit">exit %1$s</string>
     <string name="fleet_screen_command_signal">signal %1$s</string>
+    <string name="fleet_screen_command_sealed">sealed</string>
     <string name="fleet_screen_truncated_source">Truncated at source · %1$s</string>
     <string name="fleet_screen_output_truncated">%1$s (truncated)</string>
     <string name="fleet_screen_qr_camera_failed">The camera could not be started. You can import the profile file instead.</string>

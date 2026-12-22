@@ -50,6 +50,8 @@ mod remote;
 mod tests;
 mod workspace;
 
+#[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+pub(crate) use own_machine::install_own_commands;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) use own_machine::{OwnMachine, Sender};
 
@@ -522,6 +524,19 @@ fn open_work(
         store,
         engine: Arc::new(engine),
     })
+}
+
+/// The file keys of one profile for commands that a person starts. It never
+/// opens the transfers.
+#[cfg(feature = "onion-operator-command-client")]
+pub(crate) async fn sealed_home(state_dir: &Path) -> Result<Arc<SealedFilesHome>, String> {
+    let dir = state_dir.join(DIRECTORY);
+    tokio::task::spawn_blocking(move || {
+        crate::session_serve::private_dir(&dir).map_err(|error| error.to_string())?;
+        SealedFilesHome::open(&dir).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 impl Disk {

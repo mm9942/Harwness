@@ -78,7 +78,7 @@ pub(crate) fn command_caller(
     )
 }
 
-fn caller_of(
+pub(crate) fn caller_of(
     requires_owner: bool,
     proved_node: &NodeId,
     proved_key: Option<[u8; 32]>,

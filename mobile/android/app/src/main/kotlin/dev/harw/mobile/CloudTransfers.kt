@@ -39,6 +39,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.MobileCancelEnd
+import uniffi.harw_mobile_ffi.MobileCommandException
+import uniffi.harw_mobile_ffi.MobileCommandSource
 import uniffi.harw_mobile_ffi.MobileCopy
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileDownload
@@ -248,6 +250,29 @@ internal class CloudTransfers(context: Context, private val scope: CoroutineScop
             var made: MobileFileSource? = null
             try {
                 withContext(Dispatchers.IO) { made = open.transfers.cloudFileSource(anchor, target) }
+                checkNotNull(made)
+            } catch (cancelled: CancellationException) {
+                made?.close()
+                throw cancelled
+            }
+        }
+    }
+
+    /** Commands that take the sealed route where [target] offers it. The result does not keep the transfers open. */
+    suspend fun commands(
+        core: MobileCore, anchor: ServerProfile, target: ServerProfile, privateDirectory: String,
+    ): MobileCommandSource {
+        port.settled()
+        return lock.withLock {
+            val open = open() ?: throw MobileTransferException.Closed()
+            if (open.core !== core) throw MobileCommandException.SourceChanged()
+            if (!open.knows(target)) refreshHosts(open)
+            if (!open.knows(target)) throw MobileCommandException.ForeignSource()
+            var made: MobileCommandSource? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    made = core.operatorCommandSourceWithFiles(anchor, target, privateDirectory, open.transfers)
+                }
                 checkNotNull(made)
             } catch (cancelled: CancellationException) {
                 made?.close()

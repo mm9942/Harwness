@@ -219,29 +219,45 @@ internal class OperatorCommandsVisit(
         sourceNotice = null
         val next = Selection(pin, scope)
         selection = next
-        try {
-            next.source = access.openCommands(pin)
-            next.pinLease = next.source?.let { access.lease(pin, it::retire) }
-        } catch (error: Exception) {
-            clearSelection()
-            sourceNotice = commandError(error)
-            return
-        }
-        val source = next.source
-        if (source == null || next.pinLease == null || !selectedCurrent(next)) {
-            clearSelection()
-            sourceNotice = R.string.fleet_screen_source_unavailable
-            return
-        }
         next.scope.launch {
-            source.awaitRetired()
-            if (selection === next && !closed) {
-                clearSelection()
-                sourceNotice = R.string.fleet_screen_route_changed
+            val source = try {
+                access.openCommands(pin)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (selection === next && !closed) {
+                    clearSelection()
+                    sourceNotice = commandError(error)
+                }
+                return@launch
             }
+            if (selection !== next || closed) {
+                source?.retire()
+                source?.close()
+                return@launch
+            }
+            next.source = source
+            try {
+                next.pinLease = source?.let { access.lease(pin, it::retire) }
+            } catch (error: Exception) {
+                clearSelection()
+                sourceNotice = commandError(error)
+                return@launch
+            }
+            if (source == null || next.pinLease == null || !selectedCurrent(next)) {
+                clearSelection()
+                sourceNotice = R.string.fleet_screen_source_unavailable
+                return@launch
+            }
+            next.scope.launch {
+                source.awaitRetired()
+                if (selection === next && !closed) {
+                    clearSelection()
+                    sourceNotice = R.string.fleet_screen_route_changed
+                }
+            }
+            next.scope.launch { refreshReceipts(next, source) }
+            loadCatalog()
         }
-        next.scope.launch { refreshReceipts(next, source) }
-        loadCatalog()
     }
 
     fun loadCatalog() {
@@ -765,7 +781,8 @@ private fun CommandStatus(status: MobileCommandStatus) {
     })
     val exit = status.exitCode?.let { " · " + stringResource(R.string.fleet_screen_command_exit, it.toString()) }.orEmpty()
     val signal = status.signal?.let { " · " + stringResource(R.string.fleet_screen_command_signal, it.toString()) }.orEmpty()
-    Text("${status.receipt.profile} · ${status.receipt.id.take(16)} · $state$exit$signal")
+    val sealed = if (status.sealed) " · " + stringResource(R.string.fleet_screen_command_sealed) else ""
+    Text("${status.receipt.profile} · ${status.receipt.id.take(16)} · $state$exit$signal$sealed")
     if (status.stdoutTruncated || status.stderrTruncated) {
         val channels = listOfNotNull("stdout".takeIf { status.stdoutTruncated }, "stderr".takeIf { status.stderrTruncated })
         Text(stringResource(R.string.fleet_screen_truncated_source, channels.joinToString()))

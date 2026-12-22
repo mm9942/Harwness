@@ -7,10 +7,18 @@ use std::sync::Arc;
 use harw_session_remote::{
     ConnectCancellation, operator_command as remote, rollover::MountedRollover,
 };
+use harw_types::NodeId;
 
-use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
+#[cfg(all(unix, feature = "cloud-files"))]
+use crate::SealedFilesHome;
+use crate::{
+    ConnectionProfile, NodeContext, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,
+    SdkError,
+};
 
 mod receipt;
+#[cfg(all(unix, feature = "cloud-files"))]
+mod sealed;
 pub use receipt::OperatorCommandReceipt;
 pub(crate) use receipt::ReceiptSource;
 
@@ -21,6 +29,9 @@ pub struct OperatorCommandClient {
     profile: ConnectionProfile,
     managed: Option<Arc<MountedRollover>>,
     scope: Arc<ReceiptSource>,
+    /// Without it every command takes the direct route.
+    #[cfg(all(unix, feature = "cloud-files"))]
+    sealed: Option<Arc<SealedFilesHome>>,
 }
 
 impl OperatorCommandClient {
@@ -34,7 +45,23 @@ impl OperatorCommandClient {
             profile,
             managed: None,
             scope: Arc::new(source),
+            #[cfg(all(unix, feature = "cloud-files"))]
+            sealed: None,
         }
+    }
+
+    /// Run commands over the sealed Cloud Files route wherever the host offers
+    /// it. The rights stay those of the host's own command grants.
+    ///
+    /// With it, prepare every intent on the connection
+    /// ([`OperatorCommandConnection::prepare`]) and open the connection for a
+    /// saved receipt with [`Self::connect_receipt`]. [`Self::prepare`] always
+    /// means the direct route.
+    #[cfg(all(unix, feature = "cloud-files"))]
+    #[must_use]
+    pub fn with_sealed_files(mut self, home: Arc<SealedFilesHome>) -> Self {
+        self.sealed = Some(home);
+        self
     }
 
     /// Select an explicitly enrolled rollover owner for this exact remote and caller.
@@ -83,7 +110,52 @@ impl OperatorCommandClient {
 
     /// Connect to the independently granted command capability on a dedicated circuit.
     /// A connection performs one submit, status, or cancel operation.
+    ///
+    /// With sealed files the host is first asked whether it offers commands over
+    /// the sealed route. Only a clear no leads to the direct route.
     pub async fn connect(&self) -> crate::Result<OperatorCommandConnection> {
+        #[cfg(all(unix, feature = "cloud-files"))]
+        if let Some(home) = &self.sealed {
+            let (client, guard) = self.sealed_visit(home)?;
+            if let Some(connection) = Box::pin(self.sealed_offer(client, guard))
+                .await
+                .map_err(connect_error)?
+            {
+                return Ok(connection);
+            }
+        }
+        self.connect_direct().await
+    }
+
+    /// Connect for the status or cancellation of a saved receipt. The route
+    /// comes only from the receipt: a sealed one is never looked up over the
+    /// direct route, nor the reverse.
+    ///
+    /// # Errors
+    /// A foreign receipt is refused before a connection. A sealed receipt also
+    /// needs a client with sealed files and a host that still offers them.
+    pub async fn connect_receipt(
+        &self,
+        receipt: &OperatorCommandReceipt,
+    ) -> crate::Result<OperatorCommandConnection> {
+        self.validate_receipt(receipt).map_err(connect_error)?;
+        if !receipt.is_sealed() {
+            return self.connect_direct().await;
+        }
+        #[cfg(all(unix, feature = "cloud-files"))]
+        if let Some(home) = &self.sealed {
+            let (client, guard) = self.sealed_visit(home)?;
+            return Box::pin(self.sealed_for_receipt(client, guard, receipt))
+                .await
+                .map_err(connect_error);
+        }
+        Err(SdkError::RemoteConnect(RemoteConnectError::new(
+            RemoteConnectStage::Configuration,
+            RemoteConnectErrorKind::UnsupportedRoute,
+        )))
+    }
+
+    async fn connect_direct(&self) -> crate::Result<OperatorCommandConnection> {
         let cancellation = ConnectCancellation::new();
         if self.managed.is_some() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -147,28 +219,38 @@ impl OperatorCommandClient {
     }
 
     fn connection(&self, connection: remote::Connection) -> OperatorCommandConnection {
-        let profiles = connection
-            .profiles()
-            .iter()
-            .cloned()
-            .map(OperatorCommandProfile::from_remote)
-            .collect();
-        let expression_profiles = connection
-            .expression_profiles()
-            .iter()
-            .cloned()
-            .map(OperatorCommandExpressionProfile::from_remote)
-            .collect();
-        OperatorCommandConnection {
-            connection,
-            _rollover: self.managed.clone(),
+        let profiles = connection.profiles().to_vec();
+        let expression_profiles = connection.expression_profiles().to_vec();
+        self.connected(
+            Route::Direct(Box::new(connection)),
             profiles,
             expression_profiles,
+        )
+    }
+
+    fn connected(
+        &self,
+        route: Route,
+        profiles: Vec<remote::ProfileInfo>,
+        expression_profiles: Vec<remote::ExpressionProfile>,
+    ) -> OperatorCommandConnection {
+        OperatorCommandConnection {
+            route,
+            _rollover: self.managed.clone(),
+            profiles: profiles
+                .into_iter()
+                .map(OperatorCommandProfile::from_remote)
+                .collect(),
+            expression_profiles: expression_profiles
+                .into_iter()
+                .map(OperatorCommandExpressionProfile::from_remote)
+                .collect(),
             scope: Arc::clone(&self.scope),
         }
     }
 
-    /// Create a single-use command intent. Save its receipt before submitting.
+    /// Create a single-use command intent for the direct route. Save its receipt
+    /// before submitting.
     /// The configured selector and exact full argument vector must match a granted profile.
     pub fn prepare(
         &self,
@@ -176,21 +258,11 @@ impl OperatorCommandClient {
         cwd: &str,
         argv: Vec<String>,
     ) -> Result<OperatorCommandIntent, OperatorCommandError> {
-        let intent = remote::Intent::new(
-            self.profile.0.node_id().clone(),
-            profile.into(),
-            cwd.into(),
-            argv,
-        )
-        .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandIntent {
-            intent: Intent::Fixed(intent),
-            scope: Arc::clone(&self.scope),
-        })
+        OperatorCommandIntent::fixed(self.profile.0.node_id(), &self.scope, profile, cwd, argv)
     }
 
-    /// Create a single-use intent for one shell expression. Save its receipt
-    /// before submitting.
+    /// Create a single-use intent for one shell expression over the direct
+    /// route. Save its receipt before submitting.
     ///
     /// Show the human the full expression, node, account and profile and get
     /// their confirmation before calling this. The intent binds exactly these
@@ -201,18 +273,33 @@ impl OperatorCommandClient {
         cwd: &str,
         expression: &str,
     ) -> Result<OperatorCommandIntent, OperatorCommandError> {
-        let intent = remote::ExpressionIntent::new(
-            self.profile.0.node_id().clone(),
-            &profile.to_remote(),
-            cwd.into(),
-            expression.into(),
+        OperatorCommandIntent::expression(
+            self.profile.0.node_id(),
+            &self.scope,
+            profile,
+            cwd,
+            expression,
         )
-        .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandIntent {
-            intent: Intent::Expression(intent),
-            scope: Arc::clone(&self.scope),
-        })
     }
+}
+
+/// Why no connection for commands was made. Nothing was submitted.
+fn connect_error(error: OperatorCommandError) -> SdkError {
+    let (stage, kind) = match error {
+        OperatorCommandError::ForeignSource => (
+            RemoteConnectStage::Trust,
+            RemoteConnectErrorKind::PinMismatch,
+        ),
+        OperatorCommandError::Protocol => (
+            RemoteConnectStage::OperatorCommandHello,
+            RemoteConnectErrorKind::Protocol,
+        ),
+        _ => (
+            RemoteConnectStage::OperatorCommandHello,
+            RemoteConnectErrorKind::Unavailable,
+        ),
+    };
+    SdkError::RemoteConnect(RemoteConnectError::new(stage, kind))
 }
 
 /// A currently available execution profile. The cwd value is a selector for
@@ -302,27 +389,91 @@ impl OperatorCommandExpressionProfile {
 }
 
 /// One human intent. An attempted intent remains consumed after transport loss.
-#[derive(Debug)]
 pub struct OperatorCommandIntent {
+    /// Makes the request ID, digest and checks for both routes.
     intent: Intent,
     scope: Arc<ReceiptSource>,
+    /// What the sealed route sends. `None` for the direct route.
+    #[cfg(all(unix, feature = "cloud-files"))]
+    sealed: Option<sealed::Start>,
 }
 
-#[derive(Debug)]
+/// Never shows the command, its receipt or the node.
+impl fmt::Debug for OperatorCommandIntent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperatorCommandIntent")
+            .field("sealed", &self.is_sealed())
+            .finish_non_exhaustive()
+    }
+}
+
 enum Intent {
     Fixed(remote::Intent),
     Expression(remote::ExpressionIntent),
 }
 
 impl OperatorCommandIntent {
-    /// The request ID and digest for metadata reconciliation on this source.
-    #[must_use]
-    pub fn receipt(&self) -> OperatorCommandReceipt {
-        let receipt = match &self.intent {
+    fn fixed(
+        node: &NodeId,
+        scope: &Arc<ReceiptSource>,
+        profile: &str,
+        cwd: &str,
+        argv: Vec<String>,
+    ) -> Result<Self, OperatorCommandError> {
+        remote::Intent::new(node.clone(), profile.into(), cwd.into(), argv)
+            .map(|intent| Self::direct(Intent::Fixed(intent), scope))
+            .map_err(OperatorCommandError::from_remote)
+    }
+
+    fn expression(
+        node: &NodeId,
+        scope: &Arc<ReceiptSource>,
+        profile: &OperatorCommandExpressionProfile,
+        cwd: &str,
+        expression: &str,
+    ) -> Result<Self, OperatorCommandError> {
+        remote::ExpressionIntent::new(
+            node.clone(),
+            &profile.to_remote(),
+            cwd.into(),
+            expression.into(),
+        )
+        .map(|intent| Self::direct(Intent::Expression(intent), scope))
+        .map_err(OperatorCommandError::from_remote)
+    }
+
+    fn direct(intent: Intent, scope: &Arc<ReceiptSource>) -> Self {
+        Self {
+            intent,
+            scope: Arc::clone(scope),
+            #[cfg(all(unix, feature = "cloud-files"))]
+            sealed: None,
+        }
+    }
+
+    fn is_sealed(&self) -> bool {
+        #[cfg(all(unix, feature = "cloud-files"))]
+        {
+            self.sealed.is_some()
+        }
+        #[cfg(not(all(unix, feature = "cloud-files")))]
+        {
+            false
+        }
+    }
+
+    fn wire(&self) -> &remote::Receipt {
+        match &self.intent {
             Intent::Fixed(intent) => intent.receipt(),
             Intent::Expression(intent) => intent.receipt(),
-        };
-        OperatorCommandReceipt::new(receipt.clone(), Arc::clone(&self.scope))
+        }
+    }
+
+    /// The route, request ID and digest for metadata reconciliation on this source.
+    #[must_use]
+    pub fn receipt(&self) -> OperatorCommandReceipt {
+        OperatorCommandReceipt::new(self.wire().clone(), Arc::clone(&self.scope))
+            .with_route(self.is_sealed())
     }
 }
 
@@ -392,12 +543,19 @@ pub struct OperatorCommandStatus {
     pub stdout_truncated: bool,
     /// Whether stderr exceeded its capture limit.
     pub stderr_truncated: bool,
+    /// Whether this status came over the sealed route.
+    pub sealed: bool,
 }
 
 impl OperatorCommandStatus {
-    fn from_remote(status: remote::CommandStatus, scope: &Arc<ReceiptSource>) -> Self {
+    fn from_remote(
+        status: remote::CommandStatus,
+        scope: &Arc<ReceiptSource>,
+        sealed: bool,
+    ) -> Self {
         Self {
-            receipt: OperatorCommandReceipt::new(status.receipt, Arc::clone(scope)),
+            receipt: OperatorCommandReceipt::new(status.receipt, Arc::clone(scope))
+                .with_route(sealed),
             profile: status.profile,
             cwd: status.cwd,
             state: OperatorCommandState::from_remote(status.state),
@@ -407,6 +565,7 @@ impl OperatorCommandStatus {
             stderr_bytes: status.stderr_bytes,
             stdout_truncated: status.stdout_truncated,
             stderr_truncated: status.stderr_truncated,
+            sealed,
         }
     }
 }
@@ -551,9 +710,24 @@ impl OperatorCommandError {
     }
 }
 
-/// One dedicated command socket. Acknowledged stream output is scoped to it.
+/// The one way that all operations of a connection take.
+enum Route {
+    Direct(Box<remote::Connection>),
+    #[cfg(all(unix, feature = "cloud-files"))]
+    Sealed(Box<sealed::Connection>),
+}
+
+/// An intent or receipt of one route never moves to the other one.
+fn require_same_route(connection: bool, command: bool) -> Result<bool, OperatorCommandError> {
+    (connection == command)
+        .then_some(connection)
+        .ok_or(OperatorCommandError::Invalid)
+}
+
+/// One dedicated command connection. Acknowledged stream output is scoped to it.
+/// Over the sealed route the host also ends a command with its connection.
 pub struct OperatorCommandConnection {
-    connection: remote::Connection,
+    route: Route,
     _rollover: Option<Arc<MountedRollover>>,
     profiles: Vec<OperatorCommandProfile>,
     expression_profiles: Vec<OperatorCommandExpressionProfile>,
@@ -574,7 +748,7 @@ impl OperatorCommandConnection {
         OperatorCommandError,
     > {
         let offer = self
-            .connection
+            .direct()?
             .prepare_fleet_process(profile, id)
             .await
             .map_err(OperatorCommandError::from_remote)?;
@@ -589,23 +763,106 @@ impl OperatorCommandConnection {
         offer: &harw_protocol::fleet_process::ProcessOffer,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
         let status = self
-            .connection
+            .direct()?
             .commit_fleet_process(offer)
             .await
             .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+        Ok(OperatorCommandStatus::from_remote(
+            status,
+            &self.scope,
+            false,
+        ))
+    }
+
+    /// Fleet processes exist only on the direct route.
+    #[cfg(all(unix, feature = "fleet"))]
+    fn direct(&mut self) -> Result<&mut remote::Connection, OperatorCommandError> {
+        match &mut self.route {
+            Route::Direct(connection) => Ok(connection.as_mut()),
+            #[cfg(feature = "cloud-files")]
+            Route::Sealed(_) => Err(OperatorCommandError::Invalid),
+        }
+    }
+
+    fn node(&self) -> &NodeId {
+        match &self.route {
+            Route::Direct(connection) => connection.node(),
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => connection.node(),
+        }
+    }
+
+    fn route_retired(&self) -> bool {
+        match &self.route {
+            Route::Direct(connection) => connection.route_retired(),
+            // Its requests fail once the visit has ended.
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(_) => false,
+        }
+    }
+
+    /// Whether this connection uses the sealed route. A [`OperatorCommandStatus`]
+    /// says whether a command really used it.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        match &self.route {
+            Route::Direct(_) => false,
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(_) => true,
+        }
+    }
+
+    /// Like [`OperatorCommandClient::prepare`], but for the route of this
+    /// connection. The receipt names the route, so save it before submitting.
+    /// Only a connection with the same route accepts the intent.
+    pub fn prepare(
+        &self,
+        profile: &str,
+        cwd: &str,
+        argv: Vec<String>,
+    ) -> Result<OperatorCommandIntent, OperatorCommandError> {
+        #[cfg(all(unix, feature = "cloud-files"))]
+        if self.is_sealed() {
+            let start = sealed::Start::fixed(profile, cwd, argv.clone());
+            let mut intent =
+                OperatorCommandIntent::fixed(self.node(), &self.scope, profile, cwd, argv)?;
+            intent.sealed = Some(start);
+            return Ok(intent);
+        }
+        OperatorCommandIntent::fixed(self.node(), &self.scope, profile, cwd, argv)
+    }
+
+    /// Like [`OperatorCommandClient::prepare_expression`], but for the route of
+    /// this connection. The same rules for the human's confirmation apply.
+    pub fn prepare_expression(
+        &self,
+        profile: &OperatorCommandExpressionProfile,
+        cwd: &str,
+        expression: &str,
+    ) -> Result<OperatorCommandIntent, OperatorCommandError> {
+        let intent =
+            OperatorCommandIntent::expression(self.node(), &self.scope, profile, cwd, expression)?;
+        #[cfg(all(unix, feature = "cloud-files"))]
+        if self.is_sealed() {
+            let start = sealed::Start::expression(profile, cwd, expression);
+            return Ok(OperatorCommandIntent {
+                sealed: Some(start),
+                ..intent
+            });
+        }
+        Ok(intent)
     }
 
     /// The authenticated node ID.
     #[must_use]
     pub fn node_id(&self) -> &str {
-        self.connection.node().as_str()
+        self.node().as_str()
     }
 
     /// The fixed profiles that were granted and ready during negotiation.
     #[must_use]
     pub fn profiles(&self) -> &[OperatorCommandProfile] {
-        if self.connection.route_retired() {
+        if self.route_retired() {
             &[]
         } else {
             &self.profiles
@@ -616,17 +873,21 @@ impl OperatorCommandConnection {
     /// negotiation. Empty when the operator did not enable any.
     #[must_use]
     pub fn expression_profiles(&self) -> &[OperatorCommandExpressionProfile] {
-        if self.connection.route_retired() {
+        if self.route_retired() {
             &[]
         } else {
             &self.expression_profiles
         }
     }
 
-    /// Whether this socket is receiving output for a newly submitted command.
+    /// Whether this connection is receiving output for a newly submitted command.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        self.connection.is_streaming()
+        match &self.route {
+            Route::Direct(connection) => connection.is_streaming(),
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => connection.is_streaming(),
+        }
     }
 
     /// Submit the intent once. OutcomeUnknown can be reconciled via status.
@@ -635,51 +896,89 @@ impl OperatorCommandConnection {
         intent: &mut OperatorCommandIntent,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
         self.require_scope(&intent.scope)?;
-        let status = match &mut intent.intent {
-            Intent::Fixed(intent) => self.connection.submit(intent).await,
-            Intent::Expression(intent) => self.connection.submit_expression(intent).await,
-        }
-        .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+        let sealed = require_same_route(self.is_sealed(), intent.is_sealed())?;
+        let status = match &mut self.route {
+            Route::Direct(connection) => {
+                let submitted = match &mut intent.intent {
+                    Intent::Fixed(intent) => connection.submit(intent).await,
+                    Intent::Expression(intent) => connection.submit_expression(intent).await,
+                };
+                submitted.map_err(OperatorCommandError::from_remote)?
+            }
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => {
+                let receipt = intent.wire().clone();
+                let Some(start) = &mut intent.sealed else {
+                    return Err(OperatorCommandError::Invalid);
+                };
+                connection
+                    .submit(receipt, start, &self.profiles, &self.expression_profiles)
+                    .await?
+            }
+        };
+        Ok(OperatorCommandStatus::from_remote(
+            status,
+            &self.scope,
+            sealed,
+        ))
     }
 
-    /// Look up the durable receipt on a fresh socket. An absent record leaves
+    /// Look up the durable receipt on a fresh connection. An absent record leaves
     /// an uncertain submission unresolved.
     pub async fn status(
         &mut self,
         receipt: &OperatorCommandReceipt,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
         receipt.require_source(&self.scope)?;
-        let status = self
-            .connection
-            .status(receipt.wire())
-            .await
-            .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+        let sealed = require_same_route(self.is_sealed(), receipt.is_sealed())?;
+        let status = match &mut self.route {
+            Route::Direct(connection) => connection
+                .status(receipt.wire())
+                .await
+                .map_err(OperatorCommandError::from_remote)?,
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => connection.status(receipt.wire()).await?,
+        };
+        Ok(OperatorCommandStatus::from_remote(
+            status,
+            &self.scope,
+            sealed,
+        ))
     }
 
-    /// Request cancellation on a fresh socket. Query status for the final outcome.
+    /// Request cancellation on a fresh connection. Query status for the final outcome.
     pub async fn cancel(
         &mut self,
         receipt: &OperatorCommandReceipt,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
         receipt.require_source(&self.scope)?;
-        let status = self
-            .connection
-            .cancel(receipt.wire())
-            .await
-            .map_err(OperatorCommandError::from_remote)?;
-        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+        let sealed = require_same_route(self.is_sealed(), receipt.is_sealed())?;
+        let status = match &mut self.route {
+            Route::Direct(connection) => connection
+                .cancel(receipt.wire())
+                .await
+                .map_err(OperatorCommandError::from_remote)?,
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => connection.cancel(receipt.wire()).await?,
+        };
+        Ok(OperatorCommandStatus::from_remote(
+            status,
+            &self.scope,
+            sealed,
+        ))
     }
 
     /// Read the next event. A pending read can be cancelled by the caller.
     pub async fn next_event(&mut self) -> Result<OperatorCommandEvent, OperatorCommandError> {
-        match self
-            .connection
-            .next_event()
-            .await
-            .map_err(OperatorCommandError::from_remote)?
-        {
+        let event = match &mut self.route {
+            Route::Direct(connection) => connection
+                .next_event()
+                .await
+                .map_err(OperatorCommandError::from_remote)?,
+            #[cfg(all(unix, feature = "cloud-files"))]
+            Route::Sealed(connection) => connection.next_event().await?,
+        };
+        match event {
             remote::Event::Output(block) => {
                 Ok(OperatorCommandEvent::Output(OperatorCommandOutput {
                     channel: match block.channel {
@@ -691,7 +990,7 @@ impl OperatorCommandConnection {
                 }))
             }
             remote::Event::Finished(status) => Ok(OperatorCommandEvent::Finished(
-                OperatorCommandStatus::from_remote(status, &self.scope),
+                OperatorCommandStatus::from_remote(status, &self.scope, self.is_sealed()),
             )),
             _ => Err(OperatorCommandError::OutcomeUnknown),
         }
@@ -720,7 +1019,7 @@ mod tests {
         }
     }
 
-    fn target(node: &str, key: &str, port: u16) -> ConnectionProfile {
+    pub(super) fn target(node: &str, key: &str, port: u16) -> ConnectionProfile {
         ConnectionProfile::from_json(&serde_json::json!({
             "version": 1,
             "label": "lab",
@@ -730,7 +1029,11 @@ mod tests {
         }).to_string()).expect("valid test profile")
     }
 
-    fn client(profile: &ConnectionProfile, node: &str, key: u8) -> OperatorCommandClient {
+    pub(super) fn client(
+        profile: &ConnectionProfile,
+        node: &str,
+        key: u8,
+    ) -> OperatorCommandClient {
         let credentials = crate::NodeCredentials::new(node, vec![key; 1952], OfflineSigner)
             .expect("valid test credential");
         NodeContext::new(credentials, std::slice::from_ref(profile))

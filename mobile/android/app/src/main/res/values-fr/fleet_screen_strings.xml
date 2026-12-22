@@ -106,6 +106,7 @@
     <string name="fleet_screen_state_outcome_unknown">Résultat inconnu</string>
     <string name="fleet_screen_command_exit">code de sortie %1$s</string>
     <string name="fleet_screen_command_signal">signal %1$s</string>
+    <string name="fleet_screen_command_sealed">scellé</string>
     <string name="fleet_screen_truncated_source">Tronqué à la source · %1$s</string>
     <string name="fleet_screen_output_truncated">%1$s (tronqué)</string>
     <string name="fleet_screen_qr_camera_failed">Impossible de démarrer la caméra. Vous pouvez importer le fichier de profil à la place.</string>

@@ -184,6 +184,7 @@ fn connect_failure(failure: harw_session_remote::ConnectFailure) -> CloudFilesEr
         harw_session_remote::ConnectFailureKind::PinMismatch => CloudFilesError::IdentityChanged,
         harw_session_remote::ConnectFailureKind::AuthorityDenied
         | harw_session_remote::ConnectFailureKind::AuthorityRevoked => CloudFilesError::NotShared,
+        harw_session_remote::ConnectFailureKind::UnsupportedRoute => CloudFilesError::Unsupported,
         _ => CloudFilesError::Unavailable,
     }
 }

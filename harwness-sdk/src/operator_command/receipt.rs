@@ -8,8 +8,12 @@ use super::{OperatorCommandError, remote};
 
 const VERSION: &str = "command1";
 const MANAGED_VERSION: &str = "command2";
+/// In front of a complete token whose command belongs to the sealed route. A
+/// program that does not know this route refuses the token.
+const SEALED_PREFIX: &str = "sealed1:";
 const MAX_TARGET_NODE_BYTES: usize = 128;
 const MAX_CALLER_NODE_BYTES: usize = 64;
+/// Limit without the route prefix.
 const MAX_TOKEN_BYTES: usize =
     MANAGED_VERSION.len() + 7 + MAX_TARGET_NODE_BYTES + MAX_CALLER_NODE_BYTES + 4 * 64 + 32;
 
@@ -55,14 +59,33 @@ impl ReceiptSource {
 pub struct OperatorCommandReceipt {
     wire: remote::Receipt,
     source: Arc<ReceiptSource>,
+    sealed: bool,
 }
 
 impl OperatorCommandReceipt {
+    /// A receipt of the direct route.
     pub(super) fn new(wire: remote::Receipt, source: Arc<ReceiptSource>) -> Self {
-        Self { wire, source }
+        Self {
+            wire,
+            source,
+            sealed: false,
+        }
     }
 
-    /// Serialize the receipt with the original node, pins and managed enrollment, if any.
+    /// The route is part of the token, so it is fixed before the receipt is saved.
+    pub(super) fn with_route(mut self, sealed: bool) -> Self {
+        self.sealed = sealed;
+        self
+    }
+
+    /// Whether this command belongs to the sealed route. Its status and
+    /// cancellation use only that route. This does not prove that anything was sent.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Serialize the receipt with its route, original node, pins and managed enrollment, if any.
     /// Keep this value when a submission or cancellation reply is lost.
     #[must_use]
     pub fn token(&self) -> String {
@@ -70,8 +93,9 @@ impl OperatorCommandReceipt {
             || VERSION.to_owned(),
             |digest| format!("{MANAGED_VERSION}:{digest}"),
         );
+        let route = if self.sealed { SEALED_PREFIX } else { "" };
         format!(
-            "{version}:{}:{}:{}:{}:{}",
+            "{route}{version}:{}:{}:{}:{}:{}",
             self.source.target_node,
             hex::encode(self.source.target_key),
             self.source.caller_node,
@@ -82,10 +106,14 @@ impl OperatorCommandReceipt {
 
     /// Restore a source-bound receipt saved by `OperatorCommandReceipt::token`.
     /// Managed references require the original signed enrollment. A legacy
-    /// unscoped reference cannot be elevated to a managed reference.
+    /// unscoped reference cannot be elevated to a managed reference. A token
+    /// that names no route belongs to the direct one.
     pub fn parse(token: &str) -> Result<Self, OperatorCommandError> {
         use OperatorCommandError::Invalid;
 
+        let (sealed, token) = token
+            .strip_prefix(SEALED_PREFIX)
+            .map_or((false, token), |token| (true, token));
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Invalid);
         }
@@ -110,7 +138,7 @@ impl OperatorCommandReceipt {
         let wire = remote::Receipt::parse(fields.next().ok_or(Invalid)?).map_err(|_| Invalid)?;
         let mut source = ReceiptSource::new(target, target_key, caller, caller_key)?;
         source.enrollment = enrollment;
-        Ok(Self::new(wire, Arc::new(source)))
+        Ok(Self::new(wire, Arc::new(source)).with_route(sealed))
     }
 
     pub(super) fn require_source(
@@ -143,6 +171,7 @@ impl OperatorCommandReceipt {
     }
 
     /// Recover the existing C1 token only on its original confirmed source.
+    /// The C1 token names no route, so a sealed receipt has none.
     #[cfg(feature = "operator-command-shared-carrier")]
     #[doc(hidden)]
     pub fn wire_token_for_source(
@@ -152,6 +181,9 @@ impl OperatorCommandReceipt {
         caller_node: &str,
         caller_key: [u8; 32],
     ) -> Result<String, OperatorCommandError> {
+        if self.sealed {
+            return Err(OperatorCommandError::Invalid);
+        }
         self.require_source(&ReceiptSource::new(
             target_node,
             target_key,

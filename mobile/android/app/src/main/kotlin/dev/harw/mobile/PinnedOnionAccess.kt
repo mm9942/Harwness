@@ -33,6 +33,7 @@ internal class PinnedOnionAccess(
     private val pins: CloudFilePins,
     private val privateDirectory: String,
     private val core: MobileCore,
+    private val transfers: CloudTransfers,
     private val mountRole: (MobileCore, ServerProfile) -> Unit,
     private val sameCore: () -> Boolean,
 ) {
@@ -64,10 +65,10 @@ internal class PinnedOnionAccess(
         }
     }
 
-    fun openCommands(pin: ServerProfile): MobileCommandSource? {
+    suspend fun openCommands(pin: ServerProfile): MobileCommandSource? {
         if (!current(pin)) return null
         requirePrepared(pin)
-        return core.operatorCommandSource(anchor.profile, pin, privateDirectory)
+        return transfers.commands(core, anchor.profile, pin, privateDirectory)
     }
 
     fun openTerminal(pin: ServerProfile): MobileTerminalSource? {

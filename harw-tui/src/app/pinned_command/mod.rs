@@ -371,8 +371,10 @@ impl Workspace {
         let shared = Arc::clone(&self.shared);
         let alias = alias.to_owned();
         let profile = profile.map(str::to_owned);
+        // Spawned tasks have no language of their own.
+        let language = crate::i18n::current_language();
         self.work_task = Some(self.network.spawn(async move {
-            let result = work(&*factory, &shared, &alias, profile.as_deref()).await;
+            let result = work(&*factory, &shared, &alias, profile.as_deref(), language).await;
             shared.update(|state| {
                 state.working = false;
                 state.preparing_receipt = false;
@@ -419,8 +421,9 @@ impl Workspace {
         let factory = Arc::clone(&self.factory);
         let shared = Arc::clone(&self.shared);
         let alias = alias.to_owned();
+        let language = crate::i18n::current_language();
         self.lookup_task = Some(self.network.spawn(async move {
-            let result = lookup(&*factory, &alias, &receipt, operation).await;
+            let result = lookup(&*factory, &alias, &receipt, operation, language).await;
             shared.update(|state| {
                 state.looking_up = false;
                 state.lookup = match result {
@@ -631,13 +634,18 @@ fn capture_marker(output: &Capture) -> &'static str {
     }
 }
 
-async fn connect(source: &dyn CommandSource) -> Result<OperatorCommandConnection, String> {
+/// A saved receipt names its own route, so its status never uses another one.
+async fn connect(
+    source: &dyn CommandSource,
+    receipt: Option<&OperatorCommandReceipt>,
+) -> Result<OperatorCommandConnection, String> {
     source.verify_enrollment().await?;
-    let connection = source
-        .client()
-        .connect()
-        .await
-        .map_err(|error| error.to_string())?;
+    let client = source.client();
+    let connection = match receipt {
+        Some(receipt) => client.connect_receipt(receipt).await,
+        None => client.connect().await,
+    }
+    .map_err(|error| error.to_string())?;
     source.check_current()?;
     if connection.node_id() != source.client().node_id() {
         return Err("The connection does not match the selected command source.".into());
@@ -661,10 +669,11 @@ async fn work(
     shared: &Shared,
     alias: &str,
     profile: Option<&str>,
+    language: crate::i18n::UiLanguage,
 ) -> Result<(), String> {
     let source = factory.select(alias).await?;
     let label = source_label(&*source, alias)?;
-    let mut connection = connect(&*source).await?;
+    let mut connection = connect(&*source, None).await?;
     let Some(profile) = profile else {
         let mut lines = vec![label];
         if connection.profiles().is_empty() {
@@ -688,8 +697,7 @@ async fn work(
         .iter()
         .find(|candidate| candidate.id == profile)
         .ok_or("The exact execution profile is unavailable on the selected source.")?;
-    let mut intent = source
-        .client()
+    let mut intent = connection
         .prepare(&selected.id, &selected.cwd, selected.argv.clone())
         .map_err(|error| error.to_string())?;
     let receipt = intent.receipt();
@@ -706,7 +714,9 @@ async fn work(
     let result = async {
         let accepted = connection.submit(&mut intent).await?;
         check_report(&*source, &receipt, &accepted)?;
-        update_run(shared, |run| run.report = status_report(&label, &accepted));
+        update_run(shared, |run| {
+            run.report = status_report(language, &label, &accepted)
+        });
         if connection.is_streaming() {
             loop {
                 let event = connection.next_event().await?;
@@ -744,7 +754,7 @@ async fn work(
                 .map_err(|error| *error),
         );
         run.report = match result {
-            Ok(status) => status_report(&label, &status),
+            Ok(status) => status_report(language, &label, &status),
             Err(error) => format!("{label} · stream · {}", receipt_error(error)),
         };
     });
@@ -769,6 +779,7 @@ async fn lookup(
     alias: &str,
     receipt: &OperatorCommandReceipt,
     operation: Lookup,
+    language: crate::i18n::UiLanguage,
 ) -> Result<String, String> {
     let source = factory.select(alias).await?;
     let label = source_label(&*source, alias)?;
@@ -776,7 +787,7 @@ async fn lookup(
         .client()
         .validate_receipt(receipt)
         .map_err(receipt_error)?;
-    let mut connection = connect(&*source).await?;
+    let mut connection = connect(&*source, Some(receipt)).await?;
     let status = match operation {
         Lookup::Status => connection.status(receipt).await,
         Lookup::Cancel => {
@@ -789,7 +800,7 @@ async fn lookup(
     Ok(format!(
         "{} · {}",
         operation.label(),
-        status_report(&label, &status)
+        status_report(language, &label, &status)
     ))
 }
 
@@ -811,7 +822,19 @@ fn check_report(
     Ok(())
 }
 
-fn status_report(label: &str, status: &OperatorCommandStatus) -> String {
+fn status_report(
+    language: crate::i18n::UiLanguage,
+    label: &str,
+    status: &OperatorCommandStatus,
+) -> String {
+    let sealed = if status.sealed {
+        format!(
+            " · {}",
+            crate::i18n::tr_for(language, "operation_feedback.sealed", "sealed")
+        )
+    } else {
+        String::new()
+    };
     let truncation = |truncated| if truncated { " (truncated)" } else { "" };
     let exit = status
         .exit_code
@@ -820,7 +843,7 @@ fn status_report(label: &str, status: &OperatorCommandStatus) -> String {
         .signal
         .map_or_else(String::new, |signal| format!(" · signal {signal}"));
     format!(
-        "{label} · {} · workspace {} · {:?}{exit}{signal}\nRetained stdout {}{} · stderr {}{}",
+        "{label} · {} · workspace {} · {:?}{exit}{signal}{sealed}\nRetained stdout {}{} · stderr {}{}",
         sanitize_reveal_inline(&status.profile),
         sanitize_reveal_inline(&status.cwd),
         status.state,

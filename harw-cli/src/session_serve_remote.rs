@@ -2312,6 +2312,9 @@ async fn start_remote_composed(
     } else {
         node_listener
     };
+    // Answers nothing until the listener is active.
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    crate::host_files::install_own_commands(&config.home, node_listener.device_commands());
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     let mut pending_owner_reporter = None;
     let node_listener = if let Some(instance) = &config.direct_owner_status_instance {

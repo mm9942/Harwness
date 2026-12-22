@@ -1,5 +1,9 @@
-//! Commands inside the seal of a Files connection, over the existing operator
-//! command service.
+//! Host commands over the existing operator command service.
+//!
+//! Two carriers reach it: the seal of a Files connection ([`bind`]) and a
+//! device whose message this process handles ([`DeviceCommands`]). Both use the
+//! one command authority with its grants, receipts, limits and audit, so a
+//! request id that was used on one is never started again on the other.
 //!
 //! This module has no grant, no execution path and no receipt of its own. A
 //! right to files never counts here: every call is admitted again with the
@@ -22,6 +26,9 @@ use harw_terminal::operator_command::{
 use crate::operator_command::{CommandAuthority, CommandConnection, command_event};
 use crate::owner_execution::OwnerConnection;
 
+mod device;
+pub use device::DeviceCommands;
+
 /// Commands of one connection whose output can still be read.
 const MAX_RUNS: usize = 8;
 
@@ -32,6 +39,8 @@ struct SealedCommands {
     /// of the few command places of the device while nothing runs.
     authority: CommandAuthority,
     audit: ApplicationAudit,
+    /// Whether a shell line is accepted. Only a person at the device sends one.
+    shell: bool,
     runs: Mutex<VecDeque<Run>>,
 }
 
@@ -41,26 +50,42 @@ pub(crate) fn bind(
     connection: CommandConnection,
     port: &Arc<HostConnection>,
 ) -> Option<OwnerConnection> {
-    let audit = connection
-        .host
-        .application_audit(connection.identity.tenant.as_ref())
-        .for_identity(&connection.identity);
     // The connection owns this port, so the port must not keep it alive.
     let visit = Arc::downgrade(port);
-    let (authority, owner_connection) = connection.authority(move || {
+    let (commands, owner_connection) = SealedCommands::new(connection, true, move || {
         visit
             .upgrade()
             .is_some_and(|port| port.identity_is_current())
     });
-    let bound = port.bind_host_commands(Arc::new(SealedCommands {
-        authority,
-        audit,
-        runs: Mutex::default(),
-    }));
-    if bound { owner_connection } else { None }
+    if port.bind_host_commands(commands) {
+        owner_connection
+    } else {
+        None
+    }
 }
 
 impl SealedCommands {
+    /// The only way to build one, for both carriers. The returned guard must
+    /// end with what `connected` stands for.
+    fn new(
+        connection: CommandConnection,
+        shell: bool,
+        connected: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (Arc<Self>, Option<OwnerConnection>) {
+        let audit = connection
+            .host
+            .application_audit(connection.identity.tenant.as_ref())
+            .for_identity(&connection.identity);
+        let (authority, owner_connection) = connection.authority(connected);
+        let commands = Arc::new(Self {
+            authority,
+            audit,
+            shell,
+            runs: Mutex::default(),
+        });
+        (commands, owner_connection)
+    }
+
     fn runs(&self) -> MutexGuard<'_, VecDeque<Run>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -81,6 +106,7 @@ impl SealedCommands {
         folder: &str,
         command: &RunCommand,
     ) -> Result<OperatorCommandSubmission, Refusal> {
+        accepted(self.shell, command)?;
         let access = self.authority.admit()?;
         let node = self.authority.service.node().clone();
         let available = &*self.authority.available;
@@ -117,7 +143,11 @@ impl HostCommandPort for SealedCommands {
     fn profiles(&self) -> Result<Vec<RunProfile>, HostRefusal> {
         let access = self.authority.admit().map_err(refusal)?;
         let fixed = access.ready().map_err(refusal)?;
-        let shell = access.expression_profiles().map_err(refusal)?;
+        let shell = if self.shell {
+            access.expression_profiles().map_err(refusal)?
+        } else {
+            Vec::new()
+        };
         Ok(run_profiles(fixed, shell))
     }
 
@@ -181,6 +211,14 @@ impl HostCommandPort for SealedCommands {
             Err(Refusal::Unavailable) => Err(HostRefusal::OutcomeUnknown),
             Err(error) => Err(refusal(error)),
         }
+    }
+}
+
+/// Asked before any admission, so a refused line has started nothing.
+fn accepted(shell: bool, command: &RunCommand) -> Result<(), Refusal> {
+    match command {
+        RunCommand::Shell { .. } if !shell => Err(Refusal::Denied),
+        RunCommand::Shell { .. } | RunCommand::Argv { .. } => Ok(()),
     }
 }
 
@@ -500,6 +538,19 @@ mod tests {
         });
         assert!(endless.is_ok_and(|output| output.stdout.len() == 17));
         assert_eq!(rounds, MAX_OUTPUT_BYTES / MAX_BLOCK_BYTES + 1);
+    }
+
+    #[test]
+    fn a_shell_line_needs_a_carrier_that_accepts_it() {
+        let line = RunCommand::Shell { line: "id".into() };
+        let argv = RunCommand::Argv {
+            argv: vec!["/usr/bin/uptime".into()],
+        };
+        assert_eq!(accepted(false, &line), Err(Refusal::Denied));
+        assert_eq!(accepted(true, &line), Ok(()));
+        for shell in [false, true] {
+            assert_eq!(accepted(shell, &argv), Ok(()));
+        }
     }
 
     #[test]

@@ -97,7 +97,7 @@ harw-session-remote = { path = "../../harw-session-remote" }
 harw-tailscale = { path = "../../harw-tailscale", optional = true }
 harw-tool-hosts = { path = "../../harw-tool-hosts", optional = true }
 harw-types = { path = "../../harw-types" }
-harwness-sdk = { path = "../../harwness-sdk", default-features = false, features = ["operator-command-shared-carrier", "terminal-shared-carrier", "remote-workspace-shared-carrier"], optional = true }
+harwness-sdk = { path = "../../harwness-sdk", default-features = false, features = ["operator-command-shared-carrier", "terminal-shared-carrier", "remote-workspace-shared-carrier", "cloud-files"], optional = true }
 hex = "0.4.3"
 http = "1"
 jiff = "0.2"

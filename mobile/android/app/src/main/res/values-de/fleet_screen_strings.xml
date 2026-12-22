@@ -106,6 +106,7 @@
     <string name="fleet_screen_state_outcome_unknown">Ergebnis unbekannt</string>
     <string name="fleet_screen_command_exit">Exit-Code %1$s</string>
     <string name="fleet_screen_command_signal">Signal %1$s</string>
+    <string name="fleet_screen_command_sealed">versiegelt</string>
     <string name="fleet_screen_truncated_source">An der Quelle gekürzt · %1$s</string>
     <string name="fleet_screen_output_truncated">%1$s (gekürzt)</string>
     <string name="fleet_screen_qr_camera_failed">Die Kamera konnte nicht gestartet werden. Du kannst stattdessen die Profildatei importieren.</string>

@@ -8,10 +8,14 @@
 //! Nothing about the sender is stored. After a restart its unfinished copies
 //! have no host any more and end that way.
 
-use std::path::PathBuf;
+#[cfg(feature = "onion-operator-command")]
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use harw_cloud_files::{HostCommandPort, HostPeer, OwnerCheck, Publisher};
+#[cfg(feature = "onion-operator-command")]
+use harw_node_listener::DeviceCommands;
 use harw_protocol::cloud_files_v2::{
     FrameBody, HostRefusal, HostReply, HostRequest, MAX_FILE_FRAMES_IN_FLIGHT, SealedFileFrame,
 };
@@ -49,8 +53,47 @@ pub(crate) struct Sender {
     /// Whether the message and the enrolment of its device still count.
     pub(crate) current: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) owner: OwnerCheck,
-    /// The commands that this device may run here. `None`: none at all.
+    /// The commands that this device may run here. `None`: none at all. Made by
+    /// [`own_commands`] for exactly `peer`, a new one for each message.
     pub(crate) commands: Option<Arc<dyn HostCommandPort>>,
+}
+
+/// The operator commands of the running gateway, by the directory of its hub.
+#[cfg(feature = "onion-operator-command")]
+static COMMANDS: Mutex<BTreeMap<PathBuf, DeviceCommands>> = Mutex::new(BTreeMap::new());
+
+/// The gateway calls it after mounting its operator commands. `None` removes
+/// those of an earlier one.
+#[cfg(feature = "onion-operator-command")]
+pub(crate) fn install_own_commands(home: &Path, commands: Option<DeviceCommands>) {
+    let Ok(hub) = Hub::of(home) else {
+        return;
+    };
+    let mut installed = lock(&COMMANDS);
+    match commands {
+        Some(commands) => installed.insert(hub.dir.clone(), commands),
+        None => installed.remove(&hub.dir),
+    };
+}
+
+/// What [`Sender::commands`] takes: the commands that the device behind `peer`
+/// may run on this machine now, by its own enrolment and command grants. `peer`
+/// comes from the authenticated message. `None` without operator commands, or
+/// if the device is not enrolled exactly like this.
+#[allow(dead_code)] // Called by the chat tools of the personal assistant.
+pub(crate) async fn own_commands(home: &Path, peer: &HostPeer) -> Option<Arc<dyn HostCommandPort>> {
+    #[cfg(feature = "onion-operator-command")]
+    {
+        let hub = Hub::of(home).ok()?;
+        // The lock ends with this statement, before anything is awaited.
+        let commands = lock(&COMMANDS).get(&hub.dir).cloned()?;
+        commands.port(peer).await
+    }
+    #[cfg(not(feature = "onion-operator-command"))]
+    {
+        let _ = (home, peer);
+        None
+    }
 }
 
 /// Answers one opened request. `None`: the publisher is gone.
@@ -327,5 +370,31 @@ impl Desk {
         clear.fill(0);
         let _ = std::hint::black_box(clear.as_slice());
         Some(Ok(FrameBody::Record(sealed.ok()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn without_a_gateway_with_commands_there_is_no_port()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let home = tempfile::tempdir()?;
+        let peer = HostPeer {
+            tenant: "home".to_owned(),
+            device: "phone".to_owned(),
+            end: FileEnd {
+                node: NodeId::try_from_str("phone")?,
+                fingerprint: [7; 32],
+            },
+        };
+        assert!(own_commands(home.path(), &peer).await.is_none());
+        #[cfg(feature = "onion-operator-command")]
+        {
+            install_own_commands(home.path(), None);
+            assert!(own_commands(home.path(), &peer).await.is_none());
+        }
+        Ok(())
     }
 }

@@ -103,6 +103,85 @@ fn platform_wire_receipt_keeps_both_original_keys() {
         restored.wire_token_for_source("node-a", [1; 32], "device-a", [9; 32]),
         Err(OperatorCommandError::ForeignSource)
     );
+    assert!(!restored.is_sealed());
+    assert_eq!(
+        restored
+            .with_route(true)
+            .wire_token_for_source("node-a", [1; 32], "device-a", [2; 32]),
+        Err(OperatorCommandError::Invalid)
+    );
+}
+
+#[test]
+fn the_route_survives_a_restart_and_leaves_old_tokens_unchanged() {
+    let wire = remote::Receipt {
+        request_id: "abcdefabcdefabcdefabcdefabcdefab".into(),
+        digest: [3; 32],
+    };
+    let pins = source("node-a", 1, "device-a", 2);
+    let managed = pins
+        .clone()
+        .with_enrollment(ContentDigest::of(b"initial enrollment"));
+    let old_token = format!(
+        "command1:node-a:{}:device-a:{}:{}",
+        "01".repeat(32),
+        "02".repeat(32),
+        wire.token()
+    );
+    for (own, other) in [(&pins, &managed), (&managed, &pins)] {
+        let direct = OperatorCommandReceipt::new(wire.clone(), Arc::new(own.clone()));
+        let sealed = direct.clone().with_route(true);
+        assert_eq!(sealed.token(), format!("sealed1:{}", direct.token()));
+        for (receipt, route) in [(&direct, false), (&sealed, true)] {
+            let restored =
+                OperatorCommandReceipt::parse(&receipt.token()).expect("saved reference opens");
+            assert_eq!(restored.is_sealed(), route);
+            assert_eq!(restored.token(), receipt.token());
+            assert_eq!(restored.wire(), &wire);
+            assert_eq!(restored.require_source(own), Ok(()));
+            assert_eq!(
+                restored.require_source(other),
+                Err(OperatorCommandError::ForeignSource)
+            );
+        }
+        for malformed in [
+            format!("sealed1:{}", sealed.token()),
+            format!("sealed2:{}", direct.token()),
+            sealed.token().replacen("node-a", &"a".repeat(500), 1),
+        ] {
+            assert!(matches!(
+                OperatorCommandReceipt::parse(&malformed),
+                Err(OperatorCommandError::Invalid)
+            ));
+        }
+    }
+    assert_eq!(
+        OperatorCommandReceipt::new(wire, Arc::new(pins)).token(),
+        old_token
+    );
+}
+
+#[test]
+fn the_longest_token_is_accepted_with_and_without_a_route() {
+    let longest = OperatorCommandReceipt::new(
+        remote::Receipt {
+            request_id: "abcdefabcdefabcdefabcdefabcdefab".into(),
+            digest: [3; 32],
+        },
+        Arc::new(
+            source(
+                &"n".repeat(MAX_TARGET_NODE_BYTES),
+                1,
+                &"d".repeat(MAX_CALLER_NODE_BYTES),
+                2,
+            )
+            .with_enrollment(ContentDigest::of(b"initial enrollment")),
+        ),
+    );
+    assert_eq!(longest.token().len(), MAX_TOKEN_BYTES);
+    for receipt in [longest.clone(), longest.with_route(true)] {
+        assert!(OperatorCommandReceipt::parse(&receipt.token()).is_ok());
+    }
 }
 
 #[test]

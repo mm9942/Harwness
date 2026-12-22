@@ -1209,6 +1209,13 @@ impl SessionHost {
         self.inner.is_draining()
     }
 
+    /// Whether this identity was revoked on this host. It takes no decision
+    /// lock, so currentness checks may ask it while they hold a policy lock.
+    #[must_use]
+    pub fn identity_is_revoked(&self, identity: &ClientIdentity) -> bool {
+        self.inner.is_revoked(identity)
+    }
+
     /// Order one immediate human effect with host drain and revocation. Route
     /// policy, carrier and any operation grant are checked by the effect's
     /// caller. Finish preparation before entry and release the gate before
