@@ -12,6 +12,7 @@ use super::{
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod hosted {
+    use harw_protocol::uia::AssistantSetupProposal;
     use harw_types::DeviceId;
     use serde_json::json;
     use std::{
@@ -22,12 +23,13 @@ mod hosted {
     use super::*;
     use crate::{
         personal_uia_grant::{Target, require_delegate_owner},
-        personal_uia_workbench,
+        personal_uia_workbench::{self, setup::Transfer},
         setup_cmd::{
             bootstrap,
-            flow::{Goal, exact},
+            flow::{Goal, PLAN_TTL, exact},
             journal::{Journal, Phase},
             local::{CHANGED, digest},
+            selection,
         },
     };
 
@@ -87,28 +89,38 @@ mod hosted {
         site: &Site,
         root: &File,
         args: &PlanArgs,
+        issued: i64,
     ) -> Result<Change, String> {
         let config = site.resolve(&site.document(root)?)?;
-        resolved(site, root, args, &config)
+        Ok(resolved(site, root, args, &config, issued)?.0)
     }
+
+    type Offer = (AssistantSetupProposal, ContentDigest);
 
     fn resolved(
         site: &Site,
         root: &File,
         args: &PlanArgs,
         config: &harw_config::ResolvedConfig,
-    ) -> Result<Change, String> {
+        issued: i64,
+    ) -> Result<(Change, Option<Offer>), String> {
         let device = DeviceId::try_from_str(args.device.as_deref().ok_or(UNAVAILABLE)?)
             .map_err(|_| UNAVAILABLE)?;
         let instance = args.instance.as_deref().ok_or(UNAVAILABLE)?;
         let source = if let Some(id) = args.source_receipt {
             let receipt = Journal::read(site, id)?.ok_or(CHANGED)?;
-            if receipt.review.goal != Goal::Bootstrap
-                || receipt.phase != Phase::Verified
-                || receipt.evidence != Evidence::BootstrapReady
-                || receipt.installation != Some(site.installation(root)?)
-            {
+            if receipt.phase != Phase::Verified {
                 return Err(CHANGED.into());
+            }
+            match (receipt.review.goal, receipt.evidence) {
+                (Goal::Bootstrap, Evidence::BootstrapReady)
+                    if receipt.installation == Some(site.installation(root)?) => {}
+                // This receipt only attests the mode of the same home.
+                // Recheck the whole bootstrap independently before sharing.
+                (Goal::ProtectHome, Evidence::HomePrivate)
+                    if args.definition.is_some()
+                        && receipt.review.after == Some(digest(&(site.scope, 0o700u32))?) => {}
+                _ => return Err(CHANGED.into()),
             }
             bootstrap::verified(site, root)?;
             Some((id, receipt.observed))
@@ -117,8 +129,9 @@ mod hosted {
         };
         let revision = site.revision(root, &site.document(root)?)?;
         let endpoint = endpoint(config)?;
-        Ok(Change::check(
-            digest(&(revision, &device, instance, source, endpoint))?,
+        let prior = digest(&(revision, &device, instance, source, endpoint))?;
+        let mut change = Change::check(
+            prior,
             json!({
                 "operation":if source.is_some() {"save_setup_note"} else {"verify_existing_device"},
                 "instance":instance, "device":device, "owner_proof_after_confirmation":true,
@@ -131,7 +144,33 @@ mod hosted {
                 "memory_promotion":false,"model_access":false,"changes_membership":false,
                 "grants_access":false,"requires_existing_notebook":source.is_some(),
             }),
-        ))
+        );
+        let Some(definition) = &args.definition else {
+            return Ok((change, None));
+        };
+        if args.goal != Goal::Handoff || source.is_none() {
+            return Err(CHANGED.into());
+        }
+        let request = PlanArgs {
+            goal: Goal::SelectUia,
+            definition: Some(definition.clone()),
+            provider: None,
+            model: None,
+            instance: None,
+            device: None,
+            source_receipt: None,
+            expect_proposal: None,
+        };
+        let (candidate, proposal, snapshot) =
+            selection::proposal(site, root, &request, issued.saturating_add(PLAN_TTL))?;
+        change.before = digest(&("harw.setup.handoff.proposal/v1", prior, proposal, snapshot))?;
+        change.preview["remote_setup_read"] =
+            json!("historical_handoff_and_enrolled_device_proposal");
+        change.preview["local_selection_preview"] = candidate.preview;
+        change.preview["share_with_this_enrollment_only"] = json!(proposal);
+        change.preview["changes_profile"] = json!(false);
+        change.preview["requires_new_local_plan_and_operator_approval"] = json!(true);
+        Ok((change, Some((proposal, snapshot))))
     }
 
     async fn target(
@@ -139,17 +178,22 @@ mod hosted {
         args: &PlanArgs,
         review: &Review,
         deadline: i64,
-    ) -> Result<Target, String> {
+    ) -> Result<(Target, Option<AssistantSetupProposal>), String> {
         let device = DeviceId::try_from_str(args.device.as_deref().ok_or(UNAVAILABLE)?)
             .map_err(|_| UNAVAILABLE)?;
         let instance = args.instance.as_deref().ok_or(UNAVAILABLE)?;
+        let mut offer = None;
         let target =
             Target::open_reviewed(&site.home, &device, Some(instance), |profile, config| {
-                if profile != site.profile_name
-                    || resolved(site, &site.require_root()?, args, config)?.before != review.before
-                {
+                if profile != site.profile_name {
                     return Err(CHANGED.into());
                 }
+                let (change, next) =
+                    resolved(site, &site.require_root()?, args, config, review.issued)?;
+                if change.before != review.before {
+                    return Err(CHANGED.into());
+                }
+                offer = next;
                 exact(site, args, review, deadline)
             })
             .await
@@ -158,7 +202,17 @@ mod hosted {
         if target.profile_name() != site.profile_name || !target.record().is_active() {
             return Err(CHANGED.into());
         }
-        Ok(target)
+        let proposal = match (args.definition.as_deref(), offer) {
+            (None, None) => None,
+            (Some(id), Some((proposal, snapshot)))
+                if target.record().definition.id == id
+                    && target.record().definition.digest == snapshot =>
+            {
+                Some(proposal)
+            }
+            _ => return Err(CHANGED.into()),
+        };
+        Ok((target, proposal))
     }
 
     fn device_proof(target: &Target) -> Result<ContentDigest, String> {
@@ -195,12 +249,12 @@ mod hosted {
         review: &Review,
         deadline: i64,
     ) -> Result<ContentDigest, String> {
-        let target = target(site, args, review, deadline).await?;
+        let (target, proposal) = target(site, args, review, deadline).await?;
         if let Some(source) = args.source_receipt {
             return personal_uia_workbench::setup_handoff(
                 &site.home,
                 &target,
-                source,
+                Transfer(source, proposal),
                 None,
                 || true,
             )
@@ -217,14 +271,14 @@ mod hosted {
         deadline: i64,
     ) -> Result<Evidence, String> {
         exact(site, args, review, deadline)?;
-        let target = target(site, args, review, deadline).await?;
+        let (target, proposal) = target(site, args, review, deadline).await?;
         exact(site, args, review, deadline)?;
         if let Some(source) = args.source_receipt {
             let until = jiff::Timestamp::from_second(deadline).map_err(|_| CHANGED)?;
             personal_uia_workbench::setup_handoff(
                 &site.home,
                 &target,
-                source,
+                Transfer(source, proposal),
                 Some((approved, until)),
                 || exact(site, args, review, deadline).is_ok(),
             )
@@ -246,10 +300,16 @@ mod hosted {
         deadline: i64,
     ) -> Result<(), String> {
         let source = args.source_receipt.ok_or(CHANGED)?;
-        let target = target(site, args, review, deadline).await?;
+        let (target, proposal) = target(site, args, review, deadline).await?;
         let until = jiff::Timestamp::from_second(deadline).map_err(|_| CHANGED)?;
-        personal_uia_workbench::verify_setup_handoff(&site.home, &target, source, approved, until)
-            .map_err(|_| UNAVAILABLE)?;
+        personal_uia_workbench::verify_setup_handoff(
+            &site.home,
+            &target,
+            Transfer(source, proposal),
+            approved,
+            until,
+        )
+        .map_err(|_| UNAVAILABLE)?;
         exact(site, args, review, deadline)
     }
 }
@@ -262,7 +322,7 @@ const UNSUPPORTED: &str =
     "Geräteprüfung und Übergabe benötigen ein lokales Linux-Gateway mit Onion-Unterstützung.";
 
 #[cfg(not(all(target_os = "linux", feature = "onion")))]
-pub(super) fn prepare(_: &Site, _: &File, _: &PlanArgs) -> Result<Change, String> {
+pub(super) fn prepare(_: &Site, _: &File, _: &PlanArgs, _: i64) -> Result<Change, String> {
     Err(UNSUPPORTED.into())
 }
 

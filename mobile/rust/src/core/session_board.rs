@@ -167,6 +167,7 @@ fn project(
         || inspect.expected_binding.as_ref() != Some(&scope.binding)
         || scope.session_id != status.session_id
         || scope.head != status.head
+        || status.checked_at < scope.checked_at
     {
         return None;
     }
@@ -278,6 +279,9 @@ mod tests {
         assert_eq!(board.revision, "d".repeat(64));
         assert!(board.completed.is_none() && board.blocked.is_none());
         assert!(project(&bind, &scope, &inspect, status.clone(), scope.expires_at).is_none());
+        let mut stale = status.clone();
+        stale.checked_at = Timestamp::from_second(99)?;
+        assert!(project(&bind, &scope, &inspect, stale, now).is_none());
         let mut foreign = status.clone();
         foreign.head.live = 1;
         assert!(project(&bind, &scope, &inspect, foreign, now).is_none());

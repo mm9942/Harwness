@@ -68,8 +68,21 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         }),
         began,
     )?;
+    let authority = ContentDigest::of(b"exact enrollment and coordinator");
+    let proposal = AssistantSetupProposal::SelectUia {
+        reference: ContentDigest::of(b"reviewed change"),
+        expires_at: Timestamp::from_second(now.as_second() + 60)?,
+        replaces_selection: true,
+        personal_context_on_next_start: false,
+    };
     let mut state = State {
         notes,
+        setup_proposal: Some(Pending {
+            authority,
+            source,
+            enrollment: binding.digest,
+            proposal,
+        }),
         agenda,
         enrolled: vec![binding.clone()],
         sharing: Vec::new(),
@@ -77,8 +90,10 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         scheduling: Vec::new(),
         diagnosis: Default::default(),
     };
-    let (answer, _) = project(&state, scope, &binding, expires)?;
+    let (answer, until) = project(&state, scope, &binding, expires, authority)?;
     let handoff = answer.ok_or("missing handoff")?;
+    assert!(handoff.proposal == Some(proposal));
+    assert_eq!(until, proposal.expires_at());
     let row = handoff.health.as_ref().ok_or("expected health")?;
     assert!(!row.auth_file_private && row.configured_uia_installed);
     let public = serde_json::to_string(&handoff)?;
@@ -89,13 +104,26 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         enrollment: 4,
         ..binding.clone()
     };
-    assert!(
-        project(&state, scope, &sibling, expires)?
-            .0
-            .ok_or("handoff")?
-            .health
-            .is_none()
-    );
+    let other = project(
+        &state,
+        scope,
+        &sibling,
+        expires,
+        ContentDigest::of(b"another enrollment"),
+    )?
+    .0
+    .ok_or("handoff")?;
+    assert!(other.health.is_none() && other.proposal.is_none());
+    let altered = project(
+        &state,
+        scope,
+        &binding,
+        expires,
+        ContentDigest::of(b"another epoch"),
+    )?
+    .0
+    .ok_or("handoff")?;
+    assert!(altered.health.is_some() && altered.proposal.is_none());
     let latest = state
         .agenda
         .reserve(&schedule, &binding, &state.notes, now)?
@@ -108,13 +136,17 @@ fn shared_health_requires_exact_live_source_device_and_latest_success()
         now,
     )?;
     assert!(
-        project(&state, scope, &binding, expires)?
+        project(&state, scope, &binding, expires, authority)?
             .0
             .ok_or("handoff")?
             .health
             .is_none()
     );
     state.notes.apply(&id, 1, NoteChange::Delete, now)?;
-    assert!(project(&state, scope, &binding, expires)?.0.is_none());
+    assert!(
+        project(&state, scope, &binding, expires, authority)?
+            .0
+            .is_none()
+    );
     Ok(())
 }

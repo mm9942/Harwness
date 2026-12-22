@@ -6,6 +6,7 @@ use crate::{
     session_serve_remote::tests::fixture_key,
 };
 use harw_node_listener::identity::REGISTRY_FILE;
+use harw_plan::{FilePlanStore, PlanId, PlanStore};
 use harw_session_host::{ConnectionId, caps_for_tier, gateway_caps_for_tier};
 use harw_types::{
     ApprovalActor, AuthStrength, DeviceId, IngressSurface, Principal, PrincipalKind, SessionId,
@@ -147,6 +148,37 @@ fn owner_device_membership_workspace_epoch_and_pins_are_independent() -> Test {
         connection: ConnectionId::next(),
         agent: None,
     };
+    let select = |row: &mut lease::Lease| -> Test {
+        fs::create_dir_all(cwd.join(".harw"))?;
+        fs::write(
+            cwd.join(".harw/config.toml"),
+            "[tools.plan]\nenabled = true\npersist = true\n",
+        )?;
+        let plans = FilePlanStore::new(cwd.join(".harw/plans/default"))?;
+        plans.create_for_tenant(
+            PlanId::new("selected"),
+            "Fixture".into(),
+            Some(member.tenant.clone()),
+            "human:fixture",
+        )?;
+        harw_home::trust_project(&source.home, &cwd)?;
+        row.grant.selection = Selection {
+            goal: None,
+            plan: Some("selected".into()),
+            board: None,
+        };
+        row.grant.digest = with_selection(
+            &source.home,
+            &source.owner.profile,
+            &cwd,
+            Some(&member.tenant),
+            &row.grant.selection,
+            &row.grant.alias_key,
+            |rows| Ok(rows.digest),
+        )?;
+        Ok(())
+    };
+    select(&mut row)?;
     assert!(!source.admitted(&identity, 7));
     let held = lease::publish(&source.directory, &row)?;
     assert!(source.admitted(&identity, 7));
@@ -165,6 +197,13 @@ fn owner_device_membership_workspace_epoch_and_pins_are_independent() -> Test {
     row.recipient = source
         .owner
         .recipient(&source.home, &source.directory, &member, &cwd)?;
+    let old_digest = row.grant.digest.clone();
+    select(&mut row)?;
+    let current_digest = std::mem::replace(&mut row.grant.digest, old_digest);
+    let stale = lease::publish(&source.directory, &row)?;
+    assert!(!source.admitted(&identity, 7));
+    drop(stale);
+    row.grant.digest = current_digest;
     let _next = lease::publish(&source.directory, &row)?;
     assert!(source.admitted(&identity, 7));
     let replacement = remote.join("rotated");

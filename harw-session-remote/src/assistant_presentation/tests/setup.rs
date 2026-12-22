@@ -20,6 +20,7 @@ fn request() -> TestResult<AssistantSetupRequest> {
         instance: row.instance,
         definition: row.definition,
         config_revision: row.config_revision,
+        include_proposal: false,
     })
 }
 
@@ -34,6 +35,7 @@ fn reply(request: &AssistantSetupRequest) -> TestResult<AssistantSetupReply> {
         expires_at: "2030-01-01T00:00:00Z".parse()?,
         handoff: Some(AssistantSetupHandoff {
             handed_off_at: observed,
+            proposal: None,
             health: Some(AssistantSetupHealth {
                 observed_at: observed,
                 local_configuration_valid: true,
@@ -69,6 +71,51 @@ fn setup_negotiates_only_a_single_observe_visit() {
         .features
         .push(ASSISTANT_PRESENTATION_FEATURE.to_owned());
     assert!(!negotiated(&wrong, &options));
+}
+
+#[test]
+fn setup_proposal_is_opt_in_bounded_and_never_accepts_an_effect() -> TestResult {
+    let mut target = request()?;
+    assert!(json!(target).get("include_proposal").is_none());
+    let mut response = reply(&target)?;
+    let expiry = "2026-01-01T00:02:00Z".parse()?;
+    response.expires_at = expiry;
+    response.handoff.as_mut().ok_or("handoff")?.proposal =
+        Some(harw_protocol::uia::AssistantSetupProposal::SelectUia {
+            reference: harw_types::ContentDigest::of(b"comparison only"),
+            expires_at: expiry,
+            replaces_selection: false,
+            personal_context_on_next_start: true,
+        });
+    assert!(response.validate_for(&target).is_err());
+    target.include_proposal = true;
+    response.validate_for(&target)?;
+    let mut too_late = response.clone();
+    too_late.expires_at = "2026-01-01T00:02:01Z".parse()?;
+    assert!(too_late.validate_for(&target).is_err());
+    let mut far = json!(response);
+    far["handoff"]["proposal"]["expires_at"] = json!("2027-01-01T00:02:00Z");
+    assert!(
+        serde_json::from_value::<AssistantSetupReply>(far)?
+            .validate_for(&target)
+            .is_err()
+    );
+    for field in [
+        "confirm",
+        "approve_effect",
+        "secret",
+        "url",
+        "definition",
+        "command",
+    ] {
+        let mut extra = json!(response);
+        extra["handoff"]["proposal"][field] = json!("forbidden");
+        assert!(serde_json::from_value::<AssistantSetupReply>(extra).is_err());
+    }
+    let mut apply = json!(response);
+    apply["handoff"]["proposal"]["step"] = json!("apply");
+    assert!(serde_json::from_value::<AssistantSetupReply>(apply).is_err());
+    Ok(())
 }
 
 #[tokio::test]

@@ -22,7 +22,9 @@ use harw_ops::workbench::agenda::{
 };
 use harw_protocol::uia::AssistantInstanceRef;
 use harw_session_host::{
-    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+    HostError,
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantState,
 };
 use harw_types::{ContentDigest, DeviceId};
@@ -80,6 +82,7 @@ struct Mount<'a> {
 struct Owner<'a> {
     home: &'a Path,
     dir: &'a File,
+    catalog: &'a PersonalUiaCatalog,
     target: &'a Target,
     record: &'a PersonalUiaRecord,
     epoch: NonZeroU64,
@@ -224,7 +227,7 @@ fn authorized_owner<R>(
     mount: Option<Mount<'_>>,
     operation: impl FnOnce(&Owner<'_>) -> Result<R, HostError>,
 ) -> Result<R, HostError> {
-    target.with_current_work_directory_at_live_epoch(|dir, _, record, epoch| {
+    target.with_current_work_directory_at_live_epoch(|dir, catalog, record, epoch| {
         if !record.is_active()
             || mount.is_some_and(|expected| {
                 target.remote_dir() != expected.remote
@@ -246,6 +249,7 @@ fn authorized_owner<R>(
             let owner = Owner {
                 home,
                 dir,
+                catalog,
                 target,
                 record,
                 epoch,
@@ -296,11 +300,13 @@ fn setup_content(source: ContentDigest) -> harw_knowledge::workbench::assistant:
 pub(crate) fn setup_handoff(
     home: &Path,
     target: &Target,
-    source: ContentDigest,
+    transfer: impl Into<setup::Transfer>,
     approval: Option<(ContentDigest, Timestamp)>,
     current: impl Fn() -> bool,
 ) -> Result<ContentDigest, HostError> {
     use harw_knowledge::workbench::assistant::{Author, NoteChange};
+    let transfer = transfer.into();
+    let source = transfer.0;
     let id =
         harw_types::WorkId::try_from_str(&format!("setup-{source}")).map_err(|_| unavailable())?;
     let content = setup_content(source);
@@ -315,9 +321,14 @@ pub(crate) fn setup_handoff(
             &id,
             &content,
         ))?;
+        let (proof, pending) = transfer.approval(proof, owner, &binding)?;
         let Some((expected, until)) = approval else {
             return Ok(proof);
         };
+        let until = transfer
+            .1
+            .map_or(until, |item| until.min(item.expires_at()));
+        owner.require_live(until)?;
         if expected != proof || !current() {
             return Err(HostError::Revoked);
         }
@@ -334,7 +345,13 @@ pub(crate) fn setup_handoff(
                 Timestamp::now(),
             )
             .map_err(|_| unavailable())?;
-        if !receipt.replay {
+        // A fresh transfer may add a separately approved comparison to
+        // the latest immutable note. It cannot revive a previous handoff.
+        if pending.is_some() && setup::latest(&session.state).map(|(_, id)| id) != Some(source) {
+            return Err(HostError::Revoked);
+        }
+        if !receipt.replay || (pending.is_some() && pending != session.state.setup_proposal) {
+            session.state.setup_proposal = pending;
             owner.require_live(until)?;
             if !current() {
                 return Err(HostError::Revoked);
@@ -344,7 +361,7 @@ pub(crate) fn setup_handoff(
         Ok(proof)
     })?;
     if let Some((_, until)) = approval {
-        verify_setup_handoff(home, target, source, proof, until)?;
+        verify_setup_handoff(home, target, transfer, proof, until)?;
         if !current() {
             return Err(HostError::Revoked);
         }
@@ -357,12 +374,14 @@ pub(crate) fn setup_handoff(
 pub(crate) fn verify_setup_handoff(
     home: &Path,
     target: &Target,
-    source: ContentDigest,
+    transfer: impl Into<setup::Transfer>,
     proof: ContentDigest,
     until: Timestamp,
 ) -> Result<(), HostError> {
     use harw_knowledge::workbench::assistant::Author;
 
+    let transfer = transfer.into();
+    let source = transfer.0;
     authorized_owner(home, target, None, |owner| {
         owner.require_live(until)?;
         let session = Session::existing(owner.dir, owner.scope)?.ok_or(HostError::Revoked)?;
@@ -378,8 +397,10 @@ pub(crate) fn verify_setup_handoff(
             &id,
             &content,
         ))?;
+        let (readback, pending) = transfer.approval(readback, owner, &binding)?;
         let note = session.state.notes.get(&id).ok_or(HostError::Revoked)?;
         if readback != proof
+            || (pending.is_some() && pending != session.state.setup_proposal)
             || note.current.revision != 1
             || note.current.content.as_ref() != Some(&content)
             || note.current.author != (Author::Setup { receipt: source })

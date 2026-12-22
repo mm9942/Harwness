@@ -35,6 +35,7 @@ fn fixture(root: &Path, now: Timestamp, epoch: u64) -> TestResult<Occurrence> {
         &Action::Research {
             url: "https://docs.rs/example/".into(),
             term: "version".into(),
+            source_turn: None,
             interval_seconds: 300,
             max_runs: 2,
             notify_changes: false,

@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub(crate) mod authority;
+pub(crate) mod backup;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod internal;
 pub(crate) mod operator;

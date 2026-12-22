@@ -65,7 +65,8 @@ pub use scheduling::{
     AssistantSchedulingRequest, AssistantSchedulingResult,
 };
 pub use setup::{
-    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupReply, AssistantSetupRequest,
+    AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupProposal, AssistantSetupReply,
+    AssistantSetupRequest,
 };
 pub use workbench::{
     ASSISTANT_NOTE_BYTES, ASSISTANT_WORKBENCH_PAGE, AssistantNoteAuthor, AssistantNoteRow,

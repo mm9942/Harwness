@@ -57,6 +57,16 @@ struct Proposal {
     _commit_on_staged: bool,
 }
 
+impl Participant {
+    pub(in crate::onion_rollover) fn storage_paths(&self) -> [&PathBuf; 3] {
+        [
+            &self.authority_directory,
+            &self.journal_directory,
+            &self.recovery_directory,
+        ]
+    }
+}
+
 impl Controller {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let invalid = "invalid Client controller configuration";

@@ -95,6 +95,7 @@ async fn delivery_rechecks_grant_creator_attachment_and_head() -> TestResult {
     let inspect = empty.inspection(&bind)?;
     let reply = client.plan_status(inspect.clone()).await?;
     assert!(reply.goal.is_some());
+    assert!(client.plan_status(inspect.clone()).await.is_err());
     let mut writes = 0;
     let mut publish = || {
         writes += 1;
@@ -108,9 +109,13 @@ async fn delivery_rechecks_grant_creator_attachment_and_head() -> TestResult {
             .is_err()
     );
     grant.0.store(true, Ordering::Release);
+    let fresh = client.plan_status(bind.clone()).await?;
+    let inspect = fresh.inspection(&bind)?;
     let mut changed = inspect.clone();
     changed.head.durable = changed.head.durable.saturating_add(1);
     assert!(client.plan_status(changed).await.is_err());
+    assert!(client.plan_status(inspect.clone()).await.is_err());
+    let inspect = client.plan_status(bind.clone()).await?.inspection(&bind)?;
     client.detach(session.clone()).await?;
     assert!(
         client

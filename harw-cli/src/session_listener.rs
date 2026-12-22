@@ -46,7 +46,7 @@
 #[path = "session_listener_internal_probe.rs"]
 mod internal_probe;
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
-pub(crate) use internal_probe::{ManagedProbePair, recipient_journal};
+pub(crate) use internal_probe::{ManagedProbePair, managed_backup_probe, recipient_journal};
 #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
 pub(crate) use internal_probe::{
     MemoryPins, MemoryRoute, memory_source_pins, open_memory_route, open_peer_route,

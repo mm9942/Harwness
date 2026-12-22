@@ -172,6 +172,7 @@ async fn local_api_requires_exact_review_and_suppresses_a_revoked_late_reply() -
         .as_str()
         .ok_or("missing local model preview")?;
     assert_eq!(preview["processor"]["provider"], PROVIDER);
+    assert!(preview["persona_digest"].is_null());
     assert!(!preview.to_string().contains(REMEMBERED));
     assert!(
         command(&home, "local", first, &ask, "Altered question", Some(token))
@@ -187,6 +188,7 @@ async fn local_api_requires_exact_review_and_suppresses_a_revoked_late_reply() -
     assert!(wire.to_string().contains(REMEMBERED));
     assert!(!wire.to_string().contains(PHONE));
     assert!(!wire.to_string().contains(INSTANCE));
+    assert!(!wire.to_string().contains(persona::PERSONA_NAME));
     let replay = command(&home, "local", first, &ask, QUESTION, Some(token)).await?;
     assert_eq!(replay["state"], "replayed");
     assert_eq!(replay["sent_again"], false);
@@ -201,6 +203,38 @@ async fn local_api_requires_exact_review_and_suppresses_a_revoked_late_reply() -
             .await
             .is_err()
     );
+
+    let styled = [ask.as_slice(), &["--persona"]].concat();
+    let id = Some("styled");
+    let review = command(&home, "local", id, &styled, QUESTION, None).await?;
+    assert!(review["persona_digest"].is_string());
+    let consent = review["confirmation"]
+        .as_str()
+        .ok_or("missing persona approval")?;
+    assert!(
+        command(&home, "local", id, &ask, QUESTION, Some(consent))
+            .await
+            .is_err()
+    );
+    assert!(
+        command(&home, "private", id, &styled, QUESTION, None)
+            .await
+            .is_err()
+    );
+    assert!(mock.requests.try_recv().is_err());
+    command(&home, "local", id, &styled, QUESTION, Some(consent)).await?;
+    let sent = next_request(&mut mock.requests).await?.to_string();
+    assert!(sent.contains(persona::PERSONA_NAME));
+    assert!(sent.contains("fixture persona delivery style"));
+    assert!(!sent.contains("generic private job description"));
+    assert!(!sent.contains(INSTANCE));
+    let prior = [ask.as_slice(), &["--previous", "styled"]].concat();
+    assert!(
+        command(&home, "local", Some("reuse"), &prior, QUESTION, None)
+            .await
+            .is_err()
+    );
+    assert!(mock.requests.try_recv().is_err());
 
     let (release, hold) = oneshot::channel();
     *mock.reply_gate.lock().map_err(|_| "reply gate")? = Some(ModelReply::Paused(hold));

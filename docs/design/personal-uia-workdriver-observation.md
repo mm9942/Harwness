@@ -32,6 +32,8 @@ harw --home "$STAGE_HOME" --json uia workbench --device "$PHONE_A" \
 
 Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list. Reading the workbench starts no work, creates no reminders and copies no result into memory.
 
+With `onion-internal-probe`, pass the exact `ticket.work_id` from an approved [peer review](../planning/pr180-persistent-uia/19a-peer-runtime.md). The same device needs its original delegation, including observation and approval opt-in. The origin must still have the selected plan revision in the current project. A `peer_origin_receipt` reports the last local receipt. A `peer_recipient_receipt` also checks the local job. Revision and update time are null at the origin and for cancellation before admission. An unresolved mutation or expired placement gives `outcome_unknown`. Use the separate peer command for reconciliation. The workbench never contacts the other owner.
+
 ## Review a stop from local work
 
 Start in the approved workspace. Use the same originating Owner device,

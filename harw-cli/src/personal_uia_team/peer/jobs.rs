@@ -264,6 +264,29 @@ fn project(row: &Entry, job: &StoredJob) -> TeamResult<State> {
     }
 }
 
+// A workbench read cannot reconcile the journal. Only report an already
+// recorded recipient receipt that agrees with the exact current job.
+pub(super) fn receipt_job(journal: &Journal, row: &Entry) -> TeamResult<Option<StoredJob>> {
+    if row.side != Side::Recipient {
+        return Err(TeamError::Denied);
+    }
+    let job = latest(&JobStore::new(&journal.root), row)?;
+    match &job {
+        None if row.status() == State::CancelledBeforeAdmission => {}
+        Some(job) => {
+            let actual = project(row, job)?;
+            if actual != row.status()
+                && !matches!((row.status(), actual),
+                    (State::Placed { placement: prior }, State::Uncertain { placement }) if prior == placement)
+            {
+                return Err(TeamError::Conflict);
+            }
+        }
+        None => return Err(TeamError::Denied),
+    }
+    Ok(job)
+}
+
 fn persist(
     journal: &mut Journal,
     index: usize,

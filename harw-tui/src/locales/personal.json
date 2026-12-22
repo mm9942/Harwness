@@ -983,6 +983,30 @@
     "vi": "Ảnh chụp trạng thái cục bộ · {time}",
     "hi": "स्थानीय स्थिति · {time}"
   },
+  "personal.setup_proposal": {
+    "en": "Use this UIA at next start? Replace selection · {replace} · Personal context · {context} · Until {time}",
+    "de": "Diese UIA ab dem nächsten Start verwenden? Auswahl ersetzen · {replace} · Persönlicher Kontext · {context} · Bis {time}",
+    "es": "¿Usar esta UIA en el próximo inicio? Sustituir selección · {replace} · Contexto personal · {context} · Hasta {time}",
+    "fr": "Utiliser cette UIA au prochain démarrage ? Remplacer la sélection · {replace} · Contexte personnel · {context} · Jusqu’à {time}",
+    "pt": "Usar esta UIA na próxima inicialização? Substituir seleção · {replace} · Contexto pessoal · {context} · Até {time}",
+    "ja": "次回の起動からこの UIA を使いますか？ 選択の置き換え · {replace} · 個人コンテキスト · {context} · 期限 {time}",
+    "zh-CN": "下次启动时使用此 UIA？替换当前选择 · {replace} · 个人上下文 · {context} · 截至 {time}",
+    "ko": "다음 시작부터 이 UIA를 사용할까요? 선택 변경 · {replace} · 개인 컨텍스트 · {context} · 기한 {time}",
+    "vi": "Dùng UIA này ở lần khởi động tới? Thay lựa chọn · {replace} · Ngữ cảnh cá nhân · {context} · Đến {time}",
+    "hi": "अगली बार शुरू होने पर यह UIA इस्तेमाल करें? चयन बदलें · {replace} · निजी संदर्भ · {context} · समय सीमा {time}"
+  },
+  "personal.setup_review": {
+    "en": "The local operator must review a new plan and approve the change separately.",
+    "de": "Der lokale Operator muss einen neuen Plan prüfen und die Änderung gesondert freigeben.",
+    "es": "El operador local debe revisar un plan nuevo y aprobar el cambio por separado.",
+    "fr": "L’opérateur local doit examiner un nouveau plan et approuver la modification séparément.",
+    "pt": "O operador local precisa revisar um novo plano e aprovar a alteração separadamente.",
+    "ja": "ローカルの管理者が新しい計画を確認し、変更を別途承認する必要があります。",
+    "zh-CN": "本地操作员需审核新计划，并单独批准更改。",
+    "ko": "로컬 운영자가 새 계획을 검토한 뒤 변경을 별도로 승인해야 합니다.",
+    "vi": "Người vận hành cục bộ phải xem xét kế hoạch mới và phê duyệt thay đổi riêng.",
+    "hi": "स्थानीय ऑपरेटर को नई योजना की समीक्षा करके बदलाव की अलग से मंज़ूरी देनी होगी।"
+  },
   "personal.setup_missing": {
     "en": "No local observations shared.",
     "de": "Keine lokalen Prüfergebnisse geteilt.",

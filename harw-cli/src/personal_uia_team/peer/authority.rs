@@ -22,7 +22,38 @@ pub(super) struct Owner<'a> {
     device_grant: Option<(NonZeroU64, Timestamp)>,
 }
 
-impl Owner<'_> {
+impl<'a> Owner<'a> {
+    pub fn new(home: &'a Path, target: &'a Target, epoch: NonZeroU64) -> Self {
+        let member = target.member();
+        Self {
+            home,
+            target,
+            epoch,
+            binding: Binding {
+                device: member.device.clone(),
+                membership_revision: member.issued_revision,
+                device_key: member.key_fingerprint,
+            },
+            device_grant: None,
+        }
+    }
+
+    // Called with policy, membership, epoch and catalog held in that order.
+    // The exact delegation bundle also requires ObserveActivity.
+    pub fn with_delegation<T>(
+        mut self,
+        operation: impl FnOnce(&Self) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let device = self.target.current_delegate_grant()?;
+        self.device_grant = Some((device.revision, device.expires_at));
+        self.target.with_current_delegate_grant(
+            self.epoch,
+            device.revision,
+            device.expires_at,
+            || operation(&self),
+        )
+    }
+
     pub fn live(&self) -> bool {
         harw_home::active_profile_name(self.home) == self.target.profile_name()
             && require_local_writer(self.target).is_ok()
@@ -73,18 +104,7 @@ pub(super) fn with_owner<T>(
             let under_epoch = || {
                 catalog.with_exact_records(&[record], || {
                     require_local_writer(target)?;
-                    let member = target.member();
-                    let mut owner = Owner {
-                        home,
-                        target,
-                        epoch,
-                        binding: Binding {
-                            device: member.device.clone(),
-                            membership_revision: member.issued_revision,
-                            device_key: member.key_fingerprint,
-                        },
-                        device_grant: None,
-                    };
+                    let owner = Owner::new(home, target, epoch);
                     let apply = |owner: &Owner<'_>| {
                         if !owner.live() {
                             return Err(TeamError::Denied);
@@ -96,17 +116,10 @@ pub(super) fn with_owner<T>(
                     // accounting after delegation expires. Membership alone
                     // gives no administration rights.
                     if local_administration {
-                        require_delegate_owner(target.remote_dir(), member)?;
+                        require_delegate_owner(target.remote_dir(), target.member())?;
                         return Ok(apply(&owner));
                     }
-                    let device = target.current_delegate_grant()?;
-                    owner.device_grant = Some((device.revision, device.expires_at));
-                    target.with_current_delegate_grant(
-                        epoch,
-                        device.revision,
-                        device.expires_at,
-                        || Ok(apply(&owner)),
-                    )
+                    owner.with_delegation(|owner| Ok(apply(owner)))
                 })
             };
             match host {

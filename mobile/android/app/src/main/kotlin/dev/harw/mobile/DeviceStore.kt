@@ -28,7 +28,10 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
     private val workspaceAgentFile = AtomicFile(File(context.noBackupFilesDir, "workspace-agent-v1.aes"))
-    private val personalUiaRecoveryFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-v1.aes"))
+    private val personalUiaRecoveryFiles = arrayOf(
+        AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-v1.aes")),
+        AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-alt-v1.aes")),
+    )
     private val personalUiaNoticesFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-notices-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val dodPolicyFile = AtomicFile(File(context.noBackupFilesDir, "dod-alert-policies-v1.aes"))
@@ -80,7 +83,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     }
 
     fun readSessionProfiles(): SessionProfileCatalog = profileFile.readIfPresent { input ->
-        SessionProfileCatalog.decode(readBoundedStateBytes(input))
+        SessionProfileCatalog.decode(readBoundedStateBytes(input, SessionProfileCatalog.MaxStoredBytes))
     } ?: SessionProfileCatalog()
 
     fun saveSessionProfiles(expected: SessionProfileCatalog, next: SessionProfileCatalog) {
@@ -95,32 +98,8 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
                 personalUiaNoticesFile.deleteChecked()
             }
         }
-        val encoded = next.encode()
-        // The recovery owner includes the catalog row ID. A later switch back
-        // to the same row must not revive the previous visit after process death.
-        val switching = expected.active != next.active
-        val sealedRecovery = if (switching) {
-            personalUiaRecoveryFile.readIfPresent(::readBoundedStateBytes)
-        } else null
-        try {
-            profileFile.writeAtomically(encoded, durableDirectory = true) {
-                if (switching) clearPersonalUiaRecovery()
-            }
-        } catch (failure: Exception) {
-            // Recover an interrupted send only if the old selector provably
-            // survived the failed write. Keep the checkpoint encrypted throughout.
-            if (sealedRecovery != null) {
-                try {
-                    if (readSessionProfiles() == expected) {
-                        personalUiaRecoveryFile.writeAtomically(sealedRecovery, durableDirectory = true)
-                    }
-                } catch (restore: Exception) {
-                    failure.addSuppressed(restore)
-                }
-            }
-            throw failure
-        } finally {
-            sealedRecovery?.fill(0)
+        expected.commitWithRecovery(next, erase = { slot -> personalUiaRecoveryFiles[slot].deleteChecked() }) {
+            profileFile.writeAtomically(it, durableDirectory = true)
         }
     }
 
@@ -133,15 +112,28 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         fleetOriginFile.writeAtomically(bytes, durableDirectory = true)
     }
 
-    override fun hasPersonalUiaRecovery(): Boolean = atomicFileExists(personalUiaRecoveryFile.baseFile)
+    override fun hasPersonalUiaRecovery(): Boolean =
+        atomicFileExists(personalUiaRecoveryFiles[readSessionProfiles().recoverySlot].baseFile)
 
-    override fun readPersonalUiaRecovery(): ByteArray? =
-        readProtectedState(personalUiaRecoveryFile, MaxPersonalUiaRecoveryBytes, PersonalUiaRecoveryAssociatedData)
+    override fun readPersonalUiaRecovery(): ByteArray? {
+        val catalog = readSessionProfiles()
+        return readProtectedState(
+            personalUiaRecoveryFiles[catalog.recoverySlot], MaxPersonalUiaRecoveryBytes,
+            catalog.recoveryAssociatedData(PersonalUiaRecoveryAssociatedData),
+        )
+    }
 
-    override fun writePersonalUiaRecovery(plain: ByteArray) =
-        writeProtectedState(personalUiaRecoveryFile, plain, MaxPersonalUiaRecoveryBytes, PersonalUiaRecoveryAssociatedData)
+    override fun writePersonalUiaRecovery(plain: ByteArray) {
+        val catalog = readSessionProfiles()
+        check(catalog.active != null)
+        writeProtectedState(
+            personalUiaRecoveryFiles[catalog.recoverySlot], plain, MaxPersonalUiaRecoveryBytes,
+            catalog.recoveryAssociatedData(PersonalUiaRecoveryAssociatedData),
+        )
+    }
 
-    override fun clearPersonalUiaRecovery() = personalUiaRecoveryFile.deleteChecked()
+    override fun clearPersonalUiaRecovery() =
+        personalUiaRecoveryFiles[readSessionProfiles().recoverySlot].deleteChecked()
 
     fun readPersonalUiaNotices(): PersonalUiaCompletionNotices {
         val bytes = readProtectedState(personalUiaNoticesFile, MaxPersonalUiaNoticeBytes, PersonalUiaNoticesData)
@@ -223,7 +215,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private fun dodWakeData(): ByteArray {
         check(!hasPendingReset())
         val active = checkNotNull(readSessionProfiles().active)
-        val wrapped = checkNotNull(identityFile.readIfPresent(::readBoundedStateBytes))
+        val wrapped = checkNotNull(identityFile.readIfPresent { readBoundedStateBytes(it) })
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         digest.update("$KeyAlias:dod-wake-v1".encodeToByteArray())
         digest.update(SessionProfileCatalog(listOf(active), active.id).encode())
@@ -368,13 +360,13 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private fun readBoundedStateDocument(input: InputStream): String =
         readBoundedStateBytes(input).decodeToString(throwOnInvalidSequence = true)
 
-    private fun readBoundedStateBytes(input: InputStream): ByteArray {
+    private fun readBoundedStateBytes(input: InputStream, limit: Int = MaxStateDocumentBytes): ByteArray {
         val bytes = java.io.ByteArrayOutputStream()
         val chunk = ByteArray(8 * 1024)
         while (true) {
             val count = input.read(chunk)
             if (count < 0) break
-            require(bytes.size() + count <= MaxStateDocumentBytes)
+            require(bytes.size() + count <= limit)
             bytes.write(chunk, 0, count)
         }
         return bytes.toByteArray()
@@ -392,7 +384,9 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
             runCatching { clearDodWake() }.exceptionOrNull(),
-            runCatching { clearPersonalUiaRecovery() }.exceptionOrNull(),
+            // The profile may already be gone. Erase both slots independently.
+            runCatching { personalUiaRecoveryFiles[0].deleteChecked() }.exceptionOrNull(),
+            runCatching { personalUiaRecoveryFiles[1].deleteChecked() }.exceptionOrNull(),
             runCatching { personalUiaNoticesFile.deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodPolicyFile.deleteChecked() } }.exceptionOrNull(),
@@ -453,16 +447,11 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             .generateKey()
     }
 
-    private fun AtomicFile.writeAtomically(
-        bytes: ByteArray,
-        durableDirectory: Boolean = false,
-        beforeCommit: () -> Unit = {},
-    ) {
+    private fun AtomicFile.writeAtomically(bytes: ByteArray, durableDirectory: Boolean = false) {
         val output = startWrite()
         try {
             output.write(bytes)
             if (durableDirectory) output.fd.sync()
-            beforeCommit()
             finishWrite(output)
         } catch (error: Exception) {
             failWrite(output)

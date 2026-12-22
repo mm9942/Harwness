@@ -117,6 +117,43 @@ fn run(journal: &mut Journal, index: usize, action: Action) -> TestResult<Receip
     Ok(jobs::handle(journal, index, action, None, &|| true)?)
 }
 
+pub(crate) fn recipient_receipt_fixture(
+    home: &Path,
+    target: &Target,
+    recipient: AssistantInstanceRef,
+    revision: NonZeroU64,
+) -> TestResult<harw_job_runtime::StoredJob> {
+    let mut grant = grant()?;
+    let issuer = &mut grant.request.issuer.instance.key.scope;
+    issuer.tenant = recipient.key.scope.tenant.clone();
+    issuer.user_id = recipient.key.scope.user_id.clone();
+    grant.request.recipient.instance = recipient;
+    grant.request.recipient.config_revision = target.record().config_revision;
+    grant.recipient_grant_revision = revision;
+    let from = home.join("fixture.txt");
+    fs::write(&from, TEXT)?;
+    let local = Local {
+        home,
+        target,
+        grant: &grant,
+        command: &Operation::Authorize {
+            side: Side::Recipient,
+            from,
+        },
+    };
+    local.run_local()?;
+    let mut journal = Journal::open(target, false)?;
+    let ticket = grant.ticket()?;
+    let index = journal.index(&ticket, Side::Recipient)?;
+    assert!(workbench::summary(&journal, journal.for_work(&ticket.work_id)?).is_err());
+    let placement = run(&mut journal, index, Action::Admit)?
+        .status
+        .placement()
+        .ok_or("lease")?;
+    run(&mut journal, index, Action::Execute { placement })?;
+    Ok(JobStore::new(&journal.root).get(&ticket.work_id)?)
+}
+
 #[test]
 fn two_owners_restore_one_attempt_after_both_lost_responses() -> TestResult {
     let temp = tempfile::tempdir()?;
@@ -187,6 +224,11 @@ fn two_owners_restore_one_attempt_after_both_lost_responses() -> TestResult {
             .is_err()
     );
     assert_eq!(observed, done);
+    assert_eq!(
+        workbench::summary(&source, source.for_work(&ticket.work_id)?)?,
+        json!({"kind": "peer_origin_receipt", "state": "outcome_unknown",
+            "revision": null, "updated_at": null})
+    );
     assert_eq!(run(&mut target, b, Action::Execute { placement })?, done);
     assert_eq!(run(&mut target, b, Action::Cancel)?, done);
     assert!(jobs.get(&ticket.work_id)? == terminal);
@@ -204,6 +246,11 @@ fn two_owners_restore_one_attempt_after_both_lost_responses() -> TestResult {
     source.record(a, observed, &|| true)?;
     assert_eq!(source.entry(a)?.awaiting_receipt, None);
     source.record(a, done, &|| true)?;
+    assert_eq!(
+        workbench::summary(&source, source.for_work(&ticket.work_id)?)?,
+        json!({"kind": "peer_origin_receipt", "state": "completed",
+            "revision": null, "updated_at": null})
+    );
     assert_eq!(source.entry(a)?.charged(), TEXT.len() as u64);
     assert_eq!(target.entry(b)?.charged(), TEXT.len() as u64);
     source.entry_mut(a)?.revoked = true;

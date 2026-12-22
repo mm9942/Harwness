@@ -539,25 +539,29 @@ impl Group {
     }
 
     pub(super) fn progress(&self) -> Result<(u16, u16, u16)> {
-        let mut staged = 0;
-        let mut confirmed = 0;
+        self.progress_for(None)
+    }
+
+    pub(super) fn progress_for(&self, planned: Option<u64>) -> Result<(u16, u16, u16)> {
+        let mut progress = (0, 0, 0);
         for member in &self.members {
             let view = member.journal.current()?;
-            if !member.skipped_aborts.is_empty() {
-                continue;
-            }
-            if view.pending.is_some() {
-                staged += u16::from(view.staged);
-            } else if let Some(state) = view.completed.last() {
-                staged += state.progress.staged;
-                confirmed += state.progress.committed;
-            }
+            // A later Abort (including one still to be replayed locally)
+            // cannot hide the active Commit or its late confirmation.
+            let counts = member_progress(
+                planned.unwrap_or(view.active.generation),
+                member.joined_high_water,
+                view.active.generation,
+                view.active_handover().map(|state| state.progress),
+                view.pending
+                    .as_ref()
+                    .map(|offer| (offer.offer.candidate.generation, view.staged)),
+            )?;
+            progress.0 += counts.0;
+            progress.1 += counts.1;
+            progress.2 += counts.2;
         }
-        Ok((
-            u16::try_from(self.members.len()).map_err(|_| OUT_OF_SYNC)?,
-            staged,
-            confirmed,
-        ))
+        Ok(progress)
     }
 
     pub(super) async fn ready(&mut self, candidate: &OnionPublication) -> Result<bool> {
@@ -636,5 +640,48 @@ impl Group {
             return;
         }
         let _ = responder.send(reply);
+    }
+}
+
+fn member_progress(
+    generation: u64,
+    joined_high_water: u64,
+    active: u64,
+    commit: Option<harw_protocol::onion_rollover::HandoverProgress>,
+    pending: Option<(u64, bool)>,
+) -> Result<(u16, u16, u16)> {
+    // Recipients enrolled on this route had no part in its Commit.
+    if generation <= joined_high_water {
+        return Ok((0, 0, 0));
+    }
+    if generation == active {
+        let commit = commit.ok_or(OUT_OF_SYNC)?;
+        return Ok((1, commit.staged, commit.committed));
+    }
+    let staged = pending.is_some_and(|(target, staged)| target == generation && staged);
+    Ok((1, u16::from(staged), 0))
+}
+
+#[cfg(test)]
+mod counts {
+    use super::*;
+    use harw_protocol::onion_rollover::HandoverProgress;
+
+    #[test]
+    fn late_ack_is_specific_to_the_active_generation() -> Result<()> {
+        let commit = Some(HandoverProgress {
+            required: 1,
+            staged: 1,
+            committed: 1,
+        });
+        let pending = Some((4, true));
+        assert_eq!(member_progress(2, 1, 2, commit, pending)?, (1, 1, 1));
+        assert_eq!(member_progress(3, 1, 2, commit, pending)?, (1, 0, 0));
+        assert_eq!(member_progress(4, 1, 2, commit, pending)?, (1, 1, 0));
+        assert_eq!(member_progress(5, 1, 2, commit, None)?, (1, 0, 0));
+        assert_eq!(member_progress(2, 3, 2, None, None)?, (0, 0, 0));
+        assert_eq!(member_progress(4, 3, 2, None, pending)?, (1, 1, 0));
+        assert!(member_progress(2, 1, 2, None, None).is_err());
+        Ok(())
     }
 }

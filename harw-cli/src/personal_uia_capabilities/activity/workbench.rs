@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+#[cfg(feature = "onion-internal-probe")]
+use harw_core::admission::IDEMPOTENT_WORK_ID_PREFIX;
 use harw_session_store::trigger::TriggerJobStatus;
 use serde_json::{Value, json};
 
@@ -34,8 +36,10 @@ fn selection(ids: &[String]) -> Result<Vec<WorkId>, String> {
     for id in ids {
         let suffix = id
             .strip_prefix("trigger-")
-            .or_else(|| id.strip_prefix("work-driver-"))
-            .ok_or(UNAVAILABLE)?;
+            .or_else(|| id.strip_prefix("work-driver-"));
+        #[cfg(feature = "onion-internal-probe")]
+        let suffix = suffix.or_else(|| id.strip_prefix(IDEMPOTENT_WORK_ID_PREFIX));
+        let suffix = suffix.ok_or(UNAVAILABLE)?;
         let digest = suffix.parse::<ContentDigest>().map_err(|_| UNAVAILABLE)?;
         let work = WorkId::try_from_str(id).map_err(|_| UNAVAILABLE)?;
         if digest.to_string() != suffix || selected.contains(&work) {
@@ -65,9 +69,13 @@ pub(crate) fn snapshot(
     target
         .with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
             require_local_writer(&target)?;
-            target.with_current_activity_grant(epoch, || {
+            let read = |receipts: &[(WorkId, Value)]| {
                 let mut activities = Vec::with_capacity(selected.len());
                 for work in &selected {
+                    if let Some((_, receipt)) = receipts.iter().find(|(id, _)| id == work) {
+                        activities.push(receipt.clone());
+                        continue;
+                    }
                     let (kind, state, revision, updated) = if work.as_str().starts_with("trigger-")
                     {
                         let status = execution::workbench_status(&home, cwd, &target, epoch, work)?;
@@ -99,7 +107,17 @@ pub(crate) fn snapshot(
                     return Err(unavailable());
                 }
                 Ok(json!({"version": 1, "activities": activities}))
-            })
+            };
+            #[cfg(feature = "onion-internal-probe")]
+            if selected
+                .iter()
+                .any(|work| work.as_str().starts_with(IDEMPOTENT_WORK_ID_PREFIX))
+            {
+                return crate::personal_uia_team::peer::with_receipts(
+                    &home, &target, epoch, &selected, read,
+                );
+            }
+            target.with_current_activity_grant(epoch, || read(&[]))
         })
         .map_err(|_| UNAVAILABLE.to_owned())
 }
@@ -156,6 +174,12 @@ mod tests {
         assert!(selection(&[]).is_err());
         assert!(selection(&[cycle.clone(), cycle]).is_err());
         assert!(selection(&["trigger-../../private".to_owned()]).is_err());
+        let peer = format!("idem-{}", ContentDigest::of(b"peer"));
+        assert_eq!(
+            selection(&[peer]).is_ok(),
+            cfg!(feature = "onion-internal-probe")
+        );
+        assert!(selection(&["idem-../../private".to_owned()]).is_err());
         let many: Vec<_> = (0..=MAX_ACTIVITIES)
             .map(|n| format!("trigger-{}", ContentDigest::of(&n.to_le_bytes())))
             .collect();

@@ -232,8 +232,17 @@ Supported API routes are installed, enabled `openai-chat`, `ollama` and
 `anthropic-messages` backends with an exact one-shot route over HTTPS or
 loopback. The regular credential resolver handles configured secret
 references. An API server, including one on loopback, may log or retain
-submitted data. The local path sends only the question, selected evidence,
-one explicitly selected previous exchange if any, and fixed instructions.
+submitted data. By default the local path sends only the question, selected
+evidence, one explicitly selected previous exchange if any, and fixed
+instructions.
+
+For either local or strict offline private `ask`, add `--persona` to include
+the presentation and style of the locally installed definition. Review the
+definition and Persona digest in the preview. For an API request this also
+authorizes sending those fields to the selected provider. Hosted edits,
+learned preferences and conversation history stay separate. To continue
+from such an exchange with `--previous`, approve the same Persona again.
+
 There is no hosted conversation request, implicit history, tool execution or
 model fallback. Use `--previous question-one` in the same thread for an
 explicit continuation. Its contributing records must be reselected and

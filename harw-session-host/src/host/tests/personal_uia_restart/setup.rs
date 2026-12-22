@@ -60,6 +60,13 @@ impl AssistantSetupProvider for Provider {
             handoff: Some(AssistantSetupHandoff {
                 handed_off_at: Timestamp::UNIX_EPOCH,
                 health: None,
+                proposal: Some(harw_protocol::uia::AssistantSetupProposal::SelectUia {
+                    expires_at: Timestamp::from_second(Timestamp::now().as_second() + 120)
+                        .map_err(|_| HostError::Revoked)?,
+                    reference: ContentDigest::of(b"reviewed"),
+                    replaces_selection: false,
+                    personal_context_on_next_start: true,
+                }),
             }),
             witness: Box::new(Witness(self.current.clone())),
         })
@@ -96,6 +103,7 @@ async fn setup_requires_selected_enrollment_and_grant_through_final_write() -> T
         instance,
         definition: record.definition.clone(),
         config_revision: record.config_revision,
+        include_proposal: false,
     };
     let phone = persona_revision::observer(&fx.host, &owner, 910, Some(gate.clone())).await?;
     let mut revision = None;
@@ -121,7 +129,7 @@ async fn setup_requires_selected_enrollment_and_grant_through_final_write() -> T
     assert_eq!(reader.calls.load(Ordering::Acquire), 0);
     let (result, guard) = phone.persistent_uia_setup(request.clone()).await?;
     result.validate_for(&request)?;
-    assert!(result.handoff.is_some());
+    assert!(result.handoff.ok_or("handoff")?.proposal.is_none());
     let mut sends = 0;
     let mut transmit = || {
         sends += 1;
@@ -134,7 +142,16 @@ async fn setup_requires_selected_enrollment_and_grant_through_final_write() -> T
     reader.current.store(false, Ordering::Release);
     assert!(guard.try_release(&mut transmit).is_err());
     reader.current.store(true, Ordering::Release);
-    let (_, fresh) = phone.persistent_uia_setup(request).await?;
+    let mut extended = request.clone();
+    extended.include_proposal = true;
+    let (review, fresh) = phone.persistent_uia_setup(extended.clone()).await?;
+    review.validate_for(&extended)?;
+    assert!(review.validate_for(&request).is_err());
+    let proposal = review
+        .handoff
+        .and_then(|item| item.proposal)
+        .ok_or("proposal")?;
+    assert_eq!(review.expires_at, proposal.expires_at());
     grants.grant(
         &owner,
         Some(approved),

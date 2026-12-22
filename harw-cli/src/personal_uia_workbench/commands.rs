@@ -1,7 +1,10 @@
 //! Explicit local Owner actions. Free text is read from bounded stdin before
 //! entering the authority transaction. No note text is parsed as a schedule.
 
-use std::{io::Read, path::Path};
+use std::{
+    io::{IsTerminal as _, Read},
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, Subcommand};
 use harw_knowledge::workbench::{
@@ -13,7 +16,11 @@ use harw_ops::workbench::agenda::{
     Action, Binding, Control, MAX_WEB_BYTES, MAX_WEB_PER_DAY, Notification, Observation, Plan,
     Status, WEB_TIMEOUT_SECS,
 };
-use harw_session_host::HostError;
+use harw_protocol::uia::{AssistantOwnerWorkReference, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
+use harw_session_host::{
+    HostError, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+};
+use harw_session_store::TranscriptStore;
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -193,20 +200,24 @@ enum Command {
         #[arg(long)]
         notify_changes: bool,
     },
-    /// Prüft oder bestätigt wiederholte Abrufe einer einzigen öffentlichen HTTPS-Quelle.
+    /// Prüft eine öffentliche HTTPS-Quelle einmal aus einem bestätigten Gespräch oder wiederholt.
     Research {
         #[command(flatten)]
         schedule: Schedule,
+        /// Gesprächsbeleg aus send --export für genau einen Abruf. Bei Vorschau und Bestätigung die
+        /// unveränderte eigene Nachricht über stdin übergeben. Sie bleibt lokal.
+        #[arg(long, conflicts_with_all = ["every_seconds", "max_runs", "notify_changes"])]
+        source: Option<PathBuf>,
         /// Öffentliche HTTPS-URL ohne Zugangsdaten, Query, Fragment oder Weiterleitung.
         #[arg(long)]
         url: String,
         /// Lokaler Suchbegriff, der nie an die Quelle übertragen wird.
         #[arg(long)]
         term: String,
-        #[arg(long)]
-        every_seconds: u32,
-        #[arg(long)]
-        max_runs: u16,
+        #[arg(long, required_unless_present = "source")]
+        every_seconds: Option<u32>,
+        #[arg(long, required_unless_present = "source")]
+        max_runs: Option<u16>,
         /// Nur bei geänderten, neu gefundenen oder weggefallenen Treffern benachrichtigen.
         #[arg(long)]
         notify_changes: bool,
@@ -317,15 +328,20 @@ pub(super) async fn execute(
         let results = scheduler::run_due(home, target, None, selection.as_ref()).await?;
         return Ok(json!({"instance": args.instance, "device": args.device, "results": results}));
     }
-    let input = match &args.command {
-        Command::Create(edit) | Command::Edit { edit, .. } => {
-            Some(read_content(std::io::stdin().lock(), edit.structured)?)
+    let stdin = std::io::stdin();
+    if matches!(
+        &args.command,
+        Command::Research {
+            source: Some(_),
+            ..
         }
-        _ => None,
-    };
-    let report = with_owner(home, target, None, |owner, session| {
-        dispatch(owner, session, args.command, input)
-    })?;
+    ) && stdin.is_terminal()
+    {
+        return Err(denied(
+            "Die unveränderte Originalnachricht aus einer privaten Datei über stdin übergeben.",
+        ));
+    }
+    let report = local_command(home, target, args.command, stdin)?;
     Ok(json!({"version": 1, "instance": args.instance, "device": args.device, "result": report}))
 }
 
@@ -336,15 +352,77 @@ pub(crate) fn fixture(
     args: NotebookArgs,
     text: &[u8],
 ) -> Result<Value, HostError> {
-    let input = match &args.command {
+    local_command(home, target, args.command, text)
+}
+
+fn local_command(
+    home: &Path,
+    target: &Target,
+    command: Command,
+    text: impl Read,
+) -> Result<Value, HostError> {
+    let (input, turn) = match &command {
         Command::Create(edit) | Command::Edit { edit, .. } => {
-            Some(read_content(text, edit.structured)?)
+            (Some(read_content(text, edit.structured)?), None)
         }
-        _ => None,
+        Command::Research {
+            source: Some(path), ..
+        } => {
+            let source = crate::personal_uia_cycle::read_source(path)
+                .map_err(|_| denied("Ungültiger Gesprächsbeleg."))?;
+            let mut original = Zeroizing::new(Vec::new());
+            text.take(MAX_ASSISTANT_SUBMIT_TEXT_BYTES as u64 + 1)
+                .read_to_end(&mut original)?;
+            if original.is_empty()
+                || original.len() > MAX_ASSISTANT_SUBMIT_TEXT_BYTES
+                || ContentDigest::of(&original) != source.text_digest
+            {
+                return Err(denied(
+                    "Die Originalnachricht stimmt nicht mit dem Gesprächsbeleg überein.",
+                ));
+            }
+            (None, Some(source))
+        }
+        _ => (None, None),
     };
     with_owner(home, target, None, |owner, session| {
-        dispatch(owner, session, args.command, input)
+        dispatch(owner, session, command, input, turn)
     })
+}
+
+/// Bind only the verified origin, never the chat text, to the standing approval.
+/// The caller holds the owner, membership, epoch, catalog and exact grant fences.
+fn verified_turn(
+    owner: &Owner<'_>,
+    source: &AssistantOwnerWorkReference,
+) -> Result<ContentDigest, HostError> {
+    let coordinator = &source.instance.coordinator;
+    if source.instance.key != owner.record.instance
+        || coordinator.node != owner.record.coordinator_node
+        || coordinator.key_fingerprint != owner.record.coordinator_key
+        || coordinator.epoch != owner.epoch
+        || source.config_revision != owner.record.config_revision
+    {
+        return Err(HostError::Revoked);
+    }
+    let transcripts = TranscriptStore::new(&owner.target.instance_dir().join("transcripts"));
+    let receipt = read_persistent_uia_completed_receipt(
+        owner.catalog,
+        owner.record,
+        &transcripts,
+        owner.target.member(),
+        PersonalUiaReceiptRequest {
+            client_request_id: &source.client_request_id,
+            user_message: &source.user_message,
+            assistant_message: &source.assistant_message,
+            text_digest: source.text_digest,
+        },
+    )?;
+    digest(&(
+        "harw.personal-uia.notebook.research-turn/v1",
+        owner.epoch,
+        receipt.witness_digest(),
+    ))
 }
 
 fn dispatch(
@@ -352,6 +430,7 @@ fn dispatch(
     session: &mut Session<'_>,
     command: Command,
     input: Option<NoteContent>,
+    turn: Option<AssistantOwnerWorkReference>,
 ) -> Result<Value, HostError> {
     match command {
         Command::Enable { confirm } => return enrollment(owner, session, true, confirm.as_deref()),
@@ -514,12 +593,21 @@ fn dispatch(
         }
         Command::Research {
             schedule: input,
+            source,
             url,
             term,
             every_seconds,
             max_runs,
             notify_changes,
         } => {
+            let (source_turn, interval_seconds, max_runs) =
+                match (source, turn, every_seconds, max_runs) {
+                    (Some(_), Some(reference), None, None) if !notify_changes => {
+                        (Some(verified_turn(owner, &reference)?), 0, 1)
+                    }
+                    (None, None, Some(interval), Some(runs)) => (None, interval, runs),
+                    _ => return Err(denied("Gesprächsaufträge erlauben genau einen Abruf.")),
+                };
             let url = research::authorize(owner.home, owner.target.profile_name(), &url).map_err(
                 |_| {
                     denied("Die öffentliche HTTPS-Quelle ist für researcher-web nicht freigegeben.")
@@ -536,7 +624,8 @@ fn dispatch(
                 Action::Research {
                     url: url.as_url().to_string(),
                     term,
-                    interval_seconds: every_seconds,
+                    source_turn,
+                    interval_seconds,
                     max_runs,
                     notify_changes,
                 },
@@ -881,11 +970,22 @@ fn schedule(
                 })
             })
         };
-        return Ok(
-            json!({"state": "preview", "plan": plan, "due_local": local.to_string(),
+        let mut preview = json!({"state": "preview", "plan": plan, "due_local": local.to_string(),
             "budget": budget, "model_calls": 0, "confirmation": approval,
-            "notification_destination": "this_device_reminder_inbox"}),
-        );
+            "notification_destination": "this_device_reminder_inbox"});
+        if matches!(
+            plan.action,
+            Action::Research {
+                source_turn: Some(_),
+                ..
+            }
+        ) {
+            preview["notification_destination"] = Value::Null;
+            preview["result_destination"] = json!("notebook_history");
+            preview["budget"]["includes_conversation"] = json!(false);
+            preview["budget"]["repeats"] = json!(false);
+        }
+        return Ok(preview);
     }
     agenda
         .register(

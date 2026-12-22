@@ -824,6 +824,7 @@ impl SessionHost {
             uia_stepup: AtomicBool::new(false),
             overview: AtomicBool::new(false),
             plan_status: AtomicBool::new(false),
+            local_plan_bind: Mutex::new(None),
             plan_status_carrier: std::sync::OnceLock::new(),
             cloud_assistant: AtomicBool::new(false),
             cloud_assistant_recall: AtomicBool::new(false),
@@ -2442,6 +2443,7 @@ pub struct HostConnection {
     /// Feature `overview` was granted at hello.
     overview: AtomicBool,
     plan_status: AtomicBool,
+    local_plan_bind: Mutex<Option<Box<harw_protocol::plan_status::PlanStatusReply>>>,
     plan_status_carrier: std::sync::OnceLock<plan_status::PlanStatusGate>,
     cloud_assistant: AtomicBool,
     cloud_assistant_recall: AtomicBool,

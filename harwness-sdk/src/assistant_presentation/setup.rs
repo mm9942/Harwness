@@ -21,6 +21,26 @@ impl AssistantPresentationClient {
         &self,
         selection: &PersonalUiaSelection,
     ) -> crate::Result<AssistantSetupReply> {
+        self.read_setup(selection, false).await
+    }
+
+    /// Include the operator-reviewed next step if this enrollment holds it.
+    /// Its comparison key cannot approve or execute any local change.
+    ///
+    /// # Errors
+    /// Refuses older peers, stale epochs, changed grants and foreign selections.
+    pub async fn setup_with_proposal(
+        &self,
+        selection: &PersonalUiaSelection,
+    ) -> crate::Result<AssistantSetupReply> {
+        self.read_setup(selection, true).await
+    }
+
+    async fn read_setup(
+        &self,
+        selection: &PersonalUiaSelection,
+        include_proposal: bool,
+    ) -> crate::Result<AssistantSetupReply> {
         let view = selection
             .presentation()
             .ok_or_else(|| SdkError::invalid("assistant", "no selected Assistant"))?;
@@ -29,6 +49,7 @@ impl AssistantPresentationClient {
             instance: view.instance.clone(),
             definition: view.definition.clone(),
             config_revision: view.config_revision,
+            include_proposal,
         };
         let cancellation = ConnectCancellation::new();
         let _stop = cancellation.clone().drop_guard();

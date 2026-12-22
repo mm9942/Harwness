@@ -90,6 +90,48 @@ device. An approved handoff publishes the bootstrap reference once.
 A separately confirmed local `setup-health` schedule can inspect its
 configuration later.
 
+### Continue in the selected UIA
+
+To propose this exact installed UIA as the local profile default, include
+`--definition` in the handoff. Use a verified bootstrap receipt or, for
+this proposal only, a verified `protect-home` receipt for the same home.
+Both require a fresh local bootstrap check. The installed definition ID
+and snapshot must match the active Personal UIA.
+
+```sh
+harw --home HOME setup plan --step handoff --instance INSTANCE \
+  --device DEVICE --source-receipt RECEIPT --definition DEFINITION
+```
+
+Inspect the local selection preview and the fields approved for sharing.
+Use the two local handoff confirmations with these same arguments. This
+stores a comparison in the encrypted notebook and leaves the profile
+unchanged. In the named UIA, open Setup on that same enrolled owner device
+or use the SDK's `setup_with_proposal`. The view shows whether this would
+replace a selection, whether personal context would load on next start,
+the expiration and a comparison key. Other enrolled devices retain their
+ordinary historical view. The proposal grants no model or health access.
+
+Before the ten-minute handoff plan deadline the local operator can compare
+the proposal against the live profile and review a new plan.
+
+```sh
+harw --home HOME setup plan --step select-uia --definition DEFINITION --expect-proposal REFERENCE
+harw --home HOME setup resume --step select-uia --definition DEFINITION --expect-proposal REFERENCE --confirm PLAN
+harw --home HOME setup resume --step select-uia --definition DEFINITION --expect-proposal REFERENCE --confirm PLAN --approve-effect EFFECT
+```
+
+Use the fresh local plan token only after reviewing the comparison. Review
+the effect separately before using its approval. A changed target, changed
+configuration, changed definition or expired reference requires a new
+review. The UIA has no apply command. Its key is a comparison value and
+cannot substitute for either approval.
+
+### Schedule separate observations
+
+Health schedules still require the original bootstrap receipt. A home
+protection receipt only supports the separately reviewed proposal.
+
 ```sh
 harw uia notebook --device DEVICE --instance INSTANCE setup-health \
   --id local-health --note setup-BOOTSTRAP --revision 1 --source-receipt BOOTSTRAP \

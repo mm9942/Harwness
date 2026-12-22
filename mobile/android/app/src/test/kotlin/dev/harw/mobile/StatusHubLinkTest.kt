@@ -57,6 +57,7 @@ class StatusHubLinkTest {
         val link = review()
         val restored = SessionProfileCatalog.decode(link.next.encode())
         assertEquals(catalog.activeId, restored.activeId)
+        assertEquals(catalog.recoveryGeneration + 1L, restored.recoveryGeneration)
         assertEquals(16, restored.rows.size)
         assertTrue(catalog.rows.dropLast(1) == restored.rows.dropLast(1))
         assertTrue(parse(checkNotNull(restored.active).document) == owner.copy(ownerStatusHub = pin))

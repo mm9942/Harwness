@@ -75,7 +75,7 @@ pub(crate) struct View {
     pub(crate) staged: bool,
     pub(super) stage_until_ms: Option<u64>,
     pub(crate) checkpoint: Digest,
-    active_record: Digest,
+    pub(super) active_record: Digest,
     lineage: Digest,
     high_water: u64,
     decision_epoch: u64,
@@ -350,6 +350,42 @@ impl Journal {
         doc.pending = Some(offer.clone());
         self.replace(&bytes, &doc, || {})?;
         Ok(offer)
+    }
+
+    #[cfg(test)]
+    pub(super) fn backup_fixture_cutover(&mut self, target: &OnionLocator) -> Result<View> {
+        let aborted = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443"
+            .parse()
+            .map_err(|_| "fixture locator")?;
+        self.reserve_at(self.current()?.revision, &aborted, 100, 100, |_| Ok(()))?;
+        self.finish(
+            self.current()?.revision,
+            250,
+            DecisionKind::Abort,
+            None,
+            || {},
+        )?;
+        let next = self.reserve_at(self.current()?.revision, target, 300, 100, |_| Ok(()))?;
+        let stage = StageReceipt {
+            publication: 1,
+            challenge: [7; 32],
+            checkpoint: next
+                .offer
+                .staged_checkpoint(self.anchor()?)
+                .map_err(|_| "fixture checkpoint")?,
+            observed_at_ms: 325,
+        };
+        let revision = self.retain_stage(self.current()?.revision, stage.clone(), || Ok(()))?;
+        self.finish(
+            revision,
+            350,
+            DecisionKind::Commit {
+                drain_until_ms: 400,
+            },
+            Some(stage),
+            || {},
+        )?;
+        self.current()
     }
 
     pub(crate) fn abort(&mut self, expected: Digest) -> Result<SignedDecision> {

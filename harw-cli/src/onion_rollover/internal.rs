@@ -22,6 +22,8 @@ use super::{store::checkpoint, *};
 #[cfg(target_os = "linux")]
 pub(crate) mod recipient;
 
+#[path = "backup/internal.rs"]
+pub(super) mod key_recovery;
 pub(crate) const CONFIG_ENV: &str = "HARW_AGENT_INTERNAL_ROLLOVER_CONFIG";
 const CONFIG_LIMIT: u64 = 128 * 1024;
 const PUBLICATION_BUDGET: Duration = Duration::from_secs(600);
@@ -94,7 +96,7 @@ fn read_config(path: &Path) -> Result<(Config, PinnedSettings)> {
 }
 
 impl ProbePolicy {
-    fn matches_scope(&self, scope: &RouteScope, peer_registry: Digest) -> bool {
+    pub(crate) fn matches_scope(&self, scope: &RouteScope, peer_registry: Digest) -> bool {
         *self.peer_registry_digest.as_bytes() == peer_registry
             && scope.deployment == self.deployment
             && scope.tenant == self.tenant.as_str()
@@ -301,7 +303,7 @@ impl AgentProbeTrial {
         let view = journal.current()?;
         let operator = config
             .operator
-            .map(|plan| operator::Operator::open(plan, &journal))
+            .map(|plan| operator::Operator::open(plan, &journal, (0, 0, 0)))
             .transpose()?;
         let recovered = operator
             .as_ref()
@@ -550,11 +552,21 @@ impl AgentProbeTrial {
                     .is_ok_and(|view| candidate_active || view.active == initial.active)
             {
                 if let Some(owner) = candidate_owner.as_mut().or(recovered_owner.as_mut()) {
+                    let mut retirement = operator::ResumedRetirement::new(
+                        operator.as_deref(),
+                        initial.active.generation,
+                    );
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop.wait_for(|requested| *requested) => break,
                             _ = &mut withdrawal => break,
+                            () = retirement.tick() => {
+                                if let Err(error) = retirement.advance(&self.journal) {
+                                    tracing::warn!(error, "could not reconcile Agent Onion retirement");
+                                    break;
+                                }
+                            }
                             request = owner.next_confirmation() => {
                                 let Some(request) = request else { break };
                                 self.retain_confirmation(request);

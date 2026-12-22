@@ -363,6 +363,7 @@ mod tests {
             scope: site.scope,
             goal: Goal::Bootstrap,
             request: ContentDigest::of(b"fixture"),
+            expected: None,
             root: None,
             before: ContentDigest::of(b"missing"),
             after: None,

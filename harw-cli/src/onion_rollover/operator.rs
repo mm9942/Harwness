@@ -20,7 +20,7 @@ mod tests;
 
 pub use cli::Arguments;
 use files::{Directory, Lease};
-pub(super) use supervision::{TICK, interrupted};
+pub(super) use supervision::{ResumedRetirement, TICK, interrupted};
 
 /// Exactly one candidate per reviewed deployment. The enrolled recipient,
 /// service identity, port and authority always come from the verified journal.
@@ -28,7 +28,7 @@ pub(super) use supervision::{TICK, interrupted};
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     directory: PathBuf,
-    generation: u64,
+    pub(super) generation: u64,
     state: PathBuf,
     cache: PathBuf,
     nickname: String,
@@ -37,6 +37,41 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Offline recovery may select a supervised generation even before it
+    /// moves into the ordinary inventory. Never initialize a fresh mailbox.
+    pub(super) fn backup_storage(
+        &self,
+        anchor: Digest,
+        view: &View,
+    ) -> Result<Option<super::backup::Storage>> {
+        let directory = Directory(PrivateDirectory::open(&self.directory)?);
+        let guard = directory.lock()?;
+        if directory.online()?
+            || guard.state.emergency
+            || guard.state.phase == Phase::Withdrawn
+            || guard.state.scope != anchor
+            || guard.state.active_generation != view.active.generation
+            || guard.state.checkpoint != view.checkpoint
+            || guard.state.generation != self.generation
+            || guard.state.plan
+                != digest(&serde_json::to_vec(self).map_err(|_| "invalid operator plan")?)
+        {
+            return Err("operator approval, generation or checkpoint changed");
+        }
+        Ok(
+            (self.generation == view.active.generation).then(|| super::backup::Storage {
+                locator: view.active.locator.clone(),
+                state: self.state.clone(),
+                cache: self.cache.clone(),
+                nickname: self.nickname.clone(),
+            }),
+        )
+    }
+
+    pub(super) fn backup_paths(&self) -> [&PathBuf; 3] {
+        [&self.state, &self.cache, &self.directory]
+    }
+
     /// A future key must not be generated into an existing publication,
     /// export, or operator directory, even under a different nickname.
     pub(super) fn separate_from<'a>(
@@ -124,7 +159,9 @@ impl State {
             {
                 self.drain_until_ms = Some(drain_until_ms);
             }
-        } else if let Some(offer) = &view.pending {
+        } else if let Some(offer) = &view.pending
+            && offer.offer.candidate.generation == self.generation
+        {
             self.offer_expires_ms = Some(offer.offer.expires_at_ms);
             self.staged = view.staged;
             self.stage_until_ms = view.stage_until_ms;
@@ -150,7 +187,11 @@ pub(super) struct Operator {
 }
 
 impl Operator {
-    pub(super) fn open(plan: Plan, journal: &Journal) -> Result<Arc<Self>> {
+    pub(super) fn open(
+        plan: Plan,
+        journal: &Journal,
+        additional: (u16, u16, u16),
+    ) -> Result<Arc<Self>> {
         let view = journal.current()?;
         let next = view.next_generation()?;
         if plan.generation <= 1
@@ -211,7 +252,9 @@ impl Operator {
         let phase = if candidate {
             Phase::Ready
         } else if view.active.generation == plan.generation {
-            Phase::Retired
+            // Recover only the committed identity. The signed deadline and
+            // all required receipts still govern the retirement decision.
+            Phase::Draining
         } else if view.pending.is_some() {
             Phase::Interrupted
         } else {
@@ -238,13 +281,19 @@ impl Operator {
             drain_until_ms: None,
             staged: false,
             confirmed: false,
-            additional: (0, 0, 0),
+            additional,
             commit_requested: false,
             abort_requested: false,
             forced_retirement: false,
             emergency: false,
         };
         initial.observe(&view);
+        if phase == Phase::Draining {
+            if initial.drain_until_ms.is_none() {
+                return Err("supervised recovery lacks the signed retirement deadline");
+            }
+            initial.retirement_ready(now_ms()?);
+        }
         directory.initialize(initial)?;
         Ok(Arc::new(Self {
             directory,
@@ -259,6 +308,10 @@ impl Operator {
 
     pub(super) fn has_candidate(&self) -> bool {
         self.candidate
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.plan.generation
     }
 
     pub(super) fn drain_ms(&self) -> u64 {

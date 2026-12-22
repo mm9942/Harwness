@@ -73,6 +73,39 @@ fn restart(owner: &OwnerFixture) -> TestResult<NonZeroU64> {
 }
 
 #[test]
+fn corrupt_notebook_reports_failure_but_other_instance_delivers_once() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (owner, origin, _, expiry, epoch) = enroll(root.path())?;
+    schedule(&owner, &origin, expiry)?;
+    let id = add_instance_with_grant(&owner.remote, &owner.record, origin.member(), epoch, expiry)?;
+    let other = owner.authhub.block_on(Target::open(
+        &owner.home,
+        &origin.member().device,
+        Some(id.as_str()),
+    ))?;
+    let damaged = other.instance_dir().join("personal-notebook.v1");
+    private_file(&damaged, b"broken")?;
+    let mut mounted = [
+        instance(other.record(), epoch),
+        instance(&owner.record, epoch),
+    ];
+    for _ in 0..2 {
+        assert!(
+            owner
+                .authhub
+                .block_on(tick(&owner.home, &owner.remote, &mounted))
+                .is_err()
+        );
+        let inbox = contact(&owner, ORIGIN, INBOX)?;
+        assert_eq!(inbox["events"].as_array().ok_or("missing events")?.len(), 1);
+        assert_eq!(inbox["events"][0]["message"], TEXT);
+        assert_eq!(fs::read(&damaged)?, b"broken");
+        mounted.reverse();
+    }
+    Ok(())
+}
+
+#[test]
 fn cancel_fences_an_unclaimed_intent_and_retires_an_admitted_job() -> TestResult {
     for admitted in [false, true] {
         let root = tempfile::tempdir()?;

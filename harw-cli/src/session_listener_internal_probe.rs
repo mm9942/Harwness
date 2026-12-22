@@ -151,6 +151,51 @@ struct Peer {
     public_key_hex: String,
 }
 
+/// Reuse the installed private settings and the ordered registry commitment
+/// without mounting handlers or starting a publisher during key recovery.
+pub(crate) fn managed_backup_probe(
+    bytes: &[u8],
+    scope: &harw_protocol::onion_rollover::RouteScope,
+) -> Option<(
+    PathBuf,
+    harw_protocol::onion_rollover::RouteVersion,
+    &'static str,
+)> {
+    let settings: Settings = toml::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
+    let registry =
+        harw_protocol::onion_rollover::digest(&serde_json::to_vec(&settings.peers).ok()?);
+    if settings.node.as_str() != scope.node
+        || settings.service_id != scope.service
+        || settings.locator_generation != LocatorGeneration::FIRST.get()
+        || !(1..=MAX_PEERS).contains(&settings.peers.len())
+        || !settings
+            .rollover_probe_policy?
+            .matches_scope(scope, registry)
+    {
+        return None;
+    }
+    let mut matched = false;
+    let mut seen = std::collections::HashSet::new();
+    for peer in settings.peers {
+        let public = super::decode_hex(&peer.public_key_hex)?;
+        let pin = harw_node_transport::node_key_fingerprint(&public)?;
+        if !seen.insert(peer.node.clone()) || peer.node == settings.node {
+            return None;
+        }
+        if peer.node.as_str() == scope.recipient_node {
+            matched = pin == scope.recipient_fingerprint;
+        }
+    }
+    matched.then_some((
+        settings.directory,
+        harw_protocol::onion_rollover::RouteVersion {
+            generation: settings.locator_generation,
+            locator: settings.locator,
+        },
+        INTERNAL_NICKNAME,
+    ))
+}
+
 struct ConfigPin {
     path: PathBuf,
     file: File,

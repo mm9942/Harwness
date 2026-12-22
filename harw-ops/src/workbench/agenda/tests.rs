@@ -22,6 +22,7 @@ fn action() -> Action {
     Action::Research {
         url: SOURCE.into(),
         term: "version".into(),
+        source_turn: None,
         interval_seconds: 300,
         max_runs: 4,
         notify_changes: true,
@@ -92,6 +93,43 @@ fn page(body: &str, observed_at: Timestamp) -> TestResult<Observation> {
         )
         .map_err(|gap| TestError::Unexpected(format!("{gap:?}")))?,
     ))
+}
+
+#[test]
+fn confirmed_conversation_research_never_repeats() -> TestResult {
+    let one = |turn, interval_seconds, max_runs, notify_changes| Action::Research {
+        url: SOURCE.into(),
+        term: "version".into(),
+        source_turn: turn,
+        interval_seconds,
+        max_runs,
+        notify_changes,
+    };
+    let verified = Some(ContentDigest::of(b"verified turn"));
+    assert!(fixture(one(None, 0, 1, false)).is_err());
+    assert!(fixture(one(verified, 300, 2, false)).is_err());
+    assert!(fixture(one(verified, 0, 1, true)).is_err());
+    let legacy = serde_json::to_value(action()).map_err(ctx("legacy research"))?;
+    assert!(legacy.get("source_turn").is_none());
+    let (notes, mut agenda, id) = fixture(one(verified, 0, 1, false))?;
+    let reservation = agenda
+        .reserve(&id, &binding(), &notes, at(10))
+        .map_err(ctx("due"))?
+        .ok_or(TestError::Missing("first reservation"))?;
+    let entry = agenda.find_mut(&id).ok_or(TestError::Missing("research"))?;
+    let run = entry
+        .finish(
+            reservation,
+            WorkId::from_str("one-shot"),
+            at(10),
+            page("version 1", at(10))?,
+            at(10),
+        )
+        .map_err(ctx("complete once"))?;
+    assert_eq!(run.inbox, Notification::None);
+    assert_eq!(entry.status, Status::Finished);
+    assert_eq!(entry.next_due, None);
+    Ok(())
 }
 
 #[test]

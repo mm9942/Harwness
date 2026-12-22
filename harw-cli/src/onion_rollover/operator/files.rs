@@ -103,9 +103,17 @@ impl Directory {
 
     pub(super) fn initialize(&self, mut next: State) -> Result<()> {
         let lock = self.exclusive(true)?;
-        if let Some(old) = self.read()? {
+        if let Some(mut old) = self.read()? {
             if !old.same_deployment(&next) || old.emergency || old.generation > next.generation {
                 return Err("operator directory belongs to another or withdrawn deployment");
+            }
+            // A crash after the journal CAS can leave even the pre-Commit
+            // phase in the mailbox. Resume that plan before replacing it.
+            if old.generation < next.generation
+                && old.generation == next.active_generation
+                && (old.phase != Phase::Retired || !old.retirement_ready(now_ms()?))
+            {
+                return Err("resume the committed operator plan before scheduling its successor");
             }
             next.seq = old.seq;
             next.paused = old.paused;

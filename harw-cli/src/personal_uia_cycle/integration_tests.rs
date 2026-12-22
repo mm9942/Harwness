@@ -564,6 +564,90 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     Ok(())
 }
 
+#[cfg(feature = "onion-internal-probe")]
+#[test]
+fn workbench_requires_the_exact_delegated_peer_owner_for_receipts() -> TestResult {
+    use crate::{personal_uia_capabilities::activity::workbench, personal_uia_team::peer};
+    use AssistantCapability::{
+        DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+    };
+
+    let root = tempfile::tempdir()?;
+    let owner = owner_fixture(root.path())?;
+    let registry = DeviceRegistry::new(&owner.remote);
+    let mut devices = registry.records()?;
+    let policy = owner
+        .remote
+        .join(harw_node_listener::identity::REGISTRY_FILE);
+    let original = fs::read(&policy)?;
+    for row in &mut devices {
+        row.approve_optin = true;
+    }
+    let text = devices
+        .iter()
+        .map(DeviceRecord::render)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&policy, format!("{text}\n"))?;
+    let host = RecordStore::new(&owner.remote.join("host"));
+    let epoch = NonZeroU64::new(host.next_epoch()?).ok_or("epoch")?;
+    let expiry = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
+    let delegate = |device: &str| -> TestResult<_> {
+        let target = owner.authhub.block_on(Target::open(
+            &owner.home,
+            &DeviceId::try_from_str(device)?,
+            Some(INSTANCE),
+        ))?;
+        let revision = target.apply_fixture_grant(
+            expiry,
+            &[
+                Discover,
+                ReadConversation,
+                SendMessage,
+                ObserveActivity,
+                DelegateTasks,
+            ],
+        )?;
+        Ok((target, revision))
+    };
+    let (target, revision) = delegate(ORIGIN)?;
+    delegate(OTHER_DEVICE)?;
+    let recipient = instance(&owner.record, epoch);
+    let job = peer::recipient_receipt_fixture(&owner.home, &target, recipient.clone(), revision)?;
+    let ids = [job.job.id.to_string()];
+    let global = crate::cli::GlobalArgs {
+        home: Some(owner.home.clone()),
+        ..Default::default()
+    };
+    let inspect =
+        |device, ids: &[String]| workbench::snapshot(&global, device, INSTANCE, ids, root.path());
+    let expected = json!({"version": 1, "activities": [
+        {"kind": "peer_recipient_receipt", "state": "completed", "revision": job.revision,
+         "updated_at": job.job.updated_at}
+    ]});
+    assert_eq!(inspect(ORIGIN, &ids)?, expected);
+    assert!(inspect(OTHER_DEVICE, &ids).is_err());
+    let missing = format!("idem-{}", ContentDigest::of(b"unknown"));
+    assert!(inspect(ORIGIN, &[job.job.id.to_string(), missing]).is_err());
+    fs::write(&policy, original)?;
+    assert!(inspect(ORIGIN, &ids).is_err());
+    fs::write(&policy, format!("{text}\n"))?;
+    assert_eq!(inspect(ORIGIN, &ids)?, expected);
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&target.instance_dir().join("grants"))?,
+        recipient,
+        owner.registry,
+    )?;
+    grants.grant(
+        target.member(),
+        Some(revision),
+        expiry,
+        &[Discover, ObserveActivity],
+    )?;
+    assert!(inspect(ORIGIN, &ids).is_err());
+    Ok(())
+}
+
 #[test]
 fn workbench_reads_known_jobs_after_restart_only_under_exact_observation_grant() -> TestResult {
     use crate::personal_uia_capabilities::activity::{complete_fixture, workbench};

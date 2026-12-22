@@ -1,4 +1,4 @@
-//! Fixed-service custody. Backup transport contains a V3 envelope only.
+//! Onion custody. Backup transport contains a V3 envelope only.
 //! The custodian belongs to this installation and stays outside both the
 //! Arti state tree and the backup. Restoring those trees cannot lower its
 //! generation. Keeping a separate, current copy of custody is an operator
@@ -26,6 +26,9 @@ use secrecy_08::{ExposeSecret as _, SecretBox};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod managed;
+
 const CUSTODY: &str = ".onion-identity-custody";
 const KEK: &str = "kek";
 const FLOOR: &str = "floor.v3";
@@ -50,6 +53,11 @@ impl Authority {
 
     pub(crate) fn client(identity: &NodeIdentity) -> Result<Self, String> {
         Self::new(&identity.node_id, &identity.public_key)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_route(&self, node: &str, fingerprint: [u8; 32]) -> bool {
+        self.node == node && self.fingerprint == fingerprint
     }
 
     /// The local admin process loads exactly the key the publisher would
@@ -279,14 +287,33 @@ impl Custody {
         let slot = blake3::hash(canonical.as_os_str().as_encoded_bytes())
             .to_hex()
             .to_string();
-        let name = Path::new(&slot);
-        let created = initialize && mkdir_at(base.as_fd(), name, 0o700).map_err(|_| STORAGE)?;
-        let root = child(&base, name, false)?;
         let bytes = serde_json::to_vec(&("harw.fixed-onion.v3", &slot, service, authority))
             .map_err(|_| INVALID)?;
+        let custody = Self::open_slot(
+            &base,
+            Path::new(&slot),
+            *blake3::hash(&bytes).as_bytes(),
+            initialize,
+        )?;
+        if !custody.fresh {
+            // Even initial provision cannot silently repair lost or changed
+            // custody. Existing, incomplete slots need operator recovery.
+            let _current = custody.floor()?;
+        }
+        Ok(custody)
+    }
+
+    fn open_slot(
+        base: &File,
+        name: &Path,
+        scope: [u8; 32],
+        initialize: bool,
+    ) -> Result<Self, String> {
+        let created = initialize && mkdir_at(base.as_fd(), name, 0o700).map_err(|_| STORAGE)?;
+        let root = child(base, name, false)?;
         let custody = Self {
             root,
-            scope: *blake3::hash(&bytes).as_bytes(),
+            scope,
             fresh: created,
         };
         if created {
@@ -302,10 +329,6 @@ impl Custody {
             file.sync_all().map_err(|_| STORAGE)?;
             custody.root.sync_all().map_err(|_| STORAGE)?;
             base.sync_all().map_err(|_| STORAGE)?;
-        } else {
-            // Even initial provision cannot silently repair lost or changed
-            // custody. Existing, incomplete slots need operator recovery.
-            let _current = custody.floor()?;
         }
         Ok(custody)
     }

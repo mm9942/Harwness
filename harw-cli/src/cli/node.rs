@@ -122,6 +122,12 @@ pub enum AdminAction {
         #[command(flatten)]
         options: crate::onion_rollover::operator::Arguments,
     },
+    /// Sichert oder prüft die signierte aktive Onion-Generation bei gestopptem Dienst.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    OnionManagedIdentity {
+        #[command(flatten)]
+        options: crate::onion_rollover::backup::Arguments,
+    },
     /// Verwaltet die verschlüsselte Sicherung der festen Client-Onion-Identität.
     OnionClientIdentity {
         /// Nur die separate ältere R18-Dienstidentität verwenden.

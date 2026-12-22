@@ -10,6 +10,7 @@ use harw_agent_dsl::roles::AgentRoleId;
 use harw_config::{ConfigSaveOutcome, ConfigWriter, ResolvedConfig, SecretRef};
 use harw_fsutil::read_dir_names;
 use harw_model_catalog::lifecycle;
+use harw_protocol::uia::AssistantSetupProposal;
 use harw_registry_defaults::ConfigAgents;
 use harw_types::ContentDigest;
 use serde_json::{Value, json};
@@ -29,6 +30,13 @@ struct Endpoint {
     fingerprint: ContentDigest,
     current: bool,
     preview: Value,
+    definition: Option<DefinitionImpact>,
+}
+
+struct DefinitionImpact {
+    snapshot: ContentDigest,
+    replaces_selection: bool,
+    personal_context_on_next_start: bool,
 }
 
 fn endpoint(config: &ResolvedConfig, args: &PlanArgs) -> Result<Endpoint, String> {
@@ -69,6 +77,15 @@ fn endpoint(config: &ResolvedConfig, args: &PlanArgs) -> Result<Endpoint, String
             Ok(Endpoint {
                 fingerprint,
                 current: settings.active_uia_definition.as_deref() == Some(id),
+                definition: Some(DefinitionImpact {
+                    snapshot: definition
+                        .snapshot_id()
+                        .to_string()
+                        .parse()
+                        .map_err(|_| DEFINITION)?,
+                    replaces_selection: settings.active_uia_definition.is_some(),
+                    personal_context_on_next_start: !personalization.is_empty(),
+                }),
                 preview: json!({"operation":"select_installed_definition","field":"active_uia_definition",
                     "replaces_selection":settings.active_uia_definition.is_some(),
                     "personal_context_on_next_start":!personalization.is_empty(),
@@ -139,6 +156,7 @@ fn endpoint(config: &ResolvedConfig, args: &PlanArgs) -> Result<Endpoint, String
             Ok(Endpoint {
                 fingerprint,
                 current,
+                definition: None,
                 preview: json!({
                     "operation":if check {"provider_models_get"} else {"select_profile_defaults"},
                     "default_provider":provider, "default_model":model,
@@ -212,12 +230,20 @@ pub(super) fn loaded_revision(
 }
 
 pub(super) fn prepare(site: &Site, root: &File, args: &PlanArgs) -> Result<Change, String> {
+    Ok(inspect(site, root, args)?.0)
+}
+
+fn inspect(
+    site: &Site,
+    root: &File,
+    args: &PlanArgs,
+) -> Result<(Change, Option<DefinitionImpact>), String> {
     let document = site.document(root)?;
     let config = site.resolve(&document)?;
     let dest = endpoint(&config, args)?;
     let before = fingerprint(site, root, &document, &dest)?;
     if args.goal == Goal::CheckProvider {
-        return Ok(Change::check(before, dest.preview));
+        return Ok((Change::check(before, dest.preview), None));
     }
     let rendered = if dest.current {
         document
@@ -230,12 +256,53 @@ pub(super) fn prepare(site: &Site, root: &File, args: &PlanArgs) -> Result<Chang
     if !proposed.current || proposed.fingerprint != dest.fingerprint {
         return Err(CHANGED.into());
     }
-    Ok(Change {
-        before,
-        after: Some(fingerprint(site, root, &rendered, &proposed)?),
-        satisfied: dest.current,
-        preview: dest.preview,
-    })
+    Ok((
+        Change {
+            before,
+            after: Some(fingerprint(site, root, &rendered, &proposed)?),
+            satisfied: dest.current,
+            preview: dest.preview,
+        },
+        dest.definition,
+    ))
+}
+
+/// Reuse the full installed-definition and resulting configuration checks.
+/// The UIA can present a comparison key, never a nonce or an effect approval.
+pub(super) fn proposal(
+    site: &Site,
+    root: &File,
+    args: &PlanArgs,
+    expires: i64,
+) -> Result<(Change, AssistantSetupProposal, ContentDigest), String> {
+    args.validate()?;
+    if args.goal != Goal::SelectUia {
+        return Err(CHANGED.into());
+    }
+    let (change, impact) = inspect(site, root, args)?;
+    let impact = impact.ok_or(CHANGED)?;
+    if change.satisfied {
+        return Err("Diese UIA ist bereits als Profilstandard ausgewählt.".into());
+    }
+    let reference = digest(&(
+        "harw.setup.select-uia.proposal/v1",
+        site.scope,
+        super::local::Identity::read(root)?,
+        &args.definition,
+        impact.snapshot,
+        change.before,
+        change.after.ok_or(CHANGED)?,
+        impact.replaces_selection,
+        impact.personal_context_on_next_start,
+        expires,
+    ))?;
+    let proposal = AssistantSetupProposal::SelectUia {
+        reference,
+        expires_at: jiff::Timestamp::from_second(expires).map_err(|_| CHANGED)?,
+        replaces_selection: impact.replaces_selection,
+        personal_context_on_next_start: impact.personal_context_on_next_start,
+    };
+    Ok((change, proposal, impact.snapshot))
 }
 
 /// ConfigWriter owns lock and backup rotation. Validate its auxiliary entries

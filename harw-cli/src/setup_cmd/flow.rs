@@ -18,7 +18,7 @@ use super::{
     personal, probe, selection,
 };
 
-const PLAN_TTL: i64 = 10 * 60;
+pub(super) const PLAN_TTL: i64 = 10 * 60;
 const APPROVAL_TTL: i64 = 90;
 const BAD_ARGS: &str = "Nur die zum gewählten Einrichtungsziel gehörenden Kennungen angeben. Keine Schlüssel oder URLs verwenden.";
 
@@ -57,7 +57,7 @@ pub struct PlanArgs {
     /// Konkrete Modell-ID aus dem lokalen Katalog des Providers.
     #[arg(long = "model-id", value_name = "ID")]
     pub(super) model: Option<String>,
-    /// Lokale Kennung der installierten UIA-Definition.
+    /// Installierte UIA. Bei handoff zusätzlich ihre Auswahl als Profilstandard vorschlagen.
     #[arg(long, value_name = "ID")]
     pub(super) definition: Option<String>,
     /// Mitgliedschaft des vorhandenen Owner-Geräts.
@@ -66,9 +66,32 @@ pub struct PlanArgs {
     /// Exakte Instanz der persönlichen UIA.
     #[arg(long, value_name = "ID")]
     pub(super) instance: Option<String>,
-    /// Geprüfter Bootstrap-Beleg für handoff oder ursprünglicher Auswahlbeleg für restore-selection.
+    /// Bootstrap-Beleg, bei handoff mit Vorschlag auch Home-Schutz, oder ursprünglicher Auswahlbeleg für restore-selection.
     #[arg(long, value_name = "ID")]
     pub(super) source_receipt: Option<ContentDigest>,
+    /// Kurzlebige Prüfreferenz der UIA für select-uia. Verleiht keine Freigabe.
+    #[arg(long, value_name = "REFERENCE", value_parser = parse_proposal)]
+    #[serde(skip)]
+    pub(super) expect_proposal: Option<ExpectedProposal>,
+}
+
+// Keep the comparison separate from the selection identity, so that a
+// later rollback can still reconstruct the original request from the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExpectedProposal {
+    expires: i64,
+    reference: ContentDigest,
+}
+
+fn parse_proposal(raw: &str) -> Result<ExpectedProposal, String> {
+    let (until, key) = raw.split_once('.').ok_or(BAD_ARGS)?;
+    let expires: i64 = until.parse().map_err(|_| BAD_ARGS)?;
+    let reference: ContentDigest = key.parse().map_err(|_| BAD_ARGS)?;
+    if expires <= 0 || raw != format!("{expires}.{reference}") {
+        return Err(BAD_ARGS.into());
+    }
+    Ok(ExpectedProposal { expires, reference })
 }
 
 #[derive(Debug, Args)]
@@ -100,7 +123,9 @@ impl PlanArgs {
         let device = matches!(self.goal, Goal::CheckDevice | Goal::Handoff);
         if self.provider.is_some() != model
             || self.model.is_some() != model
-            || self.definition.is_some() != (self.goal == Goal::SelectUia)
+            || (self.goal != Goal::Handoff
+                && self.definition.is_some() != (self.goal == Goal::SelectUia))
+            || (self.expect_proposal.is_some() && self.goal != Goal::SelectUia)
             || self.device.is_some() != device
             || self.instance.is_some() != device
             || self.source_receipt.is_some()
@@ -212,6 +237,8 @@ pub(super) struct Review {
     pub(super) scope: ContentDigest,
     pub(super) goal: Goal,
     pub(super) request: ContentDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected: Option<ExpectedProposal>,
     pub(super) root: Option<Identity>,
     pub(super) before: ContentDigest,
     pub(super) after: Option<ContentDigest>,
@@ -219,6 +246,12 @@ pub(super) struct Review {
 }
 
 impl Review {
+    fn deadline(&self) -> i64 {
+        let expiry = self.issued.saturating_add(PLAN_TTL);
+        self.expected
+            .map_or(expiry, |expected| expiry.min(expected.expires))
+    }
+
     pub(super) fn id(&self) -> Result<ContentDigest, String> {
         digest(&("harw.setup.plan/v1", self))
     }
@@ -232,7 +265,11 @@ impl Review {
     }
 
     fn binds(&self, site: &Site, args: &PlanArgs) -> Result<(), String> {
-        if self.scope != site.scope || self.goal != args.goal || self.request != digest(args)? {
+        if self.scope != site.scope
+            || self.goal != args.goal
+            || self.request != digest(args)?
+            || self.expected != args.expect_proposal
+        {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -286,12 +323,28 @@ fn prepare(
                 .ok_or("Zuerst das lokale Home mit harw setup plan einrichten.")?;
             private(root)?;
             match args.goal {
+                Goal::SelectUia if args.expect_proposal.is_some() => {
+                    let expected = args.expect_proposal.ok_or(CHANGED)?;
+                    live(expected.expires)?;
+                    if expected.expires > issued.saturating_add(PLAN_TTL) {
+                        return Err(CHANGED.into());
+                    }
+                    let (mut change, proposal, _) =
+                        selection::proposal(site, root, args, expected.expires)?;
+                    if proposal.review_key()
+                        != format!("{}.{}", expected.expires, expected.reference)
+                    {
+                        return Err(CHANGED.into());
+                    }
+                    change.preview["matched_proposal"] = json!(proposal);
+                    change
+                }
                 Goal::SelectModel | Goal::SelectUia | Goal::CheckProvider => {
                     selection::prepare(site, root, args)?
                 }
                 Goal::RestoreSelection => selection::restore::prepare(site, root, args)?,
                 Goal::CheckGateway => probe::gateway_plan(site, root)?,
-                Goal::CheckDevice | Goal::Handoff => personal::prepare(site, root, args)?,
+                Goal::CheckDevice | Goal::Handoff => personal::prepare(site, root, args, issued)?,
                 _ => return Err(BAD_ARGS.into()),
             }
         }
@@ -304,6 +357,7 @@ fn prepare(
             scope: site.scope,
             goal: args.goal,
             request: digest(args)?,
+            expected: args.expect_proposal,
             root: root.as_ref().map(Identity::read).transpose()?,
             before: change.before,
             after: change.after,
@@ -404,7 +458,7 @@ pub(super) async fn run(home: &Path, action: SetupAction) -> Result<Value, Strin
                 "architecture":std::env::consts::ARCH, "release":env!("CARGO_PKG_VERSION"),
                 "owner":"local_operator", "review":preview, "revision":review.before,
                 "already_satisfied":review.satisfied, "requires_effect_approval":review.sensitive(),
-                "expires_at_unix":review.issued+PLAN_TTL, "confirm":review.confirm()?,
+                "expires_at_unix":review.deadline(), "confirm":review.confirm()?,
                 "receipt_id":review.id()?, "next":"repeat_goal_and_ids_with_setup_resume_and_confirm",
                 "model_invocations":0, "automatic_repairs":false, "writes":false,
             }))
@@ -504,7 +558,7 @@ async fn resume_plan(site: &Site, resume: ResumeArgs) -> Result<Value, String> {
     if review.id()? != id || review.confirm()? != resume.confirm {
         return Err(CHANGED.into());
     }
-    let mut deadline = issued.saturating_add(PLAN_TTL);
+    let mut deadline = review.deadline();
     // Interrupted bootstrap has an existing immutable intent. A stale
     // original receipt permits a recovery preview only. Require a fresh
     // exact approval before publishing any remaining part of that image.

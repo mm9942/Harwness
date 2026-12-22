@@ -15,7 +15,7 @@ use harw_protocol::{
     internal_probe::peer_work::{Action, Command, Receipt, State, TextReview, Ticket},
     uia::AssistantScope,
 };
-use harw_types::{ContentDigest, DeviceId};
+use harw_types::{ContentDigest, DeviceId, WorkId};
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -385,6 +385,19 @@ impl Journal {
 
     pub fn entry(&self, index: usize) -> TeamResult<&Entry> {
         self.ledger.entries.get(index).ok_or(TeamError::Denied)
+    }
+
+    pub fn for_work(&self, work: &WorkId) -> TeamResult<&Entry> {
+        let mut matches = self
+            .ledger
+            .entries
+            .iter()
+            .filter(|row| row.ticket.work_id == *work);
+        let entry = matches.next().ok_or(TeamError::Denied)?;
+        if matches.next().is_some() {
+            return Err(TeamError::Conflict);
+        }
+        Ok(entry)
     }
 
     pub fn entry_mut(&mut self, index: usize) -> TeamResult<&mut Entry> {

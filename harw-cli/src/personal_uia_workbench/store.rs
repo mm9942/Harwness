@@ -55,6 +55,8 @@ struct Header {
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
     pub(super) notes: Notebook,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) setup_proposal: Option<super::setup::Pending>,
     pub(super) agenda: Agenda,
     pub(super) enrolled: Vec<Binding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -275,6 +277,7 @@ impl<'a> Session<'a> {
                 revision: 0,
                 state: State {
                     notes: Notebook::new(binding),
+                    setup_proposal: None,
                     agenda: Agenda::default(),
                     enrolled: Vec::new(),
                     sharing: Vec::new(),
@@ -338,7 +341,15 @@ impl<'a> Session<'a> {
         live: Option<std::time::Instant>,
         current: impl Fn() -> bool,
     ) -> Result<(), HostError> {
-        self.state.diagnosis.prune(Timestamp::now());
+        let now = Timestamp::now();
+        self.state.diagnosis.prune(now);
+        if self
+            .state
+            .setup_proposal
+            .is_some_and(|pending| !pending.retain(&self.state, now))
+        {
+            self.state.setup_proposal = None;
+        }
         if !self.state.diagnosis.valid(&self.state.enrolled) {
             return Err(unavailable());
         }

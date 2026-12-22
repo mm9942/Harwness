@@ -144,7 +144,12 @@ impl Access {
             network: runtime.handle().clone(),
         });
         let admission = gate.clone();
-        let text = route.infer(&self.home, &payload, Arc::new(move || admission.current()))?;
+        let text = route.infer(
+            &self.home,
+            &payload,
+            false,
+            Arc::new(move || admission.current()),
+        )?;
         if !gate.current() {
             return Err(ERROR.into());
         }

@@ -20,6 +20,52 @@ pub(in crate::onion_rollover) async fn interrupted(
     }
 }
 
+/// A recovered publisher has no old supervisor to stop. Keep servicing
+/// receipts while the signed deadline and missing approvals are outstanding.
+/// A live rotation must instead confirm predecessor teardown and promotion.
+pub(in crate::onion_rollover) struct ResumedRetirement<'a> {
+    operator: Option<&'a Operator>,
+    timer: tokio::time::Interval,
+}
+
+impl<'a> ResumedRetirement<'a> {
+    pub(in crate::onion_rollover) fn new(operator: Option<&'a Operator>, active: u64) -> Self {
+        let mut timer = tokio::time::interval(TICK);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            operator: operator.filter(|op| op.generation() == active),
+            timer,
+        }
+    }
+
+    pub(in crate::onion_rollover) async fn tick(&mut self) {
+        let Some(operator) = self.operator else {
+            return std::future::pending().await;
+        };
+        loop {
+            self.timer.tick().await;
+            // Only project the private mailbox here. Reverify the signed
+            // journal at a transition, not on every tick of a long drain.
+            let (Ok(guard), Ok(now)) = (operator.lock(), now_ms()) else {
+                return;
+            };
+            let mut projected = guard.snapshot();
+            if projected.retirement_ready(now) || projected.phase != guard.state.phase {
+                return;
+            }
+        }
+    }
+
+    pub(in crate::onion_rollover) fn advance(&mut self, journal: &Journal) -> Result<()> {
+        if let Some(operator) = self.operator
+            && operator.retirement(&journal.current()?, true)?
+        {
+            self.operator = None;
+        }
+        Ok(())
+    }
+}
+
 impl Operator {
     pub(in crate::onion_rollover) async fn wait_until_ready(&self) -> Result<()> {
         loop {
@@ -136,27 +182,23 @@ impl Operator {
     }
 
     pub(in crate::onion_rollover) fn may_retire(&self, view: &View) -> Result<bool> {
+        self.retirement(view, false)
+    }
+
+    fn retirement(&self, view: &View, resumed: bool) -> Result<bool> {
         let mut guard = self.lock()?;
         guard.state.observe(view);
-        if guard.state.emergency
-            || guard.state.active_generation != self.plan.generation
-            || guard
-                .state
-                .drain_until_ms
-                .is_none_or(|until| now_ms().map_or(true, |now| now < until))
-        {
-            return Ok(false);
+        if guard.state.generation != self.plan.generation {
+            return Err("supervised retirement generation changed");
         }
-        let retire = (guard.state.confirmed
-            && guard.state.additional.0 == guard.state.additional.2)
-            || guard.state.forced_retirement;
-        if !retire {
-            guard.state.phase = Phase::AwaitingRetirement;
+        let ready = guard.state.retirement_ready(now_ms()?);
+        if ready && resumed {
+            guard.state.phase = Phase::Retired;
         }
         if guard.state != guard.snapshot() {
             guard.save()?;
         }
-        Ok(retire)
+        Ok(ready)
     }
 
     pub(in crate::onion_rollover) fn emergency(&self) -> Result<bool> {
@@ -189,6 +231,21 @@ impl Operator {
 }
 
 impl State {
+    pub(super) fn retirement_ready(&mut self, now: u64) -> bool {
+        if self.emergency || self.active_generation != self.generation {
+            return false;
+        }
+        if self.drain_until_ms.is_none_or(|until| now < until) {
+            self.phase = Phase::Draining;
+            return false;
+        }
+        if self.forced_retirement || (self.confirmed && self.additional.0 == self.additional.2) {
+            return true;
+        }
+        self.phase = Phase::AwaitingRetirement;
+        false
+    }
+
     pub(super) fn stage_current(&self, now: u64) -> bool {
         !self.staged || self.stage_until_ms.is_some_and(|until| now <= until)
     }
@@ -216,6 +273,66 @@ impl State {
 mod tests {
     use super::super::tests::state;
     use super::*;
+
+    #[test]
+    fn restarted_commit_honors_the_signed_deadline_and_every_required_ack() {
+        for plane in [RolloverPlane::Client, RolloverPlane::Internal] {
+            let mut active = state();
+            active.plane = plane;
+            active.active_generation = active.generation;
+            active.staged = true;
+            active.drain_until_ms = Some(500);
+            if plane == RolloverPlane::Client {
+                active.additional = (2, 2, 1);
+            }
+            assert!(!active.retirement_ready(499));
+            assert!(active.phase == Phase::Draining);
+            let mut forced = active.clone();
+            forced.forced_retirement = true;
+            assert!(!forced.retirement_ready(499));
+            assert!(forced.retirement_ready(500));
+            assert!(!active.retirement_ready(500));
+            assert!(active.phase == Phase::AwaitingRetirement);
+            active.confirmed = true;
+            if plane == RolloverPlane::Client {
+                assert!(!active.retirement_ready(501));
+                active.additional.2 = 2;
+            }
+            assert!(active.retirement_ready(502));
+            active.emergency = true;
+            assert!(!active.retirement_ready(503));
+        }
+    }
+
+    #[test]
+    fn subsequent_plan_cannot_replace_an_unresolved_commit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+        let directory = Directory(PrivateDirectory::open(root.path())?);
+        let _lease = directory.acquire()?;
+        let mut active = state();
+        active.active_generation = active.generation;
+        active.phase = Phase::AwaitingRetirement;
+        active.drain_until_ms = Some(1);
+        active.confirmed = true;
+        active.additional = (1, 1, 0);
+        directory.initialize(active.clone())?;
+        let mut next = state();
+        next.active_generation = active.generation;
+        next.generation += 1;
+        assert!(directory.initialize(next.clone()).is_err());
+        // Older versions reported Retired on every restart, even without
+        // a required confirmation or the operator's explicit approval.
+        active.phase = Phase::Retired;
+        directory.initialize(active.clone())?;
+        assert!(directory.initialize(next.clone()).is_err());
+        active.additional.2 = 1;
+        directory.initialize(active)?;
+        directory.initialize(next)?;
+        Ok(())
+    }
 
     #[test]
     fn only_a_clean_stop_before_reservation_preserves_the_schedule() {

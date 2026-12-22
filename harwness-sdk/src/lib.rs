@@ -200,8 +200,8 @@ pub use harw_protocol::uia::{
     AssistantScheduleKind, AssistantScheduleRow, AssistantScheduleStatus,
     AssistantSchedulingAction, AssistantSchedulingReply, AssistantSchedulingRequest,
     AssistantSchedulingResult, AssistantSettingsReply, AssistantSetupHandoff, AssistantSetupHealth,
-    AssistantSetupReply, AssistantTaskRow, AssistantWorkbenchAction, AssistantWorkbenchReply,
-    AssistantWorkbenchRequest, AssistantWorkbenchResult,
+    AssistantSetupProposal, AssistantSetupReply, AssistantTaskRow, AssistantWorkbenchAction,
+    AssistantWorkbenchReply, AssistantWorkbenchRequest, AssistantWorkbenchResult,
 };
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,

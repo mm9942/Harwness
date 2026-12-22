@@ -27,7 +27,7 @@ impl Chat {
         let started = Instant::now();
         let reply = self
             .client
-            .setup(&self.selection)
+            .setup_with_proposal(&self.selection)
             .await
             .map_err(|_| UNAVAILABLE)?;
         self.verify().await?;
@@ -67,6 +67,46 @@ impl Chat {
             "Shared {time}",
             &[("time", &handoff.handed_off_at.to_string())],
         ));
+        if let Some(proposal) = handoff.proposal {
+            let harwness_sdk::AssistantSetupProposal::SelectUia {
+                replaces_selection,
+                personal_context_on_next_start,
+                expires_at,
+                ..
+            } = proposal;
+            let yes = self.label("personal.yes", "Yes");
+            let no = self.label("personal.no", "No");
+            report.view.rows.push(self.translated(
+                "personal.setup_proposal",
+                "Use this UIA at next start? Replace selection · {replace} · Personal context · {context} · Until {time}",
+                &[("replace", if replaces_selection { yes } else { no }),
+                  ("context", if personal_context_on_next_start { yes } else { no }),
+                  ("time", &expires_at.to_string())],
+            ));
+            report.view.rows.push(
+                self.label(
+                    "personal.setup_review",
+                    "The local operator must review a new plan and approve the change separately.",
+                )
+                .to_owned(),
+            );
+            // Present values separately. Never interpolate a remote identifier
+            // into a command or send the proposal to the conversation.
+            report
+                .view
+                .rows
+                .push("harw setup plan --step select-uia".to_owned());
+            report
+                .view
+                .rows
+                .push(format!("--definition · {}", reply.definition.id));
+            report
+                .view
+                .rows
+                .push(format!("--expect-proposal · {}", proposal.review_key()));
+            report.json["data"]["proposal_review_key"] = json!(proposal.review_key());
+            report.json["data"]["definition"] = json!(reply.definition.id);
+        }
         let Some(local) = handoff.health else {
             report.view.rows.push(
                 self.label("personal.setup_missing", "No local observations shared.")

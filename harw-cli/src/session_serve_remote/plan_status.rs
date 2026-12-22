@@ -209,7 +209,22 @@ impl Source {
 
 impl PlanStatusSource for Source {
     fn admitted(&self, identity: &ClientIdentity, host_epoch: u64) -> bool {
-        self.with_lease(identity, host_epoch, |_, _| Ok(())).is_ok()
+        self.with_lease(identity, host_epoch, |held, member| {
+            let grant = &held.lease.grant;
+            with_selection(
+                &self.home,
+                &self.owner.profile,
+                &grant.workspace,
+                Some(&member.tenant),
+                &grant.selection,
+                &grant.alias_key,
+                |rows| {
+                    allow(rows.digest == grant.digest)?;
+                    self.current(held, member)
+                },
+            )
+        })
+        .is_ok()
     }
 
     fn with_status(

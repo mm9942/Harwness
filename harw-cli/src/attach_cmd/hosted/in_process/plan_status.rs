@@ -143,14 +143,13 @@ pub(super) fn offer(mut source: Source, session: Option<&str>) -> Result<Source,
         return Err(PROMPT.into());
     }
     let session_id = SessionId::parse(session.ok_or(PROMPT)?).map_err(|_| PROMPT)?;
-    if session_id.as_str().len() > 128
-        || !session_id
-            .as_str()
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-    {
-        return Err(PROMPT.into());
+    PlanStatusRequest {
+        session_id: session_id.clone(),
+        head: harw_protocol::Cursor::default(),
+        expected_binding: None,
     }
+    .validate()
+    .map_err(|_| PROMPT)?;
     source.pin.current().map_err(|_| ERROR)?;
     let pin = Arc::clone(&source.pin);
     let identity = source.host.owner().identity();

@@ -28,27 +28,35 @@ use super::{
 
 const SWEEP_ERROR: &str = "Ein geplanter Notizbuchvorgang konnte nicht geprüft werden.";
 
-fn routes(
-    remote_dir: &Path,
-    mounted: &[AssistantInstanceRef],
-) -> Result<Vec<(AssistantInstanceRef, Vec<DeviceId>)>, HostError> {
+#[derive(Default)]
+struct Routes {
+    due: Vec<(AssistantInstanceRef, Vec<DeviceId>)>,
+    failed: bool,
+}
+
+fn routes(remote_dir: &Path, mounted: &[AssistantInstanceRef]) -> Result<Routes, HostError> {
     let remote = open_private(remote_dir)?;
     let index = load_profile(&remote)?;
     let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
     ensure_owned_directory(&state)?;
     let now = Timestamp::now();
-    let mut due = Vec::new();
+    let mut routes = Routes::default();
     for instance in mounted {
         let Some(slot) = index.slot(&instance.key) else {
             continue;
         };
-        let dir = slot.open_root(&state, &instance.key)?;
-        let devices = due_devices(&dir, now)?;
-        if !devices.is_empty() {
-            due.push((instance.clone(), devices));
+        // Keep shared profile errors fatal. A damaged notebook can only
+        // withhold its own work, even if it is the first mounted instance.
+        match slot
+            .open_root(&state, &instance.key)
+            .and_then(|dir| due_devices(&dir, now))
+        {
+            Ok(devices) if !devices.is_empty() => routes.due.push((instance.clone(), devices)),
+            Ok(_) => {}
+            Err(_) => routes.failed = true,
         }
     }
-    Ok(due)
+    Ok(routes)
 }
 
 /// Called by the gateway only for currently mounted local instances.
@@ -63,7 +71,7 @@ pub(crate) async fn tick(
     if instances.is_empty() {
         return Ok(());
     }
-    let due = routes(remote_dir, instances).map_err(|_| SWEEP_ERROR)?;
+    let Routes { due, mut failed } = routes(remote_dir, instances).map_err(|_| SWEEP_ERROR)?;
     let mut passes = tokio::task::JoinSet::new();
     for (instance, devices) in due {
         let home = home.to_path_buf();
@@ -89,7 +97,6 @@ pub(crate) async fn tick(
             failed
         });
     }
-    let mut failed = false;
     while let Some(done) = passes.join_next().await {
         failed |= !matches!(done, Ok(false));
     }

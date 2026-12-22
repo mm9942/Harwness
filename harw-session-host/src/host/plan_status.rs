@@ -285,6 +285,46 @@ impl HostConnection {
         &self,
         request: &PlanStatusRequest,
     ) -> Result<PlanStatusReply, PortError> {
+        // A direct desktop port has no WebSocket dispatcher to consume its
+        // one content-free bind. Rendering an existing result goes through
+        // publish_plan_status and must never create a new receipt.
+        if self.identity.zone != TrustZone::Local || self.identity.device.is_some() {
+            return self.collect_plan_status(request);
+        }
+        let mut pending = self
+            .local_plan_bind
+            .try_lock()
+            .map_err(|_| PortError::Revoked)?;
+        let receipt = pending.take();
+        if request.expected_binding.is_some() {
+            let bind = PlanStatusRequest {
+                expected_binding: None,
+                ..request.clone()
+            };
+            if receipt
+                .as_ref()
+                .ok_or(PortError::Revoked)?
+                .inspection(&bind)?
+                != *request
+            {
+                return Err(PortError::Revoked);
+            }
+        }
+        let reply = self.collect_plan_status(request)?;
+        if request.expected_binding.is_none() {
+            *pending = Some(Box::new(reply.clone()));
+        } else if receipt.is_some_and(|bind| {
+            reply.checked_at < bind.checked_at || jiff::Timestamp::now() >= bind.expires_at
+        }) {
+            return Err(PortError::Revoked);
+        }
+        Ok(reply)
+    }
+
+    fn collect_plan_status(
+        &self,
+        request: &PlanStatusRequest,
+    ) -> Result<PlanStatusReply, PortError> {
         let mut reply = None;
         self.with_plan_status(request, &mut |candidate| {
             reply = Some(candidate);

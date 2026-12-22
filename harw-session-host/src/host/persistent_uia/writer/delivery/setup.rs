@@ -41,6 +41,25 @@ pub struct AssistantSetupProjection {
     pub witness: Box<dyn AssistantNotebookWitness>,
 }
 
+struct SetupWitness {
+    inner: Box<dyn AssistantNotebookWitness>,
+    expires_at: Timestamp,
+}
+
+impl AssistantNotebookWitness for SetupWitness {
+    fn while_current(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.inner.while_current(&mut || {
+            if Timestamp::now() >= self.expires_at {
+                return Err(PortError::Revoked);
+            }
+            transmit()
+        })
+    }
+}
+
 /// Re-enter all ordered authority gates, including the notebook, after any
 /// partial transport poll. No locks or decrypted data survive a wait.
 pub struct AssistantNotebookDeliveryGuard {
@@ -139,15 +158,25 @@ impl HostConnection {
                     if !record.is_active() || record.definition != request.definition {
                         return Err(HostError::NotFound);
                     }
-                    let AssistantSetupProjection { handoff, witness } =
-                        provider.read_setup(bound, record)?;
+                    let AssistantSetupProjection {
+                        mut handoff,
+                        witness,
+                    } = provider.read_setup(bound, record)?;
+                    let mut expires_at = bound.expires_at;
+                    if let Some(item) = &mut handoff {
+                        if !request.include_proposal {
+                            item.proposal = None;
+                        } else if let Some(proposal) = item.proposal {
+                            expires_at = expires_at.min(proposal.expires_at());
+                        }
+                    }
                     let reply = AssistantSetupReply {
                         instance: bound.instance.clone(),
                         definition: record.definition.clone(),
                         config_revision: record.config_revision,
                         grant_revision: bound.grant_revision,
                         checked_at: Timestamp::now(),
-                        expires_at: bound.expires_at,
+                        expires_at,
                         handoff,
                     };
                     reply
@@ -157,6 +186,10 @@ impl HostConnection {
                 },
             )
             .await?;
+        let witness = Box::new(SetupWitness {
+            inner: witness,
+            expires_at: reply.expires_at,
+        });
         Ok((reply, AssistantNotebookDeliveryGuard { guard, witness }))
     }
 }

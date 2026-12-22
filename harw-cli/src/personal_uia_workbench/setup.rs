@@ -21,11 +21,13 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
-use harw_knowledge::workbench::assistant::Author;
+use harw_knowledge::workbench::assistant::{Author, Note};
 use harw_ops::workbench::agenda::{Action, Binding, Observation, Status};
 use harw_protocol::{
     PortError,
-    uia::{AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth},
+    uia::{
+        AssistantInstanceRef, AssistantSetupHandoff, AssistantSetupHealth, AssistantSetupProposal,
+    },
 };
 use harw_session_host::{
     AssistantAdmission, AssistantNotebookWitness, AssistantSetupProjection, AssistantSetupProvider,
@@ -41,9 +43,69 @@ use crate::{
 };
 
 use super::{
-    Session, notebook_binding, notebook_scope, setup_content, standing_approval,
+    Owner, Session, digest, notebook_binding, notebook_scope, setup_content, standing_approval,
     store::{Snapshot, State},
 };
+
+/// Kept in encrypted custody, outside the shared note text, agenda and
+/// routing header. The enrollment digest includes the exact send grant.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pending {
+    source: ContentDigest,
+    enrollment: ContentDigest,
+    authority: ContentDigest,
+    proposal: AssistantSetupProposal,
+}
+
+impl Pending {
+    pub(super) fn retain(&self, state: &State, now: Timestamp) -> bool {
+        self.proposal.expires_at() > now
+            && state
+                .enrolled
+                .iter()
+                .any(|binding| binding.digest == self.enrollment)
+            && latest(state).is_some_and(|(_, source)| source == self.source)
+    }
+}
+
+fn authority(
+    binding: &Binding,
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+) -> Result<ContentDigest, HostError> {
+    digest(&("harw.setup.proposal.owner/v1", binding, record, epoch))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Transfer(pub ContentDigest, pub Option<AssistantSetupProposal>);
+
+impl From<ContentDigest> for Transfer {
+    fn from(source: ContentDigest) -> Self {
+        Self(source, None)
+    }
+}
+
+impl Transfer {
+    pub(super) fn approval(
+        self,
+        note_proof: ContentDigest,
+        owner: &Owner<'_>,
+        binding: &Binding,
+    ) -> Result<(ContentDigest, Option<Pending>), HostError> {
+        let Some(proposal) = self.1 else {
+            return Ok((note_proof, None));
+        };
+        let pending = Pending {
+            source: self.0,
+            enrollment: binding.digest,
+            authority: authority(binding, owner.record, owner.epoch)?,
+            proposal,
+        };
+        let proof = digest(&("harw.setup.handoff.approval/v1", note_proof, pending))?;
+        Ok((proof, Some(pending)))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Source {
@@ -150,7 +212,8 @@ impl Source {
             binding,
             snapshot,
         } = self.open(record, member, revision, expires_at)?;
-        let (handoff, until) = project(&session.state, scope, &binding, expires_at)?;
+        let current = authority(&binding, record, self.instance.coordinator.epoch)?;
+        let (handoff, until) = project(&session.state, scope, &binding, expires_at, current)?;
         snapshot.confirm(&self.directory)?;
         if Timestamp::now() >= until {
             return Err(HostError::Revoked);
@@ -168,13 +231,8 @@ impl Source {
 
 /// A missing handoff is an authorized empty read. An edited, archived or
 /// deleted note, a reused note ID and a title copied by an owner do not count.
-fn project(
-    state: &State,
-    scope: ContentDigest,
-    binding: &Binding,
-    expires_at: Timestamp,
-) -> Result<(Option<AssistantSetupHandoff>, Timestamp), HostError> {
-    let latest = state
+pub(super) fn latest(state: &State) -> Option<(&Note, ContentDigest)> {
+    state
         .notes
         .search("setup", false)
         .into_iter()
@@ -187,8 +245,17 @@ fn project(
                 && note.current.content.as_ref() == Some(&setup_content(*receipt)))
             .then_some((note, *receipt))
         })
-        .max_by_key(|(note, _)| note.current.at);
-    let Some((note, receipt)) = latest else {
+        .max_by_key(|(note, _)| note.current.at)
+}
+
+fn project(
+    state: &State,
+    scope: ContentDigest,
+    binding: &Binding,
+    expires_at: Timestamp,
+    current: ContentDigest,
+) -> Result<(Option<AssistantSetupHandoff>, Timestamp), HostError> {
+    let Some((note, receipt)) = latest(state) else {
         return Ok((None, expires_at));
     };
     let source = note.source().ok_or(HostError::Revoked)?;
@@ -239,10 +306,23 @@ fn project(
             until = entry.plan.expires_at;
         }
     }
+    let proposal = state
+        .setup_proposal
+        .filter(|pending| {
+            pending.source == receipt
+                && pending.enrollment == binding.digest
+                && pending.authority == current
+                && pending.proposal.expires_at() > now
+        })
+        .map(|pending| pending.proposal);
+    if let Some(item) = proposal {
+        until = until.min(item.expires_at());
+    }
     Ok((
         Some(AssistantSetupHandoff {
             handed_off_at: note.current.at,
             health,
+            proposal,
         }),
         until,
     ))

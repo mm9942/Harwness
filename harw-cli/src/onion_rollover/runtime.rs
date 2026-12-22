@@ -33,6 +33,8 @@ use crate::onion_identity::publication_fence::ClientPublicationFence;
 #[path = "../personal_uia_cycle/launch/signed_routes.rs"]
 pub(crate) mod signed_routes;
 
+#[path = "backup/client.rs"]
+pub(super) mod key_recovery;
 pub(super) const CONFIG_ENV: &str = "HARW_ONION_ROLLOVER_CONFIG";
 const CONFIG_LIMIT: u64 = 128 * 1024;
 const CLIENT_PUBLICATION_CAPACITY: usize = 20;
@@ -200,11 +202,11 @@ impl ConfiguredRollover {
         let recipients = super::recipients::Group::open(config.recipients, &mut journal, verifier)?;
         let operator = config
             .operator
-            .map(|plan| operator::Operator::open(plan, &journal))
+            .map(|plan| {
+                let progress = recipients.progress_for(Some(plan.generation))?;
+                operator::Operator::open(plan, &journal, progress)
+            })
             .transpose()?;
-        if let Some(op) = &operator {
-            op.recipients(recipients.progress()?)?;
-        }
         Ok(Some(Self {
             journal,
             operator,
@@ -379,6 +381,8 @@ impl ConfiguredRollover {
                 RECOVERY_EXPORT_RETRY,
             );
             export_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut retirement =
+                operator::ResumedRetirement::new(operator.as_deref(), view.active.generation);
             let withdrawal = operator::interrupted(operator.as_deref(), false);
             tokio::pin!(withdrawal);
             let usable = operator.as_ref().is_none_or(|op| {
@@ -389,6 +393,12 @@ impl ConfiguredRollover {
                     biased;
                     () = wait_for_shutdown(&mut stop) => break,
                     _ = &mut withdrawal => break,
+                    () = retirement.tick() => {
+                        if let Err(error) = retirement.advance(&self.journal) {
+                            tracing::warn!(error, "could not reconcile Client Onion retirement");
+                            break;
+                        }
+                    }
                     _ = export_retry.tick(), if self.recovery_export_pending => {
                         if let Ok(view) = self.journal.current() {
                             self.publish_recovery(&view);
@@ -750,7 +760,7 @@ impl ConfiguredRollover {
                     }
                     let ready = self.recipients.ready(&publication).await?;
                     if let Some(op) = &operator {
-                        op.recipients(self.recipients.progress()?)?;
+                        op.recipients(self.recipients.progress_for(Some(op.generation()))?)?;
                         op.record(operator::Phase::Staged, &self.journal.current()?)?;
                     }
                     if !ready { continue; }
@@ -921,7 +931,7 @@ impl ConfiguredRollover {
                 .receipt(request, expose_pending, drain)
                 .await;
             if let Some(op) = &self.operator
-                && let Ok(progress) = self.recipients.progress()
+                && let Ok(progress) = self.recipients.progress_for(Some(op.generation()))
             {
                 let _ = op.recipients(progress);
             }

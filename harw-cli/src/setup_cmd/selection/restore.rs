@@ -37,6 +37,7 @@ fn selected(config: &ResolvedConfig, goal: Goal) -> Result<Option<PlanArgs>, Str
         device: None,
         instance: None,
         source_receipt: None,
+        expect_proposal: None,
     };
     match goal {
         Goal::SelectModel => {

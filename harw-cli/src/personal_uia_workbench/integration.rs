@@ -33,6 +33,8 @@ mod remote_notebook;
 mod remote_planning;
 #[path = "remote_scheduling.rs"]
 mod remote_scheduling;
+#[path = "research_turn_tests.rs"]
+mod research_turn_tests;
 #[path = "setup_route.rs"]
 mod setup_route;
 

@@ -421,6 +421,7 @@ mod tests {
             thread: "journal".into(),
             previous: None,
             records: None,
+            persona: true,
             model: "fixture".into(),
             provider: "loopback".into(),
             allow_api: true,

@@ -116,5 +116,5 @@ matching key storage in the active inventory.
 `emergency-stop` withdraws the service and records retirement of its
 authority for this deployment. Verify shutdown and retain the withdrawal
 record. Recovery requires independent re-enrollment. Keep fixed identity
-[backup and restore](fixed-onion-backups.md) separate from signed
-generation recovery.
+[backup and restore](fixed-onion-backups.md) separate from
+[managed generation recovery](managed-onion-backups.md).

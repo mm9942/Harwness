@@ -33,6 +33,7 @@ impl MobilePersonalUiaVisit {
                     instance: self.reader.expected.clone(),
                     definition: self.definition.clone(),
                     config_revision: self.config_revision,
+                    include_proposal: false,
                 },
                 false,
             )

@@ -129,7 +129,7 @@ internal class StatusHubLink private constructor(
             require(profile == saved.copy(ownerStatusHub = pin))
             val next = source.profileCatalog.copy(rows = source.profileCatalog.rows.map {
                 if (it.id == row.id) row.copy(document = merged) else it
-            })
+            }).bindRecoveryAfter(source.profileCatalog)
             return StatusHubLink(source, recoveryTicket, next, profile, digest)
         }
     }

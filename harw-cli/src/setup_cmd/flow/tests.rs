@@ -405,6 +405,123 @@ async fn named_uia_selection_binds_the_reviewed_context_without_printing_it() ->
 }
 
 #[tokio::test]
+async fn setup_proposal_is_a_short_lived_comparison_never_an_approval() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let profile = crate::home::ensure_home(home)?.profile_dir;
+    let dir = profile.join("agents/setup-uia");
+    fs::create_dir_all(&dir)?;
+    let id = "harwness.agent.setup-uia@1";
+    fs::write(
+        dir.join("definition.toml"),
+        format!(
+            "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"Fixture\"\ndescription = \"Setup fixture\"\n"
+        ),
+    )?;
+    fs::write(dir.join("identity.md"), "private-identity-marker")?;
+    let request = args(&["--step", "select-uia", "--definition", id])?;
+    let site = Site::open(home)?;
+    let root = site.require_root()?;
+    let expires = now() + 180;
+    let (_, offer, _) = selection::proposal(&site, &root, &request, expires)?;
+    let key = offer.review_key();
+    let source = ContentDigest::of(b"reviewed bootstrap").to_string();
+    let offer_step = |step: &str| {
+        args(&[
+            "--step",
+            step,
+            "--instance",
+            "named-uia",
+            "--device",
+            "owner",
+            "--source-receipt",
+            &source,
+            "--definition",
+            id,
+        ])
+    };
+    offer_step("handoff")?.validate()?;
+    assert!(offer_step("check-device")?.validate().is_err());
+    let checked = |token: &str| {
+        args(&[
+            "--step",
+            "select-uia",
+            "--definition",
+            id,
+            "--expect-proposal",
+            token,
+        ])
+    };
+    let proposed = checked(&key)?;
+    let initial = fs::read(profile.join("config.toml"))?;
+    let preview = plan(home, &proposed).await?;
+    assert_eq!(preview["review"]["matched_proposal"], json!(offer));
+    assert_eq!(preview["expires_at_unix"], expires);
+    assert_eq!(preview["requires_effect_approval"], true);
+    assert!(!preview.to_string().contains("private-identity-marker"));
+    assert!(checked("not-a-reference").is_err());
+    let forged = format!("{expires}.{}", ContentDigest::of(b"foreign"));
+    assert!(plan(home, &checked(&forged)?).await.is_err());
+    let (_, expired, _) = selection::proposal(&site, &root, &request, now() - 1)?;
+    assert!(plan(home, &checked(&expired.review_key())?).await.is_err());
+    assert!(
+        plan(home, &args(&["--expect-proposal", &key])?)
+            .await
+            .is_err()
+    );
+    assert!(
+        resume(home, &proposed, &json!({"confirm": key}), None)
+            .await
+            .is_err()
+    );
+    assert!(resume(home, &request, &preview, None).await.is_err());
+    let step = resume(home, &proposed, &preview, None).await?;
+    assert_eq!(step["state"], "awaiting_effect_approval");
+    assert!(
+        resume(
+            home,
+            &proposed,
+            &preview,
+            Some(&json!({"approve_effect":key}))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read(profile.join("config.toml"))?, initial);
+    fs::write(dir.join("USER.md"), "context changed")?;
+    assert!(plan(home, &proposed).await.is_err());
+    assert!(
+        resume(home, &proposed, &preview, Some(&step))
+            .await
+            .is_err()
+    );
+    let (_, fresh, _) = selection::proposal(&site, &root, &request, expires)?;
+    let current = checked(&fresh.review_key())?;
+    let reviewed = plan(home, &current).await?;
+    let approved = resume(home, &current, &reviewed, None).await?;
+    assert_eq!(
+        resume(home, &current, &reviewed, Some(&approved)).await?["state"],
+        "verified"
+    );
+    assert!(plan(home, &current).await.is_err());
+    assert_eq!(
+        verify(home, &current, &reviewed).await?["state"],
+        "verified"
+    );
+    let restore = args(&[
+        "--step",
+        "restore-selection",
+        "--source-receipt",
+        &value(&reviewed, "receipt_id")?,
+    ])?;
+    assert_eq!(
+        plan(home, &restore).await?["requires_effect_approval"],
+        true
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_after_config_commit_reconciles_without_rewriting() -> TestResult {
     let temp = tempfile::tempdir()?;
     let home = temp.path();

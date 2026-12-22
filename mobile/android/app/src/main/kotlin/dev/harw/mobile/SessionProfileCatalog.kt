@@ -37,12 +37,40 @@ internal data class SessionProfileVisit(val id: String, val epoch: Long)
 internal data class SessionProfileCatalog(
     val rows: List<SavedSessionProfile> = emptyList(),
     val activeId: String? = null,
+    val recoveryGeneration: Long = 0L,
 ) {
     val active: SavedSessionProfile? get() = rows.firstOrNull { it.id == activeId }
 
     init {
         require(rows.size <= MaxProfiles && rows.distinctBy { it.id }.size == rows.size)
         require(activeId == null || active != null)
+        require(recoveryGeneration >= 0L)
+    }
+
+    // Generation zero preserves the original encrypted file and its exact AAD.
+    val recoverySlot: Int get() = (recoveryGeneration % 2).toInt()
+
+    fun recoveryAssociatedData(legacy: ByteArray): ByteArray =
+        if (recoveryGeneration == 0L) legacy else legacy + ":$recoveryGeneration".encodeToByteArray()
+
+    fun bindRecoveryAfter(previous: SessionProfileCatalog): SessionProfileCatalog = copy(
+        recoveryGeneration = if (active == previous.active) previous.recoveryGeneration
+            else Math.addExact(previous.recoveryGeneration, 1L),
+    )
+
+    // Called under the enrollment lock. The atomic selector is the only commit
+    // point. A crash may leave an inactive file, never a fallback to that file.
+    fun commitWithRecovery(
+        next: SessionProfileCatalog,
+        erase: (Int) -> Unit,
+        commit: (ByteArray) -> Unit,
+    ) {
+        check(next == next.bindRecoveryAfter(this))
+        val encoded = next.encode()
+        val switching = recoveryGeneration != next.recoveryGeneration
+        if (switching) erase(next.recoverySlot)
+        commit(encoded)
+        if (switching) erase(recoverySlot)
     }
 
     fun remember(row: SavedSessionProfile): SessionProfileCatalog {
@@ -55,12 +83,12 @@ internal data class SessionProfileCatalog(
 
     fun select(expectedActive: String?, row: SavedSessionProfile): SessionProfileCatalog {
         requireExact(expectedActive, row)
-        return copy(activeId = row.id)
+        return copy(activeId = row.id).bindRecoveryAfter(this)
     }
 
     fun forget(expectedActive: String?, row: SavedSessionProfile): SessionProfileCatalog {
         requireExact(expectedActive, row)
-        return copy(rows = rows - row, activeId = activeId.takeUnless { it == row.id })
+        return copy(rows = rows - row, activeId = activeId.takeUnless { it == row.id }).bindRecoveryAfter(this)
     }
 
     private fun requireExact(expectedActive: String?, row: SavedSessionProfile) {
@@ -70,7 +98,12 @@ internal data class SessionProfileCatalog(
     fun encode(): ByteArray {
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { output ->
-            output.writeInt(Magic)
+            if (recoveryGeneration == 0L) {
+                output.writeInt(Magic)
+            } else {
+                output.writeInt(GenerationMagic)
+                output.writeLong(recoveryGeneration)
+            }
             output.writeUTF(activeId.orEmpty())
             output.writeInt(rows.size)
             for (row in rows) {
@@ -92,24 +125,35 @@ internal data class SessionProfileCatalog(
                 }
             }
         }
-        return bytes.toByteArray().also { require(it.size <= MaxBytes) }
+        return bytes.toByteArray().also {
+            require(it.size <= if (recoveryGeneration == 0L) MaxBytes else MaxStoredBytes)
+        }
     }
 
     companion object {
         private const val Magic = 0x48535031 // HSP1
+        private const val GenerationMagic = 0x48535032 // HSP2
         private const val MaxProfiles = 16
         const val MaxBytes = 1024 * 1024
+        const val MaxStoredBytes = MaxBytes + Long.SIZE_BYTES
 
         fun decode(bytes: ByteArray): SessionProfileCatalog {
-            require(bytes.size in 4..MaxBytes)
+            require(bytes.size in 4..MaxStoredBytes)
             val input = DataInputStream(ByteArrayInputStream(bytes))
-            if (input.readInt() != Magic) {
+            val magic = input.readInt()
+            if (magic != GenerationMagic && magic != Magic) {
                 require(bytes.size <= MaxDocument)
                 val document = bytes.decodeToString(throwOnInvalidSequence = true)
                 require(document.trimStart().startsWith("{")) { "Invalid saved session profile format." }
                 return SessionProfileCatalog(listOf(SavedSessionProfile("legacy", document)), "legacy")
             }
             try {
+                val generation = if (magic == GenerationMagic) {
+                    input.readLong().also { require(it > 0) }
+                } else {
+                    require(bytes.size <= MaxBytes)
+                    0L
+                }
                 val active = input.readUTF().ifEmpty { null }
                 val count = input.readInt()
                 require(count in 0..MaxProfiles)
@@ -125,7 +169,7 @@ internal data class SessionProfileCatalog(
                     SavedSessionProfile(id, document, binding)
                 }
                 require(input.read() == -1)
-                return SessionProfileCatalog(rows, active)
+                return SessionProfileCatalog(rows, active, generation)
             } catch (error: IOException) {
                 throw IllegalArgumentException("Invalid saved session profile catalog.", error)
             }

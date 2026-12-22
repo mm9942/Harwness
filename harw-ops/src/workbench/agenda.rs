@@ -59,6 +59,10 @@ pub enum Action {
     Research {
         url: String,
         term: String,
+        /// Commitment to a verified completed turn for a single owner-reviewed
+        /// check. Omitting it preserves the exact recurring approval bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_turn: Option<ContentDigest>,
         interval_seconds: u32,
         max_runs: u16,
         notify_changes: bool,
@@ -130,18 +134,23 @@ impl Plan {
             Action::Research {
                 url,
                 term,
+                source_turn,
                 interval_seconds,
                 max_runs,
-                ..
+                notify_changes,
             } => {
+                let valid_budget = if source_turn.is_some() {
+                    *max_runs == 1 && *interval_seconds == 0 && !*notify_changes
+                } else {
+                    (300..=90 * 86400).contains(interval_seconds) && (2..=64).contains(max_runs)
+                };
                 if !valid_text(url, 2048, false)
                     || !valid_text(term, 128, false)
                     || term.trim() != term
-                    || !(300..=90 * 86400).contains(interval_seconds)
-                    || !(2..=64).contains(max_runs)
+                    || !valid_budget
                 {
                     return Err(
-                        "Recherche erfordert einen Suchbegriff, 300 bis 7776000 Sekunden Abstand und 2 bis 64 Prüfungen.",
+                        "Recherche erfordert einen Suchbegriff und entweder einen einzelnen Gesprächsauftrag oder 2 bis 64 Prüfungen mit 300 bis 7776000 Sekunden Abstand.",
                     );
                 }
             }

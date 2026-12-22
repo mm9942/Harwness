@@ -57,6 +57,10 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::OnionLocatorAuthorities { options } => options.run().map_err(str::to_owned),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         AdminAction::OnionRollover { options } => options.run().map_err(str::to_owned),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionManagedIdentity { options } => {
+            options.run(&home, &config).map_err(str::to_owned)
+        }
         AdminAction::OnionClientIdentity {
             agent_tools,
             operation,
@@ -157,7 +161,7 @@ fn client_onion_dir(home: &Path, config: &ResolvedConfig) -> Result<PathBuf, Str
 }
 
 #[cfg(all(unix, feature = "onion"))]
-fn client_authority(
+pub(crate) fn client_authority(
     config: &ResolvedConfig,
 ) -> Result<crate::onion_identity::sealed::Authority, String> {
     let node = config
